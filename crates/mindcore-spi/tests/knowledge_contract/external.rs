@@ -111,6 +111,9 @@ impl ExternalState {
     }
 
     fn write_lineage(&mut self, record: &LineageRecord) -> Result<(), KnowledgeError> {
+        if self.batches.contains_key(&record.operation_id) {
+            return Err(KnowledgeError::AlreadyExists(record.operation_id.clone()));
+        }
         match self.lineage.get(&record.operation_id) {
             Some(existing) if existing == record => Ok(()),
             Some(_) => Err(KnowledgeError::AlreadyExists(record.operation_id.clone())),

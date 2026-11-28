@@ -137,6 +137,11 @@ impl State {
 
     /// Checks 1 and 2 of `write_lineage`: identical replay, then conflict.
     fn write_lineage(&mut self, record: &LineageRecord) -> Result<(), KnowledgeError> {
+        // A decided operation id may not acquire a lineage record afterwards:
+        // otherwise a direct call could attach a record the decision never used.
+        if self.batches.contains_key(&record.operation_id) {
+            return Err(KnowledgeError::AlreadyExists(record.operation_id.clone()));
+        }
         match self.lineage.get(&record.operation_id) {
             Some(existing) if existing == record => Ok(()),
             Some(_) => Err(KnowledgeError::AlreadyExists(record.operation_id.clone())),
@@ -1441,6 +1446,19 @@ mod tests {
             "a refused replay persists no lineage record"
         );
         assert_eq!(store.head(&beta).await.expect("head"), None);
+
+        // A direct write_lineage cannot attach a record to a decided id either.
+        let direct = record("op-1", "Alpha");
+        assert_eq!(
+            store.write_lineage(&direct).await,
+            Err(KnowledgeError::AlreadyExists("op-1".to_owned())),
+            "a decided operation id may not acquire a lineage record"
+        );
+        assert_eq!(
+            store.lineage("op-1").await.expect("lineage"),
+            None,
+            "the refused direct write persists nothing"
+        );
     }
 
     // AC13: the lineage write precedes the batch decision ref, and the same
