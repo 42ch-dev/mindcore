@@ -36,8 +36,7 @@ use chrono::Utc;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use spoke_operations::{
-    knowledge_entry_visible_to_viewpoint, GrantRequirement, SpokeReject, SpokeRejectCode,
-    SpokeResult,
+    knowledge_entry_visible_to_viewpoint, SpokeReject, SpokeRejectCode, SpokeResult,
 };
 use spoke_schemas::Principal;
 use sqlx::{Sqlite, Transaction};
@@ -309,13 +308,7 @@ impl MemoryAdapter {
         let grants = admission::live_wire_grants(&rows, now)
             .map_err(|reject| SpiError::Settlement(reject.into_spoke()))?;
         for capability in capabilities {
-            let requirement = GrantRequirement {
-                capability,
-                subject_id: None,
-                context_ids: Vec::new(),
-                reads_shared: false,
-                subject_all: false,
-            };
+            let requirement = admission::space_requirement(capability);
             if !admission::covered(&grants, caller, space.as_str(), now, &requirement) {
                 return Err(SpiError::Settlement(
                     Reject::not_authorized(format!(

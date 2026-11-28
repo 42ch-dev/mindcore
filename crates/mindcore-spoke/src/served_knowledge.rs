@@ -48,17 +48,6 @@ pub(crate) fn storage_unavailable<T>() -> SpokeResult<T> {
     )
 }
 
-/// A space-wide requirement: the op names no subject, no context and no shared read.
-fn space_wide(capability: &str) -> GrantRequirement<'_> {
-    GrantRequirement {
-        capability,
-        subject_id: None,
-        context_ids: Vec::new(),
-        reads_shared: false,
-        subject_all: false,
-    }
-}
-
 /// Require ONE live grant of `principal` in `space` to cover every named `capability`.
 ///
 /// The grant rows are read through the transaction the caller passes, so the decision sees one
@@ -87,7 +76,7 @@ pub async fn authorize_knowledge(
     };
     let requirements: Vec<GrantRequirement<'_>> = capabilities
         .iter()
-        .map(|capability| space_wide(capability))
+        .map(|capability| admission::space_requirement(capability))
         .collect();
     if admission::one_grant_covers(&grants, principal, space.as_str(), now, &requirements) {
         SpokeResult::Ok(())

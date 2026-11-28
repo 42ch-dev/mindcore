@@ -9,8 +9,7 @@ use async_trait::async_trait;
 use chrono::Utc;
 use serde_json::{json, Map, Value};
 use spoke_operations::{
-    knowledge_entry_visible_to_viewpoint, GrantRequirement, SpokeReject, SpokeRejectCode,
-    SpokeResult,
+    knowledge_entry_visible_to_viewpoint, SpokeReject, SpokeRejectCode, SpokeResult,
 };
 use spoke_schemas::data::cognition::{CognitionReference, CognitionReferenceKind};
 use spoke_schemas::data::memory_candidate::PlacementScope;
@@ -154,13 +153,7 @@ pub(crate) async fn admitted_carrier(
     let now = Utc::now();
     // see .agents/adr/implemented/architecture/2026-11-28-coverage-from-caller-rows-only.md
     let grants = admission::live_wire_grants(&rows, now).map_err(|reject| reject.into_spoke())?;
-    let requirement = GrantRequirement {
-        capability: KNOWLEDGE_READ,
-        subject_id: None,
-        context_ids: Vec::new(),
-        reads_shared: false,
-        subject_all: false,
-    };
+    let requirement = admission::space_requirement(KNOWLEDGE_READ);
     if !admission::covered(&grants, principal_id, space_id, now, &requirement) {
         return Err(
             admission::refuse_space_coverage(principal_id, space_id, KNOWLEDGE_READ).into_spoke(),

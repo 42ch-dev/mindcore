@@ -2,6 +2,14 @@
 //! gates a fresh effect must pass (§7.5/§7.7/§8.2), and the scoped replay probe
 //! (§7.0.5). Every check reads the caller's own transaction, so the row a write
 //! will touch is the row authorization saw.
+//!
+//! Coverage requirements are built here, never at a call site: `space_requirement`,
+//! `subject_requirement`, `space_all_requirement`, `selection_requirement` and
+//! `placement_requirement` are the constructors, so the registry and the served faces cannot
+//! drift apart. The one exception is the grant-row-derived requirement in `transfer::activate`,
+//! which rebuilds a stored grant's own coverage. `GrantRequirement` is an upstream struct, so the
+//! type system cannot forbid a new literal; a new coverage semantic gets a constructor here, and
+//! review is what keeps that rule (store issue `I-000156`).
 
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
@@ -71,13 +79,24 @@ impl Scope {
         capability: &'a str,
         subject_id: &'a str,
     ) -> GrantRequirement<'a> {
-        GrantRequirement {
-            capability,
-            subject_id: Some(subject_id),
-            context_ids: self.context_id().map(str::to_string).into_iter().collect(),
-            reads_shared: self.context_id().is_none(),
-            subject_all: false,
-        }
+        scoped_requirement(capability, subject_id, self.context_id())
+    }
+}
+
+/// The one placement-scoped requirement shape: the subject's own context list, `reads_shared`
+/// only for a shared placement, never `subject_all`. Borrowing the context id keeps a caller's
+/// single copy.
+fn scoped_requirement<'a>(
+    capability: &'a str,
+    subject_id: &'a str,
+    context_id: Option<&str>,
+) -> GrantRequirement<'a> {
+    GrantRequirement {
+        capability,
+        subject_id: Some(subject_id),
+        context_ids: context_id.map(str::to_string).into_iter().collect(),
+        reads_shared: context_id.is_none(),
+        subject_all: false,
     }
 }
 
@@ -153,6 +172,58 @@ fn writes_subject_content(operation: &str) -> bool {
     )
 }
 
+/// The space-wide coverage an op needs: it names no subject, no context and no shared read.
+pub(crate) fn space_requirement(capability: &str) -> GrantRequirement<'_> {
+    GrantRequirement {
+        capability,
+        subject_id: None,
+        context_ids: Vec::new(),
+        reads_shared: false,
+        subject_all: false,
+    }
+}
+
+/// The coverage an op needs on one subject alone: no context, no shared read.
+pub(crate) fn subject_requirement<'a>(
+    capability: &'a str,
+    subject_id: &'a str,
+) -> GrantRequirement<'a> {
+    GrantRequirement {
+        capability,
+        subject_id: Some(subject_id),
+        context_ids: Vec::new(),
+        reads_shared: false,
+        subject_all: false,
+    }
+}
+
+/// Unrestricted space coverage: no subject, no context, every placement in the space.
+pub(crate) fn space_all_requirement(capability: &str) -> GrantRequirement<'_> {
+    GrantRequirement {
+        capability,
+        subject_id: None,
+        context_ids: Vec::new(),
+        reads_shared: false,
+        subject_all: true,
+    }
+}
+
+/// The §6.7 coverage one candidate names: its own subject and capture placement.
+pub(crate) fn placement_requirement<'a>(
+    capability: &'a str,
+    subject_id: &'a str,
+    placement: &Placement,
+) -> GrantRequirement<'a> {
+    scoped_requirement(
+        capability,
+        subject_id,
+        match placement {
+            Placement::Shared => None,
+            Placement::Context(context_id) => Some(context_id.as_str()),
+        },
+    )
+}
+
 /// §6.12/§6.5: the coverage a whole read needs — every named context, shared
 /// access when shared rows are in scope, unrestricted coverage for `subject_all`.
 pub(crate) fn selection_requirement<'a>(
@@ -186,25 +257,6 @@ pub(crate) fn selection_requirement<'a>(
             reads_shared: *include_shared,
             subject_all: false,
         },
-    }
-}
-
-/// The §6.7 coverage one candidate names: its own subject and capture placement.
-pub(crate) fn candidate_requirement<'a>(
-    capability: &'a str,
-    subject_id: &'a str,
-    placement: &'a mindcore_base::ir::Placement,
-) -> GrantRequirement<'a> {
-    let context_id = match placement {
-        mindcore_base::ir::Placement::Shared => None,
-        mindcore_base::ir::Placement::Context(context_id) => Some(context_id.as_str()),
-    };
-    GrantRequirement {
-        capability,
-        subject_id: Some(subject_id),
-        context_ids: context_id.map(str::to_string).into_iter().collect(),
-        reads_shared: context_id.is_none(),
-        subject_all: false,
     }
 }
 

@@ -34,13 +34,7 @@ fn export_requirement<'a>(
 ) -> GrantRequirement<'a> {
     match subject {
         Some(subject) => admission::selection_requirement(capability, subject, selection),
-        None => GrantRequirement {
-            capability,
-            subject_id: None,
-            context_ids: Vec::new(),
-            reads_shared: false,
-            subject_all: true,
-        },
+        None => admission::space_all_requirement(capability),
     }
 }
 

@@ -11,7 +11,7 @@ use serde_json::{json, Map, Number, Value};
 use spoke_operations::{
     validate_memory_candidates_list, validate_memory_candidates_review, validate_memory_capture,
     validate_memory_recall, validate_memory_records_create, validate_memory_records_list,
-    validate_memory_records_update, GrantRequirement, SpokeRejectCode, SpokeResult,
+    validate_memory_records_update, SpokeRejectCode, SpokeResult,
 };
 use spoke_schemas::{
     MemoryCandidatesDismissRequest, MemoryCandidatesDismissResponse, MemoryCandidatesGetRequest,
@@ -341,13 +341,7 @@ impl MemoryAdapter {
         let now = Utc::now();
         let rows = admission::admit_mind(tx, principal_id, &space).await?;
         let wire_grants = admission::live_wire_grants(&rows, now)?;
-        let base = GrantRequirement {
-            capability: "review",
-            subject_id: Some(subject_id.as_str()),
-            context_ids: Vec::new(),
-            reads_shared: false,
-            subject_all: false,
-        };
+        let base = admission::subject_requirement("review", subject_id.as_str());
         if !admission::covered(&wire_grants, principal_id, space.as_str(), now, &base) {
             return Err(Reject::not_authorized(format!(
                 "principal {principal_id} holds no review grant on subject {subject_id}"
@@ -375,7 +369,7 @@ impl MemoryAdapter {
                         principal_id,
                         space.as_str(),
                         now,
-                        &admission::candidate_requirement(
+                        &admission::placement_requirement(
                             "review",
                             subject_id.as_str(),
                             &candidate.capture_scope,
@@ -452,7 +446,7 @@ impl MemoryAdapter {
             principal_id,
             space.as_str(),
             Utc::now(),
-            &admission::candidate_requirement("review", subject_id, &head.capture_scope),
+            &admission::placement_requirement("review", subject_id, &head.capture_scope),
         ) {
             return Err(Reject::not_found(format!("candidate {candidate_id}")));
         }
@@ -719,13 +713,7 @@ impl MemoryAdapter {
             principal_id,
             space.as_str(),
             now,
-            &GrantRequirement {
-                capability: "admin",
-                subject_id: Some(subject_id),
-                context_ids: Vec::new(),
-                reads_shared: false,
-                subject_all: false,
-            },
+            &admission::subject_requirement("admin", subject_id),
         );
         if !reads || (tombstoned && !admin) {
             return Err(Reject::not_found(format!("record {record_id}")));
@@ -795,13 +783,7 @@ impl MemoryAdapter {
                 principal_id,
                 space.as_str(),
                 now,
-                &GrantRequirement {
-                    capability: "admin",
-                    subject_id: Some(subject_id.as_str()),
-                    context_ids: Vec::new(),
-                    reads_shared: false,
-                    subject_all: false,
-                },
+                &admission::subject_requirement("admin", subject_id.as_str()),
             )
         {
             return Err(Reject::not_authorized(
@@ -1503,13 +1485,10 @@ impl MemoryAdapter {
             operation: op.operation,
             space: &op.space,
             principal: principal_id,
-            coverage: Coverage::Requirements(vec![GrantRequirement {
-                capability: "profile_write",
-                subject_id: Some(subject_id.as_str()),
-                context_ids: Vec::new(),
-                reads_shared: false,
-                subject_all: false,
-            }]),
+            coverage: Coverage::Requirements(vec![admission::subject_requirement(
+                "profile_write",
+                subject_id.as_str(),
+            )]),
             issuance: None,
             subject_gate: Some(subject_id.as_str()),
             placement_gate: None,
@@ -1624,13 +1603,7 @@ impl MemoryAdapter {
             principal_id,
             space.as_str(),
             now,
-            &GrantRequirement {
-                capability: "admin",
-                subject_id: None,
-                context_ids: Vec::new(),
-                reads_shared: false,
-                subject_all: false,
-            },
+            &admission::space_requirement("admin"),
         );
         match self
             .repository
