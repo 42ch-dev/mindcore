@@ -286,8 +286,21 @@ fn heading_ids(bytes: &[u8]) -> Vec<String> {
         if !(1..=6).contains(&hashes) {
             continue;
         }
+        // The separator may be a space, a tab, or the line break itself.
+        match trimmed.as_bytes().get(hashes) {
+            None => ids.push(String::new()),
+            Some(b' ' | b'\t') => ids.push(trimmed[hashes..].trim().to_owned()),
+            Some(_) => {}
+        }
     }
     ids
+}
+
+/// A fence closes on its own marker, at least as long as the opening run, with
+/// nothing after it but whitespace. An unclosed fence therefore runs to EOF.
+fn is_closing_fence(trimmed: &str, marker: char, open_len: usize) -> bool {
+    let run = trimmed.chars().take_while(|c| *c == marker).count();
+    run >= open_len && trimmed[run..].trim().is_empty()
 }
 
 #[async_trait]
@@ -420,7 +433,10 @@ impl DocumentStore for MemoryDocumentStore {
         // — not the staging records — is what still identifies the request.
         let fingerprint = RequestFingerprint::of(candidates, require_atomic);
         if let Some(settled) = state.settlements.get(operation_id) {
-            return Ok(settled.clone());
+            if settled.fingerprint == fingerprint {
+                return Ok(settled.outcome.clone());
+            }
+            return Err(KnowledgeError::AlreadyExists(operation_id.to_owned()));
         }
         // Check 5 and point 5: the staged record, never the caller's value,
         // names the bytes, the commit, the version and the parent.
