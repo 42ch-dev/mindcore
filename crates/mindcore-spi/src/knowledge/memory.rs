@@ -182,10 +182,10 @@ impl MemoryDocumentStore {
     /// Fault injection for the lineage-before-decision precondition: the next
     /// `write_lineage` answers `ProviderFailed`.
     ///
-    /// shortcut: the contract suite is an integration test and cannot reach a
-    /// `#[cfg(test)]` hook; delete this once a provider has a real failure mode.
-    #[doc(hidden)]
-    pub fn fail_next_lineage_write(&self) {
+    /// Test-only: both callers live in this file's test module, and a real
+    /// provider's own failure modes replace it at S3.
+    #[cfg(test)]
+    pub(crate) fn fail_next_lineage_write(&self) {
         self.lock().fail_next_lineage_write = true;
     }
 }

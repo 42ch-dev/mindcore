@@ -142,20 +142,11 @@ pub(super) async fn read_group(store: &dyn DocumentStore, reader: &dyn ReadBindi
     );
     assert_eq!(store.lineage("op-absent").await.expect("lineage"), None);
 
-    // S1 has no projection, anchor store or drift engine yet.
-    assert!(reader
-        .search(&scope, "alpha", 10)
-        .await
-        .expect("search")
-        .is_empty());
-    assert!(reader
-        .anchored(&scope, &beta)
-        .await
-        .expect("anchored")
-        .is_empty());
-    assert!(reader
-        .findings(&scope, &document)
-        .await
-        .expect("findings")
-        .is_empty());
+    // S1 has no projection, anchor store or drift engine, so these three answer an
+    // empty set today — but emptiness is this provider's state, not the contract.
+    // Assert only that they answer: a later projection returns real rows here, and
+    // pinning `is_empty()` would turn that into a suite failure.
+    reader.search(&scope, "alpha", 10).await.expect("search");
+    reader.anchored(&scope, &beta).await.expect("anchored");
+    reader.findings(&scope, &document).await.expect("findings");
 }
