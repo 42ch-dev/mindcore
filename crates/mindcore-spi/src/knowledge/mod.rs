@@ -264,7 +264,9 @@ pub trait DocumentStore: Send + Sync {
     /// Publish a related set: one batch decision ref keyed by `operation_id`,
     /// then each head by its own compare-and-swap. When `lineage` is `Some`,
     /// the lineage write is a precondition of the decision ref, enforced by the
-    /// provider.
+    /// provider. The decision ref and every staging credential are retained
+    /// after the call returns: settling the batch is the concrete store's
+    /// obligation, not the seam's.
     async fn publish_batch(
         &self,
         operation_id: &str,
@@ -275,7 +277,9 @@ pub trait DocumentStore: Send + Sync {
     ) -> Result<BatchOutcome, KnowledgeError>;
 
     /// Discard a staging set, then release the attempt (writing the revocation
-    /// marker first). Idempotent once the attempt is revoked.
+    /// marker first). Idempotent once the attempt is revoked. An attempt that
+    /// already decided a batch is refused with `InvalidDocument` and loses no
+    /// credential.
     async fn discard(&self, attempt: &AttemptCredential) -> Result<(), KnowledgeError>;
 
     /// Read a lineage record by operation id; survives staging and batch-ref removal.
