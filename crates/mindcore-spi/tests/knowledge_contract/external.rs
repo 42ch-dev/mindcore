@@ -14,7 +14,7 @@ use mindcore_spi::{
     StagingCredential, StoreCapabilities, UnpublishedReason,
 };
 
-use super::{headings, key, version, LineCompiler, CAPABILITY_ATOMIC};
+use super::{headings, label, version, LineCompiler, CAPABILITY_ATOMIC};
 
 /// A complete Knowledge provider written outside the defining crate.
 ///
@@ -32,7 +32,9 @@ struct ExternalState {
     /// Issued attempts: `true` while live, `false` once revoked.
     attempts: BTreeMap<String, bool>,
     staging: BTreeMap<String, ExternalStaging>,
-    chains: BTreeMap<String, Vec<ExternalVersion>>,
+    /// Version chains keyed by the structured address: `collection` and
+    /// `entry_id` are free strings, so no joined spelling is the identity.
+    chains: BTreeMap<DocumentRef, Vec<ExternalVersion>>,
     lineage: BTreeMap<String, LineageRecord>,
     /// Decided batch refs: operation id to the attempt that decided it.
     batches: BTreeMap<String, String>,
@@ -67,7 +69,7 @@ impl ExternalState {
     }
 
     fn head_of(&self, document: &DocumentRef) -> Option<(u64, bool)> {
-        self.chains.get(&key(document)).map(|chain| {
+        self.chains.get(document).map(|chain| {
             (
                 chain.len() as u64,
                 chain.last().is_some_and(|version| version.bytes.is_empty()),
@@ -102,7 +104,7 @@ impl ExternalState {
         {
             return Err(KnowledgeError::InvalidDocument(format!(
                 "candidate disagrees with its staged record: {}",
-                key(&candidate.document)
+                label(&candidate.document)
             )));
         }
         Ok(staged)
@@ -159,8 +161,8 @@ impl DocumentStore for ExternalStore {
         let state = self.lock();
         let chain = state
             .chains
-            .get(&key(&version.document))
-            .ok_or_else(|| KnowledgeError::NotFound(key(&version.document)))?;
+            .get(&version.document)
+            .ok_or_else(|| KnowledgeError::NotFound(label(&version.document)))?;
         Ok(chain_record(chain, version)?.bytes.clone())
     }
 
@@ -169,19 +171,22 @@ impl DocumentStore for ExternalStore {
         state.live(request.attempt)?;
         let head = state.head_of(request.document);
         match request.expected_base {
+            // `Some(n)` names an existing version, so an absent head matches no
+            // expected value; zero appears only in the refusal payload.
             Some(expected) => {
-                let current = head.map_or(0, |(version, _)| version);
-                if current != expected {
+                if head.map(|(version, _)| version) != Some(expected) {
                     return Err(KnowledgeError::StaleBase {
-                        document: key(request.document),
+                        document: label(request.document),
                         expected,
-                        current,
+                        current: head.map_or(0, |(version, _)| version),
                     });
                 }
             }
             None => {
                 if head.is_some() {
-                    return Err(KnowledgeError::AlreadyExists(request.document.entry_id.clone()));
+                    return Err(KnowledgeError::AlreadyExists(
+                        request.document.entry_id.clone(),
+                    ));
                 }
             }
         }
@@ -226,7 +231,7 @@ impl DocumentStore for ExternalStore {
             .map_or(0, |(version, _)| version);
         if current != staged.version - 1 {
             return Err(KnowledgeError::StaleBase {
-                document: key(&staged.document),
+                document: label(&staged.document),
                 expected: staged.version - 1,
                 current,
             });
@@ -238,7 +243,11 @@ impl DocumentStore for ExternalStore {
             bytes: staged.bytes.clone(),
         };
         state.staging.remove(&candidate.staging.0);
-        state.chains.entry(key(&document)).or_default().push(record);
+        state
+            .chains
+            .entry(document.clone())
+            .or_default()
+            .push(record);
         Ok(version(&document, number))
     }
 
@@ -284,24 +293,31 @@ impl DocumentStore for ExternalStore {
         if require_atomic {
             let mut targets = BTreeSet::new();
             for candidate in &staged {
-                if !targets.insert(key(&candidate.document)) {
+                if !targets.insert(&candidate.document) {
                     return Err(KnowledgeError::InvalidDocument(format!(
                         "duplicate target: {}",
-                        key(&candidate.document)
+                        label(&candidate.document)
                     )));
                 }
             }
         }
         // Check 7: the first candidate whose parent moved, in input order.
         for candidate in &staged {
-            let current = state.head_of(&candidate.document).map_or(0, |(head, _)| head);
+            let current = state
+                .head_of(&candidate.document)
+                .map_or(0, |(head, _)| head);
             if current != candidate.version - 1 {
                 return Err(KnowledgeError::StaleBase {
-                    document: key(&candidate.document),
+                    document: label(&candidate.document),
                     expected: candidate.version - 1,
                     current,
                 });
             }
+        }
+        // The existing decision ref is checked before the lineage write, so a
+        // refused replay persists nothing.
+        if state.batches.contains_key(operation_id) {
+            return Err(KnowledgeError::AlreadyExists(operation_id.to_owned()));
         }
         if let Some(record) = lineage {
             if record.operation_id != operation_id {
@@ -311,11 +327,10 @@ impl DocumentStore for ExternalStore {
             }
             state.write_lineage(record)?;
         }
-        if state.batches.contains_key(operation_id) {
-            return Err(KnowledgeError::AlreadyExists(operation_id.to_owned()));
-        }
         let batch = BatchCredential(state.mint("batch"));
-        state.batches.insert(operation_id.to_owned(), attempt.0.clone());
+        state
+            .batches
+            .insert(operation_id.to_owned(), attempt.0.clone());
         let mut outcomes = Vec::with_capacity(staged.len());
         for Resolved {
             document,
@@ -335,9 +350,12 @@ impl DocumentStore for ExternalStore {
             }
             state
                 .chains
-                .entry(key(&document))
+                .entry(document.clone())
                 .or_default()
-                .push(ExternalVersion { commit: commit.clone(), bytes });
+                .push(ExternalVersion {
+                    commit: commit.clone(),
+                    bytes,
+                });
             outcomes.push(PublishOutcome::Published {
                 document,
                 version: number,
@@ -364,7 +382,9 @@ impl DocumentStore for ExternalStore {
             ));
         }
         state.attempts.insert(attempt.0.clone(), false);
-        state.staging.retain(|_, staged| staged.attempt != attempt.0);
+        state
+            .staging
+            .retain(|_, staged| staged.attempt != attempt.0);
         Ok(())
     }
 
@@ -380,8 +400,8 @@ impl DocumentStore for ExternalStore {
         let state = self.lock();
         let chain = state
             .chains
-            .get(&key(document))
-            .ok_or_else(|| KnowledgeError::NotFound(key(document)))?;
+            .get(document)
+            .ok_or_else(|| KnowledgeError::NotFound(label(document)))?;
         Ok(chain
             .iter()
             .enumerate()
@@ -406,13 +426,13 @@ impl DocumentStore for ExternalStore {
         let state = self.lock();
         let chain = state
             .chains
-            .get(&key(&to.document))
-            .ok_or_else(|| KnowledgeError::NotFound(key(&to.document)))?;
+            .get(&to.document)
+            .ok_or_else(|| KnowledgeError::NotFound(label(&to.document)))?;
         let head = chain.len() as u64;
         if from.version < 1 || from.version > head || to.version < 1 || to.version > head {
             return Err(KnowledgeError::NotFound(format!(
                 "{} log {}..{}",
-                key(&to.document),
+                label(&to.document),
                 from.version,
                 to.version
             )));
@@ -443,8 +463,8 @@ impl DocumentStore for ExternalStore {
         let state = self.lock();
         let chain = state
             .chains
-            .get(&key(&to.document))
-            .ok_or_else(|| KnowledgeError::NotFound(key(&to.document)))?;
+            .get(&to.document)
+            .ok_or_else(|| KnowledgeError::NotFound(label(&to.document)))?;
         let before = chain_record(chain, from)?;
         let after = chain_record(chain, to)?;
         let before_sections: Vec<String> = headings(&before.bytes)
@@ -483,7 +503,7 @@ fn chain_record<'a>(
         .and_then(|index| usize::try_from(index).ok())
         .and_then(|index| chain.get(index))
         .ok_or_else(|| {
-            KnowledgeError::NotFound(format!("{}@{}", key(&version.document), version.version))
+            KnowledgeError::NotFound(format!("{}@{}", label(&version.document), version.version))
         })
 }
 
@@ -514,7 +534,7 @@ impl ReadBinding for ExternalStore {
                 head: head.version,
                 compiler_version: self.compiler.version().to_owned(),
             }),
-            _ => Err(KnowledgeError::NotFound(key(document))),
+            _ => Err(KnowledgeError::NotFound(label(document))),
         }
     }
 

@@ -32,7 +32,9 @@ impl ReadOnlyDocumentStore {
 #[async_trait]
 impl DocumentStore for ReadOnlyDocumentStore {
     fn capabilities(&self) -> StoreCapabilities {
-        StoreCapabilities { atomic_multi_publish: false }
+        StoreCapabilities {
+            atomic_multi_publish: false,
+        }
     }
 
     async fn begin_attempt(&self) -> Result<AttemptCredential, KnowledgeError> {
@@ -86,11 +88,19 @@ impl DocumentStore for ReadOnlyDocumentStore {
         self.inner.changes(document).await
     }
 
-    async fn log(&self, from: &DocumentVersion, to: &DocumentVersion) -> Result<Vec<ChangeEntry>, KnowledgeError> {
+    async fn log(
+        &self,
+        from: &DocumentVersion,
+        to: &DocumentVersion,
+    ) -> Result<Vec<ChangeEntry>, KnowledgeError> {
         self.inner.log(from, to).await
     }
 
-    async fn diff(&self, from: &DocumentVersion, to: &DocumentVersion) -> Result<DocumentDiff, KnowledgeError> {
+    async fn diff(
+        &self,
+        from: &DocumentVersion,
+        to: &DocumentVersion,
+    ) -> Result<DocumentDiff, KnowledgeError> {
         self.inner.diff(from, to).await
     }
 }
@@ -137,11 +147,19 @@ mod tests {
             version: 2,
             staging: StagingCredential("staging-1".to_owned()),
         };
-        assert_eq!(store.capabilities(), StoreCapabilities { atomic_multi_publish: false });
+        assert_eq!(
+            store.capabilities(),
+            StoreCapabilities {
+                atomic_multi_publish: false
+            }
+        );
 
         let refused = KnowledgeError::CapabilityUnavailable("knowledge.publish");
         assert_eq!(
-            store.begin_attempt().await.expect_err("begin_attempt refuses"),
+            store
+                .begin_attempt()
+                .await
+                .expect_err("begin_attempt refuses"),
             refused
         );
         assert_eq!(
@@ -158,12 +176,21 @@ mod tests {
             refused
         );
         assert_eq!(
-            store.publish(&attempt, &candidate).await.expect_err("publish refuses"),
+            store
+                .publish(&attempt, &candidate)
+                .await
+                .expect_err("publish refuses"),
             refused
         );
         assert_eq!(
             store
-                .publish_batch("op-1", &attempt, std::slice::from_ref(&candidate), None, false)
+                .publish_batch(
+                    "op-1",
+                    &attempt,
+                    std::slice::from_ref(&candidate),
+                    None,
+                    false
+                )
                 .await
                 .expect_err("publish_batch refuses"),
             refused
@@ -207,8 +234,8 @@ mod tests {
     #[tokio::test]
     async fn a_composed_binding_answers_the_read_surface() {
         use crate::knowledge::memory::MemoryReadBinding;
-        use crate::knowledge::{Compiler, ReadBinding};
         use crate::knowledge::{Compilation, Section};
+        use crate::knowledge::{Compiler, ReadBinding};
 
         struct Fixture;
 
@@ -239,7 +266,10 @@ mod tests {
             mind: "spc_test".to_owned(),
             collection: "mind:test".to_owned(),
         };
-        let view = binding.ensure_view(&scope, &document()).await.expect("view");
+        let view = binding
+            .ensure_view(&scope, &document())
+            .await
+            .expect("view");
         assert_eq!(view.head, 1);
         assert_eq!(binding.revalidate(&view).await, Ok(()));
     }

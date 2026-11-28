@@ -1,7 +1,9 @@
 //! group: write refusal — a provider that cannot publish, and the stale fence
 //! on one that can.
 
-use super::{doc, document, refusal, version, StagedCandidate, CAPABILITY_PUBLISH, V1, V2};
+use super::{
+    doc, document, refusal, version, StagedCandidate, CAPABILITY_PUBLISH, SEEDED_HEAD, V1, V2,
+};
 use mindcore_spi::{
     AttemptCredential, CommitRef, DocumentHead, DocumentStore, KnowledgeError, LineageRecord,
     StageRequest, StagingCredential, StoreCapabilities,
@@ -82,7 +84,7 @@ pub(super) async fn write_refusal_group(store: &dyn DocumentStore) {
                 store.head(&document).await.expect("head"),
                 Some(DocumentHead {
                     document: document.clone(),
-                    version: 2,
+                    version: SEEDED_HEAD,
                     deleted: false,
                 })
             );
@@ -108,7 +110,7 @@ pub(super) async fn write_refusal_group(store: &dyn DocumentStore) {
             stale,
             Err(KnowledgeError::StaleBase {
                 expected: 99,
-                current: 2,
+                current: SEEDED_HEAD,
                 ..
             })
         ),

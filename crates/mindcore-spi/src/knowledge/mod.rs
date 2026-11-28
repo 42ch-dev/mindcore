@@ -39,7 +39,11 @@ pub enum KnowledgeError {
     AttemptRevoked,
     /// A compare-and-swap base no longer names this document's version.
     #[error("stale base for {document}: expected {expected}, current {current}")]
-    StaleBase { document: String, expected: u64, current: u64 },
+    StaleBase {
+        document: String,
+        expected: u64,
+        current: u64,
+    },
     /// A create targeted an id whose head exists, including a tombstone.
     #[error("document already exists: {0}")]
     AlreadyExists(String),
@@ -53,12 +57,21 @@ pub enum KnowledgeError {
 
 /// A document's address. Collection-scoped: the same id may exist in a Mind
 /// collection and a shared collection.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct DocumentRef { pub collection: String, pub entry_id: String }
+///
+/// The identity is the two fields, never a joined spelling: `("a/b", "c")` and
+/// `("a", "b/c")` are distinct documents that both print as `a/b/c`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct DocumentRef {
+    pub collection: String,
+    pub entry_id: String,
+}
 
 /// One document version.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DocumentVersion { pub document: DocumentRef, pub version: u64 }
+pub struct DocumentVersion {
+    pub document: DocumentRef,
+    pub version: u64,
+}
 
 /// A document's head: its current version, or none when no head exists.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -130,9 +143,16 @@ pub enum UnpublishedReason {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PublishOutcome {
     /// The named commit is the head, or an ancestor of it (reachability).
-    Published { document: DocumentRef, version: u64, commit: CommitRef },
+    Published {
+        document: DocumentRef,
+        version: u64,
+        commit: CommitRef,
+    },
     /// Did not publish; retryable on its own unless the reason is `NotFound`.
-    Unpublished { document: DocumentRef, reason: UnpublishedReason },
+    Unpublished {
+        document: DocumentRef,
+        reason: UnpublishedReason,
+    },
 }
 
 /// The result of `publish_batch`.
@@ -143,9 +163,16 @@ pub struct BatchOutcome {
 }
 
 impl BatchOutcome {
-    /// `committed` only when every named target is published; `incomplete` otherwise.
+    /// `committed` only when the batch named at least one target and every one
+    /// is published; `incomplete` otherwise. An empty outcome list is not a
+    /// commit: `publish_batch` answers one outcome per candidate, so a provider
+    /// that publishes nothing cannot report success.
     pub fn is_committed(&self) -> bool {
-        self.outcomes.iter().all(|o| matches!(o, PublishOutcome::Published { .. }))
+        !self.outcomes.is_empty()
+            && self
+                .outcomes
+                .iter()
+                .all(|o| matches!(o, PublishOutcome::Published { .. }))
     }
 }
 
@@ -166,7 +193,11 @@ pub struct LineageBinding {
 
 /// One entry of a document's change log.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ChangeEntry { pub version: u64, pub commit: CommitRef, pub deleted: bool }
+pub struct ChangeEntry {
+    pub version: u64,
+    pub commit: CommitRef,
+    pub deleted: bool,
+}
 
 /// A diff between two versions of one document.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -201,37 +232,65 @@ pub struct Compilation {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Violation { pub rule: &'static str, pub span: std::ops::Range<usize>, pub message: String }
+pub struct Violation {
+    pub rule: &'static str,
+    pub span: std::ops::Range<usize>,
+    pub message: String,
+}
 
 /// A pinned handle to a section span: names bytes, not a live view.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SectionHandle { pub document: DocumentRef, pub version: u64, pub section: String }
+pub struct SectionHandle {
+    pub document: DocumentRef,
+    pub version: u64,
+    pub section: String,
+}
 
 /// A current view pinned to a head and compiler version.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CurrentView { pub document: DocumentRef, pub head: u64, pub compiler_version: String }
+pub struct CurrentView {
+    pub document: DocumentRef,
+    pub head: u64,
+    pub compiler_version: String,
+}
 
 /// One ranked search hit, naming a document and one of its sections.
 ///
 /// `PartialEq` only: `score` is an `f64` and carries no total order.
 #[derive(Clone, Debug, PartialEq)]
-pub struct SearchHit { pub handle: SectionHandle, pub score: f64 }
+pub struct SearchHit {
+    pub handle: SectionHandle,
+    pub score: f64,
+}
 
 /// The caller's admitted scope. Carried on every read.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReadScope { pub mind: String, pub collection: String }
+pub struct ReadScope {
+    pub mind: String,
+    pub collection: String,
+}
 
 /// A hydrated span's bytes, with the version they came from.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HydratedSpan { pub handle: SectionHandle, pub bytes: Vec<u8> }
+pub struct HydratedSpan {
+    pub handle: SectionHandle,
+    pub bytes: Vec<u8>,
+}
 
 /// An entry anchored to a section.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct AnchoredEntry { pub anchor: SectionHandle, pub entry_id: String }
+pub struct AnchoredEntry {
+    pub anchor: SectionHandle,
+    pub entry_id: String,
+}
 
 /// A drift finding.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Finding { pub anchor: SectionHandle, pub kind: String, pub detail: String }
+pub struct Finding {
+    pub anchor: SectionHandle,
+    pub kind: String,
+    pub detail: String,
+}
 
 /// Storage mechanics. Object-safe; no storage type appears in any signature.
 #[async_trait]
@@ -262,11 +321,14 @@ pub trait DocumentStore: Send + Sync {
     ) -> Result<DocumentVersion, KnowledgeError>;
 
     /// Publish a related set: one batch decision ref keyed by `operation_id`,
-    /// then each head by its own compare-and-swap. When `lineage` is `Some`,
-    /// the lineage write is a precondition of the decision ref, enforced by the
-    /// provider. The decision ref and every staging credential are retained
-    /// after the call returns: settling the batch is the concrete store's
-    /// obligation, not the seam's.
+    /// then each head by its own compare-and-swap. A successful result names
+    /// exactly one outcome per candidate, in input order, so an empty outcome
+    /// list is never a commit. When `lineage` is `Some`, the lineage write is a
+    /// precondition of the decision ref, enforced by the provider, and an
+    /// `operation_id` that already decided a batch answers `AlreadyExists`
+    /// before that write. The decision ref and every staging credential are
+    /// retained after the call returns: settling the batch is the concrete
+    /// store's obligation, not the seam's.
     async fn publish_batch(
         &self,
         operation_id: &str,
@@ -294,10 +356,18 @@ pub trait DocumentStore: Send + Sync {
     async fn changes(&self, document: &DocumentRef) -> Result<Vec<ChangeEntry>, KnowledgeError>;
 
     /// Log between two versions, inclusive of `to`.
-    async fn log(&self, from: &DocumentVersion, to: &DocumentVersion) -> Result<Vec<ChangeEntry>, KnowledgeError>;
+    async fn log(
+        &self,
+        from: &DocumentVersion,
+        to: &DocumentVersion,
+    ) -> Result<Vec<ChangeEntry>, KnowledgeError>;
 
     /// Diff between two versions of one document.
-    async fn diff(&self, from: &DocumentVersion, to: &DocumentVersion) -> Result<DocumentDiff, KnowledgeError>;
+    async fn diff(
+        &self,
+        from: &DocumentVersion,
+        to: &DocumentVersion,
+    ) -> Result<DocumentDiff, KnowledgeError>;
 }
 
 /// Deterministic compilation. Synchronous, pure: no I/O, no model, no clock.
@@ -320,20 +390,41 @@ pub trait Compiler: Send + Sync {
 pub trait ReadBinding: Send + Sync {
     /// Ensure a document is projected, then return a current view pinned to its
     /// head. A tombstoned head answers `NotFound`.
-    async fn ensure_view(&self, scope: &ReadScope, document: &DocumentRef) -> Result<CurrentView, KnowledgeError>;
+    async fn ensure_view(
+        &self,
+        scope: &ReadScope,
+        document: &DocumentRef,
+    ) -> Result<CurrentView, KnowledgeError>;
 
     /// Re-read a view; `ViewStale` when its head or compiler version moved.
     async fn revalidate(&self, view: &CurrentView) -> Result<(), KnowledgeError>;
 
     /// Ranked search over the visible candidate set.
-    async fn search(&self, scope: &ReadScope, query: &str, limit: usize) -> Result<Vec<SearchHit>, KnowledgeError>;
+    async fn search(
+        &self,
+        scope: &ReadScope,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>, KnowledgeError>;
 
     /// Hydrate a span by pinned handle. Never answers `ViewStale`.
-    async fn hydrate(&self, scope: &ReadScope, handle: &SectionHandle) -> Result<HydratedSpan, KnowledgeError>;
+    async fn hydrate(
+        &self,
+        scope: &ReadScope,
+        handle: &SectionHandle,
+    ) -> Result<HydratedSpan, KnowledgeError>;
 
     /// Entries anchored to a section.
-    async fn anchored(&self, scope: &ReadScope, handle: &SectionHandle) -> Result<Vec<AnchoredEntry>, KnowledgeError>;
+    async fn anchored(
+        &self,
+        scope: &ReadScope,
+        handle: &SectionHandle,
+    ) -> Result<Vec<AnchoredEntry>, KnowledgeError>;
 
     /// Findings for a document's current version.
-    async fn findings(&self, scope: &ReadScope, document: &DocumentRef) -> Result<Vec<Finding>, KnowledgeError>;
+    async fn findings(
+        &self,
+        scope: &ReadScope,
+        document: &DocumentRef,
+    ) -> Result<Vec<Finding>, KnowledgeError>;
 }

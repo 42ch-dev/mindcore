@@ -42,7 +42,9 @@ struct State {
     /// Every staged candidate, keyed by its staging credential.
     staging: BTreeMap<String, StagedCommit>,
     /// Every document's version chain, oldest first; version `n` is index `n - 1`.
-    chains: BTreeMap<String, Vec<VersionRecord>>,
+    /// Keyed by the structured address: `collection` and `entry_id` are free
+    /// strings, so no joined spelling may stand in for the identity.
+    chains: BTreeMap<DocumentRef, Vec<VersionRecord>>,
     lineage: BTreeMap<String, LineageRecord>,
     /// Decided batch refs, keyed by operation id and holding the attempt that
     /// decided them. S1 keeps every one: persisting the outcomes and retiring
@@ -91,7 +93,7 @@ impl State {
 
     /// The head version and its tombstone flag; `None` when no head exists.
     fn head_of(&self, document: &DocumentRef) -> Option<(u64, bool)> {
-        self.chains.get(&document_key(document)).map(|chain| {
+        self.chains.get(document).map(|chain| {
             let head = chain.len() as u64;
             (head, chain.last().is_some_and(|record| record.deleted))
         })
@@ -118,7 +120,7 @@ impl State {
         {
             return Err(KnowledgeError::InvalidDocument(format!(
                 "candidate disagrees with its staged record: {}",
-                document_key(&candidate.document)
+                document_label(&candidate.document)
             )));
         }
         Ok(staged)
@@ -142,16 +144,22 @@ impl State {
                 // Only a genuinely new record needs persistence, so the injected
                 // failure cannot override the replay or conflict answer above.
                 if std::mem::take(&mut self.fail_next_lineage_write) {
-                    return Err(KnowledgeError::ProviderFailed("lineage write refused".to_owned()));
+                    return Err(KnowledgeError::ProviderFailed(
+                        "lineage write refused".to_owned(),
+                    ));
                 }
-                self.lineage.insert(record.operation_id.clone(), record.clone());
+                self.lineage
+                    .insert(record.operation_id.clone(), record.clone());
                 Ok(())
             }
         }
     }
 
     fn append(&mut self, document: &DocumentRef, record: VersionRecord) {
-        self.chains.entry(document_key(document)).or_default().push(record);
+        self.chains
+            .entry(document.clone())
+            .or_default()
+            .push(record);
     }
 }
 
@@ -161,7 +169,9 @@ impl MemoryDocumentStore {
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Fault injection for the lineage-before-decision precondition: the next
@@ -175,12 +185,18 @@ impl MemoryDocumentStore {
     }
 }
 
-fn document_key(document: &DocumentRef) -> String {
+/// The diagnostic spelling of an address: `/`-joined for error messages and
+/// nothing else. Two distinct addresses may print alike, so it is never a key.
+fn document_label(document: &DocumentRef) -> String {
     format!("{}/{}", document.collection, document.entry_id)
 }
 
 fn not_found_version(version: &DocumentVersion) -> KnowledgeError {
-    KnowledgeError::NotFound(format!("{}@{}", document_key(&version.document), version.version))
+    KnowledgeError::NotFound(format!(
+        "{}@{}",
+        document_label(&version.document),
+        version.version
+    ))
 }
 
 fn version_record<'a>(
@@ -248,7 +264,9 @@ fn is_closing_fence(trimmed: &str, marker: char, open_len: usize) -> bool {
 #[async_trait]
 impl DocumentStore for MemoryDocumentStore {
     fn capabilities(&self) -> StoreCapabilities {
-        StoreCapabilities { atomic_multi_publish: true }
+        StoreCapabilities {
+            atomic_multi_publish: true,
+        }
     }
 
     async fn begin_attempt(&self) -> Result<AttemptCredential, KnowledgeError> {
@@ -259,18 +277,21 @@ impl DocumentStore for MemoryDocumentStore {
     }
 
     async fn head(&self, document: &DocumentRef) -> Result<Option<DocumentHead>, KnowledgeError> {
-        Ok(self.lock().head_of(document).map(|(version, deleted)| DocumentHead {
-            document: document.clone(),
-            version,
-            deleted,
-        }))
+        Ok(self
+            .lock()
+            .head_of(document)
+            .map(|(version, deleted)| DocumentHead {
+                document: document.clone(),
+                version,
+                deleted,
+            }))
     }
 
     async fn blob(&self, version: &DocumentVersion) -> Result<Vec<u8>, KnowledgeError> {
         let state = self.lock();
         let chain = state
             .chains
-            .get(&document_key(&version.document))
+            .get(&version.document)
             .ok_or_else(|| not_found_version(version))?;
         version_record(chain, version).map(|record| record.bytes.clone())
     }
@@ -280,25 +301,30 @@ impl DocumentStore for MemoryDocumentStore {
         state.live_attempt(request.attempt)?;
         let head = state.head_of(request.document);
         match request.expected_base {
+            // `Some(n)` names an existing version, so an absent head can never
+            // match it — including `Some(0)`. Zero appears only in the payload.
             Some(expected) => {
-                let current = head.map_or(0, |(version, _)| version);
-                if current != expected {
+                if head.map(|(version, _)| version) != Some(expected) {
                     return Err(KnowledgeError::StaleBase {
-                        document: document_key(request.document),
+                        document: document_label(request.document),
                         expected,
-                        current,
+                        current: head.map_or(0, |(version, _)| version),
                     });
                 }
             }
             None => {
                 if head.is_some() {
-                    return Err(KnowledgeError::AlreadyExists(request.document.entry_id.clone()));
+                    return Err(KnowledgeError::AlreadyExists(
+                        request.document.entry_id.clone(),
+                    ));
                 }
             }
         }
         let path = request.path;
         if !is_canonical_path(path) {
-            return Err(KnowledgeError::InvalidDocument(format!("non-canonical path: {path}")));
+            return Err(KnowledgeError::InvalidDocument(format!(
+                "non-canonical path: {path}"
+            )));
         }
         let attempt = request.attempt.0.clone();
         let version = head.map_or(1, |(version, _)| version + 1);
@@ -333,11 +359,13 @@ impl DocumentStore for MemoryDocumentStore {
         let mut state = self.lock();
         state.live_attempt(attempt)?;
         let staged = state.staged(attempt, candidate)?;
-        let current = state.head_of(&staged.document).map_or(0, |(version, _)| version);
+        let current = state
+            .head_of(&staged.document)
+            .map_or(0, |(version, _)| version);
         let expected = staged.version - 1;
         if current != expected {
             return Err(KnowledgeError::StaleBase {
-                document: document_key(&staged.document),
+                document: document_label(&staged.document),
                 expected,
                 current,
             });
@@ -390,7 +418,9 @@ impl DocumentStore for MemoryDocumentStore {
         let mut credentials = BTreeSet::new();
         for (candidate, ..) in &staged {
             if !credentials.insert(candidate.staging.0.as_str()) {
-                return Err(KnowledgeError::InvalidDocument("duplicate staging credential".to_owned()));
+                return Err(KnowledgeError::InvalidDocument(
+                    "duplicate staging credential".to_owned(),
+                ));
             }
         }
         if require_atomic {
@@ -398,50 +428,59 @@ impl DocumentStore for MemoryDocumentStore {
             // before the decision point and moves no head.
             let mut targets = BTreeSet::new();
             for (candidate, ..) in &staged {
-                if !targets.insert(document_key(&candidate.document)) {
+                if !targets.insert(&candidate.document) {
                     return Err(KnowledgeError::InvalidDocument(format!(
                         "duplicate target: {}",
-                        document_key(&candidate.document)
+                        document_label(&candidate.document)
                     )));
                 }
             }
         }
         // Check 6: the first candidate whose parent moved, in input order.
         for (candidate, version, ..) in &staged {
-            let current = state.head_of(&candidate.document).map_or(0, |(head, _)| head);
+            let current = state
+                .head_of(&candidate.document)
+                .map_or(0, |(head, _)| head);
             if current != version - 1 {
                 return Err(KnowledgeError::StaleBase {
-                    document: document_key(&candidate.document),
+                    document: document_label(&candidate.document),
                     expected: version - 1,
                     current,
                 });
             }
         }
-        if let Some(record) = lineage {
-            if record.operation_id != operation_id {
-                return Err(KnowledgeError::InvalidDocument("lineage operation id".to_owned()));
-            }
-            // Check 8: the decision ref may only exist once the lineage record does.
-            state.write_lineage(record)?;
-        }
-        // Check 9: the decision ref of an earlier call on this operation id is
+        // Check 7: the decision ref of an earlier call on this operation id is
         // still here, because S1 never retires one. The request that decided it
         // is not replayed either: settlement is S3's, so a caller reusing the id
-        // is told the ref exists rather than handed a second batch.
+        // is told the ref exists rather than handed a second batch. This runs
+        // before the lineage write so a refused replay persists nothing.
         if state.batches.contains_key(operation_id) {
             return Err(KnowledgeError::AlreadyExists(operation_id.to_owned()));
+        }
+        if let Some(record) = lineage {
+            if record.operation_id != operation_id {
+                return Err(KnowledgeError::InvalidDocument(
+                    "lineage operation id".to_owned(),
+                ));
+            }
+            // Check 9: the decision ref may only exist once the lineage record does.
+            state.write_lineage(record)?;
         }
         // The decision point: the ref is created here and kept until settlement,
         // which S1 leaves to S3.
         let batch = BatchCredential(state.mint("batch"));
-        state.batches.insert(operation_id.to_owned(), attempt.0.clone());
+        state
+            .batches
+            .insert(operation_id.to_owned(), attempt.0.clone());
         let mut outcomes = Vec::with_capacity(staged.len());
         for (candidate, version, commit, bytes, deleted) in staged {
             // Each head is published by its own compare-and-swap against the
             // staged parent. Nothing can interleave here (one mutex), so only a
             // non-strict batch that names the same document twice reaches the
             // moved-parent branch below.
-            let current = state.head_of(&candidate.document).map_or(0, |(head, _)| head);
+            let current = state
+                .head_of(&candidate.document)
+                .map_or(0, |(head, _)| head);
             if current != version - 1 {
                 outcomes.push(PublishOutcome::Unpublished {
                     document: candidate.document.clone(),
@@ -449,7 +488,14 @@ impl DocumentStore for MemoryDocumentStore {
                 });
                 continue;
             }
-            state.append(&candidate.document, VersionRecord { commit: commit.clone(), bytes, deleted });
+            state.append(
+                &candidate.document,
+                VersionRecord {
+                    commit: commit.clone(),
+                    bytes,
+                    deleted,
+                },
+            );
             outcomes.push(PublishOutcome::Published {
                 document: candidate.document.clone(),
                 version,
@@ -472,12 +518,22 @@ impl DocumentStore for MemoryDocumentStore {
         // A decided batch's credentials are only releasable by settlement (S3),
         // so releasing the attempt here would strand a decided batch with no
         // way to reach its own outcomes.
-        if state.batches.values().any(|decided_by| *decided_by == attempt.0) {
-            return Err(KnowledgeError::InvalidDocument("attempt decided a batch".to_owned()));
+        if state
+            .batches
+            .values()
+            .any(|decided_by| *decided_by == attempt.0)
+        {
+            return Err(KnowledgeError::InvalidDocument(
+                "attempt decided a batch".to_owned(),
+            ));
         }
         // The revocation marker is written first and kept forever.
-        state.attempts.insert(attempt.0.clone(), AttemptState::Revoked);
-        state.staging.retain(|_, staged| staged.attempt != attempt.0);
+        state
+            .attempts
+            .insert(attempt.0.clone(), AttemptState::Revoked);
+        state
+            .staging
+            .retain(|_, staged| staged.attempt != attempt.0);
         Ok(())
     }
 
@@ -493,8 +549,8 @@ impl DocumentStore for MemoryDocumentStore {
         let state = self.lock();
         let chain = state
             .chains
-            .get(&document_key(document))
-            .ok_or_else(|| KnowledgeError::NotFound(document_key(document)))?;
+            .get(document)
+            .ok_or_else(|| KnowledgeError::NotFound(document_label(document)))?;
         Ok(chain
             .iter()
             .enumerate()
@@ -506,20 +562,26 @@ impl DocumentStore for MemoryDocumentStore {
             .collect())
     }
 
-    async fn log(&self, from: &DocumentVersion, to: &DocumentVersion) -> Result<Vec<ChangeEntry>, KnowledgeError> {
+    async fn log(
+        &self,
+        from: &DocumentVersion,
+        to: &DocumentVersion,
+    ) -> Result<Vec<ChangeEntry>, KnowledgeError> {
         if from.document != to.document {
-            return Err(KnowledgeError::InvalidDocument("log range spans two documents".to_owned()));
+            return Err(KnowledgeError::InvalidDocument(
+                "log range spans two documents".to_owned(),
+            ));
         }
         let state = self.lock();
         let chain = state
             .chains
-            .get(&document_key(&to.document))
+            .get(&to.document)
             .ok_or_else(|| not_found_version(to))?;
         let head = chain.len() as u64;
         if from.version < 1 || from.version > head || to.version < 1 || to.version > head {
             return Err(KnowledgeError::NotFound(format!(
                 "{} log {}..{}",
-                document_key(&to.document),
+                document_label(&to.document),
                 from.version,
                 to.version
             )));
@@ -537,14 +599,20 @@ impl DocumentStore for MemoryDocumentStore {
             .collect())
     }
 
-    async fn diff(&self, from: &DocumentVersion, to: &DocumentVersion) -> Result<DocumentDiff, KnowledgeError> {
+    async fn diff(
+        &self,
+        from: &DocumentVersion,
+        to: &DocumentVersion,
+    ) -> Result<DocumentDiff, KnowledgeError> {
         if from.document != to.document {
-            return Err(KnowledgeError::InvalidDocument("diff spans two documents".to_owned()));
+            return Err(KnowledgeError::InvalidDocument(
+                "diff spans two documents".to_owned(),
+            ));
         }
         let state = self.lock();
         let chain = state
             .chains
-            .get(&document_key(&to.document))
+            .get(&to.document)
             .ok_or_else(|| not_found_version(to))?;
         let from_record = version_record(chain, from)?;
         let to_record = version_record(chain, to)?;
@@ -584,9 +652,17 @@ impl MemoryReadBinding {
 
 #[async_trait]
 impl ReadBinding for MemoryReadBinding {
-    async fn ensure_view(&self, _scope: &ReadScope, document: &DocumentRef) -> Result<CurrentView, KnowledgeError> {
-        let head = self.store.head(document).await?.filter(|head| !head.deleted);
-        let head = head.ok_or_else(|| KnowledgeError::NotFound(document_key(document)))?;
+    async fn ensure_view(
+        &self,
+        _scope: &ReadScope,
+        document: &DocumentRef,
+    ) -> Result<CurrentView, KnowledgeError> {
+        let head = self
+            .store
+            .head(document)
+            .await?
+            .filter(|head| !head.deleted);
+        let head = head.ok_or_else(|| KnowledgeError::NotFound(document_label(document)))?;
         Ok(CurrentView {
             document: document.clone(),
             head: head.version,
@@ -608,13 +684,22 @@ impl ReadBinding for MemoryReadBinding {
         }
     }
 
-    async fn search(&self, _scope: &ReadScope, _query: &str, _limit: usize) -> Result<Vec<SearchHit>, KnowledgeError> {
+    async fn search(
+        &self,
+        _scope: &ReadScope,
+        _query: &str,
+        _limit: usize,
+    ) -> Result<Vec<SearchHit>, KnowledgeError> {
         // shortcut: S1's seam has no document enumeration, so the visible
         // candidate set is empty until the stored projection lands (S5).
         Ok(Vec::new())
     }
 
-    async fn hydrate(&self, _scope: &ReadScope, handle: &SectionHandle) -> Result<HydratedSpan, KnowledgeError> {
+    async fn hydrate(
+        &self,
+        _scope: &ReadScope,
+        handle: &SectionHandle,
+    ) -> Result<HydratedSpan, KnowledgeError> {
         let bytes = self
             .store
             .blob(&DocumentVersion {
@@ -629,7 +714,9 @@ impl ReadBinding for MemoryReadBinding {
             .find(|section| section.id == handle.section)
             .ok_or_else(|| KnowledgeError::NotFound(handle.section.clone()))?;
         let span = bytes.get(section.span.clone()).ok_or_else(|| {
-            KnowledgeError::ProviderFailed("compiled section span is outside the version bytes".to_owned())
+            KnowledgeError::ProviderFailed(
+                "compiled section span is outside the version bytes".to_owned(),
+            )
         })?;
         Ok(HydratedSpan {
             handle: handle.clone(),
@@ -637,12 +724,20 @@ impl ReadBinding for MemoryReadBinding {
         })
     }
 
-    async fn anchored(&self, _scope: &ReadScope, _handle: &SectionHandle) -> Result<Vec<AnchoredEntry>, KnowledgeError> {
+    async fn anchored(
+        &self,
+        _scope: &ReadScope,
+        _handle: &SectionHandle,
+    ) -> Result<Vec<AnchoredEntry>, KnowledgeError> {
         // shortcut: no anchor store exists in S1 (S5 owns the anchor inputs).
         Ok(Vec::new())
     }
 
-    async fn findings(&self, _scope: &ReadScope, _document: &DocumentRef) -> Result<Vec<Finding>, KnowledgeError> {
+    async fn findings(
+        &self,
+        _scope: &ReadScope,
+        _document: &DocumentRef,
+    ) -> Result<Vec<Finding>, KnowledgeError> {
         // shortcut: no drift engine exists in S1 (S5 owns drift evidence).
         Ok(Vec::new())
     }
@@ -672,7 +767,10 @@ mod tests {
                 let trimmed = line.trim_start();
                 let hashes = trimmed.len() - trimmed.trim_start_matches('#').len();
                 if hashes > 0 && trimmed[hashes..].starts_with(' ') {
-                    headings.push((offset + (line.len() - trimmed.len()), trimmed[hashes..].trim().to_owned()));
+                    headings.push((
+                        offset + (line.len() - trimmed.len()),
+                        trimmed[hashes..].trim().to_owned(),
+                    ));
                 }
                 offset += line.len();
             }
@@ -680,7 +778,9 @@ mod tests {
                 .iter()
                 .enumerate()
                 .map(|(index, (start, heading))| {
-                    let end = headings.get(index + 1).map_or(text.len(), |(next, _)| *next);
+                    let end = headings
+                        .get(index + 1)
+                        .map_or(text.len(), |(next, _)| *next);
                     Section {
                         id: heading.clone(),
                         heading: heading.clone(),
@@ -691,7 +791,10 @@ mod tests {
                 .collect();
             Ok(Compilation {
                 sections,
-                outline: headings.iter().map(|(_, heading)| heading.clone()).collect(),
+                outline: headings
+                    .iter()
+                    .map(|(_, heading)| heading.clone())
+                    .collect(),
                 digest: digest(&text),
                 violations: Vec::new(),
             })
@@ -759,7 +862,10 @@ mod tests {
         let attempt = store.begin_attempt().await.expect("attempt");
         let candidate = stage(&store, &attempt, &doc, None, "# Alpha\n").await;
         store.discard(&attempt).await.expect("discard");
-        assert_eq!(store.publish(&attempt, &candidate).await, Err(KnowledgeError::AttemptRevoked));
+        assert_eq!(
+            store.publish(&attempt, &candidate).await,
+            Err(KnowledgeError::AttemptRevoked)
+        );
         assert_eq!(store.head(&doc).await.expect("head"), None);
     }
 
@@ -778,19 +884,52 @@ mod tests {
             .attempts
             .insert(attempt.0.clone(), AttemptState::Revoked);
         assert!(store.lock().staging.contains_key(&candidate.staging.0));
-        assert_eq!(store.publish(&attempt, &candidate).await, Err(KnowledgeError::AttemptRevoked));
+        assert_eq!(
+            store.publish(&attempt, &candidate).await,
+            Err(KnowledgeError::AttemptRevoked)
+        );
+        // The batch path answers the same and writes nothing: no decision ref,
+        // and the seeded credential is untouched.
+        assert_eq!(
+            store
+                .publish_batch(
+                    "op-revoked",
+                    &attempt,
+                    std::slice::from_ref(&candidate),
+                    None,
+                    false
+                )
+                .await,
+            Err(KnowledgeError::AttemptRevoked)
+        );
+        assert!(store.lock().batches.is_empty());
+        assert!(store.lock().staging.contains_key(&candidate.staging.0));
+        assert_eq!(store.head(&doc).await.expect("head"), None);
     }
 
+    // Point 5: ownership, not mere presence. Both attempts stay live, so the
+    // staging credential exists when the foreign attempt is refused — removing
+    // the owner comparison would let the foreign attempt publish — and the
+    // rightful owner still publishes that same credential afterwards.
     #[tokio::test]
-    async fn publish_refuses_a_candidate_staged_by_another_attempt() {
+    async fn publish_refuses_a_foreign_attempt_and_keeps_the_rightful_one_working() {
         let store = MemoryDocumentStore::new();
         let doc = document("alpha");
-        let first = store.begin_attempt().await.expect("attempt");
-        let candidate = stage(&store, &first, &doc, None, "# Alpha\n").await;
-        store.discard(&first).await.expect("discard");
-        let second = store.begin_attempt().await.expect("attempt");
-        assert_eq!(store.publish(&second, &candidate).await, Err(KnowledgeError::StagingExpired));
+        let owner = store.begin_attempt().await.expect("attempt");
+        let candidate = stage(&store, &owner, &doc, None, "# Alpha\n").await;
+        let foreign = store.begin_attempt().await.expect("attempt");
+        assert_eq!(
+            store.publish(&foreign, &candidate).await,
+            Err(KnowledgeError::StagingExpired)
+        );
         assert_eq!(store.head(&doc).await.expect("head"), None);
+        assert_eq!(
+            store.publish(&owner, &candidate).await,
+            Ok(DocumentVersion {
+                document: doc.clone(),
+                version: 1
+            })
+        );
     }
 
     // AC6 recipe 3: the consumed credential is checked before the stale base.
@@ -807,7 +946,10 @@ mod tests {
                 version: 1
             })
         );
-        assert_eq!(store.publish(&attempt, &candidate).await, Err(KnowledgeError::StagingExpired));
+        assert_eq!(
+            store.publish(&attempt, &candidate).await,
+            Err(KnowledgeError::StagingExpired)
+        );
     }
 
     #[tokio::test]
@@ -828,7 +970,9 @@ mod tests {
             .await;
         assert_eq!(refused, Err(KnowledgeError::AttemptRevoked));
         assert_eq!(
-            store.discard(&AttemptCredential("attempt-never-issued".to_owned())).await,
+            store
+                .discard(&AttemptCredential("attempt-never-issued".to_owned()))
+                .await,
             Err(KnowledgeError::NotFound("attempt".to_owned()))
         );
     }
@@ -868,7 +1012,14 @@ mod tests {
                 PublishOutcome::Unpublished { document: second, reason: UnpublishedReason::HeadMoved },
             ] if first == &doc && second == &doc
         ));
-        assert_eq!(store.head(&doc).await.expect("head").map(|head| head.version), Some(1));
+        assert_eq!(
+            store
+                .head(&doc)
+                .await
+                .expect("head")
+                .map(|head| head.version),
+            Some(1)
+        );
         assert!(
             store.lock().staging.contains_key(&first.staging.0),
             "a published credential is retained until settlement"
@@ -907,7 +1058,9 @@ mod tests {
                 .await;
             assert_eq!(
                 refused,
-                Err(KnowledgeError::InvalidDocument("duplicate staging credential".to_owned())),
+                Err(KnowledgeError::InvalidDocument(
+                    "duplicate staging credential".to_owned()
+                )),
                 "require_atomic = {require_atomic}"
             );
             assert_eq!(store.head(&doc).await.expect("head"), None);
@@ -928,7 +1081,10 @@ mod tests {
         let doc = document("alpha");
         let attempt = store.begin_attempt().await.expect("attempt");
         let candidate = stage(&store, &attempt, &doc, None, "# Alpha\n").await;
-        let record = LineageRecord { operation_id: "op-1".to_owned(), bindings: Vec::new() };
+        let record = LineageRecord {
+            operation_id: "op-1".to_owned(),
+            bindings: Vec::new(),
+        };
         let refused = store
             .publish_batch(
                 "op-1",
@@ -940,7 +1096,9 @@ mod tests {
             .await;
         assert_eq!(
             refused,
-            Err(KnowledgeError::InvalidDocument("duplicate staging credential".to_owned())),
+            Err(KnowledgeError::InvalidDocument(
+                "duplicate staging credential".to_owned()
+            )),
             "the duplicate check wins over the lineage write"
         );
         assert_eq!(
@@ -961,7 +1119,13 @@ mod tests {
         let first = stage(&store, &attempt, &doc, None, "# Alpha\n").await;
         let second = stage(&store, &attempt, &doc, None, "# Alpha again\n").await;
         let refused = store
-            .publish_batch("op-1", &attempt, &[first.clone(), second.clone()], None, true)
+            .publish_batch(
+                "op-1",
+                &attempt,
+                &[first.clone(), second.clone()],
+                None,
+                true,
+            )
             .await;
         assert!(
             matches!(refused, Err(KnowledgeError::InvalidDocument(ref detail)) if detail.starts_with("duplicate target")),
@@ -988,7 +1152,10 @@ mod tests {
         let mut tampered = candidate.clone();
         tampered.version += 1;
         assert!(
-            matches!(store.publish(&attempt, &tampered).await, Err(KnowledgeError::InvalidDocument(_))),
+            matches!(
+                store.publish(&attempt, &tampered).await,
+                Err(KnowledgeError::InvalidDocument(_))
+            ),
             "a relabelled version must not move the fence"
         );
 
@@ -1014,7 +1181,13 @@ mod tests {
         tampered.version = 9;
         assert!(matches!(
             store
-                .publish_batch("op-1", &attempt, std::slice::from_ref(&tampered), None, true)
+                .publish_batch(
+                    "op-1",
+                    &attempt,
+                    std::slice::from_ref(&tampered),
+                    None,
+                    true
+                )
                 .await,
             Err(KnowledgeError::InvalidDocument(_))
         ));
@@ -1023,7 +1196,10 @@ mod tests {
         // No refusal consumed the genuine candidate.
         assert_eq!(
             store.publish(&attempt, &candidate).await,
-            Ok(DocumentVersion { document: doc.clone(), version: 1 })
+            Ok(DocumentVersion {
+                document: doc.clone(),
+                version: 1
+            })
         );
     }
 
@@ -1047,7 +1223,10 @@ mod tests {
             .await
             .expect("batch");
         assert!(outcome.is_committed());
-        assert!(store.lock().batches.contains_key("op-1"), "the decision ref is retained");
+        assert!(
+            store.lock().batches.contains_key("op-1"),
+            "the decision ref is retained"
+        );
 
         // A different, still-unpublished target passes every pre-decision check,
         // so the retained ref is what refuses the call.
@@ -1111,21 +1290,39 @@ mod tests {
         let attempt = store.begin_attempt().await.expect("attempt");
         let candidate = stage(&store, &attempt, &doc, None, "# Alpha\n").await;
         store
-            .publish_batch("op-1", &attempt, std::slice::from_ref(&candidate), None, true)
+            .publish_batch(
+                "op-1",
+                &attempt,
+                std::slice::from_ref(&candidate),
+                None,
+                true,
+            )
             .await
             .expect("batch");
 
         assert_eq!(
             store.discard(&attempt).await,
-            Err(KnowledgeError::InvalidDocument("attempt decided a batch".to_owned()))
+            Err(KnowledgeError::InvalidDocument(
+                "attempt decided a batch".to_owned()
+            ))
         );
-        assert!(store.lock().batches.contains_key("op-1"), "the decision ref survives");
+        assert!(
+            store.lock().batches.contains_key("op-1"),
+            "the decision ref survives"
+        );
         assert!(
             store.lock().staging.contains_key(&candidate.staging.0),
             "the credential survives"
         );
         // The refused discard wrote no revocation marker.
-        assert_eq!(store.head(&doc).await.expect("head").map(|head| head.version), Some(1));
+        assert_eq!(
+            store
+                .head(&doc)
+                .await
+                .expect("head")
+                .map(|head| head.version),
+            Some(1)
+        );
         assert_eq!(
             store
                 .stage(StageRequest {
@@ -1160,10 +1357,15 @@ mod tests {
         // A genuinely new record is where the failure belongs.
         assert_eq!(
             store.write_lineage(&record("op-2", "Gamma")).await,
-            Err(KnowledgeError::ProviderFailed("lineage write refused".to_owned()))
+            Err(KnowledgeError::ProviderFailed(
+                "lineage write refused".to_owned()
+            ))
         );
         assert_eq!(store.lineage("op-2").await.expect("lineage"), None);
-        assert_eq!(store.lineage("op-1").await.expect("lineage"), Some(original));
+        assert_eq!(
+            store.lineage("op-1").await.expect("lineage"),
+            Some(original)
+        );
     }
 
     // AC7: the record outlives the staging set being released.
@@ -1171,20 +1373,21 @@ mod tests {
     async fn lineage_survives_the_staging_set_being_discarded() {
         let store = MemoryDocumentStore::new();
         let attempt = store.begin_attempt().await.expect("attempt");
+        let staged = document("alpha");
+        // The record names the document that is actually staged, so a provider
+        // that dropped lineage keyed by a discarded document would differ.
         let record = record("op-1", "Alpha");
         store.write_lineage(&record).await.expect("write");
-        store
-            .stage(StageRequest {
-                document: &document("alpha"),
-                path: "docs/alpha.md",
-                bytes: b"# Alpha\n",
-                expected_base: None,
-                attempt: &attempt,
-            })
-            .await
-            .expect("stage");
+        let candidate = stage(&store, &attempt, &staged, None, "# Alpha\n").await;
         store.discard(&attempt).await.expect("discard");
         assert_eq!(store.lineage("op-1").await, Ok(Some(record)));
+        // Staging removal is asserted on the registry: `AttemptRevoked` alone
+        // cannot tell a retained credential from a deleted one, because the
+        // revoked marker wins whether or not the staging set is still there.
+        assert!(
+            !store.lock().staging.contains_key(&candidate.staging.0),
+            "discard removes the staging set, not only writing the marker"
+        );
     }
 
     #[tokio::test]
@@ -1197,6 +1400,47 @@ mod tests {
             Err(KnowledgeError::AlreadyExists("op-1".to_owned()))
         );
         assert_eq!(store.lineage("op-1").await, Ok(Some(first)));
+    }
+
+    // C3: an operation id that already decided a batch is refused before the
+    // lineage write, so a replay cannot persist a record the decision never
+    // used. Writing lineage first left the refused replay's record behind and
+    // `lineage(id)` then named bytes no batch ever published.
+    #[tokio::test]
+    async fn a_replay_of_a_decided_operation_writes_no_lineage() {
+        let store = MemoryDocumentStore::new();
+        let alpha = document("alpha");
+        let beta = document("beta");
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let a = stage(&store, &attempt, &alpha, None, "# Alpha\n").await;
+        let b = stage(&store, &attempt, &beta, None, "# Beta\n").await;
+        // The decision is created without a lineage record.
+        store
+            .publish_batch("op-1", &attempt, std::slice::from_ref(&a), None, false)
+            .await
+            .expect("decide");
+        assert_eq!(store.lineage("op-1").await.expect("lineage"), None);
+
+        // The replay names a still-current target and a fresh record.
+        let fresh = record("op-1", "Alpha");
+        assert_eq!(
+            store
+                .publish_batch(
+                    "op-1",
+                    &attempt,
+                    std::slice::from_ref(&b),
+                    Some(&fresh),
+                    false
+                )
+                .await,
+            Err(KnowledgeError::AlreadyExists("op-1".to_owned()))
+        );
+        assert_eq!(
+            store.lineage("op-1").await.expect("lineage"),
+            None,
+            "a refused replay persists no lineage record"
+        );
+        assert_eq!(store.head(&beta).await.expect("head"), None);
     }
 
     // AC13: the lineage write precedes the batch decision ref, and the same
@@ -1214,9 +1458,17 @@ mod tests {
         store.fail_next_lineage_write();
         assert_eq!(
             store
-                .publish_batch("op-1", &attempt, &[a.clone(), b.clone()], Some(&record), false)
+                .publish_batch(
+                    "op-1",
+                    &attempt,
+                    &[a.clone(), b.clone()],
+                    Some(&record),
+                    false
+                )
                 .await,
-            Err(KnowledgeError::ProviderFailed("lineage write refused".to_owned()))
+            Err(KnowledgeError::ProviderFailed(
+                "lineage write refused".to_owned()
+            ))
         );
         assert_eq!(store.lineage("op-1").await.expect("lineage"), None);
         assert_eq!(store.head(&alpha).await.expect("head"), None);
@@ -1230,6 +1482,151 @@ mod tests {
             .expect("retry");
         assert!(outcome.is_committed());
         assert_eq!(store.lineage("op-1").await.expect("lineage"), Some(record));
+    }
+
+    // C1: the chain key is the structured address. `("a/b", "c")` and
+    // `("a", "b/c")` join to the same string, so a joined key would let the
+    // second document see the first's head: the create answers `AlreadyExists`,
+    // the blob returns the first's bytes, and neither can be updated alone.
+    #[tokio::test]
+    async fn distinct_addresses_share_no_version_chain() {
+        let store = MemoryDocumentStore::new();
+        let left = DocumentRef {
+            collection: "a/b".to_owned(),
+            entry_id: "c".to_owned(),
+        };
+        let right = DocumentRef {
+            collection: "a".to_owned(),
+            entry_id: "b/c".to_owned(),
+        };
+        assert_ne!(left, right);
+        assert_eq!(
+            document_label(&left),
+            document_label(&right),
+            "the spelling collides"
+        );
+
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let left_v1 = stage(&store, &attempt, &left, None, "# Left\n").await;
+        let right_v1 = stage(&store, &attempt, &right, None, "# Right\n").await;
+        // Both create: a shared chain would refuse the second as `AlreadyExists`.
+        assert_eq!(left_v1.version, 1);
+        assert_eq!(right_v1.version, 1);
+        store
+            .publish(&attempt, &left_v1)
+            .await
+            .expect("publish left");
+        store
+            .publish(&attempt, &right_v1)
+            .await
+            .expect("publish right");
+
+        assert_eq!(
+            store
+                .blob(&DocumentVersion {
+                    document: left.clone(),
+                    version: 1
+                })
+                .await,
+            Ok(b"# Left\n".to_vec())
+        );
+        assert_eq!(
+            store
+                .blob(&DocumentVersion {
+                    document: right.clone(),
+                    version: 1
+                })
+                .await,
+            Ok(b"# Right\n".to_vec())
+        );
+
+        let left_v2 = stage(&store, &attempt, &left, Some(1), "# Left\n\nmore\n").await;
+        store
+            .publish(&attempt, &left_v2)
+            .await
+            .expect("update left");
+        assert_eq!(
+            store
+                .head(&left)
+                .await
+                .expect("head")
+                .map(|head| head.version),
+            Some(2)
+        );
+        assert_eq!(
+            store
+                .head(&right)
+                .await
+                .expect("head")
+                .map(|head| head.version),
+            Some(1)
+        );
+        assert_eq!(store.changes(&left).await.expect("left changes").len(), 2);
+        assert_eq!(store.changes(&right).await.expect("right changes").len(), 1);
+    }
+
+    // C4: `None` is the only create fence. Comparing `Some(0)` against the
+    // absent-head zero sentinel would create a document from an update fence.
+    #[tokio::test]
+    async fn some_zero_does_not_create_and_a_tombstone_fence_is_an_ordinary_base() {
+        let store = MemoryDocumentStore::new();
+        let doc = document("alpha");
+        let attempt = store.begin_attempt().await.expect("attempt");
+        assert_eq!(
+            store
+                .stage(StageRequest {
+                    document: &doc,
+                    path: "docs/alpha.md",
+                    bytes: b"# Alpha\n",
+                    expected_base: Some(0),
+                    attempt: &attempt,
+                })
+                .await,
+            Err(KnowledgeError::StaleBase {
+                document: "mind:test/alpha".to_owned(),
+                expected: 0,
+                current: 0,
+            })
+        );
+        assert_eq!(store.head(&doc).await.expect("head"), None);
+
+        // A tombstone changes only the create fence: `None` refuses reuse, while
+        // the tombstone's own version is a normal base for the next write.
+        let created = stage(&store, &attempt, &doc, None, "# Alpha\n").await;
+        store.publish(&attempt, &created).await.expect("publish");
+        let tombstone = stage(&store, &attempt, &doc, Some(1), "").await;
+        store
+            .publish(&attempt, &tombstone)
+            .await
+            .expect("tombstone");
+        assert_eq!(
+            store
+                .stage(StageRequest {
+                    document: &doc,
+                    path: "docs/alpha.md",
+                    bytes: b"# Alpha\n\nrevived\n",
+                    expected_base: None,
+                    attempt: &attempt,
+                })
+                .await,
+            Err(KnowledgeError::AlreadyExists("alpha".to_owned()))
+        );
+        let revived = stage(&store, &attempt, &doc, Some(2), "# Alpha\n\nrevived\n").await;
+        assert_eq!(
+            store.publish(&attempt, &revived).await,
+            Ok(DocumentVersion {
+                document: doc.clone(),
+                version: 3
+            })
+        );
+        assert_eq!(
+            store.head(&doc).await.expect("head"),
+            Some(DocumentHead {
+                document: doc.clone(),
+                version: 3,
+                deleted: false
+            })
+        );
     }
 
     #[tokio::test]
@@ -1248,7 +1645,10 @@ mod tests {
                 attempt: &attempt,
             })
             .await;
-        assert_eq!(refused, Err(KnowledgeError::AlreadyExists("alpha".to_owned())));
+        assert_eq!(
+            refused,
+            Err(KnowledgeError::AlreadyExists("alpha".to_owned()))
+        );
     }
 
     #[tokio::test]
@@ -1258,11 +1658,24 @@ mod tests {
         let attempt = store.begin_attempt().await.expect("attempt");
         let first = stage(&store, &attempt, &doc, None, "# Alpha\n\none\n").await;
         store.publish(&attempt, &first).await.expect("publish");
-        let second = stage(&store, &attempt, &doc, Some(1), "# Alpha\n\n## Beta\n\ntwo\n").await;
+        let second = stage(
+            &store,
+            &attempt,
+            &doc,
+            Some(1),
+            "# Alpha\n\n## Beta\n\ntwo\n",
+        )
+        .await;
         store.publish(&attempt, &second).await.expect("publish");
 
         let changes = store.changes(&doc).await.expect("changes");
-        assert_eq!(changes.iter().map(|entry| entry.version).collect::<Vec<_>>(), vec![1, 2]);
+        assert_eq!(
+            changes
+                .iter()
+                .map(|entry| entry.version)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
 
         let from = DocumentVersion {
             document: doc.clone(),
@@ -1370,7 +1783,10 @@ mod tests {
     // Point 6: an unclosed fence runs to EOF, so nothing after it is a heading.
     #[test]
     fn an_unclosed_fence_runs_to_the_end_of_the_file() {
-        assert_eq!(heading_ids(b"# One\n~~~\n# hidden\n# also hidden\n"), vec!["One".to_owned()]);
+        assert_eq!(
+            heading_ids(b"# One\n~~~\n# hidden\n# also hidden\n"),
+            vec!["One".to_owned()]
+        );
     }
 
     #[tokio::test]
@@ -1381,7 +1797,10 @@ mod tests {
         let created = stage(&store, &attempt, &doc, None, "# Alpha\n").await;
         store.publish(&attempt, &created).await.expect("publish");
         let tombstone = stage(&store, &attempt, &doc, Some(1), "").await;
-        store.publish(&attempt, &tombstone).await.expect("tombstone");
+        store
+            .publish(&attempt, &tombstone)
+            .await
+            .expect("tombstone");
         assert_eq!(
             store.head(&doc).await.expect("head"),
             Some(DocumentHead {
@@ -1417,7 +1836,10 @@ mod tests {
 
         let second = stage(&store, &attempt, &doc, Some(1), "# Alpha\n\ntwo\n").await;
         store.publish(&attempt, &second).await.expect("publish");
-        assert_eq!(binding.revalidate(&view).await, Err(KnowledgeError::ViewStale));
+        assert_eq!(
+            binding.revalidate(&view).await,
+            Err(KnowledgeError::ViewStale)
+        );
 
         let fresh = binding.ensure_view(&scope(), &doc).await.expect("view");
         assert_eq!(binding.revalidate(&fresh).await, Ok(()));
@@ -1469,7 +1891,10 @@ mod tests {
         let created = stage(&store, &attempt, &doc, None, "# Alpha\n").await;
         store.publish(&attempt, &created).await.expect("publish");
         let tombstone = stage(&store, &attempt, &doc, Some(1), "").await;
-        store.publish(&attempt, &tombstone).await.expect("tombstone");
+        store
+            .publish(&attempt, &tombstone)
+            .await
+            .expect("tombstone");
         assert_eq!(
             binding.ensure_view(&scope(), &doc).await,
             Err(KnowledgeError::NotFound("mind:test/alpha".to_owned()))

@@ -22,9 +22,10 @@ use async_trait::async_trait;
 
 use mindcore_spi::knowledge::{MemoryDocumentStore, MemoryReadBinding, ReadOnlyDocumentStore};
 use mindcore_spi::{
-    AttemptCredential, BatchOutcome, ChangeEntry, Compilation, Compiler, DocumentDiff, DocumentHead,
-    DocumentRef, DocumentStore, DocumentVersion, KnowledgeError, LineageBinding, LineageRecord,
-    ReadBinding, ReadScope, Section, StageRequest, StagedCandidate, StoreCapabilities,
+    AttemptCredential, BatchCredential, BatchOutcome, ChangeEntry, Compilation, Compiler,
+    DocumentDiff, DocumentHead, DocumentRef, DocumentStore, DocumentVersion, KnowledgeError,
+    LineageBinding, LineageRecord, PublishOutcome, ReadBinding, ReadScope, Section, StageRequest,
+    StagedCandidate, StoreCapabilities,
 };
 
 /// The capability name every write method of a non-publishing provider refuses with.
@@ -34,12 +35,19 @@ const CAPABILITY_ATOMIC: &str = "knowledge.publish.atomic";
 const COLLECTION: &str = "mind:contract";
 const MIND: &str = "spc_contract";
 
-/// Version one of the read fixture: one section.
+/// Version one of the read fixture: one section, whose span is the whole blob.
 const V1: &[u8] = b"# Alpha\n\none\n";
-/// Version two: the head moved and one section was added.
+/// Version two: two sections, so the second span is not the whole blob.
 const V2: &[u8] = b"# Alpha\n\none\n\n## Beta\n\ntwo\n";
+/// Version three: the head. `Beta` is removed, `Gamma` added, and a fenced
+/// `# Decoy` proves the heading rule skips fenced code.
+const V3: &[u8] = b"# Alpha\n\none\n\n## Gamma\n\nthree\n\n```\n# Decoy\n```\n";
+/// The seeded head version: [`V3`] is the third and last fixture version.
+const SEEDED_HEAD: u64 = 3;
 /// The byte offset of `## Beta` inside [`V2`].
 const V2_BETA_OFFSET: usize = 14;
+/// The `Beta` section of [`V2`]: the non-first span a pinned handle must name.
+const V2_BETA: &[u8] = b"## Beta\n\ntwo\n";
 
 fn refusal() -> KnowledgeError {
     KnowledgeError::CapabilityUnavailable(CAPABILITY_PUBLISH)
@@ -64,7 +72,9 @@ fn scope() -> ReadScope {
     }
 }
 
-fn key(document: &DocumentRef) -> String {
+/// The diagnostic spelling of an address. Never a key: two distinct addresses
+/// can print alike (`a/b`+`c` and `a`+`b/c`).
+fn label(document: &DocumentRef) -> String {
     format!("{}/{}", document.collection, document.entry_id)
 }
 
@@ -75,11 +85,25 @@ fn version(document: &DocumentRef, number: u64) -> DocumentVersion {
     }
 }
 
+/// The operation id the read fixture's lineage record is seeded under.
+const SEEDED_OPERATION: &str = "op-seed";
+
+/// The lineage record every read group asserts through `lineage`.
+fn seeded_record() -> LineageRecord {
+    record(SEEDED_OPERATION)
+}
+
 fn record(operation_id: &str) -> LineageRecord {
+    binding_record(operation_id, &document())
+}
+
+/// A record whose single binding names `document`, so a fixture that stages a
+/// different document can be described by the record it writes.
+fn binding_record(operation_id: &str, document: &DocumentRef) -> LineageRecord {
     LineageRecord {
         operation_id: operation_id.to_owned(),
         bindings: vec![LineageBinding {
-            document: document(),
+            document: document.clone(),
             from_section: "Alpha".to_owned(),
             to_section: "Beta".to_owned(),
         }],
@@ -94,11 +118,31 @@ async fn stage(
     base: Option<u64>,
     bytes: &[u8],
 ) -> StagedCandidate {
-    let path = format!("docs/{}.md", document.entry_id);
+    stage_at(
+        store,
+        attempt,
+        document,
+        &format!("docs/{}.md", document.entry_id),
+        base,
+        bytes,
+    )
+    .await
+}
+
+/// Stage with a caller-chosen canonical path. The identity is the address, not
+/// the path, so two documents may share one path and one document may use any.
+async fn stage_at(
+    store: &dyn DocumentStore,
+    attempt: &AttemptCredential,
+    document: &DocumentRef,
+    path: &str,
+    base: Option<u64>,
+    bytes: &[u8],
+) -> StagedCandidate {
     store
         .stage(StageRequest {
             document,
-            path: &path,
+            path,
             bytes,
             expected_base: base,
             attempt,
@@ -107,41 +151,123 @@ async fn stage(
         .expect("stage")
 }
 
-/// Seed the read fixture: two versions of [`document`].
+/// Seed the read fixture: three versions of [`document`], plus one lineage
+/// record the read group asserts without writing.
 ///
 /// Seeding is a call-site duty, not the read group's, so that group never
 /// writes and a read-only provider runs it unchanged.
 async fn seed_versions(store: &dyn DocumentStore) {
     let document = document();
     let attempt = store.begin_attempt().await.expect("attempt");
-    for (base, bytes) in [(None, V1), (Some(1), V2)] {
+    for (base, bytes) in [(None, V1), (Some(1), V2), (Some(2), V3)] {
         let candidate = stage(store, &attempt, &document, base, bytes).await;
         store.publish(&attempt, &candidate).await.expect("publish");
     }
+    store
+        .write_lineage(&seeded_record())
+        .await
+        .expect("seed lineage");
     store.discard(&attempt).await.expect("discard");
 }
 
 /// ATX heading lines of `bytes` as `(byte offset, heading text)` pairs.
 ///
-/// shortcut: the suite's fixtures carry no fenced code, so this helper tracks no
-/// fences; the full rule lives with the providers that own it.
+/// Fenced code is skipped and only levels 1–6 count, so the suite and the
+/// external witness agree with the providers' documented diff rule: a fenced
+/// `# decoy` is not a section and neither is `####### level-seven`.
 fn headings(bytes: &[u8]) -> Vec<(usize, String)> {
     let text = String::from_utf8_lossy(bytes).into_owned();
     let mut found = Vec::new();
+    let mut fence: Option<(char, usize)> = None;
     let mut offset = 0;
     for line in text.split_inclusive('\n') {
         let trimmed = line.trim_start();
+        let indent = line.len() - trimmed.len();
+        if let Some((open, open_len)) = fence {
+            let run = trimmed.chars().take_while(|c| *c == open).count();
+            if run >= open_len && trimmed[run..].trim().is_empty() {
+                fence = None;
+            }
+            offset += line.len();
+            continue;
+        }
+        let marker = trimmed.chars().next().filter(|c| *c == '`' || *c == '~');
+        let run = trimmed.chars().take_while(|c| Some(*c) == marker).count();
+        if let Some(open) = marker.filter(|_| run >= 3) {
+            fence = Some((open, run));
+            offset += line.len();
+            continue;
+        }
         let level = trimmed.len() - trimmed.trim_start_matches('#').len();
-        let separated = matches!(trimmed.as_bytes().get(level), None | Some(b' ' | b'\t' | b'\n'));
+        let separated = matches!(
+            trimmed.as_bytes().get(level),
+            None | Some(b' ' | b'\t' | b'\n')
+        );
         if (1..=6).contains(&level) && separated {
-            found.push((
-                offset + (line.len() - trimmed.len()),
-                trimmed[level..].trim().to_owned(),
-            ));
+            found.push((offset + indent, trimmed[level..].trim().to_owned()));
         }
         offset += line.len();
     }
     found
+}
+
+/// Assert one batch published exactly the expected candidates, in input order,
+/// and that every named head and blob is readable afterwards.
+///
+/// A provider that keeps the decision, stores lineage and returns `Ok` with no
+/// outcomes, or that publishes a subset, fails here: `is_committed()` alone
+/// cannot tell those apart.
+async fn assert_published(
+    store: &dyn DocumentStore,
+    outcome: &BatchOutcome,
+    expected: &[(&StagedCandidate, &[u8])],
+) {
+    let wanted: Vec<PublishOutcome> = expected
+        .iter()
+        .map(|(candidate, _)| PublishOutcome::Published {
+            document: candidate.document.clone(),
+            version: candidate.version,
+            commit: candidate.commit.clone(),
+        })
+        .collect();
+    assert_eq!(
+        outcome.outcomes, wanted,
+        "one exact outcome per candidate, in input order"
+    );
+    assert!(outcome.is_committed(), "every candidate is published");
+    for (candidate, bytes) in expected {
+        assert_eq!(
+            store.head(&candidate.document).await.expect("head"),
+            Some(DocumentHead {
+                document: candidate.document.clone(),
+                version: candidate.version,
+                deleted: bytes.is_empty(),
+            }),
+            "head of {}",
+            label(&candidate.document)
+        );
+        assert_eq!(
+            store
+                .blob(&version(&candidate.document, candidate.version))
+                .await
+                .expect("blob"),
+            bytes.to_vec(),
+            "blob of {}@{}",
+            label(&candidate.document),
+            candidate.version
+        );
+    }
+}
+
+/// A batch that names no target is not a commit: `publish_batch` answers one
+/// outcome per candidate, so success cannot be published-nothing.
+#[test]
+fn an_empty_outcome_list_is_not_a_commit() {
+    let outcome = BatchOutcome {
+        batch: BatchCredential("batch-empty".to_owned()),
+        outcomes: Vec::new(),
+    };
+    assert!(!outcome.is_committed());
 }
 
 fn digest(text: &str) -> String {
@@ -357,7 +483,10 @@ fn line_compiler_splits_atx_headings_into_half_open_spans() {
             ("Beta", V2_BETA_OFFSET..V2.len())
         ]
     );
-    assert_eq!(compilation.outline, vec!["Alpha".to_owned(), "Beta".to_owned()]);
+    assert_eq!(
+        compilation.outline,
+        vec!["Alpha".to_owned(), "Beta".to_owned()]
+    );
 
     let single = LineCompiler.compile(V1).expect("compile");
     assert_eq!(single.sections.len(), 1);
