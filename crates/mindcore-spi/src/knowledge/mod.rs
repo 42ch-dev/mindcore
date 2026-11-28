@@ -150,7 +150,9 @@ pub enum PublishOutcome {
         version: u64,
         commit: CommitRef,
     },
-    /// Did not publish; retryable on its own unless the reason is `NotFound`.
+    /// Did not publish. `RefBusy` is retryable with the same credential; `HeadMoved`
+    /// and `NotFound` require re-staging, because the staged parent can never
+    /// become current again.
     Unpublished {
         document: DocumentRef,
         reason: UnpublishedReason,
@@ -265,7 +267,8 @@ pub struct SearchHit {
     pub score: f64,
 }
 
-/// The caller's admitted scope. Carried on every read.
+/// The caller's routing scope. Carried by the reads that take it; it is not a
+/// proof of admission in S1 — see [`ReadBinding`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReadScope {
     pub mind: String,
@@ -350,8 +353,11 @@ pub trait DocumentStore: Send + Sync {
     async fn lineage(&self, operation_id: &str) -> Result<Option<LineageRecord>, KnowledgeError>;
 
     /// Persist a lineage record. `publish_batch` requires this to have succeeded
-    /// before the batch decision ref exists. Idempotent for an identical record;
-    /// a different record under the same operation id answers `AlreadyExists`.
+    /// before the batch decision ref exists. A decided operation id answers
+    /// `AlreadyExists` and persists nothing — the guard precedes replay, so a
+    /// record can never be attached to a decision that did not use it. For an
+    /// undecided id, an identical record is idempotent and a different one
+    /// answers `AlreadyExists`.
     async fn write_lineage(&self, record: &LineageRecord) -> Result<(), KnowledgeError>;
 
     /// Changes for one document, oldest first.
@@ -387,11 +393,12 @@ pub trait Compiler: Send + Sync {
 // and a caller that needs another grammar version routes to the provider that
 // holds that implementation. S1 ships no product `Compiler` (S2 does).
 
-/// The read binding. Every read carries a [`ReadScope`], and the binding is
-/// trusted-only in S1: it does not verify admission. `ReadScope` is a routing
-/// input, not a proof of authorization; the S6 serve path admits every read
-/// before the binding sees it, and a provider assembled without that boundary
-/// must enforce the scope itself.
+/// The read binding. `ensure_view`, `search`, `hydrate`, `anchored` and `findings`
+/// take a [`ReadScope`]; `revalidate` does not. The binding is trusted-only in
+/// S1: it does not verify admission. `ReadScope` is a routing input, not a proof
+/// of authorization — the S6 serve path admits every read before the binding
+/// sees it, and a provider assembled without that boundary must enforce the
+/// scope itself.
 #[async_trait]
 pub trait ReadBinding: Send + Sync {
     /// Ensure a document is projected, then return a current view pinned to its

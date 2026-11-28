@@ -398,15 +398,18 @@ pub(super) async fn writable_publication_group(store: &dyn DocumentStore) {
 
     // AC7: a lineage record outlives the staging set it described.
     let lineage_attempt = store.begin_attempt().await.expect("attempt");
+    let lineaged_doc = doc("lineage");
     let lineaged = stage(
         store,
         &lineage_attempt,
-        &doc("lineage"),
+        &lineaged_doc,
         None,
         b"# Lineage\n",
     )
     .await;
-    let lineage_record = record("op-lineage");
+    // The record names the document the attempt actually staged, so a provider
+    // that deleted lineage only for discarded documents would be caught.
+    let lineage_record = binding_record("op-lineage", &lineaged_doc);
     store
         .write_lineage(&lineage_record)
         .await
@@ -425,6 +428,35 @@ pub(super) async fn writable_publication_group(store: &dyn DocumentStore) {
         store.publish(&lineage_attempt, &lineaged).await,
         Err(KnowledgeError::AttemptRevoked)
     ); // AC7
+
+    // A decided operation id may not acquire a lineage record afterwards. This
+    // is the shared probe, so every provider (the external witness included)
+    // must answer the same way; the reference unit test is not the only guard.
+    let decided_doc = doc("decided-lineage");
+    let decided_attempt = store.begin_attempt().await.expect("attempt");
+    let decided_candidate = stage(store, &decided_attempt, &decided_doc, None, b"# D\n").await;
+    store
+        .publish_batch(
+            "op-decided-lineage",
+            &decided_attempt,
+            std::slice::from_ref(&decided_candidate),
+            None,
+            false,
+        )
+        .await
+        .expect("decide without lineage");
+    assert_eq!(store.lineage("op-decided-lineage").await.expect("lineage"), None);
+    let late = binding_record("op-decided-lineage", &decided_doc);
+    assert_eq!(
+        store.write_lineage(&late).await,
+        Err(KnowledgeError::AlreadyExists("op-decided-lineage".to_owned())),
+        "a decided operation id may not acquire a lineage record"
+    );
+    assert_eq!(
+        store.lineage("op-decided-lineage").await.expect("lineage"),
+        None,
+        "the refused direct write persists nothing"
+    ); // AC13
 
     // AC13: the lineage write precedes the batch decision ref.
     let pre_a = doc("pre-a");
