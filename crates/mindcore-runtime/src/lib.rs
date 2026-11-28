@@ -269,21 +269,9 @@ impl MindcoreServe {
             Arc::new(MindKnowledgePort::new(self.store.pool(), routed));
         let pool = self.store.pool();
         let admission: ScopedKnowledgeAdmission = Arc::new(move |peer_id, selector| {
-            let (principal, scope_id) = match admit_peer(&pool, &principals, peer_id, selector) {
+            let (principal, mut scope) = match admit_peer(&pool, &principals, peer_id, selector) {
                 SpokeResult::Ok(admitted) => admitted,
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-            };
-            let mut scope = Scope {
-                cognition: None,
-                entry_ids: None,
-                entry_types: None,
-                extensions: None,
-                fork_id: None,
-                scope_id,
-                source_id: None,
-                timeline_event_ids: None,
-                timeline_scale: None,
-                viewpoint: None,
             };
             bind_caller(&mut scope, &principal.principal_id);
             match validate_admission_scope(&scope) {
@@ -310,26 +298,12 @@ impl MindcoreServe {
             Arc::new(MindHistoryPort::new(pool.clone(), routed));
         let admission_pool = pool.clone();
         let admission: ScopedHistoryAdmission = Arc::new(move |peer_id, selector| {
-            let (principal, scope_id) =
+            let (principal, scope) =
                 match admit_peer(&admission_pool, &principals, peer_id, selector) {
                     SpokeResult::Ok(admitted) => admitted,
                     SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
                 };
-            SpokeResult::Ok((
-                principal,
-                Scope {
-                    cognition: None,
-                    entry_ids: None,
-                    entry_types: None,
-                    extensions: None,
-                    fork_id: None,
-                    scope_id,
-                    source_id: None,
-                    timeline_event_ids: None,
-                    timeline_scale: None,
-                    viewpoint: None,
-                },
-            ))
+            SpokeResult::Ok((principal, scope))
         });
         let peer_only: HistoryAdmission = Arc::new(no_peer_only_admission);
         Arc::new(
@@ -363,30 +337,17 @@ impl MindcoreServe {
             Arc::new(crate::adoption::AdoptionService::new(pool.clone(), route));
         let admission_pool = pool.clone();
         let admission: ScopedAdoptionAdmission = Arc::new(move |peer_id, selector| {
-            let (principal, scope_id) =
+            let (principal, scope) =
                 match admit_peer(&admission_pool, &principals, peer_id, selector) {
                     SpokeResult::Ok(admitted) => admitted,
                     SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
                 };
-            let granted = admit_adoption_grant(&admission_pool, &principal.principal_id, &scope_id);
+            let granted =
+                admit_adoption_grant(&admission_pool, &principal.principal_id, &scope.scope_id);
             if let SpokeResult::Reject(reject) = granted {
                 return SpokeResult::Reject(reject);
             }
-            SpokeResult::Ok((
-                principal,
-                Scope {
-                    cognition: None,
-                    entry_ids: None,
-                    entry_types: None,
-                    extensions: None,
-                    fork_id: None,
-                    scope_id,
-                    source_id: None,
-                    timeline_event_ids: None,
-                    timeline_scale: None,
-                    viewpoint: None,
-                },
-            ))
+            SpokeResult::Ok((principal, scope))
         });
         let peer_only: AdoptionAdmission = Arc::new(no_peer_only_admission);
         Arc::new(AdoptionPortService::new(port, peer_only).with_scoped_admission(admission))
@@ -463,19 +424,20 @@ fn invalid_input(message: impl Into<String>) -> SpokeResult<()> {
     })
 }
 
-/// Steps one to three of the served-face admission, shared by the knowledge and history callbacks:
-/// the host's own peer mapping, then the Mind the request's selector names through
-/// [`admitted_mind`]. Answers the principal and the admitted `scope_id`.
+/// Steps one to three of the served-face admission, shared by the knowledge, history and adoption
+/// callbacks: the host's own peer mapping, then the Mind the request's selector names through
+/// [`admitted_mind`]. Answers the principal and the admitted base scope (`base_scope`).
 ///
-/// The caller binding, the scope's shape and its validation belong to the face that installs it:
-/// the knowledge face binds the caller, the history face must not, because Connect compares a
-/// request scope with the admitted one byte for byte.
+/// The caller binding and its validation belong to the face that installs it: the knowledge face
+/// binds the caller, while history and adoption return the scope unbound — history because Connect
+/// compares a request scope with the admitted one byte for byte, adoption because its destination
+/// check compares the admitted scope with the request's destination.
 fn admit_peer(
     pool: &SqlitePool,
     principals: &MemoryAdmission,
     peer_id: &str,
     selector: Option<&str>,
-) -> SpokeResult<(Principal, String)> {
+) -> SpokeResult<(Principal, Scope)> {
     let principal = match principals(peer_id) {
         SpokeResult::Ok(principal) => principal,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -484,9 +446,27 @@ fn admit_peer(
     let admitted =
         Handle::current().block_on(admitted_mind(pool, &principal.principal_id, scope_id));
     match admitted {
-        Ok(_) => SpokeResult::Ok((principal, scope_id.to_string())),
+        Ok(_) => SpokeResult::Ok((principal, base_scope(scope_id.to_string()))),
         Err(reject) if is_mind_admission_refusal(&reject) => SpokeResult::Reject(reject),
         Err(reject) => fault_out_of_admission(&reject),
+    }
+}
+
+/// The admitted scope every served face returns: the Mind the selector names and no other
+/// member. A face adds only its own step — the knowledge face binds the caller, and history and
+/// adoption return it as it is.
+fn base_scope(scope_id: String) -> Scope {
+    Scope {
+        cognition: None,
+        entry_ids: None,
+        entry_types: None,
+        extensions: None,
+        fork_id: None,
+        scope_id,
+        source_id: None,
+        timeline_event_ids: None,
+        timeline_scale: None,
+        viewpoint: None,
     }
 }
 
