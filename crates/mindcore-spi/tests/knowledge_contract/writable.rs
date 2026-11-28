@@ -103,6 +103,31 @@ pub(super) async fn writable_publication_group(store: &dyn DocumentStore) {
     assert_eq!(store.changes(&left).await.expect("left changes").len(), 2);
     assert_eq!(store.changes(&right).await.expect("right changes").len(), 2);
 
+    // The strict duplicate-target set must also key by structured identity:
+    // a joined key would see `("a","b/c")` and `("a/b","c")` as one target and
+    // refuse a batch that names two genuinely distinct documents. Only a
+    // provider that advertises atomicity can answer this at all.
+    if store.capabilities().atomic_multi_publish {
+        let left_again = stage(store, &attempt, &left, Some(2), b"# Left\n\nmore\n\nx\n").await;
+        let right_again = stage(store, &attempt, &right, Some(2), b"# Right\n\nmore\n\nx\n").await;
+        let strict = store
+            .publish_batch(
+                "op-identity-strict",
+                &attempt,
+                &[left_again.clone(), right_again.clone()],
+                None,
+                true,
+            )
+            .await
+            .expect("two distinct addresses are not a duplicate target under strict atomicity");
+        assert_published(
+            store,
+            &strict,
+            &[(&left_again, b"# Left\n\nmore\n\nx\n"), (&right_again, b"# Right\n\nmore\n\nx\n")],
+        )
+        .await;
+    }
+
     // A zero-byte candidate is the tombstone version.
     let stone = doc("stone");
     let stone_v1 = stage(store, &attempt, &stone, None, b"# Stone\n").await;
