@@ -919,6 +919,38 @@ mod tests {
         }
     }
 
+    // The refusal table puts the duplicate-credential check (6) before the
+    // lineage write (9): a repeated credential must not consume a lineage
+    // record for a batch that cannot be decided.
+    #[tokio::test]
+    async fn a_repeated_credential_is_refused_before_the_lineage_record_is_written() {
+        let store = MemoryDocumentStore::new();
+        let doc = document("alpha");
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let candidate = stage(&store, &attempt, &doc, None, "# Alpha\n").await;
+        let record = LineageRecord { operation_id: "op-1".to_owned(), bindings: Vec::new() };
+        let refused = store
+            .publish_batch(
+                "op-1",
+                &attempt,
+                &[candidate.clone(), candidate.clone()],
+                Some(&record),
+                false,
+            )
+            .await;
+        assert_eq!(
+            refused,
+            Err(KnowledgeError::InvalidDocument("duplicate staging credential".to_owned())),
+            "the duplicate check wins over the lineage write"
+        );
+        assert_eq!(
+            store.lineage("op-1").await.expect("lineage"),
+            None,
+            "no lineage record is written for a batch that cannot be decided"
+        );
+        assert!(store.lock().batches.is_empty(), "no decision ref");
+    }
+
     // Point 3: a strict batch is all-or-none, so two distinct stagings of one
     // document are refused before the decision point and move no head.
     #[tokio::test]
