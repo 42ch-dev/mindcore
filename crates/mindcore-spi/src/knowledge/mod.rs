@@ -69,7 +69,7 @@ pub struct CommitRef(pub String);
 
 /// A stage request names the document, the candidate bytes, its canonical path,
 /// the expected base version (None = absent head) and the live attempt credential.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StageRequest<'a> {
     pub document: &'a DocumentRef,
     pub path: &'a str,
