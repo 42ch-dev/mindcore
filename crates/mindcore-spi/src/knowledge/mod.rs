@@ -9,6 +9,12 @@
 //! Implementations live beside this module (`memory.rs`, `readonly.rs`) or in
 //! another crate; this module declares the contract only.
 
+pub mod memory;
+pub mod readonly;
+
+pub use memory::{MemoryDocumentStore, MemoryReadBinding};
+pub use readonly::ReadOnlyDocumentStore;
+
 use async_trait::async_trait;
 
 /// Closed Knowledge seam taxonomy. Maps to protocol codes at the boundary.
