@@ -539,6 +539,57 @@ pub(super) async fn writable_publication_group(store: &dyn DocumentStore) {
     // AC14: a strict batch is refused before any write on a provider without
     // the capability; on one that has it, a moved parent is refused instead.
     if store.capabilities().atomic_multi_publish {
+        // QC3-01: two DISTINCT current staging credentials for one target under
+        // a strict request. Both credentials are live and both parents are
+        // current, so every pre-decision check but the duplicate-target rule
+        // passes. A provider that ignores `require_atomic` and takes the
+        // non-strict path would publish the first and report the second
+        // `HeadMoved`; the strict contract requires the refusal and no head move.
+        let strict_target = doc("strict-target");
+        let strict_target_attempt = store.begin_attempt().await.expect("attempt");
+        let first = stage(store, &strict_target_attempt, &strict_target, None, b"# T\n").await;
+        let second =
+            stage(store, &strict_target_attempt, &strict_target, None, b"# T two\n").await;
+        let strict_refused = store
+            .publish_batch(
+                "op-strict-target",
+                &strict_target_attempt,
+                &[first.clone(), second.clone()],
+                None,
+                true,
+            )
+            .await;
+        assert!(
+            matches!(
+                &strict_refused,
+                Err(KnowledgeError::InvalidDocument(detail))
+                    if detail.starts_with("duplicate target:")
+            ),
+            "strict mode must refuse two current candidates of one target, got {strict_refused:?}"
+        );
+        assert_eq!(
+            store.head(&strict_target).await.expect("head"),
+            None,
+            "the refused strict batch moves no head"
+        );
+        assert_eq!(
+            store.lineage("op-strict-target").await.expect("lineage"),
+            None,
+            "the refused strict batch writes no lineage"
+        );
+        // The operation id stays usable, so the refusal is before the decision.
+        let decided_strict = store
+            .publish_batch(
+                "op-strict-target",
+                &strict_target_attempt,
+                std::slice::from_ref(&first),
+                None,
+                true,
+            )
+            .await
+            .expect("the same operation id decides after the refusal");
+        assert_published(store, &decided_strict, &[(&first, b"# T\n")]).await;
+
         // AC15, strict mode: a repeated credential is refused whatever the
         // atomicity demand. The reference unit test covers both modes; this is
         // the shared probe, so a provider whose strict path skipped the check
