@@ -152,9 +152,10 @@ pub enum PublishOutcome {
         version: u64,
         commit: CommitRef,
     },
-    /// Did not publish. `RefBusy` is retryable with the same credential; `HeadMoved`
-    /// and `NotFound` require re-staging, because the staged parent can never
-    /// become current again.
+    /// Did not publish. `RefBusy` is retryable with the same credential.
+    /// `HeadMoved` requires re-staging, because a moved parent never becomes
+    /// current again. `NotFound` means the document or version does not exist or
+    /// the caller may not see it, so it is not retryable as written.
     Unpublished {
         document: DocumentRef,
         reason: UnpublishedReason,
@@ -324,7 +325,8 @@ pub trait DocumentStore: Send + Sync {
     /// The refusal order is fixed and a caller may rely on it: `AttemptRevoked`
     /// first (whether or not the staging credential survives), then
     /// `NotFound("attempt")`, then `StagingExpired` for a live attempt whose
-    /// credential is gone, then `StaleBase` when the staged parent moved.
+    /// credential is gone, then `InvalidDocument` when the candidate disagrees
+    /// with the record it staged, then `StaleBase` when the staged parent moved.
     async fn publish(
         &self,
         attempt: &AttemptCredential,
@@ -333,10 +335,12 @@ pub trait DocumentStore: Send + Sync {
 
     /// Publish a related set. The refusal order is fixed: `AttemptRevoked`,
     /// `NotFound("attempt")`, `CapabilityUnavailable("knowledge.publish.atomic")`
-    /// when `require_atomic` is unmet, an empty batch, `StagingExpired`, a repeated
-    /// staging credential, `StaleBase` for the first moved parent, the lineage id
-    /// mismatch, a lineage write failure, and finally an existing decision ref for
-    /// this `operation_id`. Every one of them precedes the decision ref.
+    /// when `require_atomic` is unmet, an empty batch, `StagingExpired`, a candidate
+    /// that disagrees with its staged record, a repeated staging credential, a
+    /// duplicate target under `require_atomic`, `StaleBase` for the first moved
+    /// parent, an existing decision ref for this `operation_id`, the lineage id
+    /// mismatch, and a lineage write failure. Every one of them precedes the
+    /// decision ref.
     ///
     /// Publish a related set: one batch decision ref keyed by `operation_id`,
     /// then each head by its own compare-and-swap. A successful result names
