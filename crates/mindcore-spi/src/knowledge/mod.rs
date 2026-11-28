@@ -123,7 +123,9 @@ pub struct StagedCandidate {
 /// capability advertisement.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StoreCapabilities {
-    /// True only when `publish_batch` publishes every named target or none.
+    /// True when `publish_batch` honours the requested atomicity: all-or-none
+    /// under `require_atomic = true`, and free to return per-document outcomes
+    /// under `require_atomic = false`.
     pub atomic_multi_publish: bool,
 }
 
@@ -385,7 +387,11 @@ pub trait Compiler: Send + Sync {
 // and a caller that needs another grammar version routes to the provider that
 // holds that implementation. S1 ships no product `Compiler` (S2 does).
 
-/// The read binding. Every read carries the admitted scope.
+/// The read binding. Every read carries a [`ReadScope`], and the binding is
+/// trusted-only in S1: it does not verify admission. `ReadScope` is a routing
+/// input, not a proof of authorization; the S6 serve path admits every read
+/// before the binding sees it, and a provider assembled without that boundary
+/// must enforce the scope itself.
 #[async_trait]
 pub trait ReadBinding: Send + Sync {
     /// Ensure a document is projected, then return a current view pinned to its
