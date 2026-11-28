@@ -1,0 +1,470 @@
+//! The Knowledge seams: three object-safe traits and their DTOs.
+//!
+//! [`DocumentStore`] owns storage mechanics, [`Compiler`] deterministic
+//! parsing, and [`ReadBinding`] the layered read surface. Every signature
+//! names only the DTOs declared here — no storage type, engine handle or
+//! associated type appears in one — so an implementation outside this crate
+//! binds as `&dyn` and a provider over a different medium compiles unchanged.
+//!
+//! Implementations live beside this module (`memory.rs`, `readonly.rs`) or in
+//! another crate; this module declares the contract only.
+
+pub mod memory;
+pub mod readonly;
+
+pub use memory::{MemoryDocumentStore, MemoryReadBinding};
+pub use readonly::ReadOnlyDocumentStore;
+
+use async_trait::async_trait;
+
+/// Closed Knowledge seam taxonomy. Maps to protocol codes at the boundary.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum KnowledgeError {
+    /// The provider cannot perform this operation at all (e.g. a read-only
+    /// provider asked to publish). Composition and runtime read the same variant.
+    #[error("capability unavailable: {0}")]
+    CapabilityUnavailable(&'static str),
+    /// A current view's head or compiler version moved beneath it.
+    #[error("view is stale")]
+    ViewStale,
+    /// The named document, version, handle or operation does not exist, or the
+    /// caller may not see it.
+    #[error("not found: {0}")]
+    NotFound(String),
+    /// The staging credential does not resolve under the live attempt.
+    #[error("staging expired")]
+    StagingExpired,
+    /// The attempt was released; it can neither stage nor publish.
+    #[error("attempt revoked")]
+    AttemptRevoked,
+    /// A compare-and-swap base no longer names this document's version.
+    #[error("stale base for {document}: expected {expected}, current {current}")]
+    StaleBase {
+        document: String,
+        expected: u64,
+        current: u64,
+    },
+    /// A create targeted an id whose head exists, including a tombstone.
+    #[error("document already exists: {0}")]
+    AlreadyExists(String),
+    /// The submitted bytes violate a format or lineage rule.
+    #[error("invalid document: {0}")]
+    InvalidDocument(String),
+    /// The provider or its underlying medium failed.
+    #[error("provider failed: {0}")]
+    ProviderFailed(String),
+}
+
+/// A document's address. Collection-scoped: the same id may exist in a Mind
+/// collection and a shared collection.
+///
+/// The identity is the two fields, never a joined spelling: `("a/b", "c")` and
+/// `("a", "b/c")` are distinct documents that both print as `a/b/c`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct DocumentRef {
+    pub collection: String,
+    pub entry_id: String,
+}
+
+/// One document version.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocumentVersion {
+    pub document: DocumentRef,
+    pub version: u64,
+}
+
+/// A document's head: its current version, or none when no head exists.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocumentHead {
+    pub document: DocumentRef,
+    pub version: u64,
+    /// True when the head is a tombstone (deleted state trailer).
+    pub deleted: bool,
+}
+
+/// A pinned commit reference: the commit id the provider assigned.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitRef(pub String);
+
+/// A stage request names the document, the candidate bytes, its canonical path,
+/// the expected base version (None = absent head) and the live attempt credential.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StageRequest<'a> {
+    pub document: &'a DocumentRef,
+    pub path: &'a str,
+    pub bytes: &'a [u8],
+    /// `None` means "no head may exist"; `Some(n)` names that document's version n.
+    pub expected_base: Option<u64>,
+    pub attempt: &'a AttemptCredential,
+}
+
+/// Opaque live-attempt marker handed back by `DocumentStore::begin_attempt`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttemptCredential(pub String);
+
+/// One attempted document's staging credential.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagingCredential(pub String);
+
+/// The batch decision credential.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchCredential(pub String);
+
+/// One staged candidate, returned by `stage`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagedCandidate {
+    pub document: DocumentRef,
+    pub commit: CommitRef,
+    pub version: u64,
+    pub staging: StagingCredential,
+}
+
+/// The publication capabilities a provider advertises. The seam's only
+/// capability advertisement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StoreCapabilities {
+    /// True when `publish_batch` honours the requested atomicity: all-or-none
+    /// under `require_atomic = true`, and free to return per-document outcomes
+    /// under `require_atomic = false`.
+    pub atomic_multi_publish: bool,
+}
+
+/// Why one named target of a decided batch is not published. Closed: a caller
+/// branches on it and never parses a string.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnpublishedReason {
+    /// The staged parent is no longer the head, so this candidate cannot publish.
+    /// Re-staging against the current head is required; the same credential
+    /// can never succeed, because a parent never becomes current again.
+    HeadMoved,
+    /// This target's compare-and-swap lost to a concurrent writer.
+    RefBusy,
+    /// The document or version does not exist, or the caller may not see it.
+    NotFound,
+}
+
+/// A per-document outcome of a related publication.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PublishOutcome {
+    /// The named commit is the head, or an ancestor of it (reachability).
+    Published {
+        document: DocumentRef,
+        version: u64,
+        commit: CommitRef,
+    },
+    /// Did not publish. `RefBusy` is retryable with the same credential.
+    /// `HeadMoved` requires re-staging, because a moved parent never becomes
+    /// current again. `NotFound` means the document or version does not exist or
+    /// the caller may not see it, so it is not retryable as written.
+    Unpublished {
+        document: DocumentRef,
+        reason: UnpublishedReason,
+    },
+}
+
+/// The result of `publish_batch`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchOutcome {
+    pub batch: BatchCredential,
+    pub outcomes: Vec<PublishOutcome>,
+}
+
+impl BatchOutcome {
+    /// `committed` only when the batch named at least one target and every one
+    /// is published; `incomplete` otherwise. An empty outcome list is not a
+    /// commit: `publish_batch` answers one outcome per candidate, so a provider
+    /// that publishes nothing cannot report success.
+    pub fn is_committed(&self) -> bool {
+        !self.outcomes.is_empty()
+            && self
+                .outcomes
+                .iter()
+                .all(|o| matches!(o, PublishOutcome::Published { .. }))
+    }
+}
+
+/// A lineage record for a cross-document operation, keyed by operation id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LineageRecord {
+    pub operation_id: String,
+    /// Successor bindings, each naming the old section id and the new one.
+    pub bindings: Vec<LineageBinding>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LineageBinding {
+    pub document: DocumentRef,
+    pub from_section: String,
+    pub to_section: String,
+}
+
+/// One entry of a document's change log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChangeEntry {
+    pub version: u64,
+    pub commit: CommitRef,
+    pub deleted: bool,
+}
+
+/// A diff between two versions of one document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DocumentDiff {
+    pub from: DocumentVersion,
+    pub to: DocumentVersion,
+    pub deleted: bool,
+    /// Added / removed section ids, in document order.
+    pub added_sections: Vec<String>,
+    pub removed_sections: Vec<String>,
+}
+
+/// One compiled section.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Section {
+    pub id: String,
+    pub heading: String,
+    /// Byte range in the source document, half-open.
+    pub span: std::ops::Range<usize>,
+    pub digest: String,
+}
+
+/// The deterministic compilation of one document version.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Compilation {
+    pub sections: Vec<Section>,
+    pub outline: Vec<String>,
+    /// Whole-document digest, stable across blank-line-only changes outside fences.
+    pub digest: String,
+    /// Non-empty when the document violates a rule; the compiler never repairs.
+    pub violations: Vec<Violation>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Violation {
+    pub rule: &'static str,
+    pub span: std::ops::Range<usize>,
+    pub message: String,
+}
+
+/// A pinned handle to a section span: names bytes, not a live view.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SectionHandle {
+    pub document: DocumentRef,
+    pub version: u64,
+    pub section: String,
+}
+
+/// A current view pinned to a head and compiler version.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CurrentView {
+    pub document: DocumentRef,
+    pub head: u64,
+    pub compiler_version: String,
+}
+
+/// One ranked search hit, naming a document and one of its sections.
+///
+/// `PartialEq` only: `score` is an `f64` and carries no total order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SearchHit {
+    pub handle: SectionHandle,
+    pub score: f64,
+}
+
+/// The caller's routing scope. Carried by the reads that take it; it is not a
+/// proof of admission in S1 — see [`ReadBinding`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadScope {
+    pub mind: String,
+    pub collection: String,
+}
+
+/// A hydrated span's bytes, with the version they came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HydratedSpan {
+    pub handle: SectionHandle,
+    pub bytes: Vec<u8>,
+}
+
+/// An entry anchored to a section.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AnchoredEntry {
+    pub anchor: SectionHandle,
+    pub entry_id: String,
+}
+
+/// A drift finding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Finding {
+    pub anchor: SectionHandle,
+    pub kind: String,
+    pub detail: String,
+}
+
+/// Storage mechanics. Object-safe; no storage type appears in any signature.
+#[async_trait]
+pub trait DocumentStore: Send + Sync {
+    /// The publication capabilities this provider advertises.
+    fn capabilities(&self) -> StoreCapabilities;
+
+    /// Begin an attempt. The marker is live until released; releasing keeps it
+    /// as a revocation marker forever.
+    async fn begin_attempt(&self) -> Result<AttemptCredential, KnowledgeError>;
+
+    /// Read a document's head, or `None` when no head exists.
+    async fn head(&self, document: &DocumentRef) -> Result<Option<DocumentHead>, KnowledgeError>;
+
+    /// Read a document's bytes at one version, tombstone versions included.
+    async fn blob(&self, version: &DocumentVersion) -> Result<Vec<u8>, KnowledgeError>;
+
+    /// Stage one candidate commit against a live attempt and the expected base.
+    async fn stage(&self, request: StageRequest<'_>) -> Result<StagedCandidate, KnowledgeError>;
+
+    /// Publish one document by compare-and-swap against its staged parent.
+    /// Consumes this candidate's staging credential and no other.
+    ///
+    /// The refusal order is fixed and a caller may rely on it: `AttemptRevoked`
+    /// first (whether or not the staging credential survives), then
+    /// `NotFound("attempt")`, then `StagingExpired` if the credential is absent or
+    /// belongs to another attempt, then `InvalidDocument` when the candidate
+    /// disagrees with its resolved staged record, then `StaleBase` when the staged
+    /// parent moved.
+    async fn publish(
+        &self,
+        attempt: &AttemptCredential,
+        candidate: &StagedCandidate,
+    ) -> Result<DocumentVersion, KnowledgeError>;
+
+    /// Publish a related set. The refusal order is fixed: `AttemptRevoked`,
+    /// `NotFound("attempt")`, `CapabilityUnavailable("knowledge.publish.atomic")`
+    /// when `require_atomic` is unmet, an empty batch, then a per-candidate pass
+    /// **in input order** that answers `StagingExpired` for a missing credential or
+    /// Then visit candidates in input order, returning `StagingExpired` if the
+    /// current candidate's credential is absent or belongs to another attempt, or
+    /// `InvalidDocument` if its document, commit or version differs from the
+    /// resolved record, advancing only when both checks pass. Only then: a repeated staging
+    /// credential, a duplicate target under `require_atomic`, `StaleBase` for the
+    /// first moved parent, an existing decision ref for this `operation_id`, the
+    /// lineage id mismatch, and a lineage write failure. Every one of them
+    /// precedes the decision ref.
+    ///
+    /// Publish a related set: one batch decision ref keyed by `operation_id`,
+    /// then each head by its own compare-and-swap. A successful result names
+    /// exactly one outcome per candidate, in input order, so an empty outcome
+    /// list is never a commit. When `lineage` is `Some`, the lineage write is a
+    /// precondition of the decision ref, enforced by the provider, and an
+    /// `operation_id` that already decided a batch answers `AlreadyExists`
+    /// before that write. The decision ref and every staging credential are
+    /// retained after the call returns: settling the batch is the concrete
+    /// store's obligation, not the seam's.
+    async fn publish_batch(
+        &self,
+        operation_id: &str,
+        attempt: &AttemptCredential,
+        candidates: &[StagedCandidate],
+        lineage: Option<&LineageRecord>,
+        require_atomic: bool,
+    ) -> Result<BatchOutcome, KnowledgeError>;
+
+    /// Discard a staging set, then release the attempt. Order: an already revoked
+    /// attempt answers `Ok(())` idempotently; an unknown attempt answers
+    /// `NotFound("attempt")`; an attempt that already decided a batch answers
+    /// `InvalidDocument("attempt decided a batch")` and loses no credential;
+    /// otherwise the revocation marker is written before the staging set is
+    /// removed.
+    async fn discard(&self, attempt: &AttemptCredential) -> Result<(), KnowledgeError>;
+
+    /// Read a lineage record by operation id; survives staging and batch-ref removal.
+    async fn lineage(&self, operation_id: &str) -> Result<Option<LineageRecord>, KnowledgeError>;
+
+    /// Persist a lineage record. When `publish_batch` is given
+    /// `lineage: Some(record)` it requires this to have succeeded before the batch
+    /// decision ref exists. A decided operation id answers
+    /// `AlreadyExists` and persists nothing — the guard precedes replay, so a
+    /// record can never be attached to a decision that did not use it. For an
+    /// undecided id, an identical record is idempotent and a different one
+    /// answers `AlreadyExists`.
+    async fn write_lineage(&self, record: &LineageRecord) -> Result<(), KnowledgeError>;
+
+    /// Changes for one document, oldest first.
+    async fn changes(&self, document: &DocumentRef) -> Result<Vec<ChangeEntry>, KnowledgeError>;
+
+    /// Log between two versions, oldest first and inclusive of `to`. `from` must
+    /// not be newer than `to`: a reversed range is `InvalidDocument`, and a
+    /// version outside the chain is `NotFound`.
+    async fn log(
+        &self,
+        from: &DocumentVersion,
+        to: &DocumentVersion,
+    ) -> Result<Vec<ChangeEntry>, KnowledgeError>;
+
+    /// Diff between two versions of one document.
+    async fn diff(
+        &self,
+        from: &DocumentVersion,
+        to: &DocumentVersion,
+    ) -> Result<DocumentDiff, KnowledgeError>;
+}
+
+/// Deterministic compilation. Synchronous, pure: no I/O, no model, no clock.
+pub trait Compiler: Send + Sync {
+    /// The compiler version this implementation produces. Pinned into views.
+    fn version(&self) -> &str;
+
+    /// Compile bytes at `self.version()`. Never repairs: rule violations are
+    /// returned in `Compilation.violations`; `Err` is reserved for
+    /// `ProviderFailed`.
+    fn compile(&self, bytes: &[u8]) -> Result<Compilation, KnowledgeError>;
+}
+
+// The compiler version is not a caller parameter: a view records `version()`,
+// and a caller that needs another grammar version routes to the provider that
+// holds that implementation. S1 ships no product `Compiler` (S2 does).
+
+/// The read binding. `ensure_view`, `search`, `hydrate`, `anchored` and `findings`
+/// take a [`ReadScope`]; `revalidate` does not. The binding is trusted-only in
+/// S1: it does not verify admission. `ReadScope` is a routing input, not a proof
+/// of authorization — the S6 serve path admits every read before the binding
+/// sees it, and a provider assembled without that boundary must enforce the
+/// scope itself.
+#[async_trait]
+pub trait ReadBinding: Send + Sync {
+    /// Ensure a document is projected, then return a current view pinned to its
+    /// head. A tombstoned head answers `NotFound`.
+    async fn ensure_view(
+        &self,
+        scope: &ReadScope,
+        document: &DocumentRef,
+    ) -> Result<CurrentView, KnowledgeError>;
+
+    /// Re-read a view; `ViewStale` when its head or compiler version moved.
+    async fn revalidate(&self, view: &CurrentView) -> Result<(), KnowledgeError>;
+
+    /// Ranked search over the visible candidate set.
+    async fn search(
+        &self,
+        scope: &ReadScope,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>, KnowledgeError>;
+
+    /// Hydrate a span by pinned handle. Never answers `ViewStale`.
+    async fn hydrate(
+        &self,
+        scope: &ReadScope,
+        handle: &SectionHandle,
+    ) -> Result<HydratedSpan, KnowledgeError>;
+
+    /// Entries anchored to a section.
+    async fn anchored(
+        &self,
+        scope: &ReadScope,
+        handle: &SectionHandle,
+    ) -> Result<Vec<AnchoredEntry>, KnowledgeError>;
+
+    /// Findings for a document's current version.
+    async fn findings(
+        &self,
+        scope: &ReadScope,
+        document: &DocumentRef,
+    ) -> Result<Vec<Finding>, KnowledgeError>;
+}
