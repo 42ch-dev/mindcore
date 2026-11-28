@@ -123,7 +123,10 @@ pub(super) async fn writable_publication_group(store: &dyn DocumentStore) {
         assert_published(
             store,
             &strict,
-            &[(&left_again, b"# Left\n\nmore\n\nx\n"), (&right_again, b"# Right\n\nmore\n\nx\n")],
+            &[
+                (&left_again, b"# Left\n\nmore\n\nx\n"),
+                (&right_again, b"# Right\n\nmore\n\nx\n"),
+            ],
         )
         .await;
     }
@@ -399,14 +402,7 @@ pub(super) async fn writable_publication_group(store: &dyn DocumentStore) {
     // AC7: a lineage record outlives the staging set it described.
     let lineage_attempt = store.begin_attempt().await.expect("attempt");
     let lineaged_doc = doc("lineage");
-    let lineaged = stage(
-        store,
-        &lineage_attempt,
-        &lineaged_doc,
-        None,
-        b"# Lineage\n",
-    )
-    .await;
+    let lineaged = stage(store, &lineage_attempt, &lineaged_doc, None, b"# Lineage\n").await;
     // The record names the document the attempt actually staged, so a provider
     // that deleted lineage only for discarded documents would be caught.
     let lineage_record = binding_record("op-lineage", &lineaged_doc);
@@ -445,11 +441,16 @@ pub(super) async fn writable_publication_group(store: &dyn DocumentStore) {
         )
         .await
         .expect("decide without lineage");
-    assert_eq!(store.lineage("op-decided-lineage").await.expect("lineage"), None);
+    assert_eq!(
+        store.lineage("op-decided-lineage").await.expect("lineage"),
+        None
+    );
     let late = binding_record("op-decided-lineage", &decided_doc);
     assert_eq!(
         store.write_lineage(&late).await,
-        Err(KnowledgeError::AlreadyExists("op-decided-lineage".to_owned())),
+        Err(KnowledgeError::AlreadyExists(
+            "op-decided-lineage".to_owned()
+        )),
         "a decided operation id may not acquire a lineage record"
     );
     assert_eq!(
@@ -579,9 +580,22 @@ pub(super) async fn writable_publication_group(store: &dyn DocumentStore) {
         // `HeadMoved`; the strict contract requires the refusal and no head move.
         let strict_target = doc("strict-target");
         let strict_target_attempt = store.begin_attempt().await.expect("attempt");
-        let first = stage(store, &strict_target_attempt, &strict_target, None, b"# T\n").await;
-        let second =
-            stage(store, &strict_target_attempt, &strict_target, None, b"# T two\n").await;
+        let first = stage(
+            store,
+            &strict_target_attempt,
+            &strict_target,
+            None,
+            b"# T\n",
+        )
+        .await;
+        let second = stage(
+            store,
+            &strict_target_attempt,
+            &strict_target,
+            None,
+            b"# T two\n",
+        )
+        .await;
         let strict_refused = store
             .publish_batch(
                 "op-strict-target",
