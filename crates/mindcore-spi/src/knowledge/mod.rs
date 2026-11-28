@@ -31,7 +31,7 @@ pub enum KnowledgeError {
     /// caller may not see it.
     #[error("not found: {0}")]
     NotFound(String),
-    /// The staging credential is gone but the attempt is still live.
+    /// The staging credential does not resolve under the live attempt.
     #[error("staging expired")]
     StagingExpired,
     /// The attempt was released; it can neither stage nor publish.
@@ -324,9 +324,10 @@ pub trait DocumentStore: Send + Sync {
     ///
     /// The refusal order is fixed and a caller may rely on it: `AttemptRevoked`
     /// first (whether or not the staging credential survives), then
-    /// `NotFound("attempt")`, then `StagingExpired` for a live attempt whose
-    /// credential is gone, then `InvalidDocument` when the candidate disagrees
-    /// with the record it staged, then `StaleBase` when the staged parent moved.
+    /// `NotFound("attempt")`, then `StagingExpired` if the credential is absent or
+    /// belongs to another attempt, then `InvalidDocument` when the candidate
+    /// disagrees with its resolved staged record, then `StaleBase` when the staged
+    /// parent moved.
     async fn publish(
         &self,
         attempt: &AttemptCredential,
@@ -337,9 +338,10 @@ pub trait DocumentStore: Send + Sync {
     /// `NotFound("attempt")`, `CapabilityUnavailable("knowledge.publish.atomic")`
     /// when `require_atomic` is unmet, an empty batch, then a per-candidate pass
     /// **in input order** that answers `StagingExpired` for a missing credential or
-    /// `InvalidDocument` when that candidate disagrees with its staged record, and
-    /// `StagingExpired` when its credential belongs to another attempt — whichever
-    /// hits first, candidate by candidate. Only then: a repeated staging
+    /// Then visit candidates in input order, returning `StagingExpired` if the
+    /// current candidate's credential is absent or belongs to another attempt, or
+    /// `InvalidDocument` if its document, commit or version differs from the
+    /// resolved record, advancing only when both checks pass. Only then: a repeated staging
     /// credential, a duplicate target under `require_atomic`, `StaleBase` for the
     /// first moved parent, an existing decision ref for this `operation_id`, the
     /// lineage id mismatch, and a lineage write failure. Every one of them
