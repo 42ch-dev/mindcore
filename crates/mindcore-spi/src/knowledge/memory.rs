@@ -11,7 +11,7 @@
 //! no candidate enumeration, so `search`, `anchored` and `findings` answer
 //! empty rather than invent a candidate set.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
@@ -44,8 +44,11 @@ struct State {
     /// Every document's version chain, oldest first; version `n` is index `n - 1`.
     chains: BTreeMap<String, Vec<VersionRecord>>,
     lineage: BTreeMap<String, LineageRecord>,
-    /// Decided batch refs, keyed by operation id.
+    /// Decided batch refs, keyed by operation id; removed at settlement.
     batches: BTreeMap<String, BatchCredential>,
+    /// Settled batches, keyed by operation id, so a repeat of the id replays
+    /// the recorded outcomes instead of being rejected forever.
+    settlements: BTreeMap<String, BatchOutcome>,
     /// Fault injection: the next lineage write fails, so the batch's
     /// lineage-before-decision precondition can be exercised.
     fail_next_lineage_write: bool,
@@ -57,11 +60,17 @@ enum AttemptState {
     Revoked,
 }
 
-/// One staged candidate: the attempt that staged it, its parent, its bytes.
+/// One staged candidate: the attempt that staged it, its version (whose parent
+/// is `version - 1`), its commit and its bytes.
+///
+/// The provider, not the caller, owns every field here: `publish` and
+/// `publish_batch` compare the supplied candidate against this record and CAS
+/// on its parent, so a caller-edited candidate cannot move a fence.
 struct StagedCommit {
     attempt: String,
     document: DocumentRef,
     commit: CommitRef,
+    version: u64,
     bytes: Vec<u8>,
     deleted: bool,
 }
@@ -88,11 +97,31 @@ impl State {
         })
     }
 
-    /// The staged candidate this credential names, when it is this attempt's.
-    fn staged(&self, attempt: &AttemptCredential, candidate: &StagedCandidate) -> Option<&StagedCommit> {
-        self.staging
+    /// The staged candidate this credential names, when it is this attempt's and
+    /// the supplied value matches every field the provider recorded.
+    ///
+    /// `StagedCandidate` is a value the caller holds, so the provider never
+    /// trusts it: a mismatch is refused before the fence is evaluated.
+    fn staged(
+        &self,
+        attempt: &AttemptCredential,
+        candidate: &StagedCandidate,
+    ) -> Result<&StagedCommit, KnowledgeError> {
+        let staged = self
+            .staging
             .get(&candidate.staging.0)
-            .filter(|staged| staged.attempt == attempt.0 && staged.document == candidate.document)
+            .filter(|staged| staged.attempt == attempt.0)
+            .ok_or(KnowledgeError::StagingExpired)?;
+        if staged.document != candidate.document
+            || staged.commit != candidate.commit
+            || staged.version != candidate.version
+        {
+            return Err(KnowledgeError::InvalidDocument(format!(
+                "candidate disagrees with its staged record: {}",
+                document_key(&candidate.document)
+            )));
+        }
+        Ok(staged)
     }
 
     /// Checks 1 and 2 of every write path: revoked before absent.
@@ -106,13 +135,15 @@ impl State {
 
     /// Checks 1 and 2 of `write_lineage`: identical replay, then conflict.
     fn write_lineage(&mut self, record: &LineageRecord) -> Result<(), KnowledgeError> {
-        if std::mem::take(&mut self.fail_next_lineage_write) {
-            return Err(KnowledgeError::ProviderFailed("lineage write refused".to_owned()));
-        }
         match self.lineage.get(&record.operation_id) {
             Some(existing) if existing == record => Ok(()),
             Some(_) => Err(KnowledgeError::AlreadyExists(record.operation_id.clone())),
             None => {
+                // Only a genuinely new record needs persistence, so the injected
+                // failure cannot override the replay or conflict answer above.
+                if std::mem::take(&mut self.fail_next_lineage_write) {
+                    return Err(KnowledgeError::ProviderFailed("lineage write refused".to_owned()));
+                }
                 self.lineage.insert(record.operation_id.clone(), record.clone());
                 Ok(())
             }
@@ -173,16 +204,33 @@ fn is_canonical_path(path: &str) -> bool {
 /// Section ids derived from ATX heading lines, in document order.
 ///
 /// The store holds no compiler, so a reference diff compares heading text: the
-/// coarse section identity S1 has without duplicating the grammar.
+/// coarse section identity S1 has without duplicating the grammar. Fenced code
+/// is skipped, and only levels 1–6 are headings.
 fn heading_ids(bytes: &[u8]) -> Vec<String> {
-    String::from_utf8_lossy(bytes)
-        .lines()
-        .filter_map(|line| {
-            let trimmed = line.trim_start();
-            let hashes = trimmed.len() - trimmed.trim_start_matches('#').len();
-            (hashes > 0 && trimmed[hashes..].starts_with(' ')).then(|| trimmed[hashes..].trim().to_owned())
-        })
-        .collect()
+    let text = String::from_utf8_lossy(bytes);
+    let mut fence: Option<(char, usize)> = None;
+    let mut ids = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        let marker = trimmed.chars().next().filter(|c| *c == '`' || *c == '~');
+        let run = trimmed.chars().take_while(|c| Some(*c) == marker).count();
+        if let Some((open, len)) = fence {
+            // A fence closes only on its own marker, at least as long, alone.
+            if marker == Some(open) && run >= len && trimmed.chars().all(|c| c == open) {
+                fence = None;
+            }
+            continue;
+        }
+        if let Some(open) = marker.filter(|_| run >= 3) {
+            fence = Some((open, run));
+            continue;
+        }
+        let hashes = trimmed.len() - trimmed.trim_start_matches('#').len();
+        if (1..=6).contains(&hashes) && trimmed[hashes..].starts_with(' ') {
+            ids.push(trimmed[hashes..].trim().to_owned());
+        }
+    }
+    ids
 }
 
 #[async_trait]
@@ -250,6 +298,7 @@ impl DocumentStore for MemoryDocumentStore {
                 attempt,
                 document: request.document.clone(),
                 commit: commit.clone(),
+                version,
                 bytes: request.bytes.to_vec(),
                 // The seam has no delete method: zero candidate bytes are the
                 // tombstone version (empty blob, deleted state trailer).
@@ -271,14 +320,12 @@ impl DocumentStore for MemoryDocumentStore {
     ) -> Result<DocumentVersion, KnowledgeError> {
         let mut state = self.lock();
         state.live_attempt(attempt)?;
-        let Some(staged) = state.staged(attempt, candidate) else {
-            return Err(KnowledgeError::StagingExpired);
-        };
-        let current = state.head_of(&candidate.document).map_or(0, |(version, _)| version);
-        let expected = candidate.version.saturating_sub(1);
+        let staged = state.staged(attempt, candidate)?;
+        let current = state.head_of(&staged.document).map_or(0, |(version, _)| version);
+        let expected = staged.version - 1;
         if current != expected {
             return Err(KnowledgeError::StaleBase {
-                document: document_key(&candidate.document),
+                document: document_key(&staged.document),
                 expected,
                 current,
             });
@@ -288,12 +335,11 @@ impl DocumentStore for MemoryDocumentStore {
             bytes: staged.bytes.clone(),
             deleted: staged.deleted,
         };
+        let document = staged.document.clone();
+        let version = staged.version;
         state.staging.remove(&candidate.staging.0);
-        state.append(&candidate.document, record);
-        Ok(DocumentVersion {
-            document: candidate.document.clone(),
-            version: candidate.version,
-        })
+        state.append(&document, record);
+        Ok(DocumentVersion { document, version })
     }
 
     async fn publish_batch(
@@ -312,25 +358,44 @@ impl DocumentStore for MemoryDocumentStore {
         if candidates.is_empty() {
             return Err(KnowledgeError::InvalidDocument("empty batch".to_owned()));
         }
-        // Check 5, and the staged bytes the settlement will publish.
+        // A settled operation id replays its record: the published candidates'
+        // credentials are already released, so it cannot publish again.
+        if let Some(settled) = state.settlements.get(operation_id) {
+            return Ok(settled.clone());
+        }
+        // Check 5 and point 5: the staged record, never the caller's value,
+        // names the bytes, the commit, the version and the parent.
         let mut staged = Vec::with_capacity(candidates.len());
         for candidate in candidates {
-            let entry = state.staged(attempt, candidate).ok_or(KnowledgeError::StagingExpired)?;
+            let entry = state.staged(attempt, candidate)?;
             staged.push((
                 candidate,
+                entry.version,
                 entry.commit.clone(),
                 entry.bytes.clone(),
                 entry.deleted,
             ));
         }
+        if require_atomic {
+            // A strict batch is all-or-none, so a duplicate target is refused
+            // before the decision point and moves no head.
+            let mut seen = BTreeSet::new();
+            for (candidate, ..) in &staged {
+                if !seen.insert(document_key(&candidate.document)) {
+                    return Err(KnowledgeError::InvalidDocument(format!(
+                        "duplicate target: {}",
+                        document_key(&candidate.document)
+                    )));
+                }
+            }
+        }
         // Check 6: the first candidate whose parent moved, in input order.
-        for (candidate, ..) in &staged {
-            let current = state.head_of(&candidate.document).map_or(0, |(version, _)| version);
-            let expected = candidate.version.saturating_sub(1);
-            if current != expected {
+        for (candidate, version, ..) in &staged {
+            let current = state.head_of(&candidate.document).map_or(0, |(head, _)| head);
+            if current != version - 1 {
                 return Err(KnowledgeError::StaleBase {
                     document: document_key(&candidate.document),
-                    expected,
+                    expected: version - 1,
                     current,
                 });
             }
@@ -345,31 +410,42 @@ impl DocumentStore for MemoryDocumentStore {
         if state.batches.contains_key(operation_id) {
             return Err(KnowledgeError::AlreadyExists(operation_id.to_owned()));
         }
-        // The decision point: from here the batch ref cannot be withdrawn.
+        // The decision point: from here the batch ref cannot be withdrawn until
+        // settlement.
         let batch = BatchCredential(state.mint("batch"));
         state.batches.insert(operation_id.to_owned(), batch.clone());
-        let outcomes = staged
-            .into_iter()
-            .map(|(candidate, commit, bytes, deleted)| {
-                // Each head is published by its own compare-and-swap. Nothing
-                // can interleave here (one mutex), but a batch that names the
-                // same document twice loses the second swap to the first.
-                let current = state.head_of(&candidate.document).map_or(0, |(version, _)| version);
-                if current != candidate.version.saturating_sub(1) {
-                    return PublishOutcome::Unpublished {
-                        document: candidate.document.clone(),
-                        reason: UnpublishedReason::HeadMoved,
-                    };
-                }
-                state.append(&candidate.document, VersionRecord { commit: commit.clone(), bytes, deleted });
-                PublishOutcome::Published {
+        let mut outcomes = Vec::with_capacity(staged.len());
+        for (candidate, version, commit, bytes, deleted) in staged {
+            // Each head is published by its own compare-and-swap against the
+            // staged parent. Nothing can interleave here (one mutex), so only a
+            // non-strict batch that names the same document twice reaches the
+            // moved-parent branch below.
+            let current = state.head_of(&candidate.document).map_or(0, |(head, _)| head);
+            if current != version - 1 {
+                outcomes.push(PublishOutcome::Unpublished {
                     document: candidate.document.clone(),
-                    version: candidate.version,
-                    commit,
-                }
-            })
-            .collect();
-        Ok(BatchOutcome { batch, outcomes })
+                    reason: UnpublishedReason::HeadMoved,
+                });
+                continue;
+            }
+            state.append(&candidate.document, VersionRecord { commit: commit.clone(), bytes, deleted });
+            // A published candidate's credential is spent; an unpublished one
+            // keeps its credential so it can be published on its own (ADR
+            // "retryable on its own").
+            state.staging.remove(&candidate.staging.0);
+            outcomes.push(PublishOutcome::Published {
+                document: candidate.document.clone(),
+                version,
+                commit,
+            });
+        }
+        // Settlement, before returning: persist the per-document outcomes, then
+        // drop the decision ref. The settlement record outlives both, so a
+        // repeat of the operation id replays instead of being rejected forever.
+        let outcome = BatchOutcome { batch, outcomes };
+        state.batches.remove(operation_id);
+        state.settlements.insert(operation_id.to_owned(), outcome.clone());
+        Ok(outcome)
     }
 
     async fn discard(&self, attempt: &AttemptCredential) -> Result<(), KnowledgeError> {
@@ -747,25 +823,20 @@ mod tests {
         assert_eq!(store.lineage("op-unknown").await, Ok(None));
     }
 
-    // AC5's shape: after the decision ref exists, a target whose parent moved
-    // is reported unpublished and the set is not committed. A duplicated
-    // candidate is the reachable construction: the first copy publishes, the
-    // second finds the head moved. (S1 holds one mutex, so no concurrent write
-    // can interleave between decision and settlement.)
+    // AC5's shape, restricted to the non-strict path: the plan's point 3 makes
+    // a partial outcome reachable only when the caller does not require
+    // atomicity. Two separate stagings of one document at the same base are the
+    // reachable construction: the first publishes, the second finds the head
+    // moved because of it.
     #[tokio::test]
     async fn a_publish_phase_failure_reports_the_remainder_unpublished() {
         let store = MemoryDocumentStore::new();
         let doc = document("alpha");
         let attempt = store.begin_attempt().await.expect("attempt");
-        let candidate = stage(&store, &attempt, &doc, None, "# Alpha\n").await;
+        let first = stage(&store, &attempt, &doc, None, "# Alpha\n").await;
+        let second = stage(&store, &attempt, &doc, None, "# Alpha\n").await;
         let outcome = store
-            .publish_batch(
-                "op-1",
-                &attempt,
-                &[candidate.clone(), candidate],
-                None,
-                true,
-            )
+            .publish_batch("op-1", &attempt, &[first.clone(), second.clone()], None, false)
             .await
             .expect("batch");
         assert!(!outcome.is_committed());
@@ -777,10 +848,171 @@ mod tests {
             ] if first == &doc && second == &doc
         ));
         assert_eq!(store.head(&doc).await.expect("head").map(|head| head.version), Some(1));
+        // Only the published candidate's credential is spent; the unpublished
+        // one keeps its own so it stays individually addressable.
+        assert!(!store.lock().staging.contains_key(&first.staging.0));
+        assert!(store.lock().staging.contains_key(&second.staging.0));
     }
 
-    // AC7, to the extent S1 can observe it: the record outlives the staging
-    // set. (No seam method removes a batch ref; cleanup is S3's.)
+    // Point 3: a strict batch is all-or-none, so the same input is refused
+    // before the decision point and moves no head.
+    #[tokio::test]
+    async fn a_strict_batch_refuses_a_duplicate_target_and_moves_no_head() {
+        let store = MemoryDocumentStore::new();
+        let doc = document("alpha");
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let candidate = stage(&store, &attempt, &doc, None, "# Alpha\n").await;
+        let refused = store
+            .publish_batch(
+                "op-1",
+                &attempt,
+                &[candidate.clone(), candidate.clone()],
+                None,
+                true,
+            )
+            .await;
+        assert!(matches!(refused, Err(KnowledgeError::InvalidDocument(_))), "{refused:?}");
+        assert_eq!(store.head(&doc).await.expect("head"), None);
+        // No decision ref, no settlement: the batch never happened.
+        assert!(store.lock().batches.is_empty());
+        assert!(store.lock().settlements.is_empty());
+    }
+
+    // Point 5: the provider owns the staged record, so an edited candidate is
+    // refused instead of moving a fence. Staging at version 1, letting a
+    // competing writer land version 1, then relabelling the candidate as
+    // version 2 must not publish the old bytes on the new head.
+    #[tokio::test]
+    async fn an_edited_candidate_cannot_bypass_the_staged_parent_fence() {
+        let store = MemoryDocumentStore::new();
+        let doc = document("alpha");
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let candidate = stage(&store, &attempt, &doc, None, "# Alpha\n").await;
+
+        let mut tampered = candidate.clone();
+        tampered.version += 1;
+        assert!(
+            matches!(store.publish(&attempt, &tampered).await, Err(KnowledgeError::InvalidDocument(_))),
+            "a relabelled version must not move the fence"
+        );
+
+        let mut tampered = candidate.clone();
+        tampered.commit = CommitRef("commit-foreign".to_owned());
+        assert!(matches!(
+            store.publish(&attempt, &tampered).await,
+            Err(KnowledgeError::InvalidDocument(_))
+        ));
+
+        let mut tampered = candidate.clone();
+        tampered.document = document("beta");
+        assert!(matches!(
+            store.publish(&attempt, &tampered).await,
+            Err(KnowledgeError::InvalidDocument(_))
+        ));
+
+        assert_eq!(store.head(&doc).await.expect("head"), None);
+
+        // The same refusal applies per candidate inside a batch, before the
+        // decision point.
+        let mut tampered = candidate.clone();
+        tampered.version = 9;
+        assert!(matches!(
+            store
+                .publish_batch("op-1", &attempt, std::slice::from_ref(&tampered), None, true)
+                .await,
+            Err(KnowledgeError::InvalidDocument(_))
+        ));
+        assert!(store.lock().batches.is_empty());
+
+        // No refusal consumed the genuine candidate.
+        assert_eq!(
+            store.publish(&attempt, &candidate).await,
+            Ok(DocumentVersion { document: doc.clone(), version: 1 })
+        );
+    }
+
+    // AC7 and point 4: settlement happens before `publish_batch` returns, so the
+    // decision ref is gone, the lineage record still reads, and a repeat of the
+    // operation id replays the record instead of being rejected forever.
+    #[tokio::test]
+    async fn a_decided_batch_settles_before_publish_batch_returns() {
+        let store = MemoryDocumentStore::new();
+        let alpha = document("alpha");
+        let beta = document("beta");
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let a = stage(&store, &attempt, &alpha, None, "# Alpha\n").await;
+        let b = stage(&store, &attempt, &beta, None, "# Beta\n").await;
+        let record = record("op-1", "Alpha");
+        let candidates = [a.clone(), b.clone()];
+
+        let outcome = store
+            .publish_batch("op-1", &attempt, &candidates, Some(&record), true)
+            .await
+            .expect("batch");
+        assert!(outcome.is_committed());
+        assert!(store.lock().batches.is_empty(), "the decision ref is removed at settlement");
+        assert!(
+            !store.lock().staging.contains_key(&a.staging.0),
+            "a published candidate's credential is released"
+        );
+        assert_eq!(store.lineage("op-1").await.expect("lineage"), Some(record));
+
+        // A repeat replays the settlement rather than answering StagingExpired.
+        let replay = store
+            .publish_batch("op-1", &attempt, &candidates, None, true)
+            .await
+            .expect("replay");
+        assert_eq!(replay, outcome);
+        assert_eq!(store.head(&alpha).await.expect("head").map(|head| head.version), Some(1));
+        assert_eq!(store.head(&beta).await.expect("head").map(|head| head.version), Some(1));
+    }
+
+    // Point 4's other half: a non-strict batch that leaves a target unpublished
+    // keeps that target's own credential, so the caller can still act on it.
+    #[tokio::test]
+    async fn a_settled_batch_keeps_the_unpublished_candidates_credential() {
+        let store = MemoryDocumentStore::new();
+        let doc = document("alpha");
+        let attempt = store.begin_attempt().await.expect("attempt");
+        // Two separate stagings of the same document at the same base: the only
+        // reachable partial publication.
+        let first = stage(&store, &attempt, &doc, None, "# Alpha\n").await;
+        let second = stage(&store, &attempt, &doc, None, "# Alpha\n").await;
+        let outcome = store
+            .publish_batch("op-1", &attempt, &[first.clone(), second.clone()], None, false)
+            .await
+            .expect("batch");
+        assert!(!outcome.is_committed());
+        assert!(!store.lock().staging.contains_key(&first.staging.0));
+        assert!(store.lock().staging.contains_key(&second.staging.0));
+        assert!(store.lock().batches.is_empty());
+    }
+
+    // Point 4 of the write-lineage order: identical replay and conflict answer
+    // before the injected failure, which only a new record can hit.
+    #[tokio::test]
+    async fn an_armed_lineage_failure_does_not_override_replay_or_conflict() {
+        let store = MemoryDocumentStore::new();
+        let original = record("op-1", "Alpha");
+        store.write_lineage(&original).await.expect("first write");
+
+        store.fail_next_lineage_write();
+        assert_eq!(store.write_lineage(&original).await, Ok(()));
+        // The hook is still armed, and the conflict is answered first.
+        assert_eq!(
+            store.write_lineage(&record("op-1", "Beta")).await,
+            Err(KnowledgeError::AlreadyExists("op-1".to_owned()))
+        );
+        // A genuinely new record is where the failure belongs.
+        assert_eq!(
+            store.write_lineage(&record("op-2", "Gamma")).await,
+            Err(KnowledgeError::ProviderFailed("lineage write refused".to_owned()))
+        );
+        assert_eq!(store.lineage("op-2").await.expect("lineage"), None);
+        assert_eq!(store.lineage("op-1").await.expect("lineage"), Some(original));
+    }
+
+    // AC7: the record outlives the staging set and the batch settlement.
     #[tokio::test]
     async fn lineage_survives_the_staging_set_being_discarded() {
         let store = MemoryDocumentStore::new();
@@ -846,10 +1078,12 @@ mod tests {
         assert_eq!(store.lineage("op-1").await.expect("lineage"), Some(record));
     }
 
-    // AC12: a decided batch leaves its staging credentials in place, so a
-    // later publish answers the stale base rather than the expired credential.
+    // AC12 under point 4: a candidate *published* by the decided batch has its
+    // credential released at settlement, so a later publish answers the expired
+    // credential rather than the stale base. An unpublished candidate keeps its
+    // own (see `a_settled_batch_keeps_the_unpublished_candidates_credential`).
     #[tokio::test]
-    async fn a_decided_batch_retains_its_staging_credentials() {
+    async fn a_decided_batch_releases_the_published_candidates_credential() {
         let store = MemoryDocumentStore::new();
         let doc = document("alpha");
         let attempt = store.begin_attempt().await.expect("attempt");
@@ -859,17 +1093,8 @@ mod tests {
             .await
             .expect("batch");
         assert!(outcome.is_committed());
-        // The credential is neither consumed nor expired by the decision; only
-        // the document's own publish consumes it.
-        assert!(store.lock().staging.contains_key(&candidate.staging.0));
-        assert_eq!(
-            store.publish(&attempt, &candidate).await,
-            Err(KnowledgeError::StaleBase {
-                document: "mind:test/alpha".to_owned(),
-                expected: 0,
-                current: 1
-            })
-        );
+        assert!(!store.lock().staging.contains_key(&candidate.staging.0));
+        assert_eq!(store.publish(&attempt, &candidate).await, Err(KnowledgeError::StagingExpired));
     }
 
     #[tokio::test]
@@ -923,6 +1148,46 @@ mod tests {
             store.changes(&document("absent")).await,
             Err(KnowledgeError::NotFound("mind:test/absent".to_owned()))
         );
+    }
+
+    // Point 6: section identity is ATX heading text, so fenced code contributes
+    // no section and `#######` (level 7) is not a heading at all.
+    #[tokio::test]
+    async fn diff_ignores_fenced_code_and_non_atx_heading_levels() {
+        let store = MemoryDocumentStore::new();
+        let doc = document("alpha");
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let first = stage(&store, &attempt, &doc, None, "# Alpha\n\nbody\n").await;
+        store.publish(&attempt, &first).await.expect("publish");
+        let second = stage(
+            &store,
+            &attempt,
+            &doc,
+            Some(1),
+            "# Alpha\n\n```rust\n# example\n```\n\n~~~\n# tilde example\n~~~\n\n####### example\n",
+        )
+        .await;
+        store.publish(&attempt, &second).await.expect("publish");
+
+        let from = DocumentVersion {
+            document: doc.clone(),
+            version: 1,
+        };
+        let to = DocumentVersion {
+            document: doc.clone(),
+            version: 2,
+        };
+        let diff = store.diff(&from, &to).await.expect("diff");
+        assert!(diff.added_sections.is_empty(), "{:?}", diff.added_sections);
+        assert!(diff.removed_sections.is_empty());
+    }
+
+    // The same rule inside the section scan itself: closing fences re-enable
+    // heading detection, and levels 1 through 6 all count.
+    #[test]
+    fn heading_ids_skips_fences_and_rejects_level_seven() {
+        let ids = heading_ids(b"# One\n```\n# not a heading\n```\n###### Six\n####### Seven\n");
+        assert_eq!(ids, vec!["One".to_owned(), "Six".to_owned()]);
     }
 
     #[tokio::test]
