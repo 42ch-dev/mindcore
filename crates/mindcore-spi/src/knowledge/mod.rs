@@ -337,8 +337,9 @@ pub trait DocumentStore: Send + Sync {
     /// `NotFound("attempt")`, `CapabilityUnavailable("knowledge.publish.atomic")`
     /// when `require_atomic` is unmet, an empty batch, then a per-candidate pass
     /// **in input order** that answers `StagingExpired` for a missing credential or
-    /// `InvalidDocument` when that candidate disagrees with its staged record —
-    /// whichever hits first, candidate by candidate. Only then: a repeated staging
+    /// `InvalidDocument` when that candidate disagrees with its staged record, and
+    /// `StagingExpired` when its credential belongs to another attempt — whichever
+    /// hits first, candidate by candidate. Only then: a repeated staging
     /// credential, a duplicate target under `require_atomic`, `StaleBase` for the
     /// first moved parent, an existing decision ref for this `operation_id`, the
     /// lineage id mismatch, and a lineage write failure. Every one of them
