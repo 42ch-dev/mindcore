@@ -10,9 +10,9 @@ use sqlx::{Sqlite, Transaction};
 use mindcore_base::boundary::CallerId;
 use mindcore_base::ids::SpaceId;
 use mindcore_base::ir::{
-    MemoryCandidateHead, MemoryCandidateIr, MemoryGrantRow, MemoryRecordHead, MemoryRecordIr,
-    MemoryRepository, MemorySpaceRow, MemorySubjectRow, Placement, ReceiptKey, ReceiptRead,
-    ReviewReceiptIr,
+    expiry_passed, MemoryCandidateHead, MemoryCandidateIr, MemoryGrantRow, MemoryRecordHead,
+    MemoryRecordIr, MemoryRepository, MemorySpaceRow, MemorySubjectRow, Placement, ReceiptKey,
+    ReceiptRead, ReviewReceiptIr,
 };
 use mindcore_sqlite::SqliteMemoryRepository;
 use spoke_operations::SpokeResult;
@@ -364,18 +364,6 @@ pub(crate) fn one_grant_covers(
             .iter()
             .all(|requirement| grant_covers(grant, principal, space, now, requirement))
     })
-}
-
-/// Whether a stored expiry instant has passed. RFC 3339 offsets are honoured,
-/// so a `+hh:mm` expiry is compared as an instant and never as text.
-pub(crate) fn expiry_passed(expires_at: Option<&str>, now: DateTime<Utc>) -> bool {
-    let Some(raw) = expires_at else {
-        return false;
-    };
-    match chrono::DateTime::parse_from_rfc3339(raw) {
-        Ok(at) => at.with_timezone(&Utc) <= now,
-        Err(_) => true,
-    }
 }
 
 /// A grant is live when it is unrevoked and unexpired; current participation
