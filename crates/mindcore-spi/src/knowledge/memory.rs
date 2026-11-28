@@ -52,7 +52,9 @@ struct State {
     /// that decided a batch.
     batches: BTreeMap<String, String>,
     /// Fault injection: the next lineage write fails, so the batch's
-    /// lineage-before-decision precondition can be exercised.
+    /// lineage-before-decision precondition can be exercised. Test-only, like
+    /// its setter and the failure arm it gates.
+    #[cfg(test)]
     fail_next_lineage_write: bool,
 }
 
@@ -148,6 +150,7 @@ impl State {
             None => {
                 // Only a genuinely new record needs persistence, so the injected
                 // failure cannot override the replay or conflict answer above.
+                #[cfg(test)]
                 if std::mem::take(&mut self.fail_next_lineage_write) {
                     return Err(KnowledgeError::ProviderFailed(
                         "lineage write refused".to_owned(),
