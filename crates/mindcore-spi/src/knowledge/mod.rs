@@ -373,8 +373,9 @@ pub trait DocumentStore: Send + Sync {
     /// Read a lineage record by operation id; survives staging and batch-ref removal.
     async fn lineage(&self, operation_id: &str) -> Result<Option<LineageRecord>, KnowledgeError>;
 
-    /// Persist a lineage record. `publish_batch` requires this to have succeeded
-    /// before the batch decision ref exists. A decided operation id answers
+    /// Persist a lineage record. When `publish_batch` is given
+    /// `lineage: Some(record)` it requires this to have succeeded before the batch
+    /// decision ref exists. A decided operation id answers
     /// `AlreadyExists` and persists nothing — the guard precedes replay, so a
     /// record can never be attached to a decision that did not use it. For an
     /// undecided id, an identical record is idempotent and a different one
