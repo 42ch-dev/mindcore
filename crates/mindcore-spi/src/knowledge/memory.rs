@@ -508,8 +508,9 @@ impl DocumentStore for MemoryDocumentStore {
             });
         }
         // Every staging credential, published or not, stays where it is: an
-        // unpublished candidate stays retryable on its own (ADR "retryable on
-        // its own") and a published one is only releasable by settlement.
+        // unpublished candidate keeps its credential so a caller can see why it
+        // failed and re-stage, and a published one is only releasable by
+        // settlement, which S1 does not perform.
         Ok(BatchOutcome { batch, outcomes })
     }
 

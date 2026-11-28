@@ -133,7 +133,9 @@ pub struct StoreCapabilities {
 /// branches on it and never parses a string.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnpublishedReason {
-    /// The staged parent was no longer the head when the target was retried.
+    /// The staged parent is no longer the head, so this candidate cannot publish.
+    /// Re-staging against the current head is required; the same credential
+    /// can never succeed, because a parent never becomes current again.
     HeadMoved,
     /// This target's compare-and-swap lost to a concurrent writer.
     RefBusy,
@@ -317,14 +319,25 @@ pub trait DocumentStore: Send + Sync {
     async fn stage(&self, request: StageRequest<'_>) -> Result<StagedCandidate, KnowledgeError>;
 
     /// Publish one document by compare-and-swap against its staged parent.
-    /// Consumes this candidate's staging credential and no other. The check
-    /// order is fixed in "拒绝优先级".
+    /// Consumes this candidate's staging credential and no other.
+    ///
+    /// The refusal order is fixed and a caller may rely on it: `AttemptRevoked`
+    /// first (whether or not the staging credential survives), then
+    /// `NotFound("attempt")`, then `StagingExpired` for a live attempt whose
+    /// credential is gone, then `StaleBase` when the staged parent moved.
     async fn publish(
         &self,
         attempt: &AttemptCredential,
         candidate: &StagedCandidate,
     ) -> Result<DocumentVersion, KnowledgeError>;
 
+    /// Publish a related set. The refusal order is fixed: `AttemptRevoked`,
+    /// `NotFound("attempt")`, `CapabilityUnavailable("knowledge.publish.atomic")`
+    /// when `require_atomic` is unmet, an empty batch, `StagingExpired`, a repeated
+    /// staging credential, `StaleBase` for the first moved parent, the lineage id
+    /// mismatch, a lineage write failure, and finally an existing decision ref for
+    /// this `operation_id`. Every one of them precedes the decision ref.
+    ///
     /// Publish a related set: one batch decision ref keyed by `operation_id`,
     /// then each head by its own compare-and-swap. A successful result names
     /// exactly one outcome per candidate, in input order, so an empty outcome
@@ -343,10 +356,12 @@ pub trait DocumentStore: Send + Sync {
         require_atomic: bool,
     ) -> Result<BatchOutcome, KnowledgeError>;
 
-    /// Discard a staging set, then release the attempt (writing the revocation
-    /// marker first). Idempotent once the attempt is revoked. An attempt that
-    /// already decided a batch is refused with `InvalidDocument` and loses no
-    /// credential.
+    /// Discard a staging set, then release the attempt. Order: an already revoked
+    /// attempt answers `Ok(())` idempotently; an unknown attempt answers
+    /// `NotFound("attempt")`; an attempt that already decided a batch answers
+    /// `InvalidDocument("attempt decided a batch")` and loses no credential;
+    /// otherwise the revocation marker is written before the staging set is
+    /// removed.
     async fn discard(&self, attempt: &AttemptCredential) -> Result<(), KnowledgeError>;
 
     /// Read a lineage record by operation id; survives staging and batch-ref removal.
