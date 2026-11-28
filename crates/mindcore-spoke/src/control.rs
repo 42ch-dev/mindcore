@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc};
 use serde_json::{json, Map, Number, Value};
 use spoke_operations::{
     validate_memory_grants_list, validate_memory_spaces_list, validate_memory_subjects_fence,
-    GrantRequirement, IssuedGrant, SpokeRejectCode,
+    IssuedGrant, SpokeRejectCode,
 };
 use spoke_schemas::{
     MemoryDescribeRequest, MemoryDescribeResponse, MemoryGrantsGrantRequest,
@@ -30,26 +30,6 @@ use crate::project;
 use crate::reject::{settle, AResult, Reject};
 use crate::wire;
 use crate::{bump, mint, principal_id, MemoryAdapter, MemoryStage, Tx};
-
-fn space_wide(capability: &str) -> GrantRequirement<'_> {
-    GrantRequirement {
-        capability,
-        subject_id: None,
-        context_ids: Vec::new(),
-        reads_shared: false,
-        subject_all: false,
-    }
-}
-
-fn subject_scoped<'a>(capability: &'a str, subject_id: &'a str) -> GrantRequirement<'a> {
-    GrantRequirement {
-        capability,
-        subject_id: Some(subject_id),
-        context_ids: Vec::new(),
-        reads_shared: false,
-        subject_all: false,
-    }
-}
 
 impl MemoryAdapter {
     pub async fn describe(
@@ -248,7 +228,7 @@ impl MemoryAdapter {
                     operation: op.operation,
                     space: &op.space,
                     principal: principal_id,
-                    coverage: Coverage::Requirements(vec![space_wide("admin")]),
+                    coverage: Coverage::Requirements(vec![admission::space_requirement("admin")]),
                     issuance: None,
                     subject_gate: None,
                     placement_gate: None,
@@ -320,7 +300,7 @@ impl MemoryAdapter {
             Some(idempotency_key),
             request,
         )?;
-        let requirements = vec![space_wide("admin")];
+        let requirements = vec![admission::space_requirement("admin")];
         let admission = Admission {
             operation,
             space: &op.space,
@@ -401,7 +381,7 @@ impl MemoryAdapter {
             None,
             &raw,
         )?;
-        let requirements = vec![subject_scoped("capture", subject_id)];
+        let requirements = vec![admission::subject_requirement("capture", subject_id)];
         let admission = Admission {
             operation: op.operation,
             space: &op.space,
@@ -522,7 +502,7 @@ impl MemoryAdapter {
             Some(request.idempotency_key.as_str()),
             &raw,
         )?;
-        let requirements = vec![subject_scoped("admin", subject_id.as_str())];
+        let requirements = vec![admission::subject_requirement("admin", subject_id.as_str())];
         let admission = Admission {
             operation: op.operation,
             space: &op.space,
@@ -615,7 +595,7 @@ impl MemoryAdapter {
             principal_id,
             space.as_str(),
             now,
-            &space_wide("admin"),
+            &admission::space_requirement("admin"),
         );
         let requested = request
             .principal_id
@@ -726,7 +706,7 @@ impl MemoryAdapter {
             ),
             None => None,
         };
-        let requirements = vec![space_wide("admin")];
+        let requirements = vec![admission::space_requirement("admin")];
         let issued = IssuedGrant {
             capabilities: &issued_capabilities,
             subject_id: subject_id.as_deref(),
@@ -802,7 +782,7 @@ impl MemoryAdapter {
             Some(request.idempotency_key.as_str()),
             &raw,
         )?;
-        let requirements = vec![space_wide("admin")];
+        let requirements = vec![admission::space_requirement("admin")];
         let admission = Admission {
             operation: op.operation,
             space: &op.space,

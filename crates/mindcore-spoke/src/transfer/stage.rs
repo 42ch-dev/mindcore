@@ -11,9 +11,7 @@ use chrono::{DateTime, Utc};
 use mindcore_base::ir::MemoryRepository;
 use mindcore_sqlite::MemoryImportRow;
 use serde_json::{json, Value};
-use spoke_operations::{
-    validate_memory_imports_stage, GrantRequirement, SpokeRejectCode, SpokeResult,
-};
+use spoke_operations::{validate_memory_imports_stage, SpokeRejectCode, SpokeResult};
 use spoke_schemas::{
     MemoryExportBundle, MemoryImportsStageRequest, MemoryImportsStageResponse, Principal,
 };
@@ -31,17 +29,6 @@ use crate::wire;
 use crate::{mint, principal_id, MemoryAdapter, MemoryStage, Tx};
 
 pub(crate) const STAGE: &str = "memory.imports.stage";
-
-/// The space-wide coverage every import mutation needs.
-pub(super) fn space_requirement(capability: &str) -> GrantRequirement<'_> {
-    GrantRequirement {
-        capability,
-        subject_id: None,
-        context_ids: Vec::new(),
-        reads_shared: false,
-        subject_all: true,
-    }
-}
 
 fn validated(result: SpokeResult<()>) -> AResult<()> {
     match result {
@@ -453,8 +440,8 @@ impl MemoryAdapter {
             space: &op.space,
             principal: principal_id,
             coverage: Coverage::Requirements(vec![
-                space_requirement("transfer"),
-                space_requirement("admin"),
+                admission::space_all_requirement("transfer"),
+                admission::space_all_requirement("admin"),
             ]),
             issuance: None,
             subject_gate: None,

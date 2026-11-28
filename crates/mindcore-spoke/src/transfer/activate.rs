@@ -27,7 +27,7 @@ use mindcore_base::ir::{
 };
 use mindcore_sqlite::{MemoryImportRow, SqliteMemoryRepository};
 
-use super::stage::{conflict, expired, expiry_conflict, space_requirement};
+use super::stage::{conflict, expired, expiry_conflict};
 use crate::admission::{self, Admission, Coverage};
 use crate::policy;
 use crate::project;
@@ -931,8 +931,8 @@ impl MemoryAdapter {
             space: &op.space,
             principal: principal_id,
             coverage: Coverage::Requirements(vec![
-                space_requirement("transfer"),
-                space_requirement("admin"),
+                admission::space_all_requirement("transfer"),
+                admission::space_all_requirement("admin"),
             ]),
             issuance: None,
             subject_gate: None,
@@ -1074,8 +1074,8 @@ impl MemoryAdapter {
             space: &op.space,
             principal: principal_id,
             coverage: Coverage::Requirements(vec![
-                space_requirement("transfer"),
-                space_requirement("admin"),
+                admission::space_all_requirement("transfer"),
+                admission::space_all_requirement("admin"),
             ]),
             issuance: None,
             subject_gate: None,
