@@ -14,7 +14,7 @@ use sqlx::{Executor, Row, Sqlite, Transaction};
 
 use mindcore_base::boundary::CallerId;
 use mindcore_base::ids::{mint, MindId, SpaceId};
-use mindcore_base::ir::{MemoryGrantRow, MemoryRepository, MemorySpaceRow};
+use mindcore_base::ir::{expiry_passed, MemoryGrantRow, MemoryRepository, MemorySpaceRow};
 use mindcore_base::knowledge::KnowledgeScope;
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
 use spoke_schemas::knowledge_entry::{KnowledgeEntryBody, KnowledgeEntryCanonicalName};
@@ -324,17 +324,6 @@ fn visible_id_of(row: &SqliteRow) -> Option<(String, Option<String>, String, Str
     ))
 }
 
-fn live(expires_at: &Option<String>) -> bool {
-    let now = Utc::now();
-    match expires_at {
-        None => true,
-        Some(raw) => match chrono::DateTime::parse_from_rfc3339(raw) {
-            Ok(at) => at.with_timezone(&Utc) > now,
-            Err(_) => false,
-        },
-    }
-}
-
 /// One joined row becomes a Mind; the strict status decode refuses a row the schema's CHECK
 /// forbids, and the fixed message names no stored value.
 fn mind_of(
@@ -401,7 +390,7 @@ async fn read_visible(store: &MindStore, caller: &CallerId) -> SpokeResult<Vec<M
         if emitted.as_deref() == Some(space_id.as_str()) {
             continue;
         }
-        if !live(&expires_at) {
+        if expiry_passed(expires_at.as_deref(), Utc::now()) {
             continue;
         }
         if !row_decodes(&capabilities_json, &context_ids_json) {
@@ -458,7 +447,7 @@ async fn read_one_visible(
         else {
             continue;
         };
-        if !live(&expires_at) {
+        if expiry_passed(expires_at.as_deref(), Utc::now()) {
             continue;
         }
         if !row_decodes(&capabilities_json, &context_ids_json) {
@@ -514,7 +503,7 @@ pub async fn visible_mind_ids(
         if emitted.as_deref() == Some(space_id.as_str()) {
             continue;
         }
-        if !live(&expires_at) {
+        if expiry_passed(expires_at.as_deref(), Utc::now()) {
             continue;
         }
         if !row_decodes(&capabilities_json, &context_ids_json) {

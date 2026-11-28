@@ -3,6 +3,7 @@
 //! Timestamps keep their original strings, and revision numbers are not narrowed on decode.
 //! Opaque nested payloads retain their value trees; the wire codec checks closed shapes.
 
+use chrono::{DateTime, Utc};
 use serde_json::{Map, Number, Value};
 
 use crate::{
@@ -263,6 +264,18 @@ pub struct MemoryGrantRow {
     pub revision: Number,
     pub created_at: String,
     pub extensions: Map<String, Value>,
+}
+
+/// Whether a stored expiry instant has passed. RFC 3339 offsets are honoured, so a `+hh:mm`
+/// expiry is compared as an instant and never as text; an unparseable value is expired.
+pub fn expiry_passed(expires_at: Option<&str>, now: DateTime<Utc>) -> bool {
+    let Some(raw) = expires_at else {
+        return false;
+    };
+    match chrono::DateTime::parse_from_rfc3339(raw) {
+        Ok(at) => at.with_timezone(&Utc) <= now,
+        Err(_) => true,
+    }
 }
 
 /// The adapter-resolved placement scope of a read: which placements the admitted set may
