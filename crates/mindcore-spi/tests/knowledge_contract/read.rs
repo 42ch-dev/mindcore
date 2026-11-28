@@ -62,6 +62,13 @@ pub(super) async fn read_group(store: &dyn DocumentStore, reader: &dyn ReadBindi
         store.log(&v1, &v1).await.expect("log one"),
         vec![changes[0].clone()]
     );
+    // A newest-first range is refused, not answered as an empty history.
+    assert_eq!(
+        store.log(&v3, &v1).await,
+        Err(KnowledgeError::InvalidDocument(
+            "log range is newest-first".to_owned()
+        ))
+    );
 
     // Diff endpoints are echoed, not inferred, and the section delta is exact:
     // `Beta` left, `Gamma` arrived, and the fenced `# Decoy` is no section.

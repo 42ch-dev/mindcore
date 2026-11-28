@@ -426,6 +426,11 @@ impl DocumentStore for ExternalStore {
                 "log range spans two documents".to_owned(),
             ));
         }
+        if from.version > to.version {
+            return Err(KnowledgeError::InvalidDocument(
+                "log range is newest-first".to_owned(),
+            ));
+        }
         let state = self.lock();
         let chain = state
             .chains

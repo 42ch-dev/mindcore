@@ -388,7 +388,9 @@ pub trait DocumentStore: Send + Sync {
     /// Changes for one document, oldest first.
     async fn changes(&self, document: &DocumentRef) -> Result<Vec<ChangeEntry>, KnowledgeError>;
 
-    /// Log between two versions, inclusive of `to`.
+    /// Log between two versions, oldest first and inclusive of `to`. `from` must
+    /// not be newer than `to`: a reversed range is `InvalidDocument`, and a
+    /// version outside the chain is `NotFound`.
     async fn log(
         &self,
         from: &DocumentVersion,
