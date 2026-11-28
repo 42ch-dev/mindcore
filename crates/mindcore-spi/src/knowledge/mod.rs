@@ -335,12 +335,14 @@ pub trait DocumentStore: Send + Sync {
 
     /// Publish a related set. The refusal order is fixed: `AttemptRevoked`,
     /// `NotFound("attempt")`, `CapabilityUnavailable("knowledge.publish.atomic")`
-    /// when `require_atomic` is unmet, an empty batch, `StagingExpired`, a candidate
-    /// that disagrees with its staged record, a repeated staging credential, a
-    /// duplicate target under `require_atomic`, `StaleBase` for the first moved
-    /// parent, an existing decision ref for this `operation_id`, the lineage id
-    /// mismatch, and a lineage write failure. Every one of them precedes the
-    /// decision ref.
+    /// when `require_atomic` is unmet, an empty batch, then a per-candidate pass
+    /// **in input order** that answers `StagingExpired` for a missing credential or
+    /// `InvalidDocument` when that candidate disagrees with its staged record —
+    /// whichever hits first, candidate by candidate. Only then: a repeated staging
+    /// credential, a duplicate target under `require_atomic`, `StaleBase` for the
+    /// first moved parent, an existing decision ref for this `operation_id`, the
+    /// lineage id mismatch, and a lineage write failure. Every one of them
+    /// precedes the decision ref.
     ///
     /// Publish a related set: one batch decision ref keyed by `operation_id`,
     /// then each head by its own compare-and-swap. A successful result names
