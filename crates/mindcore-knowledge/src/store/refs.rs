@@ -133,28 +133,78 @@ pub fn attempt(attempt: &str) -> Result<String, KnowledgeError> {
     ))
 }
 
-/// `refs/mindcore/batch/<enc op>` — the decision ref, deleted at settlement.
+/// The principal-qualified operation id: `enc(principal_id)` + `/` + `enc(request_id)`.
+///
+/// Two principals may choose the same request id, so the operation id carries the principal; `enc`
+/// never emits `/`, so the separator is the only one in the value and the pair is injective per
+/// segment. The gate passes this value to `publish_batch` / `settle_pending`.
+pub fn operation_id(principal_id: &str, request_id: &str) -> Result<String, KnowledgeError> {
+    Ok(format!(
+        "{}/{}",
+        enc("principal id", principal_id.as_bytes())?,
+        enc("request id", request_id.as_bytes())?
+    ))
+}
+
+/// One operation ref: a qualified id is two segments, a bare id is one.
+///
+/// The segments of a qualified id are already `enc` output from [`operation_id`], so they are
+/// inserted verbatim — re-encoding them would escape every `%` a second time. They are still
+/// re-encoded once for comparison so a caller cannot inject a non-canonical or malformed segment.
+/// Production names every operation through [`operation_id`]; the one-component form is the store's
+/// own tests and any operation a caller named before the principal became part of the id.
+fn operation_ref(namespace: &str, operation_id: &str) -> Result<String, KnowledgeError> {
+    let name = match operation_id.split_once('/') {
+        Some((principal, request)) => {
+            let canonical = format!(
+                "{}/{}",
+                enc("principal id", &dec(principal))?,
+                enc("request id", &dec(request))?
+            );
+            if canonical != operation_id {
+                return Err(KnowledgeError::InvalidDocument(
+                    "the operation id is not the canonical principal-qualified form".to_owned(),
+                ));
+            }
+            format!("{ROOT}/{namespace}/{principal}/{request}")
+        }
+        None => format!(
+            "{ROOT}/{namespace}/{}",
+            enc("operation id", operation_id.as_bytes())?
+        ),
+    };
+    checked(name)
+}
+
+/// The operation id a `batch/`, `lineage/` or `settled/` ref name carries.
+///
+/// The answer is the encoded spelling the constructors take back verbatim: two encoded segments are
+/// a qualified id, one is a bare id. `None` for a name outside the namespace, an empty segment, or
+/// more than two segments.
+pub fn operation_of(name: &str, namespace: &str) -> Option<String> {
+    let suffix = name.strip_prefix(&format!("{ROOT}/{namespace}/"))?;
+    let mut segments = suffix.split('/');
+    let first = segments.next().filter(|segment| !segment.is_empty())?;
+    match segments.next() {
+        Some(second) if !second.is_empty() => Some(format!("{first}/{second}")),
+        Some(_) => None,
+        None => Some(first.to_string()),
+    }
+}
+
+/// `refs/mindcore/batch/<op>` — the decision ref, deleted at settlement.
 pub fn batch(operation_id: &str) -> Result<String, KnowledgeError> {
-    checked(format!(
-        "{ROOT}/batch/{}",
-        enc("operation id", operation_id.as_bytes())?
-    ))
+    operation_ref("batch", operation_id)
 }
 
-/// `refs/mindcore/lineage/<enc op>` — the retained lineage record.
+/// `refs/mindcore/lineage/<op>` — the retained lineage record.
 pub fn lineage(operation_id: &str) -> Result<String, KnowledgeError> {
-    checked(format!(
-        "{ROOT}/lineage/{}",
-        enc("operation id", operation_id.as_bytes())?
-    ))
+    operation_ref("lineage", operation_id)
 }
 
-/// `refs/mindcore/settled/<enc op>` — the retained settlement record.
+/// `refs/mindcore/settled/<op>` — the retained settlement record.
 pub fn settled(operation_id: &str) -> Result<String, KnowledgeError> {
-    checked(format!(
-        "{ROOT}/settled/{}",
-        enc("operation id", operation_id.as_bytes())?
-    ))
+    operation_ref("settled", operation_id)
 }
 
 fn checked(name: String) -> Result<String, KnowledgeError> {
@@ -328,9 +378,21 @@ mod tests {
             lineage("op 1").expect("lineage"),
             "refs/mindcore/lineage/op%201"
         );
+        // A principal-qualified operation id is two encoded segments (§2.5); each segment is
+        // escaped on its own, so the `/` between them is the only literal separator.
+        let qualified = operation_id("peer.acme", "req/1").expect("operation id");
+        assert_eq!(qualified, "peer%2Eacme/req%2F1");
         assert_eq!(
-            settled("op/1").expect("settled"),
-            "refs/mindcore/settled/op%2F1"
+            settled(&qualified).expect("settled"),
+            "refs/mindcore/settled/peer%2Eacme/req%2F1"
+        );
+        assert_eq!(
+            operation_of("refs/mindcore/settled/peer%2Eacme/req%2F1", "settled").as_deref(),
+            Some("peer%2Eacme/req%2F1")
+        );
+        assert_eq!(
+            operation_of("refs/mindcore/settled/op%201", "settled").as_deref(),
+            Some("op%201")
         );
         // Two candidates of one document under one attempt never collide.
         let other =

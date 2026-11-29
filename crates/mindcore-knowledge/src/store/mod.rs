@@ -52,8 +52,9 @@ mod stage;
 pub use objects::reads;
 
 pub use objects::{read_attribution, Attribution, Dependency};
+pub use refs::operation_id;
 
-pub use recovery::{SettledRecord, SettledState};
+pub use recovery::SettledRecord;
 pub use stage::AttemptState;
 
 use std::path::{Path, PathBuf};
@@ -503,7 +504,7 @@ impl GitDocumentStore {
     /// could report a batch that settled between the two listings.
     pub fn pending_batches(&self) -> Result<Vec<String>, KnowledgeError> {
         let repo = self.repo();
-        let operations = operation_ids(repo, &format!("{}/batch/", refs::ROOT))?;
+        let operations = operation_ids(repo, "batch")?;
         // A test can park here — after the listing, before the outcome reads. This is the exact
         // window in which a settlement writes its durable record while its decision ref still
         // exists, so a snapshot taken before the listing could report the batch as pending.
@@ -516,6 +517,35 @@ impl GitDocumentStore {
             }
         }
         Ok(pending)
+    }
+
+    /// Whether `operation_id` holds a decision ref.
+    ///
+    /// The raw ref read, beside [`pending_batches`](Self::pending_batches)'s decided-and-unsettled
+    /// answer: the receipt decider reads this first and the settled record second, the opposite of
+    /// settlement's write order, so a batch settling between the two reads is never missed.
+    pub fn has_batch(&self, operation_id: &str) -> Result<bool, KnowledgeError> {
+        Ok(self.repo.read_ref(&refs::batch(operation_id)?)?.is_some())
+    }
+
+    /// The newest commit below `document`'s head carrying this request's and principal's
+    /// attribution, at or after `since_seconds`, within `depth` commits of the head.
+    pub fn attributed_ancestor(
+        &self,
+        document: &DocumentRef,
+        request_id: &str,
+        principal_id: &str,
+        since_seconds: i64,
+        depth: usize,
+    ) -> Result<Option<(u64, String)>, KnowledgeError> {
+        history::attributed_ancestor(
+            self.repo(),
+            document,
+            request_id,
+            principal_id,
+            since_seconds,
+            depth,
+        )
     }
 
     /// Every head in one collection: one ref listing plus one commit read per head, with no
@@ -570,11 +600,11 @@ impl GitDocumentStore {
 ///
 /// An operation id is the ref's last component, encoded like every other component; the
 /// batch reader decodes it the same way, so the two agree on the spelling.
-fn operation_ids(repo: &Repo, prefix: &str) -> Result<Vec<String>, KnowledgeError> {
+fn operation_ids(repo: &Repo, namespace: &str) -> Result<Vec<String>, KnowledgeError> {
     let mut ids = Vec::new();
-    for (name, _) in repo.list_refs(prefix)? {
-        if let Some(component) = name.rsplit('/').next() {
-            ids.push(String::from_utf8_lossy(&refs::dec(component)).into_owned());
+    for (name, _) in repo.list_refs(&format!("{}/{namespace}/", refs::ROOT))? {
+        if let Some(operation) = refs::operation_of(&name, namespace) {
+            ids.push(operation);
         }
     }
     Ok(ids)

@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use mindcore_knowledge::store::{Attribution, GitDocumentStore};
+use mindcore_knowledge::store::{operation_id, Attribution, GitDocumentStore};
 use mindcore_spi::knowledge::{DocumentRef, DocumentStore, StageRequest, StagedCandidate};
 use mindcore_spoke::entry::intent::{self, Admission};
 use mindcore_spoke::entry::receipt::{receipt, Outcome, Receipt};
@@ -83,6 +83,11 @@ async fn tenant() -> Tenant {
     }
 }
 
+/// The principal-qualified operation id every decided batch is named by (§2.5).
+fn operation(principal_id: &str, request_id: &str) -> String {
+    operation_id(principal_id, request_id).expect("the operation id")
+}
+
 fn document(entry_id: &str) -> DocumentRef {
     DocumentRef {
         collection: COLLECTION.to_string(),
@@ -115,8 +120,33 @@ fn targets<'a>(entry_ids: &[&'a str]) -> Vec<AdmittedTarget<'a>> {
 
 /// Admit one request the way the gate's step 1b does.
 async fn admit(pool: &SqlitePool, principal_id: &str, request_id: &str, entry_ids: &[&str]) {
+    admit_as(
+        pool,
+        principal_id,
+        request_id,
+        entry_ids,
+        TargetOperation::Create,
+    )
+    .await;
+}
+
+/// Admit a request whose targets already exist, as an update of each.
+async fn admit_as(
+    pool: &SqlitePool,
+    principal_id: &str,
+    request_id: &str,
+    entry_ids: &[&str],
+    operation: TargetOperation,
+) {
     let digest = "0".repeat(64);
-    let admitted = targets(entry_ids);
+    let admitted: Vec<AdmittedTarget<'_>> = entry_ids
+        .iter()
+        .map(|entry_id| AdmittedTarget {
+            collection: COLLECTION,
+            entry_id,
+            operation,
+        })
+        .collect();
     let intent = NewIntent {
         principal_id,
         request_id,
@@ -244,7 +274,13 @@ async fn a_decided_batch_answers_in_flight_until_it_settles() {
     let b = stage(&tenant.store, &attempt, "spec.b", PRINCIPAL, REQUEST, None).await;
     let decided = tenant
         .store
-        .publish_batch(REQUEST, &attempt, &[a.clone(), b.clone()], None, false)
+        .publish_batch(
+            &operation(PRINCIPAL, REQUEST),
+            &attempt,
+            &[a.clone(), b.clone()],
+            None,
+            false,
+        )
         .await
         .expect("the decision");
     assert!(decided.is_committed(), "both targets published");
@@ -255,10 +291,15 @@ async fn a_decided_batch_answers_in_flight_until_it_settles() {
         None,
         "in_flight is never stored"
     );
+    assert_eq!(
+        tenant.store.pending_batches().expect("pending batches"),
+        vec![operation(PRINCIPAL, REQUEST)],
+        "the decided set names the principal-qualified operation"
+    );
 
     assert_eq!(
         tenant.store.settle_pending().expect("settlement"),
-        vec![REQUEST.to_string()]
+        vec![operation(PRINCIPAL, REQUEST)]
     );
     let answer = decide(&tenant, PRINCIPAL, REQUEST).await;
     assert_eq!(
@@ -274,11 +315,11 @@ async fn a_decided_batch_answers_in_flight_until_it_settles() {
     );
 }
 
-/// Row 3 with an incomplete record: the batch settled with one candidate unpublished, so the
-/// answer carries the target's published outcome and the receipt says `incomplete`, never
-/// `committed`.
+/// Row 3 where a target was re-staged: the store records two candidates for one target and calls the
+/// batch `incomplete`, but every target the intent names is published, so the receipt is
+/// `committed` and agrees with its own outcomes (§2.1 classifies targets, not candidates).
 #[tokio::test]
-async fn a_batch_settled_incomplete_answers_incomplete_with_its_outcomes() {
+async fn a_re_staged_target_answers_committed_when_every_target_published() {
     let tenant = tenant().await;
     admit(&tenant.db.pool, PRINCIPAL, REQUEST, &["spec.a", "spec.b"]).await;
     let attempt = tenant.store.begin_attempt().await.expect("attempt");
@@ -291,7 +332,7 @@ async fn a_batch_settled_incomplete_answers_incomplete_with_its_outcomes() {
     let decided = tenant
         .store
         .publish_batch(
-            REQUEST,
+            &operation(PRINCIPAL, REQUEST),
             &attempt,
             &[a.clone(), b_first.clone(), b_second],
             None,
@@ -302,25 +343,128 @@ async fn a_batch_settled_incomplete_answers_incomplete_with_its_outcomes() {
     assert!(!decided.is_committed(), "one candidate lost its swap");
     assert_eq!(
         tenant.store.settle_pending().expect("settlement"),
-        vec![REQUEST.to_string()]
+        vec![operation(PRINCIPAL, REQUEST)]
     );
 
     let answer = decide(&tenant, PRINCIPAL, REQUEST).await;
     assert_eq!(
         answer,
-        Receipt::Incomplete(vec![
+        Receipt::Committed(vec![
             published("spec.a", 1, a.commit.0.clone()),
             published("spec.b", 1, b_first.commit.0.clone()),
         ])
     );
     let stored = row(&tenant.db.pool, PRINCIPAL, REQUEST).await;
-    assert_eq!(stored.receipt, Some(ReceiptState::Incomplete));
+    assert_eq!(stored.receipt, Some(ReceiptState::Committed));
     assert_eq!(stored.state, IntentState::Settled);
 }
 
-/// Row 1 before every store read: the same request id under another principal is another key.
+/// Row 5 accepts a superseded publication: a later legitimate write moved the head, so the head no
+/// longer names this request, and the bounded history walk finds the commit this request made.
 #[tokio::test]
-async fn another_principals_request_is_unknown_even_with_a_settled_batch() {
+async fn a_superseded_publication_is_recovered_from_history() {
+    let tenant = tenant().await;
+    admit(&tenant.db.pool, PRINCIPAL, REQUEST, &["spec.policy"]).await;
+    let first = tenant.store.begin_attempt().await.expect("attempt");
+    let v1 = stage(
+        &tenant.store,
+        &first,
+        "spec.policy",
+        PRINCIPAL,
+        REQUEST,
+        None,
+    )
+    .await;
+    tenant.store.publish(&first, &v1).await.expect("publish v1");
+
+    let later = tenant.store.begin_attempt().await.expect("attempt");
+    let v2 = stage(
+        &tenant.store,
+        &later,
+        "spec.policy",
+        PRINCIPAL,
+        "req-later",
+        Some(1),
+    )
+    .await;
+    tenant.store.publish(&later, &v2).await.expect("publish v2");
+
+    assert_eq!(
+        decide(&tenant, PRINCIPAL, REQUEST).await,
+        Receipt::Committed(vec![published("spec.policy", 1, v1.commit.0.clone())])
+    );
+    assert_eq!(
+        row(&tenant.db.pool, PRINCIPAL, REQUEST).await.receipt,
+        Some(ReceiptState::Committed)
+    );
+
+    // A request that never published against the same history stays unknown.
+    admit_as(
+        &tenant.db.pool,
+        PRINCIPAL,
+        "req-never",
+        &["spec.policy"],
+        TargetOperation::Update,
+    )
+    .await;
+    assert_eq!(
+        decide(&tenant, PRINCIPAL, "req-never").await,
+        Receipt::Unknown
+    );
+}
+
+/// The history walk never crosses the intent's `created_at`: a commit older than the intent cannot
+/// be its publication. The test forges a future `created_at` (the only durable bound the walk reads)
+/// so the bound, not the attribution, decides the answer.
+#[tokio::test]
+async fn a_publication_older_than_the_intent_is_not_proof() {
+    let tenant = tenant().await;
+    admit(&tenant.db.pool, PRINCIPAL, REQUEST, &["spec.policy"]).await;
+    let first = tenant.store.begin_attempt().await.expect("attempt");
+    let v1 = stage(
+        &tenant.store,
+        &first,
+        "spec.policy",
+        PRINCIPAL,
+        REQUEST,
+        None,
+    )
+    .await;
+    tenant.store.publish(&first, &v1).await.expect("publish v1");
+
+    let later = tenant.store.begin_attempt().await.expect("attempt");
+    let v2 = stage(
+        &tenant.store,
+        &later,
+        "spec.policy",
+        PRINCIPAL,
+        "req-later",
+        Some(1),
+    )
+    .await;
+    tenant.store.publish(&later, &v2).await.expect("publish v2");
+
+    sqlx::query(
+        "UPDATE write_intents SET created_at = ? WHERE principal_id = ? AND request_id = ?",
+    )
+    .bind("2099-01-01T00:00:00.000000000Z")
+    .bind(PRINCIPAL)
+    .bind(REQUEST)
+    .execute(&tenant.db.pool)
+    .await
+    .expect("the forged bound");
+
+    assert_eq!(
+        decide(&tenant, PRINCIPAL, REQUEST).await,
+        Receipt::Unknown,
+        "the walk stopped before the commit the intent predates"
+    );
+}
+
+/// §2.5: one request id under two principals is two operation ids, so each principal answers from
+/// its own records — one committed, one unknown — and neither reads the other's settled batch.
+#[tokio::test]
+async fn two_principals_with_one_request_id_each_answer_from_their_own_records() {
     let tenant = tenant().await;
     admit(&tenant.db.pool, PRINCIPAL, REQUEST, &["spec.a", "spec.b"]).await;
     let attempt = tenant.store.begin_attempt().await.expect("attempt");
@@ -328,18 +472,31 @@ async fn another_principals_request_is_unknown_even_with_a_settled_batch() {
     let b = stage(&tenant.store, &attempt, "spec.b", PRINCIPAL, REQUEST, None).await;
     tenant
         .store
-        .publish_batch(REQUEST, &attempt, &[a, b], None, false)
+        .publish_batch(
+            &operation(PRINCIPAL, REQUEST),
+            &attempt,
+            &[a, b],
+            None,
+            false,
+        )
         .await
         .expect("the decision");
     assert_eq!(
         tenant.store.settle_pending().expect("settlement"),
-        vec![REQUEST.to_string()]
+        vec![operation(PRINCIPAL, REQUEST)]
     );
 
+    assert!(matches!(
+        decide(&tenant, PRINCIPAL, REQUEST).await,
+        Receipt::Committed(_)
+    ));
+
+    // The other principal admitted the same request id for its own target and never published it.
+    admit(&tenant.db.pool, "peer.globex", REQUEST, &["spec.c"]).await;
     assert_eq!(
         decide(&tenant, "peer.globex", REQUEST).await,
         Receipt::Unknown,
-        "a settled record under this id is not the other principal's receipt"
+        "the first principal's settled record is not this principal's receipt"
     );
 }
 

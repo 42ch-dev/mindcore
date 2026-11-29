@@ -196,10 +196,9 @@ impl PendingDecisions {
     fn refresh(&mut self, repo: &Repo) -> Result<(), KnowledgeError> {
         self.entries.clear();
         for (name, commit) in repo.list_refs(&format!("{}/batch/", refs::ROOT))? {
-            let Some(candidate) = name.rsplit('/').next().map(refs::dec) else {
+            let Some(operation_id) = refs::operation_of(&name, "batch") else {
                 continue;
             };
-            let operation_id = String::from_utf8_lossy(&candidate).into_owned();
             if let std::collections::hash_map::Entry::Vacant(slot) = self.records.entry(commit) {
                 let record = batch::read_record(repo, commit).map_err(|error| {
                     KnowledgeError::ProviderFailed(format!("batch record {name}: {error}"))
@@ -685,10 +684,9 @@ fn attempt_pending(
         shared: std::collections::BTreeSet::new(),
     };
     for (name, commit) in repo.list_refs(&format!("{}/batch/", refs::ROOT))? {
-        let Some(candidate) = name.rsplit('/').next().map(refs::dec) else {
+        let Some(candidate) = refs::operation_of(&name, "batch") else {
             continue;
         };
-        let candidate = String::from_utf8_lossy(&candidate).into_owned();
         if candidate == operation_id {
             continue;
         }
@@ -759,10 +757,9 @@ pub fn recover(repo: &Repo) -> Result<(), KnowledgeError> {
     //    so the pending list is the complete candidate set and the archive is never enumerated
     //    (QC3-01).
     for (name, batch_commit) in &pending_batch {
-        let Some(operation_id) = name.rsplit('/').next().map(refs::dec) else {
+        let Some(operation_id) = refs::operation_of(name, "batch") else {
             continue;
         };
-        let operation_id = String::from_utf8_lossy(&operation_id).into_owned();
         let Some(record) = settled_outcome(repo, &operation_id)? else {
             // Undecided or already rolled forward: phase 2 handles the decision.
             continue;
