@@ -175,7 +175,7 @@ async fn seed_versions(store: &dyn DocumentStore) {
 /// Fenced code is skipped and only levels 1–6 count, so the suite and the
 /// external witness agree with the providers' documented diff rule: a fenced
 /// `# decoy` is not a section and neither is `####### level-seven`.
-fn headings(bytes: &[u8]) -> Vec<(usize, String)> {
+fn headings(bytes: &[u8]) -> Vec<(usize, String, usize)> {
     let text = String::from_utf8_lossy(bytes).into_owned();
     let mut found = Vec::new();
     let mut fence: Option<(char, usize)> = None;
@@ -204,7 +204,13 @@ fn headings(bytes: &[u8]) -> Vec<(usize, String)> {
             None | Some(b' ' | b'\t' | b'\n')
         );
         if (1..=6).contains(&level) && separated {
-            found.push((offset + indent, trimmed[level..].trim().to_owned()));
+            // The text starts after the marker run and ALL the separating whitespace,
+            // not after an assumed single space, so a multi-space heading still yields a
+            // real text slice rather than one shifted into the gap.
+            let after_marker = &trimmed[level..];
+            let gap = after_marker.len() - after_marker.trim_start().len();
+            let text_start = offset + indent + level + gap;
+            found.push((offset + indent, after_marker.trim().to_owned(), text_start));
         }
         offset += line.len();
     }
@@ -277,7 +283,9 @@ fn digest(text: &str) -> String {
 }
 
 /// The suite's deterministic `Compiler`: ATX heading lines split the sections,
-/// spans are half-open byte ranges, and nothing is ever a violation.
+/// spans are half-open byte ranges, `span_digest` hashes the span bytes,
+/// `fingerprint` hashes the body after the heading line, and nothing is ever a
+/// violation.
 #[derive(Default)]
 struct LineCompiler;
 
@@ -292,19 +300,27 @@ impl Compiler for LineCompiler {
         let sections = found
             .iter()
             .enumerate()
-            .map(|(index, (start, heading))| {
-                let end = found.get(index + 1).map_or(text.len(), |(next, _)| *next);
+            .map(|(index, (start, heading, text_start))| {
+                let end = found.get(index + 1).map_or(text.len(), |(next, ..)| *next);
+                let line = &text[*start..end];
+                let level = line.len() - line.trim_start_matches('#').len();
+                let body = line.find('\n').map_or(end, |newline| start + newline + 1);
                 Section {
                     id: heading.clone(),
+                    id_span: *text_start..*text_start + heading.len(),
                     heading: heading.clone(),
+                    level: u8::try_from(level).unwrap_or(6),
+                    kind: "section".to_owned(),
                     span: *start..end,
-                    digest: digest(&text[*start..end]),
+                    span_digest: digest(&text[*start..end]),
+                    fingerprint: digest(&text[body..end]),
                 }
             })
             .collect();
         Ok(Compilation {
+            metadata: None,
             sections,
-            outline: found.into_iter().map(|(_, heading)| heading).collect(),
+            outline: found.into_iter().map(|(.., heading, _)| heading).collect(),
             digest: digest(&text),
             violations: Vec::new(),
         })
@@ -467,7 +483,9 @@ async fn a_provider_without_atomic_publication_is_refused_before_any_write() {
     writable::writable_publication_group(&store).await;
 }
 
-/// The suite's fixture compiler itself: half-open spans over ATX headings.
+/// The suite's fixture compiler itself: half-open spans over ATX headings, the
+/// heading's level, and a span digest that covers the whole span while the
+/// fingerprint covers only the body after the heading line.
 #[test]
 fn line_compiler_splits_atx_headings_into_half_open_spans() {
     let compilation = LineCompiler.compile(V2).expect("compile");
@@ -476,13 +494,38 @@ fn line_compiler_splits_atx_headings_into_half_open_spans() {
         compilation
             .sections
             .iter()
-            .map(|section| (section.id.as_str(), section.span.clone()))
+            .map(|section| (section.id.as_str(), section.level, section.span.clone()))
             .collect::<Vec<_>>(),
         vec![
-            ("Alpha", 0..V2_BETA_OFFSET),
-            ("Beta", V2_BETA_OFFSET..V2.len())
+            ("Alpha", 1, 0..V2_BETA_OFFSET),
+            ("Beta", 2, V2_BETA_OFFSET..V2.len())
         ]
     );
+    let (alpha, beta) = (&compilation.sections[0], &compilation.sections[1]);
+    // `id_span` names the id token itself: the exact bytes equal to `id`, with no
+    // `#` and no separating space. A span starting at the section start would slice
+    // `# Alp`, which is why asserting the enclosing span alone proves nothing here.
+    assert_eq!(&V2[alpha.id_span.clone()], b"Alpha");
+    assert_eq!(&V2[beta.id_span.clone()], b"Beta");
+    // A heading whose marker is followed by more than one space still slices its text,
+    // not the gap: the offset comes from the real text start.
+    let wide = LineCompiler
+        .compile(b"#   Wide\n\nbody\n")
+        .expect("compile");
+    assert_eq!(
+        &b"#   Wide\n\nbody\n"[wide.sections[0].id_span.clone()],
+        b"Wide"
+    );
+    // Preceded by exactly `# ` (the marker and its one separating space).
+    assert_eq!(&V2[alpha.id_span.start - 2..alpha.id_span.start], b"# ");
+    // The span digest covers the span's exact bytes, trailing blank line and all.
+    assert_eq!(alpha.span_digest, digest("# Alpha\n\none\n\n"));
+    assert_eq!(beta.span_digest, digest("## Beta\n\ntwo\n"));
+    // The fingerprint covers the body after the heading line. Both bodies below
+    // hold no blank-line run for the product normaliser to drop, so the raw
+    // fixture value is the value a normalising compiler derives too.
+    assert_eq!(beta.fingerprint, digest("\ntwo\n"));
+    assert_ne!(beta.span_digest, beta.fingerprint);
     assert_eq!(
         compilation.outline,
         vec!["Alpha".to_owned(), "Beta".to_owned()]
@@ -491,4 +534,13 @@ fn line_compiler_splits_atx_headings_into_half_open_spans() {
     let single = LineCompiler.compile(V1).expect("compile");
     assert_eq!(single.sections.len(), 1);
     assert_eq!(single.sections[0].span, 0..V1.len());
+    assert_eq!(single.sections[0].fingerprint, digest("\none\n"));
+
+    // A heading-only edit moves the span bytes but leaves the body, and so the
+    // fingerprint, equal.
+    let retitled = LineCompiler
+        .compile(b"# Alpha\n\none\n\n## Better\n\ntwo\n")
+        .expect("compile");
+    assert_ne!(retitled.sections[1].span_digest, beta.span_digest);
+    assert_eq!(retitled.sections[1].fingerprint, beta.fingerprint);
 }

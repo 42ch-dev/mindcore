@@ -764,8 +764,10 @@ mod tests {
     use super::*;
     use crate::knowledge::{Compilation, LineageBinding, Section};
 
-    /// Test fixture, not a product compiler: ATX headings split the sections
-    /// and the whole-document digest is a stable hash of the bytes.
+    /// Test fixture, not a product compiler: ATX headings split the sections,
+    /// the span digest hashes the span bytes, the fingerprint hashes the body
+    /// after the heading line, and the whole-document digest is a stable hash
+    /// of the bytes.
     struct HeadingsCompiler;
 
     impl Compiler for HeadingsCompiler {
@@ -775,15 +777,22 @@ mod tests {
 
         fn compile(&self, bytes: &[u8]) -> Result<Compilation, KnowledgeError> {
             let text = String::from_utf8_lossy(bytes).into_owned();
-            let mut headings: Vec<(usize, String)> = Vec::new();
+            // (span start, level, absolute end of the heading line, heading text,
+            // absolute start of the heading text). The line end is absolute, so an
+            // indented heading cannot make the body slice run past the span.
+            let mut headings: Vec<(usize, u8, usize, String, usize)> = Vec::new();
             let mut offset = 0usize;
             for line in text.split_inclusive('\n') {
                 let trimmed = line.trim_start();
                 let hashes = trimmed.len() - trimmed.trim_start_matches('#').len();
                 if hashes > 0 && trimmed[hashes..].starts_with(' ') {
+                    let indent = line.len() - trimmed.len();
                     headings.push((
-                        offset + (line.len() - trimmed.len()),
+                        offset,
+                        u8::try_from(hashes).unwrap_or(6),
+                        offset + line.len(),
                         trimmed[hashes..].trim().to_owned(),
+                        offset + indent + hashes + 1,
                     ));
                 }
                 offset += line.len();
@@ -791,23 +800,32 @@ mod tests {
             let sections = headings
                 .iter()
                 .enumerate()
-                .map(|(index, (start, heading))| {
-                    let end = headings
-                        .get(index + 1)
-                        .map_or(text.len(), |(next, _)| *next);
-                    Section {
-                        id: heading.clone(),
-                        heading: heading.clone(),
-                        span: *start..end,
-                        digest: digest(&text[*start..end]),
-                    }
-                })
+                .map(
+                    |(index, (start, level, line_end, heading, heading_start))| {
+                        let end = headings
+                            .get(index + 1)
+                            .map_or(text.len(), |(next, ..)| *next);
+                        Section {
+                            id: heading.clone(),
+                            // This fixture's id is its heading text, so the id token is
+                            // the heading text's own slice on the heading line.
+                            id_span: *heading_start..*heading_start + heading.len(),
+                            heading: heading.clone(),
+                            level: *level,
+                            kind: "section".to_owned(),
+                            span: *start..end,
+                            span_digest: digest(&text[*start..end]),
+                            fingerprint: digest(&text[*line_end..end]),
+                        }
+                    },
+                )
                 .collect();
             Ok(Compilation {
+                metadata: None,
                 sections,
                 outline: headings
                     .iter()
-                    .map(|(_, heading)| heading.clone())
+                    .map(|(.., heading, _)| heading.clone())
                     .collect(),
                 digest: digest(&text),
                 violations: Vec::new(),
@@ -1926,5 +1944,22 @@ mod tests {
             binding.ensure_view(&scope(), &doc).await,
             Err(KnowledgeError::NotFound("mind:test/alpha".to_owned()))
         );
+    }
+
+    // The witness derives the body boundary from the untrimmed line offset, so
+    // an indented heading cannot make the fingerprint slice run past the span.
+    #[test]
+    fn an_indented_heading_fingerprints_its_body_without_panicking() {
+        // A heading-only document: the old length arithmetic asked for 9..7.
+        let alone = HeadingsCompiler.compile(b"  ## A\n").expect("compile");
+        assert_eq!(alone.sections[0].span, 0..7);
+        assert_eq!(alone.sections[0].fingerprint, digest(""));
+
+        let compilation = HeadingsCompiler.compile(b"  ## A\n  x\n").expect("compile");
+        assert_eq!(compilation.sections.len(), 1);
+        let section = &compilation.sections[0];
+        assert_eq!(section.span, 0..11);
+        assert_eq!(section.level, 2);
+        assert_eq!(section.fingerprint, digest("  x\n"));
     }
 }

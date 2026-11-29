@@ -23,6 +23,10 @@ Three traits in `crates/mindcore-spi/src/knowledge/mod.rs`, all object-safe and 
 
 `KnowledgeError` is a closed `thiserror` taxonomy of nine variants — `CapabilityUnavailable(&'static str)`, `ViewStale`, `NotFound`, `StagingExpired`, `AttemptRevoked`, `StaleBase`, `AlreadyExists`, `InvalidDocument`, `ProviderFailed`. `CapabilityUnavailable` is the variant both composition and runtime read, so an unsupported operation is a distinguishable answer rather than a mis-typed success.
 
+The compilation surface is `Compilation { metadata: Option<MetadataCard>, sections: Vec<Section>, outline: Vec<String>, digest: String, violations: Vec<Violation> }`. `MetadataCard { canonical_path, summary, kind: Option<String>, tags: Vec<String>, canonical_path_span }` is the declared metadata block, and `None` when the block is missing, unrecognised or unparsable (including invalid UTF-8) as well as when it parsed but broke a key rule. `Section { id, heading, level: u8, kind, span, span_digest, fingerprint, id_span }` carries two proofs rather than one: `span_digest` hashes the span's exact bytes, so a hydration can prove it returned the bytes the handle names, and `fingerprint` hashes the normalised body after the heading line under the full document's fence context, so drift is decided over the section's content as the canonical grammar sees it — an edit that reclassifies body lines as fenced or unfenced (for example de-indenting a list-item heading) changes the fingerprint when the reclassification changes the normalised bytes — in the example the former fence content becomes indented code whose blank runs now collapse — because the canonical content changed. `span_digest` changes whenever the span bytes change, heading text or attribute edits included; `fingerprint` changes exactly when the normalised body bytes change — a direct-body edit outside the normaliser's exact equivalence (interior run-length and boundary-run blank-line edits are insignificant; interior 0↔1 transitions are significant) or a fence-context reclassification as described above.
+
+**Revised in iteration 018.** The single `Section.digest` this record first froze could not serve both jobs: one value cannot change when a heading is edited (hydration must detect it) and stay equal when the same edit must not drift the section, as `2026-11-27-stable-section-identity-and-drift.md` requires. `Compilation` also had no carrier for the L0 metadata card `2026-11-27-canonical-knowledge-format.md` derives, so the block's declared keys had nowhere to land. `Section.digest` is split into `span_digest` and `fingerprint`, `Section` gains `level` and `kind`, and `Compilation` gains `metadata`. This is the output contract the S2 compiler must satisfy: S1 still ships no product `Compiler`, so the two reference providers and the contract suite carry the shape until `crates/mindcore-knowledge/` lands, and no alias for the old field survives in the meantime.
+
 Two reference providers prove the contract in `crates/mindcore-spi/src/knowledge/`:
 
 - `memory.rs` — `MemoryDocumentStore` implements all thirteen methods over one in-memory state with a single mutex, advertises `atomic_multi_publish: true`, derives `changes`/`log`/`diff` from its own version chain, persists lineage records, and carries a `#[cfg(test)]` `fail_next_lineage_write` hook that only its own test module uses to exercise the decision precondition. `MemoryReadBinding` takes an injected `Arc<dyn Compiler>` and holds no projection state; `ensure_view` pins the head and compiler version, `hydrate` compiles the pinned version and slices the named span.
@@ -73,3 +77,16 @@ The provider semantics that S1 fixes, left open by the design:
 - `crates/mindcore-spi/src/knowledge/mod.rs` — the three traits, `KnowledgeError`, the DTOs
 - `crates/mindcore-spi/src/knowledge/memory.rs`, `readonly.rs` — the reference providers
 - `crates/mindcore-spi/tests/knowledge_contract/` — the three groups, `ExternalStore`, `LineCompiler`
+
+## Revisions
+
+- **2026-11-29 — `Section.id_span` and `MetadataCard.canonical_path_span`.** `Section` gains
+  the id token's byte range and `MetadataCard` the `canonical_path` value's. The lineage
+  validator cannot produce honest spans without them: three of its candidate rules refuse a
+  named document or a path, and before this revision the compiler computed both ranges and
+  discarded them, so a refusal could point only at a whole heading line or a whole block.
+  Both are deterministic outputs of the same input bytes and participate in `PartialEq` —
+  same bytes, same spans; a differing span means the inputs differed. Adding a field changes
+  the output shape for the same bytes, so `CanonicalCompiler::version()` moves to
+  `canonical-knowledge/2`. The grammar page and both of its copies record the same fields, and
+  every construction site in this crate and `mindcore-knowledge` fills them.

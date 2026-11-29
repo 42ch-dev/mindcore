@@ -1,0 +1,13 @@
+[package]
+name = "mindcore-knowledge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "MIND knowledge layer: canonical document grammar, deterministic compilation and lineage validation"
+
+[dependencies]
+mindcore-spi = { path = "../mindcore-spi", version = "0.1.0" }
+pulldown-cmark = { version = "=0.13.6", default-features = false }
+blake3 = "1"
