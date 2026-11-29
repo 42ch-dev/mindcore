@@ -91,9 +91,16 @@ pub async fn write(repo: &Repo, record: &LineageRecord) -> Result<(), KnowledgeE
 /// it must not try to take it again: the lock is not re-entrant and the second
 /// acquire would block on the first.
 async fn write_fenced(repo: &Repo, record: &LineageRecord) -> Result<(), KnowledgeError> {
+    // The point a race test needs: after the decision read, before the record's ref
+    // is created. It is independent of the fence, so removing the fence does not
+    // remove the hook a test synchronises on.
+    #[cfg(test)]
+    if !decided(repo, &record.operation_id)? {
+        super::stage::gate::wait(&super::stage::decision_gate_key(&record.operation_id));
+    }
     // A decided operation id may not acquire a record afterwards: the record must be
     // stored before the decision, so attaching one late would describe a decision that
-    // never saw it.
+    // never saw it. Re-read after the gate, which is what the fence protects.
     if decided(repo, &record.operation_id)? {
         return Err(KnowledgeError::AlreadyExists(record.operation_id.clone()));
     }

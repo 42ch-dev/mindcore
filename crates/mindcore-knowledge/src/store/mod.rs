@@ -202,8 +202,10 @@ impl Repo {
         let local = self.local();
         let platform = local.references().map_err(provider_failed)?;
         // Scoped at the platform, so a caller that only needs one namespace walks
-        // that namespace and not every head and staging ref in the repository.
-        let scope = gix::bstr::BStr::new(prefix.trim_end_matches('/'));
+        // that namespace and not every head and staging ref in the repository. The
+        // trailing slash is load-bearing: without it gix starts the loose walk at the
+        // parent directory and still descends every sibling tree before filtering.
+        let scope = gix::bstr::BStr::new(prefix);
         let mut found = Vec::new();
         for reference in platform.prefixed(scope).map_err(provider_failed)? {
             let reference = reference.map_err(provider_failed)?;

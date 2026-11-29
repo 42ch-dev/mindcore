@@ -73,11 +73,6 @@ pub async fn publish_batch(
 
     let _fence = stage::Fence::acquire(repo, &attempt.0)?;
     stage::require_live(repo, attempt)?;
-    // The decision is keyed by an operation, not by this attempt: a lineage writer
-    // for the same id, or a second batch on another attempt, must be ordered against
-    // it. Taken after the attempt fence and dropped before the outcomes, so the two
-    // locks never nest in the other order.
-    let _operation = stage::OperationFence::acquire(repo, operation_id)?;
 
     // Step 4: resolve every credential, in input order, through the same resolver a
     // single publish uses — so a reassigned address is refused here too.
@@ -120,6 +115,13 @@ pub async fn publish_batch(
         }
     }
 
+    // The decision is keyed by an operation, not by this attempt: a lineage writer
+    // for the same id, or a second batch on another attempt, must be ordered against
+    // it. Taken only now — the candidate and parent checks above are reads this
+    // operation owns, and a lock taken earlier would refuse a legal operation id
+    // before the seam's own order reaches those checks.
+    let operation = stage::OperationFence::acquire(repo, operation_id)?;
+
     // Step 7: a decision ref that already exists, from this call or from a settled
     // operation, refuses the id outright.
     if lineage::decided(repo, operation_id)? {
@@ -150,10 +152,18 @@ pub async fn publish_batch(
         Cas::Refused(other) => return Err(stage::busy(other)),
     }
 
+    // The operation lock has done its work: it ordered "is this id decided?" against
+    // the decision ref's creation. The head swaps below are per document and need
+    // only the attempt fence, so a same-id lineage writer is not made to wait behind
+    // every unrelated publication.
+    drop(operation);
+
     // Step 11: one head compare-and-swap per target, in input order, and the
     // staging refs stay exactly where they are.
     let mut outcomes = Vec::with_capacity(targets.len());
     for target in &targets {
+        #[cfg(test)]
+        stage::gate::wait(&format!("head-cas:{}", target.candidate.document.entry_id));
         outcomes.push(publish_target(repo, target)?);
     }
     Ok(BatchOutcome {
@@ -168,7 +178,8 @@ fn publish_target(repo: &Repo, target: &Target<'_>) -> Result<PublishOutcome, Kn
     let commit = target.staged.commit;
     let name = refs::document_head(document)?;
 
-    for _ in 0..CAS_ATTEMPTS {
+    #[cfg_attr(not(test), allow(unused_variables))]
+    for attempt_index in 0..CAS_ATTEMPTS {
         let current = repo.read_ref(&name)?;
         let applied = match (&current, target.staged.parent) {
             // No head, and the staged commit is a root: create it.
@@ -181,33 +192,31 @@ fn publish_target(repo: &Repo, target: &Target<'_>) -> Result<PublishOutcome, Kn
             // resolution below reports why.
             _ => Cas::Refused(Precondition::Mismatch),
         };
-        match applied {
-            Cas::Applied => {
+        if let Cas::Applied = applied {
+            return Ok(PublishOutcome::Published {
+                document: document.clone(),
+                version: target.staged.trailers.version,
+                commit: target.candidate.commit.clone(),
+            });
+        }
+        // Every refusal — a held lock included, and the last one included — is resolved
+        // against a fresh head. One tail serves both kinds, so no refusal can report
+        // `RefBusy` without first establishing that the head neither holds this
+        // candidate nor moved past it.
+        if let Cas::Refused(Precondition::Busy) = applied {
+            #[cfg(test)]
+            stage::gate::wait(&format!("cas-busy:{}:{attempt_index}", document.entry_id));
+        }
+        match resolve_outcome(repo, document, commit, target.staged.parent)? {
+            Resolution::Published => {
                 return Ok(PublishOutcome::Published {
                     document: document.clone(),
                     version: target.staged.trailers.version,
                     commit: target.candidate.commit.clone(),
                 })
             }
-            // A held lock establishes nothing about the value, so it spends an
-            // attempt and the loop re-reads the head; the spec's budget is three.
-            Cas::Refused(Precondition::Busy) => {
-                #[cfg(test)]
-                stage::gate::wait(&format!("cas-busy:{}", document.entry_id));
-                continue;
-            }
-            Cas::Refused(_) => match resolve_outcome(repo, document, commit, target.staged.parent)?
-            {
-                Resolution::Published => {
-                    return Ok(PublishOutcome::Published {
-                        document: document.clone(),
-                        version: target.staged.trailers.version,
-                        commit: target.candidate.commit.clone(),
-                    })
-                }
-                Resolution::Retry => continue,
-                Resolution::Unpublished(reason) => return Ok(unpublished(document, reason)),
-            },
+            Resolution::Retry => continue,
+            Resolution::Unpublished(reason) => return Ok(unpublished(document, reason)),
         }
     }
     // Three attempts and the parent was still current every time: the ref lock is
@@ -377,7 +386,7 @@ mod tests {
     };
 
     use super::super::GitDocumentStore;
-    use super::CAPABILITY_ATOMIC;
+    use super::{is_ancestor, resolve_outcome, Resolution, CAPABILITY_ATOMIC};
     use crate::store::objects;
 
     fn entry(id: &str) -> DocumentRef {
@@ -789,7 +798,7 @@ mod tests {
 
         // Park the retry loop on its first refusal, release the lock, then let it go:
         // the second attempt is the one that publishes.
-        let handle = crate::store::stage::gate::arm("cas-busy:busy-transient");
+        let handle = crate::store::stage::gate::arm("cas-busy:busy-transient:0");
         let batch = {
             let store = std::sync::Arc::clone(&store);
             let attempt = attempt.clone();
@@ -860,5 +869,217 @@ mod tests {
             }]
         );
         assert!(!outcome.is_committed());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_operation_lock_is_released_before_the_head_swaps() {
+        // After the decision the operation lock has done its work. A same-id lineage
+        // writer must be refused promptly — `AlreadyExists`, not blocked behind this
+        // batch's per-document swaps. Holding the lock through publication looks
+        // correct and is only slower, so the test observes the release instead: it
+        // arms a gate on the second target's swap, then writes lineage and requires an
+        // answer while the batch is still mid-publication.
+        let (_dir, store) = store().await;
+        let store = std::sync::Arc::new(store);
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let first_doc = entry("release-a");
+        let second_doc = entry("release-b");
+        let first = stage_one(&store, &attempt, &first_doc, None, b"# A\n").await;
+        let second = stage_one(&store, &attempt, &second_doc, None, b"# B\n").await;
+
+        let handle = crate::store::stage::gate::arm("head-cas:release-b");
+        let batch = {
+            let store = std::sync::Arc::clone(&store);
+            let attempt = attempt.clone();
+            tokio::spawn(async move {
+                store
+                    .publish_batch("op-release", &attempt, &[first, second], None, false)
+                    .await
+            })
+        };
+        handle.arrived().expect("the batch is mid-publication");
+
+        // While the batch is parked on its second swap, a same-id writer must answer at
+        // once: the operation lock was released at the decision.
+        let record = record("op-release", &first_doc);
+        let started = std::time::Instant::now();
+        let answer = store.write_lineage(&record).await;
+        assert_eq!(
+            answer,
+            Err(mindcore_spi::knowledge::KnowledgeError::AlreadyExists(
+                "op-release".to_owned()
+            ))
+        );
+        // The batch is still parked, so a blocked writer could not have finished at
+        // all; this pins that it did not merely win a race with an unparked batch.
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "the writer waited {elapsed:?}, so the operation lock was still held",
+            elapsed = started.elapsed()
+        );
+        handle.release();
+        batch.await.expect("task").expect("batch");
+    }
+
+    #[tokio::test]
+    async fn a_sixty_four_byte_operation_id_decides() {
+        // An operation id may be 64 bytes and `enc` expands one byte to three, so the
+        // fence file is named from a digest rather than the encoded id. Before that,
+        // every id of 55 bytes or more was refused by the fence before the seam's own
+        // checks ran.
+        let (_dir, store) = store().await;
+        let operation = "o".repeat(64);
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let document = entry("long-op");
+        let candidate = stage_one(&store, &attempt, &document, None, b"# Long\n").await;
+
+        let outcome = store
+            .publish_batch(
+                &operation,
+                &attempt,
+                std::slice::from_ref(&candidate),
+                None,
+                false,
+            )
+            .await
+            .expect("a 64-byte operation id is legal");
+        assert!(outcome.is_committed());
+        assert_eq!(
+            store
+                .head(&document)
+                .await
+                .expect("head")
+                .map(|head| head.version),
+            Some(1)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_outcome_is_classified_by_reachability_after_a_real_decision() {
+        // Post-decision classification inside one real batch: the first candidate
+        // publishes v2 and the second, whose parent the batch itself moved, is
+        // `HeadMoved`. Then a later version makes v2 a superseded ancestor, which the
+        // first-parent walk still reports as published.
+        let (_dir, store) = store().await;
+        let document = entry("superseded");
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let v1 = stage_one(&store, &attempt, &document, None, b"# A\n").await;
+        store.publish(&attempt, &v1).await.expect("v1");
+
+        let second = stage_one(&store, &attempt, &document, Some(1), b"# B\n").await;
+        let third = stage_one(&store, &attempt, &document, Some(1), b"# C\n").await;
+        let outcome = store
+            .publish_batch(
+                "op-superseded",
+                &attempt,
+                &[second.clone(), third],
+                None,
+                false,
+            )
+            .await
+            .expect("decide");
+        assert_eq!(
+            outcome.outcomes,
+            vec![
+                PublishOutcome::Published {
+                    document: document.clone(),
+                    version: 2,
+                    commit: second.commit.clone(),
+                },
+                PublishOutcome::Unpublished {
+                    document: document.clone(),
+                    reason: UnpublishedReason::HeadMoved,
+                },
+            ]
+        );
+
+        let v3 = stage_one(&store, &attempt, &document, Some(2), b"# D\n").await;
+        store.publish(&attempt, &v3).await.expect("v3");
+        let head = store
+            .repo()
+            .read_ref(&crate::store::refs::document_head(&document).expect("ref"))
+            .expect("read")
+            .expect("head");
+        assert!(
+            is_ancestor(
+                store.repo(),
+                head,
+                second.commit.0.parse().expect("object id")
+            )
+            .expect("walk"),
+            "a superseded candidate is still on the head's first-parent chain"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_refs_walks_only_the_named_namespace() {
+        // Behaviour, not cost: the listing returns the namespace's own refs and
+        // nothing from its siblings. The trailing slash on the scope additionally makes
+        // gix start the *walk* at the namespace directory, which this cannot observe —
+        // a filtered walk returns the same rows. That part is asserted only by the
+        // scope string itself, and the review's F5 note records the limit.
+        let (_dir, store) = store().await;
+        let attempt = store.begin_attempt().await.expect("attempt");
+        // A document head and a staging ref are siblings of `batch/`.
+        let document = entry("scoped");
+        let candidate = stage_one(&store, &attempt, &document, None, b"# S\n").await;
+        assert!(candidate.version == 1);
+
+        let listed = store
+            .repo()
+            .list_refs("refs/mindcore/batch/")
+            .expect("listing");
+        assert!(
+            listed.is_empty(),
+            "a sibling staging and head ref must not appear: {listed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn every_lost_swap_resolves_from_the_head_including_the_last() {
+        // `resolve_outcome` is what both the ordinary lost swap and the last busy
+        // refusal call, so its three answers are the property the retry budget relies
+        // on. Each is exercised against a real head state rather than by counting loop
+        // iterations.
+        let (_dir, store) = store().await;
+        let document = entry("classify");
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let v1 = stage_one(&store, &attempt, &document, None, b"# A\n").await;
+        store.publish(&attempt, &v1).await.expect("v1");
+        let v2 = stage_one(&store, &attempt, &document, Some(1), b"# B\n").await;
+        store.publish(&attempt, &v2).await.expect("v2");
+
+        let name = crate::store::refs::document_head(&document).expect("ref");
+        let head = store.repo().read_ref(&name).expect("read").expect("head");
+        let v1_commit: gix::hash::ObjectId = v1.commit.0.parse().expect("object id");
+        let v2_commit: gix::hash::ObjectId = v2.commit.0.parse().expect("object id");
+
+        // The candidate is the head: published.
+        assert!(matches!(
+            resolve_outcome(store.repo(), &document, v2_commit, Some(v1_commit)).expect("resolve"),
+            Resolution::Published
+        ));
+        // A superseded ancestor of the head: published.
+        assert!(matches!(
+            resolve_outcome(store.repo(), &document, v1_commit, None).expect("resolve"),
+            Resolution::Published
+        ));
+        // A staged-but-unpublished candidate whose recorded parent is the head:
+        // retry. It is neither the head nor on its chain, so the parent is what
+        // decides.
+        let pending = stage_one(&store, &attempt, &document, Some(2), b"# C\n").await;
+        let pending_commit: gix::hash::ObjectId = pending.commit.0.parse().expect("object id");
+        assert!(!is_ancestor(store.repo(), head, pending_commit).expect("walk"));
+        assert!(matches!(
+            resolve_outcome(store.repo(), &document, pending_commit, Some(head)).expect("resolve"),
+            Resolution::Retry
+        ));
+        // The same candidate with a recorded parent that is no longer the head: the
+        // lock was released but the head moved on, so the outcome is `HeadMoved`.
+        assert!(matches!(
+            resolve_outcome(store.repo(), &document, pending_commit, Some(v1_commit))
+                .expect("resolve"),
+            Resolution::Unpublished(UnpublishedReason::HeadMoved)
+        ));
     }
 }

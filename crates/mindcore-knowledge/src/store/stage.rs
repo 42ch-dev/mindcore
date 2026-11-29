@@ -191,7 +191,12 @@ impl Fence {
         std::fs::create_dir_all(&directory).map_err(|error| {
             KnowledgeError::ProviderFailed(format!("attempt fence directory: {error}"))
         })?;
-        let path = directory.join(refs::enc("fence", file_key.as_bytes())?);
+        // The name is a digest of the namespaced key, not the key itself: an
+        // operation id may be 64 bytes and `enc` expands one byte to three, so the
+        // literal filename could exceed the filesystem's component limit. The digest
+        // is fixed-length, lowercase and hex, so it is always a legal component, and
+        // collisions are impossible at the scale of live fences.
+        let path = directory.join(fence_file_name(&file_key));
         let file = std::fs::OpenOptions::new()
             .create(true)
             .write(true)
@@ -205,6 +210,20 @@ impl Fence {
         })?;
         Ok(Self { file })
     }
+}
+
+/// The on-disk name of one fence file: a digest of the namespaced key, so any legal
+/// key fits a filesystem component.
+pub(crate) fn fence_file_name(file_key: &str) -> String {
+    let digest = blake3::hash(file_key.as_bytes()).to_hex().to_string();
+    digest[..32].to_owned()
+}
+
+/// The test gate key for the point between a writer's "no decision" read and its
+/// record write.
+#[cfg(test)]
+pub(crate) fn decision_gate_key(operation_id: &str) -> String {
+    format!("decision:{operation_id}")
 }
 
 /// The test gate key for one fence file. The operation and attempt namespaces share
@@ -878,7 +897,7 @@ mod tests {
         let path = repo
             .path()
             .join("mindcore-locks")
-            .join(refs::enc("fence", format!("attempt-{attempt}").as_bytes()).expect("name"));
+            .join(fence_file_name(&format!("attempt-{attempt}")));
         let Ok(file) = std::fs::OpenOptions::new()
             .create(true)
             .write(true)
