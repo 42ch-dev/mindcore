@@ -123,15 +123,18 @@ ancestor's span: a parent's bytes are its heading line plus its direct body.
 - Trailing whitespace — a space or tab as the last byte of a line — is refused outside a
   fenced code block (`trailing_whitespace`, span is that trailing run). Inside a fence it
   is content.
-- A fenced block opens on a line whose first non-space run is at least three backticks or
-  at least three tildes (with at most three leading spaces) and closes on a line whose
-  first non-space run is at least as long, of the same character, followed by spaces only
-  (never a tab); an unclosed fence runs to end of input. Fence recognition is exactly the
-  pinned parser's: the opening plus closing indentation together may not exceed three
-  spaces, and a backtick opener's info string may not contain a backtick — the compiler
-  never recognises a fence the parser does not, because a divergent scan would drop or
-  re-slice sections the parser produced. (Aligned to parser behaviour in iteration 018
-  task 3; the earlier "whitespace only" wording admitted tabs the pinned parser rejects.)
+- Fence recognition is exactly the pinned parser's, container-aware: a fenced block opens
+  on a line whose first non-space run is at least three backticks or at least three tildes
+  and closes on a line whose first non-space run is at least as long, of the same
+  character, followed by spaces only (never a tab). The parser consumes a closing line's
+  leading spaces up to the opener's indentation before measuring the fence run, so an
+  opener and a closer indented two spaces each do close; a backtick opener's info string
+  may not contain a backtick. A fence inside a container ends where the container's
+  continuation fails — an unclosed fence runs to end of input only at the top level. The
+  compiler never recognises a fence the parser does not, because a divergent scan would
+  drop or re-slice sections the parser produced. (Aligned to parser behaviour in iteration
+  018 task 3; earlier wordings admitted tabs the parser rejects, summed opener/closer
+  indentation the parser never sums, and forgot container endings.)
 - An explicit hard break is a backslash immediately before the line's `\n`. Two trailing
   spaces are not the hard-break form: they are refused.
 - No HTML: an HTML block or inline HTML event violates `html_not_allowed`. The dialect's

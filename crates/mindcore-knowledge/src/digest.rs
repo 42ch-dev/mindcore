@@ -101,11 +101,19 @@ impl FenceMap {
 
     /// Every line of `range` with its fence flag, in source order: the line's
     /// content range and whether the parser put it inside a fence.
+    ///
+    /// An empty range yields no lines. Without that guard, `line_at` at the
+    /// document length resolves to the last physical line, and a bodyless final
+    /// section would hash its own heading into its fingerprint.
     pub(crate) fn within(
         &self,
         range: Range<usize>,
     ) -> impl Iterator<Item = (Range<usize>, bool)> + '_ {
-        let first = self.line_at(range.start);
+        let first = if range.start >= range.end {
+            self.lines.len()
+        } else {
+            self.line_at(range.start)
+        };
         self.lines[first..]
             .iter()
             .zip(&self.fenced[first..])

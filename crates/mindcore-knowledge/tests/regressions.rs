@@ -463,9 +463,85 @@ fn an_ordered_list_continuation_keeps_its_fenced_blank_lines() {
         b"123. ## Child {#c kind=note}\n     ~~~\n     code\n\n\n     ~~~\n",
         "the span starts at the physical line, list marker included, and runs to EOF"
     );
+    // The fingerprint must come from the document's fence map, which knows the
+    // five-space fence belongs to the list and holds its blank lines. A
+    // fingerprint-only reparse of the slice would see indented code instead,
+    // collapse the two blank lines, and land on a different digest.
+    assert_eq!(
+        section(&compilation, "c").fingerprint,
+        digest::digest(b"     ~~~\n     code\n\n\n     ~~~\n"),
+        "the body's blank lines are fence content under the document's context"
+    );
+    assert_ne!(
+        section(&compilation, "c").fingerprint,
+        digest::digest(b"     ~~~\n     code\n     ~~~\n"),
+        "so the assertion above is not the collapsed-bytes value"
+    );
 }
 
-/// F6: duplicate detection tracks membership instead of rescanning, and the
+/// R2: a bodyless final section has an empty body, so its fingerprint must be the
+/// digest of zero bytes. The body range is `N..N`, and a line lookup at the document
+/// length resolves to the last physical line — the heading itself — unless empty
+/// ranges yield no lines.
+#[test]
+fn a_bodyless_final_section_fingerprints_the_empty_body() {
+    let document = format!("{PRE}## Last {{#last kind=note}}\n");
+    let compilation = compile(&document);
+    assert_eq!(rules(&compilation), Vec::<&str>::new());
+    let last = section(&compilation, "last");
+    assert_eq!(
+        last.fingerprint,
+        digest::digest(b""),
+        "an empty body hashes zero bytes, not the heading"
+    );
+    assert_eq!(
+        &document.as_bytes()[compilation.sections[0].span.end..],
+        b""
+    );
+}
+
+/// R2: the same empty body fingerprints identically without a final LF, and a
+/// rename that changes only the heading line cannot reach the fingerprint.
+#[test]
+fn a_bodyless_final_sections_fingerprint_ignores_its_heading() {
+    let with_lf = format!("{PRE}## Last {{#last kind=note}}\n");
+    let without_lf = format!("{PRE}## Last {{#last kind=note}}");
+    let renamed = format!("{PRE}## Renamed {{#last kind=note}}\n");
+
+    let empty = digest::digest(b"");
+    for document in [&with_lf, &without_lf, &renamed] {
+        let compilation = compile(document);
+        assert_eq!(
+            section(&compilation, "last").fingerprint,
+            empty,
+            "a heading edit never drifts an empty body: {document:?}"
+        );
+    }
+    // The heading still moves the span digest, so the fingerprint equality above is
+    // not an artefact of nothing changing.
+    assert_ne!(
+        section(&compile(&with_lf), "last").span_digest,
+        section(&compile(&renamed), "last").span_digest,
+    );
+}
+
+/// R2: one added blank line after a bodyless section is a blank-line-only change, so
+/// it must leave the fingerprint at the empty-body value rather than moving it away
+/// from the heading and back.
+#[test]
+fn a_bodyless_final_sections_fingerprint_survives_an_added_blank_line() {
+    let document = format!("{PRE}## Last {{#last kind=note}}\n");
+    let padded = format!("{PRE}## Last {{#last kind=note}}\n\n");
+    let empty = digest::digest(b"");
+    assert_eq!(
+        section(&compile(&document), "last").fingerprint,
+        section(&compile(&padded), "last").fingerprint,
+        "one blank line is not drift"
+    );
+    assert_eq!(section(&compile(&padded), "last").fingerprint, empty);
+}
+
+/// F6: duplicate detection tracks membership, and the
 /// emitted order is still source order for a document with many distinct ids.
 #[test]
 fn many_distinct_section_ids_keep_source_order() {
