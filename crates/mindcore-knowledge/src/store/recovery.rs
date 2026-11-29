@@ -284,58 +284,6 @@ impl PendingDecisions {
         }
         Ok(shared)
     }
-
-    /// The operations on `attempt` other than `operation_id`, **as of now**.
-    ///
-    /// `repo` is re-listed, so a decision created since the pass began is visible. The caller holds
-    /// the attempt fence, which is what makes "as of now" the same as "all that can exist".
-    fn peers_now(
-        &mut self,
-        repo: &Repo,
-        attempt: &str,
-        operation_id: &str,
-    ) -> Result<Vec<String>, KnowledgeError> {
-        self.refresh(repo)?;
-        Ok(self
-            .entries
-            .iter()
-            .filter(|(operation, commit)| {
-                operation != operation_id && self.record(commit).attempt == attempt
-            })
-            .map(|(operation, _)| operation.clone())
-            .collect())
-    }
-
-    /// The candidate commits named by every peer of `operation_id` on `attempt`, from the current
-    /// namespace.
-    ///
-    /// Every recorded id must parse: an uninterpretable record is a fault at the ownership
-    /// boundary, never "names nothing" (QC1-04).
-    fn shared_commits_now(
-        &mut self,
-        repo: &Repo,
-        attempt: &str,
-        operation_id: &str,
-    ) -> Result<std::collections::BTreeSet<gix::hash::ObjectId>, KnowledgeError> {
-        self.refresh(repo)?;
-        let mut shared = std::collections::BTreeSet::new();
-        for (operation, commit) in &self.entries {
-            if operation == operation_id || self.record(commit).attempt != attempt {
-                continue;
-            }
-            for target in &self.record(commit).targets {
-                let named =
-                    gix::hash::ObjectId::from_hex(target.commit.as_bytes()).map_err(|_| {
-                        KnowledgeError::ProviderFailed(format!(
-                            "batch record for {operation} names a malformed candidate id: {}",
-                            target.commit
-                        ))
-                    })?;
-                shared.insert(named);
-            }
-        }
-        Ok(shared)
-    }
 }
 
 /// `settled_outcome`: the retained settlement record for `operation_id`, if any.
@@ -623,15 +571,18 @@ fn complete_settled(
     //
     // Sweeping the *whole* attempt for the last owner is what makes the phase-3 sweep afterwards
     // a no-op instead of the only sweep.
-    // Same rule as `revoke_then_clean`: the ownership decision re-lists under this call's fence.
+    // Same rule as `revoke_then_clean`: the ownership decision re-lists under this call's fence,
+    // and **one** listing answers both questions — a second refresh would add neither visibility
+    // nor a decode.
+    pending.refresh(repo)?;
     let last_owner = pending
-        .peers_now(repo, &record.attempt, &record.operation_id)?
+        .peers_from_listing(&record.attempt, &record.operation_id)
         .is_empty();
 
     if last_owner {
         stage::sweep_staging(repo, &record.attempt)?;
     } else {
-        let shared = pending.shared_commits_now(repo, &record.attempt, &record.operation_id)?;
+        let shared = pending.shared_from_listing(&record.attempt, &record.operation_id)?;
         sweep_targets(repo, record, &shared)?;
     }
 

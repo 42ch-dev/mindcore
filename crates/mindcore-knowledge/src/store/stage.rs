@@ -348,8 +348,11 @@ pub(crate) fn fence_file_name(file_key: &str) -> String {
 /// share a slot.
 #[cfg(test)]
 pub(crate) fn head_cas_gate_key(repo: &Repo, document: &DocumentRef, identity: &str) -> String {
+    // NUL-joined fields, because `("/".join)` is ambiguous: collection `a/b` with entry `c` and
+    // collection `a` with entry `b/c` both render as `a/b/c`. NUL cannot occur in a path segment,
+    // and `enc` never emits it, so two distinct identities can never produce one key (QC1-05).
     format!(
-        "head-cas:{}:{}/{}:{identity}",
+        "head-cas:{}\0{}\0{}\0{identity}",
         repo.path().display(),
         document.collection,
         document.entry_id
@@ -358,8 +361,20 @@ pub(crate) fn head_cas_gate_key(repo: &Repo, document: &DocumentRef, identity: &
 
 /// The test gate key for a retry refusal, scoped by repository.
 #[cfg(test)]
-pub(crate) fn busy_gate_key(repo: &Repo, identity: &str, attempt: u32) -> String {
-    format!("cas-busy:{}:{identity}:{attempt}", repo.path().display())
+pub(crate) fn busy_gate_key(
+    repo: &Repo,
+    document: &DocumentRef,
+    identity: &str,
+    attempt: u32,
+) -> String {
+    // The same repo + collection + entry identity as `head_cas_gate_key`, NUL-joined for the same
+    // reason: a busy gate keyed by the entry id alone would collide across collections.
+    format!(
+        "cas-busy:{}\0{}\0{}\0{identity}\0{attempt}",
+        repo.path().display(),
+        document.collection,
+        document.entry_id
+    )
 }
 
 /// The test gate key for the point between a writer's "no decision" read and its
@@ -1418,5 +1433,46 @@ mod tests {
         );
         assert_eq!(first.staging, second.staging);
         assert_eq!(first.version, 2);
+    }
+
+    /// QC1-05: gate keys join their fields with NUL, so two distinct identities cannot render one
+    /// key. Slash-joining would make `("a/b","c")` and `("a","b/c")` both `a/b/c`.
+    #[test]
+    fn gate_keys_do_not_collide_across_field_boundaries() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = GitDocumentStore::init(dir.path()).expect("bare repository");
+        let repo = store.repo();
+
+        let split_entry = DocumentRef {
+            collection: "a/b".to_owned(),
+            entry_id: "c".to_owned(),
+        };
+        let split_collection = DocumentRef {
+            collection: "a".to_owned(),
+            entry_id: "b/c".to_owned(),
+        };
+        assert_ne!(
+            head_cas_gate_key(repo, &split_entry, "T"),
+            head_cas_gate_key(repo, &split_collection, "T"),
+            "collection and entry id must not be ambiguous when concatenated"
+        );
+        assert_ne!(
+            busy_gate_key(repo, &split_entry, "T", 0),
+            busy_gate_key(repo, &split_collection, "T", 0)
+        );
+
+        // Same entry id in two collections is also distinct, which the entry-only key missed.
+        let other_collection = DocumentRef {
+            collection: "other".to_owned(),
+            entry_id: "c".to_owned(),
+        };
+        assert_ne!(
+            head_cas_gate_key(repo, &split_entry, "T"),
+            head_cas_gate_key(repo, &other_collection, "T")
+        );
+        assert_ne!(
+            busy_gate_key(repo, &split_entry, "T", 0),
+            busy_gate_key(repo, &other_collection, "T", 0)
+        );
     }
 }

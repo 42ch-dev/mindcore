@@ -234,6 +234,7 @@ pub(crate) fn publish_target(
             #[cfg(test)]
             stage::gate::wait(&stage::busy_gate_key(
                 repo,
+                document,
                 &document.entry_id,
                 attempt_index,
             ));
@@ -981,6 +982,7 @@ mod tests {
         // the second attempt is the one that publishes.
         let handle = crate::store::stage::gate::arm(&crate::store::stage::busy_gate_key(
             store.repo(),
+            &entry("busy-transient"),
             "busy-transient",
             0,
         ));
@@ -1302,6 +1304,7 @@ mod tests {
             .map(|index| {
                 crate::store::stage::gate::arm(&crate::store::stage::busy_gate_key(
                     store.repo(),
+                    &entry("final-busy"),
                     "final-busy",
                     index,
                 ))
