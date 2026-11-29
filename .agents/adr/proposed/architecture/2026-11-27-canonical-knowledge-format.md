@@ -50,7 +50,7 @@ The Knowledge domain will accept exactly one Markdown dialect, machine-first and
 - Store, fill and query will check both the actual embedding identity `(provider, model, model version, dimensions)` and the projection mode (deterministic baseline or enhanced model/prompt/input digest). Changing provider, model, version or dimensions will not compare or mix old and new vectors.
 - Enabling enhancement will keep the baseline index and vectors; invalidating or failing the artifact will restore the exact pre-enhancement deterministic view and baseline ranking without reindexing, under the same active embedding identity.
 - A stored document will be byte-identical to the submitted bytes; no path will normalise it.
-- A document without a heading id, with a duplicate id, with a reused id, with an invalid lineage target, or with trailing whitespace outside a fence will be refused; a blank-line edit insignificant under the normaliser’s exact rule (interior run-length or boundary-run changes outside a fence) will be accepted and will compile to the same drift fingerprint; an indentation change that alters block structure or any change inside a fence will compile to a different fingerprint.
+- A document without a heading id, with a duplicate id, with a reused id, with an invalid lineage target, or with trailing whitespace outside a fence will be refused; a blank-line edit insignificant under the normaliser’s exact rule (interior run-length or boundary-run changes outside a fence, under unchanged projected fence membership) will be accepted and will compile to the same drift fingerprint; an indentation change that alters block structure or any change inside a fence will compile to a different fingerprint.
 
 ## Risks
 
