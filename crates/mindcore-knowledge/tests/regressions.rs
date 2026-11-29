@@ -620,6 +620,40 @@ fn the_first_blank_line_inside_a_section_body_changes_the_fingerprint() {
     );
 }
 
+/// QC3-02 (setext): the pinned parser DOES admit two attributed setext headings on one
+/// physical LF line, separated by a bare `\r` — measured, not assumed:
+/// `A {#a kind=n}\n===\rB {#b kind=n}\n===\r` yields headings at `0..18` and `18..36`,
+/// both on line 6. So the token scan must be bounded to each heading's own extent, which
+/// it is; a whole-line scan would re-tokenise the shared line twice and, worse, attribute
+/// one heading's id to the other.
+///
+/// Both are refused as setext (`heading_not_atx`) so neither becomes a section, and the
+/// assertion is that each diagnostic points at its own heading rather than at the shared
+/// line.
+#[test]
+fn two_setext_headings_share_one_physical_line_and_stay_separate() {
+    let document = format!("{PRE}A {{#a kind=n}}\n===\rB {{#b kind=n}}\n===\r");
+    let compilation = compile(&document);
+    assert!(
+        compilation.sections.is_empty(),
+        "setext headings are not sections"
+    );
+    let not_atx: Vec<Range<usize>> = compilation
+        .violations
+        .iter()
+        .filter(|violation| violation.rule == "heading_not_atx")
+        .map(|violation| violation.span.clone())
+        .collect();
+    // Each heading anchors on its own physical line: `A {#a kind=n}` at 49..62 and
+    // `B {#b kind=n}` at 67..80, split by the bare `\r`. A whole-LF-line scan would make
+    // both spans the shared 49..80 range.
+    assert_eq!(
+        not_atx,
+        [49..62, 67..80],
+        "one per heading, each its own line"
+    );
+}
+
 /// QC3-02: many headings on one physical line must not cost a rescan of that line
 /// per heading. A bare `\r` ends an ATX heading for the pinned parser, so `n` copies
 /// of `##\r` with no LF between them are `n` headings whose physical line start is the

@@ -104,7 +104,7 @@ fn classify(
     // that is not `---`. A metadata event anywhere else is an ordinary block
     // before the H1, never the document's metadata.
     let lines = LineIndex::new(bytes);
-    let first_line = lines.range_of(0);
+    let first_line = LineIndex::range_of(bytes, 0);
     let opens_exactly = bytes[first_line.clone()] == *b"---";
     let canonical = parsed
         .metadata
@@ -127,7 +127,7 @@ fn classify(
     };
 
     if let Some(first_h1) = parsed.first_h1 {
-        let h1_start = lines.start_of(parsed.headings[first_h1].range.start);
+        let h1_start = LineIndex::start_of(bytes, parsed.headings[first_h1].range.start);
         for block in &parsed.top {
             if block.start < h1_start && Some(block) != canonical.as_ref() {
                 violations.push(violation(grammar::CONTENT_BEFORE_H1, block.clone()));
@@ -156,8 +156,8 @@ fn classify(
         // indentation or container marker. A span is anchored at the physical line
         // start, but the syntax test must read from the marker: a quoted heading's
         // line starts with `>`, which is a container, not a setext-style ATX miss.
-        let start = lines.start_of(heading.range.start);
-        let line = lines.range_of(heading.range.start);
+        let start = LineIndex::start_of(bytes, heading.range.start);
+        let line = LineIndex::range_of(bytes, heading.range.start);
         if !is_atx(&bytes[heading.range.start.min(bytes.len())..line.end]) {
             violations.push(violation(grammar::HEADING_NOT_ATX, line.clone()));
         }
@@ -179,10 +179,9 @@ fn classify(
         else {
             continue;
         };
-        let end = parsed
-            .headings
-            .get(index + 1)
-            .map_or(text.len(), |next| lines.start_of(next.range.start));
+        let end = parsed.headings.get(index + 1).map_or(text.len(), |next| {
+            LineIndex::start_of(bytes, next.range.start)
+        });
         let span = start..end;
         let heading_text = heading_text(text, heading);
         outline.push(format!("{}\t{id}\t{kind}\t{heading_text}", heading.level));
@@ -225,11 +224,13 @@ fn section_attributes<'a>(
         violations.push(violation(grammar::HEADING_KIND_MISSING, line.clone()));
         return None;
     }
-    // The token scan is bounded to this heading's own line: `line` comes from the
-    // document's `LineIndex`, so a run of headings sharing one physical LF line does
-    // not re-tokenise that line per heading, and an attribute block never reads past
-    // its own heading.
-    let attributes = attributes(&text[line.clone()], line.start);
+    // The token scan is bounded to this heading's own extent, not its whole physical
+    // line: the pinned parser accepts a `\r`-separated setext heading pair on one LF
+    // line (measured — `A {#a}\n===\rB {#b}\n===\r` yields two headings at 0..18 and
+    // 18..36), so a shared line must not be re-tokenised per heading. The parser's
+    // heading range is the heading's own bytes, and its text lies inside them.
+    let extent = heading.range.end.clamp(line.start, line.end);
+    let attributes = attributes(&text[line.start..extent], line.start);
 
     let ids: Vec<&Attribute> = attributes.iter().filter(|attribute| attribute.id).collect();
     let mut id_span = None;
@@ -376,15 +377,28 @@ fn link_reference_definitions(
             break;
         }
         let content = &text.as_bytes()[line.clone()];
-        if at_block_start && !fences.is_fenced(line.start) {
-            if let Some(definition) = reference_definition_at(text, line.start, line.end) {
-                out.push(definition);
+        // A blank line always ends the preceding block, and a fenced line is content
+        // that also ends it, so either makes the next line a block start.
+        if content.iter().all(u8::is_ascii_whitespace) {
+            at_block_start = true;
+            continue;
+        }
+        if fences.is_fenced(line.start) {
+            at_block_start = true;
+            continue;
+        }
+        if at_block_start {
+            match reference_definition_at(text, line.start, line.end) {
+                // A definition is a whole block, so the following line may be another.
+                Some(definition) => {
+                    out.push(definition);
+                    continue;
+                }
+                // Any other line opens a paragraph, and a paragraph is lazy continuation
+                // from that point until a blank line, fence or interrupt.
+                None => at_block_start = false,
             }
         }
-        // A blank line and a fenced line both end whatever block preceded them; any
-        // other line is paragraph content a definition cannot interrupt.
-        at_block_start =
-            content.iter().all(u8::is_ascii_whitespace) || fences.is_fenced(line.start);
     }
     out
 }
@@ -407,7 +421,7 @@ fn reference_definition_at(text: &str, start: usize, line_end: usize) -> Option<
     if bytes.get(label_end + 1) != Some(&b':') {
         return None;
     }
-    scan_refdef(text, open, label_end + 2, line_end)
+    scan_refdef(text, open, label_end + 2)
 }
 
 /// `parse_refdef_label` → `scan_link_label_rest`: the byte index of the closing `]`.
@@ -469,12 +483,7 @@ fn reference_label(bytes: &[u8], mut cursor: usize) -> Option<usize> {
 
 /// `scan_refdef` from `start` (the opening `[`) with the destination beginning at
 /// `dest_start`. Returns the definition's range.
-fn scan_refdef(
-    text: &str,
-    start: usize,
-    dest_start: usize,
-    line_end: usize,
-) -> Option<Range<usize>> {
+fn scan_refdef(text: &str, start: usize, dest_start: usize) -> Option<Range<usize>> {
     let bytes = text.as_bytes();
     let (mut cursor, _) = refdef_space(bytes, dest_start)?;
     let (width, _) = link_destination(bytes, cursor)?;
@@ -495,7 +504,7 @@ fn scan_refdef(
         return Some(backup);
     }
     cursor = title_start;
-    if let Some(width) = link_title(&bytes[cursor..], line_end, start) {
+    if let Some(width) = link_title(&bytes[cursor..]) {
         let end = cursor + width;
         // The parser only accepts the title when a blank line follows it.
         if scan_blank(bytes, end) {
@@ -724,18 +733,23 @@ fn setext_underline(bytes: &[u8]) -> bool {
         && run >= 1
 }
 
-/// `scan_blank_line`: only whitespace to the line's end.
+/// `scan_blank_line`: whitespace and then the line's end.
+///
+/// "Whitespace somewhere" is not enough: the parser requires the run to reach an end of
+/// line, so `" \"cap\" trailing"` is not a blank continuation and its title is refused.
 fn scan_blank(bytes: &[u8], cursor: usize) -> bool {
-    bytes[cursor..]
+    let after = &bytes[cursor.min(bytes.len())..];
+    // Only spaces and tabs may precede the terminator; a `\n` here is the terminator
+    // itself, not whitespace to skip past.
+    let spaces = after
         .iter()
-        .take_while(|byte| byte.is_ascii_whitespace())
-        .count()
-        > 0
-        || cursor >= bytes.len()
+        .take_while(|byte| matches!(byte, b' ' | b'\t'))
+        .count();
+    matches!(after.get(spaces), None | Some(b'\n') | Some(b'\r'))
 }
 
 /// `scan_refdef_title`: `'…'`, `"…"` or `(…)`, possibly spanning a continuation line.
-fn link_title(bytes: &[u8], line_end: usize, start: usize) -> Option<usize> {
+fn link_title(bytes: &[u8]) -> Option<usize> {
     let closing = match bytes.first()? {
         b'\'' => b'\'',
         b'"' => b'"',
@@ -745,13 +759,22 @@ fn link_title(bytes: &[u8], line_end: usize, start: usize) -> Option<usize> {
     let mut cursor = 1usize;
     while let Some(byte) = bytes.get(cursor) {
         match *byte {
+            // A bare `(` cannot appear inside a parenthesised title, per the CommonMark
+            // link-title rule the parser cites.
             b'(' if closing == b')' => return None,
+            // A title spans at most one line break; anything past that belongs to the
+            // next block, and the caller decides whether the titleless form survives.
             b'\n' | b'\r' => {
-                // A title may continue on the next line only if that line is not blank
-                // and does not start another block.
-                cursor += if *byte == b'\r' { 2 } else { 1 };
-                if cursor > line_end.max(start) && bytes.get(cursor - 1) == Some(&b'\n') {
-                    // fall through: the next line is examined below
+                cursor += if *byte == b'\r' && bytes.get(cursor + 1) == Some(&b'\n') {
+                    2
+                } else {
+                    1
+                };
+                if bytes.get(cursor..).is_some_and(|rest| {
+                    rest.iter().take_while(|b| **b == b' ').count() == 0
+                        && matches!(rest.first(), Some(b'\n' | b'\r'))
+                }) {
+                    return None;
                 }
             }
             matched if matched == closing => return Some(cursor + 1),
@@ -798,7 +821,12 @@ fn link_destination(bytes: &[u8], cursor: usize) -> Option<(usize, ())> {
         }
         index += 1;
     }
-    (index > cursor).then_some((index - cursor, ()))
+    // An unbalanced `(` makes the whole destination invalid: the parser returns `None`
+    // when the run ends with nesting left open, so `/a(b` is not a destination at all.
+    if nest != 0 || index == cursor {
+        return None;
+    }
+    Some((index - cursor, ()))
 }
 
 /// An ATX heading line: one to six `#` bytes after at most three spaces, then a/// An ATX heading line: one to six `#` bytes after at most three spaces, then a/// An ATX heading line: one to six `#` bytes after at most three spaces, then a
@@ -855,27 +883,32 @@ impl LineIndex {
         }
     }
 
-    /// The index of the line holding `offset`, clamped to an existing line.
-    fn line_of(&self, offset: usize) -> usize {
-        self.lines
-            .partition_point(|line| line.start <= offset)
-            .saturating_sub(1)
-    }
-
     /// The first byte of the physical line holding `offset`. The parser consumes a
     /// heading's indentation before recording its offset, so spans anchored on
     /// parser offsets alone would start two or three bytes late.
-    fn start_of(&self, offset: usize) -> usize {
-        let index = self.line_of(offset);
-        self.lines.get(index).map_or(0, |line| line.start)
+    ///
+    /// A bare `\r` also ends a physical line for the parser: two setext headings can sit
+    /// on one LF line separated by `\r` (measured). This scans back to the nearer of `\n`
+    /// and `\r` so each such heading anchors on its own line, without changing the `\n`
+    /// line index the digest normaliser relies on.
+    fn start_of(bytes: &[u8], offset: usize) -> usize {
+        bytes[..offset.min(bytes.len())]
+            .iter()
+            .rposition(|byte| *byte == b'\n' || *byte == b'\r')
+            .map_or(0, |index| index + 1)
     }
 
-    /// The line's content range, its terminator excluded.
-    fn range_of(&self, offset: usize) -> Range<usize> {
-        self.lines
-            .get(self.line_of(offset))
-            .cloned()
-            .unwrap_or(0..0)
+    /// The physical line's content range around `offset`, its terminator excluded.
+    ///
+    /// Bounded by `\n` or `\r`, matching `start_of`: the parser treats a bare `\r` as a
+    /// line end, so a line it recognises may be shorter than the `\n` index's line.
+    fn range_of(bytes: &[u8], offset: usize) -> Range<usize> {
+        let start = Self::start_of(bytes, offset);
+        let end = bytes[start..]
+            .iter()
+            .position(|byte| *byte == b'\n' || *byte == b'\r')
+            .map_or(bytes.len(), |offset_from_start| start + offset_from_start);
+        start..end
     }
 }
 
