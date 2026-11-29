@@ -11,7 +11,9 @@
 //! Paths are canonical the moment they are adopted: a linked tenant directory, or two directories
 //! resolving to one, would otherwise hand two cache keys one authority file and one repository.
 //! Distinct configured tenants that resolve to the same canonical directory are a configuration
-//! error and are refused, not shared.
+//! error and are refused, not shared. The same holds one level down: a leaf that aliases another
+//! tenant's `authority.sqlite3` or `knowledge.git` is refused by [`storage_leaf`] at the boundary
+//! that opens it.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -158,7 +160,14 @@ impl TenantAuthorities {
 
 /// Open and migrate one tenant directory's authority database.
 async fn open_tenant(tenant: &str, directory: &Path) -> SpokeResult<TenantDb> {
-    let path = directory.join("authority.sqlite3");
+    let path = match storage_leaf(directory, "authority.sqlite3") {
+        SpokeResult::Ok(path) => path,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    let repo_path = match storage_leaf(directory, "knowledge.git") {
+        SpokeResult::Ok(path) => path,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
     let pool = match SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(authority_options(&path))
@@ -178,8 +187,32 @@ async fn open_tenant(tenant: &str, directory: &Path) -> SpokeResult<TenantDb> {
         tenant: tenant.to_string(),
         pool,
         directory: directory.to_path_buf(),
-        repo_path: directory.join("knowledge.git"),
+        repo_path,
     })
+}
+
+/// Resolve one storage leaf of a tenant directory, refusing a leaf that is a link out of it.
+///
+/// A tenant's `authority.sqlite3` and `knowledge.git` are reached by joining its canonical
+/// directory, so only the leaf itself can still alias another tenant's file: SQLite would open
+/// that other database under this tenant's cache key, and the repository open would recover and
+/// then move another tenant's refs. An absent leaf is fine — the open creates it. Callers guard at
+/// the boundary that opens the leaf, because that is the instant the path is acted on.
+pub fn storage_leaf(directory: &Path, name: &str) -> SpokeResult<PathBuf> {
+    let leaf = directory.join(name);
+    match std::fs::symlink_metadata(&leaf) {
+        Ok(_) => match std::fs::canonicalize(&leaf) {
+            // `directory` is canonical, so containment is a plain prefix test on resolved paths.
+            Ok(canonical) if canonical.starts_with(directory) => SpokeResult::Ok(canonical),
+            Ok(_) => unopenable(
+                &leaf,
+                "the storage path resolves outside the tenant directory",
+            ),
+            Err(error) => unopenable(&leaf, &error.to_string()),
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => SpokeResult::Ok(leaf),
+        Err(error) => unopenable(&leaf, &error.to_string()),
+    }
 }
 
 /// Whether `tenant` is one directory component: `^[a-z0-9][a-z0-9_-]{0,62}$`.

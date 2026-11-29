@@ -15,9 +15,9 @@ use tempfile::TempDir;
 
 use mindcore_sqlite::entry::{
     activate, advance_intent, insert_finding, insert_intent, is_activated, publish_claim,
-    read_claim, read_findings, read_intent, release_claims, reserve_claim_row, ClaimState,
-    ClaimTarget, Dependency, DependencyMove, IntentState, IntentTarget, NewIntent,
-    ACTIVATION_ACTIVE, ACTIVATION_KEY,
+    read_claim, read_findings, read_intent, release_claims, reserve_claim_row, AdmittedTarget,
+    ClaimState, ClaimTarget, Dependency, DependencyMove, IntentState, IntentTarget, NewIntent,
+    TargetOperation, ACTIVATION_ACTIVE, ACTIVATION_KEY,
 };
 use mindcore_sqlite::{is_tenant_token, TenantAuthorities};
 use spoke_operations::{SpokeRejectCode, SpokeResult};
@@ -653,22 +653,9 @@ async fn two_tenants_hold_disjoint_intents_and_claims() {
         collection: "c1".to_string(),
         entry_id: "spec.a".to_string(),
     }];
-    insert_intent(
-        &acme.pool,
-        &NewIntent {
-            principal_id: "p1",
-            request_id: "r1",
-            session_id: "s1",
-            request_digest: DIGEST,
-            tool: "knowledge-port",
-            compiler: "canonical-knowledge/2",
-            targets: &targets,
-            dependencies: &[],
-            lease_expires_at: "2026-11-30T01:00:00Z",
-        },
-    )
-    .await
-    .expect_ok("the intent under acme");
+    insert(&acme.pool, "p1", "r1", &targets)
+        .await
+        .expect_ok("the intent under acme");
 
     // I1 reserves the intent's own targets, so `globex` reading `spec.a` proves both halves.
     match read_claim(&acme.pool, "c1", "spec.a").await {
@@ -796,21 +783,7 @@ async fn a_refused_reservation_rolls_the_whole_intent_back() {
             entry_id: "spec.b".to_string(),
         },
     ];
-    let inserted = insert_intent(
-        &db.pool,
-        &NewIntent {
-            principal_id: "p1",
-            request_id: "r1",
-            session_id: "s1",
-            request_digest: DIGEST,
-            tool: "knowledge-port",
-            compiler: "canonical-knowledge/2",
-            targets: &targets,
-            dependencies: &[],
-            lease_expires_at: "2026-11-30T01:00:00Z",
-        },
-    )
-    .await;
+    let inserted = insert_ops(&db.pool, "p1", "r1", &targets, TargetOperation::Create).await;
     match inserted {
         SpokeResult::Reject(reject) => assert_eq!(reject.code, SpokeRejectCode::RevisionConflict),
         SpokeResult::Ok(()) => panic!("the second target is held"),
@@ -900,6 +873,7 @@ async fn an_exhausted_attempt_sequence_refuses_and_leaves_the_row() {
     .await
     .expect("stage the last attempt");
 
+    let admitted = admitted(&targets, TargetOperation::Create);
     match advance_intent(
         &db.pool,
         "p1",
@@ -907,6 +881,7 @@ async fn an_exhausted_attempt_sequence_refuses_and_leaves_the_row() {
         i64::MAX,
         "next",
         "2026-11-30T02:00:00Z",
+        &admitted,
     )
     .await
     {
@@ -925,13 +900,47 @@ async fn an_exhausted_attempt_sequence_refuses_and_leaves_the_row() {
     assert_eq!(intent.attempt_seq, i64::MAX);
 }
 
-/// One intent as its own transaction, with one target per named document.
+/// One intent as its own transaction, with one create target per named document.
 async fn insert(
     pool: &SqlitePool,
     principal_id: &str,
     request_id: &str,
     targets: &[IntentTarget],
 ) -> SpokeResult<()> {
+    insert_ops(
+        pool,
+        principal_id,
+        request_id,
+        targets,
+        TargetOperation::Create,
+    )
+    .await
+}
+
+/// Every named document as a target with `operation`.
+fn admitted<'a>(
+    targets: &'a [IntentTarget],
+    operation: TargetOperation,
+) -> Vec<AdmittedTarget<'a>> {
+    targets
+        .iter()
+        .map(|target| AdmittedTarget {
+            collection: &target.collection,
+            entry_id: &target.entry_id,
+            operation,
+        })
+        .collect()
+}
+
+/// One intent whose every target carries `operation`, with no dependencies.
+async fn insert_ops(
+    pool: &SqlitePool,
+    principal_id: &str,
+    request_id: &str,
+    targets: &[IntentTarget],
+    operation: TargetOperation,
+) -> SpokeResult<()> {
+    let admitted = admitted(targets, operation);
     insert_intent(
         pool,
         &NewIntent {
@@ -941,7 +950,7 @@ async fn insert(
             request_digest: DIGEST,
             tool: "knowledge-port",
             compiler: "canonical-knowledge/2",
-            targets,
+            targets: &admitted,
             dependencies: &[],
             lease_expires_at: "2026-11-30T01:00:00Z",
         },
@@ -1008,6 +1017,7 @@ async fn an_intent_round_trips_and_advances_once() {
             version: 1,
         },
     ];
+    let admitted = admitted(&targets, TargetOperation::Create);
     insert_intent(
         &db.pool,
         &NewIntent {
@@ -1017,7 +1027,7 @@ async fn an_intent_round_trips_and_advances_once() {
             request_digest: DIGEST,
             tool: "knowledge-port",
             compiler: "canonical-knowledge/2",
-            targets: &targets,
+            targets: &admitted,
             dependencies: &dependencies,
             lease_expires_at: "2026-11-30T01:00:00Z",
         },
@@ -1041,9 +1051,17 @@ async fn an_intent_round_trips_and_advances_once() {
     assert_eq!(intent.receipt, None);
     assert_eq!(intent.outcomes, None);
 
-    let advanced = advance_intent(&db.pool, "p1", "r1", 0, "attempt-1", "2026-11-30T02:00:00Z")
-        .await
-        .expect_ok("advance the intent");
+    let advanced = advance_intent(
+        &db.pool,
+        "p1",
+        "r1",
+        0,
+        "attempt-1",
+        "2026-11-30T02:00:00Z",
+        &admitted,
+    )
+    .await
+    .expect_ok("advance the intent");
     assert_eq!(advanced, Some(1));
     let advanced = read_intent(&db.pool, "p1", "r1")
         .await
@@ -1053,29 +1071,23 @@ async fn an_intent_round_trips_and_advances_once() {
     assert_eq!(advanced.attempt_seq, 1);
     assert_eq!(advanced.lease_expires_at, "2026-11-30T02:00:00Z");
 
-    let stale = advance_intent(&db.pool, "p1", "r1", 0, "attempt-2", "2026-11-30T03:00:00Z")
-        .await
-        .expect_ok("a stale advance writes nothing");
+    let stale = advance_intent(
+        &db.pool,
+        "p1",
+        "r1",
+        0,
+        "attempt-2",
+        "2026-11-30T03:00:00Z",
+        &admitted,
+    )
+    .await
+    .expect_ok("a stale advance writes nothing");
     assert_eq!(
         stale, None,
         "the guard refuses a sequence the retry did not read"
     );
 
-    let duplicate = insert_intent(
-        &db.pool,
-        &NewIntent {
-            principal_id: "p1",
-            request_id: "r1",
-            session_id: "s1",
-            request_digest: DIGEST,
-            tool: "knowledge-port",
-            compiler: "canonical-knowledge/2",
-            targets: &targets,
-            dependencies: &[],
-            lease_expires_at: "2026-11-30T01:00:00Z",
-        },
-    )
-    .await;
+    let duplicate = insert(&db.pool, "p1", "r1", &targets).await;
     match duplicate {
         SpokeResult::Reject(reject) => {
             assert_eq!(reject.code, SpokeRejectCode::IdempotencyConflict);
@@ -1350,6 +1362,382 @@ async fn a_repeated_finding_and_a_second_activation_write_nothing() {
         .await
         .expect("count the claims");
     assert_eq!(claims, 1, "no second row is written");
+}
+
+/// The published claim a document owns, written the way I2 writes it: a reservation published by
+/// its own request. `publish` needs an admitted intent, so the intent is written first.
+async fn published_claim(pool: &SqlitePool, targets: &[IntentTarget]) -> String {
+    insert(pool, "p0", "r0", targets)
+        .await
+        .expect_ok("admit the request that publishes");
+    for target in targets {
+        publish_claim(
+            pool,
+            "p0",
+            "r0",
+            &ClaimTarget {
+                collection: &target.collection,
+                entry_id: &target.entry_id,
+            },
+        )
+        .await
+        .expect_ok("publish the document");
+    }
+    read_claim(pool, &targets[0].collection, &targets[0].entry_id)
+        .await
+        .expect_ok("read the published claim")
+        .expect("the document's claim exists")
+        .updated_at
+}
+
+#[tokio::test]
+async fn an_update_of_a_published_target_is_admitted_without_touching_its_claim() {
+    let temp = TempDir::new().expect("temporary root");
+    let db = tenant(&temp, "published-update").await;
+    let targets = [IntentTarget {
+        collection: "c1".to_string(),
+        entry_id: "spec.a".to_string(),
+    }];
+    let stamp = published_claim(&db.pool, &targets).await;
+
+    insert_ops(&db.pool, "p1", "r1", &targets, TargetOperation::Update)
+        .await
+        .expect_ok("an update of a published document is admitted");
+    let claim = read_claim(&db.pool, "c1", "spec.a")
+        .await
+        .expect_ok("read the claim")
+        .expect("the claim stays");
+    assert_eq!(
+        claim.state,
+        ClaimState::Published,
+        "I1 inserts no reservation over a published claim"
+    );
+    assert_eq!(claim.updated_at, stamp, "the claim is not rewritten");
+    assert!(
+        read_intent(&db.pool, "p1", "r1")
+            .await
+            .expect_ok("read the admitted intent")
+            .is_some(),
+        "the intent is recorded"
+    );
+
+    // A create racing for the same id is refused, and its intent rolls back.
+    match insert_ops(&db.pool, "p2", "r2", &targets, TargetOperation::Create).await {
+        SpokeResult::Reject(reject) => {
+            assert_eq!(reject.code, SpokeRejectCode::KnowledgeEntryAlreadyExists);
+        }
+        SpokeResult::Ok(()) => panic!("a create that lost the reservation race is refused"),
+    }
+    assert!(
+        read_intent(&db.pool, "p2", "r2")
+            .await
+            .expect_ok("read the refused intent")
+            .is_none(),
+        "the refused create leaves no intent"
+    );
+
+    // A delete is admitted the same way an update is: the document's claim stays for its life.
+    insert_ops(&db.pool, "p3", "r3", &targets, TargetOperation::Delete)
+        .await
+        .expect_ok("a delete of a published document is admitted");
+    assert_eq!(
+        read_claim(&db.pool, "c1", "spec.a")
+            .await
+            .expect_ok("read the claim")
+            .expect("the claim stays")
+            .state,
+        ClaimState::Published
+    );
+}
+
+#[tokio::test]
+async fn a_stale_release_leaves_a_newer_attempts_claim_intact() {
+    let temp = TempDir::new().expect("temporary root");
+    let db = tenant(&temp, "stale-release").await;
+    let targets = [IntentTarget {
+        collection: "c1".to_string(),
+        entry_id: "spec.a".to_string(),
+    }];
+    insert(&db.pool, "p1", "r1", &targets)
+        .await
+        .expect_ok("the intent reserves its target");
+
+    let admitted = admitted(&targets, TargetOperation::Create);
+    let advanced = advance_intent(
+        &db.pool,
+        "p1",
+        "r1",
+        0,
+        "attempt-1",
+        "2026-11-30T02:00:00Z",
+        &admitted,
+    )
+    .await
+    .expect_ok("advance to sequence one");
+    assert_eq!(advanced, Some(1));
+
+    // The release that read sequence zero is stale: it must not move the row and, above all,
+    // must not delete the reservation the sequence-one attempt still holds.
+    let released = release_claims(
+        &db.pool,
+        "p1",
+        "r1",
+        0,
+        &[ClaimTarget {
+            collection: "c1",
+            entry_id: "spec.a",
+        }],
+    )
+    .await
+    .expect_ok("a stale release answers, and writes nothing");
+    assert!(!released, "the guarded update matched no row");
+    assert_eq!(
+        read_intent(&db.pool, "p1", "r1")
+            .await
+            .expect_ok("read the intent")
+            .expect("the intent stands")
+            .state,
+        IntentState::Staging,
+        "the newer attempt still stages"
+    );
+    assert_eq!(
+        read_claim(&db.pool, "c1", "spec.a")
+            .await
+            .expect_ok("read the claim")
+            .expect("the newer attempt's claim stands")
+            .request_id
+            .as_deref(),
+        Some("r1"),
+        "a stale release never frees a reservation it did not own"
+    );
+}
+
+#[tokio::test]
+async fn a_retry_re_reserves_a_released_claim_or_rolls_the_advance_back() {
+    let temp = TempDir::new().expect("temporary root");
+    let db = tenant(&temp, "re-reserve").await;
+    let targets = [IntentTarget {
+        collection: "c1".to_string(),
+        entry_id: "spec.a".to_string(),
+    }];
+    insert(&db.pool, "p1", "r1", &targets)
+        .await
+        .expect_ok("the intent reserves its target");
+    release_claims(
+        &db.pool,
+        "p1",
+        "r1",
+        0,
+        &[ClaimTarget {
+            collection: "c1",
+            entry_id: "spec.a",
+        }],
+    )
+    .await
+    .expect_ok("release the claim");
+    assert!(
+        read_claim(&db.pool, "c1", "spec.a")
+            .await
+            .expect_ok("read the released id")
+            .is_none(),
+        "the release freed the id"
+    );
+
+    // A restarted request re-reserves in the same transaction as its advance.
+    let admitted = admitted(&targets, TargetOperation::Create);
+    let advanced = advance_intent(
+        &db.pool,
+        "p1",
+        "r1",
+        0,
+        "attempt-1",
+        "2026-11-30T02:00:00Z",
+        &admitted,
+    )
+    .await
+    .expect_ok("restart the released request");
+    assert_eq!(advanced, Some(1));
+    assert_eq!(
+        read_claim(&db.pool, "c1", "spec.a")
+            .await
+            .expect_ok("read the restarted claim")
+            .expect("the retry re-reserved its target")
+            .request_id
+            .as_deref(),
+        Some("r1")
+    );
+
+    // Another request now holds the id; the next restart must refuse and leave the row alone.
+    release_claims(
+        &db.pool,
+        "p1",
+        "r1",
+        1,
+        &[ClaimTarget {
+            collection: "c1",
+            entry_id: "spec.a",
+        }],
+    )
+    .await
+    .expect_ok("release again");
+    reserve(
+        &db.pool,
+        "p9",
+        "r9",
+        &ClaimTarget {
+            collection: "c1",
+            entry_id: "spec.a",
+        },
+    )
+    .await
+    .expect_ok("another request takes the freed id");
+
+    match advance_intent(
+        &db.pool,
+        "p1",
+        "r1",
+        1,
+        "attempt-2",
+        "2026-11-30T03:00:00Z",
+        &admitted,
+    )
+    .await
+    {
+        SpokeResult::Reject(reject) => {
+            assert_eq!(reject.code, SpokeRejectCode::RevisionConflict)
+        }
+        SpokeResult::Ok(_) => panic!("a restart that cannot re-reserve must not advance"),
+    }
+    let intent = read_intent(&db.pool, "p1", "r1")
+        .await
+        .expect_ok("re-read the refused intent")
+        .expect("the intent stands");
+    assert_eq!(
+        intent.state,
+        IntentState::Released,
+        "the advance rolled back"
+    );
+    assert_eq!(intent.attempt_seq, 1, "the sequence did not move");
+    assert_eq!(
+        read_claim(&db.pool, "c1", "spec.a")
+            .await
+            .expect_ok("read the contended id")
+            .expect("the holder's claim stands")
+            .request_id
+            .as_deref(),
+        Some("r9"),
+        "the loser cannot disturb the winner"
+    );
+}
+
+#[tokio::test]
+async fn one_document_declared_at_two_versions_encodes_canonically() {
+    let temp = TempDir::new().expect("temporary root");
+    let db = tenant(&temp, "dependency-order").await;
+    let targets = [IntentTarget {
+        collection: "c1".to_string(),
+        entry_id: "spec.a".to_string(),
+    }];
+    // §4.1 refuses a repeated triple, not a repeated document: these are two distinct triples,
+    // so the declaration is admissible and the encoder must order them deterministically.
+    let dependencies = [
+        Dependency {
+            collection: "c1".to_string(),
+            entry_id: "spec.y".to_string(),
+            version: 3,
+        },
+        Dependency {
+            collection: "c1".to_string(),
+            entry_id: "spec.y".to_string(),
+            version: 1,
+        },
+    ];
+    let admitted = admitted(&targets, TargetOperation::Create);
+    insert_intent(
+        &db.pool,
+        &NewIntent {
+            principal_id: "p1",
+            request_id: "r1",
+            session_id: "s1",
+            request_digest: DIGEST,
+            tool: "knowledge-port",
+            compiler: "canonical-knowledge/2",
+            targets: &admitted,
+            dependencies: &dependencies,
+            lease_expires_at: "2026-11-30T01:00:00Z",
+        },
+    )
+    .await
+    .expect_ok("two versions of one document are two triples");
+    let stored = read_intent(&db.pool, "p1", "r1")
+        .await
+        .expect_ok("read the intent")
+        .expect("the intent exists");
+    assert_eq!(
+        stored.dependencies,
+        vec![dependencies[1].clone(), dependencies[0].clone()],
+        "the version orders two triples of one document"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_aliased_storage_leaf_is_refused_at_the_open_boundary() {
+    let temp = TempDir::new().expect("temporary root");
+    let authorities = TenantAuthorities::open(temp.path().join("root"))
+        .await
+        .expect_ok("authority root");
+    let acme = authorities
+        .for_tenant("acme")
+        .await
+        .expect_ok("the real tenant");
+    let globex = authorities
+        .for_tenant("globex")
+        .await
+        .expect_ok("the second tenant");
+    assert!(acme.directory != globex.directory, "two real directories");
+    let tenants = temp.path().join("root").join("tenants");
+
+    // Each leaf is guarded on its own: a tenant directory is real and canonical, so only the
+    // leaf can alias another tenant's file.
+    let database = tenants.join("database-alias");
+    std::fs::create_dir_all(&database).expect("the aliasing tenant's directory");
+    std::os::unix::fs::symlink(
+        acme.directory.join("authority.sqlite3"),
+        database.join("authority.sqlite3"),
+    )
+    .expect("link the authority database");
+    match authorities.for_tenant("database-alias").await {
+        SpokeResult::Reject(reject) => assert_eq!(reject.code, SpokeRejectCode::InternalError),
+        SpokeResult::Ok(_) => panic!("an authority database that aliases another must be refused"),
+    }
+    assert!(
+        !database.join("authority.sqlite3-wal").exists()
+            && !database.join("authority.sqlite3-shm").exists(),
+        "SQLite never opened the aliased file under this tenant's key"
+    );
+
+    std::fs::create_dir_all(acme.directory.join("knowledge.git")).expect("a real repository");
+    let repository = tenants.join("repository-alias");
+    std::fs::create_dir_all(&repository).expect("the aliasing tenant's directory");
+    std::os::unix::fs::symlink(
+        acme.directory.join("knowledge.git"),
+        repository.join("knowledge.git"),
+    )
+    .expect("link the repository");
+    match authorities.for_tenant("repository-alias").await {
+        SpokeResult::Reject(reject) => assert_eq!(reject.code, SpokeRejectCode::InternalError),
+        SpokeResult::Ok(_) => panic!("a repository that aliases another must be refused"),
+    }
+
+    // The guard reads the leaf, not the tenant name: an absent leaf is the path the open creates.
+    assert!(
+        match mindcore_sqlite::storage_leaf(&globex.directory, "authority.sqlite3") {
+            SpokeResult::Ok(path) => path == globex.directory.join("authority.sqlite3"),
+            SpokeResult::Reject(reject) => panic!("{reject:?}"),
+        },
+        "an absent leaf passes the guard"
+    );
 }
 
 /// `SpokeResult` has no `unwrap` for tests, and a panic message must name the refusal.

@@ -10,7 +10,7 @@ pub mod minds;
 pub mod tenants;
 pub mod vectors;
 
-pub use tenants::{is_tenant_token, TenantAuthorities, TenantDb};
+pub use tenants::{is_tenant_token, storage_leaf, TenantAuthorities, TenantDb};
 
 pub use knowledge::{
     append_cognition, bind_caller, bound_caller, list_entries_in, load_retirement_entry,

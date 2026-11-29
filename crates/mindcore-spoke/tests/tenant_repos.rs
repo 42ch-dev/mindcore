@@ -157,3 +157,32 @@ async fn an_invalid_tenant_never_reaches_the_repository_cache() {
         "no directory outside the tenant root is created"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_aliased_repository_is_refused_before_it_opens() {
+    let temp = TempDir::new().expect("temporary root");
+    let authorities = authorities(&temp).await;
+    let repos = TenantRepos::new(Arc::clone(&authorities));
+    let acme = db(&authorities, "acme").await;
+    expect_ok(repos.for_tenant("acme").await, "open acme's store");
+
+    // The second tenant's authority is cached first, then its repository leaf is swapped for a
+    // link at acme's: the directory guard already ran, so only the check at this open boundary
+    // can stop the store from opening (and recovering) another tenant's refs under its own name.
+    let initech = db(&authorities, "initech").await;
+    std::os::unix::fs::symlink(&acme.repo_path, &initech.repo_path)
+        .expect("link the repository at another tenant's");
+
+    match repos.for_tenant("initech").await {
+        SpokeResult::Reject(reject) => {
+            assert_eq!(
+                reject.code,
+                spoke_operations::SpokeRejectCode::InternalError
+            )
+        }
+        SpokeResult::Ok(_) => {
+            panic!("a repository leaf that aliases another tenant's must be refused")
+        }
+    }
+}

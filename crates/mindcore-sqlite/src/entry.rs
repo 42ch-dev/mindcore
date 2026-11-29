@@ -3,9 +3,10 @@
 //! A rule is the atomic unit: `insert_intent` (I1), `advance_intent` (I1′), `release_claims` (I3),
 //! `publish_claim` (I2-repair) and `activate` each open one `BEGIN IMMEDIATE` and compose their
 //! statements over that transaction's connection. The statements themselves
-//! ([`insert_intent_row`], [`reserve_claim_row`], [`advance_intent_row`], [`release_intent_row`],
-//! [`release_claim_rows`], [`publish_claim_row`], [`insert_finding_row`]) take the caller's
-//! connection, so the I2 rule can join them without a second transaction or a second connection.
+//! ([`insert_intent_row`], [`admit_claim_row`], [`reserve_claim_row`], [`advance_intent_row`],
+//! [`release_intent_row`], [`release_claim_rows`], [`publish_claim_row`], [`insert_finding_row`])
+//! take the caller's connection, so the I2 rule can join them without a second transaction or a
+//! second connection.
 //!
 //! No transaction spans a Git write and no Git operation runs inside one: the orchestrator stages
 //! outside, then calls the transaction that records the outcome.
@@ -138,6 +139,9 @@ pub struct WriteIntent {
 }
 
 /// What transaction I1 writes: the intent row and its reservation lease.
+///
+/// `targets` carries each target with the operation the gate resolved for it, so an update or a
+/// delete of a published document is admitted while a create racing for one is refused.
 pub struct NewIntent<'a> {
     pub principal_id: &'a str,
     pub request_id: &'a str,
@@ -145,7 +149,7 @@ pub struct NewIntent<'a> {
     pub request_digest: &'a str,
     pub tool: &'a str,
     pub compiler: &'a str,
-    pub targets: &'a [IntentTarget],
+    pub targets: &'a [AdmittedTarget<'a>],
     pub dependencies: &'a [Dependency],
     pub lease_expires_at: &'a str,
 }
@@ -154,6 +158,39 @@ pub struct NewIntent<'a> {
 pub struct ClaimTarget<'a> {
     pub collection: &'a str,
     pub entry_id: &'a str,
+}
+
+/// What a write does to one target, as the gate resolved it before I1.
+///
+/// A `published` claim belongs to the document rather than to any request, so an update or a
+/// delete keeps it untouched and a create that finds one is refused. I1 carries one of these per
+/// target, in the intent's target order (`tenant-authority.md` §2.1, "I1 admission of published
+/// targets"); the fence step still owns whether the operation itself is legal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetOperation {
+    /// The id must be unclaimed: a document that already exists refuses the create.
+    Create,
+    /// The document exists; its published claim stays in place.
+    Update,
+    /// The document exists and this write tombstones it; its published claim stays in place.
+    Delete,
+}
+
+impl TargetOperation {
+    /// Whether an existing published claim for this target stays in place.
+    fn keeps_published(self) -> bool {
+        matches!(self, Self::Update | Self::Delete)
+    }
+}
+
+/// One target of a write together with what the operation does to it.
+///
+/// The gate resolves the operation kind from the claim it read, so I1 never has to guess whether
+/// a `published` claim is one this write updates or one a create lost.
+pub struct AdmittedTarget<'a> {
+    pub collection: &'a str,
+    pub entry_id: &'a str,
+    pub operation: TargetOperation,
 }
 
 /// The claim inventory states.
@@ -211,27 +248,52 @@ pub struct DependencyMove {
     pub observed_version: u64,
 }
 
-/// Transaction I1: record the intent and reserve every target, in one `BEGIN IMMEDIATE`.
+/// Transaction I1: record the intent and admit every target, in one `BEGIN IMMEDIATE`.
 ///
 /// One rule, one transaction: a target another request holds rolls the intent row back, so a
-/// write the gate refused leaves no intent and no reservation behind.
+/// write the gate refused leaves no intent and no reservation behind. A target whose operation
+/// updates or deletes a document whose claim already reads `published` keeps that claim: I1
+/// inserts no `reserved` row and never rewrites `published` back.
 pub async fn insert_intent(pool: &SqlitePool, intent: &NewIntent<'_>) -> SpokeResult<()> {
     let mut tx = ok!(begin(pool, "the write intent transaction").await);
     ok!(insert_intent_row(&mut tx, intent).await);
     for target in intent.targets {
-        ok!(reserve_claim_row(
+        ok!(admit_claim_row(
             &mut tx,
             intent.principal_id,
             intent.request_id,
             &ClaimTarget {
-                collection: &target.collection,
-                entry_id: &target.entry_id,
+                collection: target.collection,
+                entry_id: target.entry_id,
             },
+            target.operation,
         )
         .await);
     }
     ok!(commit(tx, "the write intent transaction").await);
     SpokeResult::Ok(())
+}
+
+/// Admit one target for `(principal_id, request_id)`, inside the caller's transaction.
+///
+/// A `published` claim a create reaches is refused, because a document already owns the id; the
+/// same claim under an update or a delete stays untouched, so the write continues against the
+/// document instead of reserving it (`tenant-authority.md` §2.1). Every other state routes to
+/// [`reserve_claim_row`].
+pub async fn admit_claim_row(
+    conn: &mut SqliteConnection,
+    principal_id: &str,
+    request_id: &str,
+    target: &ClaimTarget<'_>,
+    operation: TargetOperation,
+) -> SpokeResult<()> {
+    let existing = ok!(read_claim_row(conn, target.collection, target.entry_id).await);
+    if let Some(claim) = existing {
+        if claim.state == ClaimState::Published && operation.keeps_published() {
+            return SpokeResult::Ok(());
+        }
+    }
+    reserve_claim_row(conn, principal_id, request_id, target).await
 }
 
 /// Insert one intent row, inside the caller's transaction.
@@ -285,9 +347,14 @@ pub async fn insert_intent_row(
     }
 }
 
-/// Transaction I1′: advance one intent to `staging` under a new attempt, in one transaction.
+/// Transaction I1′: advance one intent to `staging` under a new attempt and re-admit its targets,
+/// in one transaction.
 ///
-/// A row that moved under the caller answers `None`; the caller re-reads and re-decides.
+/// A row that moved under the caller answers `None`; the caller re-reads and re-decides. The
+/// targets are admitted in the same transaction as the advance, so a claim another request took
+/// after this one released it rolls the advance back: no intent can read `staging` while a target
+/// it must own is held elsewhere (`tenant-authority.md` §2.1). A published claim that belongs to
+/// the document stays in place exactly as it does in I1.
 pub async fn advance_intent(
     pool: &SqlitePool,
     principal_id: &str,
@@ -295,6 +362,7 @@ pub async fn advance_intent(
     expected_attempt_seq: i64,
     attempt: &str,
     lease_expires_at: &str,
+    targets: &[AdmittedTarget<'_>],
 ) -> SpokeResult<Option<i64>> {
     let mut tx = ok!(begin(pool, "the attempt transaction").await);
     let advanced = ok!(advance_intent_row(
@@ -306,6 +374,22 @@ pub async fn advance_intent(
         lease_expires_at,
     )
     .await);
+    if advanced.is_none() {
+        return SpokeResult::Ok(None);
+    }
+    for target in targets {
+        ok!(admit_claim_row(
+            &mut tx,
+            principal_id,
+            request_id,
+            &ClaimTarget {
+                collection: target.collection,
+                entry_id: target.entry_id,
+            },
+            target.operation,
+        )
+        .await);
+    }
     ok!(commit(tx, "the attempt transaction").await);
     SpokeResult::Ok(advanced)
 }
@@ -615,8 +699,9 @@ pub async fn publish_claim_row(
 /// Transaction I3: release the intent and delete this request's reservations, in one
 /// `BEGIN IMMEDIATE`.
 ///
-/// The answer is whether the intent moved to `released`; a second release pass still deletes,
-/// and answers `false`.
+/// The delete is gated on the same guarded update: a stale call whose sequence no longer matches
+/// moves nothing and deletes nothing, so it can never free the reservation of a newer attempt that
+/// does hold this request id. The answer is whether the intent moved to `released`.
 pub async fn release_claims(
     pool: &SqlitePool,
     principal_id: &str,
@@ -626,8 +711,10 @@ pub async fn release_claims(
 ) -> SpokeResult<bool> {
     let mut tx = ok!(begin(pool, "the release transaction").await);
     let released =
-        ok!(release_intent_row(&mut tx, principal_id, request_id, expected_attempt_seq,).await);
-    ok!(release_claim_rows(&mut tx, principal_id, request_id, targets).await);
+        ok!(release_intent_row(&mut tx, principal_id, request_id, expected_attempt_seq).await);
+    if released {
+        ok!(release_claim_rows(&mut tx, principal_id, request_id, targets).await);
+    }
     ok!(commit(tx, "the release transaction").await);
     SpokeResult::Ok(released)
 }
@@ -687,6 +774,13 @@ pub async fn release_claim_rows(
 
 /// Mark this request's reservation `published` as its own transaction, for the I2 repair that
 /// writes the claim and nothing else.
+///
+/// **Precondition:** the caller holds durable publication evidence for *this* request and target —
+/// the settled record of the request's batch, or the head commit's trailers carrying this request
+/// id (`write-entry-orchestration.md` §2.2, "A repair writes only on durable publication
+/// evidence"). Intent membership alone is not that proof: a request can reserve and release a
+/// target that a later request then publishes, and this rule would report success for the earlier
+/// request. The caller (the decider) owns the check; this rule cannot see the Git refs.
 pub async fn publish_claim(
     pool: &SqlitePool,
     principal_id: &str,
@@ -898,8 +992,18 @@ async fn connection(pool: &SqlitePool) -> SpokeResult<PoolConnection<Sqlite>> {
 }
 
 /// `[{"collection":…,"entry_id":…}]` in input order.
-fn encode_targets(targets: &[IntentTarget]) -> SpokeResult<String> {
-    match serde_json::to_string(targets) {
+///
+/// The stored target carries no operation: the operation is what the gate resolved for this
+/// request, not a property of the document, and the intent names only what it writes.
+fn encode_targets(targets: &[AdmittedTarget<'_>]) -> SpokeResult<String> {
+    let named = targets
+        .iter()
+        .map(|target| IntentTarget {
+            collection: target.collection.to_string(),
+            entry_id: target.entry_id.to_string(),
+        })
+        .collect::<Vec<_>>();
+    match serde_json::to_string(&named) {
         Ok(encoded) => SpokeResult::Ok(encoded),
         Err(error) => storage(
             "the intent targets could not be encoded",
@@ -908,15 +1012,21 @@ fn encode_targets(targets: &[IntentTarget]) -> SpokeResult<String> {
     }
 }
 
-/// `[{"collection":…,"entry_id":…,"version":…}]` sorted by `(collection, entry_id)`.
+/// `[{"collection":…,"entry_id":…,"version":…}]` sorted by `(collection, entry_id, version)`.
 ///
-/// The pair is total over an admissible declaration: step 1 refuses a duplicate triple, so one
-/// document cannot appear at two versions. The value is rebuilt from the parsed declaration,
-/// never copied from request bytes, so one declaration has one stored spelling.
+/// §4.1 sorts by `(collection, entry_id)` and refuses only a repeated *triple*, so one document
+/// may legitimately be declared at two versions. The pair is therefore not total over an
+/// admissible declaration, and ordering by it alone would let two spellings of one declaration
+/// encode differently; `version` is the tie-breaker that makes the stored value canonical. The
+/// value is rebuilt from the parsed declaration, never copied from request bytes.
 fn encode_dependencies(dependencies: &[Dependency]) -> SpokeResult<String> {
     let mut dependencies = dependencies.to_vec();
     dependencies.sort_by(|left, right| {
-        (&left.collection, &left.entry_id).cmp(&(&right.collection, &right.entry_id))
+        (&left.collection, &left.entry_id, left.version).cmp(&(
+            &right.collection,
+            &right.entry_id,
+            right.version,
+        ))
     });
     match serde_json::to_string(&dependencies) {
         Ok(encoded) => SpokeResult::Ok(encoded),

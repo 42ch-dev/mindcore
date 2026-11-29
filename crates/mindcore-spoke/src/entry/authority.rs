@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use mindcore_knowledge::store::GitDocumentStore;
-use mindcore_sqlite::TenantAuthorities;
+use mindcore_sqlite::{storage_leaf, TenantAuthorities};
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
 use tokio::sync::Mutex;
 
@@ -43,15 +43,20 @@ impl TenantRepos {
             SpokeResult::Ok(db) => db,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let store = match GitDocumentStore::init(&db.repo_path) {
-            Ok(store) => Arc::new(store),
-            Err(error) => {
-                return spoke_reject(
-                    SpokeRejectCode::InternalError,
-                    format!("the document store for tenant {tenant} could not be opened: {error}"),
-                    None,
-                )
-            }
+        let store = match storage_leaf(&db.directory, "knowledge.git") {
+            SpokeResult::Ok(path) => match GitDocumentStore::init(&path) {
+                Ok(store) => Arc::new(store),
+                Err(error) => {
+                    return spoke_reject(
+                        SpokeRejectCode::InternalError,
+                        format!(
+                            "the document store for tenant {tenant} could not be opened: {error}"
+                        ),
+                        None,
+                    )
+                }
+            },
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         opened.insert(tenant.to_string(), Arc::clone(&store));
         SpokeResult::Ok(store)
