@@ -85,21 +85,29 @@ fn classify(
 ) -> (Option<MetadataCard>, Vec<Section>, Vec<String>) {
     let parsed = parse(text);
 
-    // The canonical block is the one at byte zero. A metadata event anywhere else
-    // is an ordinary block before the H1, not the document's metadata.
-    let canonical = parsed.metadata.clone().filter(|block| block.start == 0);
+    // The canonical block needs both halves of the opening condition: a first line
+    // that is exactly `---`, and the parser's event starting at byte zero. Either
+    // alone admits a document the grammar refuses — a form feed after the hyphens
+    // is ASCII whitespace to the parser, so its event starts at zero over a line
+    // that is not `---`. A metadata event anywhere else is an ordinary block
+    // before the H1, never the document's metadata.
     let first_line = line_range(bytes, 0);
-    let metadata_card = match (&canonical, bytes[first_line.clone()] == *b"---") {
-        (Some(block), _) => {
-            let (card, metadata_violations) = metadata::parse(text, block.clone());
+    let opens_exactly = bytes[first_line.clone()] == *b"---";
+    let canonical = parsed
+        .metadata
+        .clone()
+        .filter(|block| block.start == 0 && opens_exactly);
+    let metadata_card = match canonical.clone() {
+        Some(block) => {
+            let (card, metadata_violations) = metadata::parse(text, block);
             violations.extend(metadata_violations);
             card
         }
-        (None, true) => {
+        None if opens_exactly => {
             violations.push(violation(grammar::METADATA_UNTERMINATED, first_line));
             None
         }
-        (None, false) => {
+        None => {
             violations.push(violation(grammar::METADATA_MISSING, 0..text.len()));
             None
         }
@@ -126,10 +134,12 @@ fn classify(
     let mut seen_ids: BTreeSet<&str> = BTreeSet::new();
     for (index, heading) in parsed.headings.iter().enumerate() {
         // The parser's heading offset points at the first `#`, past any consumed
-        // indentation; a span is anchored at the physical line start instead.
+        // indentation or container marker. A span is anchored at the physical line
+        // start, but the syntax test must read from the marker: a quoted heading's
+        // line starts with `>`, which is a container, not a setext-style ATX miss.
         let start = physical_line_start(bytes, heading.range.start);
         let line = line_range(bytes, start);
-        if !is_atx(&bytes[line.clone()]) {
+        if !is_atx(&bytes[heading.range.start.min(bytes.len())..line.end]) {
             violations.push(violation(grammar::HEADING_NOT_ATX, line.clone()));
         }
         check_heading_text(text, heading, &line, violations);
@@ -363,6 +373,7 @@ struct Heading {
 }
 
 struct Parsed {
+    /// The first metadata block the parser emitted, wherever it started.
     metadata: Option<Range<usize>>,
     /// Every top-level block range, in document order.
     top: Vec<Range<usize>>,
@@ -391,7 +402,10 @@ fn parse(text: &str) -> Parsed {
         match event {
             Event::Start(tag) => {
                 if let Tag::MetadataBlock(_) = tag {
-                    parsed.metadata = Some(range.clone());
+                    // Keep the first event: a later metadata block is a different
+                    // block, and replacing the first would let it hide the
+                    // canonical one at byte zero.
+                    parsed.metadata.get_or_insert_with(|| range.clone());
                 }
                 if let Tag::HtmlBlock = tag {
                     // One refusal per HTML block, not one per line event inside it.

@@ -201,14 +201,122 @@ fn a_metadata_block_away_from_byte_zero_is_not_the_documents_metadata() {
     );
 }
 
-/// F6: the pinned parser closes a fence on spaces only before the line ending, so a
-/// tab-suffixed delimiter does not close it and the following heading stays
-/// fence content.
+/// F5 (second half): a first line that is not exactly `---` cannot be the
+/// canonical opener even when the parser still reports a block at byte zero — a
+/// form feed after the hyphens is ASCII whitespace to the parser's scanner. The
+/// document therefore has no metadata, and the block before the H1 is reported.
+#[test]
+fn a_form_feed_after_the_opening_hyphens_is_not_a_canonical_opener() {
+    let document = "---\x0c\ncanonical_path: a/b\nsummary: s\n---\n\n# Title\n";
+    let compilation = CanonicalCompiler
+        .compile(document.as_bytes())
+        .expect("never fails");
+    assert_eq!(compilation.metadata, None);
+    assert_eq!(
+        reported(&compilation),
+        [("content_before_h1", 0..39), ("metadata_missing", 0..49),],
+        "the block is not canonical, so it needs no exemption and the opener is absent"
+    );
+}
+
+/// F5 (third half): a metadata block later in the document must not replace the
+/// canonical event at byte zero. Keeping the first event is what makes the valid
+/// preamble still compile; replacing it would falsely report `metadata_unterminated`.
+#[test]
+fn a_second_metadata_block_does_not_displace_the_canonical_one() {
+    let document = format!("{PRE}--- \nx: y\n--- \n");
+    let compilation = compile(&document);
+    assert_eq!(
+        compilation
+            .metadata
+            .as_ref()
+            .expect("the byte-zero block is still canonical")
+            .canonical_path,
+        "a/b"
+    );
+    assert_eq!(
+        rules(&compilation),
+        ["trailing_whitespace", "trailing_whitespace"],
+        "the later block is ordinary text, and its two suffixed delimiters are refused"
+    );
+    assert!(
+        !rules(&compilation).contains(&"metadata_unterminated"),
+        "the canonical event was not displaced"
+    );
+}
+
+/// R1: a heading inside a container is still an ATX heading. The span must start at
+/// the physical line (`>` included, so it holds the quote marker), but the syntax
+/// test must read from the parser's `#` offset — testing the line would see `>` and
+/// wrongly report `heading_not_atx`.
+#[test]
+fn a_quoted_atx_heading_is_not_a_setext_heading() {
+    let document = format!("{PRE}> ## Child {{#c kind=note}}\n> child\n");
+    let compilation = compile(&document);
+    assert!(
+        !rules(&compilation).contains(&"heading_not_atx"),
+        "a container prefix is not a setext underline"
+    );
+    assert_eq!(compilation.outline, ["2\tc\tnote\tChild"]);
+    let child = section(&compilation, "c");
+    assert_eq!(
+        child.span,
+        49..83,
+        "the span starts at the physical line, quote marker included"
+    );
+    assert_eq!(
+        &document.as_bytes()[child.span.clone()],
+        b"> ## Child {#c kind=note}\n> child\n"
+    );
+}
+
+/// F6: fence state comes from the parser, so the two-space closer closes — the
+/// parser consumes up to the opener's indent from the closing line, then has the
+/// remaining columns, rather than charging both indents together. That makes
+/// `after` ordinary body text, so its trailing run is refused and the terminal
+/// blank run is collapsed.
+///
+/// This fixture discriminates: under the old `2 + 2 > 3` combined-indent rule the
+/// fence runs to end of input, `after  ` is fence content, and both the diagnostic
+/// and the normalised bytes differ.
+#[test]
+fn a_two_space_opener_and_closer_close_the_fence() {
+    let document = format!("{PRE}  ~~~\ncode\n  ~~~\nafter  \n\n\n");
+    let compilation = compile(&document);
+    assert_eq!(
+        rules(&compilation),
+        ["trailing_whitespace"],
+        "`after` is outside the fence"
+    );
+    assert_eq!(
+        reported(&compilation),
+        [("trailing_whitespace", 71..73)],
+        "the span is `after`'s trailing run"
+    );
+    assert_eq!(
+        digest::normalise(document.as_bytes()),
+        // The terminal blank run is dropped, so the normalised bytes end after
+        // `after  `'s own line terminator.
+        document.as_bytes()[..document.len() - 2].to_vec(),
+        "the run after the closed fence is not body content"
+    );
+}
+
+/// F6: a tab-suffixed delimiter does not close the fence, so everything after it
+/// — including a later blank run and a trailing-space line — is fence content and
+/// is emitted verbatim.
+///
+/// This fixture discriminates: under a scanner that closes on `~~~\t`, `Next`
+/// becomes a section, `after  ` is refused, and the terminal run collapses.
 #[test]
 fn a_tab_suffixed_closing_delimiter_does_not_close_the_fence() {
-    let document = format!("{PRE}~~~\ncode\n~~~\t\n## Next {{#n kind=note}}\nnext\n");
+    let document =
+        format!("{PRE}~~~\ncode\n~~~\t\n## Next {{#n kind=note}}\nnext\n\n\nafter  \n\n\n");
     let compilation = compile(&document);
-    assert_eq!(compilation.sections.len(), 0, "`Next` is inside the fence");
+    assert!(
+        compilation.sections.is_empty(),
+        "`Next` is inside the fence"
+    );
     assert!(
         compilation.outline.is_empty(),
         "the fence holds the heading line"
@@ -216,28 +324,60 @@ fn a_tab_suffixed_closing_delimiter_does_not_close_the_fence() {
     assert_eq!(
         rules(&compilation),
         Vec::<&str>::new(),
-        "the tab is content, not trailing whitespace"
+        "the tab and `after  ` are content, not trailing whitespace"
     );
     assert_eq!(
         digest::normalise(document.as_bytes()),
         document.as_bytes(),
-        "the fence runs to end of input"
+        "the fence runs to end of input, bytes verbatim"
     );
 }
 
-/// F6 (second half): the pinned parser refuses a backtick opener whose info string
-/// holds a backtick, so that line is a paragraph and the next ``` opens a fence
-/// that swallows the rest.
+/// F6: the parser strips container markers before recognizing a fence, so a quoted
+/// fenced block is a fence — its contents' trailing spaces are content, not a
+/// refusal, and its blank lines survive normalisation.
+///
+/// This fixture discriminates: a line scanner that does not strip `> ` sees no
+/// fence, refuses `code  `, and collapses the interior blank line.
+#[test]
+fn a_quoted_fenced_block_is_fence_content() {
+    let document = format!("{PRE}> ~~~\n> code  \n> ~~~\n\n\n");
+    let compilation = compile(&document);
+    assert_eq!(
+        rules(&compilation),
+        Vec::<&str>::new(),
+        "the quoted fence's trailing spaces are content"
+    );
+    assert_eq!(
+        digest::normalise(document.as_bytes()),
+        document.as_bytes()[..document.len() - 2].to_vec(),
+        "only the unfenced terminal run is dropped"
+    );
+}
+
+/// F6: the parser refuses a backtick opener whose info string holds a backtick, so
+/// that line is a paragraph and the later ``` opens a fence that swallows the rest.
+///
+/// This fixture discriminates: treating the backticked line as an opener would end
+/// the fence at the later ``` and expose `after  ` as a refusal.
 #[test]
 fn a_backtick_info_string_holding_a_backtick_opens_no_fence() {
-    let document = format!("{PRE}```ru`st\ncode\n```\n\n## Next {{#n kind=note}}\nnext\n");
+    let document =
+        format!("{PRE}```ru`st\ncode\n```\n\n## Next {{#n kind=note}}\nnext\n\n\nafter  \n");
     let compilation = compile(&document);
-    assert_eq!(compilation.sections.len(), 0, "`Next` is inside the fence");
-    assert_eq!(rules(&compilation), Vec::<&str>::new());
+    assert!(
+        compilation.sections.is_empty(),
+        "`Next` is inside the fence"
+    );
+    assert_eq!(
+        rules(&compilation),
+        Vec::<&str>::new(),
+        "the paragraph's lines and the fence's lines are all verbatim"
+    );
     assert_eq!(
         digest::normalise(document.as_bytes()),
         document.as_bytes(),
-        "the paragraph's lines and the fence's lines are all verbatim"
+        "the unclosed fence runs to end of input"
     );
 }
 
