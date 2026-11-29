@@ -62,12 +62,12 @@ pub fn compile(bytes: &[u8]) -> Compilation {
         Err(_) => {
             violations.push(violation(grammar::DOCUMENT_NOT_UTF8, 0..bytes.len()));
             // No fence can be recognised in bytes that are not a document, so the
-            // map is empty and normalisation only collapses blank lines.
-            let digest = digest::digest(&digest::normalise(
+            // map has no fenced line and normalisation only collapses blank lines.
+            let digest = digest::digest_normalised(
                 bytes,
                 &digest::FenceMap::new(bytes, &[]),
                 0..bytes.len(),
-            ));
+            );
             (None, Vec::new(), Vec::new(), digest)
         }
     };
@@ -95,7 +95,7 @@ fn classify(
     // One fence map for the whole compilation: a section slice cannot be re-parsed
     // in isolation because its container context is what decides where a fence ends.
     let fences = digest::FenceMap::new(bytes, &parsed.fences);
-    let document_digest = digest::digest(&digest::normalise(bytes, &fences, 0..bytes.len()));
+    let document_digest = digest::digest_normalised(bytes, &fences, 0..bytes.len());
 
     // The canonical block needs both halves of the opening condition: a first line
     // that is exactly `---`, and the parser's event starting at byte zero. Either
@@ -103,7 +103,8 @@ fn classify(
     // is ASCII whitespace to the parser, so its event starts at zero over a line
     // that is not `---`. A metadata event anywhere else is an ordinary block
     // before the H1, never the document's metadata.
-    let first_line = line_range(bytes, 0);
+    let lines = LineIndex::new(bytes);
+    let first_line = lines.range_of(0);
     let opens_exactly = bytes[first_line.clone()] == *b"---";
     let canonical = parsed
         .metadata
@@ -126,11 +127,17 @@ fn classify(
     };
 
     if let Some(first_h1) = parsed.first_h1 {
-        let h1_start = physical_line_start(bytes, parsed.headings[first_h1].range.start);
+        let h1_start = lines.start_of(parsed.headings[first_h1].range.start);
         for block in &parsed.top {
             if block.start < h1_start && Some(block) != canonical.as_ref() {
                 violations.push(violation(grammar::CONTENT_BEFORE_H1, block.clone()));
             }
+        }
+        // A link-reference definition emits no event, so it cannot appear in `top`.
+        // It is the one construct the parser consumes invisibly, and it still counts
+        // as content before the H1.
+        for definition in link_reference_definitions(text, &lines, h1_start) {
+            violations.push(violation(grammar::CONTENT_BEFORE_H1, definition));
         }
     }
     for span in &parsed.html {
@@ -149,8 +156,8 @@ fn classify(
         // indentation or container marker. A span is anchored at the physical line
         // start, but the syntax test must read from the marker: a quoted heading's
         // line starts with `>`, which is a container, not a setext-style ATX miss.
-        let start = physical_line_start(bytes, heading.range.start);
-        let line = line_range(bytes, start);
+        let start = lines.start_of(heading.range.start);
+        let line = lines.range_of(heading.range.start);
         if !is_atx(&bytes[heading.range.start.min(bytes.len())..line.end]) {
             violations.push(violation(grammar::HEADING_NOT_ATX, line.clone()));
         }
@@ -159,7 +166,10 @@ fn classify(
             if heading.has_attributes {
                 violations.push(violation(grammar::HEADING_H1_ATTRIBUTE, line.clone()));
             }
-            if parsed.first_h1 != Some(index) {
+            // Only one top-level H1 names the document. A nested H1 is not a name
+            // candidate at all (a quote's heading is not the document's), so it
+            // never matches `first_h1`; a second top-level one is a plain duplicate.
+            if heading.depth == 0 && parsed.first_h1 != Some(index) {
                 violations.push(violation(grammar::HEADING_H1_MULTIPLE, line));
             }
             continue;
@@ -169,9 +179,10 @@ fn classify(
         else {
             continue;
         };
-        let end = parsed.headings.get(index + 1).map_or(text.len(), |next| {
-            physical_line_start(bytes, next.range.start)
-        });
+        let end = parsed
+            .headings
+            .get(index + 1)
+            .map_or(text.len(), |next| lines.start_of(next.range.start));
         let span = start..end;
         let heading_text = heading_text(text, heading);
         outline.push(format!("{}\t{id}\t{kind}\t{heading_text}", heading.level));
@@ -185,13 +196,13 @@ fn classify(
             // The heading line and a blank line after it are outside a body's
             // meaning, so the fingerprint starts at the body's first byte: the
             // heading line's terminator is skipped, not the line's last content byte.
-            fingerprint: digest::digest(&digest::normalise(
+            fingerprint: digest::digest_normalised(
                 bytes,
                 &fences,
                 // A blank line after the heading is outside the body's meaning, so
                 // the slice starts at the body's first byte.
                 (line.end + usize::from(bytes.get(line.end) == Some(&b'\n')))..span.end,
-            )),
+            ),
             span,
         });
     }
@@ -334,6 +345,40 @@ fn check_trailing_whitespace(
     }
 }
 
+/// The byte ranges of link-reference definitions in `text` before `limit`.
+///
+/// A definition is `[label]: destination [title]` at up to three spaces of indent,
+/// and the parser consumes it without emitting an event — so it never shows up as
+/// a block, yet the grammar counts it as content before the H1. The scan reuses the
+/// document's line index and reads the raw bytes, so it needs no second parse; the
+/// label must be non-empty and hold no unescaped `]`, which is the parser's rule for
+/// a definition rather than an inline link.
+fn link_reference_definitions(text: &str, lines: &LineIndex, limit: usize) -> Vec<Range<usize>> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    for line in lines.lines.iter() {
+        if line.start >= limit {
+            break;
+        }
+        let content = &bytes[line.clone()];
+        let indent = content.iter().take_while(|byte| **byte == b' ').count();
+        if indent > 3 || content.get(indent) != Some(&b'[') {
+            continue;
+        }
+        let Some(close) = content[indent + 1..].iter().position(|byte| *byte == b']') else {
+            continue;
+        };
+        let label = &content[indent + 1..indent + 1 + close];
+        // A definition's label is non-empty, holds no unescaped `]` (already
+        // excluded by the first `]`) and is followed by `:`.
+        if label.is_empty() || content.get(indent + 1 + close + 1) != Some(&b':') {
+            continue;
+        }
+        out.push(line.clone());
+    }
+    out
+}
+
 /// An ATX heading line: one to six `#` bytes after at most three spaces, then a
 /// space or the line's end. A setext heading's first line fails this test.
 fn is_atx(line: &[u8]) -> bool {
@@ -370,23 +415,46 @@ fn heading_text<'a>(text: &'a str, heading: &Heading) -> &'a str {
         .unwrap_or_default()
 }
 
-/// The first byte of the physical line holding `offset`. The parser consumes a
-/// heading's indentation before recording its offset, so spans anchored on parser
-/// offsets alone would start two or three bytes late.
-fn physical_line_start(bytes: &[u8], offset: usize) -> usize {
-    bytes[..offset.min(bytes.len())]
-        .iter()
-        .rposition(|byte| *byte == b'\n')
-        .map_or(0, |index| index + 1)
+/// One document's line boundaries, built once and then only searched.
+///
+/// Heading offsets arrive in document order, so a per-heading backward scan would
+/// walk the same line repeatedly on pathological input (a `n`-times repeated
+/// `##\r` with no LF is one physical line holding `n` headings). A binary search
+/// over the pre-built index makes each lookup logarithmic and independent of how
+/// many headings share a line.
+struct LineIndex {
+    lines: Vec<Range<usize>>,
 }
 
-/// The line's byte range from `start`, its terminator excluded.
-fn line_range(bytes: &[u8], start: usize) -> Range<usize> {
-    let end = bytes[start.min(bytes.len())..]
-        .iter()
-        .position(|byte| *byte == b'\n')
-        .map_or(bytes.len(), |offset| start + offset);
-    start..end
+impl LineIndex {
+    fn new(bytes: &[u8]) -> Self {
+        Self {
+            lines: digest::line_ranges(bytes),
+        }
+    }
+
+    /// The index of the line holding `offset`, clamped to an existing line.
+    fn line_of(&self, offset: usize) -> usize {
+        self.lines
+            .partition_point(|line| line.start <= offset)
+            .saturating_sub(1)
+    }
+
+    /// The first byte of the physical line holding `offset`. The parser consumes a
+    /// heading's indentation before recording its offset, so spans anchored on
+    /// parser offsets alone would start two or three bytes late.
+    fn start_of(&self, offset: usize) -> usize {
+        let index = self.line_of(offset);
+        self.lines.get(index).map_or(0, |line| line.start)
+    }
+
+    /// The line's content range, its terminator excluded.
+    fn range_of(&self, offset: usize) -> Range<usize> {
+        self.lines
+            .get(self.line_of(offset))
+            .cloned()
+            .unwrap_or(0..0)
+    }
 }
 
 /// One heading's parse facts. The parser's own values only decide whether an
@@ -395,6 +463,10 @@ fn line_range(bytes: &[u8], start: usize) -> Range<usize> {
 struct Heading {
     level: u8,
     range: Range<usize>,
+    /// How many enclosing blocks the parser had open when it started this
+    /// heading. Zero means a top-level block, which is what the document's H1
+    /// must be.
+    depth: usize,
     /// The heading text's own byte range: the source slice without the
     /// attribute braces, or `None` when the heading has no text at all.
     text: Option<Range<usize>>,
@@ -408,7 +480,9 @@ struct Parsed {
     fences: Vec<Range<usize>>,
     /// Every top-level block range, in document order.
     top: Vec<Range<usize>>,
-    /// Index into [`Self::headings`] of the first H1, when one exists.
+    /// Index into [`Self::headings`] of the first H1 that is a top-level block.
+    /// A heading inside a quote or a list is not the document's name, so a
+    /// nested H1 never fills this.
     first_h1: Option<usize>,
     headings: Vec<Heading>,
     html: Vec<Range<usize>>,
@@ -453,12 +527,13 @@ fn parse(text: &str) -> Parsed {
                     attrs,
                 } = tag
                 {
-                    if level == HeadingLevel::H1 {
+                    if level == HeadingLevel::H1 && depth == 0 {
                         parsed.first_h1.get_or_insert(parsed.headings.len());
                     }
                     parsed.headings.push(Heading {
                         level: level as u8,
                         range,
+                        depth,
                         text: None,
                         has_attributes: id.is_some() || !classes.is_empty() || !attrs.is_empty(),
                     });

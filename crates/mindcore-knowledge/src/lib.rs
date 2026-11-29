@@ -2,8 +2,8 @@
 //! compiler, and the write-gate lineage validator.
 //!
 //! [`compiler::CanonicalCompiler`] implements [`mindcore_spi::knowledge::Compiler`]
-//! as a pure function of the submitted bytes; [`digest`] holds the three
-//! digests and the drift normaliser; [`metadata`] the block parser;
+//! as a pure function of the submitted bytes; the private `digest` and `metadata`
+//! modules hold the three digests, the drift normaliser and the block parser;
 //! [`grammar`] one constant per document-local refusal rule; [`validator`]
 //! the write-gate rules a single compilation cannot see, with [`lineage`]
 //! holding its DTOs.
@@ -23,9 +23,25 @@
 //! [`compiler`] for the one dependency-internal caveat.
 //!
 //! [`Compilation`]: mindcore_spi::knowledge::Compilation
+//!
+//! # The grammar, and why the parser is pinned
+//!
+//! The dialect, its rule list and the digest definitions live in
+//! `docs/grammar.md` beside this crate. That page is normative: a byte sequence
+//! this compiler accepts or refuses is described there by name, and a change to
+//! either is a change to both.
+//!
+//! Fence recognition and container structure come from the parser, so
+//! [`compiler::VERSION`] names an output contract that is only valid together with
+//! the exact parser release it was derived against. That release is pinned with an
+//! exact requirement in `Cargo.toml`, not a compatible range: a consumer's own
+//! lockfile would otherwise select a different patch release while the compiler
+//! version — a derivation-cache key component — stayed the same. Any parser upgrade
+//! that changes a derived output therefore requires a compiler version bump, and
+//! `canonical-knowledge/2` is the current such contract.
 
 pub mod compiler;
-pub mod digest;
+mod digest;
 pub mod grammar;
 pub mod lineage;
 pub mod metadata;

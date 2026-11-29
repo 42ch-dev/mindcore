@@ -477,11 +477,11 @@ impl DocumentStore for ExternalStore {
         let after = chain_record(chain, to)?;
         let before_sections: Vec<String> = headings(&before.bytes)
             .into_iter()
-            .map(|(_, heading)| heading)
+            .map(|(.., heading, _)| heading)
             .collect();
         let after_sections: Vec<String> = headings(&after.bytes)
             .into_iter()
-            .map(|(_, heading)| heading)
+            .map(|(.., heading, _)| heading)
             .collect();
         Ok(DocumentDiff {
             from: from.clone(),

@@ -229,20 +229,28 @@ fn is_tags(value: &str) -> bool {
     if value.is_empty() {
         return true;
     }
-    let tags: Vec<&str> = value.split(", ").collect();
-    tags.len() <= 32
-        && tags.iter().all(|tag| {
-            let bytes = tag.as_bytes();
-            bytes.len() <= 32
-                && bytes
-                    .first()
-                    .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-                && token_tail(&bytes[1..])
-        })
-        && tags
-            .iter()
-            .enumerate()
-            .all(|(index, tag)| !tags[..index].contains(tag))
+    // Stop at the grammar's bound instead of collecting: a rejected value with a
+    // million separators must not allocate a token per separator first.
+    let mut tags: Vec<&str> = Vec::with_capacity(32);
+    for tag in value.split(", ") {
+        if tags.len() == 32 {
+            return false;
+        }
+        let bytes = tag.as_bytes();
+        if !(bytes.len() <= 32
+            && bytes
+                .first()
+                .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+            && token_tail(&bytes[1..]))
+        {
+            return false;
+        }
+        if tags.contains(&tag) {
+            return false;
+        }
+        tags.push(tag);
+    }
+    true
 }
 
 fn token_tail(bytes: &[u8]) -> bool {

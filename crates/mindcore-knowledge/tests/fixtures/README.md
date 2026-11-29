@@ -9,7 +9,13 @@ Authoritative grammar: `../../docs/grammar.md` (verbatim copy of
   with all four keys, exactly one H1, lead text with an explicit hard break (backslash
   before `\n`), three sections at levels 2, 2, 3 each carrying `#id` and `kind=`
   attributes, and a fenced block containing trailing spaces (content inside a fence).
-- `negative-<rule>.md` — exactly 23 documents, one per rule in the spec § Rule list.
+- `negative-<rule>.md` — exactly 23 documents, one per rule in the spec § Rule list, plus
+  two more for the document-shape rules D22 added a case to. `negative-nested-h1-in-quote.md`
+  covers "a container is not the document's heading": the parser sees the quoted `# Title` as
+  a heading inside a block quote, so the document has no top-level H1 and the rule table's
+  `heading_h1_missing` row applies. `negative-link-reference-before-h1.md` covers a
+  link-reference definition, the one construct the parser consumes without emitting an
+  event; it is still content before the H1, so `content_before_h1` points at its line.
   Each negative triggers exactly its declared diagnostic set: single-rule for every
   fixture except where the input inherently cannot isolate one rule (the unterminated
   metadata case — see Caveats). Task 3 assertions must match the complete declared
@@ -47,6 +53,7 @@ heading_kind_invalid,negative-heading-kind-invalid.md,67..70
 heading_kind_missing,negative-heading-kind-missing.md,49..62
 heading_not_atx,negative-heading-not-atx.md,49..73
 heading_text_invalid,negative-heading-text-invalid.md,52..60
+heading_h1_missing,negative-nested-h1-in-quote.md,0..87
 html_not_allowed,negative-html-not-allowed.md,74..78
 metadata_duplicate_key,negative-metadata-duplicate-key.md,35..42
 metadata_key_missing,negative-metadata-key-missing.md,0..27
@@ -57,6 +64,7 @@ metadata_unterminated,negative-metadata-unterminated.md,0..3
 content_before_h1,negative-metadata-unterminated.md,0..4
 content_before_h1,negative-metadata-unterminated.md,4..35
 metadata_value_invalid,negative-metadata-value-invalid.md,20..23
+content_before_h1,negative-link-reference-before-h1.md,40..65
 trailing_whitespace,negative-trailing-whitespace.md,84..85
 ```
 

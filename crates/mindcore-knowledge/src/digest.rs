@@ -3,17 +3,17 @@
 //! A digest is BLAKE3-128: the first 16 bytes of the BLAKE3 output, rendered as
 //! 32 lowercase hex characters.
 //!
-//! [`normalise`] consumes the document's [`FenceMap`] rather than scanning for
-//! fences itself. Fence membership is decided once, by the pinned parser over the
-//! whole document: container context (a list that continues, a quote that
-//! prefixes) determines where a fence ends, and that context does not exist in an
-//! isolated slice. A hand-written scanner cannot reproduce it, so this module
-//! never guesses.
+//! Nothing here is public. The only way to obtain a digest is to compile a
+//! document, so a reader cannot bind a fence map to bytes it did not come from, and
+//! a regression cannot pass through a parse path the compiler does not use.
+//! [`CompilerDigest::digest`] feeds normalised bytes straight into the hasher rather
+//! than staging a full copy, and [`FenceMap`] is built solely by the compiler's one
+//! full-document parse.
 
 use std::fmt::Write as _;
 use std::ops::Range;
 
-use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag};
+use pulldown_cmark::Options;
 
 /// Every source line's content range, its terminator excluded. An input ending in
 /// `\n` therefore yields no final zero-length line: that terminator is the last
@@ -34,27 +34,19 @@ pub(crate) fn line_ranges(bytes: &[u8]) -> Vec<Range<usize>> {
     out
 }
 
-/// The dialect's two options; every other bit stays clear.
+/// The dialect's two options; every other bit stays clear. One owner: the compiler
+/// and the fence extractor both take them from here, so the parser cannot be
+/// configured in two places.
 pub(crate) fn options() -> Options {
     Options::ENABLE_YAML_STYLE_METADATA_BLOCKS | Options::ENABLE_HEADING_ATTRIBUTES
 }
 
-/// The parser's fenced-code-block ranges for `text`, in source order.
-pub(crate) fn fence_ranges(text: &str) -> Vec<Range<usize>> {
-    let mut out = Vec::new();
-    for (event, range) in Parser::new_ext(text, options()).into_offset_iter() {
-        if let Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))) = event {
-            out.push(range);
-        }
-    }
-    out
-}
-
 /// One document's fence membership, one flag per source line.
 ///
-/// Built from the parser's fenced-block ranges, which is the only authority on
-/// where a fence begins and ends.
-pub struct FenceMap {
+/// Built from the parser's fenced-block ranges and from nothing else. There is no
+/// constructor that invents an unfenced map: bytes that are not a UTF-8 document
+/// are not passed here at all, because the compiler returns before a map is needed.
+pub(crate) struct FenceMap {
     lines: Vec<Range<usize>>,
     fenced: Vec<bool>,
 }
@@ -81,13 +73,6 @@ impl FenceMap {
             }
             fenced.push(next < fences.len() && fences[next].start < end);
         }
-        Self { lines, fenced }
-    }
-
-    /// A map for a sequence no fence can be recognised in: every line unfenced.
-    fn empty(bytes: &[u8]) -> Self {
-        let lines = line_ranges(bytes);
-        let fenced = vec![false; lines.len()];
         Self { lines, fenced }
     }
 
@@ -122,66 +107,62 @@ impl FenceMap {
     }
 }
 
-/// The fence map of a standalone byte sequence, by parsing it as a whole
-/// document. The compiler holds a parser result already and uses
-/// [`FenceMap::new`] with its ranges instead of parsing twice.
-pub fn fence_map(bytes: &[u8]) -> FenceMap {
-    match std::str::from_utf8(bytes) {
-        Ok(text) => FenceMap::new(bytes, &fence_ranges(text)),
-        Err(_) => FenceMap::empty(bytes),
-    }
-}
-
 /// The drift normaliser over `range` of `bytes`, using the document's fence map.
 ///
 /// A blank-line run outside a fence collapses to one line, a run reaching the end
 /// of `range` is dropped, and every fenced line is emitted verbatim. Container and
 /// indentation context come from the map, so a section body normalised here is
 /// normalised as the document parsed it.
-pub fn normalise(bytes: &[u8], map: &FenceMap, range: Range<usize>) -> Vec<u8> {
-    let mut emitted: Vec<(&[u8], bool)> = Vec::new();
+///
+/// Normalised bytes go straight into the hasher: there is no staging buffer, so a
+/// large document costs one pass plus the hasher's own state. The only pending state
+/// is whether the last emitted line was blank and whether anything was emitted at
+/// all.
+pub(crate) fn digest_normalised(bytes: &[u8], map: &FenceMap, range: Range<usize>) -> String {
+    let mut hasher = blake3::Hasher::new();
+    // Whether a line has already been emitted, and whether the last one was blank.
+    let mut emitted_any = false;
+    let mut last_blank = false;
+    let mut pending: Option<&[u8]> = None;
     for (line, fenced) in map.within(range.clone()) {
         let content = &bytes[line];
-        // A fenced line and any non-empty line are emitted. A blank unfenced line is
-        // emitted only when the previous emitted line was not itself blank, which
-        // collapses a run to one line.
-        let keep = fenced
-            || !content.is_empty()
-            || emitted.last().is_some_and(|(last, _)| !last.is_empty());
-        if keep {
-            emitted.push((content, fenced));
+        if !fenced && content.is_empty() {
+            // A blank line outside a fence is held back: it is emitted only if
+            // something follows it, and only one of a run survives.
+            if emitted_any && !last_blank {
+                pending = Some(content);
+                last_blank = true;
+            }
+            continue;
         }
-    }
-    // A blank line inside an unclosed fence is content, so only an unfenced run
-    // reaching the end is dropped.
-    while emitted
-        .last()
-        .is_some_and(|(last, fenced)| last.is_empty() && !fenced)
-    {
-        emitted.pop();
-    }
-    let mut out = Vec::with_capacity(range.len());
-    for (position, (line, _)) in emitted.iter().enumerate() {
-        if position > 0 {
-            out.push(b'\n');
+        if let Some(blank) = pending.take() {
+            hasher.update(b"\n");
+            hasher.update(blank);
+            emitted_any = true;
         }
-        out.extend_from_slice(line);
+        if emitted_any {
+            hasher.update(b"\n");
+        }
+        hasher.update(content);
+        emitted_any = true;
+        last_blank = false;
     }
     // The joining above supplies every separator but the last line's; add that one
     // only when the range ends on a terminator, which is what the source had.
-    if !emitted.is_empty() && range.end > 0 && bytes.get(range.end - 1) == Some(&b'\n') {
-        out.push(b'\n');
+    if emitted_any && range.end > 0 && bytes.get(range.end - 1) == Some(&b'\n') {
+        hasher.update(b"\n");
     }
-    out
+    render(&hasher)
 }
 
 /// BLAKE3-128 of `bytes` as 32 lowercase hex characters.
-pub fn digest(bytes: &[u8]) -> String {
+pub(crate) fn digest(bytes: &[u8]) -> String {
+    render(blake3::Hasher::new().update(bytes))
+}
+
+fn render(hasher: &blake3::Hasher) -> String {
     let mut out = [0u8; 16];
-    blake3::Hasher::new()
-        .update(bytes)
-        .finalize_xof()
-        .fill(&mut out);
+    hasher.finalize_xof().fill(&mut out);
     let mut hex = String::with_capacity(32);
     for byte in out {
         let _ = write!(hex, "{byte:02x}");

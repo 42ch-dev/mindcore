@@ -4,7 +4,7 @@
 
 use std::ops::Range;
 
-use mindcore_knowledge::{digest, CanonicalCompiler};
+use mindcore_knowledge::CanonicalCompiler;
 use mindcore_spi::knowledge::{Compilation, Compiler};
 
 const PRE: &str = "---\ncanonical_path: a/b\nsummary: s\n---\n\n# Title\n\n";
@@ -100,47 +100,59 @@ fn a_parents_body_slice_excludes_the_following_line_indent() {
     );
 }
 
-/// A whole-document normalisation through the parser-derived fence map.
-fn normalise(bytes: &[u8]) -> Vec<u8> {
-    let map = digest::fence_map(bytes);
-    digest::normalise(bytes, &map, 0..bytes.len())
+/// BLAKE3-128 of zero bytes: what an empty body must hash to.
+const EMPTY_DIGEST: &str = "af1349b9f5f9a1a6a0404dea36dcc949";
+
+/// A section's fingerprint, read off a compilation of `document`.
+fn fingerprint(document: &str, id: &str) -> String {
+    section(&compile(document), id).fingerprint.clone()
 }
 
 /// F2: an input ending in `\n` ends with a terminator, not with a blank line.
 /// `normalise` must be the identity on a fenced body for every count of terminal
 /// newlines; an extra synthetic one would be hashed into two digests.
 #[test]
-fn normalise_is_identity_on_an_unclosed_fence_for_every_terminal_newline() {
-    for tail in [
+fn an_unclosed_fences_fingerprint_distinguishes_every_terminal_newline_count() {
+    // Inside a fence a terminal newline is content, so each count must produce its
+    // own fingerprint. A normaliser that appended a synthetic one would collapse two
+    // of these into one value.
+    let bodies = [
         "~~~\ncode",
         "~~~\ncode\n",
         "~~~\ncode\n\n",
         "~~~\ncode\n\n\n",
-    ] {
+    ];
+    let mut seen = Vec::new();
+    for tail in bodies {
         let document = format!("{PRE}## Sec {{#s kind=n}}\n\n{tail}");
         let compilation = compile(&document);
-        assert_eq!(
-            normalise(tail.as_bytes()),
-            tail.as_bytes(),
-            "an unclosed fence's bytes are verbatim for {tail:?}"
-        );
         assert_eq!(
             rules(&compilation),
             Vec::<&str>::new(),
             "trailing whitespace inside a fence is content: {tail:?}"
         );
         assert!(compilation.metadata.is_some());
+        seen.push(section(&compilation, "s").fingerprint.clone());
     }
+    let unique: std::collections::BTreeSet<&String> = seen.iter().collect();
+    assert_eq!(
+        unique.len(),
+        bodies.len(),
+        "each count is its own fingerprint: {seen:?}"
+    );
 }
 
 /// F2 (document level): the same holds for the whole-document digest input.
 #[test]
-fn the_document_digest_input_does_not_grow_a_terminal_newline() {
-    let document = format!("{PRE}## Sec {{#s kind=n}}\n\n~~~\ncode\n\n");
-    assert_eq!(
-        normalise(document.as_bytes()),
-        document.as_bytes(),
-        "the normalised document is the submitted document here"
+fn the_document_digest_distinguishes_terminal_newlines_inside_a_fence() {
+    let short = format!("{PRE}## Sec {{#s kind=n}}\n\n~~~\ncode\n");
+    let long = format!("{PRE}## Sec {{#s kind=n}}\n\n~~~\ncode\n\n");
+    let (a, b) = (compile(&short), compile(&long));
+    assert_eq!(rules(&a), Vec::<&str>::new());
+    assert_eq!(rules(&b), Vec::<&str>::new());
+    assert_ne!(
+        a.digest, b.digest,
+        "a fence's extra terminal newline is content, so the digest moves"
     );
 }
 
@@ -299,11 +311,12 @@ fn a_two_space_opener_and_closer_close_the_fence() {
         [("trailing_whitespace", 71..73)],
         "the span is `after`'s trailing run"
     );
+    // The closed fence leaves `after  `'s terminal blank run outside it, and a run
+    // reaching the end is dropped, so removing that run cannot change the digest.
+    let trimmed = &document.as_bytes()[..document.len() - 2];
     assert_eq!(
-        normalise(document.as_bytes()),
-        // The terminal blank run is dropped, so the normalised bytes end after
-        // `after  `'s own line terminator.
-        document.as_bytes()[..document.len() - 2].to_vec(),
+        compilation.digest,
+        compile(std::str::from_utf8(trimmed).expect("ASCII")).digest,
         "the run after the closed fence is not body content"
     );
 }
@@ -332,10 +345,13 @@ fn a_tab_suffixed_closing_delimiter_does_not_close_the_fence() {
         Vec::<&str>::new(),
         "the tab and `after  ` are content, not trailing whitespace"
     );
-    assert_eq!(
-        normalise(document.as_bytes()),
-        document.as_bytes(),
-        "the fence runs to end of input, bytes verbatim"
+    // The fence runs to end of input, so a terminal blank line inside it is content:
+    // adding one must move the digest, which a collapsing normaliser would not do.
+    let longer = format!("{document}\n");
+    assert_ne!(
+        compilation.digest,
+        compile(&longer).digest,
+        "a terminating line inside the open fence is content, not collapsible"
     );
 }
 
@@ -354,9 +370,10 @@ fn a_quoted_fenced_block_is_fence_content() {
         Vec::<&str>::new(),
         "the quoted fence's trailing spaces are content"
     );
+    let trimmed = &document.as_bytes()[..document.len() - 2];
     assert_eq!(
-        normalise(document.as_bytes()),
-        document.as_bytes()[..document.len() - 2].to_vec(),
+        compilation.digest,
+        compile(std::str::from_utf8(trimmed).expect("ASCII")).digest,
         "only the unfenced terminal run is dropped"
     );
 }
@@ -380,10 +397,11 @@ fn a_backtick_info_string_holding_a_backtick_opens_no_fence() {
         Vec::<&str>::new(),
         "the paragraph's lines and the fence's lines are all verbatim"
     );
-    assert_eq!(
-        normalise(document.as_bytes()),
-        document.as_bytes(),
-        "the unclosed fence runs to end of input"
+    let longer = format!("{document}\n");
+    assert_ne!(
+        compilation.digest,
+        compile(&longer).digest,
+        "the unclosed fence runs to end of input, so an added line is content"
     );
 }
 
@@ -401,10 +419,21 @@ fn an_indented_openers_info_string_trailing_whitespace_is_fence_content() {
         Vec::<&str>::new(),
         "the opener line's trailing spaces are inside the fence"
     );
+    // The whole fence is content, opener included. The info string's trailing
+    // spaces therefore survive normalisation, so the digest differs from the same
+    // document with those spaces removed — the discriminator the line-start
+    // containment projection fails, since it treats the opener as unfenced and
+    // collapses the info string's trailing run away.
+    let tightened = format!("{PRE}  ~~~txt\n  ~~~\n");
     assert_eq!(
-        normalise(document.as_bytes()),
-        document.as_bytes(),
-        "the whole fence, opener included, is verbatim"
+        rules(&compile(&tightened)),
+        Vec::<&str>::new(),
+        "the tightened form is valid too"
+    );
+    assert_ne!(
+        compilation.digest,
+        compile(&tightened).digest,
+        "the opener's info-string trailing spaces are fence content"
     );
 }
 
@@ -454,11 +483,6 @@ fn an_ordered_list_continuation_keeps_its_fenced_blank_lines() {
     let compilation = compile(&document);
     assert_eq!(rules(&compilation), Vec::<&str>::new());
     assert_eq!(
-        normalise(document.as_bytes()),
-        document.as_bytes(),
-        "the list's five-space fence holds its blank lines verbatim"
-    );
-    assert_eq!(
         &document.as_bytes()[section(&compilation, "c").span.clone()],
         b"123. ## Child {#c kind=note}\n     ~~~\n     code\n\n\n     ~~~\n",
         "the span starts at the physical line, list marker included, and runs to EOF"
@@ -469,13 +493,64 @@ fn an_ordered_list_continuation_keeps_its_fenced_blank_lines() {
     // collapse the two blank lines to one, and land on a different digest.
     assert_eq!(
         section(&compilation, "c").fingerprint,
-        digest::digest(b"     ~~~\n     code\n\n\n     ~~~\n"),
+        "49d6c037c9d73b76dd04c373bea3e144",
         "the body's blank lines are fence content under the document's context"
     );
+    // The same heading with the list marker removed keeps the body bytes identical
+    // but turns the five-space lines into indented code, so the fence context is
+    // lost and the run collapses. That is the amended invariant's counterexample:
+    // fingerprint stability is conditioned on unchanged fence classification.
+    let top_level = format!("{PRE}## Child {{#c kind=note}}\n     ~~~\n     code\n\n\n     ~~~\n");
     assert_ne!(
         section(&compilation, "c").fingerprint,
-        digest::digest(b"     ~~~\n     code\n\n     ~~~\n"),
-        "so the assertion above is not the run-collapsed value, which keeps one blank line"
+        fingerprint(&top_level, "c"),
+        "identical body bytes under a different fence context are a different body"
+    );
+    assert_eq!(
+        fingerprint(&top_level, "c"),
+        "14386293511bf65f84d3a3d93f092e51",
+        "which is the run-collapsed value"
+    );
+}
+
+/// QC3-02: many headings on one physical line must not cost a rescan of that line
+/// per heading. A bare `\r` ends an ATX heading for the pinned parser, so `n` copies
+/// of `##\r` with no LF between them are `n` headings whose physical line start is the
+/// same offset. A per-heading backward scan would walk that prefix `n` times.
+///
+/// This pins the observable contract, not a timing: every heading still classifies,
+/// diagnostics still sort, and the same input compiles byte-identically twice. The
+/// bound itself is structural — one line index built once, binary-searched per
+/// offset — and cannot be asserted from the outside without a benchmark.
+#[test]
+fn many_headings_on_one_physical_line_stay_correct() {
+    let document = format!("{PRE}# T\n\n{}", "##\r".repeat(64));
+    let first = compile(&document);
+    let second = compile(&document);
+    assert_eq!(first, second, "the same bytes compile identically");
+
+    // Each `##\r` is an empty H2 with no id and no kind, and each `\r` is its own
+    // carriage-return diagnostic, so the two counts agree.
+    let carriage_returns = first
+        .violations
+        .iter()
+        .filter(|violation| violation.rule == "document_carriage_return")
+        .count();
+    assert_eq!(carriage_returns, 64);
+    let missing_ids = first
+        .violations
+        .iter()
+        .filter(|violation| violation.rule == "heading_id_missing")
+        .count();
+    assert_eq!(missing_ids, 64, "each copy is its own heading");
+    // The diagnostics are ordered by position, and a heading's line start is
+    // monotone, so a rescan that lost its cursor could not produce this.
+    assert!(
+        first
+            .violations
+            .windows(2)
+            .all(|pair| (pair[0].span.start, pair[0].rule) <= (pair[1].span.start, pair[1].rule)),
+        "diagnostics stay sorted by (start, rule)"
     );
 }
 
@@ -490,8 +565,7 @@ fn a_bodyless_final_section_fingerprints_the_empty_body() {
     assert_eq!(rules(&compilation), Vec::<&str>::new());
     let last = section(&compilation, "last");
     assert_eq!(
-        last.fingerprint,
-        digest::digest(b""),
+        last.fingerprint, EMPTY_DIGEST,
         "an empty body hashes zero bytes, not the heading"
     );
     assert_eq!(
@@ -508,7 +582,7 @@ fn a_bodyless_final_sections_fingerprint_ignores_its_heading() {
     let without_lf = format!("{PRE}## Last {{#last kind=note}}");
     let renamed = format!("{PRE}## Renamed {{#last kind=note}}\n");
 
-    let empty = digest::digest(b"");
+    let empty = EMPTY_DIGEST;
     for document in [&with_lf, &without_lf, &renamed] {
         let compilation = compile(document);
         assert_eq!(
@@ -532,7 +606,7 @@ fn a_bodyless_final_sections_fingerprint_ignores_its_heading() {
 fn a_bodyless_final_sections_fingerprint_survives_an_added_blank_line() {
     let document = format!("{PRE}## Last {{#last kind=note}}\n");
     let padded = format!("{PRE}## Last {{#last kind=note}}\n\n");
-    let empty = digest::digest(b"");
+    let empty = EMPTY_DIGEST;
     assert_eq!(
         section(&compile(&document), "last").fingerprint,
         section(&compile(&padded), "last").fingerprint,

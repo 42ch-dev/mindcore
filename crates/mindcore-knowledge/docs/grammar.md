@@ -149,7 +149,7 @@ bytes of the BLAKE3 output, hex-encoded.
 | Digest | Input | Job |
 |--------|-------|-----|
 | `Section.span_digest` | the section's span bytes, verbatim | prove a hydration returned the bytes the handle names |
-| `Section.fingerprint` | `normalise(span bytes after the heading line, document fence map)` — the body bytes plus the full-document fence map projected onto them; a fingerprint is a function of the **document** bytes, since container context outside the span decides where a fence inside it ends | decide drift, so a heading edit, a level change, a position change, a child edit or a blank-line-only change never drifts a section |
+| `Section.fingerprint` | `normalise(span bytes after the heading line, document fence map)` — the body bytes plus the full-document fence map projected onto them; a fingerprint is a function of the **document** bytes, since container context outside the span decides where a fence inside it ends | decide drift, so a heading edit, a level change, a position change, a child edit or a blank-line-only change never drifts a section as long as the edit preserves the projected fence classification of the body's lines (see Invariants) |
 | `Compilation.digest` | `normalise(whole document bytes)` | the document's stable identity across blank-line-only changes |
 
 `normalise(bytes, fence_map)` is a pure function of the bytes plus the document's fence
@@ -315,8 +315,14 @@ span starts at the `## Decision` line and ends at the `## Cost` line.
   for `fingerprint` and `Compilation.digest`.
 - A section's span never overlaps a child section's span.
 - `span_digest` changes whenever the section's span bytes change, including a heading text
-  or attribute edit; `fingerprint` changes only when the direct body changes outside the
-  normaliser's equivalence.
+  or attribute edit. `fingerprint` changes only when the normalised body bytes change —
+  that is, when the direct body bytes change outside the normaliser's equivalence **or**
+  when the projected full-document fence context reclassifies the same body bytes. In
+  practice: a heading edit, a level change, a position change or a child edit never drifts
+  a section **provided the edit does not alter which body lines the parser counts as
+  fenced**; an edit that does (for example de-indenting a list-item heading so its
+  five-space body stops being a fence) changes the fingerprint even though the body bytes
+  are identical, because drift truthfully reflects the canonical content.
 - Rule names are stable strings: a fixture asserts each one verbatim.
 
 ## Where it lives

@@ -237,8 +237,15 @@ pub struct Section {
     /// the bytes the handle names.
     pub span_digest: String,
     /// BLAKE3-128 of the normalised body after the heading line, so a heading
-    /// edit, a level change, a position change, a child edit or a
-    /// blank-line-only change never drifts a section.
+    /// edit, a level change, a position change, a child edit or a blank-line-only
+    /// change never drifts a section.
+    ///
+    /// This is the canonical compiler's promise, not a requirement on every
+    /// `Compiler`. It holds for edits that leave the body's **effective fence
+    /// context** unchanged: fence membership comes from the whole document, so the
+    /// same body bytes under a list marker and without it can classify differently
+    /// and legitimately produce different fingerprints. A provider over another
+    /// dialect may promise less.
     pub fingerprint: String,
 }
 
@@ -259,7 +266,9 @@ pub struct MetadataCard {
 /// The deterministic compilation of one document version.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Compilation {
-    /// The card, or `None` when the block parsed but violated a key rule.
+    /// The card, or `None` when there is none to report: the bytes are not a UTF-8
+    /// document, no metadata block is recognised, or the block parsed but violated a
+    /// key rule. A consumer reads it only when `violations` is empty.
     pub metadata: Option<MetadataCard>,
     pub sections: Vec<Section>,
     pub outline: Vec<String>,

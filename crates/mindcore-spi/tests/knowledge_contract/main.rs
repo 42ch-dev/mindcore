@@ -175,7 +175,7 @@ async fn seed_versions(store: &dyn DocumentStore) {
 /// Fenced code is skipped and only levels 1–6 count, so the suite and the
 /// external witness agree with the providers' documented diff rule: a fenced
 /// `# decoy` is not a section and neither is `####### level-seven`.
-fn headings(bytes: &[u8]) -> Vec<(usize, String)> {
+fn headings(bytes: &[u8]) -> Vec<(usize, String, usize)> {
     let text = String::from_utf8_lossy(bytes).into_owned();
     let mut found = Vec::new();
     let mut fence: Option<(char, usize)> = None;
@@ -204,7 +204,14 @@ fn headings(bytes: &[u8]) -> Vec<(usize, String)> {
             None | Some(b' ' | b'\t' | b'\n')
         );
         if (1..=6).contains(&level) && separated {
-            found.push((offset + indent, trimmed[level..].trim().to_owned()));
+            // The text starts after the marker run and the single separating space,
+            // so `id_span` is the text itself and not `# ` plus part of it.
+            let text_start = offset + indent + level + 1;
+            found.push((
+                offset + indent,
+                trimmed[level..].trim().to_owned(),
+                text_start,
+            ));
         }
         offset += line.len();
     }
@@ -294,14 +301,14 @@ impl Compiler for LineCompiler {
         let sections = found
             .iter()
             .enumerate()
-            .map(|(index, (start, heading))| {
-                let end = found.get(index + 1).map_or(text.len(), |(next, _)| *next);
+            .map(|(index, (start, heading, text_start))| {
+                let end = found.get(index + 1).map_or(text.len(), |(next, ..)| *next);
                 let line = &text[*start..end];
                 let level = line.len() - line.trim_start_matches('#').len();
                 let body = line.find('\n').map_or(end, |newline| start + newline + 1);
                 Section {
                     id: heading.clone(),
-                    id_span: *start..*start + heading.len(),
+                    id_span: *text_start..*text_start + heading.len(),
                     heading: heading.clone(),
                     level: u8::try_from(level).unwrap_or(6),
                     kind: "section".to_owned(),
@@ -314,7 +321,7 @@ impl Compiler for LineCompiler {
         Ok(Compilation {
             metadata: None,
             sections,
-            outline: found.into_iter().map(|(_, heading)| heading).collect(),
+            outline: found.into_iter().map(|(.., heading, _)| heading).collect(),
             digest: digest(&text),
             violations: Vec::new(),
         })
@@ -496,6 +503,13 @@ fn line_compiler_splits_atx_headings_into_half_open_spans() {
         ]
     );
     let (alpha, beta) = (&compilation.sections[0], &compilation.sections[1]);
+    // `id_span` names the id token itself: the exact bytes equal to `id`, with no
+    // `#` and no separating space. A span starting at the section start would slice
+    // `# Alp`, which is why asserting the enclosing span alone proves nothing here.
+    assert_eq!(&V2[alpha.id_span.clone()], b"Alpha");
+    assert_eq!(&V2[beta.id_span.clone()], b"Beta");
+    // Preceded by exactly `# ` (the marker and its one separating space).
+    assert_eq!(&V2[alpha.id_span.start - 2..alpha.id_span.start], b"# ");
     // The span digest covers the span's exact bytes, trailing blank line and all.
     assert_eq!(alpha.span_digest, digest("# Alpha\n\none\n\n"));
     assert_eq!(beta.span_digest, digest("## Beta\n\ntwo\n"));
