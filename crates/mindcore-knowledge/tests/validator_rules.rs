@@ -1264,6 +1264,39 @@ fn lineage_move_fingerprint_refuses_a_diverging_target_body() {
 }
 
 #[test]
+fn lineage_split_refuses_nine_targets() {
+    // The other side of the bound: nine targets is out of bounds even when
+    // every target is distinct and otherwise valid, so the refusal cannot be
+    // a target-rule artifact.
+    let parent = parent(1, &[ALPHA]);
+    let ids: Vec<String> = (0..9).map(|index| format!("part{index}")).collect();
+    let sections: Vec<SectionSpec> = ids
+        .iter()
+        .map(|id| (id.as_str(), "Part", 2u8, "Body of a part."))
+        .collect();
+    let compilation = compiled(PATH, &sections);
+    let manifest = manifest_of(vec![ManifestEntry::Split {
+        from: "alpha".to_string(),
+        targets: ids
+            .iter()
+            .map(|id| SplitTarget {
+                document: document(),
+                section: id.clone(),
+            })
+            .collect(),
+    }]);
+    let fixture = Fixture {
+        parent: Some(&parent),
+        manifest: Some(&manifest),
+        ..Fixture::default()
+    };
+    let validation = validate(&compilation, &fixture);
+    assert_eq!(rules(&validation), vec![LINEAGE_SPLIT_OUT_OF_BOUNDS]);
+    assert_eq!(validation.lineage[0].entry, Some(0));
+    assert!(validation.accepted.is_none());
+}
+
+#[test]
 fn lineage_split_accepts_eight_distinct_targets() {
     // The inclusive upper bound: exactly 8 distinct targets is a valid split.
     let parent = parent(1, &[ALPHA]);

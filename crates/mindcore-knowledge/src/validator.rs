@@ -78,13 +78,25 @@ pub fn validate_write(candidate: &WriteCandidate<'_>) -> crate::lineage::Validat
             .map(|section| section.id.as_str())
             .collect()
     });
+    // The history halves are membership inputs too: indexed once per call,
+    // lookup only.
+    let carried: HashSet<&str> = candidate
+        .id_history
+        .carried
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let targeted: HashSet<&str> = candidate
+        .id_history
+        .targeted
+        .iter()
+        .map(String::as_str)
+        .collect();
     for section in &candidate.compilation.sections {
         if parent_ids.contains(section.id.as_str()) {
             continue;
         }
-        if candidate.id_history.carried.contains(&section.id)
-            || candidate.id_history.targeted.contains(&section.id)
-        {
+        if carried.contains(section.id.as_str()) || targeted.contains(section.id.as_str()) {
             violations.push(violation(LINEAGE_ID_REUSED, section.id_span.clone()));
         }
     }
@@ -216,11 +228,18 @@ fn check_manifest(
     let candidate_parent_ids: HashSet<&str> = candidate
         .parent
         .map_or_else(HashSet::new, |parent| id_set(&parent.compilation));
+    // Named documents indexed once; every lookup below goes through this map
+    // rather than scanning the input slice per entry.
+    let named_index: std::collections::HashMap<&DocumentRef, usize> = candidate
+        .named_documents
+        .iter()
+        .enumerate()
+        .map(|(index, named)| (named.document, index))
+        .collect();
     let named = |document: &DocumentRef| {
-        candidate
-            .named_documents
-            .iter()
-            .find(|named| *named.document == *document)
+        named_index
+            .get(document)
+            .map(|index| &candidate.named_documents[*index])
     };
     // One `(candidate ids, parent ids)` pair per named document, built once.
     let document_sets: Vec<(&DocumentRef, HashSet<&str>, HashSet<&str>)> = candidate
@@ -403,9 +422,6 @@ fn check_manifest(
 /// id)` pair is what keeps this sound: an entry declared by A can never
 /// suppress or capture an unrelated same-id deletion in B. Pure.
 ///
-/// `document` names the candidate document. The spec's signature omits it,
-/// but the identity is underivable for a create (no parent) and is what
-/// inbound suppression keys on — the reading recorded in the task report.
 pub fn classify(
     document: &DocumentRef,
     parent: Option<&crate::lineage::ParentCompilation>,
@@ -413,19 +429,69 @@ pub fn classify(
     accepted: &[AcceptedWrite<'_>],
 ) -> Vec<SectionEvent> {
     let mut events = Vec::new();
-    // Id sets indexed once per call, lookup only — never iterated for output.
+    // Sections and target pairs indexed once per call, lookup only — never
+    // iterated for output, so event order is document/parent order alone.
     let candidate_ids: HashSet<&str> = candidate
         .sections
         .iter()
         .map(|section| section.id.as_str())
         .collect();
+    let parent_index: std::collections::HashMap<&str, usize> =
+        parent.map_or_else(std::collections::HashMap::new, |parent| {
+            parent
+                .compilation
+                .sections
+                .iter()
+                .enumerate()
+                .map(|(index, section)| (section.id.as_str(), index))
+                .collect()
+        });
+    let candidate_index: std::collections::HashMap<&str, usize> = candidate
+        .sections
+        .iter()
+        .enumerate()
+        .map(|(index, section)| (section.id.as_str(), index))
+        .collect();
+    // Every (document, id) pair any accepted entry targets, built once. A
+    // rename targets its declaring write's own document.
+    let target_pairs: HashSet<(&DocumentRef, &str)> = accepted
+        .iter()
+        .flat_map(|write| {
+            write
+                .lineage
+                .entries
+                .iter()
+                .flat_map(move |entry| match entry {
+                    ValidatedEntry::Rename { to, .. } => {
+                        vec![(write.document, to.as_str())]
+                    }
+                    ValidatedEntry::Move {
+                        target_document,
+                        to,
+                        ..
+                    } => vec![(target_document, to.as_str())],
+                    ValidatedEntry::Split { targets, .. } => targets
+                        .iter()
+                        .map(|target| (&target.document, target.section.as_str()))
+                        .collect(),
+                    ValidatedEntry::Delete { .. } => Vec::new(),
+                })
+        })
+        .collect();
     let parent_compilation = parent.map(|parent| &parent.compilation);
 
     let parent_section = |id: &str| {
-        parent_compilation
-            .and_then(|compilation| compilation.sections.iter().find(|section| section.id == id))
+        parent_compilation.and_then(|compilation| {
+            parent_index
+                .get(id)
+                .map(|index| &compilation.sections[*index])
+        })
     };
-    let candidate_section = |id: &str| candidate.sections.iter().find(|section| section.id == id);
+    let candidate_section = |id: &str| {
+        candidate_index
+            .get(id)
+            .map(|index| &candidate.sections[*index])
+    };
     // The entry declaring `from`, but only when the declaring document is the
     // candidate document itself: entries are document-scoped, so an entry
     // some other document declared never matches here.
@@ -444,24 +510,8 @@ pub fn classify(
     };
     // True when the id is a target of some accepted entry *for this
     // document* — from any write in the operation, the document's own or
-    // another's. A target is an identity succession, never an addition; a
-    // rename targets the declaring write's own document.
-    let is_target = |id: &str| {
-        accepted.iter().any(|write| {
-            write.lineage.entries.iter().any(|entry| match entry {
-                ValidatedEntry::Rename { to, .. } => to == id && write.document == document,
-                ValidatedEntry::Move {
-                    target_document,
-                    to,
-                    ..
-                } => to == id && target_document == document,
-                ValidatedEntry::Split { targets, .. } => targets
-                    .iter()
-                    .any(|target| target.section == id && target.document == *document),
-                ValidatedEntry::Delete { .. } => false,
-            })
-        })
-    };
+    // another's. A target is an identity succession, never an addition.
+    let is_target = |id: &str| target_pairs.contains(&(document, id));
 
     for section in &candidate.sections {
         match parent_section(&section.id) {
