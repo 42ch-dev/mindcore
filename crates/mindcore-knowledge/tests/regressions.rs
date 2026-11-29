@@ -705,6 +705,89 @@ fn a_cr_only_setext_pair_shares_one_lf_line() {
     assert_eq!(&document.as_bytes()[84..87], b"Bad");
 }
 
+/// PR #76 round 2, finding 1: the attribute block is the trailing `{…}` the parser
+/// recognises, not "everything from the last `{`". The parser scans back from the final `}`
+/// over anything that is not `{`, `}`, `<`, `>`, `\` or a line break, and needs a `{` there.
+///
+/// Measured against the pinned parser first: `## A {b} c` has **no** attribute block (text
+/// `A {b} c`), `## {kind=note}` is **all** block (empty text), and `## A {x} and {#id kind=k}`
+/// keeps `A {x} and` as text.
+#[test]
+fn the_attribute_block_is_the_trailing_brace_run_only() {
+    // Braces in the middle are text, so the heading needs no id or kind from them; the
+    // trailing block is what supplies them.
+    let middle = format!("{PRE}## A {{x}} and {{#id kind=k}}\n");
+    let compilation = compile(&middle);
+    assert_eq!(compilation.outline, ["2\tid\tk\tA {x} and"]);
+
+    // A heading that is nothing but a block has empty text, which the grammar refuses for
+    // having fewer than one byte — not because the braces failed to parse.
+    let block_only = format!("{PRE}## {{kind=note}}\n");
+    let compilation = compile(&block_only);
+    assert_eq!(
+        compilation.outline,
+        Vec::<String>::new(),
+        "an id-less, text-less heading yields no section"
+    );
+    assert!(
+        compilation
+            .violations
+            .iter()
+            .any(|violation| violation.rule == "heading_text_invalid"),
+        "empty text is refused as empty text"
+    );
+
+    // A run that does not reach a `{` is not a block, so the whole line is text.
+    let no_block = format!("{PRE}## A {{b}} c\n");
+    let compilation = compile(&no_block);
+    assert_eq!(
+        compilation
+            .violations
+            .iter()
+            .map(|violation| violation.rule)
+            .collect::<Vec<_>>(),
+        ["heading_id_missing", "heading_kind_missing"],
+        "no block was recognised, so id and kind are missing"
+    );
+}
+
+/// PR #76 round 2, finding 2: a link title stops at the heading line. A title whose
+/// continuation would open another block (an ATX heading, a setext underline) or a blank line
+/// is refused, so the definition does not swallow the following lines and its diagnostic
+/// cannot extend past its own bytes.
+///
+/// Measured against the pinned parser first: with `"cap` left open, the line becomes a
+/// paragraph — no definition — and only the heading it ran into is emitted.
+#[test]
+fn a_link_title_does_not_run_past_its_heading_line() {
+    let document = format!("{META}[a]: http://x \"cap\n# Title\n");
+    let compilation = compile(&document);
+    let definition_spans: Vec<Range<usize>> = compilation
+        .violations
+        .iter()
+        .filter(|violation| violation.rule == "content_before_h1")
+        .map(|violation| violation.span.clone())
+        .collect();
+    // No definition diagnostic reaches into the heading: the only content before the H1 is
+    // the paragraph the open quote started.
+    for span in &definition_spans {
+        assert!(
+            span.end <= document.find("# Title").expect("heading"),
+            "a definition span must not run past the heading line: {span:?}"
+        );
+    }
+    // An escaped quote inside a closed title does not make the title run on: the definition's
+    // span ends at its own closing quote, and the body's quote is a separate paragraph.
+    let closed = format!("{META}[a]: http://x \"ti\\\"tle\"\n\nbody \"here\"\n\n# T\n");
+    let compilation = compile(&closed);
+    let reported: Vec<(&str, Range<usize>)> = reported(&compilation);
+    assert_eq!(
+        reported,
+        [("content_before_h1", 40..63), ("content_before_h1", 65..77),],
+        "the definition's span ends at its own title, not at a quote in the body"
+    );
+}
+
 /// QC3-02: many headings on one physical line
 /// QC3-02: many headings on one physical line/// PR #76 finding 1: a definition directly after the metadata closing delimiter, with no blank line between, is still invisible content before the H1. The closer ends a block, so the
 /// next line is a block start.

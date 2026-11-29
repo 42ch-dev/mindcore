@@ -805,20 +805,32 @@ fn link_title(bytes: &[u8]) -> Option<usize> {
             b'\\' => {
                 bytecount_advance(&mut cursor, bytes);
             }
-            // A title spans at most one line break; anything past that belongs to the
-            // next block, and the caller decides whether the titleless form survives.
+            // A title may continue on the next line, but `scan_refdef_title` refuses the
+            // continuation when the next line opens another block (a paragraph interrupt or a
+            // setext underline) or is blank. Without those checks a title could run through the
+            // heading line and close on a quote far below, extending a diagnostic past its
+            // definition.
             b'\n' | b'\r' => {
                 cursor += if *byte == b'\r' && bytes.get(cursor + 1) == Some(&b'\n') {
                     2
                 } else {
                     1
                 };
-                if bytes.get(cursor..).is_some_and(|rest| {
-                    rest.iter().take_while(|b| **b == b' ').count() == 0
-                        && matches!(rest.first(), Some(b'\n' | b'\r'))
-                }) {
+                let rest = &bytes[cursor..];
+                let indent = rest.iter().take_while(|byte| **byte == b' ').count();
+                let line = &rest[indent..];
+                // A blank continuation line is not allowed.
+                if line
+                    .iter()
+                    .take_while(|byte| matches!(byte, b' ' | b'\t'))
+                    .count()
+                    == line.len()
+                    || paragraph_interrupt(line)
+                    || is_setext_underline_bytes(line)
+                {
                     return None;
                 }
+                cursor += indent;
             }
             matched if matched == closing => return Some(cursor + 1),
             _ => cursor += 1,
@@ -943,10 +955,23 @@ fn heading_text_span<'a>(text: &'a str, heading: &Heading) -> (Range<usize>, &'a
     while start < end && matches!(source.as_bytes()[start], b' ' | b'\t') {
         start += 1;
     }
-    // A trailing attribute block is `…}` with a matching `{` on the same line.
+    // The attribute block is identified exactly as
+    // `extract_attribute_block_content_from_header_text` does: from the last `}` scan backwards
+    // over anything that is not `{`, `}`, `<`, `>`, `\\`, `\n` or `\r`, and require a `{`
+    // at the stopping point. Scanning to the last `{` instead would treat a brace *inside* the
+    // text as an opener — `{kind=note}` alone is all block, but `A {b} c` is all text.
     if end > start && source.as_bytes()[end - 1] == b'}' {
-        if let Some(brace) = source[start..end].rfind('{') {
-            end = start + brace;
+        let mut probe = end - 1;
+        while probe > start
+            && !matches!(
+                source.as_bytes()[probe - 1],
+                b'{' | b'}' | b'<' | b'>' | b'\\' | b'\n' | b'\r'
+            )
+        {
+            probe -= 1;
+        }
+        if probe > start && source.as_bytes()[probe - 1] == b'{' {
+            end = probe - 1;
             while end > start && matches!(source.as_bytes()[end - 1], b' ' | b'\t') {
                 end -= 1;
             }
@@ -954,6 +979,22 @@ fn heading_text_span<'a>(text: &'a str, heading: &Heading) -> (Range<usize>, &'a
     }
     let range = heading.range.start + start..heading.range.start + end;
     (range.clone(), text.get(range).unwrap_or_default())
+}
+
+/// `scan_setext_heading` on bytes: a run of `=` or `-` and nothing else.
+fn is_setext_underline_bytes(line: &[u8]) -> bool {
+    let Some(marker) = line
+        .first()
+        .copied()
+        .filter(|byte| *byte == b'=' || *byte == b'-')
+    else {
+        return false;
+    };
+    let run = line.iter().take_while(|byte| **byte == marker).count();
+    run > 0
+        && line[run..]
+            .iter()
+            .all(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r'))
 }
 
 /// Advance `cursor` past a backslash and the byte it escapes, unless that byte is a line

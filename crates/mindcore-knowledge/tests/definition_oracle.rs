@@ -241,6 +241,13 @@ fn matrix() -> Vec<String> {
         "[a]: http://x (ti\\)tle)\n",
         "[a]: http://a1\n[a]: http://a2\n",
         "[a]: http://a1\n[b]: http://a2\n[a]: http://a3\n",
+        // A title that would run past the heading line if the continuation rules were lax.
+        "[a]: http://x \"cap\n# Title\n",
+        "[a]: http://x \"cap\n---\n",
+        "[a]: http://x \"cap\n\n",
+        "[a]: http://x \"ti\\\"tle\"\n\nbody \"here\"\n",
+        // Literal braces in the heading text: the attribute block is the trailing one only.
+        "[a]: http://x \"cap\"\n",
     ] {
         cases.push(format!("{META}{body}\n# Title\n"));
         cases.push(format!("{HEADER}{body}\n# Title\n"));
