@@ -76,6 +76,19 @@ pub struct Dependency {
     pub version: u64,
 }
 
+/// One target's candidate commit, recorded at step 4b: the receipt's publication witness
+/// (`write-entry-orchestration.md` §2.2 row 5).
+///
+/// Stored in `write_intents.staged_commits` in the intent's target input order, one object per
+/// document, so a decider can prove this request's publication by reachability without a bounded
+/// history walk.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StagedCommit {
+    pub collection: String,
+    pub entry_id: String,
+    pub commit: String,
+}
+
 /// The lifecycle state of one write intent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IntentState {
@@ -127,6 +140,7 @@ pub struct WriteIntent {
     pub tool: String,
     pub compiler: String,
     pub targets: Vec<IntentTarget>,
+    pub staged_commits: Vec<StagedCommit>,
     pub dependencies: Vec<Dependency>,
     pub state: IntentState,
     /// The live attempt credential of the most recent attempt.
@@ -231,6 +245,7 @@ pub struct Claim {
 /// One recorded dependency move, as the projection stage reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WriteFinding {
+    pub principal_id: String,
     pub request_id: String,
     pub document_collection: String,
     pub document_entry_id: String,
@@ -320,9 +335,9 @@ pub async fn insert_intent_row(
     let inserted = sqlx::query(
         "INSERT INTO write_intents (\
              principal_id, request_id, session_id, request_digest, tool, compiler, targets, \
-             dependencies, state, attempt, attempt_seq, lease_expires_at, receipt, outcomes, \
-             created_at, updated_at\
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'staging', NULL, 0, ?, NULL, NULL, ?, ?)",
+             staged_commits, dependencies, state, attempt, attempt_seq, lease_expires_at, receipt, \
+             outcomes, created_at, updated_at\
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, '[]', ?, 'staging', NULL, 0, ?, NULL, NULL, ?, ?)",
     )
     .bind(intent.principal_id)
     .bind(intent.request_id)
@@ -507,8 +522,8 @@ pub async fn read_intent(
 ) -> SpokeResult<Option<WriteIntent>> {
     let row = sqlx::query(
         "SELECT principal_id, request_id, session_id, request_digest, tool, compiler, targets, \
-                dependencies, state, attempt, attempt_seq, lease_expires_at, receipt, outcomes, \
-                created_at, updated_at \
+                staged_commits, dependencies, state, attempt, attempt_seq, lease_expires_at, \
+                receipt, outcomes, created_at, updated_at \
          FROM write_intents WHERE principal_id = ? AND request_id = ?",
     )
     .bind(principal_id)
@@ -525,6 +540,44 @@ pub async fn read_intent(
     match decode_intent(&row) {
         SpokeResult::Ok(intent) => SpokeResult::Ok(Some(intent)),
         SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
+}
+
+/// Record the candidate commit of every target, at step 4b (`write-entry-orchestration.md` §2.2,
+/// the publication witness).
+///
+/// One `UPDATE` under a `staging` guard: a row that settled or released while the caller staged
+/// answers `false` and keeps its evidence, so a repaired row cannot be rewritten with candidates
+/// from a later attempt. A retry (I1′) advances the attempt and the gate overwrites the column with
+/// the new attempt's candidates.
+pub async fn record_staged_commits(
+    pool: &SqlitePool,
+    principal_id: &str,
+    request_id: &str,
+    commits: &[StagedCommit],
+) -> SpokeResult<bool> {
+    let commits = match serde_json::to_string(commits) {
+        Ok(commits) => commits,
+        Err(error) => {
+            return storage(
+                "the staged commits could not be encoded",
+                &sqlx::Error::Protocol(error.to_string()),
+            )
+        }
+    };
+    let updated = sqlx::query(
+        "UPDATE write_intents SET staged_commits = ?, updated_at = ? \
+         WHERE principal_id = ? AND request_id = ? AND state = 'staging'",
+    )
+    .bind(commits)
+    .bind(now_stamp())
+    .bind(principal_id)
+    .bind(request_id)
+    .execute(pool)
+    .await;
+    match updated {
+        Ok(result) => SpokeResult::Ok(result.rows_affected() == 1),
+        Err(error) => storage("the staged commits could not be recorded", &error),
     }
 }
 
@@ -897,8 +950,37 @@ pub async fn publish_claim(
     SpokeResult::Ok(())
 }
 
-/// Transaction I2 as the receipt decider's read repair: repair the claims the caller proves
-/// published, release the unpublished targets' reservations, and write the terminal receipt once.
+/// One finding row to write: the principal-qualified identity of the write, the document it
+/// published, and the commit and version that publication reached.
+///
+/// The principal belongs in the key because two principals may use one request id independently.
+pub struct FindingRow<'a> {
+    pub principal_id: &'a str,
+    pub request_id: &'a str,
+    pub document_collection: &'a str,
+    pub document_entry_id: &'a str,
+    pub document_version: u64,
+    pub document_commit: &'a str,
+}
+
+/// Everything transaction I2 writes for one request.
+///
+/// `findings` and `moves` are the post-publication evidence the caller observed before the
+/// transaction opened (`tenant-authority.md` §2.1): I2 receives data and performs no Git call. An
+/// empty `moves` writes no finding.
+pub struct Settlement<'a> {
+    pub principal_id: &'a str,
+    pub request_id: &'a str,
+    pub receipt: ReceiptState,
+    pub outcomes: &'a str,
+    pub published: &'a [ClaimTarget<'a>],
+    pub unpublished: &'a [ClaimTarget<'a>],
+    pub findings: &'a [FindingRow<'a>],
+    pub moves: &'a [DependencyMove],
+}
+
+/// Transaction I2: the claim transitions, the prepared dependency findings and the terminal
+/// receipt, in one `BEGIN IMMEDIATE`.
 ///
 /// **Precondition:** the caller holds durable publication evidence for *this* request — the
 /// settled record of the request's batch, or every target's head commit carrying this request id
@@ -907,33 +989,48 @@ pub async fn publish_claim(
 /// cannot see the Git refs. `published` names the targets that proof covers and `unpublished` the
 /// settled record's failures, whose reservations this request still holds.
 ///
-/// The claim updates come first and the guarded intent update last: a crash between them leaves
-/// every claim idempotently repairable and the row unsettled, which the next read repairs again.
-/// The answer is whether this call wrote the receipt; a row already `settled` keeps its state and
-/// its `updated_at`.
+/// The claim updates and findings come first and the guarded intent update last: a crash between
+/// them leaves every claim and finding idempotently repairable and the row unsettled, which the
+/// next read repairs again. The answer is whether this call wrote the receipt; a row already
+/// `settled` keeps its state and its `updated_at`.
 ///
 /// A published target's reservation that no longer exists is not a failure: the write landed, so the
 /// claim moved on — released by a lease expiry, or taken by a later request — and rewriting it would
 /// be wrong either way. Refusing instead would turn the one repair path into a permanent rejection
 /// of a write whose evidence is already durable.
-pub async fn settle_intent(
-    pool: &SqlitePool,
-    principal_id: &str,
-    request_id: &str,
-    receipt: ReceiptState,
-    outcomes: &str,
-    published: &[ClaimTarget<'_>],
-    unpublished: &[ClaimTarget<'_>],
-) -> SpokeResult<bool> {
+pub async fn settle_intent(pool: &SqlitePool, settlement: &Settlement<'_>) -> SpokeResult<bool> {
     let mut tx = ok!(begin(pool, "the receipt transaction").await);
-    for target in published {
-        ok!(repair_claim_row(&mut tx, principal_id, request_id, target).await);
+    for target in settlement.published {
+        ok!(repair_claim_row(
+            &mut tx,
+            settlement.principal_id,
+            settlement.request_id,
+            target,
+        )
+        .await);
     }
-    if !unpublished.is_empty() {
-        ok!(release_claim_rows(&mut tx, principal_id, request_id, unpublished).await);
+    if !settlement.unpublished.is_empty() {
+        ok!(release_claim_rows(
+            &mut tx,
+            settlement.principal_id,
+            settlement.request_id,
+            settlement.unpublished,
+        )
+        .await);
     }
-    let settled =
-        ok!(settle_intent_row(&mut tx, principal_id, request_id, receipt, outcomes).await);
+    if !settlement.moves.is_empty() {
+        for finding in settlement.findings {
+            ok!(insert_finding_row(&mut tx, finding, settlement.moves).await);
+        }
+    }
+    let settled = ok!(settle_intent_row(
+        &mut tx,
+        settlement.principal_id,
+        settlement.request_id,
+        settlement.receipt,
+        settlement.outcomes,
+    )
+    .await);
     ok!(commit(tx, "the receipt transaction").await);
     SpokeResult::Ok(settled)
 }
@@ -1003,39 +1100,23 @@ pub async fn settle_intent_row(
 /// Record one post-publication dependency finding as its own transaction.
 pub async fn insert_finding(
     pool: &SqlitePool,
-    request_id: &str,
-    document_collection: &str,
-    document_entry_id: &str,
-    document_version: u64,
-    document_commit: &str,
+    finding: &FindingRow<'_>,
     moves: &[DependencyMove],
 ) -> SpokeResult<()> {
     let mut tx = ok!(begin(pool, "the finding transaction").await);
-    ok!(insert_finding_row(
-        &mut tx,
-        request_id,
-        document_collection,
-        document_entry_id,
-        document_version,
-        document_commit,
-        moves,
-    )
-    .await);
+    ok!(insert_finding_row(&mut tx, finding, moves).await);
     ok!(commit(tx, "the finding transaction").await);
     SpokeResult::Ok(())
 }
 
 /// Record one post-publication dependency finding, inside the caller's transaction.
 ///
-/// The primary key makes the write idempotent: a repeated post-check inserts nothing, and the
-/// write stands.
+/// The primary key — principal, request, document — makes the write idempotent: a repeated
+/// post-check of one write inserts nothing, while another principal's same request id on the same
+/// document keeps its own row.
 pub async fn insert_finding_row(
     conn: &mut SqliteConnection,
-    request_id: &str,
-    document_collection: &str,
-    document_entry_id: &str,
-    document_version: u64,
-    document_commit: &str,
+    finding: &FindingRow<'_>,
     moves: &[DependencyMove],
 ) -> SpokeResult<()> {
     let moves = match serde_json::to_string(moves) {
@@ -1047,7 +1128,7 @@ pub async fn insert_finding_row(
             )
         }
     };
-    let Ok(document_version) = i64::try_from(document_version) else {
+    let Ok(document_version) = i64::try_from(finding.document_version) else {
         return spoke_reject(
             SpokeRejectCode::InvalidInput,
             "a published document version has no integer column",
@@ -1056,16 +1137,18 @@ pub async fn insert_finding_row(
     };
     let inserted = sqlx::query(
         "INSERT INTO knowledge_write_findings (\
-             request_id, document_collection, document_entry_id, document_version, \
-             document_commit, moves, created_at\
-         ) VALUES (?, ?, ?, ?, ?, ?, ?) \
-         ON CONFLICT (request_id, document_collection, document_entry_id) DO NOTHING",
+             principal_id, request_id, document_collection, document_entry_id, \
+             document_version, document_commit, moves, created_at\
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+         ON CONFLICT (principal_id, request_id, document_collection, document_entry_id) \
+         DO NOTHING",
     )
-    .bind(request_id)
-    .bind(document_collection)
-    .bind(document_entry_id)
+    .bind(finding.principal_id)
+    .bind(finding.request_id)
+    .bind(finding.document_collection)
+    .bind(finding.document_entry_id)
     .bind(document_version)
-    .bind(document_commit)
+    .bind(finding.document_commit)
     .bind(moves)
     .bind(now_stamp())
     .execute(&mut *conn)
@@ -1076,14 +1159,19 @@ pub async fn insert_finding_row(
     }
 }
 
-/// Every finding recorded for `request_id`, in document order.
-pub async fn read_findings(pool: &SqlitePool, request_id: &str) -> SpokeResult<Vec<WriteFinding>> {
+/// Every finding recorded for one principal's `request_id`, in document order.
+pub async fn read_findings(
+    pool: &SqlitePool,
+    principal_id: &str,
+    request_id: &str,
+) -> SpokeResult<Vec<WriteFinding>> {
     let rows = sqlx::query(
-        "SELECT request_id, document_collection, document_entry_id, document_version, \
-                document_commit, moves, created_at \
-         FROM knowledge_write_findings WHERE request_id = ? \
+        "SELECT principal_id, request_id, document_collection, document_entry_id, \
+                document_version, document_commit, moves, created_at \
+         FROM knowledge_write_findings WHERE principal_id = ? AND request_id = ? \
          ORDER BY document_collection, document_entry_id",
     )
+    .bind(principal_id)
     .bind(request_id)
     .fetch_all(pool)
     .await;
@@ -1094,13 +1182,14 @@ pub async fn read_findings(pool: &SqlitePool, request_id: &str) -> SpokeResult<V
     SpokeResult::Ok(
         rows.iter()
             .map(|row| WriteFinding {
-                request_id: row.get(0),
-                document_collection: row.get(1),
-                document_entry_id: row.get(2),
-                document_version: row.get(3),
-                document_commit: row.get(4),
-                moves: row.get(5),
-                created_at: row.get(6),
+                principal_id: row.get(0),
+                request_id: row.get(1),
+                document_collection: row.get(2),
+                document_entry_id: row.get(3),
+                document_version: row.get(4),
+                document_commit: row.get(5),
+                moves: row.get(6),
+                created_at: row.get(7),
             })
             .collect(),
     )
@@ -1248,11 +1337,11 @@ fn encode_dependencies(dependencies: &[Dependency]) -> SpokeResult<String> {
 }
 
 fn decode_intent(row: &sqlx::sqlite::SqliteRow) -> SpokeResult<WriteIntent> {
-    let state: String = row.get(8);
+    let state: String = row.get(9);
     let Some(state) = IntentState::parse(&state) else {
         return corrupt("state", &state);
     };
-    let receipt: Option<String> = row.get(12);
+    let receipt: Option<String> = row.get(13);
     let receipt = match receipt {
         Some(receipt) => match ReceiptState::parse(&receipt) {
             Some(parsed) => Some(parsed),
@@ -1262,7 +1351,9 @@ fn decode_intent(row: &sqlx::sqlite::SqliteRow) -> SpokeResult<WriteIntent> {
     };
     let targets: String = row.get(6);
     let targets = ok!(decode_json("targets", &targets));
-    let dependencies: String = row.get(7);
+    let staged_commits: String = row.get(7);
+    let staged_commits = ok!(decode_json("staged_commits", &staged_commits));
+    let dependencies: String = row.get(8);
     let dependencies = ok!(decode_json("dependencies", &dependencies));
     SpokeResult::Ok(WriteIntent {
         principal_id: row.get(0),
@@ -1272,15 +1363,16 @@ fn decode_intent(row: &sqlx::sqlite::SqliteRow) -> SpokeResult<WriteIntent> {
         tool: row.get(4),
         compiler: row.get(5),
         targets,
+        staged_commits,
         dependencies,
         state,
-        attempt: row.get(9),
-        attempt_seq: row.get(10),
-        lease_expires_at: row.get(11),
+        attempt: row.get(10),
+        attempt_seq: row.get(11),
+        lease_expires_at: row.get(12),
         receipt,
-        outcomes: row.get(13),
-        created_at: row.get(14),
-        updated_at: row.get(15),
+        outcomes: row.get(14),
+        created_at: row.get(15),
+        updated_at: row.get(16),
     })
 }
 

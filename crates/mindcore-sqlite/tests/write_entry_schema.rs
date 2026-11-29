@@ -16,8 +16,9 @@ use tempfile::TempDir;
 use mindcore_sqlite::entry::{
     activate, advance_intent, insert_finding, insert_intent, is_activated, publish_claim,
     read_claim, read_findings, read_intent, release_claims, reserve_claim_row, settle_intent,
-    AdmittedTarget, ClaimState, ClaimTarget, Dependency, DependencyMove, IntentState, IntentTarget,
-    NewIntent, ReceiptState, TargetOperation, ACTIVATION_ACTIVE, ACTIVATION_KEY,
+    AdmittedTarget, ClaimState, ClaimTarget, Dependency, DependencyMove, FindingRow, IntentState,
+    IntentTarget, NewIntent, ReceiptState, Settlement, TargetOperation, ACTIVATION_ACTIVE,
+    ACTIVATION_KEY,
 };
 use mindcore_sqlite::{is_tenant_token, TenantAuthorities};
 use spoke_operations::{SpokeRejectCode, SpokeResult};
@@ -81,8 +82,9 @@ type ClaimCase = (
     Option<&'static str>,
 );
 
-/// One finding case: the label and the row's seven members.
+/// One finding case: the label and the row's eight members.
 type FindingCase = (
+    &'static str,
     &'static str,
     &'static str,
     &'static str,
@@ -188,6 +190,7 @@ async fn the_three_tables_carry_exactly_the_declared_columns() {
                 "tool",
                 "compiler",
                 "targets",
+                "staged_commits",
                 "dependencies",
                 "state",
                 "attempt",
@@ -214,6 +217,7 @@ async fn the_three_tables_carry_exactly_the_declared_columns() {
         (
             "knowledge_write_findings",
             vec![
+                "principal_id",
                 "request_id",
                 "document_collection",
                 "document_entry_id",
@@ -268,12 +272,16 @@ async fn a_repair_after_the_reservation_was_released_still_settles() {
     }];
     let settled = settle_intent(
         &db.pool,
-        "p1",
-        "r1",
-        ReceiptState::Committed,
-        "[]",
-        &published,
-        &[],
+        &Settlement {
+            principal_id: "p1",
+            request_id: "r1",
+            receipt: ReceiptState::Committed,
+            outcomes: "[]",
+            published: &published,
+            unpublished: &[],
+            findings: &[],
+            moves: &[],
+        },
     )
     .await
     .expect_ok("the repair");
@@ -587,8 +595,12 @@ async fn every_finding_check_refuses_a_violating_row() {
     let temp = TempDir::new().expect("temporary root");
     let db = tenant(&temp, "finding-checks").await;
 
+    // Each case differs from the valid row in exactly one column, named positionally so the
+    // mutation is visible beside the column it violates.
+    #[allow(clippy::too_many_arguments)]
     async fn insert_finding_row(
         pool: &SqlitePool,
+        principal: &str,
         request: &str,
         collection: &str,
         entry_id: &str,
@@ -598,10 +610,11 @@ async fn every_finding_check_refuses_a_violating_row() {
     ) -> Result<(), sqlx::Error> {
         sqlx::query(
             "INSERT INTO knowledge_write_findings (\
-                 request_id, document_collection, document_entry_id, document_version, \
-                 document_commit, moves, created_at\
-             ) VALUES (?, ?, ?, ?, ?, ?, 'now')",
+                 principal_id, request_id, document_collection, document_entry_id, \
+                 document_version, document_commit, moves, created_at\
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, 'now')",
         )
+        .bind(principal)
         .bind(request)
         .bind(collection)
         .bind(entry_id)
@@ -617,18 +630,65 @@ async fn every_finding_check_refuses_a_violating_row() {
     let moves = MOVES;
 
     assert!(
-        insert_finding_row(&db.pool, "r1", "c1", "spec.a", 1, commit, moves)
-            .await
-            .is_ok(),
+        insert_finding_row(
+            &db.pool,
+            "peer.acme",
+            "r1",
+            "c1",
+            "spec.a",
+            1,
+            commit,
+            moves
+        )
+        .await
+        .is_ok(),
         "a finding inserts"
     );
 
-    let cases: [FindingCase; 7] = [
-        ("empty collection", "r2", "", "spec.a", 1, commit, moves),
-        ("empty entry id", "r2", "c1", "", 1, commit, moves),
-        ("version zero", "r2", "c1", "spec.a", 0, commit, moves),
+    let cases: [FindingCase; 8] = [
+        (
+            "empty principal",
+            "",
+            "r2",
+            "c1",
+            "spec.a",
+            1,
+            commit,
+            moves,
+        ),
+        (
+            "empty collection",
+            "peer.acme",
+            "r2",
+            "",
+            "spec.a",
+            1,
+            commit,
+            moves,
+        ),
+        (
+            "empty entry id",
+            "peer.acme",
+            "r2",
+            "c1",
+            "",
+            1,
+            commit,
+            moves,
+        ),
+        (
+            "version zero",
+            "peer.acme",
+            "r2",
+            "c1",
+            "spec.a",
+            0,
+            commit,
+            moves,
+        ),
         (
             "a commit that is not forty bytes",
+            "peer.acme",
             "r2",
             "c1",
             "spec.a",
@@ -636,14 +696,41 @@ async fn every_finding_check_refuses_a_violating_row() {
             &commit[..39],
             moves,
         ),
-        ("moves empty", "r2", "c1", "spec.a", 1, commit, "[]"),
-        ("moves not JSON", "r2", "c1", "spec.a", 1, commit, "nope"),
-        ("moves an object", "r2", "c1", "spec.a", 1, commit, "{}"),
+        (
+            "moves empty",
+            "peer.acme",
+            "r2",
+            "c1",
+            "spec.a",
+            1,
+            commit,
+            "[]",
+        ),
+        (
+            "moves not JSON",
+            "peer.acme",
+            "r2",
+            "c1",
+            "spec.a",
+            1,
+            commit,
+            "nope",
+        ),
+        (
+            "moves an object",
+            "peer.acme",
+            "r2",
+            "c1",
+            "spec.a",
+            1,
+            commit,
+            "{}",
+        ),
     ];
     let mut failures = Vec::new();
-    for (context, request, collection, entry_id, version, commit, moves) in cases {
+    for (context, principal, request, collection, entry_id, version, commit, moves) in cases {
         match insert_finding_row(
-            &db.pool, request, collection, entry_id, version, commit, moves,
+            &db.pool, principal, request, collection, entry_id, version, commit, moves,
         )
         .await
         {
@@ -661,9 +748,18 @@ async fn every_finding_check_refuses_a_violating_row() {
     );
 
     unique_violation(
-        insert_finding_row(&db.pool, "r1", "c1", "spec.a", 1, commit, moves)
-            .await
-            .expect_err("one request records one finding per document"),
+        insert_finding_row(
+            &db.pool,
+            "peer.acme",
+            "r1",
+            "c1",
+            "spec.a",
+            1,
+            commit,
+            moves,
+        )
+        .await
+        .expect_err("one request records one finding per document"),
         "the finding primary key",
     );
 }
@@ -1327,13 +1423,21 @@ async fn a_repeated_finding_and_a_second_activation_write_nothing() {
         observed_version: 3,
     }];
     let commit = "5f1c2d9e07ab34c8d61e0b9a7f3c48e2d5107b6a";
-    insert_finding(&db.pool, "r1", "c1", "spec.a", 1, commit, &moves)
-        .await
-        .expect_ok("record the finding");
-    insert_finding(&db.pool, "r1", "c1", "spec.a", 1, commit, &moves)
-        .await
-        .expect_ok("a repeated post-check is harmless");
-    let findings = read_findings(&db.pool, "r1")
+    insert_finding(
+        &db.pool,
+        &finding("peer.acme", "r1", "spec.a", 1, commit),
+        &moves,
+    )
+    .await
+    .expect_ok("record the finding");
+    insert_finding(
+        &db.pool,
+        &finding("peer.acme", "r1", "spec.a", 1, commit),
+        &moves,
+    )
+    .await
+    .expect_ok("a repeated post-check is harmless");
+    let findings = read_findings(&db.pool, "peer.acme", "r1")
         .await
         .expect_ok("read the findings");
     assert_eq!(
@@ -2154,6 +2258,24 @@ trait ExpectOk<T> {
     fn expect_ok(self, context: &str) -> T;
 }
 
+/// One finding row for the `c1` collection, the shape every finding case uses.
+fn finding<'a>(
+    principal: &'a str,
+    request: &'a str,
+    entry_id: &'a str,
+    version: u64,
+    commit: &'a str,
+) -> FindingRow<'a> {
+    FindingRow {
+        principal_id: principal,
+        request_id: request,
+        document_collection: "c1",
+        document_entry_id: entry_id,
+        document_version: version,
+        document_commit: commit,
+    }
+}
+
 impl<T> ExpectOk<T> for SpokeResult<T> {
     fn expect_ok(self, context: &str) -> T {
         match self {
@@ -2161,4 +2283,48 @@ impl<T> ExpectOk<T> for SpokeResult<T> {
             SpokeResult::Reject(reject) => panic!("{context}: {reject:?}"),
         }
     }
+}
+
+/// QC1-1/QC2-5: two principals may use one request id independently, so each keeps its own finding
+/// for the same document — the key carries the principal, not only the request id.
+#[tokio::test]
+async fn two_principals_with_one_request_id_keep_their_own_finding() {
+    let temp = TempDir::new().expect("temporary root");
+    let db = tenant(&temp, "two-principals").await;
+    let moves = [DependencyMove {
+        collection: "c1".to_string(),
+        entry_id: "spec.dep".to_string(),
+        declared_version: 1,
+        observed_version: 2,
+    }];
+    let first_commit = "5f1c2d9e07ab34c8d61e0b9a7f3c48e2d5107b6a";
+    let second_commit = "a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5";
+
+    insert_finding(
+        &db.pool,
+        &finding("peer.acme", "r1", "spec.a", 3, first_commit),
+        &moves,
+    )
+    .await
+    .expect_ok("peer.acme's finding");
+    insert_finding(
+        &db.pool,
+        &finding("peer.globex", "r1", "spec.a", 4, second_commit),
+        &moves,
+    )
+    .await
+    .expect_ok("peer.globex's finding under the same request id");
+
+    let acme = read_findings(&db.pool, "peer.acme", "r1")
+        .await
+        .expect_ok("peer.acme's findings");
+    let globex = read_findings(&db.pool, "peer.globex", "r1")
+        .await
+        .expect_ok("peer.globex's findings");
+    assert_eq!(acme.len(), 1);
+    assert_eq!(globex.len(), 1);
+    assert_eq!(acme[0].document_version, 3);
+    assert_eq!(globex[0].document_version, 4);
+    assert_eq!(acme[0].principal_id, "peer.acme");
+    assert_eq!(globex[0].principal_id, "peer.globex");
 }

@@ -821,7 +821,7 @@ pub fn label(document: &DocumentRef) -> String {
 /// is a provider failure; task 3 adds the batch-side `RefBusy` outcome.
 pub fn busy(precondition: Precondition) -> KnowledgeError {
     match precondition {
-        Precondition::Busy => KnowledgeError::ProviderFailed("ref lock is busy".to_owned()),
+        Precondition::Busy => KnowledgeError::RefBusy,
         other => KnowledgeError::ProviderFailed(format!("ref edit refused: {other:?}")),
     }
 }

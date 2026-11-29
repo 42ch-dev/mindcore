@@ -37,7 +37,7 @@ use mindcore_spi::knowledge::{
 
 use super::objects;
 use super::stage::{self, resolve, Staged};
-use super::{lineage, refs, Cas, Precondition, Repo};
+use super::{decisions, lineage, refs, Cas, Precondition, Repo};
 
 /// The capability name a strict batch is refused with.
 pub const CAPABILITY_ATOMIC: &str = "knowledge.publish.atomic";
@@ -203,6 +203,10 @@ async fn publish_batch_with(
     // them leaves an unreachable object and an undecided operation whose staging set
     // is intact, so the caller retries the same operation id.
     let decision = decide(repo, &operation, attempt, &targets)?;
+    // The attempt's decision index, under the same fence the decision ref is created under. It is
+    // written first, so a decision ref that exists always has an entry; settlement's ownership
+    // check reads this file instead of re-listing the whole `batch/` namespace (QC3-3).
+    decisions::record(repo, &attempt.0, &operation)?;
     match repo.cas_create(&refs::batch_of(&operation)?, decision)? {
         Cas::Applied => {}
         // A concurrent decider of the same id: its ref is the answer.

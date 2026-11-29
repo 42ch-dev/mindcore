@@ -35,6 +35,7 @@
 // caller bypass the store's fences and state transitions (QC1-03). The crate's own tests and the
 // contract fixture reach the provider only through this surface.
 mod batch;
+mod decisions;
 mod history;
 mod lineage;
 mod objects;
@@ -576,6 +577,22 @@ impl GitDocumentStore {
         )
     }
 
+    /// Whether `candidate` is `head` or an ancestor of it: the publication witness's proof (§2.2
+    /// row 5).
+    ///
+    /// Reachability is a graph query with no depth bound, so a superseded publication stays
+    /// provable however deep the document's history has grown.
+    pub fn reaches(&self, candidate: &str, head: &str) -> Result<bool, KnowledgeError> {
+        let candidate = hex_commit(candidate)?;
+        let head = hex_commit(head)?;
+        history::reaches(self.repo(), candidate, head)
+    }
+
+    /// The version a witness commit's trailers name.
+    pub fn witness_version(&self, commit: &str) -> Result<u64, KnowledgeError> {
+        history::version_of(self.repo(), hex_commit(commit)?)
+    }
+
     /// Every head in one collection: one ref listing plus one commit read per head, with no
     /// blob read and no chain walk.
     pub fn heads(&self, collection: &str) -> Result<Vec<DocumentHead>, KnowledgeError> {
@@ -633,6 +650,13 @@ impl GitDocumentStore {
     pub fn discard_staging(&self, attempt: &AttemptCredential) -> Result<(), KnowledgeError> {
         stage::discard_staging(&self.repo, attempt)
     }
+}
+
+/// One commit id from its canonical lowercase hex spelling.
+fn hex_commit(value: &str) -> Result<gix::hash::ObjectId, KnowledgeError> {
+    gix::hash::ObjectId::from_hex(value.as_bytes()).map_err(|_| {
+        KnowledgeError::ProviderFailed(format!("a witness names a malformed commit id: {value}"))
+    })
 }
 
 /// The decoded operation ids of one retained namespace, in ascending ref order.

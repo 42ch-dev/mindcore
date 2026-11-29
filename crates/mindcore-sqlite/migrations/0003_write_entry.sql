@@ -9,7 +9,8 @@
 -- ── Write intents ──
 -- `(principal_id, request_id)` is the admitted write's one identity: one principal reuses an id
 -- only for the retries of one logical write, and two principals use the same id independently.
--- `request_id` is the store's batch operation id verbatim, so the operation id needs no column.
+-- The store's batch operation id carries both members (enc(principal_id) + the request digest), so
+-- the operation id needs no column of its own.
 CREATE TABLE write_intents (
     principal_id     TEXT NOT NULL CHECK (length(principal_id) > 0),
     request_id       TEXT NOT NULL CHECK (length(request_id) BETWEEN 1 AND 128),
@@ -24,6 +25,10 @@ CREATE TABLE write_intents (
     targets          TEXT NOT NULL
                      CHECK (json_valid(targets) AND json_type(targets) = 'array'
                             AND json_array_length(targets) > 0),
+    -- The candidate commits this request staged, one entry per target, written at step 4b; the
+    -- receipt's publication witness. [{"collection","entry_id","commit"}], '[]' until 4b.
+    staged_commits   TEXT NOT NULL DEFAULT '[]'
+                     CHECK (json_valid(staged_commits) AND json_type(staged_commits) = 'array'),
     -- The declared dependencies, (collection, entry_id, version) ascending; '[]' for none.
     dependencies     TEXT NOT NULL
                      CHECK (json_valid(dependencies) AND json_type(dependencies) = 'array'),
@@ -74,8 +79,10 @@ CREATE INDEX idx_knowledge_claims_reserved
 
 -- ── Post-publication dependency findings ──
 -- One row per published document whose declared dependency moved after it was checked. The
--- primary key makes the write idempotent: a repeated post-check inserts nothing.
+-- principal is part of the key because two principals may use one request id independently; the
+-- primary key still makes a repeated post-check of the same write insert nothing.
 CREATE TABLE knowledge_write_findings (
+    principal_id        TEXT NOT NULL CHECK (length(principal_id) > 0),
     request_id          TEXT NOT NULL,
     document_collection TEXT NOT NULL CHECK (length(document_collection) > 0),
     document_entry_id   TEXT NOT NULL CHECK (length(document_entry_id) > 0),
@@ -86,7 +93,7 @@ CREATE TABLE knowledge_write_findings (
                         CHECK (json_valid(moves) AND json_type(moves) = 'array'
                                AND json_array_length(moves) > 0),
     created_at          TEXT NOT NULL,
-    PRIMARY KEY (request_id, document_collection, document_entry_id)
+    PRIMARY KEY (principal_id, request_id, document_collection, document_entry_id)
 ) WITHOUT ROWID;
 
 CREATE INDEX idx_knowledge_write_findings_document

@@ -171,6 +171,33 @@ pub fn range_at(
     )))
 }
 
+/// Whether `candidate` is `head` or one of its first-parent ancestors.
+///
+/// Document commits form one first-parent chain, so this is a walk of the graph with **no depth
+/// cap**: a published commit that 65 later versions superseded is still this head's ancestor, and a
+/// cap cannot stand in for absent evidence (`write-entry-orchestration.md` §2.2, "The publication
+/// witness is staged, then proved by reachability").
+pub fn reaches(
+    repo: &Repo,
+    candidate: gix::hash::ObjectId,
+    head: gix::hash::ObjectId,
+) -> Result<bool, KnowledgeError> {
+    let local = repo.local();
+    let mut cursor = Some(head);
+    while let Some(commit) = cursor {
+        if commit == candidate {
+            return Ok(true);
+        }
+        cursor = objects::first_parent(&local, commit)?;
+    }
+    Ok(false)
+}
+
+/// The document version a commit's trailers name.
+pub fn version_of(repo: &Repo, commit: gix::hash::ObjectId) -> Result<u64, KnowledgeError> {
+    Ok(objects::read_trailers(&repo.local(), commit)?.version)
+}
+
 /// `head`: the version and deleted flag of the head commit, from one ref read
 /// and one commit read.
 pub async fn head(
