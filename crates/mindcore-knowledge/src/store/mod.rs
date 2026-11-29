@@ -426,6 +426,33 @@ mod tests {
     }
 
     #[test]
+    fn the_cas_classifier_separates_absence_from_storage_faults() {
+        // Both shapes are classified not-found by gix-error; only the second is a
+        // missing ref. Presenting them to the classifier directly is what keeps the
+        // two apart, because no filesystem fault is guaranteed to reproduce one.
+        let vanished_lock = gix::Error::from_error(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "the lock file vanished",
+        ));
+        assert!(
+            vanished_lock.is_not_found(),
+            "the fixture must carry the not-found classification"
+        );
+        assert_eq!(classify(&vanished_lock), None);
+
+        let permission = gix::Error::from_error(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "denied",
+        ));
+        assert_eq!(classify(&permission), None);
+
+        let explicit_absence =
+            gix::error::Message::from("The reference must exist with content").not_found_error();
+        assert!(explicit_absence.is_not_found());
+        assert_eq!(classify(&explicit_absence), Some(Precondition::Missing));
+    }
+
+    #[test]
     fn a_storage_fault_is_not_reported_as_an_absent_ref() {
         let (dir, repo) = store();
         let name = refs::document_head(&mind_contract("a")).expect("ref");

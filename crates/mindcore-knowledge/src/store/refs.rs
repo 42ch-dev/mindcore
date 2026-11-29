@@ -1,20 +1,24 @@
 //! Ref encoding and the six namespaces the store writes.
 //!
 //! [`enc`] maps an arbitrary non-empty **byte** string onto one legal ref
-//! component: `a-z`, `0-9`, `-` and `_` as themselves, every other byte as `%`
-//! and two uppercase hex digits. The output alphabet is therefore lowercase
-//! letters, digits, `-`, `_` and `%`; `%` is itself escaped to `%25`, so the
-//! decoder's segmentation is unambiguous and [`dec`] reverses it byte for byte.
+//! component. Its output has two token classes:
 //!
-//! Uppercase letters are escaped rather than emitted, which is the one place this
-//! encoder departs from the spec's literal allowlist. A ref name is a filesystem
-//! path, and on a case-insensitive volume — macOS APFS, this project's primary
-//! target — `Doc` and `doc` would be two SPI identities sharing one loose ref.
-//! Escaping `A-Z` makes the image lowercase-only, so two distinct documents can
-//! never fold onto one path, and the spec's stated invariant (the encoding is
-//! injective) holds on the medium the store actually runs on. See
-//! `task-1-report.md` § R4; the spec page needs the same edit under its own
-//! "Change obligations" clause.
+//! - **Literal bytes** — `a-z`, `0-9`, `-` and `_`, emitted as themselves.
+//! - **Escape tokens** — `%` plus two uppercase hex digits, for every other byte.
+//!
+//! `%` is itself escaped to `%25`, so a `%` in the output always opens a token and
+//! [`dec`] reverses the map byte for byte. The only uppercase letters in a ref
+//! name are the hex digits inside an escape token.
+//!
+//! Uppercase `A-Z` is escaped rather than emitted, which departs from the spec's
+//! literal allowlist. A ref name is a filesystem path, and on a case-insensitive
+//! volume — macOS APFS, this project's primary target — `Doc` and `doc` would be
+//! two SPI identities sharing one loose ref. Case folding cannot merge two
+//! encodings whose literal bytes are all lowercase and whose only uppercase bytes
+//! are hex digits in delimited tokens, so the map stays injective on that medium,
+//! which is the spec's stated invariant and the stronger of its two statements.
+//! The amended layout spec authorizes this alphabet; the report records the
+//! reading.
 //!
 //! Every constructor below builds one full ref name and asserts its length.
 

@@ -265,23 +265,41 @@ pub fn first_parent(
     Ok(parent)
 }
 
-/// Find a commit, reporting `NotFound` only for an object that is genuinely
-/// absent.
+/// Find a commit, reporting `NotFound` only for an object the object store says
+/// is not there.
 ///
-/// An id that holds another object kind is a corrupt store, and a storage fault
-/// is a storage fault: both keep `ProviderFailed`, so no caller mistakes a broken
-/// head for an absent document or version.
+/// The lookup uses `try_find_object`, whose `Ok(None)` is the only absence this
+/// store trusts. `find_commit` would instead hand over a `gix::Error`, and a
+/// not-found *classification* is not the same fact: `gix-odb` marks a missing
+/// delta base of an indexed object as not-found even though the object the caller
+/// named exists and merely cannot be decoded. A corrupt pack must stay a
+/// `ProviderFailed`, so no caller reads a broken store as an absent version.
+///
+/// A stored object of another kind is corruption too, and keeps `ProviderFailed`.
 fn commit_object(
     repo: &gix::Repository,
     commit: ObjectId,
 ) -> Result<gix::Commit<'_>, KnowledgeError> {
-    repo.find_commit(commit).map_err(|error| {
-        if error.is_not_found() {
-            KnowledgeError::NotFound(format!("commit {commit}"))
-        } else {
-            KnowledgeError::ProviderFailed(error.to_string())
-        }
-    })
+    lookup_object(commit, repo.try_find_object(commit))?
+        .try_into_commit()
+        .map_err(|error| KnowledgeError::ProviderFailed(error.to_string()))
+}
+
+/// Map one object lookup onto presence, absence or a storage fault.
+///
+/// `Ok(None)` is the only absence: any `Err` is a fault the medium reported, even
+/// when its classification says not-found.
+fn lookup_object<'repo>(
+    commit: ObjectId,
+    result: gix::Result<Option<gix::Object<'repo>>>,
+) -> Result<gix::Object<'repo>, KnowledgeError> {
+    match result {
+        Ok(Some(object)) => Ok(object),
+        Ok(None) => Err(KnowledgeError::NotFound(format!("commit {commit}"))),
+        Err(error) => Err(KnowledgeError::ProviderFailed(format!(
+            "reading object {commit}: {error}"
+        ))),
+    }
 }
 
 fn provider_failed(error: gix::Error) -> KnowledgeError {
@@ -385,6 +403,60 @@ mod tests {
                 "a stored non-commit is corrupt, not missing: {result:?}"
             );
         }
+    }
+
+    #[test]
+    fn only_a_missing_object_is_absence_a_lookup_fault_is_not() {
+        let commit =
+            ObjectId::from_hex(b"0000000000000000000000000000000000000001").expect("object id");
+
+        // The shape a corrupt pack produces: gix-odb classifies a missing delta
+        // base as not-found even though the named object is indexed and merely
+        // cannot be decoded. Promoting the classification would report a broken
+        // store as an absent version.
+        let fault = gix::Error::from_error(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "missing delta base",
+        ));
+        assert!(fault.is_not_found(), "the fixture must carry the trap");
+        assert!(matches!(
+            lookup_object(commit, Err(fault)),
+            Err(KnowledgeError::ProviderFailed(_))
+        ));
+
+        // A corrupt object is a fault on any classification.
+        let corrupt = gix::Error::from_error(std::io::Error::other("bad zlib stream"));
+        assert!(matches!(
+            lookup_object(commit, Err(corrupt)),
+            Err(KnowledgeError::ProviderFailed(_))
+        ));
+
+        // Genuine absence is the object store answering `None`.
+        assert_eq!(
+            lookup_object(commit, Ok(None)).map(|_| ()),
+            Err(KnowledgeError::NotFound(format!("commit {commit}")))
+        );
+    }
+
+    #[test]
+    fn a_corrupt_loose_object_is_a_provider_failure() {
+        let (dir, repo) = repository();
+        let commit = write_document(&repo, "docs/a", b"body", None, 1).expect("commit");
+        let hex = commit.to_string();
+        let loose = dir.path().join("objects").join(&hex[..2]).join(&hex[2..]);
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o644))
+                .expect("writable object");
+            std::fs::write(&loose, b"not a zlib stream").expect("corrupt object");
+        }
+
+        // The id is indexed and the object cannot be decoded: an error, never
+        // `None`, so it must not be reported as an absent commit.
+        assert!(matches!(
+            read_trailers(&repo, commit),
+            Err(KnowledgeError::ProviderFailed(_))
+        ));
     }
 
     #[test]
