@@ -263,9 +263,7 @@ fn check_manifest(
     // parent and candidate indexed once, plus one lazily-built index per
     // cross-document target compilation. Move fingerprints never scan a
     // section vector.
-    fn fingerprint_index<'c>(
-        compilation: &'c Compilation,
-    ) -> std::collections::HashMap<&'c str, &'c str> {
+    fn fingerprint_index(compilation: &Compilation) -> std::collections::HashMap<&str, &str> {
         compilation
             .sections
             .iter()
@@ -395,14 +393,12 @@ fn check_manifest(
                     let declared_differs = to_fingerprint != from_fingerprint;
                     let target_fingerprints = if target_document == candidate.document {
                         Some(&own_candidate_fingerprints)
-                    } else if let Some(named) = named(target_document) {
-                        Some(
+                    } else {
+                        named(target_document).map(|named| {
                             &*foreign_fingerprints
                                 .entry(target_document)
-                                .or_insert_with(|| fingerprint_index(named.candidate)),
-                        )
-                    } else {
-                        None
+                                .or_insert_with(|| fingerprint_index(named.candidate))
+                        })
                     };
                     let target_differs = target_fingerprints
                         .and_then(|index| index.get(to.as_str()))
