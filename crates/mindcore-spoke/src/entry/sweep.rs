@@ -24,7 +24,8 @@ use chrono::{SecondsFormat, Utc};
 use mindcore_knowledge::store::{operation_id, AttemptState, GitDocumentStore};
 use mindcore_spi::knowledge::{AttemptCredential, DocumentRef, DocumentStore};
 use mindcore_sqlite::entry::{
-    expired_intents_after, publish_claim, read_intent, ClaimTarget, IntentState, WriteIntent,
+    expired_intents_after, publish_claim, read_claim, read_intent, ClaimState, ClaimTarget,
+    IntentState, WriteIntent,
 };
 use mindcore_sqlite::TenantAuthorities;
 use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
@@ -320,6 +321,21 @@ async fn repair_published(
         }
     };
     for target in &observed.targets {
+        // R3 touches only this request's own reservations. An update or delete legitimately
+        // targets a document another request already published, so its claim is `published` (or
+        // another request's) and there is nothing here to repair or delete; I3's owner- and
+        // state-guarded delete leaves it alone.
+        let claim = match read_claim(pool, &target.collection, &target.entry_id).await {
+            SpokeResult::Ok(Some(claim)) => claim,
+            SpokeResult::Ok(None) => continue,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        if claim.state != ClaimState::Reserved
+            || claim.principal_id.as_deref() != Some(observed.principal_id.as_str())
+            || claim.request_id.as_deref() != Some(observed.request_id.as_str())
+        {
+            continue;
+        }
         let document = DocumentRef {
             collection: target.collection.clone(),
             entry_id: target.entry_id.clone(),
@@ -425,13 +441,32 @@ pub(crate) mod gate {
         }
     }
 
-    /// Block until a thread is parked at this key.
-    pub(crate) fn wait_until_parked(key: &str) {
+    /// Block until a thread is parked at this key, failing after `timeout`.
+    ///
+    /// The bound is what keeps a pass that exits before parking from hanging the suite; the
+    /// caller releases the key on error, so a parked pass can still finish.
+    pub(crate) fn wait_until_parked(key: &str, timeout: std::time::Duration) -> Result<(), String> {
         let (lock, wake) = state();
         let mut state = lock.lock().expect("sweep gate");
+        let deadline = std::time::Instant::now() + timeout;
         while !state.parked.contains(key) {
-            state = wake.wait(state).expect("sweep gate");
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return Err(format!(
+                    "no sweep pass reached gate {key} within {timeout:?}"
+                ));
+            }
+            let (next, waited) = wake
+                .wait_timeout(state, deadline - now)
+                .expect("sweep gate");
+            state = next;
+            if waited.timed_out() && !state.parked.contains(key) {
+                return Err(format!(
+                    "no sweep pass reached gate {key} within {timeout:?}"
+                ));
+            }
         }
+        Ok(())
     }
 
     /// Let a parked thread continue.
@@ -450,11 +485,13 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use mindcore_knowledge::store::{operation_id, AttemptState, Attribution, OperationId};
+    use mindcore_spi::knowledge::DocumentStore;
     use mindcore_spi::knowledge::{
         KnowledgeError, PublishOutcome, StageRequest, StagedCandidate, UnpublishedReason,
     };
     use mindcore_sqlite::entry::{
-        read_claim, AdmittedTarget, ClaimState, NewIntent, TargetOperation, WriteIntent,
+        publish_claim, read_claim, AdmittedTarget, ClaimState, ClaimTarget, NewIntent,
+        TargetOperation, WriteIntent,
     };
     use mindcore_sqlite::TenantDb;
     use tempfile::TempDir;
@@ -536,13 +573,32 @@ mod tests {
         entries: &[&str],
         lease_expires_at: &str,
     ) {
+        admit_operation(
+            db,
+            principal_id,
+            request_id,
+            entries,
+            TargetOperation::Create,
+            lease_expires_at,
+        )
+        .await;
+    }
+
+    async fn admit_operation(
+        db: &TenantDb,
+        principal_id: &str,
+        request_id: &str,
+        entries: &[&str],
+        operation: TargetOperation,
+        lease_expires_at: &str,
+    ) {
         let digest = "0".repeat(64);
         let targets: Vec<AdmittedTarget<'_>> = entries
             .iter()
             .map(|entry_id| AdmittedTarget {
                 collection: COLLECTION,
                 entry_id,
-                operation: TargetOperation::Create,
+                operation,
             })
             .collect();
         let intent = NewIntent {
@@ -1184,13 +1240,17 @@ mod tests {
             Ok(report) => report,
             Err(reject) => panic!("the sweep: {reject:?}"),
         });
-        gate::wait_until_parked(&key);
-        tenant
+        if let Err(error) = gate::wait_until_parked(&key, Duration::from_secs(10)) {
+            gate::release(&key);
+            panic!("{error}");
+        }
+        // Release before asserting: a failed decision must not leave the parked pass running.
+        let decided = tenant
             .store
             .publish_batch_typed(&operation, &attempt, &[alpha, beta], None, false)
-            .await
-            .expect("the late decision");
+            .await;
         gate::release(&key);
+        decided.expect("the late decision");
 
         let report = running.await.expect("the sweep task");
         assert_eq!(report.skipped, vec!["req-late".to_string()]);
@@ -1204,6 +1264,106 @@ mod tests {
             tenant.store.attempt_state(&attempt.0).expect("marker"),
             Some(AttemptState::Live),
             "release never revoked the attempt it could not release"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_expired_update_to_a_published_target_releases_without_a_proof_check() {
+        let world = world(&["acme"]).await;
+        let tenant = &world.tenants["acme"];
+        // Seed: alpha is published by another request and its claim is repaired to published (the
+        // shape I1+I2 leave behind), so an update legitimately targets it without a reservation.
+        admit(&tenant.db, PRINCIPAL, "req-seed", &["alpha"], FUTURE).await;
+        let attempt = tenant.store.begin_attempt().await.expect("attempt");
+        let candidate = stage(&tenant.store, &attempt, PRINCIPAL, "req-seed", "alpha").await;
+        tenant
+            .store
+            .publish(&attempt, &candidate)
+            .await
+            .expect("publish");
+        expect_ok(
+            publish_claim(
+                &tenant.db.pool,
+                PRINCIPAL,
+                "req-seed",
+                &ClaimTarget {
+                    collection: COLLECTION,
+                    entry_id: "alpha",
+                },
+            )
+            .await,
+            "the seeded claim",
+        );
+        admit_operation(
+            &tenant.db,
+            PRINCIPAL,
+            "req-update",
+            &["alpha"],
+            TargetOperation::Update,
+            EXPIRED,
+        )
+        .await;
+
+        let report = sweep(&sweeper(&world, 64)).await;
+        assert_eq!(report.failures, 0, "a published target needs no proof here");
+        assert_eq!(report.released, vec!["req-update".to_string()]);
+        let claim = expect_ok(
+            read_claim(&tenant.db.pool, COLLECTION, "alpha").await,
+            "the claim",
+        )
+        .expect("the claim");
+        assert_eq!(claim.state, ClaimState::Published);
+        assert!(claim.principal_id.is_none() && claim.request_id.is_none());
+        assert!(tenant
+            .store
+            .head(&mindcore_spi::knowledge::DocumentRef {
+                collection: COLLECTION.to_string(),
+                entry_id: "alpha".to_string(),
+            })
+            .await
+            .expect("head")
+            .is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_expired_create_with_a_head_and_no_proof_fails_the_tenant_pass() {
+        let world = world(&["acme"]).await;
+        let tenant = &world.tenants["acme"];
+        admit(&tenant.db, PRINCIPAL, "req-ghost", &["alpha"], EXPIRED).await;
+        // A head appears under another request's attribution while req-ghost holds the reservation.
+        let attempt = tenant.store.begin_attempt().await.expect("attempt");
+        let candidate = stage(&tenant.store, &attempt, PRINCIPAL, "req-foreign", "alpha").await;
+        tenant
+            .store
+            .publish(&attempt, &candidate)
+            .await
+            .expect("publish");
+
+        let report = sweep(&sweeper(&world, 64)).await;
+        assert_eq!(report.failures, 1, "a reservation with no proof is refused");
+        assert!(report.released.is_empty());
+        assert_eq!(
+            read_row(&tenant.db, PRINCIPAL, "req-ghost").await.state,
+            IntentState::Staging
+        );
+        let claim = expect_ok(
+            read_claim(&tenant.db.pool, COLLECTION, "alpha").await,
+            "the claim",
+        )
+        .expect("the claim");
+        assert_eq!(claim.state, ClaimState::Reserved);
+        assert_eq!(claim.request_id.as_deref(), Some("req-ghost"));
+        assert!(
+            tenant
+                .store
+                .head(&mindcore_spi::knowledge::DocumentRef {
+                    collection: COLLECTION.to_string(),
+                    entry_id: "alpha".to_string(),
+                })
+                .await
+                .expect("head")
+                .is_some(),
+            "the document is never disturbed"
         );
     }
 }
