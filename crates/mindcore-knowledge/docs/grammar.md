@@ -149,11 +149,17 @@ bytes of the BLAKE3 output, hex-encoded.
 | `Section.fingerprint` | `normalise(span bytes after the heading line)` | decide drift, so a heading edit, a level change, a position change, a child edit or a blank-line-only change never drifts a section |
 | `Compilation.digest` | `normalise(whole document bytes)` | the document's stable identity across blank-line-only changes |
 
-`normalise(bytes)` is a pure function of the bytes:
+`normalise(bytes, fence_map)` is a pure function of the bytes plus the document's fence
+map. The fence map is authoritative and comes from exactly one place: **the single
+full-document parse the compiler already performs** — the parser's fenced-block ranges,
+projected so that every line of a fenced block (opener line included) is fenced. The
+compiler never reparses a section slice in isolation, because container context (a list
+that continues, a quote that prefixes) decides where a fence ends, and that context does
+not exist outside the full document.
 
 1. Split into lines at `\n`, remembering whether the input ended with `\n`.
-2. Track fence state over the lines: a line that opens or closes a fence per the fence rule
-   above, and every line between them, is emitted verbatim.
+2. A line whose start falls inside the fence map is emitted verbatim — fence recognition
+   per the fence rule above is exactly the parser's, by construction.
 3. Outside a fence, a blank line is emitted only when the previously emitted line is not
    blank, and a run of blank lines that reaches the end of the input is dropped entirely. The
    equivalence is therefore "the number of blank lines outside a fence never matters,
@@ -162,8 +168,10 @@ bytes of the BLAKE3 output, hex-encoded.
    with one, and yield the empty string when no line is emitted.
 
 Inside a fence nothing is normalised, because inside a fence a blank line is content. The
-normaliser reads lines and the fence rule, not parser events, so its output does not depend
-on how the parser fragments text.
+output remains a pure function of the input bytes: the fence map is itself a deterministic
+function of those bytes under the pinned parser version. (Amended in iteration 018 task 3:
+the earlier "reads lines and the fence rule, not parser events" formulation described an
+independent scan that cannot agree with the parser's container-aware boundaries.)
 
 ### Outline
 
@@ -236,6 +244,8 @@ pub struct Compilation {
 
 pub struct MetadataCard {
     pub canonical_path: String,
+    /// Byte range of the value, excluding the key, colon and space.
+    pub canonical_path_span: std::ops::Range<usize>,
     pub summary: String,
     pub kind: Option<String>,
     pub tags: Vec<String>,
@@ -243,6 +253,8 @@ pub struct MetadataCard {
 
 pub struct Section {
     pub id: String,
+    /// Byte range of the id token, without its `#` prefix.
+    pub id_span: std::ops::Range<usize>,
     pub heading: String,
     pub level: u8,
     pub kind: String,
@@ -252,7 +264,7 @@ pub struct Section {
 }
 ```
 
-`CanonicalCompiler::version()` returns `canonical-knowledge/1`. A grammar change that alters
+`CanonicalCompiler::version()` returns `canonical-knowledge/2`. A grammar change that alters
 any accepted or refused byte sequence increments the trailing integer in the same change;
 the derivation cache key is `(blob, compiler version)`.
 
