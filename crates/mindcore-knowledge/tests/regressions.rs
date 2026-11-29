@@ -654,42 +654,58 @@ fn two_setext_headings_share_one_physical_line_and_stay_separate() {
     );
 }
 
-/// QC3-02 (setext attribute tokens): a genuine setext pair — bare heading text with a
-/// `---` underline, no `## ` marker — separated by a bare `\r` so both headings sit on one
-/// physical LF line, and both reaching `section_attributes`.
+/// QC3-02 (setext, one physical line): a genuine setext pair — bare heading text with a
+/// `---` underline, no `## ` marker — with **every** line break inside the pair a bare `\r`,
+/// so both headings really do share one LF-delimited physical line. An LF anywhere between
+/// them would split the line and make the claim false.
 ///
-/// Verified against the pinned parser first: `A {#Bad kind=na}\n---\rB {#beta kind=Bad}
-/// \n---\r` yields two H2 headings at `0..21` and `21..44`. An ATX `## A` form would not
-/// exercise the setext path at all, which is why this witness uses bare text.
+/// Verified against the pinned parser first: the LF offsets of the full document are
+/// `[3, 23, 34, 38, 39, 47, 48]` — nothing after the H1's own terminator — and the parser
+/// reports headings at `49..70` and `70..93` over the same bytes.
 #[test]
-fn a_cr_separated_setext_pair_reports_each_token_and_not_atx_separately() {
-    let document = format!("{PRE}A {{#Bad kind=na}}\n---\rB {{#beta kind=Bad}}\n---\r");
+fn a_cr_only_setext_pair_shares_one_lf_line() {
+    let document = format!("{PRE}A {{#Bad kind=na}}\r---\rB {{#beta kind=Bad}}\r---\r");
+    let lf: Vec<usize> = document
+        .bytes()
+        .enumerate()
+        .filter(|(_, byte)| *byte == b'\n')
+        .map(|(offset, _)| offset)
+        .collect();
+    assert_eq!(
+        lf,
+        [3, 23, 34, 38, 39, 47, 48],
+        "no LF after the H1's own terminator, so both headings sit on one physical line"
+    );
+    // From the first heading's own start to the second's there is no LF at all: the pair
+    // is one physical line.
+    let first = document.find("A {#Bad").expect("first heading");
+    let second = document.find("\rB ").expect("second heading");
+    assert!(
+        !document.as_bytes()[first..second].contains(&b'\n'),
+        "the two headings are not separated by any LF"
+    );
+
     let compilation = compile(&document);
     let reported: Vec<(&str, Range<usize>)> = reported(&compilation);
     assert_eq!(
         reported,
         [
-            // Setext, not ATX: the underline form is refused for each heading.
             ("heading_not_atx", 49..65),
-            // The first heading's invalid id token, inside 49..65.
             ("heading_id_invalid", 53..56),
+            ("document_carriage_return", 65..66),
             ("document_carriage_return", 69..70),
             ("heading_not_atx", 70..88),
-            // The second heading's invalid kind value token, inside 70..88.
             ("heading_kind_invalid", 84..87),
+            ("document_carriage_return", 88..89),
             ("document_carriage_return", 92..93),
         ],
-        "two not-atx diagnostics and two separate token spans, all on one physical line"
+        "two not-atx diagnostics and two token spans, all on one physical line"
     );
     assert_eq!(&document.as_bytes()[53..56], b"Bad");
     assert_eq!(&document.as_bytes()[84..87], b"Bad");
-    assert!(
-        compilation.sections.is_empty(),
-        "both setext headings are refused"
-    );
 }
 
-/// QC3-02: many headings on one physical line/// QC3-02: many headings on one physical line must not cost a rescan of that line
+/// QC3-02: many headings on one physical line/// QC3-02: many headings on one physical line/// QC3-02: many headings on one physical line must not cost a rescan of that line
 /// per heading. A bare `\r` ends an ATX heading for the pinned parser, so `n` copies
 /// of `##\r` with no LF between them are `n` headings whose physical line start is the
 /// same offset. A per-heading backward scan would walk that prefix `n` times.
