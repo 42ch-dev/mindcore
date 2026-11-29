@@ -10,7 +10,7 @@ use std::sync::Arc;
 use mindcore_knowledge::store::GitDocumentStore;
 use mindcore_spi::knowledge::{Compiler, DocumentStore, MemoryReadBinding, ReadBinding};
 
-use super::{read, seed_versions, write_refusal, LineCompiler};
+use super::{read, seed_versions, writable, write_refusal, LineCompiler};
 
 /// The provider under test, its seeded fixture, and the binding composed over it.
 async fn store() -> (
@@ -39,4 +39,11 @@ async fn git_provider_passes_the_read_group() {
 async fn git_provider_passes_the_write_refusal_group() {
     let (_dir, store, _reader) = store().await;
     write_refusal::write_refusal_group(store.as_ref()).await;
+}
+
+/// AC7: the writable-publication group, the third and last of the suite's groups.
+#[tokio::test]
+async fn git_provider_passes_the_writable_publication_group() {
+    let (_dir, store, _reader) = store().await;
+    writable::writable_publication_group(store.as_ref()).await;
 }

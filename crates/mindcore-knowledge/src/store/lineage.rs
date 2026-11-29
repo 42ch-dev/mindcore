@@ -78,6 +78,12 @@ impl StoredRecord {
 
 /// `write_lineage`: an identical record is idempotent, a different one conflicts.
 pub async fn write(repo: &Repo, record: &LineageRecord) -> Result<(), KnowledgeError> {
+    // A decided operation id may not acquire a record afterwards: the record must be
+    // stored before the decision, so attaching one late would describe a decision that
+    // never saw it.
+    if decided(repo, &record.operation_id)? {
+        return Err(KnowledgeError::AlreadyExists(record.operation_id.clone()));
+    }
     if let Some(existing) = read(repo, &record.operation_id).await? {
         return if existing == *record {
             Ok(())
@@ -107,6 +113,23 @@ pub async fn write(repo: &Repo, record: &LineageRecord) -> Result<(), KnowledgeE
         },
         Cas::Refused(other) => Err(super::stage::busy(other)),
     }
+}
+
+/// Whether `operation_id` already decided a batch or settled one.
+pub fn decided(repo: &Repo, operation_id: &str) -> Result<bool, KnowledgeError> {
+    Ok(repo.read_ref(&refs::batch(operation_id)?)?.is_some()
+        || repo.read_ref(&refs::settled(operation_id)?)?.is_some())
+}
+
+/// The precondition a batch's step 9 states: the record must be stored, and it must
+/// be exactly the one the caller named.
+///
+/// The seam's `write_lineage` already refuses a conflicting record and is idempotent
+/// for an identical one, so writing through it is that check plus persistence. A
+/// record that names an already-decided operation id is refused there for the same
+/// reason a direct call is: the decision never used it.
+pub async fn require_stored(repo: &Repo, record: &LineageRecord) -> Result<(), KnowledgeError> {
+    write(repo, record).await
 }
 
 /// `lineage`: the retained record, or `None` when the operation has none.

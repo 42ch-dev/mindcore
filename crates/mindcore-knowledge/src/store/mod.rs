@@ -30,6 +30,7 @@
 //! do neither, which is what keeps a compilation a function of submitted bytes
 //! alone.
 
+pub mod batch;
 pub mod history;
 pub mod lineage;
 pub mod objects;
@@ -364,9 +365,7 @@ impl GitDocumentStore {
 #[async_trait]
 impl DocumentStore for GitDocumentStore {
     fn capabilities(&self) -> StoreCapabilities {
-        StoreCapabilities {
-            atomic_multi_publish: false,
-        }
+        batch::capabilities()
     }
 
     async fn begin_attempt(&self) -> Result<AttemptCredential, KnowledgeError> {
@@ -395,15 +394,21 @@ impl DocumentStore for GitDocumentStore {
 
     async fn publish_batch(
         &self,
-        _operation_id: &str,
-        _attempt: &AttemptCredential,
-        _candidates: &[StagedCandidate],
-        _lineage: Option<&LineageRecord>,
-        _require_atomic: bool,
+        operation_id: &str,
+        attempt: &AttemptCredential,
+        candidates: &[StagedCandidate],
+        lineage: Option<&LineageRecord>,
+        require_atomic: bool,
     ) -> Result<BatchOutcome, KnowledgeError> {
-        Err(KnowledgeError::CapabilityUnavailable(
-            publish::CAPABILITY_RELATED_SET,
-        ))
+        batch::publish_batch(
+            &self.repo,
+            operation_id,
+            attempt,
+            candidates,
+            lineage,
+            require_atomic,
+        )
+        .await
     }
 
     async fn discard(&self, attempt: &AttemptCredential) -> Result<(), KnowledgeError> {

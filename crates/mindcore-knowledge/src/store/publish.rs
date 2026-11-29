@@ -5,9 +5,9 @@
 //! `NotFound("attempt")`, then `StagingExpired`, then `InvalidDocument`, then
 //! `StaleBase`.
 //!
-//! A batch never settles here: `publish_batch`'s decision ref and the retained
-//! staging credentials belong to the later task that owns settlement, so this
-//! module writes one head and deletes one credential.
+//! This module writes one head and deletes one credential. Related-set publication is
+//! [`super::batch`]: it decides once and leaves every credential in place, so
+//! settlement stays a separate step.
 //!
 //! The address a candidate is bound to is the one its commit recorded at `stage`;
 //! the tree path is a property of that same commit and is not re-read here.
@@ -115,11 +115,6 @@ fn stale(
         current,
     })
 }
-
-/// The capability name the seam uses for related-set publication. This provider
-/// answers it until the batch task takes that member over; it is not the read-only
-/// face, because one document does publish here.
-pub const CAPABILITY_RELATED_SET: &str = "knowledge.publish";
 
 #[cfg(test)]
 mod tests {

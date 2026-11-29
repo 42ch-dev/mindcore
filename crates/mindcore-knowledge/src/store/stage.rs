@@ -413,6 +413,16 @@ pub async fn discard(repo: &Repo, attempt: &AttemptCredential) -> Result<(), Kno
         Some(AttemptState::Live) => {}
         None => return Err(KnowledgeError::NotFound("attempt".to_owned())),
     }
+    // A decided batch keeps its ref and every credential until settlement, so
+    // releasing the attempt here would strand the decision with no way to reach its
+    // own outcomes. The decision fact lives in the batch record, not in the marker:
+    // a decided attempt is still live for every publish, which is what keeps a
+    // retained credential usable.
+    if super::batch::decided_operation(repo, &attempt.0)?.is_some() {
+        return Err(KnowledgeError::InvalidDocument(
+            "attempt decided a batch".to_owned(),
+        ));
+    }
     let live = repo.sentinels().live;
     let revoked = repo.sentinels().revoked;
     match repo.cas_advance(&refs::attempt(&attempt.0)?, live, revoked)? {
