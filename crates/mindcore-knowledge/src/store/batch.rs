@@ -61,12 +61,9 @@ pub async fn publish_batch(
     record: Option<&LineageRecord>,
     require_atomic: bool,
 ) -> Result<BatchOutcome, KnowledgeError> {
-    // The caller's spelling is parsed once here; every ref and the fence use the shape-carrying
-    // value, so a bare id is never re-inferred from a decoded string later.
-    let operation = refs::OperationId::parse(operation_id)?;
-
     // Steps 1–3, before the fence: they consult no ref this call would edit, and a
-    // refusal must not create the fence file.
+    // refusal must not create the fence file. The attempt answers first: a revoked or unknown
+    // attempt is refused before the caller's operation spelling is even looked at.
     stage::require_live(repo, attempt)?;
     if require_atomic && !capabilities().atomic_multi_publish {
         return Err(KnowledgeError::CapabilityUnavailable(CAPABILITY_ATOMIC));
@@ -119,6 +116,10 @@ pub async fn publish_batch(
         }
     }
 
+    // The operation id is parsed immediately before the operation fence: the attempt and the
+    // candidates have already answered, so a malformed id never masks their refusals.
+    let operation = refs::OperationId::parse(operation_id)?;
+
     // The decision is keyed by an operation, not by this attempt: a lineage writer
     // for the same id, or a second batch on another attempt, must be ordered against
     // it. Taken only now — the candidate and parent checks above are reads this
@@ -128,7 +129,7 @@ pub async fn publish_batch(
 
     // Step 7: a decision ref that already exists, from this call or from a settled
     // operation, refuses the id outright.
-    if lineage::decided(repo, operation_id)? {
+    if lineage::decided(repo, &operation)? {
         return Err(KnowledgeError::AlreadyExists(operation_id.to_owned()));
     }
 
@@ -140,7 +141,7 @@ pub async fn publish_batch(
                 "lineage operation id".to_owned(),
             ));
         }
-        lineage::require_stored(repo, record).await?;
+        lineage::require_stored(repo, record, &operation).await?;
     }
 
     // Step 10, the decision: the record commit first, then the ref. A crash between
@@ -690,6 +691,48 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_malformed_operation_id_does_not_mask_the_attempts_refusal() {
+        let (_dir, store) = store().await;
+        let malformed = "a".repeat(crate::store::refs::MAX_COMPONENT + 1);
+        let live = store.begin_attempt().await.expect("attempt");
+        let revoked = store.begin_attempt().await.expect("attempt");
+        store.discard(&revoked).await.expect("revoke");
+        let unknown = mindcore_spi::knowledge::AttemptCredential("never-issued".to_owned());
+
+        // The attempt answers before the operation id is looked at.
+        assert_eq!(
+            store
+                .publish_batch(&malformed, &revoked, &[], None, false)
+                .await,
+            Err(mindcore_spi::knowledge::KnowledgeError::AttemptRevoked)
+        );
+        assert_eq!(
+            store
+                .publish_batch(&malformed, &unknown, &[], None, false)
+                .await,
+            Err(mindcore_spi::knowledge::KnowledgeError::NotFound(
+                "attempt".to_owned()
+            ))
+        );
+
+        // A live attempt passes that check; the operation fence then refuses the malformed id.
+        let document = entry("malformed-op");
+        let candidate = stage_one(&store, &live, &document, None, b"# M\n").await;
+        assert!(matches!(
+            store
+                .publish_batch(
+                    &malformed,
+                    &live,
+                    std::slice::from_ref(&candidate),
+                    None,
+                    false
+                )
+                .await,
+            Err(mindcore_spi::knowledge::KnowledgeError::InvalidDocument(_))
+        ));
     }
 
     #[tokio::test]

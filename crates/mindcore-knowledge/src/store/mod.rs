@@ -1154,19 +1154,12 @@ mod tests {
                 operation.key().len() > refs::MAX_COMPONENT,
                 "the qualified id exceeds one component"
             );
+            // A qualified id reaches the lineage ref only through the batch's typed operation;
+            // the standalone seam is bare-only by contract.
             let lineage = LineageRecord {
                 operation_id: operation.key(),
                 bindings: Vec::new(),
             };
-            store
-                .write_lineage(&lineage)
-                .await
-                .expect("lineage under a qualified id");
-            assert_eq!(
-                store.lineage(&operation.key()).await.expect("lineage"),
-                Some(lineage.clone())
-            );
-
             let attempt = store.begin_attempt().await.expect("attempt");
             let document = mind_contract(&format!("long-{index}"));
             let candidate = store
@@ -1189,6 +1182,14 @@ mod tests {
                 )
                 .await
                 .expect("batch under a qualified id");
+            assert!(
+                store
+                    .repo()
+                    .read_ref(&refs::lineage_of(&operation).expect("ref"))
+                    .expect("read")
+                    .is_some(),
+                "the lineage record lives under the qualified operation"
+            );
             assert_eq!(
                 store.settle_pending().expect("settle"),
                 vec![operation.clone()]
@@ -1245,6 +1246,41 @@ mod tests {
             .settled_outcome(&op(operation))
             .expect("settled")
             .is_some());
+    }
+
+    /// The lineage seam carries bare 018 ids: a digest-shaped field is stored at its one-segment
+    /// ref and read back from there, never parsed into a qualified operation.
+    #[tokio::test]
+    async fn a_lineage_record_is_addressed_by_its_bare_id() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = GitDocumentStore::init(dir.path()).expect("bare repository");
+        let digest = "0123456789abcdef0123456789abcdef";
+        let field = format!("p/{digest}");
+        let record = LineageRecord {
+            operation_id: field.clone(),
+            bindings: Vec::new(),
+        };
+        store.write_lineage(&record).await.expect("the write");
+
+        let bare = refs::lineage_of(&refs::OperationId::Bare(field.clone())).expect("bare ref");
+        let qualified = refs::lineage_of(&refs::OperationId::Qualified {
+            principal: "p".to_owned(),
+            request_digest: digest.to_owned(),
+        })
+        .expect("qualified ref");
+        assert!(
+            store.repo().read_ref(&bare).expect("read").is_some(),
+            "the record lives at its one-segment id"
+        );
+        assert!(
+            store.repo().read_ref(&qualified).expect("read").is_none(),
+            "the qualified id names another operation"
+        );
+        assert_eq!(
+            store.lineage(&field).await.expect("the read"),
+            Some(record),
+            "the seam reads the bare id it wrote"
+        );
     }
 
     /// A one-segment layout id may contain a `/` once decoded. Its shape comes from the ref's

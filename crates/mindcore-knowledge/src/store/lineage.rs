@@ -81,7 +81,9 @@ pub async fn write(repo: &Repo, record: &LineageRecord) -> Result<(), KnowledgeE
     // The decision check and the record's own ref create must be one step. A batch
     // decides under this same operation fence, so a writer that observed "no
     // decision" cannot pause and create `lineage/<op>` after a batch decided.
-    let operation = refs::OperationId::parse(&record.operation_id)?;
+    // The seam carries no shape: a lineage record's `operation_id` is a bare 018 id, never a
+    // principal-qualified one. Parsing it would silently redirect a digest-shaped bare id.
+    let operation = refs::OperationId::bare(&record.operation_id)?;
     let _fence = super::stage::OperationFence::acquire(repo, &operation)?;
     write_fenced(repo, record, &operation).await
 }
@@ -114,7 +116,7 @@ async fn write_fenced(
     if decided_of(repo, operation)? {
         return Err(KnowledgeError::AlreadyExists(record.operation_id.clone()));
     }
-    if let Some(existing) = read(repo, &record.operation_id).await? {
+    if let Some(existing) = read_of(repo, operation).await? {
         return if existing == *record {
             Ok(())
         } else {
@@ -137,7 +139,7 @@ async fn write_fenced(
         Cas::Applied => Ok(()),
         // A concurrent writer of the same id: an identical record is still the
         // idempotent answer, a different one is the conflict.
-        Cas::Refused(Precondition::Exists) => match read(repo, &record.operation_id).await? {
+        Cas::Refused(Precondition::Exists) => match read_of(repo, operation).await? {
             Some(existing) if existing == *record => Ok(()),
             _ => Err(KnowledgeError::AlreadyExists(record.operation_id.clone())),
         },
@@ -145,9 +147,9 @@ async fn write_fenced(
     }
 }
 
-/// Whether `operation_id` already decided a batch or settled one.
-pub fn decided(repo: &Repo, operation_id: &str) -> Result<bool, KnowledgeError> {
-    decided_of(repo, &refs::OperationId::parse(operation_id)?)
+/// Whether `operation` already decided a batch or settled one.
+pub(crate) fn decided(repo: &Repo, operation: &refs::OperationId) -> Result<bool, KnowledgeError> {
+    decided_of(repo, operation)
 }
 
 /// [`decided`] for a shape-carrying id.
@@ -163,9 +165,15 @@ fn decided_of(repo: &Repo, operation: &refs::OperationId) -> Result<bool, Knowle
 /// for an identical one, so writing through it is that check plus persistence. A
 /// record that names an already-decided operation id is refused there for the same
 /// reason a direct call is: the decision never used it.
-pub async fn require_stored(repo: &Repo, record: &LineageRecord) -> Result<(), KnowledgeError> {
-    let operation = refs::OperationId::parse(&record.operation_id)?;
-    write_fenced(repo, record, &operation).await
+///
+/// `operation` is the batch's own typed id: the record's `operation_id` field is the caller's
+/// spelling of it (checked equal by the batch) and is never parsed for shape.
+pub async fn require_stored(
+    repo: &Repo,
+    record: &LineageRecord,
+    operation: &refs::OperationId,
+) -> Result<(), KnowledgeError> {
+    write_fenced(repo, record, operation).await
 }
 
 /// `lineage`: the retained record, or `None` when the operation has none.
@@ -173,14 +181,23 @@ pub async fn read(
     repo: &Repo,
     operation_id: &str,
 ) -> Result<Option<LineageRecord>, KnowledgeError> {
-    let operation = refs::OperationId::parse(operation_id)?;
-    let name = refs::lineage_of(&operation)?;
+    // The seam string is a bare id (018 layout); it is never parsed as a qualified one.
+    let operation = refs::OperationId::bare(operation_id)?;
+    read_of(repo, &operation).await
+}
+
+/// [`read`] for a shape-carrying id: the concrete qualified path's idempotent read.
+async fn read_of(
+    repo: &Repo,
+    operation: &refs::OperationId,
+) -> Result<Option<LineageRecord>, KnowledgeError> {
+    let name = refs::lineage_of(operation)?;
     let Some(commit) = repo.read_ref(&name)? else {
         return Ok(None);
     };
     let bytes = objects::read_record_bytes(&repo.local(), &name, commit)?;
     let stored: StoredRecord = serde_json::from_slice(&bytes).map_err(|error| {
-        KnowledgeError::ProviderFailed(format!("lineage record {operation_id}: {error}"))
+        KnowledgeError::ProviderFailed(format!("lineage record {}: {error}", operation.key()))
     })?;
     Ok(Some(stored.into_record()))
 }

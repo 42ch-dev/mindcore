@@ -141,6 +141,11 @@ pub fn attempt(attempt: &str) -> Result<String, KnowledgeError> {
 /// while a request id admits 128 — the digest makes the operation id independent of that limit
 /// (`write-entry-orchestration.md` §2.5). The gate passes this value to `publish_batch` /
 /// `settle_pending`.
+///
+/// **A qualified id is constructed only from `(principal_id, request_id)`.** Every other carrier of
+/// an operation id — a `LineageRecord.operation_id`, the frozen `DocumentStore` string methods — is
+/// the 018 one-segment layout and is built as [`OperationId::Bare`]; nothing infers a qualified id
+/// from such a string, because a bare id may itself contain `/` or end in 32 hex characters.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OperationId {
     /// One ref segment: an operation a caller named before the principal became part of the id.

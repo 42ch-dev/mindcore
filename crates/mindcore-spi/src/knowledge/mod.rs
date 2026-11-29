@@ -186,6 +186,8 @@ impl BatchOutcome {
 /// A lineage record for a cross-document operation, keyed by operation id.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LineageRecord {
+    /// The bare 018 operation id: one ref segment, never a principal-qualified spelling. The
+    /// qualified form exists only where it is constructed from `(principal_id, request_id)`.
     pub operation_id: String,
     /// Successor bindings, each naming the old section id and the new one.
     pub bindings: Vec<LineageBinding>,
