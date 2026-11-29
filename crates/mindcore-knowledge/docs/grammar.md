@@ -43,7 +43,11 @@ violates `trailing_whitespace`.
 1. A metadata block at byte offset 0, delimited by `---` on its own first line and by a last
    line of three hyphens or three periods.
 2. One and only one ATX H1 (`# `), with no attribute braces: the document's canonical name.
-   The H1 is the first block after the metadata block.
+   The H1 is the first **top-level** block after the metadata block — a heading nested in a
+   container (a block quote, a list item) is not the document's H1, so a document whose only
+   H1 sits inside a container violates `heading_h1_missing`. Content the parser consumes
+   without emitting a block event — a link-reference definition is the one construct of that
+   kind — counts as content before the H1 and violates `content_before_h1`.
 3. Zero or more sections: ATX headings at levels 2 to 6, each carrying exactly one id
    attribute and exactly one `kind` attribute.
 4. Anything between the H1 and the first section is lead text: part of the document, part
