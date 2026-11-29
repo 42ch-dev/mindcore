@@ -365,7 +365,7 @@ fn complete_settled(
     //
     // The revoke precedes the decision delete (R12, now part of the spec): an interruption must
     // always leave a discoverable artefact. Revoking first means a crash leaves either the
-    // decision ref, which phase 2 replays, or the revoked marker, whose staging phase 3 sweeps —
+    // decision ref, which phase 1 replays, or the revoked marker, whose staging phase 3 sweeps —
     // never a live attempt with no evidence at all.
     //
     // Sweeping the *whole* attempt for the last owner is what makes the phase-3 sweep afterwards
