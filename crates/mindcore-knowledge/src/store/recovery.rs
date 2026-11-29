@@ -225,15 +225,13 @@ pub fn settle(
 
     // Step 1: roll forward every target, in input order.
     //
-    // The guarantee when a later target stays `RefBusy` is narrower than "nothing was
-    // written": targets before it may already have advanced their heads, and those
-    // advances stand. Rolling them back is not possible — the CAS has applied and a
-    // later writer may already have built on it — and pretending a preflight could make
-    // sequential swaps atomic would be the same false advertisement the capability
-    // answer refuses. What is guaranteed is the part that must hold: no settled record
-    // is written and no credential is removed, so the pass is retryable and every
-    // target still has its credential. The spec's "without writing anything" is read
-    // that way, since step 1 itself mandates ordered CAS.
+    // A later target that stays `RefBusy` aborts the pass. The amended contract says exactly
+    // what that leaves: no settlement artefact — no settled record, no revocation, no staging
+    // sweep, no decision delete — and every target keeps its credential, so the pass is
+    // retryable. Targets *before* the busy one may already have advanced their heads, and those
+    // swaps stand; rolling them back is impossible once the CAS has applied, and pretending a
+    // preflight could make sequential swaps atomic is the same false advertisement the
+    // capability answer refuses.
     let mut outcomes = Vec::with_capacity(record.targets.len());
     for target in &record.targets {
         let outcome = roll_forward(repo, target)?;
@@ -345,12 +343,13 @@ fn revoke_then_clean(
 }
 
 /// Recovery's order for an operation that already has a settled record, which is not the
-/// settlement order: sweep the staging set, delete a surviving batch ref, and only then
-/// revoke a still-live attempt.
+/// settlement order: sweep the staging set, revoke a still-live attempt, then delete a
+/// surviving batch ref.
 ///
-/// The difference is deliberate. A replay must leave an attempt revocable as late as
-/// possible, so a failure part-way through cleanup leaves the marker as it found it and
-/// the next pass can finish. Normal settlement revokes first because the outcome is
+/// The difference is deliberate. A replay must leave a discoverable artefact at every
+/// interruption point, so the marker is revoked before the decision ref disappears: a
+/// failure part-way leaves either the ref (replayed next pass) or the revoked marker (whose
+/// staging the sweep phase removes). Normal settlement revokes first because the outcome is
 /// already durable and the credentials must not outlive it.
 fn complete_settled(
     repo: &Repo,
@@ -1704,7 +1703,7 @@ mod tests {
         );
     }
 
-    /// A settled repository reopens without writing anything.
+    /// A settled repository reopens without touching the store.
     ///
     /// This asserts the *effect*, not the cost: with step 5 skipping an absent decision ref,
     /// even the slow path writes nothing on a settled repository, so the two-listing fast
