@@ -163,7 +163,10 @@ pub async fn publish_batch(
     let mut outcomes = Vec::with_capacity(targets.len());
     for target in &targets {
         #[cfg(test)]
-        stage::gate::wait(&format!("head-cas:{}", target.candidate.document.entry_id));
+        stage::gate::wait(&stage::head_cas_gate_key(
+            repo,
+            &target.candidate.document.entry_id,
+        ));
         outcomes.push(publish_target(
             repo,
             &target.candidate.document,
@@ -228,7 +231,11 @@ pub(crate) fn publish_target(
         // candidate nor moved past it.
         if let Cas::Refused(Precondition::Busy) = applied {
             #[cfg(test)]
-            stage::gate::wait(&format!("cas-busy:{}:{attempt_index}", document.entry_id));
+            stage::gate::wait(&stage::busy_gate_key(
+                repo,
+                &document.entry_id,
+                attempt_index,
+            ));
         }
         match resolve_outcome(repo, document, commit, version, parent)? {
             Resolution::Published => {
@@ -892,7 +899,10 @@ mod tests {
             .expect("the writer is past its decision read");
 
         // Armed before the batch runs, so the contender cannot miss it.
-        let contention_gate = crate::store::stage::gate::arm("contended:operation-op-late-lineage");
+        let contention_gate = crate::store::stage::gate::arm(&format!(
+            "contended:{}",
+            crate::store::stage::fence_gate_key(store.repo(), "operation-op-late-lineage")
+        ));
         let batch = {
             let store = std::sync::Arc::clone(&store);
             let attempt = attempt.clone();
@@ -968,7 +978,11 @@ mod tests {
 
         // Park the retry loop on its first refusal, release the lock, then let it go:
         // the second attempt is the one that publishes.
-        let handle = crate::store::stage::gate::arm("cas-busy:busy-transient:0");
+        let handle = crate::store::stage::gate::arm(&crate::store::stage::busy_gate_key(
+            store.repo(),
+            "busy-transient",
+            0,
+        ));
         let batch = {
             let store = std::sync::Arc::clone(&store);
             let attempt = attempt.clone();
@@ -1057,7 +1071,10 @@ mod tests {
         let first = stage_one(&store, &attempt, &first_doc, None, b"# A\n").await;
         let second = stage_one(&store, &attempt, &second_doc, None, b"# B\n").await;
 
-        let handle = crate::store::stage::gate::arm("head-cas:release-b");
+        let handle = crate::store::stage::gate::arm(&crate::store::stage::head_cas_gate_key(
+            store.repo(),
+            "release-b",
+        ));
         let batch = {
             let store = std::sync::Arc::clone(&store);
             let attempt = attempt.clone();
@@ -1280,7 +1297,13 @@ mod tests {
 
         let mut rival_id = None;
         let gates: Vec<_> = (0..3)
-            .map(|index| crate::store::stage::gate::arm(&format!("cas-busy:final-busy:{index}")))
+            .map(|index| {
+                crate::store::stage::gate::arm(&crate::store::stage::busy_gate_key(
+                    store.repo(),
+                    "final-busy",
+                    index,
+                ))
+            })
             .collect();
 
         let batch = {
@@ -1378,7 +1401,10 @@ mod tests {
         let candidate_commit: gix::hash::ObjectId = candidate.commit.0.parse().expect("object id");
         let name = crate::store::refs::document_head(&document).expect("ref");
 
-        let handle = crate::store::stage::gate::arm("head-cas:post-decision-parent");
+        let handle = crate::store::stage::gate::arm(&crate::store::stage::head_cas_gate_key(
+            store.repo(),
+            "post-decision-parent",
+        ));
         let batch = {
             let store = std::sync::Arc::clone(&store);
             let attempt = attempt.clone();
@@ -1447,7 +1473,10 @@ mod tests {
         let v2_commit: gix::hash::ObjectId = v2.commit.0.parse().expect("object id");
         let name = crate::store::refs::document_head(&document).expect("ref");
 
-        let gate = crate::store::stage::gate::arm("head-cas:superseded-by-later");
+        let gate = crate::store::stage::gate::arm(&crate::store::stage::head_cas_gate_key(
+            store.repo(),
+            "superseded-by-later",
+        ));
         let batch = {
             let store = std::sync::Arc::clone(&store);
             let attempt = attempt.clone();

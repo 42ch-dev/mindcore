@@ -209,8 +209,8 @@ pub(crate) mod gate {
     /// test that arms nothing would stall it. The sender is consumed here, so a later
     /// `arrived()` on an unarmed key simply times out and the test decides what that
     /// means.
-    pub(crate) fn report_contended(file_key: &str) {
-        let key = format!("contended:{file_key}");
+    pub(crate) fn report_contended(repo: &super::Repo, file_key: &str) {
+        let key = format!("contended:{}", super::fence_gate_key(repo, file_key));
         let taken = lock_registry().remove(&key);
         if let Some(parked) = taken {
             let _ = parked.arrived.send(());
@@ -283,7 +283,7 @@ impl Fence {
             // Real contention: another holder. Report it, then block as production does.
             // `TryLockError::WouldBlock` is contention; its other variant wraps an I/O failure.
             Err(std::fs::TryLockError::WouldBlock) => {
-                gate::report_contended(&file_key);
+                gate::report_contended(repo, &file_key);
                 false
             }
             Err(std::fs::TryLockError::Error(error)) => {
@@ -342,6 +342,19 @@ fn lock_within(file: &std::fs::File, file_key: &str) -> Result<(), KnowledgeErro
 pub(crate) fn fence_file_name(file_key: &str) -> String {
     let digest = blake3::hash(file_key.as_bytes()).to_hex().to_string();
     digest[..32].to_owned()
+}
+
+/// The test gate key for a head compare-and-swap point, scoped by repository so two stores never
+/// share a slot.
+#[cfg(test)]
+pub(crate) fn head_cas_gate_key(repo: &Repo, identity: &str) -> String {
+    format!("head-cas:{}:{identity}", repo.path().display())
+}
+
+/// The test gate key for a retry refusal, scoped by repository.
+#[cfg(test)]
+pub(crate) fn busy_gate_key(repo: &Repo, identity: &str, attempt: u32) -> String {
+    format!("cas-busy:{}:{identity}:{attempt}", repo.path().display())
 }
 
 /// The test gate key for the point between a writer's "no decision" read and its
@@ -586,8 +599,14 @@ fn find_repeat(
             continue;
         }
         // The path is part of the candidate's identity: the tree spells it, so two requests that
-        // differ only in path are different candidates.
-        if objects::tree_path(&local, commit)?.as_deref() != Some(request.path) {
+        // differ only in path are different candidates. A tombstone has the empty tree, which spells
+        // no path at all — so the comparison is only meaningful for a live document, and an empty
+        // body must not be rejected for having no path to compare (QC2-05 tombstone repeat). The
+        // bytes are compared immediately below for every candidate, so a tombstone still matches
+        // only a tombstone.
+        if !request.bytes.is_empty()
+            && objects::tree_path(&local, commit)?.as_deref() != Some(request.path)
+        {
             continue;
         }
         if objects::read_document(&local, commit)? != request.bytes {
@@ -1347,5 +1366,52 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    /// QC2-05 tombstone repeat: an empty body is a valid document state, so repeating a tombstone
+    /// stage must answer the same candidate across a clock boundary rather than mint a second one.
+    ///
+    /// The tombstone's empty tree spells no path, so the repeat lookup must not require one; the
+    /// bytes comparison alone distinguishes a tombstone from a live document.
+    #[tokio::test]
+    async fn repeating_a_tombstone_stage_is_idempotent() {
+        let (_dir, store) = store().await;
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let document = entry("stone-repeat");
+        let live = store
+            .stage(StageRequest {
+                document: &document,
+                path: "docs/a.md",
+                bytes: b"# Live\n",
+                expected_base: None,
+                attempt: &attempt,
+            })
+            .await
+            .expect("live");
+        store.publish(&attempt, &live).await.expect("publish");
+
+        let tombstone = || StageRequest {
+            document: &document,
+            path: "docs/a.md",
+            bytes: b"",
+            expected_base: Some(1),
+            attempt: &attempt,
+        };
+        let first = store
+            .stage(tombstone())
+            .await
+            .expect("first tombstone stage");
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let second = store
+            .stage(tombstone())
+            .await
+            .expect("the repeat is idempotent");
+
+        assert_eq!(
+            first.commit, second.commit,
+            "a tombstone repeat must answer the tombstone already staged"
+        );
+        assert_eq!(first.staging, second.staging);
+        assert_eq!(first.version, 2);
     }
 }

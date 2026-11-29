@@ -932,19 +932,21 @@ pub(super) async fn heading_scanner_parity_group(
             vec!["B"],
             vec![],
         ),
-        // A fenced block hides its headings; the closing fence carries trailing whitespace.
+        // A closing fence with trailing whitespace closes: `## After` follows the closer, so a
+        // scanner that rejected the whitespace would swallow it and report no addition at all.
         (
-            b"# A\n\n```\n# hidden\n```   \n",
-            b"# A\n\n~~~\n# also hidden\n~~~\n\n## B\n",
-            vec!["B"],
-            vec![],
+            b"# A\n\n```\n# hidden\n```   \n\n## After\n",
+            b"~~~\n# hidden\n~~~\n\n## Tilde\n",
+            vec!["Tilde"],
+            vec!["A", "After"],
         ),
-        // A fence longer than its opener closes it; a shorter run inside does not.
+        // A longer run closes a shorter opener, and a *shorter* run inside does not close it: the
+        // heading between them must be swallowed, and the one after the real closer must not.
         (
-            b"# A\n\n````\n```\n# still hidden\n````\n",
-            b"# A\n\n```\n~~~~\n# hidden\n```\n## B\n",
-            vec!["B"],
-            vec![],
+            b"````\n```\n## swallowed\n````\n\n## Survives\n",
+            b"```\n~~~~\n## swallowed\n```\n\n## AlsoSurvives\n",
+            vec!["AlsoSurvives"],
+            vec!["Survives"],
         ),
         // An unclosed fence swallows everything after it — no later heading is a section.
         (

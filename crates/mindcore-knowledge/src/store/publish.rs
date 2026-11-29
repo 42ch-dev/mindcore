@@ -52,7 +52,7 @@ pub async fn publish(
     // non-cooperating writer has, and the only way a test can force a lost
     // create-CAS for a cooperating pair.
     #[cfg(test)]
-    stage::gate::wait(&format!("head-cas:{}", attempt.0));
+    stage::gate::wait(&stage::head_cas_gate_key(repo, &attempt.0));
 
     // The head compare-and-swap is the publication. A create is `MustNotExist`; an
     // advance compares against the exact parent the staged commit recorded, not
@@ -532,7 +532,10 @@ mod tests {
         let first = stage_one(&store, &winner, &document, None, b"# First\n").await;
         let second = stage_one(&store, &loser, &document, None, b"# Second\n").await;
 
-        let handle = crate::store::stage::gate::arm(&format!("head-cas:{}", loser.0));
+        let handle = crate::store::stage::gate::arm(&crate::store::stage::head_cas_gate_key(
+            store.repo(),
+            &loser.0,
+        ));
         let racing = {
             let store = std::sync::Arc::clone(&store);
             let loser = loser.clone();
