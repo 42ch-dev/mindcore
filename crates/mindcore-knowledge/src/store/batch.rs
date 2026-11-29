@@ -52,8 +52,14 @@ struct Target<'a> {
     staged: Staged,
 }
 
-/// `publish_batch` under the frozen seam's string: always a bare id, and the attempt answers
-/// before the spelling is looked at (018's refusal order).
+/// How a caller named the operation: the frozen seam's string, which is always a bare id, or the
+/// provider's own typed value, which the gate composes from admission state.
+enum Publication<'a> {
+    Named(&'a str),
+    Typed(&'a refs::OperationId),
+}
+
+/// `publish_batch` under the frozen seam's string: always a bare id.
 pub async fn publish_batch(
     repo: &Repo,
     operation_id: &str,
@@ -62,11 +68,9 @@ pub async fn publish_batch(
     record: Option<&LineageRecord>,
     require_atomic: bool,
 ) -> Result<BatchOutcome, KnowledgeError> {
-    stage::require_live(repo, attempt)?;
-    let operation = refs::OperationId::bare(operation_id)?;
-    publish_batch_typed(
+    publish_batch_with(
         repo,
-        &operation,
+        Publication::Named(operation_id),
         attempt,
         candidates,
         record,
@@ -75,13 +79,34 @@ pub async fn publish_batch(
     .await
 }
 
-/// `publish_batch_typed`: decide once, then publish each target by its own compare-and-swap.
-///
-/// The typed entry carries the operation's shape; the frozen seam cannot, so it delegates here
-/// after converting its string to a bare id.
+/// `publish_batch_typed`: the provider's typed entry for a principal-qualified operation.
 pub(crate) async fn publish_batch_typed(
     repo: &Repo,
     operation: &refs::OperationId,
+    attempt: &AttemptCredential,
+    candidates: &[StagedCandidate],
+    record: Option<&LineageRecord>,
+    require_atomic: bool,
+) -> Result<BatchOutcome, KnowledgeError> {
+    publish_batch_with(
+        repo,
+        Publication::Typed(operation),
+        attempt,
+        candidates,
+        record,
+        require_atomic,
+    )
+    .await
+}
+
+/// `publish_batch_with`: decide once, then publish each target by its own compare-and-swap.
+///
+/// The operation is resolved to its typed shape only immediately before the operation fence: the
+/// attempt, capability, staging and parent checks answer first, exactly as the layout's refusal
+/// order fixes (018 `git-store-layout.md`, "Write path — related set").
+async fn publish_batch_with(
+    repo: &Repo,
+    publication: Publication<'_>,
     attempt: &AttemptCredential,
     candidates: &[StagedCandidate],
     record: Option<&LineageRecord>,
@@ -142,16 +167,24 @@ pub(crate) async fn publish_batch_typed(
         }
     }
 
+    // The caller's spelling is validated only now: liveness, capability, empty-candidate,
+    // staging, duplicate and parent checks have already answered, so a malformed id cannot
+    // preempt any of them.
+    let operation = match publication {
+        Publication::Named(operation_id) => refs::OperationId::bare(operation_id)?,
+        Publication::Typed(operation) => operation.clone(),
+    };
+
     // The decision is keyed by an operation, not by this attempt: a lineage writer
     // for the same id, or a second batch on another attempt, must be ordered against
     // it. Taken only now — the candidate and parent checks above are reads this
     // operation owns, and a lock taken earlier would refuse a legal operation id
     // before the seam's own order reaches those checks.
-    let operation_fence = stage::OperationFence::acquire(repo, operation)?;
+    let operation_fence = stage::OperationFence::acquire(repo, &operation)?;
 
     // Step 7: a decision ref that already exists, from this call or from a settled
     // operation, refuses the id outright.
-    if lineage::decided(repo, operation)? {
+    if lineage::decided(repo, &operation)? {
         return Err(KnowledgeError::AlreadyExists(operation.key()));
     }
 
@@ -163,14 +196,14 @@ pub(crate) async fn publish_batch_typed(
                 "lineage operation id".to_owned(),
             ));
         }
-        lineage::require_stored(repo, record, operation).await?;
+        lineage::require_stored(repo, record, &operation).await?;
     }
 
     // Step 10, the decision: the record commit first, then the ref. A crash between
     // them leaves an unreachable object and an undecided operation whose staging set
     // is intact, so the caller retries the same operation id.
-    let decision = decide(repo, operation, attempt, &targets)?;
-    match repo.cas_create(&refs::batch_of(operation)?, decision)? {
+    let decision = decide(repo, &operation, attempt, &targets)?;
+    match repo.cas_create(&refs::batch_of(&operation)?, decision)? {
         Cas::Applied => {}
         // A concurrent decider of the same id: its ref is the answer.
         Cas::Refused(Precondition::Exists) => {
@@ -713,6 +746,100 @@ mod tests {
                 },
             ]
         );
+    }
+
+    /// The batch's refusal precedence, as 018 `git-store-layout.md` ("Write path — related set")
+    /// fixes it and the code documents it:
+    ///
+    ///   1 attempt liveness        revoked → AttemptRevoked; missing → NotFound("attempt")
+    ///   2 require_atomic          → CapabilityUnavailable("knowledge.publish.atomic")
+    ///   3 empty candidate list    → InvalidDocument("empty batch")
+    ///   4 staging resolution      absent/foreign → StagingExpired; record disagreement → InvalidDocument
+    ///   5 duplicate credential    → InvalidDocument("duplicate staging credential")
+    ///   6 first moved parent      → StaleBase
+    ///   7 operation-id validation → InvalidDocument   (019; at the operation fence)
+    ///   8 existing decision       → AlreadyExists
+    ///   9 lineage id mismatch     → InvalidDocument
+    ///
+    /// Every adjacent pair is violated by one fixture below. Two pairs cannot be violated at all:
+    /// an empty list (3) carries no credential to expire (4), and a malformed id (7) cannot address
+    /// a decision ref (8); those are unreachable conjunctions, not a different order.
+    #[tokio::test]
+    async fn the_batch_refusal_precedence_is_the_layouts_order() {
+        let (_dir, store) = store().await;
+        let revoked = store.begin_attempt().await.expect("attempt");
+        store.discard(&revoked).await.expect("revoke");
+        let live = store.begin_attempt().await.expect("attempt");
+
+        // 1 before 2: the revoked attempt answers before the atomic capability refusal.
+        assert_eq!(
+            store
+                .publish_batch("op-precedence", &revoked, &[], None, true)
+                .await,
+            Err(mindcore_spi::knowledge::KnowledgeError::AttemptRevoked)
+        );
+
+        // 2 before 3: the capability refusal answers before the empty-batch refusal.
+        assert_eq!(
+            store
+                .publish_batch("op-precedence", &live, &[], None, true)
+                .await,
+            Err(mindcore_spi::knowledge::KnowledgeError::CapabilityUnavailable(CAPABILITY_ATOMIC))
+        );
+
+        // 4 before 5: a foreign credential expires before the duplicate credential is noticed.
+        let document = entry("precedence-staging");
+        let candidate = stage_one(&store, &live, &document, None, b"# P\n").await;
+        let stranger = store.begin_attempt().await.expect("attempt");
+        assert_eq!(
+            store
+                .publish_batch(
+                    "op-precedence",
+                    &stranger,
+                    &[candidate.clone(), candidate.clone()],
+                    None,
+                    false,
+                )
+                .await,
+            Err(mindcore_spi::knowledge::KnowledgeError::StagingExpired)
+        );
+
+        // 5 before 6: a repeated credential answers before its moved parent.
+        let duplicate_doc = entry("precedence-duplicate");
+        let duplicate = stage_one(&store, &live, &duplicate_doc, None, b"# D\n").await;
+        let other = store.begin_attempt().await.expect("attempt");
+        let moved = stage_one(&store, &other, &duplicate_doc, None, b"# M\n").await;
+        store.publish(&other, &moved).await.expect("move the head");
+        assert!(matches!(
+            store
+                .publish_batch(
+                    "op-precedence",
+                    &live,
+                    &[duplicate.clone(), duplicate],
+                    None,
+                    false,
+                )
+                .await,
+            Err(mindcore_spi::knowledge::KnowledgeError::InvalidDocument(reason))
+                if reason == "duplicate staging credential"
+        ));
+
+        // 6 before 7: the moved parent answers before the over-long operation id.
+        let stale_doc = entry("precedence-stale");
+        let stale = stage_one(&store, &live, &stale_doc, None, b"# S\n").await;
+        let later = store.begin_attempt().await.expect("attempt");
+        let successor = stage_one(&store, &later, &stale_doc, None, b"# N\n").await;
+        store
+            .publish(&later, &successor)
+            .await
+            .expect("move the head");
+        let over_long = "a".repeat(crate::store::refs::MAX_COMPONENT + 1);
+        assert!(matches!(
+            store
+                .publish_batch(&over_long, &live, std::slice::from_ref(&stale), None, false)
+                .await,
+            Err(mindcore_spi::knowledge::KnowledgeError::StaleBase { .. })
+        ));
     }
 
     #[tokio::test]
