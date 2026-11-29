@@ -560,14 +560,6 @@ pub async fn stage(
         return Ok(existing);
     }
 
-    // Cross-second idempotency: the commit carries a clock, so the same request composes a
-    // different OID a second later. Look for a candidate this attempt already staged from exactly
-    // this content before composing another; the attempt's staging set is small, and its refs are
-    // already the store's own record of what it has staged.
-    if let Some(existing) = find_repeat(repo, &request, parent)? {
-        return Ok(existing);
-    }
-
     let commit = objects::write_document(
         &repo.local(),
         request.document,
@@ -614,9 +606,8 @@ fn find_repeat(
 ) -> Result<Option<StagedCandidate>, KnowledgeError> {
     let local = repo.local();
     for (_, commit) in repo.list_refs(&staging_prefix(&request.attempt.0)?)? {
-        let Ok(trailers) = objects::read_trailers(&local, commit) else {
-            continue;
-        };
+        let trailers = objects::read_trailers(&local, commit)?;
+
         let address = objects::address_of(request.document)?;
         if trailers.address.as_ref() != Some(&address) {
             continue;
@@ -1446,6 +1437,41 @@ mod tests {
         );
         assert_eq!(first.staging, second.staging);
         assert_eq!(first.version, 2);
+    }
+
+    /// A staging ref whose object cannot be decoded is a corrupt store, not "not a repeat": the
+    /// repeat lookup must propagate the fault instead of skipping the candidate and staging a
+    /// second credential for identical content.
+    #[tokio::test]
+    async fn an_undecodable_staging_object_fails_the_repeat_scan() {
+        let (_dir, store) = store().await;
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let repo = store.repo();
+        let blob = repo
+            .local()
+            .write_blob(b"not a commit")
+            .expect("blob")
+            .detach();
+        let staging_ref = refs::staging(&attempt.0, blob).expect("ref");
+        assert!(matches!(
+            repo.cas_create(&staging_ref, blob).expect("create"),
+            crate::store::Cas::Applied
+        ));
+
+        let result = store
+            .stage(StageRequest {
+                document: &entry("corrupt"),
+                path: "docs/a.md",
+                bytes: b"# C\n",
+                expected_base: None,
+                attempt: &attempt,
+            })
+            .await;
+
+        assert!(
+            matches!(result, Err(KnowledgeError::ProviderFailed(_))),
+            "a corrupt staging object must surface, not be skipped: {result:?}"
+        );
     }
 
     /// QC1-05: gate keys join their fields with NUL, so two distinct identities cannot render one

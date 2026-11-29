@@ -418,11 +418,17 @@ impl GitDocumentStore {
         Ok(store)
     }
 
-    /// Create the bare repository at `path`, or adopt the one already there.
+    /// Create the bare repository at `path`, or adopt the one already there, and run recovery.
+    ///
+    /// Adoption does not imply cleanliness: a store a previous process interrupted carries the
+    /// same pending decisions and leftover refs as one `open` observes, so `init` replays them
+    /// the same way (idempotent, see [`GitDocumentStore::open`]).
     pub fn init(path: impl AsRef<Path>) -> Result<Self, KnowledgeError> {
-        Ok(Self {
+        let store = Self {
             repo: Arc::new(Repo::init(path)?),
-        })
+        };
+        recovery::recover(store.repo())?;
+        Ok(store)
     }
 
     /// Open without replay, for a test or diagnostic that must observe the on-disk state
