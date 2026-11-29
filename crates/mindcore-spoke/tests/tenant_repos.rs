@@ -187,8 +187,8 @@ async fn an_opened_repository_registers_its_identity_for_other_tenants() {
                 reject.message
             );
         }
-        SpokeResult::Ok(()) => panic!("an opened repository's identity must be held by its tenant"),
-    }
+        SpokeResult::Ok(_) => panic!("an opened repository's identity must be held by its tenant"),
+    };
 }
 
 #[cfg(unix)]
@@ -203,7 +203,9 @@ async fn a_repository_identity_held_elsewhere_refuses_the_store_open() {
     // a filesystem that can link a directory.
     let acme = db(&authorities, "acme").await;
     std::fs::create_dir_all(&acme.repo_path).expect("the repository directory");
-    expect_ok(
+    // The guard holds the claim: dropping it would release the identity before the open consults
+    // the registry.
+    let _held = expect_ok(
         authorities.claim_leaf("initech", &acme.repo_path),
         "hold it elsewhere",
     );

@@ -1966,12 +1966,14 @@ fn the_identity_registry_refuses_one_identity_under_two_tenants() {
 
     let acme = tenants.join("acme").join("knowledge.git");
     std::fs::create_dir_all(&acme).expect("a first repository");
-    authorities
+    let acme_claim = authorities
         .claim_leaf("acme", &acme)
         .expect_ok("the first claim is admitted");
+    // Re-claiming one's own leaf answers a guard that owns nothing, so the live claim survives it.
     authorities
         .claim_leaf("acme", &acme)
-        .expect_ok("re-claiming one's own leaf is idempotent");
+        .expect_ok("re-claiming one's own leaf is idempotent")
+        .commit();
 
     // A directory cannot be hard-linked on every filesystem, so the second tenant names the same
     // node through the same path: the registry keys on the identity it reads, not on the tenant or
@@ -1988,7 +1990,7 @@ fn the_identity_registry_refuses_one_identity_under_two_tenants() {
                 reject.message
             );
         }
-        SpokeResult::Ok(()) => panic!("one storage identity must not serve two tenants"),
+        SpokeResult::Ok(_) => panic!("one storage identity must not serve two tenants"),
     }
 
     // The very same claim stays available to the tenant that made it.
@@ -2006,9 +2008,21 @@ fn the_identity_registry_refuses_one_identity_under_two_tenants() {
             .expect("the third exists"),
         "the fixture's third leaf is a distinct node"
     );
-    authorities
+    let third_claim = authorities
         .claim_leaf("third", &own)
         .expect_ok("a distinct identity is admitted");
+
+    // Dropping the guard releases the identity: the registry holds it only while an open does.
+    drop(acme_claim);
+    let rebound = authorities
+        .claim_leaf("third", &acme)
+        .expect_ok("a released identity is claimable by another tenant");
+    drop(rebound);
+    drop(third_claim);
+    authorities
+        .claim_leaf("acme", &acme)
+        .expect_ok("the identity is free again")
+        .commit();
 }
 
 /// The claim count of one authority database, read through its pool.

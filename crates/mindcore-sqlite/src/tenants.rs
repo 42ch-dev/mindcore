@@ -18,9 +18,10 @@
 //! A canonical path is not the whole boundary, because a hard link keeps its path and still names
 //! one file. Each opened leaf is therefore also claimed by its storage identity — `(device, inode)`
 //! — in [`TenantAuthorities`], which refuses a leaf whose identity the process already holds under
-//! a different tenant. The claim is taken once the leaf exists and before the first statement runs
-//! on its pool or its repository handle is retained, so no two tenants can reach one database or
-//! one repository through a link of any kind.
+//! a different tenant. The leaf is created (file or directory), claimed, and only then initialized,
+//! so the claim precedes the first statement on its pool and the first read of its repository; and
+//! it is released if the open fails, so a freed inode never refuses the tenant that receives it
+//! next. No two tenants can reach one database or one repository through a link of any kind.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -53,9 +54,8 @@ pub struct StorageIdentity {
 
 /// The identity of `path`, read without following a link.
 ///
-/// An absent leaf answers `None`: the open that follows creates it, and the caller takes the
-/// identity again once it exists ([`TenantAuthorities::claim_leaf`] is called after the file is
-/// created, never before).
+/// An absent leaf answers `None`; the open creates it and claims what it created, because a leaf
+/// has no identity to claim until it exists.
 #[cfg(unix)]
 pub fn storage_identity(path: &Path) -> std::io::Result<Option<StorageIdentity>> {
     match std::fs::symlink_metadata(path) {
@@ -175,19 +175,30 @@ impl TenantAuthorities {
 
     /// Claim one opened leaf for `tenant` by its storage identity, in the process-wide registry.
     ///
-    /// The leaf must exist: call this once the open created it and before the first statement runs
-    /// on its pool or its handle is retained. An identity already held under another tenant is
-    /// refused — that is a hard link, which keeps its own path and canonical form and would
-    /// otherwise hand two tenants one database or one repository. Claiming the same leaf again
-    /// under the same tenant is the idempotent re-open.
+    /// The leaf must exist: call this before the first statement runs on its pool or its handle is
+    /// retained. An identity already held under another tenant is refused — that is a hard link,
+    /// which keeps its own path and canonical form and would otherwise hand two tenants one
+    /// database or one repository. Claiming the same leaf again under the same tenant is the
+    /// idempotent re-open.
+    ///
+    /// The answer holds the claim only while it lives: [`LeafClaim::commit`] makes it permanent
+    /// once the handle it guards exists, and dropping it uncommitted releases it. The open of a
+    /// leaf fails after the claim in several ways (the pool's first statement, the migration, the
+    /// repository init), and an identity left behind by a failed open would refuse a later tenant
+    /// whose leaf received the freed inode on the same device.
     ///
     /// The refusal is the same `INTERNAL_ERROR` a leaf outside its directory gets: no wire member
     /// selects a tenant's storage, so reaching this is a deployment fault, and the message names
     /// both tenants and both paths.
-    pub fn claim_leaf(&self, tenant: &str, leaf: &Path) -> SpokeResult<()> {
+    pub fn claim_leaf(&self, tenant: &str, leaf: &Path) -> SpokeResult<LeafClaim<'_>> {
         let identity = match storage_identity(leaf) {
             Ok(Some(identity)) => identity,
-            Ok(None) => return SpokeResult::Ok(()),
+            Ok(None) => {
+                return SpokeResult::Ok(LeafClaim {
+                    authorities: self,
+                    fresh: None,
+                })
+            }
             Err(error) => return unopenable(leaf, &error.to_string()),
         };
         let mut held = match self.identities.lock() {
@@ -202,10 +213,16 @@ impl TenantAuthorities {
                     first.display()
                 ),
             ),
-            Some(_) => SpokeResult::Ok(()),
+            Some(_) => SpokeResult::Ok(LeafClaim {
+                authorities: self,
+                fresh: None,
+            }),
             None => {
                 held.insert(identity, (tenant.to_string(), leaf.to_path_buf()));
-                SpokeResult::Ok(())
+                SpokeResult::Ok(LeafClaim {
+                    authorities: self,
+                    fresh: Some(identity),
+                })
             }
         }
     }
@@ -247,11 +264,95 @@ impl TenantAuthorities {
     }
 }
 
+/// What an in-crate test may observe about the open ordering: the registry is private, so the
+/// open records, per leaf, whether the leaf was already claimed when the pool started.
+#[cfg(test)]
+pub(crate) mod probe {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    static STARTED: Mutex<Option<BTreeMap<PathBuf, bool>>> = Mutex::new(None);
+
+    fn with<T>(observe: impl FnOnce(&mut BTreeMap<PathBuf, bool>) -> T) -> T {
+        let mut started = match STARTED.lock() {
+            Ok(started) => started,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        observe(started.get_or_insert_with(BTreeMap::new))
+    }
+
+    pub(crate) fn record(leaf: &Path, claimed: bool) {
+        with(|started| {
+            started.insert(leaf.to_path_buf(), claimed);
+        });
+    }
+
+    /// Whether the pool started on `leaf`, and whether the leaf was already claimed when it did.
+    pub(crate) fn observed(leaf: &Path) -> Option<bool> {
+        with(|started| started.get(leaf).copied())
+    }
+}
+
+/// Record, at the instant the pool starts, whether the leaf is already in the registry.
+#[cfg(test)]
+fn note_claim_at_connect(authorities: &TenantAuthorities, tenant: &str, leaf: &Path) {
+    let identity = match storage_identity(leaf) {
+        Ok(Some(identity)) => identity,
+        _ => return probe::record(leaf, false),
+    };
+    let claimed = match authorities.identities.lock() {
+        Ok(held) => matches!(held.get(&identity), Some((holder, _)) if holder == tenant),
+        Err(poisoned) => matches!(
+            poisoned.into_inner().get(&identity),
+            Some((holder, _)) if holder == tenant
+        ),
+    };
+    probe::record(leaf, claimed);
+}
+
+/// A storage identity claimed for a tenant, held only until the handle it guards exists.
+///
+/// [`TenantAuthorities::claim_leaf`] answers this: the identity is in the registry from the claim
+/// until the answer is dropped or committed. The open sequence takes it before the pool's first
+/// statement or the repository's first read, and commits it once the handle is cached; every
+/// failure in between drops it, so a failed open cannot keep an identity that a later tenant's
+/// leaf may receive from the freed inode on the same device.
+///
+/// An identity that was already held by this tenant — the idempotent re-open — is not the guard's
+/// to release, so dropping it leaves that live claim alone.
+pub struct LeafClaim<'a> {
+    authorities: &'a TenantAuthorities,
+    fresh: Option<StorageIdentity>,
+}
+
+impl LeafClaim<'_> {
+    /// Keep the claim for the process's life: the handle it guards is now cached.
+    pub fn commit(mut self) {
+        self.fresh = None;
+    }
+}
+
+impl Drop for LeafClaim<'_> {
+    fn drop(&mut self) {
+        let Some(identity) = self.fresh else {
+            return;
+        };
+        let mut held = match self.authorities.identities.lock() {
+            Ok(held) => held,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        held.remove(&identity);
+    }
+}
+
 /// Open and migrate one tenant directory's authority database.
 ///
-/// The database leaf is claimed by its storage identity **after** the open created the file and
-/// **before** the migration's first statement runs, so a hard link into another tenant's
-/// `authority.sqlite3` is refused without that database ever being written through this handle.
+/// The file is created, then claimed, then opened: `connect_with` sets `journal_mode=Wal`, which
+/// writes to the file, so the claim precedes the pool's first statement — a hard link into another
+/// tenant's `authority.sqlite3` is refused without that database ever being written through this
+/// handle, and a fresh file is never initialized under an identity nobody holds. The claim is
+/// committed only once the pool and its migration exist, and dropped otherwise.
 async fn open_tenant(
     tenant: &str,
     directory: &Path,
@@ -265,11 +366,25 @@ async fn open_tenant(
         SpokeResult::Ok(path) => path,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
-    // A leaf that already exists is claimed before the pool opens it: `connect_with` sets
-    // `journal_mode=Wal`, which writes to the file, so the identity has to be taken first.
-    if let SpokeResult::Reject(reject) = authorities.claim_leaf(tenant, &path) {
-        return SpokeResult::Reject(reject);
+    // The file is created here, before the claim: `connect_with` sets `journal_mode=Wal`, which
+    // writes to the file, so a fresh leaf would otherwise be claimed only after SQLite's first
+    // statement had already run on it.
+    if let Err(error) = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+    {
+        return unopenable(&path, &error.to_string());
     }
+    // The claim drops — and so releases the identity — on every path that fails before the handle
+    // is cached, so a failed open never keeps a claim that could refuse a later tenant.
+    let claim = match authorities.claim_leaf(tenant, &path) {
+        SpokeResult::Ok(claim) => claim,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    #[cfg(test)]
+    note_claim_at_connect(authorities, tenant, &path);
     let pool = match SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(authority_options(&path))
@@ -278,15 +393,11 @@ async fn open_tenant(
         Ok(pool) => pool,
         Err(error) => return unopenable(&path, &error.to_string()),
     };
-    // The open created a leaf that was absent: claim it now, before the migration writes.
-    if let SpokeResult::Reject(reject) = authorities.claim_leaf(tenant, &path) {
-        pool.close().await;
-        return SpokeResult::Reject(reject);
-    }
     if let Err(error) = MIGRATOR.run(&pool).await {
         pool.close().await;
         return unopenable(&path, &error.to_string());
     }
+    claim.commit();
     // `crate::entry::activate` is the seed transaction; starting it here rather than at
     // `for_tenant`'s return keeps this module to the open policy and leaves the call site to the
     // activation task, which owns the marker's gate.
@@ -359,4 +470,68 @@ fn invalid_tenant<T>(tenant: &str) -> SpokeResult<T> {
         format!("{tenant:?} is not a tenant id: `^[a-z0-9][a-z0-9_-]{{0,62}}$`"),
         None,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `connect_with` sets `journal_mode=Wal`, which writes to the file, so a fresh leaf has to
+    /// exist and be claimed before the pool starts: the probe records the registry's state at the
+    /// instant it does.
+    #[tokio::test]
+    async fn a_fresh_leaf_is_created_and_claimed_before_the_pool_starts() {
+        let temp = tempfile::TempDir::new().expect("temporary root");
+        let authorities = match TenantAuthorities::open(temp.path().join("root")).await {
+            SpokeResult::Ok(authorities) => authorities,
+            SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
+        };
+        let db = match authorities.for_tenant("acme").await {
+            SpokeResult::Ok(db) => db,
+            SpokeResult::Reject(reject) => panic!("fresh tenant: {reject:?}"),
+        };
+
+        let database = db.directory.join("authority.sqlite3");
+        assert!(database.is_file(), "the open created the leaf");
+        assert_eq!(
+            probe::observed(&database),
+            Some(true),
+            "the fresh leaf is created and claimed before the pool's first statement"
+        );
+    }
+
+    /// The identity is released by every failure after the claim, so a later tenant that receives
+    /// the same leaf is not refused by a claim no handle holds.
+    #[tokio::test]
+    async fn a_failed_open_releases_the_identity_it_claimed() {
+        let temp = tempfile::TempDir::new().expect("temporary root");
+        let root = temp.path().join("root");
+        let authorities = match TenantAuthorities::open(root.clone()).await {
+            SpokeResult::Ok(authorities) => authorities,
+            SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
+        };
+        let broken = root.join(TENANTS).join("broken");
+        std::fs::create_dir_all(&broken).expect("the broken tenant's directory");
+        let database = broken.join("authority.sqlite3");
+        std::fs::write(&database, b"a leaf SQLite cannot open").expect("a leaf the pool refuses");
+
+        match authorities.for_tenant("broken").await {
+            SpokeResult::Reject(reject) => assert_eq!(reject.code, SpokeRejectCode::InternalError),
+            SpokeResult::Ok(_) => panic!("a leaf that is not a database cannot open"),
+        }
+        // The failed open kept no claim: the identity answers another tenant, and an unrelated
+        // tenant still opens.
+        match authorities.claim_leaf("other", &database) {
+            SpokeResult::Ok(claim) => claim.commit(),
+            SpokeResult::Reject(reject) => {
+                panic!("the failed open left a claim behind: {reject:?}")
+            }
+        }
+        match authorities.for_tenant("good").await {
+            SpokeResult::Ok(_) => {}
+            SpokeResult::Reject(reject) => {
+                panic!("an unrelated tenant after the failure: {reject:?}")
+            }
+        }
+    }
 }

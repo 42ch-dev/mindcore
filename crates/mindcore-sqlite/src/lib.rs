@@ -11,7 +11,8 @@ pub mod tenants;
 pub mod vectors;
 
 pub use tenants::{
-    is_tenant_token, storage_identity, storage_leaf, StorageIdentity, TenantAuthorities, TenantDb,
+    is_tenant_token, storage_identity, storage_leaf, LeafClaim, StorageIdentity, TenantAuthorities,
+    TenantDb,
 };
 
 pub use knowledge::{

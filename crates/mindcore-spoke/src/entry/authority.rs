@@ -16,6 +16,50 @@ use mindcore_sqlite::{storage_leaf, TenantAuthorities};
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
 use tokio::sync::Mutex;
 
+/// What an in-crate test may observe about the repository open ordering: whether the directory's
+/// identity was already claimed at the instant `init` ran, per leaf.
+#[cfg(test)]
+pub(crate) mod probe {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    static INIT: Mutex<Option<BTreeMap<PathBuf, bool>>> = Mutex::new(None);
+
+    fn with<T>(observe: impl FnOnce(&mut BTreeMap<PathBuf, bool>) -> T) -> T {
+        let mut init = match INIT.lock() {
+            Ok(init) => init,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        observe(init.get_or_insert_with(BTreeMap::new))
+    }
+
+    pub(crate) fn record(leaf: &Path, claimed: bool) {
+        with(|init| {
+            init.insert(leaf.to_path_buf(), claimed);
+        });
+    }
+
+    /// Whether `init` ran on `leaf`, and whether the leaf was already claimed when it did.
+    pub(crate) fn observed(leaf: &Path) -> Option<bool> {
+        with(|init| init.get(leaf).copied())
+    }
+}
+
+/// Record, at the instant `init` runs, whether the repository is already in the registry.
+///
+/// The probe is a claim under a tenant no fixture configures: the registry refuses it exactly when
+/// another tenant already holds the identity, and a claim it does make is released when the answer
+/// is dropped, so the probe leaves the registry as it found it.
+#[cfg(test)]
+fn note_claim_at_init(authorities: &TenantAuthorities, leaf: &std::path::Path) {
+    let claimed = matches!(
+        authorities.claim_leaf("probe", leaf),
+        SpokeResult::Reject(_)
+    );
+    probe::record(leaf, claimed);
+}
+
 /// The document stores behind one tenant authority set, one per tenant.
 pub struct TenantRepos {
     authorities: Arc<TenantAuthorities>,
@@ -45,21 +89,29 @@ impl TenantRepos {
         };
         let store = match storage_leaf(&db.directory, "knowledge.git") {
             SpokeResult::Ok(path) => {
-                // A repository that already exists is claimed before its open: `init` runs recovery,
-                // which moves refs, so a hard link into another tenant's repository must be refused
-                // before the first read rather than after it.
-                if let SpokeResult::Reject(reject) = self.authorities.claim_leaf(tenant, &path) {
-                    return SpokeResult::Reject(reject);
+                // The directory is created here and the identity taken before `init` runs recovery,
+                // which moves refs: a repository that already exists is refused before the first
+                // read, and a fresh one is registered before its initialization writes anything.
+                if let Err(error) = std::fs::create_dir_all(&path) {
+                    return spoke_reject(
+                        SpokeRejectCode::InternalError,
+                        format!(
+                            "the document store for tenant {tenant} could not be opened: {error}"
+                        ),
+                        None,
+                    );
                 }
+                let claim = match self.authorities.claim_leaf(tenant, &path) {
+                    SpokeResult::Ok(claim) => claim,
+                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                };
+                // The claim is released on the failure path below: an identity left behind by a
+                // failed open would refuse a later tenant whose leaf received the freed inode.
+                #[cfg(test)]
+                note_claim_at_init(&self.authorities, &path);
                 match GitDocumentStore::init(&path) {
                     Ok(store) => {
-                        // The init created a directory that was absent: register its identity so a
-                        // later tenant that hard-links it is refused by the same registry.
-                        if let SpokeResult::Reject(reject) =
-                            self.authorities.claim_leaf(tenant, &path)
-                        {
-                            return SpokeResult::Reject(reject);
-                        }
+                        claim.commit();
                         Arc::new(store)
                     }
                     Err(error) => {
@@ -91,5 +143,80 @@ impl TenantRepos {
             }
         }
         SpokeResult::Ok(tenants)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `init` runs recovery, which moves refs, so a fresh repository directory has to exist and be
+    /// claimed before it runs: the probe records the registry's state at the instant it does.
+    #[tokio::test]
+    async fn a_fresh_repository_is_claimed_before_it_initializes() {
+        let temp = tempfile::TempDir::new().expect("temporary root");
+        let authorities = Arc::new(
+            match TenantAuthorities::open(temp.path().join("root")).await {
+                SpokeResult::Ok(authorities) => authorities,
+                SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
+            },
+        );
+        let repos = TenantRepos::new(Arc::clone(&authorities));
+        let acme = match authorities.for_tenant("acme").await {
+            SpokeResult::Ok(db) => db,
+            SpokeResult::Reject(reject) => panic!("acme: {reject:?}"),
+        };
+
+        match repos.for_tenant("acme").await {
+            SpokeResult::Ok(_) => {}
+            SpokeResult::Reject(reject) => panic!("fresh tenant: {reject:?}"),
+        }
+
+        assert!(
+            acme.repo_path.join("HEAD").is_file(),
+            "the open initialized the repository"
+        );
+        assert_eq!(
+            probe::observed(&acme.repo_path),
+            Some(true),
+            "the fresh repository is claimed before `init` runs"
+        );
+    }
+
+    /// A repository whose `init` refuses releases the identity the claim took.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_init_releases_the_identity_it_claimed() {
+        let temp = tempfile::TempDir::new().expect("temporary root");
+        let authorities = Arc::new(
+            match TenantAuthorities::open(temp.path().join("root")).await {
+                SpokeResult::Ok(authorities) => authorities,
+                SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
+            },
+        );
+        let repos = TenantRepos::new(Arc::clone(&authorities));
+        // A store path holding a working tree's `.git` is refused by `init`, after the claim.
+        let acme = match authorities.for_tenant("acme").await {
+            SpokeResult::Ok(db) => db,
+            SpokeResult::Reject(reject) => panic!("acme: {reject:?}"),
+        };
+        std::fs::create_dir_all(acme.repo_path.join(".git")).expect("a working tree's repository");
+
+        match repos.for_tenant("acme").await {
+            SpokeResult::Reject(reject) => assert_eq!(reject.code, SpokeRejectCode::InternalError),
+            SpokeResult::Ok(_) => panic!("a path holding a working tree is not a store"),
+        }
+        match authorities.claim_leaf("initech", &acme.repo_path) {
+            SpokeResult::Ok(claim) => claim.commit(),
+            SpokeResult::Reject(reject) => {
+                panic!("the failed init left a claim behind: {reject:?}")
+            }
+        }
+        match repos.for_tenant("globex").await {
+            SpokeResult::Ok(_) => {}
+            SpokeResult::Reject(reject) => {
+                panic!("an unrelated tenant after the failure: {reject:?}")
+            }
+        }
     }
 }
