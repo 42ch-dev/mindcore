@@ -30,14 +30,28 @@
 //! do neither, which is what keeps a compilation a function of submitted bytes
 //! alone.
 
-pub mod batch;
-pub mod history;
-pub mod lineage;
-pub mod objects;
-pub mod publish;
-pub mod recovery;
-pub mod refs;
-pub mod stage;
+// The implementation modules are private: consumers need `GitDocumentStore` and its documented
+// inherent methods, not writable `Repo` handles, ref edits or object helpers that would let a
+// caller bypass the store's fences and state transitions (QC1-03). The crate's own tests and the
+// contract fixture reach the provider only through this surface.
+mod batch;
+mod history;
+mod lineage;
+mod objects;
+mod publish;
+mod recovery;
+mod refs;
+mod stage;
+
+/// The object-read tally the cost proof uses.
+///
+/// Public because the measurement lives in an integration test binary, which links this crate as
+/// an ordinary dependency, so `cfg(test)` cannot hide it from the test that needs it. Nothing in a
+/// running store reads it; see `objects::reads` for what the three counters do and do not observe
+/// (QC3-06).
+pub use objects::reads;
+
+pub use recovery::SettledRecord;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -395,14 +409,22 @@ impl GitDocumentStore {
     ///
     /// [`GitDocumentStore::open`] runs recovery; this is the constructor that does not.
     /// A production caller wants `open`.
-    pub fn open_raw(path: impl AsRef<Path>) -> Result<Self, KnowledgeError> {
+    ///
+    /// This is the escape hatch, not the interface: it is `pub(crate)` so no consumer can open a
+    /// handle that skips recovery, and the crate's own tests reach it directly. A production
+    /// caller wants [`GitDocumentStore::open`], which recovers (QC1-03).
+    pub(crate) fn open_raw(path: impl AsRef<Path>) -> Result<Self, KnowledgeError> {
         Ok(Self {
             repo: Arc::new(Repo::open(path)?),
         })
     }
 
     /// The repository handle this store owns.
-    pub fn repo(&self) -> &Repo {
+    ///
+    /// `pub(crate)`: the raw handle exposes `cas_*` and object helpers that bypass the store's
+    /// fences and state transitions, so it stays inside the crate. Consumers use the documented
+    /// methods on this type (QC1-03).
+    pub(crate) fn repo(&self) -> &Repo {
         &self.repo
     }
 

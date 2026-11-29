@@ -25,6 +25,19 @@
 //!
 //! `open()` runs [`recover`], which is idempotent and costs one listing per namespace
 //! when nothing is pending.
+//!
+//! # What recovery does not do
+//!
+//! **It does not clear a ref lock left behind by a killed process.** A Git ref edit takes an
+//! on-disk `.lock`; if a process dies while holding one, every attempt to take that ref reports
+//! contention until someone removes the file, and `recover` cannot tell that from a live holder
+//! without guessing. Both `gix` and `git` treat a stale lock as an operator's decision for exactly
+//! this reason: removing one while another process holds it corrupts the ref. The bound is
+//! therefore explicit — **a crashed ref edit needs operator attention**, the failure surfaces as a
+//! bounded `ProviderFailed` (the fence wait and the ref-lock override both expire), and recovery
+//! leaves the decision recoverable so the retry after the lock is cleared completes. The attempt
+//! fence, by contrast, is an OS file lock: it is released by the kernel on process exit and needs
+//! no such attention.
 
 use mindcore_spi::knowledge::{
     BatchCredential, BatchOutcome, DocumentRef, KnowledgeError, PublishOutcome, UnpublishedReason,
@@ -158,7 +171,7 @@ pub fn settle(
 ) -> Result<Option<SettledRecord>, KnowledgeError> {
     // An already-settled operation is terminal: complete the cleanup in the replay order
     // and write nothing.
-    if let Some(record) = read_settled(repo, operation_id)? {
+    if let Some(record) = settled_outcome(repo, operation_id)? {
         let _fence = stage::Fence::acquire(repo, &record.attempt)?;
         complete_settled(repo, &record, batch_commit)?;
         return Ok(Some(record));
@@ -179,7 +192,7 @@ pub fn settle(
 
     let probe = match read_batch(repo, operation_id) {
         Ok(record) => record,
-        Err(KnowledgeError::NotFound(_)) => match read_settled(repo, operation_id)? {
+        Err(KnowledgeError::NotFound(_)) => match settled_outcome(repo, operation_id)? {
             Some(record) => {
                 let _fence = stage::Fence::acquire(repo, &record.attempt)?;
                 complete_settled(repo, &record, batch_commit)?;
@@ -207,7 +220,7 @@ pub fn settle(
     // a concurrent settler may have finished this operation (its settled record is
     // terminal, and `complete_settled` finishes any leftover cleanup), or the decision ref
     // may have gone with nothing settled, which means this pass has nothing to do.
-    if let Some(record) = read_settled(repo, operation_id)? {
+    if let Some(record) = settled_outcome(repo, operation_id)? {
         complete_settled(repo, &record, batch_commit)?;
         return Ok(Some(record));
     }
@@ -248,7 +261,7 @@ pub fn settle(
         }
         outcomes.push(to_settled(
             &target.document(),
-            &target.commit_name(),
+            &target.commit,
             outcome,
             target.version,
         ));
@@ -532,7 +545,7 @@ pub fn recover(repo: &Repo) -> Result<(), KnowledgeError> {
             continue;
         };
         let operation_id = String::from_utf8_lossy(&operation_id).into_owned();
-        let Some(record) = read_settled(repo, &operation_id)? else {
+        let Some(record) = settled_outcome(repo, &operation_id)? else {
             // Undecided or already rolled forward: phase 2 handles the decision.
             continue;
         };
@@ -585,10 +598,6 @@ fn read_batch(repo: &Repo, operation_id: &str) -> Result<BatchRecord, KnowledgeE
     batch::read_record(repo, commit)
 }
 
-fn read_settled(repo: &Repo, operation_id: &str) -> Result<Option<SettledRecord>, KnowledgeError> {
-    settled_outcome(repo, operation_id)
-}
-
 fn write_settled(repo: &Repo, record: &SettledRecord) -> Result<(), KnowledgeError> {
     let bytes = serde_json::to_vec(record).map_err(|error| {
         KnowledgeError::ProviderFailed(format!("serialising settled record: {error}"))
@@ -604,7 +613,7 @@ fn write_settled(repo: &Repo, record: &SettledRecord) -> Result<(), KnowledgeErr
         Cas::Applied => Ok(()),
         // An identical record is the idempotent answer; a different one is corruption
         // of a terminal state, which this store never writes.
-        Cas::Refused(Precondition::Exists) => match read_settled(repo, &record.operation_id)? {
+        Cas::Refused(Precondition::Exists) => match settled_outcome(repo, &record.operation_id)? {
             Some(existing) if existing == *record => Ok(()),
             _ => Err(KnowledgeError::ProviderFailed(format!(
                 "settled record {} already exists with different content",
@@ -667,11 +676,6 @@ impl BatchTarget {
             collection: self.collection.clone(),
             entry_id: self.entry_id.clone(),
         }
-    }
-
-    /// The candidate commit's canonical spelling, as recorded.
-    fn commit_name(&self) -> String {
-        self.commit.clone()
     }
 }
 

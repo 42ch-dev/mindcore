@@ -1,6 +1,6 @@
 //! The head-enumeration cost proof.
 //! This lives in its own test binary on purpose: the read counters in
-//! `mindcore_knowledge::store::objects::reads` are process-global, so a measurement only
+//! `mindcore_knowledge::store::reads` are process-global, so a measurement only
 //! discriminates where nothing else shares them.
 //!
 //! The claim under test is the store's cost contract: enumerating a collection reads one ref
@@ -12,7 +12,7 @@
 //! Both measurements share the counters, so they are one test: a second function in this binary
 //! could run in parallel and reset the tally between `reset` and `tally`.
 
-use mindcore_knowledge::store::objects::reads;
+use mindcore_knowledge::store::reads;
 use mindcore_knowledge::store::GitDocumentStore;
 use mindcore_spi::knowledge::{DocumentRef, DocumentStore, StageRequest};
 

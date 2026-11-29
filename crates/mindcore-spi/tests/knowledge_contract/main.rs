@@ -265,15 +265,32 @@ async fn assert_published(
         );
     }
 
-    // I-000192 residual (1): the *persisted* history entry for each published version must name
-    // the commit that was staged, and its deleted flag must match the candidate's emptiness. A
-    // provider that minted a fresh commit at publication, or that recorded the version without
-    // its commit, fails here — the outcome's `commit` alone cannot prove what the store keeps.
+    // I-000192 residuals (1) and (2): the *persisted* history for each published version must
+    // name the staged commit, carry the deleted flag the candidate implies, and be the whole chain
+    // oldest first. One read per document serves every assertion about it (QC1-07): a provider that
+    // walked the same history twice would learn nothing more, and the outcome's `commit` alone
+    // cannot prove what the store keeps.
+    let mut history: Vec<(&DocumentRef, Vec<ChangeEntry>)> = Vec::new();
+    for (candidate, _) in expected {
+        if !history
+            .iter()
+            .any(|(document, _)| *document == &candidate.document)
+        {
+            let changes = store
+                .changes(&candidate.document)
+                .await
+                .unwrap_or_else(|error| {
+                    panic!("changes of {}: {error}", label(&candidate.document))
+                });
+            history.push((&candidate.document, changes));
+        }
+    }
     for (candidate, bytes) in expected {
-        let changes = store
-            .changes(&candidate.document)
-            .await
-            .unwrap_or_else(|error| panic!("changes of {}: {error}", label(&candidate.document)));
+        let changes = history
+            .iter()
+            .find(|(document, _)| *document == &candidate.document)
+            .map(|(_, changes)| changes)
+            .expect("the document was read above");
         let entry = changes
             .iter()
             .find(|entry| entry.version == candidate.version)
@@ -298,18 +315,6 @@ async fn assert_published(
             label(&candidate.document),
             candidate.version
         );
-    }
-
-    // I-000192 residual (2): the change log is the whole chain, oldest first, one entry per
-    // version with a strictly increasing version number — so a provider that persisted no
-    // commit, or collapsed two versions, is caught even when the final head looks right.
-    let mut seen: Vec<&DocumentRef> = Vec::new();
-    for (candidate, _) in expected {
-        if seen.contains(&&candidate.document) {
-            continue;
-        }
-        seen.push(&candidate.document);
-        let changes = store.changes(&candidate.document).await.expect("changes");
         assert_eq!(
             changes
                 .iter()

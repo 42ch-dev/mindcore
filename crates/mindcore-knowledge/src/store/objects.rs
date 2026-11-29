@@ -95,8 +95,9 @@ pub fn single_entry_tree(
 /// Write one commit with the record identity and timestamp zero, carrying `message`
 /// verbatim over the empty tree.
 ///
-/// This exists so a fixture can store a commit this store would never write — a
-/// malformed or hostile one — without going through [`write_document`]'s shape.
+/// Test-only: it is how a fixture stores a commit this store would never write — a malformed
+/// or hostile one — without going through [`write_document`]'s shape.
+#[cfg(test)]
 pub fn write_record_document(
     repo: &gix::Repository,
     message: &str,

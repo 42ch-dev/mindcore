@@ -34,6 +34,17 @@
 //! edge — `gix` is the store's alone, and the purity boundary above is what keeps
 //! that visible.
 //!
+//! ## Why the store is one module tree with private members
+//!
+//! The store is split by responsibility — encoding and ref names, objects, attempts and staging,
+//! the batch decision, settlement and recovery, history, lineage — and each module owns one
+//! question. Only `GitDocumentStore` and the types the seam names are public: a consumer needs the
+//! provider and its documented inherent methods, not a writable `Repo`, a ref edit or an object
+//! helper, all of which would let it bypass the fences and state transitions the store maintains.
+//! The crate's own tests reach the internals through `cfg(test)` and through `pub(crate)`
+//! constructors such as `open_raw`, so the boundary is real without costing the tests their
+//! access.
+//!
 //! ## Why the `gix` umbrella crate, and why these two features
 //!
 //! The store reads and writes loose objects and refs, and never the network, a
