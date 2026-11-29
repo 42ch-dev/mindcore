@@ -150,7 +150,24 @@ pub fn settle(
     // keyed. That read is only a guess at the owner; the authoritative re-read happens
     // under the fence below, because a concurrent settler may have deleted the decision
     // between the two.
-    let probe = read_batch(repo, operation_id)?;
+    //
+    // It may already be gone: a settler that ran to completion between the caller's read and
+    // this call deletes the decision ref and writes the settled record, so an absent batch
+    // here is a finished operation, not a missing one.
+    let probe = match read_batch(repo, operation_id) {
+        Ok(record) => record,
+        Err(KnowledgeError::NotFound(_)) => match read_settled(repo, operation_id)? {
+            Some(record) => {
+                let _fence = stage::Fence::acquire(repo, &record.attempt)?;
+                complete_settled(repo, &record, batch_commit)?;
+                return Ok(Some(record));
+            }
+            // No decision and no settled record: this operation was never decided under
+            // this id, and there is nothing to settle.
+            None => return Ok(None),
+        },
+        Err(other) => return Err(other),
+    };
 
     // A test can park here — after the owner is known, before the fence — so a concurrent
     // settler can finish the operation in the gap and prove the re-read below is what makes
@@ -317,6 +334,11 @@ fn complete_settled(
     let last_owner = other_decisions(repo, &record.attempt, &record.operation_id)?.is_empty();
 
     sweep_targets(repo, record)?;
+
+    // A test can interrupt the pass here — after the sweep, before the last-owner revoke —
+    // which is the only window where the two orderings differ.
+    #[cfg(test)]
+    stage::gate::wait(&format!("replay-before-revoke:{}", record.operation_id));
 
     if last_owner {
         let name = refs::attempt(&record.attempt)?;
@@ -1685,98 +1707,117 @@ mod tests {
 
     /// Two pending decisions that share a credential: the first settlement leaves it alone.
     ///
-    /// The state is built by writing the second decision's record directly, because the seam
-    /// cannot produce it. Step 6 refuses a decision whose parent has already moved, so the
-    /// same candidate can be decided twice only while its parent is current — and at that
-    /// moment neither decision can have published yet, so settling either aborts on the busy
-    /// target before it writes a settled record. A hand-written record is therefore the only
-    /// way to exercise `commits_of_other_pending`, which exists because a record written by an
-    /// older build or a repaired store could name a shared commit.
+    /// The state is reachable, and this builds it the way production does: the target's head
+    /// ref is locked, so both `publish_batch` calls pass every pre-decision check, register
+    /// their decision ref, and then answer `RefBusy` for the target. Neither publishes, so
+    /// both records name the same staged commit, and the credential must outlive the first
+    /// settlement for the second's roll-forward.
     #[tokio::test]
     async fn a_shared_credential_is_not_swept_by_the_first_settlement() {
-        let (_dir, store) = store().await;
+        let (dir, store) = store().await;
         let attempt = store.begin_attempt().await.expect("attempt");
         let document = entry("shared-credential");
         let candidate = stage_one(&store, &attempt, &document, None, b"# S\n").await;
         let commit: gix::hash::ObjectId = candidate.commit.0.parse().expect("object id");
 
-        // First decision, made legitimately.
-        store
-            .publish_batch(
-                "op-shared-1",
-                &attempt,
-                std::slice::from_ref(&candidate),
-                None,
-                false,
-            )
-            .await
-            .expect("decide");
-        // Second decision, written as a record only: it names the same commit.
-        let peer = objects::record_commit_with_tree(
-            &store.repo().local(),
-            "mindcore batch\n",
-            objects::single_entry_tree(
-                &store.repo().local(),
-                "batch.json",
-                store
-                    .repo()
-                    .local()
-                    .write_blob(
-                        format!(
-                            r#"{{"operation_id":"op-shared-2","attempt":"{}","targets":[{{"collection":"{}","version":1,"entry_id":"{}","commit":"{commit}","expected_parent":null}}]}}"#,
-                            attempt.0, document.collection, document.entry_id
-                        )
-                        .as_bytes(),
-                    )
-                    .expect("blob")
-                    .detach(),
-            )
-            .expect("tree"),
-        )
-        .expect("peer record");
-        store
-            .repo()
-            .cas_create(
-                &crate::store::refs::batch("op-shared-2").expect("ref"),
-                peer,
-            )
-            .expect("restore a peer decision");
+        // An impatient handle, so a held lock refuses at once rather than being waited out.
+        let mut config = std::fs::read_to_string(dir.path().join("config")).expect("config");
+        config.push_str("[core]\n\tfilesRefLockTimeout = 0\n");
+        std::fs::write(dir.path().join("config"), config).expect("config");
+        let impatient = GitDocumentStore::open_raw(dir.path()).expect("handle");
 
-        let batch_commit = store
+        let name = crate::store::refs::document_head(&document).expect("ref");
+        let lock = dir.path().join(format!("{name}.lock"));
+        std::fs::create_dir_all(lock.parent().expect("parent")).expect("dirs");
+        std::fs::write(&lock, b"held").expect("lock");
+
+        // Both decisions register and both lose the head swap to the held lock.
+        for operation in ["op-shared-1", "op-shared-2"] {
+            let outcome = impatient
+                .publish_batch(
+                    operation,
+                    &attempt,
+                    std::slice::from_ref(&candidate),
+                    None,
+                    false,
+                )
+                .await
+                .expect("decide while the head is busy");
+            assert_eq!(
+                outcome.outcomes,
+                vec![PublishOutcome::Unpublished {
+                    document: document.clone(),
+                    reason: UnpublishedReason::RefBusy,
+                }],
+                "the head lock keeps the target busy, so the decision registers without publishing"
+            );
+            assert!(impatient
+                .repo()
+                .read_ref(&crate::store::refs::batch(operation).expect("ref"))
+                .expect("read")
+                .is_some());
+        }
+
+        // Release the lock, then settle the first operation *by name* while the second stays
+        // decided. Both now have a current parent, so the first's roll-forward publishes and
+        // its cleanup runs; the second must keep its credential for its own pass.
+        std::fs::remove_file(&lock).expect("release");
+        let batch_commit = impatient
             .repo()
             .read_ref(&crate::store::refs::batch("op-shared-1").expect("ref"))
             .expect("read")
             .expect("decision");
-        super::settle(store.repo(), "op-shared-1", batch_commit)
-            .expect("settle")
-            .expect("settled");
-
-        // The shared credential survives for the peer, and the attempt stays live for it.
         assert_eq!(
-            store
+            super::settle(impatient.repo(), "op-shared-1", batch_commit)
+                .expect("settle")
+                .expect("settled")
+                .state,
+            SettledState::Committed
+        );
+
+        // The shared credential is gone with the first settlement only if the *peer* still
+        // names it — which it does, until the peer settles. So it must be present.
+        assert_eq!(
+            impatient
                 .repo()
                 .read_ref(&crate::store::refs::staging(&attempt.0, commit).expect("ref"))
                 .expect("read"),
             Some(commit),
-            "a peer decision still names this credential"
+            "a peer decision still needs this credential"
         );
-        assert!(store
+        assert!(impatient
             .repo()
             .read_ref(&crate::store::refs::batch("op-shared-2").expect("ref"))
             .expect("read")
             .is_some());
         assert_eq!(
-            stage::state(store.repo(), &attempt).expect("state"),
+            stage::state(impatient.repo(), &attempt).expect("state"),
             Some(stage::AttemptState::Live)
+        );
+
+        // The peer settles on the next pass.
+        assert_eq!(
+            impatient.settle_pending().expect("settle peer"),
+            vec!["op-shared-2".to_owned()]
+        );
+        assert_eq!(
+            stage::state(impatient.repo(), &attempt).expect("state"),
+            Some(stage::AttemptState::Revoked)
         );
     }
 
-    /// An interruption between the sweep and the decision delete leaves recoverable work:
-    /// either the decision ref, or a revoked marker. It never leaves a live attempt with
-    /// nothing for recovery to find.
+    /// The replay order leaves recoverable work at every interruption point.
+    ///
+    /// The fixture reproduces the state at the pre-delete revocation point: the operation is
+    /// settled, the staging set is swept, the marker is revoked, and the decision ref has not
+    /// been deleted. That state is invisible to the fast path (no staging ref), so what makes
+    /// it recoverable is exactly the ordering under test — with the spec's order the decision
+    /// ref would have been deleted before the revoke, and the attempt would be left live with
+    /// nothing to find.
     #[tokio::test]
-    async fn an_interrupted_replay_never_strands_a_live_attempt() {
+    async fn a_revoked_attempt_with_a_surviving_decision_is_replayed() {
         let (_dir, store) = store().await;
+        let store = std::sync::Arc::new(store);
         let attempt = store.begin_attempt().await.expect("attempt");
         let document = entry("strand");
         let candidate = stage_one(&store, &attempt, &document, None, b"# St\n").await;
@@ -1790,27 +1831,61 @@ mod tests {
             )
             .await
             .expect("decide");
+        let recorded_batch = store
+            .repo()
+            .read_ref(&crate::store::refs::batch("op-strand").expect("ref"))
+            .expect("read")
+            .expect("decision");
         store.settle_pending().expect("settle");
         let settled = store
             .settled_outcome("op-strand")
             .expect("read")
             .expect("record");
 
-        // Simulate the worst interruption: the decision ref survives its own delete, the
-        // marker has been revoked, and the staging set is gone.
-        let batch_commit =
-            objects::write_record_document(&store.repo().local(), "mindcore batch\n")
-                .expect("batch-shaped commit");
+        // Restore the real decision ref and make the marker live again: this is the state just
+        // before recovery's last-owner revoke, where the two orderings start to differ.
         store
             .repo()
             .cas_create(
                 &crate::store::refs::batch("op-strand").expect("ref"),
-                batch_commit,
+                recorded_batch,
             )
-            .expect("restore a decision ref");
+            .expect("restore the real decision ref");
+        let sentinels = store.repo().sentinels();
+        store
+            .repo()
+            .cas_advance(
+                &crate::store::refs::attempt(&attempt.0).expect("ref"),
+                sentinels.revoked,
+                sentinels.live,
+            )
+            .expect("marker live again");
+        assert_eq!(
+            stage::state(store.repo(), &attempt).expect("state"),
+            Some(stage::AttemptState::Live),
+            "the fixture starts before the revoke, which is the window this ordering covers"
+        );
 
-        // Opening replays and lands on the terminal state, with the record unchanged.
-        super::recover(store.repo()).expect("recover");
+        // Park the replay at that boundary and check what has and has not happened yet.
+        // Revoking before deleting means the marker is already terminal here and the decision
+        // ref is still present — the two facts a crash at this point leaves behind.
+        let gate = crate::store::stage::gate::arm("replay-before-revoke:op-strand");
+        let replay = {
+            let store = std::sync::Arc::clone(&store);
+            std::thread::spawn(move || super::recover(store.repo()))
+        };
+        gate.arrived()
+            .expect("the replay reached the pre-revoke boundary");
+        assert!(
+            store
+                .repo()
+                .read_ref(&crate::store::refs::batch("op-strand").expect("ref"))
+                .expect("read")
+                .is_some(),
+            "the decision ref survives to this point, which is what a crash here leaves behind"
+        );
+        gate.release();
+        replay.join().expect("replay thread").expect("recover");
         assert_eq!(
             store.settled_outcome("op-strand").expect("read"),
             Some(settled)
@@ -1824,9 +1899,6 @@ mod tests {
             stage::state(store.repo(), &attempt).expect("state"),
             Some(stage::AttemptState::Revoked)
         );
-
-        // And a fresh stage on the released attempt is refused, which is what the stranding
-        // bug would have allowed.
         assert_eq!(
             store
                 .stage(StageRequest {
