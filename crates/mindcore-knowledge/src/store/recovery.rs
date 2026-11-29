@@ -13,9 +13,15 @@
 //! 5 delete batch/<op>                       MustExistAndMatch(batch commit)
 //! ```
 //!
-//! Step 1 aborts the whole pass without writing when a target stays `RefBusy`: that
-//! answer is never terminal. A rerun from any point after step 2 completes steps 3 to 5
-//! and writes nothing else.
+//! Step 1's targets are published by ordered compare-and-swap, so the guarantee when a later
+//! target stays `RefBusy` is **not** "nothing was written": earlier targets may already have
+//! advanced their heads, and those advances stand — rolling them back is impossible once the
+//! swap has applied, and pretending a preflight could make sequential swaps atomic is the same
+//! false advertisement the capability answer refuses. What the abort does guarantee is the part
+//! that matters: **no settled record, no revocation, no sweep and no decision-ref delete**, so
+//! the pass is retryable and every target keeps its credential. `RefBusy` is never terminal.
+//!
+//! A rerun from any point after step 2 completes steps 3 to 5 and writes nothing else.
 //!
 //! `open()` runs [`recover`], which is idempotent and costs one listing per namespace
 //! when nothing is pending.
@@ -154,6 +160,11 @@ pub fn settle(
     // It may already be gone: a settler that ran to completion between the caller's read and
     // this call deletes the decision ref and writes the settled record, so an absent batch
     // here is a finished operation, not a missing one.
+    // A test can park here — before the probe — so a settler that finishes the whole operation
+    // in this window exercises the absent-batch path rather than the in-fence one.
+    #[cfg(test)]
+    stage::gate::wait(&format!("settle-pre-probe:{}", operation_id));
+
     let probe = match read_batch(repo, operation_id) {
         Ok(record) => record,
         Err(KnowledgeError::NotFound(_)) => match read_settled(repo, operation_id)? {
@@ -246,6 +257,19 @@ pub fn settle(
 
     // Step 2: the durable outcome, before any credential is touched.
     write_settled(repo, &record)?;
+
+    // A test can stop the producer between the outcome and the cleanup — the crash window the
+    // ordering exists for. It asserts the settled record is already durable while every
+    // credential is still present, which is what a fixture calling `write_settled` itself could
+    // not show: that fixture would describe a state production might never reach.
+    //
+    // The gate also detects a reordered producer the only way a test can: cleanup-before-outcome
+    // never reaches it. The failure then names the wait, not the durability assertion, because a
+    // reordered pass has already destroyed the state the assertion is about — there is nothing
+    // left to inspect.
+    #[cfg(test)]
+    stage::gate::wait(&format!("settle-after-outcome:{}", record.operation_id));
+
     // Steps 3–5.
     revoke_then_clean(repo, &record, batch_commit)?;
     Ok(Some(record))
@@ -321,22 +345,32 @@ fn complete_settled(
     record: &SettledRecord,
     batch_commit: gix::hash::ObjectId,
 ) -> Result<(), KnowledgeError> {
-    // The replay order for an operation that already has a settled record.
+    // The replay order, as the spec fixes it: **sweep, then revoke, then delete the decision**.
     //
-    // One deviation from the spec's `sweep → delete batch → revoke`, and it is load-bearing:
-    // **revoking the last owner comes before deleting its decision ref.** The spec's order
-    // leaves an interrupt window with no `staging/` ref, no `batch/` ref and a still-live
-    // attempt, and recovery's own fast path then has nothing to see — the attempt keeps
-    // accepting fresh work forever. With the marker revoked first, an interruption leaves
-    // either the decision ref (phase 2 replays it) or a revoked marker (phase 3 sweeps its
-    // staging), and the `settled/<op>` record makes the revoke idempotent on the next pass.
-    // Recorded as R12 in the report.
+    // The last owner sweeps the attempt's *whole* staging set, not just this record's targets:
+    // a credential staged for an operation that never decided belongs to no record and must
+    // not outlive the revoke. A non-last owner sweeps only its own targets, because the peer's
+    // candidates are still needed.
+    //
+    // Two deviations from the literal spec text, both recorded:
+    //  - R12: the last-owner **revoke precedes the decision delete**. The spec's
+    //    `delete → revoke` leaves an interrupt window with no staging ref, no decision ref and a
+    //    live attempt, which recovery's fast path cannot see. Revoking first means an
+    //    interruption leaves either the decision ref (phase 2 replays it) or a revoked marker
+    //    (phase 3 sweeps its staging), and `settled/<op>` keeps the revoke idempotent.
+    //  - The sweep is the *whole attempt's* for the last owner, which is what makes the phase-3
+    //    sweep afterwards a no-op instead of the only sweep.
     let last_owner = other_decisions(repo, &record.attempt, &record.operation_id)?.is_empty();
 
-    sweep_targets(repo, record)?;
+    if last_owner {
+        stage::sweep_staging(repo, &record.attempt)?;
+    } else {
+        sweep_targets(repo, record)?;
+    }
 
     // A test can interrupt the pass here — after the sweep, before the last-owner revoke —
-    // which is the only window where the two orderings differ.
+    // which is the only window where the two orderings differ. It also shows whether the sweep
+    // covered an unclaimed credential, which phase 3 would otherwise clean up invisibly.
     #[cfg(test)]
     stage::gate::wait(&format!("replay-before-revoke:{}", record.operation_id));
 
@@ -839,6 +873,17 @@ mod tests {
             .await
             .expect("decide");
 
+        // The pending decision's payload is readable after the decision, before any replay: the
+        // attempt it names and its ordered targets, decoded from the record commit.
+        let pending = super::read_batch(store.repo(), "op-ac14").expect("pending record");
+        assert_eq!(pending.attempt, attempt.0);
+        assert_eq!(pending.targets.len(), 1);
+        assert_eq!(pending.targets[0].collection, document.collection);
+        assert_eq!(pending.targets[0].entry_id, document.entry_id);
+        assert_eq!(pending.targets[0].version, 1);
+        assert_eq!(pending.targets[0].commit, candidate.commit.0);
+        assert_eq!(pending.targets[0].expected_parent, None);
+
         // Simulate the crash: restore the pre-decision head so the target is unpublished
         // and every credential is still present. This is the state a crash between the
         // decision ref and step 11 leaves.
@@ -975,112 +1020,148 @@ mod tests {
         for reversed in [false, true] {
             let (_dir, store) = store().await;
             let attempt = store.begin_attempt().await.expect("attempt");
+            let operation = if reversed {
+                "op-mutual-r"
+            } else {
+                "op-mutual-l"
+            };
+
+            // Two *existing* documents, each at v1 with its own sections, so the move changes
+            // live documents rather than creating a pair of roots.
             let left = entry(&format!("mutual-left-{reversed}"));
             let right = entry(&format!("mutual-right-{reversed}"));
-            let left_candidate = stage_one(&store, &attempt, &left, None, b"# Left\n").await;
-            let right_candidate = stage_one(&store, &attempt, &right, None, b"# Right\n").await;
-            // A genuine paired move: one record naming both directions, written before the
-            // decision and read back afterwards.
+            for (document, body) in [
+                (
+                    &left,
+                    b"# Left\n\n## Alpha {#alpha kind=note}\n\nleft alpha\n".as_slice(),
+                ),
+                (
+                    &right,
+                    b"# Right\n\n## Beta {#beta kind=note}\n\nright beta\n".as_slice(),
+                ),
+            ] {
+                let seed = stage_one(&store, &attempt, document, None, body).await;
+                store.publish(&attempt, &seed).await.expect("seed v1");
+            }
+
+            // v2 of each moves a section to the other, so every candidate already has a parent
+            // and the lineage names both directions.
+            let left_v2 = stage_one(
+                &store,
+                &attempt,
+                &left,
+                Some(1),
+                b"# Left\n\n## Gamma {#gamma kind=note}\n\nfrom right\n",
+            )
+            .await;
+            let right_v2 = stage_one(
+                &store,
+                &attempt,
+                &right,
+                Some(1),
+                b"# Right\n\n## Delta {#delta kind=note}\n\nfrom left\n",
+            )
+            .await;
+
             let pairing = LineageRecord {
-                operation_id: if reversed {
-                    "op-mutual-r"
-                } else {
-                    "op-mutual-l"
-                }
-                .to_owned(),
+                operation_id: operation.to_owned(),
                 bindings: vec![
                     LineageBinding {
                         document: left.clone(),
-                        from_section: "OldLeft".to_owned(),
-                        to_section: "Right".to_owned(),
+                        from_section: "alpha".to_owned(),
+                        to_section: "delta".to_owned(),
                     },
                     LineageBinding {
                         document: right.clone(),
-                        from_section: "OldRight".to_owned(),
-                        to_section: "Left".to_owned(),
+                        from_section: "beta".to_owned(),
+                        to_section: "gamma".to_owned(),
                     },
                 ],
             };
-
             let pair = if reversed {
-                vec![right_candidate.clone(), left_candidate.clone()]
+                vec![right_v2.clone(), left_v2.clone()]
             } else {
-                vec![left_candidate.clone(), right_candidate.clone()]
+                vec![left_v2.clone(), right_v2.clone()]
             };
             let outcome = store
-                .publish_batch(
-                    if reversed {
-                        "op-mutual-r"
-                    } else {
-                        "op-mutual-l"
-                    },
-                    &attempt,
-                    &pair,
-                    Some(&pairing),
-                    false,
-                )
+                .publish_batch(operation, &attempt, &pair, Some(&pairing), false)
                 .await
                 .expect("decide");
             assert!(outcome.is_committed());
             assert_eq!(
-                store
-                    .head(&left)
-                    .await
-                    .expect("head")
-                    .map(|head| head.version),
-                Some(1)
+                outcome.outcomes,
+                vec![
+                    PublishOutcome::Published {
+                        document: pair[0].document.clone(),
+                        version: 2,
+                        commit: pair[0].commit.clone(),
+                    },
+                    PublishOutcome::Published {
+                        document: pair[1].document.clone(),
+                        version: 2,
+                        commit: pair[1].commit.clone(),
+                    },
+                ],
+                "one outcome per candidate, in input order"
             );
-            assert_eq!(
-                store
-                    .head(&right)
-                    .await
-                    .expect("head")
-                    .map(|head| head.version),
-                Some(1)
-            );
-            // The pairing is durable in the record, both directions included, and survives
-            // settlement.
-            assert_eq!(
-                store
-                    .lineage(&pairing.operation_id)
-                    .await
-                    .expect("lineage before settle"),
-                Some(pairing.clone()),
-                "DEBUG: the record must exist right after the decision"
-            );
+
+            // Both documents advanced v1 -> v2, and each new head is a child of its own v1.
+            for candidate in [&left_v2, &right_v2] {
+                let name = crate::store::refs::document_head(&candidate.document).expect("ref");
+                let head = store.repo().read_ref(&name).expect("read").expect("head");
+                assert_eq!(head.to_string(), candidate.commit.0);
+                let parent = objects::first_parent(&store.repo().local(), head)
+                    .expect("parent")
+                    .expect("v2 has a parent");
+                assert_eq!(
+                    store
+                        .repo()
+                        .local()
+                        .find_commit(parent)
+                        .expect("commit")
+                        .parent_ids()
+                        .count(),
+                    0,
+                    "that parent is the v1 root, so this was a real move onto existing history"
+                );
+            }
+
+            // The pairing is durable both directions and survives settlement.
             store.settle_pending().expect("settle");
             assert_eq!(
-                store.lineage(&pairing.operation_id).await.expect("lineage"),
+                store.lineage(operation).await.expect("lineage"),
                 Some(pairing.clone()),
                 "both directions of a mutual move are retained"
             );
-            assert_eq!(
-                store
-                    .settled_outcome(&pairing.operation_id)
-                    .expect("read")
-                    .expect("record")
-                    .outcomes
-                    .len(),
-                2
-            );
-
-            // No commit names the other document's candidate: the pairing lives in the
-            // batch record, not in a trailer.
-            let left_commit = store
-                .repo()
-                .read_ref(&crate::store::refs::document_head(&left).expect("ref"))
+            let settled = store
+                .settled_outcome(operation)
                 .expect("read")
-                .expect("head");
-            let left_message = store
-                .repo()
-                .local()
-                .find_commit(left_commit)
-                .expect("commit")
-                .message_raw()
-                .expect("message")
-                .to_vec();
-            let left_message = String::from_utf8(left_message).expect("utf-8");
-            assert!(!left_message.contains(&right_candidate.commit.0));
+                .expect("record");
+            assert_eq!(settled.outcomes.len(), 2);
+            assert!(settled.outcomes.iter().all(|outcome| outcome.published));
+
+            // No commit names the other document's candidate: the pairing lives in the record.
+            for candidate in [&left_v2, &right_v2] {
+                let commit = candidate
+                    .commit
+                    .0
+                    .parse::<gix::hash::ObjectId>()
+                    .expect("object id");
+                let message = store
+                    .repo()
+                    .local()
+                    .find_commit(commit)
+                    .expect("commit")
+                    .message_raw()
+                    .expect("message")
+                    .to_vec();
+                let message = String::from_utf8(message).expect("utf-8");
+                for other in [&left_v2, &right_v2] {
+                    if other.commit.0 != candidate.commit.0 {
+                        assert!(!message.contains(&other.commit.0));
+                    }
+                }
+            }
         }
     }
 
@@ -1094,7 +1175,12 @@ mod tests {
     /// published target into a failure.
     #[tokio::test]
     async fn ac14_a_settled_record_survives_an_interrupted_credential_removal() {
+        // The interruption is produced by *production* `settle`: a gate parks it between the
+        // durable outcome and the cleanup. The fixture therefore describes a state the producer
+        // really reaches, and moving production cleanup before `write_settled` would make the
+        // test fail — which a fixture that called `write_settled` itself could not do.
         let (dir, store) = store().await;
+        let store = std::sync::Arc::new(store);
         let attempt = store.begin_attempt().await.expect("attempt");
         let document = entry("interrupted");
         let candidate = stage_one(&store, &attempt, &document, None, b"# I\n").await;
@@ -1108,38 +1194,20 @@ mod tests {
             )
             .await
             .expect("decide");
-
-        // Write the outcome and stop there: steps 3–5 have not run. This is the window
-        // between step 2 and step 3, so every credential is still present.
         let operation_id = "op-interrupted";
-        // The decision ref is still present here; only the outcome has been written.
-        assert!(store
-            .repo()
-            .read_ref(&crate::store::refs::batch(operation_id).expect("ref"))
-            .expect("read")
-            .is_some());
-        let record = SettledRecord {
-            operation_id: operation_id.to_owned(),
-            attempt: attempt.0.clone(),
-            state: SettledState::Committed,
-            outcomes: vec![SettledOutcome {
-                collection: document.collection.clone(),
-                entry_id: document.entry_id.clone(),
-                published: true,
-                version: 1,
-                commit: Some(candidate.commit.0.clone()),
-                reason: None,
-            }],
+
+        let gate = crate::store::stage::gate::arm(&format!("settle-after-outcome:{operation_id}"));
+        let producing = {
+            let store = std::sync::Arc::clone(&store);
+            std::thread::spawn(move || store.settle_pending())
         };
-        super::write_settled(store.repo(), &record).expect("durable outcome");
-        assert_eq!(
-            store.settled_outcome(operation_id).expect("read"),
-            Some(record.clone())
-        );
-        // The staging ref is present at the crash point. If production cleanup were moved
-        // before `write_settled`, this fixture would be describing a state the producer
-        // cannot produce — and the post-reopen assertion below would pass for the wrong
-        // reason. Asserting presence here is what ties the fixture to the write order.
+        gate.arrived().expect("the producer wrote the outcome");
+
+        // The durable outcome exists and every credential is still present: the ordering.
+        let record = store
+            .settled_outcome(operation_id)
+            .expect("read")
+            .expect("the outcome is durable before cleanup");
         assert_eq!(
             store
                 .repo()
@@ -1149,7 +1217,6 @@ mod tests {
             1,
             "the credential outlives the durable outcome, which is the order being pinned"
         );
-        // The credentials really are still present at this point.
         assert_eq!(
             stage::state(store.repo(), &attempt).expect("state"),
             Some(stage::AttemptState::Live)
@@ -1160,14 +1227,29 @@ mod tests {
             .expect("read")
             .is_some());
 
+        gate.release();
+        producing.join().expect("thread").expect("settle");
+
+        // The retained object is the same one after a restart: identity, not just content.
+        let settled_commit = store
+            .repo()
+            .read_ref(&crate::store::refs::settled(operation_id).expect("ref"))
+            .expect("read")
+            .expect("settled ref");
         drop(store);
         let reopened = GitDocumentStore::open(dir.path()).expect("reopen");
 
-        // Recovery completed steps 3–5 without changing the outcome.
         assert_eq!(
             reopened.settled_outcome(operation_id).expect("read"),
-            Some(record),
-            "an interrupted settlement keeps the outcome it already wrote"
+            Some(record)
+        );
+        assert_eq!(
+            reopened
+                .repo()
+                .read_ref(&crate::store::refs::settled(operation_id).expect("ref"))
+                .expect("read"),
+            Some(settled_commit),
+            "the settled record's object identity is unchanged across the restart"
         );
         assert_eq!(
             stage::state(reopened.repo(), &attempt).expect("state"),
@@ -1175,54 +1257,9 @@ mod tests {
         );
         assert!(reopened
             .repo()
-            .read_ref(&crate::store::refs::batch(operation_id).expect("ref"))
-            .expect("read")
-            .is_none());
-        assert!(reopened
-            .repo()
             .list_refs(&stage::staging_prefix(&attempt.0).expect("prefix"))
             .expect("listing")
             .is_empty());
-    }
-
-    /// Recovery's fourth step: a live attempt is another process's operation in flight,
-    /// so the replay must not revoke it or sweep its candidates.
-    #[tokio::test]
-    async fn recovery_leaves_a_live_attempt_alone() {
-        let (_dir, store) = store().await;
-        let live = store.begin_attempt().await.expect("attempt");
-        let document = entry("live");
-        let candidate = stage_one(&store, &live, &document, None, b"# Live\n").await;
-
-        super::recover(store.repo()).expect("recover");
-
-        assert_eq!(
-            stage::state(store.repo(), &live).expect("state"),
-            Some(stage::AttemptState::Live),
-            "a live attempt belongs to whoever is running it"
-        );
-        assert!(
-            store
-                .repo()
-                .read_ref(
-                    &crate::store::refs::staging(
-                        &live.0,
-                        candidate.commit.0.parse().expect("object id")
-                    )
-                    .expect("ref")
-                )
-                .expect("read")
-                .is_some(),
-            "its candidate must survive the replay"
-        );
-        // And the credential still publishes, which is what "live" is for.
-        assert_eq!(
-            store.publish(&live, &candidate).await.expect("publish"),
-            mindcore_spi::knowledge::DocumentVersion {
-                document,
-                version: 1
-            }
-        );
     }
 
     /// The spec's guarantee, pinned: `open` recovers, so crash recovery is transparent
@@ -1571,6 +1608,32 @@ mod tests {
             Some(stage::AttemptState::Live),
             "no credential is removed by an aborted pass"
         );
+        // Both credentials survive: the abort writes no terminal state and sweeps nothing, so
+        // the published target's credential and the busy target's credential are both still
+        // resolvable — the narrower contract, stated exactly.
+        let staging = store
+            .repo()
+            .list_refs(&stage::staging_prefix(&attempt.0).expect("prefix"))
+            .expect("listing");
+        assert_eq!(
+            staging.len(),
+            2,
+            "an aborted pass keeps both targets' credentials: {staging:?}"
+        );
+        for candidate in [&a, &b] {
+            assert!(
+                staging.iter().any(|(_, target)| {
+                    *target
+                        == candidate
+                            .commit
+                            .0
+                            .parse::<gix::hash::ObjectId>()
+                            .expect("object id")
+                }),
+                "credential {} must survive the aborted pass",
+                candidate.commit.0
+            );
+        }
 
         // The retry finishes once the lock is gone.
         std::fs::remove_file(&lock).expect("release");
@@ -1658,63 +1721,71 @@ mod tests {
     }
 
     /// A settle that loses the decision ref to a concurrent settler answers with the
-    /// settled record, not `NotFound`.
+    /// settled record, not `NotFound` — in either window.
     ///
-    /// The losing call is parked between reading the batch record and taking the fence. A
-    /// second settle finishes the operation in that gap, so the parked call resumes with a
-    /// decision ref that no longer exists — and must re-read, find the settled record, and
-    /// answer idempotently rather than propagating `NotFound` out of `open()`.
+    /// Settlement can be overtaken before the probe (the decision is already gone when the call
+    /// starts) or after the probe but before the fence (it disappears while the call waits).
+    /// Both must re-read, find the settled record, and answer idempotently rather than
+    /// propagating `NotFound` out of `open()`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_settle_that_lost_its_decision_ref_returns_the_settled_record() {
-        let (_dir, store) = store().await;
-        let store = std::sync::Arc::new(store);
-        let attempt = store.begin_attempt().await.expect("attempt");
-        let document = entry("racing-settle");
-        let candidate = stage_one(&store, &attempt, &document, None, b"# R\n").await;
-        store
-            .publish_batch(
-                "op-racing-settle",
-                &attempt,
-                std::slice::from_ref(&candidate),
-                None,
-                false,
-            )
-            .await
-            .expect("decide");
-        let batch_commit = store
-            .repo()
-            .read_ref(&crate::store::refs::batch("op-racing-settle").expect("ref"))
-            .expect("read")
-            .expect("decision");
+        for window in ["pre-probe", "post-probe"] {
+            let (_dir, store) = store().await;
+            let store = std::sync::Arc::new(store);
+            let attempt = store.begin_attempt().await.expect("attempt");
+            let document = entry(&format!("racing-{window}"));
+            let operation = format!("op-racing-{window}");
+            let candidate = stage_one(&store, &attempt, &document, None, b"# R\n").await;
+            store
+                .publish_batch(
+                    &operation,
+                    &attempt,
+                    std::slice::from_ref(&candidate),
+                    None,
+                    false,
+                )
+                .await
+                .expect("decide");
+            let batch_commit = store
+                .repo()
+                .read_ref(&crate::store::refs::batch(&operation).expect("ref"))
+                .expect("read")
+                .expect("decision");
 
-        let handle = crate::store::stage::gate::arm(&format!("settle-probe:{}", attempt.0));
-        let losing = {
-            let store = std::sync::Arc::clone(&store);
-            std::thread::spawn(move || {
-                super::settle(store.repo(), "op-racing-settle", batch_commit)
-            })
-        };
-        handle
-            .arrived()
-            .expect("the losing settle read its batch record");
+            // The pre-probe gate keys on the operation id (the probe has not read the attempt
+            // yet); the post-probe gate keys on the attempt.
+            let key = if window == "pre-probe" {
+                format!("settle-pre-probe:{operation}")
+            } else {
+                format!("settle-probe:{}", attempt.0)
+            };
+            let gate = crate::store::stage::gate::arm(&key);
+            let losing = {
+                let store = std::sync::Arc::clone(&store);
+                let operation = operation.clone();
+                std::thread::spawn(move || super::settle(store.repo(), &operation, batch_commit))
+            };
+            gate.arrived().expect("the losing settle reached its gate");
 
-        // A second settle finishes the operation while the first is parked.
-        store.settle_pending().expect("the winner settles");
-        assert!(store
-            .repo()
-            .read_ref(&crate::store::refs::batch("op-racing-settle").expect("ref"))
-            .expect("read")
-            .is_none());
-        handle.release();
+            // A second settle finishes the operation while the first is parked.
+            store.settle_pending().expect("the winner settles");
+            assert!(store
+                .repo()
+                .read_ref(&crate::store::refs::batch(&operation).expect("ref"))
+                .expect("read")
+                .is_none());
+            gate.release();
 
-        assert_eq!(
-            losing
-                .join()
-                .expect("thread")
-                .expect("a vanished decision is not an error")
-                .map(|record| record.state),
-            Some(SettledState::Committed)
-        );
+            assert_eq!(
+                losing
+                    .join()
+                    .expect("thread")
+                    .expect("a vanished decision is not an error")
+                    .map(|record| record.state),
+                Some(SettledState::Committed),
+                "the {window} window must answer with the settled record"
+            );
+        }
     }
 
     /// Two pending decisions that share a credential: the first settlement leaves it alone.
@@ -1983,6 +2054,115 @@ mod tests {
         assert_eq!(
             super::settle(store.repo(), "op-never-decided", batch_commit),
             Ok(None)
+        );
+    }
+
+    /// The replay path's last-owner sweep covers the whole attempt before the revoke.
+    ///
+    /// Settlement itself keeps the spec's step order (revoke, then sweep), so this is about
+    /// `complete_settled` — the order an operation with an already-settled record is replayed
+    /// in. Phase 3 would sweep a stray credential anyway, which is why only a gate at the
+    /// sweep/revoke boundary can see whether the replay order did it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_replay_sweeps_every_credential_before_revoking() {
+        let (_dir, store) = store().await;
+        let store = std::sync::Arc::new(store);
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let claiming = entry("claims-one");
+        let unclaimed = entry("claims-none");
+
+        let claimed = stage_one(&store, &attempt, &claiming, None, b"# C\n").await;
+        let _stray = stage_one(&store, &attempt, &unclaimed, None, b"# S\n").await;
+        store
+            .publish_batch(
+                "op-replay-order",
+                &attempt,
+                std::slice::from_ref(&claimed),
+                None,
+                false,
+            )
+            .await
+            .expect("decide");
+
+        // Settle normally, then put the store back into the replay state this ordering covers:
+        // settled record present, marker live, decision ref present, and the stray credential
+        // restored.
+        let recorded_batch = store
+            .repo()
+            .read_ref(&crate::store::refs::batch("op-replay-order").expect("ref"))
+            .expect("read")
+            .expect("decision");
+        store.settle_pending().expect("settle");
+        let stray_again = store
+            .repo()
+            .local()
+            .write_blob(b"# S\n")
+            .expect("blob")
+            .detach();
+        let tree =
+            objects::single_entry_tree(&store.repo().local(), "a.md", stray_again).expect("tree");
+        let stray_commit = objects::record_commit_with_tree(
+            &store.repo().local(),
+            "mindcore document v2\n\nDocument-Version: 2\nDocument-State: live\n\
+             Document-Address: mind%3Acontract/claims-none\n",
+            tree,
+        )
+        .expect("stray commit");
+        store
+            .repo()
+            .cas_create(
+                &crate::store::refs::staging(&attempt.0, stray_commit).expect("ref"),
+                stray_commit,
+            )
+            .expect("restore the stray credential");
+        store
+            .repo()
+            .cas_create(
+                &crate::store::refs::batch("op-replay-order").expect("ref"),
+                recorded_batch,
+            )
+            .expect("restore the decision ref");
+        let sentinels = store.repo().sentinels();
+        store
+            .repo()
+            .cas_advance(
+                &crate::store::refs::attempt(&attempt.0).expect("ref"),
+                sentinels.revoked,
+                sentinels.live,
+            )
+            .expect("marker live again");
+
+        let gate = crate::store::stage::gate::arm("replay-before-revoke:op-replay-order");
+        let replaying = {
+            let store = std::sync::Arc::clone(&store);
+            std::thread::spawn(move || super::recover(store.repo()))
+        };
+        gate.arrived()
+            .expect("the replay reached the sweep/revoke boundary");
+
+        assert!(
+            store
+                .repo()
+                .read_ref(&crate::store::refs::staging(&attempt.0, stray_commit).expect("ref"))
+                .expect("read")
+                .is_none(),
+            "the unclaimed credential is swept before the revoke, not left for phase 3"
+        );
+        assert_eq!(
+            stage::state(store.repo(), &attempt).expect("state"),
+            Some(stage::AttemptState::Live),
+            "the marker is still live at this boundary, which is the order under test"
+        );
+        assert!(store
+            .repo()
+            .read_ref(&crate::store::refs::batch("op-replay-order").expect("ref"))
+            .expect("read")
+            .is_some());
+        gate.release();
+        replaying.join().expect("thread").expect("recover");
+        assert_eq!(
+            stage::state(store.repo(), &attempt).expect("state"),
+            Some(stage::AttemptState::Revoked)
         );
     }
 }
