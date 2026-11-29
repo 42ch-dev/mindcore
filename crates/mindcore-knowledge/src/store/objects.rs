@@ -1,0 +1,395 @@
+//! Object reads and writes: document blobs, trees, commits, their trailers, and
+//! the two attempt sentinels.
+//!
+//! A document commit holds one document: a tree built from the request path (one
+//! blob at the leaf, directories above it), exactly one parent when the document
+//! already has a version, and the two trailers `Document-Version` and
+//! `Document-State`. A tombstone has the empty tree and is the same shape
+//! otherwise, which is why `head` answers version and deleted from one commit
+//! read whatever the chain length.
+//!
+//! Record commits — the attempt sentinels here, and the batch, lineage and
+//! settlement records their own modules write — use the fixed identity and
+//! timestamp zero, so identical record content yields an identical object id and
+//! a retried write is idempotent. Only document commits carry a clock.
+
+use gix::actor::SignatureRef;
+use gix::hash::ObjectId;
+use gix::objs::tree::EntryKind;
+use gix::objs::Tree;
+use mindcore_spi::knowledge::KnowledgeError;
+
+/// The identity every commit this store writes carries, in both the author and
+/// the committer field.
+const IDENTITY_NAME: &str = "mindcore-knowledge";
+const IDENTITY_EMAIL: &str = "knowledge@mindcore.invalid";
+
+/// The fixed timestamp of a record commit: the epoch, offset zero.
+const RECORD_TIME: &str = "0 +0000";
+
+const LIVE_MARKER: &str = "mindcore-attempt: live";
+const REVOKED_MARKER: &str = "mindcore-attempt: revoked";
+
+const TRAILER_VERSION: &str = "Document-Version: ";
+const TRAILER_STATE: &str = "Document-State: ";
+
+/// What a document commit's trailers say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Trailers {
+    pub version: u64,
+    pub deleted: bool,
+}
+
+/// The two attempt sentinel object ids, computed once when the store opens.
+///
+/// A live and a revoked attempt point at one of these, both with the empty tree,
+/// no parents, the fixed identity and timestamp zero, so liveness is one ref read
+/// plus one id comparison and a released attempt can never be recreated.
+#[derive(Clone, Copy, Debug)]
+pub struct Sentinels {
+    pub live: ObjectId,
+    pub revoked: ObjectId,
+}
+
+impl Sentinels {
+    /// Write both sentinels, or read them back if a previous open wrote them.
+    /// Deterministic content makes either path produce the same ids.
+    pub fn write(repo: &gix::Repository) -> Result<Self, KnowledgeError> {
+        Ok(Self {
+            live: record_commit(repo, LIVE_MARKER)?,
+            revoked: record_commit(repo, REVOKED_MARKER)?,
+        })
+    }
+
+    /// Which sentinel `id` is, if either.
+    pub fn classify(&self, id: &ObjectId) -> Option<bool> {
+        if *id == self.live {
+            Some(true)
+        } else if *id == self.revoked {
+            Some(false)
+        } else {
+            None
+        }
+    }
+}
+
+/// Write one commit with the record identity, the empty tree, no parents and
+/// timestamp zero. Same message, same object id, whoever writes it.
+pub fn record_commit(repo: &gix::Repository, message: &str) -> Result<ObjectId, KnowledgeError> {
+    let signature = SignatureRef {
+        name: IDENTITY_NAME.into(),
+        email: IDENTITY_EMAIL.into(),
+        time: RECORD_TIME,
+    };
+    let tree = repo.empty_tree();
+    let commit = repo
+        .new_commit_as(
+            signature,
+            signature,
+            message,
+            tree.id,
+            Vec::<ObjectId>::new(),
+        )
+        .map_err(provider_failed)?;
+    Ok(commit.id().detach())
+}
+
+/// Write one document commit and return its object id.
+///
+/// `parent` is the previous version of the same document and `version` is its
+/// version plus one, or one for a root. Empty `bytes` is the tombstone: no blob,
+/// the empty tree, and `Document-State: deleted`.
+pub fn write_document(
+    repo: &gix::Repository,
+    path: &str,
+    bytes: &[u8],
+    parent: Option<ObjectId>,
+    version: u64,
+) -> Result<ObjectId, KnowledgeError> {
+    let deleted = bytes.is_empty();
+    let tree = if deleted {
+        repo.empty_tree().id
+    } else {
+        write_tree(repo, path, bytes)?
+    };
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|err| KnowledgeError::ProviderFailed(format!("system clock: {err}")))?
+        .as_secs();
+    let time = format!("{seconds} +0000");
+    let signature = SignatureRef {
+        name: IDENTITY_NAME.into(),
+        email: IDENTITY_EMAIL.into(),
+        time: &time,
+    };
+    let message = format!(
+        "mindcore document v{version}\n\n{TRAILER_VERSION}{version}\n{TRAILER_STATE}{}\n",
+        if deleted { "deleted" } else { "live" }
+    );
+    let commit = repo
+        .new_commit_as(
+            signature,
+            signature,
+            message,
+            tree,
+            parent.into_iter().collect::<Vec<_>>(),
+        )
+        .map_err(provider_failed)?;
+    Ok(commit.id().detach())
+}
+
+/// Build the path tree from the leaf upwards and write its root. The leaf name
+/// is the path's last segment; every earlier segment is a directory.
+fn write_tree(
+    repo: &gix::Repository,
+    path: &str,
+    bytes: &[u8],
+) -> Result<ObjectId, KnowledgeError> {
+    let mut segments = path.split('/').rev();
+    let leaf = segments.next().unwrap_or_default();
+    if leaf.is_empty() || segments.clone().any(|segment| segment.is_empty()) {
+        return Err(KnowledgeError::InvalidDocument(format!(
+            "path has an empty segment: {path}"
+        )));
+    }
+    let blob = repo.write_blob(bytes).map_err(provider_failed)?.detach();
+    let mut current = write_tree_node(repo, leaf, EntryKind::Blob, blob)?;
+    for segment in segments {
+        current = write_tree_node(repo, segment, EntryKind::Tree, current)?;
+    }
+    Ok(current)
+}
+
+fn write_tree_node(
+    repo: &gix::Repository,
+    name: &str,
+    kind: EntryKind,
+    oid: ObjectId,
+) -> Result<ObjectId, KnowledgeError> {
+    let tree = Tree {
+        entries: vec![gix::objs::tree::Entry {
+            mode: kind.into(),
+            filename: name.into(),
+            oid,
+        }],
+    };
+    repo.write_object(tree)
+        .map(|id| id.detach())
+        .map_err(provider_failed)
+}
+
+/// The document bytes a commit holds: the leaf blob's bytes, or empty for a
+/// tombstone's empty tree.
+pub fn read_document(repo: &gix::Repository, commit: ObjectId) -> Result<Vec<u8>, KnowledgeError> {
+    let mut tree = repo
+        .find_commit(commit)
+        .map_err(not_found(commit))?
+        .tree()
+        .map_err(provider_failed)?;
+    loop {
+        let only_entry = {
+            let mut entries = tree.iter();
+            let first = entries.next().transpose().map_err(provider_failed)?;
+            if entries.next().is_some() {
+                return Err(KnowledgeError::ProviderFailed(format!(
+                    "document commit {commit} holds more than one path"
+                )));
+            }
+            first.map(|entry| (entry.kind(), entry.oid().to_owned()))
+        };
+        let Some((kind, oid)) = only_entry else {
+            return Ok(Vec::new());
+        };
+        match kind {
+            EntryKind::Blob => {
+                let blob = repo.find_blob(oid).map_err(provider_failed)?;
+                return Ok(blob.detach().data);
+            }
+            EntryKind::Tree => tree = repo.find_tree(oid).map_err(provider_failed)?,
+            _ => {
+                return Err(KnowledgeError::ProviderFailed(format!(
+                    "document commit {commit} holds a non-file entry"
+                )))
+            }
+        }
+    }
+}
+
+/// The version and deleted flag of a document commit, from its trailers.
+pub fn read_trailers(repo: &gix::Repository, commit: ObjectId) -> Result<Trailers, KnowledgeError> {
+    let object = repo.find_commit(commit).map_err(not_found(commit))?;
+    let message = object.message_raw().map_err(provider_failed)?;
+    let text = std::str::from_utf8(message).map_err(|_| {
+        KnowledgeError::ProviderFailed(format!("commit {commit} has a non-UTF-8 message"))
+    })?;
+    let mut trailers = Trailers {
+        version: 0,
+        deleted: false,
+    };
+    let mut seen_version = false;
+    let mut seen_state = false;
+    for line in text.lines() {
+        if let Some(value) = line.strip_prefix(TRAILER_VERSION) {
+            trailers.version = value.parse().map_err(|_| {
+                KnowledgeError::ProviderFailed(format!(
+                    "commit {commit} has a malformed version trailer"
+                ))
+            })?;
+            seen_version = true;
+        } else if let Some(value) = line.strip_prefix(TRAILER_STATE) {
+            trailers.deleted = match value {
+                "live" => false,
+                "deleted" => true,
+                _ => {
+                    return Err(KnowledgeError::ProviderFailed(format!(
+                        "commit {commit} has an unknown state trailer: {value}"
+                    )))
+                }
+            };
+            seen_state = true;
+        }
+    }
+    if !seen_version || !seen_state {
+        return Err(KnowledgeError::ProviderFailed(format!(
+            "commit {commit} is not a document commit"
+        )));
+    }
+    Ok(trailers)
+}
+
+/// The first parent of a document commit, if it has one.
+pub fn first_parent(
+    repo: &gix::Repository,
+    commit: ObjectId,
+) -> Result<Option<ObjectId>, KnowledgeError> {
+    let object = repo.find_commit(commit).map_err(not_found(commit))?;
+    let parent = object.parent_ids().next().map(|id| id.detach());
+    Ok(parent)
+}
+
+fn not_found(commit: ObjectId) -> impl FnOnce(gix::Error) -> KnowledgeError {
+    move |_| KnowledgeError::NotFound(format!("commit {commit}"))
+}
+
+fn provider_failed(error: gix::Error) -> KnowledgeError {
+    KnowledgeError::ProviderFailed(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn repository() -> (tempfile::TempDir, gix::Repository) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let repo = gix::init_bare(dir.path()).expect("bare repository");
+        (dir, repo)
+    }
+
+    #[test]
+    fn a_root_commit_has_version_one_and_no_parent() {
+        let (_dir, repo) = repository();
+        let commit = write_document(&repo, "docs/a", b"body", None, 1).expect("commit");
+        assert_eq!(first_parent(&repo, commit).expect("parent"), None);
+        assert_eq!(
+            read_trailers(&repo, commit).expect("trailers"),
+            Trailers {
+                version: 1,
+                deleted: false
+            }
+        );
+        assert_eq!(read_document(&repo, commit).expect("bytes"), b"body");
+    }
+
+    #[test]
+    fn a_tombstone_has_the_empty_tree_and_a_parent() {
+        let (_dir, repo) = repository();
+        let root = write_document(&repo, "docs/a", b"body", None, 1).expect("root");
+        let tombstone = write_document(&repo, "docs/a", b"", Some(root), 2).expect("tombstone");
+        assert_eq!(
+            read_trailers(&repo, tombstone).expect("trailers"),
+            Trailers {
+                version: 2,
+                deleted: true
+            }
+        );
+        assert_eq!(
+            first_parent(&repo, tombstone).expect("parent"),
+            Some(root),
+            "a tombstone names the previous version"
+        );
+        assert_eq!(read_document(&repo, tombstone).expect("bytes"), b"");
+        assert_eq!(
+            read_trailers(&repo, root).expect("root trailers"),
+            Trailers {
+                version: 1,
+                deleted: false
+            }
+        );
+    }
+
+    #[test]
+    fn a_nested_path_stores_the_blob_at_the_leaf() {
+        let (_dir, repo) = repository();
+        let commit = write_document(&repo, "mind/docs/a", b"nested", None, 1).expect("commit");
+        assert_eq!(read_document(&repo, commit).expect("bytes"), b"nested");
+        assert_eq!(
+            write_document(&repo, "docs//a", b"x", None, 1),
+            Err(KnowledgeError::InvalidDocument(
+                "path has an empty segment: docs//a".to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn sentinels_are_stable_and_distinct() {
+        let (_dir, repo) = repository();
+        let first = Sentinels::write(&repo).expect("sentinels");
+        let reopened = gix::open(repo.path()).expect("reopen");
+        let second = Sentinels::write(&reopened).expect("sentinels");
+        assert_eq!(first.live, second.live);
+        assert_eq!(first.revoked, second.revoked);
+        assert_ne!(first.live, first.revoked);
+        assert_eq!(first.classify(&first.live), Some(true));
+        assert_eq!(first.classify(&first.revoked), Some(false));
+        // A record commit has no parents and the empty tree.
+        let commit = reopened.find_commit(first.live).expect("commit");
+        assert_eq!(commit.parent_ids().count(), 0);
+        assert_eq!(
+            commit.tree_id().expect("tree").detach(),
+            reopened.empty_tree().id
+        );
+    }
+
+    #[test]
+    fn equal_bytes_share_one_blob_and_clocks_stay_out_of_record_commits() {
+        let (_dir, repo) = repository();
+        let a = write_document(&repo, "a", b"same", None, 1).expect("a");
+        let b = write_document(&repo, "b", b"same", None, 1).expect("b");
+        let a_blob = repo
+            .find_commit(a)
+            .expect("commit")
+            .tree()
+            .expect("tree")
+            .iter()
+            .next()
+            .transpose()
+            .expect("entry")
+            .expect("one entry")
+            .oid()
+            .to_owned();
+        let b_blob = repo
+            .find_commit(b)
+            .expect("commit")
+            .tree()
+            .expect("tree")
+            .iter()
+            .next()
+            .transpose()
+            .expect("entry")
+            .expect("one entry")
+            .oid()
+            .to_owned();
+        assert_eq!(a_blob, b_blob);
+        assert_ne!(a, b, "a document commit carries the clock and the path");
+    }
+}

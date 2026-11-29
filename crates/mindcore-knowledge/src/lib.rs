@@ -24,6 +24,16 @@
 //!
 //! [`Compilation`]: mindcore_spi::knowledge::Compilation
 //!
+//! # The store, and why it lives here
+//!
+//! [`store`] is the bare-Git `DocumentStore` provider: one repository per tenant,
+//! no working tree, one ref edit with an explicit precondition per write, and the
+//! attempt, staging, batch, lineage and settlement namespaces under
+//! `refs/mindcore/`. It shares this crate with the compile path because both are
+//! the knowledge domain's implementation, not because they share a dependency
+//! edge — `gix` is the store's alone, and the purity boundary above is what keeps
+//! that visible.
+//!
 //! # The grammar, and why the parser is pinned
 //!
 //! The dialect, its rule list and the digest definitions live in
@@ -45,6 +55,7 @@ mod digest;
 pub mod grammar;
 pub mod lineage;
 mod metadata;
+pub mod store;
 pub mod validator;
 
 pub use compiler::{CanonicalCompiler, VERSION};

@@ -11,3 +11,20 @@ description = "MIND knowledge layer: canonical document grammar, deterministic c
 mindcore-spi = { path = "../mindcore-spi", version = "0.1.0" }
 pulldown-cmark = { version = "=0.13.6", default-features = false }
 blake3 = "1"
+# The store's medium: a bare repository per tenant, read and written through the
+# umbrella crate with only the two features the store actually needs. See
+# `src/store/mod.rs` for the write surface this enables.
+gix = { version = "0.91", default-features = false, features = [
+    # Object hashing: the crate does not compile with no hash algorithm enabled,
+    # and every object id this store names is a SHA-1 id.
+    "sha1",
+    # Repository data structures are `Send + Sync` only with this on, and
+    # `DocumentStore: Send + Sync` requires it across every async method.
+    "parallel",
+] }
+# `serde` and `serde_json` are not yet a dependency: the durable record writers
+# that need them (batch, lineage, settlement) land with the batch and settlement
+# tasks, and this crate does not carry a dependency it cannot use.
+
+[dev-dependencies]
+tempfile = "3.27.0"

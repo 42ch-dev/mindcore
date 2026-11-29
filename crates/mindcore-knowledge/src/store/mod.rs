@@ -1,0 +1,454 @@
+//! The bare-Git store: one repository per tenant, no working tree, no index.
+//!
+//! [`Repo`] owns the repository handle, the two attempt sentinels and the single
+//! write primitive every namespace uses — one ref edit with an explicit
+//! precondition. No multi-ref edit is performed anywhere: git publishes refs one
+//! at a time, so an all-or-none advertisement would be false.
+//!
+//! # Namespaces
+//!
+//! ```text
+//! refs/mindcore/docs/<enc collection>/<enc entry_id>/head   current version commit
+//! refs/mindcore/staging/<enc attempt>/<commit>              one staged candidate
+//! refs/mindcore/attempts/<enc attempt>                      attempt marker, never deleted
+//! refs/mindcore/batch/<enc operation id>                    decision ref, deleted at settlement
+//! refs/mindcore/lineage/<enc operation id>                  retained lineage record
+//! refs/mindcore/settled/<enc operation id>                  retained settlement record
+//! ```
+//!
+//! [`refs`] holds the encoding and the constructors, [`objects`] the blob, tree
+//! and commit reads and writes.
+//!
+//! # Purity
+//!
+//! This module tree is the crate's storage surface and the only place that reads
+//! the clock or names a storage type. The compile and validate modules beside it
+//! do neither, which is what keeps a compilation a function of submitted bytes
+//! alone.
+
+pub mod objects;
+pub mod refs;
+
+use std::path::{Path, PathBuf};
+
+use gix::hash::ObjectId;
+use gix::refs::transaction::{Change, LogChange, PreviousValue, RefEdit};
+use gix::refs::{FullName, Target};
+use mindcore_spi::knowledge::KnowledgeError;
+
+use objects::Sentinels;
+
+/// Why a compare-and-swap did not apply. Each caller maps its own precondition
+/// to the refusal the seam documents for it, so the primitive stays neutral.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Precondition {
+    /// `MustNotExist` and the ref already exists.
+    Exists,
+    /// `MustExistAndMatch` and the ref holds another value.
+    Mismatch,
+    /// `MustExistAndMatch` and the ref does not exist.
+    Missing,
+    /// The ref lock was not available.
+    Busy,
+}
+
+/// What one ref edit did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cas {
+    Applied,
+    Refused(Precondition),
+}
+
+/// One bare repository and the sentinels its attempts point at.
+///
+/// The handle is the thread-safe form: `gix::Repository` is thread-local and
+/// neither `Send` nor `Sync`, so holding one would make the store unusable behind
+/// the seam's `DocumentStore: Send + Sync`. Each operation materialises a
+/// thread-local view, which shares every underlying store with this one.
+pub struct Repo {
+    repo: gix::ThreadSafeRepository,
+    sentinels: Sentinels,
+    path: PathBuf,
+}
+
+impl Repo {
+    /// Create the bare repository at `path`, or adopt the one already there.
+    ///
+    /// Idempotent: a path that is already a bare repository is opened and
+    /// verified instead of re-initialised, so a restart is not a second
+    /// repository.
+    pub fn init(path: impl AsRef<Path>) -> Result<Self, KnowledgeError> {
+        let path = path.as_ref().to_path_buf();
+        // A `.git` directory is a working tree's repository; creating a bare one
+        // beside it would give the tenant two sources of truth.
+        if path.join(".git").is_dir() {
+            return Err(KnowledgeError::ProviderFailed(format!(
+                "{} is not usable as a store: it holds a working tree",
+                path.display()
+            )));
+        }
+        if !path.join("HEAD").is_file() {
+            gix::init_bare(&path).map_err(provider_failed)?;
+        }
+        Self::open(path)
+    }
+
+    /// Open the bare repository at `path` and compute its sentinels.
+    ///
+    /// A repository with a working tree is refused: the store never checks out,
+    /// indexes or stages anything, so adopting one would leave a second source
+    /// of truth on disk.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, KnowledgeError> {
+        let path = path.as_ref().to_path_buf();
+        let repo = gix::open(&path).map_err(provider_failed)?.into_sync();
+        if repo.work_dir().is_some() {
+            return Err(KnowledgeError::ProviderFailed(format!(
+                "{} is not usable as a store: a bare repository is required",
+                path.display()
+            )));
+        }
+        let sentinels = Sentinels::write(&repo.to_thread_local())?;
+        Ok(Self {
+            repo,
+            sentinels,
+            path,
+        })
+    }
+
+    /// The repository directory this store owns.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The attempt sentinels, written by [`Repo::open`].
+    pub fn sentinels(&self) -> Sentinels {
+        self.sentinels
+    }
+
+    /// A thread-local view of the repository, for the object and reference reads
+    /// a caller owns. It shares the underlying stores with this handle.
+    pub fn local(&self) -> gix::Repository {
+        self.repo.to_thread_local()
+    }
+
+    /// Create `name` at `commit`, requiring that no ref holds it.
+    pub fn cas_create(&self, name: &str, commit: ObjectId) -> Result<Cas, KnowledgeError> {
+        self.edit(name, PreviousValue::MustNotExist, Some(commit))
+    }
+
+    /// Point `name` at `to`, requiring that it currently holds `from`.
+    pub fn cas_advance(
+        &self,
+        name: &str,
+        from: ObjectId,
+        to: ObjectId,
+    ) -> Result<Cas, KnowledgeError> {
+        self.edit(
+            name,
+            PreviousValue::MustExistAndMatch(Target::Object(from)),
+            Some(to),
+        )
+    }
+
+    /// Delete `name`, requiring that it currently holds `expected`.
+    pub fn cas_delete(&self, name: &str, expected: ObjectId) -> Result<Cas, KnowledgeError> {
+        self.edit(
+            name,
+            PreviousValue::MustExistAndMatch(Target::Object(expected)),
+            None,
+        )
+    }
+
+    /// The object id `name` holds, or `None` when no ref holds it.
+    ///
+    /// A symbolic ref is a value this store never writes, so it is reported as a
+    /// provider failure rather than followed.
+    pub fn read_ref(&self, name: &str) -> Result<Option<ObjectId>, KnowledgeError> {
+        let local = self.local();
+        let Some(reference) = local.try_find_reference(name).map_err(provider_failed)? else {
+            return Ok(None);
+        };
+        reference
+            .target()
+            .try_id()
+            .map(|id| Some(id.to_owned()))
+            .ok_or_else(|| {
+                KnowledgeError::ProviderFailed(format!(
+                    "{name} is symbolic, which this store never writes"
+                ))
+            })
+    }
+
+    /// One ref edit: at most one ref, one explicit precondition, no transaction
+    /// over several refs.
+    fn edit(
+        &self,
+        name: &str,
+        expected: PreviousValue,
+        new: Option<ObjectId>,
+    ) -> Result<Cas, KnowledgeError> {
+        let full_name = FullName::try_from(name).map_err(|err| {
+            KnowledgeError::ProviderFailed(format!("invalid ref name {name}: {err}"))
+        })?;
+        let creating = matches!(expected, PreviousValue::MustNotExist);
+        let change = match new {
+            Some(new) => Change::Update {
+                // A reflog is never written: these namespaces are outside
+                // `refs/heads`, so git's own rules create none, and a store read
+                // never consults one.
+                log: LogChange::default(),
+                expected: expected.clone(),
+                new: Target::Object(new),
+            },
+            None => Change::Delete {
+                expected,
+                log: gix::refs::transaction::RefLog::AndReference,
+            },
+        };
+        match self.local().edit_references_as(
+            [RefEdit {
+                change,
+                name: full_name,
+                deref: false,
+            }],
+            None,
+        ) {
+            // A `MustNotExist` write of the value already present is applied as a
+            // no-op and comes back carrying the value it found, which is still a
+            // create against an occupied name.
+            Ok(edits) => {
+                let occupied = creating
+                    && edits
+                        .first()
+                        .is_some_and(|edit| edit.change.previous_value().is_some());
+                Ok(if occupied {
+                    Cas::Refused(Precondition::Exists)
+                } else {
+                    Cas::Applied
+                })
+            }
+            Err(error) => match classify(&error) {
+                Some(precondition) => Ok(Cas::Refused(precondition)),
+                None => Err(provider_failed(error)),
+            },
+        }
+    }
+}
+
+/// Read the precondition a failed ref edit reports, or `None` when the failure is
+/// not a lost precondition.
+fn classify(error: &gix::Error) -> Option<Precondition> {
+    use gix::refs::file::transaction::prepare::{MustNotExist, ReferenceOutOfDate};
+
+    if error.is_retryable() {
+        // The ref lock is held elsewhere; nothing about the value was learned.
+        return Some(Precondition::Busy);
+    }
+    if error.downcast_any_ref::<MustNotExist>().is_some() {
+        return Some(Precondition::Exists);
+    }
+    if error.downcast_any_ref::<ReferenceOutOfDate>().is_some() {
+        return Some(Precondition::Mismatch);
+    }
+    // An unmet must-exist-and-match on an absent ref reports not-found, and
+    // `gix-ref`'s `MustExist` type is not nameable from outside that crate.
+    error.is_not_found().then_some(Precondition::Missing)
+}
+
+fn provider_failed(error: gix::Error) -> KnowledgeError {
+    KnowledgeError::ProviderFailed(error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::objects::{read_trailers, write_document};
+
+    fn store() -> (tempfile::TempDir, Repo) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let repo = Repo::init(dir.path()).expect("bare repository");
+        (dir, repo)
+    }
+
+    #[test]
+    fn the_store_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Repo>();
+    }
+
+    #[test]
+    fn creating_a_head_publishes_a_root_commit_with_no_parent() {
+        let (_dir, repo) = store();
+        let path = "docs/a";
+        let name = refs::document_head(&mind_contract("a")).expect("ref");
+        let root = write_document(&repo.local(), path, b"body", None, 1).expect("commit");
+
+        assert_eq!(repo.cas_create(&name, root), Ok(Cas::Applied));
+        let head = repo.read_ref(&name).expect("read").expect("head");
+        assert_eq!(head, root);
+        let trailers = read_trailers(&repo.local(), head).expect("trailers");
+        assert_eq!(trailers.version, 1);
+        assert!(!trailers.deleted);
+        assert_eq!(
+            objects::first_parent(&repo.local(), head).expect("parent"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_create_against_an_existing_head_is_refused() {
+        let (_dir, repo) = store();
+        let name = refs::document_head(&mind_contract("a")).expect("ref");
+        let root = write_document(&repo.local(), "docs/a", b"body", None, 1).expect("root");
+        assert_eq!(repo.cas_create(&name, root), Ok(Cas::Applied));
+
+        let again = write_document(&repo.local(), "docs/a", b"body", None, 1).expect("again");
+        assert_eq!(
+            repo.cas_create(&name, again),
+            Ok(Cas::Refused(Precondition::Exists))
+        );
+        // Recreation is refused even when the candidate is the very commit the
+        // head holds, because the id is occupied once a head exists.
+        assert_eq!(
+            repo.cas_create(&name, root),
+            Ok(Cas::Refused(Precondition::Exists))
+        );
+        assert_eq!(repo.read_ref(&name).expect("read"), Some(root));
+    }
+
+    #[test]
+    fn a_tombstone_appends_and_keeps_the_head() {
+        let (_dir, repo) = store();
+        let name = refs::document_head(&mind_contract("a")).expect("ref");
+        let root = write_document(&repo.local(), "docs/a", b"body", None, 1).expect("root");
+        assert_eq!(repo.cas_create(&name, root), Ok(Cas::Applied));
+
+        let tombstone =
+            write_document(&repo.local(), "docs/a", b"", Some(root), 2).expect("tombstone");
+        assert_eq!(repo.cas_advance(&name, root, tombstone), Ok(Cas::Applied));
+        let head = repo.read_ref(&name).expect("read").expect("head");
+        assert_eq!(head, tombstone);
+        assert_eq!(
+            read_trailers(&repo.local(), head).expect("trailers"),
+            objects::Trailers {
+                version: 2,
+                deleted: true
+            }
+        );
+        assert_eq!(
+            objects::first_parent(&repo.local(), head).expect("parent"),
+            Some(root)
+        );
+
+        // A tombstone is a head, so a create still finds the id occupied.
+        assert_eq!(
+            repo.cas_create(&name, root),
+            Ok(Cas::Refused(Precondition::Exists))
+        );
+    }
+
+    #[test]
+    fn a_lost_compare_and_swap_reports_the_observation() {
+        let (_dir, repo) = store();
+        let name = refs::document_head(&mind_contract("a")).expect("ref");
+        let root = write_document(&repo.local(), "docs/a", b"one", None, 1).expect("root");
+        let other = write_document(&repo.local(), "docs/a", b"two", None, 1).expect("other");
+        assert_eq!(repo.cas_create(&name, root), Ok(Cas::Applied));
+
+        assert_eq!(
+            repo.cas_advance(&name, other, other),
+            Ok(Cas::Refused(Precondition::Mismatch))
+        );
+        assert_eq!(
+            repo.cas_advance(
+                &refs::document_head(&mind_contract("absent")).expect("ref"),
+                root,
+                other
+            ),
+            Ok(Cas::Refused(Precondition::Missing))
+        );
+        assert_eq!(
+            repo.cas_delete(&name, other),
+            Ok(Cas::Refused(Precondition::Mismatch))
+        );
+        assert_eq!(repo.cas_delete(&name, root), Ok(Cas::Applied));
+        assert_eq!(repo.read_ref(&name).expect("read"), None);
+    }
+
+    #[test]
+    fn a_held_ref_lock_is_reported_as_busy() {
+        let (dir, repo) = store();
+        let name = refs::document_head(&mind_contract("a")).expect("ref");
+        let root = write_document(&repo.local(), "docs/a", b"one", None, 1).expect("root");
+        // A stale lock file is what a concurrent writer leaves while it edits.
+        let lock = dir.path().join(format!("{name}.lock"));
+        std::fs::create_dir_all(lock.parent().expect("parent")).expect("dirs");
+        std::fs::write(&lock, b"held").expect("lock");
+
+        assert_eq!(
+            repo.cas_create(&name, root),
+            Ok(Cas::Refused(Precondition::Busy))
+        );
+    }
+
+    #[test]
+    fn init_is_idempotent_and_the_repository_stays_bare() {
+        let (dir, repo) = store();
+        assert_eq!(repo.local().workdir(), None);
+        let reopened = Repo::init(dir.path()).expect("reopen");
+        assert_eq!(reopened.local().workdir(), None);
+        assert_eq!(reopened.path(), dir.path());
+    }
+
+    #[test]
+    fn a_repository_with_a_working_tree_is_refused() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        gix::init(dir.path()).expect("non-bare repository");
+        assert!(matches!(
+            Repo::open(dir.path()),
+            Err(KnowledgeError::ProviderFailed(_))
+        ));
+        assert!(matches!(
+            Repo::init(dir.path()),
+            Err(KnowledgeError::ProviderFailed(_))
+        ));
+    }
+
+    #[test]
+    fn writes_leave_no_working_tree_and_no_index() {
+        let (dir, repo) = store();
+        let name = refs::document_head(&mind_contract("a")).expect("ref");
+        let root = write_document(&repo.local(), "docs/a", b"body", None, 1).expect("commit");
+        assert_eq!(repo.cas_create(&name, root), Ok(Cas::Applied));
+
+        assert!(!dir.path().join(".git").exists());
+        assert!(!dir.path().join("index").exists());
+        // The only top-level entries a bare repository has are its own metadata.
+        let mut entries: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("read dir")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        entries.sort();
+        let mut expected: Vec<_> = [
+            "HEAD",
+            "config",
+            "description",
+            "hooks",
+            "info",
+            "objects",
+            "refs",
+        ]
+        .iter()
+        .map(std::ffi::OsString::from)
+        .collect();
+        expected.sort();
+        assert_eq!(entries, expected);
+    }
+
+    fn mind_contract(entry_id: &str) -> mindcore_spi::knowledge::DocumentRef {
+        mindcore_spi::knowledge::DocumentRef {
+            collection: "mind:contract".to_owned(),
+            entry_id: entry_id.to_owned(),
+        }
+    }
+}

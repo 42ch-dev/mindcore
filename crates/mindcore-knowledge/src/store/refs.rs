@@ -1,0 +1,268 @@
+//! Ref encoding and the six namespaces the store writes.
+//!
+//! `enc` maps an arbitrary non-empty byte string onto one legal ref component:
+//! `A-Z`, `a-z`, `0-9`, `-` and `_` as themselves, every other byte as `%` and
+//! two uppercase hex digits. The result never contains `/`, so a component
+//! boundary is unambiguous, and never `.`, so it cannot be `.`, `..` or end in
+//! `.lock`. `%` is itself escaped, which makes the map injective; `dec` reverses
+//! it byte for byte.
+//!
+//! Every constructor below builds one full ref name and asserts its length.
+
+use mindcore_spi::knowledge::{DocumentRef, KnowledgeError};
+
+/// Longest accepted component, in bytes; one byte encodes to at most three.
+pub const MAX_COMPONENT: usize = 64;
+
+/// Every constructed ref is asserted at or below this length. The arithmetic
+/// bound is far lower — the widest namespace holds two components of at most
+/// `MAX_COMPONENT * 3` bytes — so this is a guarantee, not a refusal branch.
+pub const MAX_REF: usize = 512;
+
+const ROOT: &str = "refs/mindcore";
+
+/// Encode one component of `value`, naming `field` when it is refused.
+pub fn enc(field: &str, value: &str) -> Result<String, KnowledgeError> {
+    if value.is_empty() || value.len() > MAX_COMPONENT {
+        return Err(KnowledgeError::InvalidDocument(format!(
+            "{field} must be 1 to {MAX_COMPONENT} bytes"
+        )));
+    }
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' => out.push(char::from(byte)),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    debug_assert!(out.len() <= MAX_COMPONENT * 3);
+    Ok(out)
+}
+
+/// Reverse one encoded component. Total: a `%` that is not followed by two hex
+/// digits, or a decoded run that is not UTF-8, passes through, because only this
+/// store's encoder writes the names it is given.
+pub fn dec(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2])) {
+                out.push(high * 16 + low);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    }
+}
+
+/// `refs/mindcore/docs/<enc collection>/<enc entry_id>/head` — the document's
+/// current version commit. Its existence means the id is occupied.
+pub fn document_head(document: &DocumentRef) -> Result<String, KnowledgeError> {
+    let collection = enc("collection", &document.collection)?;
+    let entry_id = enc("entry id", &document.entry_id)?;
+    checked(format!("{ROOT}/docs/{collection}/{entry_id}/head"))
+}
+
+/// `refs/mindcore/staging/<enc attempt>/<commit>` — one staged candidate. The
+/// trailing component is the candidate's object id, so two candidates of one
+/// document under one attempt never collide.
+pub fn staging(attempt: &str, commit: &str) -> Result<String, KnowledgeError> {
+    assert!(
+        commit.len() == 40 && commit.bytes().all(|byte| hex(byte).is_some()),
+        "a staging ref is keyed by a 40-digit commit id"
+    );
+    checked(format!(
+        "{ROOT}/staging/{}/{commit}",
+        enc("attempt", attempt)?
+    ))
+}
+
+/// `refs/mindcore/attempts/<enc attempt>` — the attempt marker, never deleted.
+pub fn attempt(attempt: &str) -> Result<String, KnowledgeError> {
+    checked(format!("{ROOT}/attempts/{}", enc("attempt", attempt)?))
+}
+
+/// `refs/mindcore/batch/<enc op>` — the decision ref, deleted at settlement.
+pub fn batch(operation_id: &str) -> Result<String, KnowledgeError> {
+    checked(format!(
+        "{ROOT}/batch/{}",
+        enc("operation id", operation_id)?
+    ))
+}
+
+/// `refs/mindcore/lineage/<enc op>` — the retained lineage record.
+pub fn lineage(operation_id: &str) -> Result<String, KnowledgeError> {
+    checked(format!(
+        "{ROOT}/lineage/{}",
+        enc("operation id", operation_id)?
+    ))
+}
+
+/// `refs/mindcore/settled/<enc op>` — the retained settlement record.
+pub fn settled(operation_id: &str) -> Result<String, KnowledgeError> {
+    checked(format!(
+        "{ROOT}/settled/{}",
+        enc("operation id", operation_id)?
+    ))
+}
+
+fn checked(name: String) -> Result<String, KnowledgeError> {
+    assert!(name.len() <= MAX_REF, "constructed ref exceeds {MAX_REF}");
+    Ok(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn document(collection: &str, entry_id: &str) -> DocumentRef {
+        DocumentRef {
+            collection: collection.to_owned(),
+            entry_id: entry_id.to_owned(),
+        }
+    }
+
+    #[test]
+    fn adversarial_identities_keep_distinct_refs() {
+        // Both print as `a/b/c`; only the structured identity may decide the ref.
+        let split_entry = document_head(&document("a/b", "c")).expect("head");
+        let split_collection = document_head(&document("a", "b/c")).expect("head");
+        assert_ne!(split_entry, split_collection);
+        assert_eq!(split_entry, "refs/mindcore/docs/a%2Fb/c/head");
+        assert_eq!(split_collection, "refs/mindcore/docs/a/b%2Fc/head");
+    }
+
+    #[test]
+    fn a_colon_in_a_collection_is_escaped() {
+        let head = document_head(&document("mind:contract", "doc")).expect("head");
+        assert_eq!(head, "refs/mindcore/docs/mind%3Acontract/doc/head");
+        assert!(head.bytes().all(|byte| byte != b':'));
+    }
+
+    #[test]
+    fn non_ascii_bytes_are_escaped_per_byte() {
+        let head = document_head(&document("mind", "知识")).expect("head");
+        assert_eq!(head, "refs/mindcore/docs/mind/%E7%9F%A5%E8%AF%86/head");
+        assert!(head.is_ascii());
+    }
+
+    #[test]
+    fn an_empty_component_is_refused_naming_its_field() {
+        assert_eq!(
+            enc("collection", ""),
+            Err(KnowledgeError::InvalidDocument(
+                "collection must be 1 to 64 bytes".to_owned()
+            ))
+        );
+        assert_eq!(
+            document_head(&document("mind", "")),
+            Err(KnowledgeError::InvalidDocument(
+                "entry id must be 1 to 64 bytes".to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn an_overlong_component_is_refused_naming_its_field() {
+        let overlong = "a".repeat(MAX_COMPONENT + 1);
+        assert_eq!(
+            enc("entry id", &overlong),
+            Err(KnowledgeError::InvalidDocument(
+                "entry id must be 1 to 64 bytes".to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn decode_reverses_encode_for_every_byte() {
+        for value in ["mind:contract", "a/b", "%25", "知识", "a.b..c.lock"] {
+            let encoded = enc("collection", value).expect("encodable");
+            assert_eq!(dec(&encoded), value);
+            // A component boundary survives the round trip, so the ref layout
+            // cannot be spoofed by a `%2F` that decodes to a separator.
+            assert!(!encoded.contains('/'));
+        }
+        // Every byte value, one at a time: the map is injective over all 256 and
+        // a one-byte value is always inside the component cap.
+        for byte in 0u8..=255 {
+            let value = char::from(byte).to_string();
+            let encoded = enc("collection", &value).expect("one byte encodes");
+            assert_eq!(dec(&encoded), value, "byte {byte:#04x}");
+        }
+    }
+
+    #[test]
+    fn each_namespace_has_its_documented_shape() {
+        assert_eq!(
+            document_head(&document("mind", "doc")).expect("head"),
+            "refs/mindcore/docs/mind/doc/head"
+        );
+        assert_eq!(
+            attempt("a-1").expect("attempt"),
+            "refs/mindcore/attempts/a-1"
+        );
+        assert_eq!(
+            staging("a-1", &"0".repeat(40)).expect("staging"),
+            format!("refs/mindcore/staging/a-1/{}", "0".repeat(40))
+        );
+        assert_eq!(batch("op 1").expect("batch"), "refs/mindcore/batch/op%201");
+        assert_eq!(
+            lineage("op 1").expect("lineage"),
+            "refs/mindcore/lineage/op%201"
+        );
+        assert_eq!(
+            settled("op/1").expect("settled"),
+            "refs/mindcore/settled/op%2F1"
+        );
+        // Two candidates of one document under one attempt never collide.
+        assert_ne!(
+            staging("a-1", &"0".repeat(40)).expect("first"),
+            staging("a-1", &"1".repeat(40)).expect("second")
+        );
+    }
+
+    #[test]
+    fn every_byte_value_makes_a_legal_ref_component() {
+        // `enc` turns a control byte such as NUL into `%00`, and gix must accept
+        // that name: a collection may hold any byte.
+        for byte in 0u8..=255 {
+            let value = char::from(byte).to_string();
+            let head = document_head(&document(&value, &value)).expect("head");
+            assert!(
+                gix::refs::FullName::try_from(head.as_str()).is_ok(),
+                "byte {byte:#04x} produced an illegal ref"
+            );
+        }
+    }
+
+    #[test]
+    fn the_widest_ref_stays_under_the_length_cap() {
+        let widest = "?";
+        let component = enc("collection", &widest.repeat(MAX_COMPONENT)).expect("encodable");
+        assert_eq!(component.len(), MAX_COMPONENT * 3);
+        let head = document_head(&document(
+            &widest.repeat(MAX_COMPONENT),
+            &widest.repeat(MAX_COMPONENT),
+        ))
+        .expect("head");
+        assert!(head.len() <= MAX_REF);
+        assert_eq!(
+            head.len(),
+            "refs/mindcore/docs/".len() + component.len() + 1 + component.len() + "/head".len()
+        );
+    }
+}
