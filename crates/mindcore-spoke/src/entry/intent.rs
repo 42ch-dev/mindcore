@@ -7,10 +7,16 @@
 //! - [`admit`] is I1 (`write-entry-orchestration.md` §1.4) plus the digest-reuse rule (§1.3):
 //!   `(principal_id, request_id)` is the intent key, so a replay of the same bytes is the same
 //!   logical write and a replay carrying different bytes is a conflict.
-//! - [`retry`] is I1′: the advance is guarded by the attempt sequence this retry read, so a
-//!   concurrent retry, the sweeper and this retry cannot both advance one request.
-//! - [`release`] is I3: the intent's own stored targets are what its release deletes, so a caller
-//!   cannot free a claim a newer attempt holds.
+//! - [`retry`] is I1′: it advances under the sequence the caller observed when it decided the
+//!   retry, so two retries that decided from one observation cannot both advance.
+//! - [`release`] is I3: it releases under the sequence its revocation was based on and deletes
+//!   this request's own reservations, so a newer attempt is left standing.
+//!
+//! [`retry`] and [`release`] take the row the caller observed and never read it again. A fresh
+//! read inside either rule would turn a stale observation into a valid one: the release would
+//! hand a newer attempt's sequence to the guarded update and free claims whose Git marker is still
+//! live, and the retry would accept whatever a concurrent winner had just written and advance a
+//! second time without revoking it.
 //!
 //! The transitions reachable here are `staging → released` (I3), `staging → staging` and
 //! `released → staging` (I1′). `staging → settled` is I2's and is written by the receipt's owners;
@@ -25,19 +31,6 @@ use sqlx::SqlitePool;
 
 /// The `details.reason` of a refusal naming a request id already used with different bytes.
 pub const REQUEST_DIGEST_MISMATCH: &str = "REQUEST_DIGEST_MISMATCH";
-
-/// Unwrap a [`SpokeResult`], returning its refusal from the enclosing rule.
-///
-/// `SpokeResult` carries no `Try`, and every rule here answers the protocol envelope rather than a
-/// private error type, so the unwrap is one macro instead of a match at each call.
-macro_rules! ok {
-    ($result:expr) => {
-        match $result {
-            SpokeResult::Ok(value) => value,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-        }
-    };
-}
 
 /// What I1 did with the request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,31 +84,28 @@ fn same_request(existing: &WriteIntent, request_digest: &str) -> SpokeResult<Adm
     })
 }
 
-/// Transaction I1′: advance the intent this request already holds to `staging` under a new attempt.
+/// Transaction I1′: advance the observed intent to `staging` under a new attempt.
 ///
-/// The sequence the guard compares against is the one read here, so a caller cannot hand in a
-/// stale one and publish under an attempt another pass already advanced past or released
-/// (`write-entry-orchestration.md` §2.4). `None` is the answer to every way the row did not move:
-/// it is `settled` (terminal, so no attempt may stage this request), it was advanced or released
-/// by a concurrent retry or the sweeper between the read and the guarded update, or the key holds
-/// no row. Every one of those means the same next step — re-read the row and decide again — so the
-/// caller is not asked to tell them apart.
+/// `observed` is the row the caller decided the retry from — the receipt read that answered
+/// `unknown` (§2.4) — and its sequence is passed unchanged to the guarded update. Two retries that
+/// decided from one observation therefore carry the same sequence, and the second one's update
+/// matches nothing: it re-reads the row and re-decides instead of advancing a second time under an
+/// attempt nobody revoked. `None` is the answer to every way the row did not move (a settled row,
+/// an advance or release by another pass, an absent key), and every one of them has the same next
+/// step. The caller's targets must be the observed row's own set; the statement layer refuses
+/// anything else.
 pub async fn retry(
     pool: &SqlitePool,
-    principal_id: &str,
-    request_id: &str,
+    observed: &WriteIntent,
     attempt: &str,
     lease_expires_at: &str,
     targets: &[AdmittedTarget<'_>],
 ) -> SpokeResult<Option<i64>> {
-    let Some(intent) = ok!(read_intent(pool, principal_id, request_id).await) else {
-        return SpokeResult::Ok(None);
-    };
     advance_intent(
         pool,
-        principal_id,
-        request_id,
-        intent.attempt_seq,
+        &observed.principal_id,
+        &observed.request_id,
+        observed.attempt_seq,
         attempt,
         lease_expires_at,
         targets,
@@ -123,17 +113,17 @@ pub async fn retry(
     .await
 }
 
-/// Transaction I3: release the intent and delete this request's reservations.
+/// Transaction I3: release the observed intent and delete this request's reservations.
 ///
-/// The targets are the row's own, so a release frees every claim this request still holds and no
-/// other; a released row deletes nothing, the guard in the statement layer sees to that. The
-/// answer is whether the intent moved to `released`: a `settled` intent, an intent another pass
-/// already released, and an absent key all answer `false`.
-pub async fn release(pool: &SqlitePool, principal_id: &str, request_id: &str) -> SpokeResult<bool> {
-    let Some(intent) = ok!(read_intent(pool, principal_id, request_id).await) else {
-        return SpokeResult::Ok(false);
-    };
-    let targets: Vec<ClaimTarget<'_>> = intent
+/// `observed` is the snapshot the caller's R1/R2 revocation was based on (§5.3), and its sequence
+/// is the only one the guarded update accepts: a release that arrives after a retry advanced the
+/// row matches nothing, answers `false` and deletes nothing, so a newer attempt keeps its
+/// reservation until its own attempt is revoked. The targets are the observed row's — an intent's
+/// targets are the write's identity and never change — which is why the release deletes every
+/// claim this request holds and no other. A `settled` intent, an intent another pass already
+/// released, and an absent key all answer `false`.
+pub async fn release(pool: &SqlitePool, observed: &WriteIntent) -> SpokeResult<bool> {
+    let targets: Vec<ClaimTarget<'_>> = observed
         .targets
         .iter()
         .map(|target| ClaimTarget {
@@ -141,7 +131,14 @@ pub async fn release(pool: &SqlitePool, principal_id: &str, request_id: &str) ->
             entry_id: &target.entry_id,
         })
         .collect();
-    release_claims(pool, principal_id, request_id, intent.attempt_seq, &targets).await
+    release_claims(
+        pool,
+        &observed.principal_id,
+        &observed.request_id,
+        observed.attempt_seq,
+        &targets,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -244,11 +241,25 @@ mod tests {
         )
     }
 
+    /// The row a caller sees when it makes a decision, and hands to [`retry`] or [`release`].
+    async fn observe(pool: &SqlitePool) -> WriteIntent {
+        intent(pool, PRINCIPAL, REQUEST)
+            .await
+            .expect("the intent the caller observes")
+    }
+
     async fn intent_count(pool: &SqlitePool) -> i64 {
         sqlx::query_scalar("SELECT COUNT(*) FROM write_intents")
             .fetch_one(pool)
             .await
             .expect("the intent count")
+    }
+
+    async fn claim(pool: &SqlitePool) -> Option<mindcore_sqlite::entry::Claim> {
+        expect_ok(
+            read_claim(pool, COLLECTION, "spec.policy").await,
+            "the claim",
+        )
     }
 
     /// Transaction I2 is the receipt's owners'; a terminal row is what it leaves behind.
@@ -278,9 +289,7 @@ mod tests {
         );
         assert_eq!(admission, Admission::Fresh);
 
-        let stored = intent(&tenant.db.pool, PRINCIPAL, REQUEST)
-            .await
-            .expect("the admission records its intent");
+        let stored = observe(&tenant.db.pool).await;
         assert_eq!(stored.state, IntentState::Staging);
         assert_eq!(stored.attempt, None);
         assert_eq!(stored.attempt_seq, 0);
@@ -289,11 +298,9 @@ mod tests {
         assert_eq!(stored.targets.len(), 1);
         assert_eq!(stored.targets[0].entry_id, "spec.policy");
 
-        let claim = expect_ok(
-            read_claim(&tenant.db.pool, COLLECTION, "spec.policy").await,
-            "the claim",
-        )
-        .expect("the admission reserves its target");
+        let claim = claim(&tenant.db.pool)
+            .await
+            .expect("the admission reserves its target");
         assert_eq!(claim.state, ClaimState::Reserved);
         assert_eq!(claim.principal_id.as_deref(), Some(PRINCIPAL));
         assert_eq!(claim.request_id.as_deref(), Some(REQUEST));
@@ -309,19 +316,18 @@ mod tests {
             admit(&tenant.db.pool, &record.intent(&targets)).await,
             "first",
         );
-        let before = intent(&tenant.db.pool, PRINCIPAL, REQUEST)
-            .await
-            .expect("the intent");
+        let before = observe(&tenant.db.pool).await;
 
         let admission = expect_ok(
             admit(&tenant.db.pool, &record.intent(&targets)).await,
             "the replay",
         );
         assert_eq!(admission, Admission::Replay);
-        let after = intent(&tenant.db.pool, PRINCIPAL, REQUEST)
-            .await
-            .expect("the intent after the replay");
-        assert_eq!(before, after, "a replay rewrites no column");
+        assert_eq!(
+            observe(&tenant.db.pool).await,
+            before,
+            "a replay rewrites no column"
+        );
     }
 
     #[tokio::test]
@@ -336,9 +342,7 @@ mod tests {
             admit(&tenant.db.pool, &first.intent(&targets)).await,
             "the first admission",
         );
-        let stored = intent(&tenant.db.pool, PRINCIPAL, REQUEST)
-            .await
-            .expect("the first intent");
+        let stored = observe(&tenant.db.pool).await;
 
         let reject = expect_reject(
             admit(&tenant.db.pool, &second.intent(&targets)).await,
@@ -347,8 +351,8 @@ mod tests {
         assert_eq!(reject.code, SpokeRejectCode::IdempotencyConflict);
         assert_eq!(reason(&reject), Some(REQUEST_DIGEST_MISMATCH));
         assert_eq!(
-            intent(&tenant.db.pool, PRINCIPAL, REQUEST).await,
-            Some(stored),
+            observe(&tenant.db.pool).await,
+            stored,
             "the first intent stands untouched"
         );
     }
@@ -395,11 +399,9 @@ mod tests {
         assert_ne!(left, right, "one race admits and one replays");
         assert_eq!(intent_count(&tenant.db.pool).await, 1);
 
-        let claim = expect_ok(
-            read_claim(&tenant.db.pool, COLLECTION, "spec.policy").await,
-            "the claim",
-        )
-        .expect("the admitted target is reserved");
+        let claim = claim(&tenant.db.pool)
+            .await
+            .expect("the admitted target is reserved");
         assert_eq!(claim.request_id.as_deref(), Some(REQUEST));
     }
 
@@ -413,37 +415,29 @@ mod tests {
             "admit",
         );
 
+        let observed = observe(&tenant.db.pool).await;
         assert!(
-            expect_ok(
-                release(&tenant.db.pool, PRINCIPAL, REQUEST).await,
-                "the release"
-            ),
+            expect_ok(release(&tenant.db.pool, &observed).await, "the release"),
             "a staging intent releases"
         );
-        let stored = intent(&tenant.db.pool, PRINCIPAL, REQUEST)
-            .await
-            .expect("the released intent");
-        assert_eq!(stored.state, IntentState::Released);
-        assert_eq!(stored.attempt_seq, 0);
-        assert_eq!(
-            expect_ok(
-                read_claim(&tenant.db.pool, COLLECTION, "spec.policy").await,
-                "the claim"
-            ),
-            None,
+        let released = observe(&tenant.db.pool).await;
+        assert_eq!(released.state, IntentState::Released);
+        assert_eq!(released.attempt_seq, 0);
+        assert!(
+            claim(&tenant.db.pool).await.is_none(),
             "the release deletes this request's reservation"
         );
 
         assert!(
             !expect_ok(
-                release(&tenant.db.pool, PRINCIPAL, REQUEST).await,
+                release(&tenant.db.pool, &observed).await,
                 "the second release"
             ),
             "a released intent has nothing left to release"
         );
         assert_eq!(
-            intent(&tenant.db.pool, PRINCIPAL, REQUEST).await,
-            Some(stored),
+            observe(&tenant.db.pool).await,
+            released,
             "a second release moves nothing"
         );
     }
@@ -457,73 +451,56 @@ mod tests {
             admit(&tenant.db.pool, &record.intent(&targets)).await,
             "admit",
         );
+
+        let observed = observe(&tenant.db.pool).await;
         expect_ok(
-            release(&tenant.db.pool, PRINCIPAL, REQUEST).await,
+            release(&tenant.db.pool, &observed).await,
             "the first release",
         );
+        let released = observe(&tenant.db.pool).await;
 
         let seq = expect_ok(
-            retry(
-                &tenant.db.pool,
-                PRINCIPAL,
-                REQUEST,
-                "attempt-a",
-                LEASE,
-                &targets,
-            )
-            .await,
+            retry(&tenant.db.pool, &released, "attempt-a", LEASE, &targets).await,
             "the first retry",
         );
         assert_eq!(seq, Some(1));
-        let stored = intent(&tenant.db.pool, PRINCIPAL, REQUEST)
-            .await
-            .expect("the retried intent");
-        assert_eq!(stored.state, IntentState::Staging);
-        assert_eq!(stored.attempt.as_deref(), Some("attempt-a"));
-        assert_eq!(stored.attempt_seq, 1);
-        let claim = expect_ok(
-            read_claim(&tenant.db.pool, COLLECTION, "spec.policy").await,
-            "the claim",
-        )
-        .expect("the retry re-reserves the target");
-        assert_eq!(claim.state, ClaimState::Reserved);
+        let staged = observe(&tenant.db.pool).await;
+        assert_eq!(staged.state, IntentState::Staging);
+        assert_eq!(staged.attempt.as_deref(), Some("attempt-a"));
+        assert_eq!(staged.attempt_seq, 1);
+        assert_eq!(
+            claim(&tenant.db.pool)
+                .await
+                .expect("the retry re-reserves the target")
+                .state,
+            ClaimState::Reserved
+        );
 
-        // The second round trip advances the sequence the retry read, not a fixed one.
+        // The second round trip releases and advances the sequence it observed, not a fixed one.
         expect_ok(
-            release(&tenant.db.pool, PRINCIPAL, REQUEST).await,
+            release(&tenant.db.pool, &staged).await,
             "the second release",
         );
+        let released = observe(&tenant.db.pool).await;
         let seq = expect_ok(
-            retry(
-                &tenant.db.pool,
-                PRINCIPAL,
-                REQUEST,
-                "attempt-b",
-                LEASE,
-                &targets,
-            )
-            .await,
+            retry(&tenant.db.pool, &released, "attempt-b", LEASE, &targets).await,
             "the second retry",
         );
         assert_eq!(seq, Some(2));
-        let stored = intent(&tenant.db.pool, PRINCIPAL, REQUEST)
-            .await
-            .expect("the twice-retried intent");
-        assert_eq!(stored.attempt.as_deref(), Some("attempt-b"));
-        assert_eq!(stored.attempt_seq, 2);
+        let staged = observe(&tenant.db.pool).await;
+        assert_eq!(staged.attempt.as_deref(), Some("attempt-b"));
+        assert_eq!(staged.attempt_seq, 2);
         assert_eq!(
-            expect_ok(
-                read_claim(&tenant.db.pool, COLLECTION, "spec.policy").await,
-                "the claim"
-            )
-            .expect("the second retry re-reserves the target")
-            .state,
+            claim(&tenant.db.pool)
+                .await
+                .expect("the second retry re-reserves the target")
+                .state,
             ClaimState::Reserved
         );
     }
 
     #[tokio::test]
-    async fn a_concurrent_retry_pair_advances_once() {
+    async fn two_retries_from_one_observation_advance_once() {
         let tenant = tenant().await;
         let record = Record::new(PRINCIPAL, REQUEST, &json!({"state": "v1"}));
         let targets = [target("spec.policy")];
@@ -531,56 +508,83 @@ mod tests {
             admit(&tenant.db.pool, &record.intent(&targets)).await,
             "admit",
         );
-        expect_ok(
-            release(&tenant.db.pool, PRINCIPAL, REQUEST).await,
-            "the release",
+        let staged = observe(&tenant.db.pool).await;
+        expect_ok(release(&tenant.db.pool, &staged).await, "the release");
+
+        // Both retries decided from this one row, so both carry its sequence — and the second
+        // enters I1′ after the first has committed.
+        let observed = observe(&tenant.db.pool).await;
+        let first = expect_ok(
+            retry(&tenant.db.pool, &observed, "attempt-a", LEASE, &targets).await,
+            "the first retry",
+        );
+        let second = expect_ok(
+            retry(&tenant.db.pool, &observed, "attempt-b", LEASE, &targets).await,
+            "the second retry",
         );
 
-        let (left, right) = tokio::join!(
-            retry(
-                &tenant.db.pool,
-                PRINCIPAL,
-                REQUEST,
-                "attempt-a",
-                LEASE,
-                &targets
-            ),
-            retry(
-                &tenant.db.pool,
-                PRINCIPAL,
-                REQUEST,
-                "attempt-b",
-                LEASE,
-                &targets
-            ),
+        assert_eq!(first, Some(1), "the observation authorised one advance");
+        assert_eq!(
+            second, None,
+            "the loser matches nothing and has to re-decide"
         );
-        let answers = [
-            expect_ok(left, "the left retry"),
-            expect_ok(right, "the right retry"),
-        ];
-        let winners: Vec<(usize, Option<i64>)> = answers
-            .iter()
-            .copied()
-            .enumerate()
-            .filter(|(_, seq)| seq.is_some())
-            .collect();
-        assert_eq!(winners.len(), 1, "the pair advances once: {answers:?}");
-        assert_eq!(winners[0].1, Some(1));
-
-        let stored = intent(&tenant.db.pool, PRINCIPAL, REQUEST)
-            .await
-            .expect("the advanced intent");
+        let stored = observe(&tenant.db.pool).await;
         assert_eq!(stored.attempt_seq, 1);
         assert_eq!(stored.state, IntentState::Staging);
-        let winner = if winners[0].0 == 0 {
-            "attempt-a"
-        } else {
-            "attempt-b"
-        };
         assert_eq!(
             stored.attempt.as_deref(),
-            Some(winner),
+            Some("attempt-a"),
             "the winner's attempt is the one recorded"
+        );
+        assert_eq!(
+            claim(&tenant.db.pool)
+                .await
+                .expect("the winner's reservation stands")
+                .state,
+            ClaimState::Reserved
+        );
+    }
+
+    #[tokio::test]
+    async fn a_release_off_a_revoked_attempt_frees_nothing() {
+        let tenant = tenant().await;
+        let record = Record::new(PRINCIPAL, REQUEST, &json!({"state": "v1"}));
+        let targets = [target("spec.policy")];
+        expect_ok(
+            admit(&tenant.db.pool, &record.intent(&targets)).await,
+            "admit",
+        );
+
+        // The release decision's snapshot is the one its R1/R2 revocation ran against.
+        let decided = observe(&tenant.db.pool).await;
+        expect_ok(release(&tenant.db.pool, &decided).await, "the release");
+        let released = observe(&tenant.db.pool).await;
+        expect_ok(
+            retry(&tenant.db.pool, &released, "attempt-b", LEASE, &targets).await,
+            "the retry that advances past the revoked attempt",
+        );
+        let advanced = observe(&tenant.db.pool).await;
+        assert_eq!(advanced.attempt_seq, 1);
+        assert_eq!(advanced.state, IntentState::Staging);
+
+        assert!(
+            !expect_ok(
+                release(&tenant.db.pool, &decided).await,
+                "the stale release"
+            ),
+            "the revoked attempt's sequence releases nothing"
+        );
+        assert_eq!(
+            observe(&tenant.db.pool).await,
+            advanced,
+            "the newer attempt's row is untouched"
+        );
+        assert_eq!(
+            claim(&tenant.db.pool)
+                .await
+                .expect("the newer attempt keeps its reservation")
+                .state,
+            ClaimState::Reserved
         );
     }
 
@@ -594,43 +598,28 @@ mod tests {
             "admit",
         );
         settle(&tenant.db.pool, PRINCIPAL, REQUEST).await;
+        let settled = observe(&tenant.db.pool).await;
 
         assert_eq!(
             expect_ok(
-                retry(
-                    &tenant.db.pool,
-                    PRINCIPAL,
-                    REQUEST,
-                    "attempt-a",
-                    LEASE,
-                    &targets
-                )
-                .await,
+                retry(&tenant.db.pool, &settled, "attempt-a", LEASE, &targets).await,
                 "the retry"
             ),
             None,
             "a settled intent has no attempt to stage"
         );
-        let stored = intent(&tenant.db.pool, PRINCIPAL, REQUEST)
-            .await
-            .expect("the settled intent");
-        assert_eq!(stored.state, IntentState::Settled);
-        assert_eq!(stored.receipt, Some(ReceiptState::Committed));
-        assert_eq!(stored.attempt, None);
-        assert_eq!(stored.attempt_seq, 0);
+        let after = observe(&tenant.db.pool).await;
+        assert_eq!(after, settled, "the terminal row is untouched");
+        assert_eq!(after.state, IntentState::Settled);
+        assert_eq!(after.receipt, Some(ReceiptState::Committed));
 
         assert!(
-            !expect_ok(
-                release(&tenant.db.pool, PRINCIPAL, REQUEST).await,
-                "the release"
-            ),
+            !expect_ok(release(&tenant.db.pool, &settled).await, "the release"),
             "a settled intent cannot be released"
         );
-        let claim = expect_ok(
-            read_claim(&tenant.db.pool, COLLECTION, "spec.policy").await,
-            "the claim",
-        )
-        .expect("the settled intent's claim is left as it was");
+        let claim = claim(&tenant.db.pool)
+            .await
+            .expect("the settled intent's claim is left as it was");
         assert_eq!(claim.state, ClaimState::Reserved);
     }
 
@@ -644,42 +633,31 @@ mod tests {
             admit(&tenant.db.pool, &first.intent(&targets)).await,
             "the first admission",
         );
-        expect_ok(
-            release(&tenant.db.pool, PRINCIPAL, REQUEST).await,
-            "the release",
-        );
+        let staged = observe(&tenant.db.pool).await;
+        expect_ok(release(&tenant.db.pool, &staged).await, "the release");
         expect_ok(
             admit(&tenant.db.pool, &second.intent(&targets)).await,
             "the competing admission",
         );
 
+        let released = observe(&tenant.db.pool).await;
         let reject = expect_reject(
-            retry(
-                &tenant.db.pool,
-                PRINCIPAL,
-                REQUEST,
-                "attempt-a",
-                LEASE,
-                &targets,
-            )
-            .await,
+            retry(&tenant.db.pool, &released, "attempt-a", LEASE, &targets).await,
             "the retry",
         );
         assert_eq!(reject.code, SpokeRejectCode::RevisionConflict);
         assert_eq!(reason(&reject), Some(CLAIM_RESERVED));
-        let stored = intent(&tenant.db.pool, PRINCIPAL, REQUEST)
-            .await
-            .expect("the released intent");
-        assert_eq!(stored.state, IntentState::Released);
-        assert_eq!(stored.attempt_seq, 0);
         assert_eq!(
-            expect_ok(
-                read_claim(&tenant.db.pool, COLLECTION, "spec.policy").await,
-                "the claim"
-            )
-            .expect("the competing request still holds the claim")
-            .request_id
-            .as_deref(),
+            observe(&tenant.db.pool).await,
+            released,
+            "the advanced rows roll back together"
+        );
+        assert_eq!(
+            claim(&tenant.db.pool)
+                .await
+                .expect("the competing request still holds the claim")
+                .request_id
+                .as_deref(),
             Some("req-0002")
         );
     }
