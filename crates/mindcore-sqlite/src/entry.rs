@@ -1,8 +1,13 @@
 //! The write entry's statement layer over one tenant authority database.
 //!
-//! Every function here is one rule from `write-entry-orchestration.md` and issues its own
-//! `BEGIN IMMEDIATE` where the rule names a transaction (I1, I1′, I2, I3, activation). No
-//! transaction spans a Git write and no Git operation runs inside one: the orchestrator stages
+//! A rule is the atomic unit: `insert_intent` (I1), `advance_intent` (I1′), `release_claims` (I3),
+//! `publish_claim` (I2-repair) and `activate` each open one `BEGIN IMMEDIATE` and compose their
+//! statements over that transaction's connection. The statements themselves
+//! ([`insert_intent_row`], [`reserve_claim_row`], [`advance_intent_row`], [`release_intent_row`],
+//! [`release_claim_rows`], [`publish_claim_row`], [`insert_finding_row`]) take the caller's
+//! connection, so the I2 rule can join them without a second transaction or a second connection.
+//!
+//! No transaction spans a Git write and no Git operation runs inside one: the orchestrator stages
 //! outside, then calls the transaction that records the outcome.
 //!
 //! The tables carry no tenant column — the database file is the tenant — so each function takes
@@ -11,6 +16,8 @@
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use spoke_operations::{spoke_reject, SpokeReject, SpokeRejectCode, SpokeResult};
+use sqlx::pool::PoolConnection;
+use sqlx::sqlite::{Sqlite, SqliteConnection};
 use sqlx::{Row, SqlitePool};
 
 /// Unwrap a [`SpokeResult`], returning its refusal from the enclosing function.
@@ -32,11 +39,23 @@ pub const ACTIVATION_KEY: &str = "knowledge.activation";
 /// The value the activation marker holds once a tenant has seeded its legacy claims.
 pub const ACTIVATION_ACTIVE: &str = "active";
 
+/// The byte bound on a request id (`write-entry-orchestration.md` §1.1).
+///
+/// SQLite's `length()` counts characters, so the DDL's `CHECK` alone admits a multibyte id longer
+/// than 128 bytes; this layer is where the byte domain is enforced.
+const MAX_REQUEST_ID_BYTES: usize = 128;
+
 /// `details.reason` of a refusal whose intent or claim primary key is already taken.
 pub const REQUEST_ID_TAKEN: &str = "REQUEST_ID_TAKEN";
 
-/// `details.reason` of a refusal naming a claim another request reserves or a document occupies.
-pub const CLAIM_TAKEN: &str = "CLAIM_TAKEN";
+/// `details.reason` of a request id outside its 1–128-byte domain.
+pub const REQUEST_ID_REQUIRED: &str = "REQUEST_ID_REQUIRED";
+
+/// `details.reason` of a refusal naming a claim another request reserves.
+pub const CLAIM_RESERVED: &str = "CLAIM_RESERVED";
+
+/// `details.reason` of a refusal naming a document id an existing row already owns.
+pub const LEGACY_OCCUPIED: &str = "LEGACY_OCCUPIED";
 
 /// One named target of a write: a document's collection and entry id.
 ///
@@ -192,11 +211,46 @@ pub struct DependencyMove {
     pub observed_version: u64,
 }
 
-/// Insert one intent row (transaction I1's intent half).
+/// Transaction I1: record the intent and reserve every target, in one `BEGIN IMMEDIATE`.
+///
+/// One rule, one transaction: a target another request holds rolls the intent row back, so a
+/// write the gate refused leaves no intent and no reservation behind.
+pub async fn insert_intent(pool: &SqlitePool, intent: &NewIntent<'_>) -> SpokeResult<()> {
+    let mut tx = ok!(begin(pool, "the write intent transaction").await);
+    ok!(insert_intent_row(&mut tx, intent).await);
+    for target in intent.targets {
+        ok!(reserve_claim_row(
+            &mut tx,
+            intent.principal_id,
+            intent.request_id,
+            &ClaimTarget {
+                collection: &target.collection,
+                entry_id: &target.entry_id,
+            },
+        )
+        .await);
+    }
+    ok!(commit(tx, "the write intent transaction").await);
+    SpokeResult::Ok(())
+}
+
+/// Insert one intent row, inside the caller's transaction.
 ///
 /// The primary key is the write's identity, so a racing duplicate of the same
-/// `(principal_id, request_id)` is refused rather than merged: the winner's row stands.
-pub async fn insert_intent(pool: &SqlitePool, intent: &NewIntent<'_>) -> SpokeResult<()> {
+/// `(principal_id, request_id)` is refused rather than merged: the winner's row stands. The
+/// request id's byte bound is checked here, because `length()` in the DDL counts characters.
+pub async fn insert_intent_row(
+    conn: &mut SqliteConnection,
+    intent: &NewIntent<'_>,
+) -> SpokeResult<()> {
+    let bytes = intent.request_id.len();
+    if bytes == 0 || bytes > MAX_REQUEST_ID_BYTES {
+        return refusal(
+            SpokeRejectCode::InvalidInput,
+            REQUEST_ID_REQUIRED,
+            &format!("the request id is {bytes} bytes; the domain is 1 to {MAX_REQUEST_ID_BYTES}"),
+        );
+    }
     let targets = ok!(encode_targets(intent.targets));
     let dependencies = ok!(encode_dependencies(intent.dependencies));
     let now = now_stamp();
@@ -218,11 +272,11 @@ pub async fn insert_intent(pool: &SqlitePool, intent: &NewIntent<'_>) -> SpokeRe
     .bind(intent.lease_expires_at)
     .bind(&now)
     .bind(&now)
-    .execute(pool)
+    .execute(&mut *conn)
     .await;
     match inserted {
         Ok(_) => SpokeResult::Ok(()),
-        Err(error) if taken(&error) => conflict(
+        Err(error) if taken(&error) => refusal(
             SpokeRejectCode::IdempotencyConflict,
             REQUEST_ID_TAKEN,
             "this request id already holds an intent",
@@ -231,12 +285,9 @@ pub async fn insert_intent(pool: &SqlitePool, intent: &NewIntent<'_>) -> SpokeRe
     }
 }
 
-/// Advance one intent to `staging` under a new attempt (transaction I1′'s intent half).
+/// Transaction I1′: advance one intent to `staging` under a new attempt, in one transaction.
 ///
-/// The row is written only while it is not `settled` and still at `expected_attempt_seq`, the
-/// value the retry read, so a concurrent retry, the sweeper and this retry cannot both advance
-/// the same request. A row that moved under the caller answers `None`; the caller re-reads and
-/// re-decides.
+/// A row that moved under the caller answers `None`; the caller re-reads and re-decides.
 pub async fn advance_intent(
     pool: &SqlitePool,
     principal_id: &str,
@@ -245,25 +296,59 @@ pub async fn advance_intent(
     attempt: &str,
     lease_expires_at: &str,
 ) -> SpokeResult<Option<i64>> {
+    let mut tx = ok!(begin(pool, "the attempt transaction").await);
+    let advanced = ok!(advance_intent_row(
+        &mut tx,
+        principal_id,
+        request_id,
+        expected_attempt_seq,
+        attempt,
+        lease_expires_at,
+    )
+    .await);
+    ok!(commit(tx, "the attempt transaction").await);
+    SpokeResult::Ok(advanced)
+}
+
+/// Advance one intent row under a new attempt, inside the caller's transaction.
+///
+/// The row is written only while it is not `settled` and still at `expected_attempt_seq`, the
+/// value the retry read, so a concurrent retry, the sweeper and this retry cannot both advance
+/// the same request. An exhausted sequence refuses before the update: `attempt_seq + 1` would
+/// otherwise leave the integer domain, which SQLite would store as a `REAL` the `CHECK` admits.
+pub async fn advance_intent_row(
+    conn: &mut SqliteConnection,
+    principal_id: &str,
+    request_id: &str,
+    expected_attempt_seq: i64,
+    attempt: &str,
+    lease_expires_at: &str,
+) -> SpokeResult<Option<i64>> {
+    let Some(next) = expected_attempt_seq.checked_add(1) else {
+        return spoke_reject(
+            SpokeRejectCode::InternalError,
+            "the attempt sequence is exhausted; no further attempt can be recorded",
+            None,
+        );
+    };
     let advanced = sqlx::query(
         "UPDATE write_intents \
-         SET state = 'staging', attempt = ?, attempt_seq = attempt_seq + 1, \
+         SET state = 'staging', attempt = ?, attempt_seq = ?, \
              lease_expires_at = ?, updated_at = ? \
          WHERE principal_id = ? AND request_id = ? \
            AND state <> 'settled' AND attempt_seq = ?",
     )
     .bind(attempt)
+    .bind(next)
     .bind(lease_expires_at)
     .bind(now_stamp())
     .bind(principal_id)
     .bind(request_id)
     .bind(expected_attempt_seq)
-    .execute(pool)
+    .execute(&mut *conn)
     .await;
     match advanced {
-        Ok(result) if result.rows_affected() == 1 => {
-            SpokeResult::Ok(Some(expected_attempt_seq + 1))
-        }
+        Ok(result) if result.rows_affected() == 1 => SpokeResult::Ok(Some(next)),
         Ok(_) => SpokeResult::Ok(None),
         Err(error) => storage("the write intent could not be advanced", &error),
     }
@@ -331,13 +416,14 @@ pub async fn expired_intents(
     }
 }
 
-/// Reserve one document id for `(principal_id, request_id)` (transaction I1's claim half).
+/// Reserve one document id for `(principal_id, request_id)`, inside the caller's transaction.
 ///
-/// A claim another request reserves, or a document an existing row or file already occupies,
-/// refuses. Only an absent id becomes `reserved`, so no two requests can both believe they may
-/// create one document.
-pub async fn reserve_claim(
-    pool: &SqlitePool,
+/// A taken id is re-read in the same transaction and answered by what the row now holds: this
+/// request's own reservation is a no-op, another request's reads `CLAIM_RESERVED`, and an
+/// occupied row names the document that already exists. Only an absent id becomes `reserved`, so
+/// no two requests can both believe they may create one document.
+pub async fn reserve_claim_row(
+    conn: &mut SqliteConnection,
     principal_id: &str,
     request_id: &str,
     target: &ClaimTarget<'_>,
@@ -354,15 +440,42 @@ pub async fn reserve_claim(
     .bind(request_id)
     .bind(&now)
     .bind(&now)
-    .execute(pool)
+    .execute(&mut *conn)
     .await;
     match inserted {
         Ok(_) => SpokeResult::Ok(()),
-        Err(error) if taken(&error) => conflict(
-            SpokeRejectCode::RevisionConflict,
-            CLAIM_TAKEN,
-            "another write holds this document id",
-        ),
+        Err(error) if taken(&error) => {
+            let existing = ok!(read_claim_row(conn, target.collection, target.entry_id).await);
+            match existing {
+                Some(claim)
+                    if claim.state == ClaimState::Reserved
+                        && claim.principal_id.as_deref() == Some(principal_id)
+                        && claim.request_id.as_deref() == Some(request_id) =>
+                {
+                    SpokeResult::Ok(())
+                }
+                Some(claim) if claim.state == ClaimState::Reserved => refusal(
+                    SpokeRejectCode::RevisionConflict,
+                    CLAIM_RESERVED,
+                    "another write holds this document id",
+                ),
+                Some(claim) if claim.state == ClaimState::LegacyOccupied => refusal(
+                    SpokeRejectCode::KnowledgeEntryAlreadyExists,
+                    LEGACY_OCCUPIED,
+                    "an existing entry owns this document id",
+                ),
+                Some(_) => spoke_reject(
+                    SpokeRejectCode::KnowledgeEntryAlreadyExists,
+                    "a document already exists at this id",
+                    None,
+                ),
+                None => spoke_reject(
+                    SpokeRejectCode::InternalError,
+                    "the competing claim vanished inside its own transaction",
+                    None,
+                ),
+            }
+        }
         Err(error) => storage("the document claim could not be reserved", &error),
     }
 }
@@ -373,13 +486,23 @@ pub async fn read_claim(
     collection: &str,
     entry_id: &str,
 ) -> SpokeResult<Option<Claim>> {
+    let mut conn = ok!(connection(pool).await);
+    read_claim_row(&mut conn, collection, entry_id).await
+}
+
+/// Read one claim through the caller's connection.
+pub async fn read_claim_row(
+    conn: &mut SqliteConnection,
+    collection: &str,
+    entry_id: &str,
+) -> SpokeResult<Option<Claim>> {
     let row = sqlx::query(
         "SELECT collection, entry_id, state, principal_id, request_id, created_at, updated_at \
          FROM knowledge_claims WHERE collection = ? AND entry_id = ?",
     )
     .bind(collection)
     .bind(entry_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await;
     let row = match row {
         Ok(row) => row,
@@ -403,42 +526,142 @@ pub async fn read_claim(
     }))
 }
 
-/// Mark this request's reservation `published` (transaction I2's claim half).
+/// `details.reason` of a refusal naming a document the request did not declare.
+pub const DOCUMENT_REF_MISMATCH: &str = "DOCUMENT_REF_MISMATCH";
+
+/// Mark this request's reservation `published`, inside the caller's transaction.
 ///
-/// A repair writes the same row again, so the statement is idempotent: only a `reserved` row moves,
-/// and only while this request owns it. A row already `published` by this request is left alone.
-pub async fn publish_claim(
-    pool: &SqlitePool,
+/// A published claim carries no owner, so the owner is proved by the request's own intent: only
+/// an admitted request publishes, and only for a target its intent declared. The update then
+/// matches only a row this request still holds, so a repair writes nothing and its `updated_at`
+/// stands. A re-read answers every other case: a row already `published` for a declared target is
+/// the idempotent success, a row another request reserves is `CLAIM_RESERVED`, an occupied row
+/// names the existing document, and a reservation that vanished is an error, not a success.
+pub async fn publish_claim_row(
+    conn: &mut SqliteConnection,
     principal_id: &str,
     request_id: &str,
     target: &ClaimTarget<'_>,
 ) -> SpokeResult<()> {
+    let declared: Result<Option<String>, sqlx::Error> = sqlx::query_scalar(
+        "SELECT targets FROM write_intents WHERE principal_id = ? AND request_id = ?",
+    )
+    .bind(principal_id)
+    .bind(request_id)
+    .fetch_optional(&mut *conn)
+    .await;
+    let declared = match declared {
+        Ok(Some(targets)) => targets,
+        Ok(None) => {
+            return refusal(
+                SpokeRejectCode::InvalidInput,
+                REQUEST_ID_REQUIRED,
+                "this request has no admitted intent to publish",
+            )
+        }
+        Err(error) => return storage("the write intent could not be read", &error),
+    };
+    let declared: Vec<IntentTarget> = ok!(decode_json("targets", &declared));
+    if !declared
+        .iter()
+        .any(|named| named.collection == target.collection && named.entry_id == target.entry_id)
+    {
+        return refusal(
+            SpokeRejectCode::InvalidInput,
+            DOCUMENT_REF_MISMATCH,
+            "this request declared no such target",
+        );
+    }
     let published = sqlx::query(
         "UPDATE knowledge_claims SET state = 'published', principal_id = NULL, \
              request_id = NULL, updated_at = ? \
          WHERE collection = ? AND entry_id = ? \
-           AND (state = 'published' \
-                OR (state = 'reserved' AND principal_id = ? AND request_id = ?))",
+           AND state = 'reserved' AND principal_id = ? AND request_id = ?",
     )
     .bind(now_stamp())
     .bind(target.collection)
     .bind(target.entry_id)
     .bind(principal_id)
     .bind(request_id)
-    .execute(pool)
+    .execute(&mut *conn)
     .await;
-    match published {
-        Ok(_) => SpokeResult::Ok(()),
-        Err(error) => storage("the document claim could not be published", &error),
+    let published = match published {
+        Ok(result) => result.rows_affected(),
+        Err(error) => return storage("the document claim could not be published", &error),
+    };
+    if published == 1 {
+        return SpokeResult::Ok(());
+    }
+    match ok!(read_claim_row(conn, target.collection, target.entry_id).await) {
+        Some(claim) if claim.state == ClaimState::Published => SpokeResult::Ok(()),
+        Some(claim) if claim.state == ClaimState::Reserved => refusal(
+            SpokeRejectCode::RevisionConflict,
+            CLAIM_RESERVED,
+            "another write holds this document id",
+        ),
+        Some(_) => refusal(
+            SpokeRejectCode::KnowledgeEntryAlreadyExists,
+            LEGACY_OCCUPIED,
+            "an existing entry owns this document id",
+        ),
+        None => spoke_reject(
+            SpokeRejectCode::InternalError,
+            "the reservation this request published is absent",
+            None,
+        ),
     }
 }
 
-/// Delete this request's reservations for `targets` (transaction I3's claim half).
+/// Transaction I3: release the intent and delete this request's reservations, in one
+/// `BEGIN IMMEDIATE`.
+///
+/// The answer is whether the intent moved to `released`; a second release pass still deletes,
+/// and answers `false`.
+pub async fn release_claims(
+    pool: &SqlitePool,
+    principal_id: &str,
+    request_id: &str,
+    expected_attempt_seq: i64,
+    targets: &[ClaimTarget<'_>],
+) -> SpokeResult<bool> {
+    let mut tx = ok!(begin(pool, "the release transaction").await);
+    let released =
+        ok!(release_intent_row(&mut tx, principal_id, request_id, expected_attempt_seq,).await);
+    ok!(release_claim_rows(&mut tx, principal_id, request_id, targets).await);
+    ok!(commit(tx, "the release transaction").await);
+    SpokeResult::Ok(released)
+}
+
+/// Release one intent, inside the caller's transaction, guarded by the attempt the caller read.
+pub async fn release_intent_row(
+    conn: &mut SqliteConnection,
+    principal_id: &str,
+    request_id: &str,
+    expected_attempt_seq: i64,
+) -> SpokeResult<bool> {
+    let released = sqlx::query(
+        "UPDATE write_intents SET state = 'released', updated_at = ? \
+         WHERE principal_id = ? AND request_id = ? \
+           AND state = 'staging' AND attempt_seq = ?",
+    )
+    .bind(now_stamp())
+    .bind(principal_id)
+    .bind(request_id)
+    .bind(expected_attempt_seq)
+    .execute(&mut *conn)
+    .await;
+    match released {
+        Ok(result) => SpokeResult::Ok(result.rows_affected() == 1),
+        Err(error) => storage("the write intent could not be released", &error),
+    }
+}
+
+/// Delete this request's reservations for `targets`, inside the caller's transaction.
 ///
 /// A claim that already reads `published` is never deleted: a head first, a claim second, and a
 /// claim is never released while a head exists.
-pub async fn release_claims(
-    pool: &SqlitePool,
+pub async fn release_claim_rows(
+    conn: &mut SqliteConnection,
     principal_id: &str,
     request_id: &str,
     targets: &[ClaimTarget<'_>],
@@ -453,7 +676,7 @@ pub async fn release_claims(
         .bind(request_id)
         .bind(target.collection)
         .bind(target.entry_id)
-        .execute(pool)
+        .execute(&mut *conn)
         .await;
         if let Err(error) = released {
             return storage("the document claim could not be released", &error);
@@ -462,12 +685,51 @@ pub async fn release_claims(
     SpokeResult::Ok(())
 }
 
-/// Record one post-publication dependency finding (transaction I2's finding half).
+/// Mark this request's reservation `published` as its own transaction, for the I2 repair that
+/// writes the claim and nothing else.
+pub async fn publish_claim(
+    pool: &SqlitePool,
+    principal_id: &str,
+    request_id: &str,
+    target: &ClaimTarget<'_>,
+) -> SpokeResult<()> {
+    let mut tx = ok!(begin(pool, "the publish transaction").await);
+    ok!(publish_claim_row(&mut tx, principal_id, request_id, target).await);
+    ok!(commit(tx, "the publish transaction").await);
+    SpokeResult::Ok(())
+}
+
+/// Record one post-publication dependency finding as its own transaction.
+pub async fn insert_finding(
+    pool: &SqlitePool,
+    request_id: &str,
+    document_collection: &str,
+    document_entry_id: &str,
+    document_version: u64,
+    document_commit: &str,
+    moves: &[DependencyMove],
+) -> SpokeResult<()> {
+    let mut tx = ok!(begin(pool, "the finding transaction").await);
+    ok!(insert_finding_row(
+        &mut tx,
+        request_id,
+        document_collection,
+        document_entry_id,
+        document_version,
+        document_commit,
+        moves,
+    )
+    .await);
+    ok!(commit(tx, "the finding transaction").await);
+    SpokeResult::Ok(())
+}
+
+/// Record one post-publication dependency finding, inside the caller's transaction.
 ///
 /// The primary key makes the write idempotent: a repeated post-check inserts nothing, and the
 /// write stands.
-pub async fn insert_finding(
-    pool: &SqlitePool,
+pub async fn insert_finding_row(
+    conn: &mut SqliteConnection,
     request_id: &str,
     document_collection: &str,
     document_entry_id: &str,
@@ -505,7 +767,7 @@ pub async fn insert_finding(
     .bind(document_commit)
     .bind(moves)
     .bind(now_stamp())
-    .execute(pool)
+    .execute(&mut *conn)
     .await;
     match inserted {
         Ok(_) => SpokeResult::Ok(()),
@@ -513,7 +775,7 @@ pub async fn insert_finding(
     }
 }
 
-/// Every finding recorded for `request_id`, newest document first within one request.
+/// Every finding recorded for `request_id`, in document order.
 pub async fn read_findings(pool: &SqlitePool, request_id: &str) -> SpokeResult<Vec<WriteFinding>> {
     let rows = sqlx::query(
         "SELECT request_id, document_collection, document_entry_id, document_version, \
@@ -563,10 +825,7 @@ pub async fn is_activated(pool: &SqlitePool) -> SpokeResult<bool> {
 /// A second run reads the marker inside the same reservation and writes nothing. The single writer
 /// serializes two processes, so both cannot activate: the second reads the marker.
 pub async fn activate(pool: &SqlitePool) -> SpokeResult<u64> {
-    let mut tx = match pool.begin_with("BEGIN IMMEDIATE").await {
-        Ok(tx) => tx,
-        Err(error) => return storage("the activation transaction could not begin", &error),
-    };
+    let mut tx = ok!(begin(pool, "the activation transaction").await);
     let marker: Result<Option<String>, sqlx::Error> =
         sqlx::query_scalar("SELECT value FROM memory_provider_meta WHERE key = ?")
             .bind(ACTIVATION_KEY)
@@ -608,9 +867,33 @@ pub async fn activate(pool: &SqlitePool) -> SpokeResult<u64> {
     if let Err(error) = marked {
         return storage("the activation marker could not be written", &error);
     }
+    ok!(commit(tx, "the activation transaction").await);
+    SpokeResult::Ok(seeded)
+}
+
+/// One rule's transaction: the reservation that makes its statements one atomic unit.
+async fn begin(
+    pool: &SqlitePool,
+    context: &str,
+) -> SpokeResult<sqlx::Transaction<'static, Sqlite>> {
+    match pool.begin_with("BEGIN IMMEDIATE").await {
+        Ok(tx) => SpokeResult::Ok(tx),
+        Err(error) => storage(context, &error),
+    }
+}
+
+async fn commit(tx: sqlx::Transaction<'_, Sqlite>, context: &str) -> SpokeResult<()> {
     match tx.commit().await {
-        Ok(()) => SpokeResult::Ok(seeded),
-        Err(error) => storage("the activation transaction could not be committed", &error),
+        Ok(()) => SpokeResult::Ok(()),
+        Err(error) => storage(context, &error),
+    }
+}
+
+/// One pooled connection for a single statement outside a rule's transaction.
+async fn connection(pool: &SqlitePool) -> SpokeResult<PoolConnection<Sqlite>> {
+    match pool.acquire().await {
+        Ok(conn) => SpokeResult::Ok(conn),
+        Err(error) => storage("a connection could not be taken from the pool", &error),
     }
 }
 
@@ -627,8 +910,9 @@ fn encode_targets(targets: &[IntentTarget]) -> SpokeResult<String> {
 
 /// `[{"collection":…,"entry_id":…,"version":…}]` sorted by `(collection, entry_id)`.
 ///
-/// The value is rebuilt from the parsed declaration, never copied from request bytes, so one
-/// declaration has one stored spelling.
+/// The pair is total over an admissible declaration: step 1 refuses a duplicate triple, so one
+/// document cannot appear at two versions. The value is rebuilt from the parsed declaration,
+/// never copied from request bytes, so one declaration has one stored spelling.
 fn encode_dependencies(dependencies: &[Dependency]) -> SpokeResult<String> {
     let mut dependencies = dependencies.to_vec();
     dependencies.sort_by(|left, right| {
@@ -720,8 +1004,8 @@ fn corrupt<T>(column: &str, value: &str) -> SpokeResult<T> {
     )
 }
 
-/// The `details.reason` one already-taken key carries, with the code the step's rule names.
-fn conflict<T>(code: SpokeRejectCode, reason: &str, message: &str) -> SpokeResult<T> {
+/// The `details.reason` one refused step carries, with the code the step's rule names.
+fn refusal<T>(code: SpokeRejectCode, reason: &str, message: &str) -> SpokeResult<T> {
     let mut details = serde_json::Map::new();
     details.insert(
         "reason".to_string(),

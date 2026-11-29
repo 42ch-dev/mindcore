@@ -7,6 +7,11 @@
 //!
 //! Opening is lazy and cached for the process's life. The tenant set is the configured peer set,
 //! so the cache is bounded by configuration rather than by traffic, and no eviction runs.
+//!
+//! Paths are canonical the moment they are adopted: a linked tenant directory, or two directories
+//! resolving to one, would otherwise hand two cache keys one authority file and one repository.
+//! Distinct configured tenants that resolve to the same canonical directory are a configuration
+//! error and are refused, not shared.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -32,6 +37,8 @@ const MAX_TENANT: usize = 63;
 pub struct TenantDb {
     pub tenant: String,
     pub pool: SqlitePool,
+    /// This tenant's directory, canonical: no link and no `..` survives in it.
+    pub directory: PathBuf,
     /// This tenant's bare document repository, beside its authority database.
     pub repo_path: PathBuf,
 }
@@ -39,22 +46,29 @@ pub struct TenantDb {
 /// The tenant authorities under one root, each opened on first use and cached.
 #[derive(Clone)]
 pub struct TenantAuthorities {
-    root: PathBuf,
+    /// `<root>/tenants`, canonical once at open, so every tenant directory is compared on the
+    /// same resolved form.
+    tenants: PathBuf,
     opened: Arc<tokio::sync::Mutex<BTreeMap<String, Arc<TenantDb>>>>,
 }
 
 impl TenantAuthorities {
     /// Adopt `root` as the authority root and create `<root>/tenants` beneath it.
     ///
-    /// A root that cannot be created is an environment fault, not a caller's mistake: no wire
-    /// member ever names it.
+    /// The tenant directory is canonicalized once here, so every later tenant path is compared on
+    /// its resolved form and a linked component cannot make two names one directory. A root that
+    /// cannot be created is an environment fault, not a caller's mistake: no wire member names it.
     pub async fn open(root: PathBuf) -> SpokeResult<Self> {
         let tenants = root.join(TENANTS);
         if let Err(error) = std::fs::create_dir_all(&tenants) {
             return unopenable(&tenants, &error.to_string());
         }
+        let tenants = match std::fs::canonicalize(&tenants) {
+            Ok(canonical) => canonical,
+            Err(error) => return unopenable(&tenants, &error.to_string()),
+        };
         SpokeResult::Ok(Self {
-            root,
+            tenants,
             opened: Arc::new(tokio::sync::Mutex::new(BTreeMap::new())),
         })
     }
@@ -64,6 +78,12 @@ impl TenantAuthorities {
     /// A tenant name that is not one directory component is refused before any path is built, so
     /// no name can select a directory outside `<root>/tenants`. The cache lock is held across the
     /// open, so two concurrent callers cannot build two pools for one tenant.
+    ///
+    /// The directory is canonicalized and must be a direct child of the root: a symbolic link is
+    /// refused rather than followed, because a link would let one tenant name another tenant's
+    /// authority file and repository. For the same reason a directory another name already
+    /// resolved to is refused — two configured tenants pointing at one directory is a
+    /// configuration error, and sharing it would defeat the one-handle-per-tenant guarantee.
     ///
     /// An invalid name answers `INTERNAL_ERROR`: config load refuses a peer row's invalid token
     /// before a peer can carry one, so reaching this guard is a deployment fault, not caller input.
@@ -75,11 +95,23 @@ impl TenantAuthorities {
         if let Some(db) = opened.get(tenant) {
             return SpokeResult::Ok(Arc::clone(db));
         }
-        let directory = self.root.join(TENANTS).join(tenant);
+        let directory = self.tenants.join(tenant);
         if let Err(error) = std::fs::create_dir_all(&directory) {
             return unopenable(&directory, &error.to_string());
         }
-        let db = match open_tenant(tenant, &directory).await {
+        let canonical = match std::fs::canonicalize(&directory) {
+            Ok(canonical) => canonical,
+            Err(error) => return unopenable(&directory, &error.to_string()),
+        };
+        // A path that resolves to anything but its own direct child is a link into another
+        // tenant's directory: refuse it instead of handing two names one authority file.
+        if canonical != directory {
+            return unopenable(
+                &directory,
+                "the tenant directory is a link or resolves outside the tenant root",
+            );
+        }
+        let db = match open_tenant(tenant, &canonical).await {
             SpokeResult::Ok(db) => Arc::new(db),
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
@@ -92,16 +124,15 @@ impl TenantAuthorities {
     /// This is the startup warm: a peer never pays for a first-use open, and no write can race
     /// its tenant's activation.
     pub async fn open_all(&self) -> SpokeResult<Vec<String>> {
-        let tenants = self.root.join(TENANTS);
-        let entries = match std::fs::read_dir(&tenants) {
+        let entries = match std::fs::read_dir(&self.tenants) {
             Ok(entries) => entries,
-            Err(error) => return unopenable(&tenants, &error.to_string()),
+            Err(error) => return unopenable(&self.tenants, &error.to_string()),
         };
         let mut names = Vec::new();
         for entry in entries {
             let entry = match entry {
                 Ok(entry) => entry,
-                Err(error) => return unopenable(&tenants, &error.to_string()),
+                Err(error) => return unopenable(&self.tenants, &error.to_string()),
             };
             let path = entry.path();
             if !path.is_dir() {
@@ -146,6 +177,7 @@ async fn open_tenant(tenant: &str, directory: &Path) -> SpokeResult<TenantDb> {
     SpokeResult::Ok(TenantDb {
         tenant: tenant.to_string(),
         pool,
+        directory: directory.to_path_buf(),
         repo_path: directory.join("knowledge.git"),
     })
 }

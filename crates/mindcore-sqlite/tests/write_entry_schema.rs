@@ -10,19 +10,23 @@
 use std::sync::Arc;
 
 use serde_json::json;
-use sqlx::{Row, SqlitePool};
+use sqlx::{Connection, Row, SqlitePool};
 use tempfile::TempDir;
 
 use mindcore_sqlite::entry::{
     activate, advance_intent, insert_finding, insert_intent, is_activated, publish_claim,
-    read_claim, read_findings, read_intent, release_claims, reserve_claim, ClaimState, ClaimTarget,
-    Dependency, DependencyMove, IntentState, IntentTarget, NewIntent, ACTIVATION_ACTIVE,
-    ACTIVATION_KEY,
+    read_claim, read_findings, read_intent, release_claims, reserve_claim_row, ClaimState,
+    ClaimTarget, Dependency, DependencyMove, IntentState, IntentTarget, NewIntent,
+    ACTIVATION_ACTIVE, ACTIVATION_KEY,
 };
 use mindcore_sqlite::{is_tenant_token, TenantAuthorities};
 use spoke_operations::{SpokeRejectCode, SpokeResult};
 
 const DIGEST: &str = "00000000000000000000000000000000000000000000000000000000000000ff";
+
+/// One non-empty move list: the finding row valid in every member except the one under test.
+const MOVES: &str =
+    r#"[{"collection":"c1","entry_id":"spec.dep","declared_version":2,"observed_version":3}]"#;
 
 /// One write_intents row's sixteen members, in declared order.
 #[derive(Clone)]
@@ -126,10 +130,28 @@ async fn tenant(temp: &TempDir, name: &str) -> Arc<mindcore_sqlite::TenantDb> {
     }
 }
 
-fn check_violation(error: sqlx::Error, context: &str) {
-    match &error {
-        sqlx::Error::Database(database) if database.is_check_violation() => {}
-        other => panic!("{context}: expected a CHECK violation, got {other:?}"),
+/// One reservation as its own transaction, the way a rule composes [`reserve_claim_row`].
+async fn reserve(
+    pool: &SqlitePool,
+    principal_id: &str,
+    request_id: &str,
+    target: &ClaimTarget<'_>,
+) -> SpokeResult<()> {
+    let mut conn = match pool.acquire().await {
+        Ok(conn) => conn,
+        Err(error) => panic!("a connection: {error}"),
+    };
+    let mut tx = match conn.begin_with("BEGIN IMMEDIATE").await {
+        Ok(tx) => tx,
+        Err(error) => panic!("a transaction: {error}"),
+    };
+    let reserved = reserve_claim_row(&mut tx, principal_id, request_id, target).await;
+    if !matches!(reserved, SpokeResult::Ok(())) {
+        return reserved;
+    }
+    match tx.commit().await {
+        Ok(()) => SpokeResult::Ok(()),
+        Err(error) => panic!("commit: {error}"),
     }
 }
 
@@ -305,7 +327,10 @@ async fn every_write_intent_check_refuses_a_violating_row() {
         ),
         (
             "negative attempt sequence",
-            Box::new(|r| r.attempt_seq = -1),
+            Box::new(|r| {
+                r.attempt = Some("a1".to_string());
+                r.attempt_seq = -1;
+            }),
         ),
         (
             "an attempt at sequence zero",
@@ -369,18 +394,28 @@ async fn every_write_intent_check_refuses_a_violating_row() {
         ),
     ];
 
+    // Every case runs: one case that admits its row must not hide the others, and a mutation of
+    // one constraint must redden exactly its own case.
+    let mut failures = Vec::new();
     for (index, (context, mutate)) in cases.iter().enumerate() {
         let mut row = IntentRow {
             request_id: format!("case-{index}"),
             ..IntentRow::default()
         };
         mutate(&mut row);
-        let error = insert_row(&db.pool, &row)
-            .await
-            .err()
-            .unwrap_or_else(|| panic!("{context} must be refused"));
-        check_violation(error, context);
+        match insert_row(&db.pool, &row).await {
+            Ok(()) => failures.push(format!("{context}: admitted")),
+            Err(error)
+                if error
+                    .as_database_error()
+                    .is_some_and(|database| database.is_check_violation()) => {}
+            Err(error) => failures.push(format!("{context}: not a CHECK violation ({error})")),
+        }
     }
+    assert!(
+        failures.is_empty(),
+        "each case violates exactly one CHECK: {failures:#?}"
+    );
 
     let duplicate = IntentRow {
         request_id: valid.request_id.clone(),
@@ -473,13 +508,21 @@ async fn every_claim_check_refuses_a_violating_row() {
             Some("r1"),
         ),
     ];
+    let mut failures = Vec::new();
     for (context, collection, entry_id, state, principal, request) in cases {
-        let error = insert_claim(&db.pool, collection, entry_id, state, principal, request)
-            .await
-            .err()
-            .unwrap_or_else(|| panic!("{context} must be refused"));
-        check_violation(error, context);
+        match insert_claim(&db.pool, collection, entry_id, state, principal, request).await {
+            Ok(()) => failures.push(format!("{context}: admitted")),
+            Err(error)
+                if error
+                    .as_database_error()
+                    .is_some_and(|database| database.is_check_violation()) => {}
+            Err(error) => failures.push(format!("{context}: not a CHECK violation ({error})")),
+        }
     }
+    assert!(
+        failures.is_empty(),
+        "each case violates exactly one CHECK: {failures:#?}"
+    );
 
     unique_violation(
         insert_claim(&db.pool, "c1", "spec.a", "published", None, None)
@@ -527,26 +570,19 @@ async fn every_finding_check_refuses_a_violating_row() {
     }
 
     let commit = "5f1c2d9e07ab34c8d61e0b9a7f3c48e2d5107b6a";
-    let moves = json!([{
-        "collection": "c1",
-        "entry_id": "spec.dep",
-        "declared_version": 2,
-        "observed_version": 3
-    }])
-    .to_string();
+    let moves = MOVES;
 
     assert!(
-        insert_finding_row(&db.pool, "r1", "c1", "spec.a", 1, commit, &moves)
+        insert_finding_row(&db.pool, "r1", "c1", "spec.a", 1, commit, moves)
             .await
             .is_ok(),
         "a finding inserts"
     );
 
     let cases: [FindingCase; 7] = [
-        ("empty request", "", "c1", "spec.a", 1, commit, "[]"),
-        ("empty collection", "r2", "", "spec.a", 1, commit, "[]"),
-        ("empty entry id", "r2", "c1", "", 1, commit, "[]"),
-        ("version zero", "r2", "c1", "spec.a", 0, commit, "[]"),
+        ("empty collection", "r2", "", "spec.a", 1, commit, moves),
+        ("empty entry id", "r2", "c1", "", 1, commit, moves),
+        ("version zero", "r2", "c1", "spec.a", 0, commit, moves),
         (
             "a commit that is not forty bytes",
             "r2",
@@ -554,23 +590,34 @@ async fn every_finding_check_refuses_a_violating_row() {
             "spec.a",
             1,
             &commit[..39],
-            "[]",
+            moves,
         ),
         ("moves empty", "r2", "c1", "spec.a", 1, commit, "[]"),
         ("moves not JSON", "r2", "c1", "spec.a", 1, commit, "nope"),
+        ("moves an object", "r2", "c1", "spec.a", 1, commit, "{}"),
     ];
+    let mut failures = Vec::new();
     for (context, request, collection, entry_id, version, commit, moves) in cases {
-        let error = insert_finding_row(
+        match insert_finding_row(
             &db.pool, request, collection, entry_id, version, commit, moves,
         )
         .await
-        .err()
-        .unwrap_or_else(|| panic!("{context} must be refused"));
-        check_violation(error, context);
+        {
+            Ok(()) => failures.push(format!("{context}: admitted")),
+            Err(error)
+                if error
+                    .as_database_error()
+                    .is_some_and(|database| database.is_check_violation()) => {}
+            Err(error) => failures.push(format!("{context}: not a CHECK violation ({error})")),
+        }
     }
+    assert!(
+        failures.is_empty(),
+        "each case violates exactly one CHECK: {failures:#?}"
+    );
 
     unique_violation(
-        insert_finding_row(&db.pool, "r1", "c1", "spec.a", 1, commit, &moves)
+        insert_finding_row(&db.pool, "r1", "c1", "spec.a", 1, commit, moves)
             .await
             .expect_err("one request records one finding per document"),
         "the finding primary key",
@@ -622,17 +669,16 @@ async fn two_tenants_hold_disjoint_intents_and_claims() {
     )
     .await
     .expect_ok("the intent under acme");
-    reserve_claim(
-        &acme.pool,
-        "p1",
-        "r1",
-        &ClaimTarget {
-            collection: "c1",
-            entry_id: "spec.a",
-        },
-    )
-    .await
-    .expect_ok("the claim under acme");
+
+    // I1 reserves the intent's own targets, so `globex` reading `spec.a` proves both halves.
+    match read_claim(&acme.pool, "c1", "spec.a").await {
+        SpokeResult::Ok(claim) => assert_eq!(
+            claim.expect("acme reserved its target").state,
+            ClaimState::Reserved,
+            "the intent's transaction reserved the target"
+        ),
+        SpokeResult::Reject(reject) => panic!("{reject:?}"),
+    }
 
     match read_intent(&globex.pool, "p1", "r1").await {
         SpokeResult::Ok(intent) => assert!(intent.is_none(), "globex cannot see acme's intent"),
@@ -724,6 +770,214 @@ async fn a_tenant_name_is_one_directory_component() {
     assert!(
         !temp.path().join("root").join("escape").exists(),
         "no directory outside the tenant root is created"
+    );
+}
+
+#[tokio::test]
+async fn a_refused_reservation_rolls_the_whole_intent_back() {
+    let temp = TempDir::new().expect("temporary root");
+    let db = tenant(&temp, "atomic-intent").await;
+
+    let held = ClaimTarget {
+        collection: "c1",
+        entry_id: "spec.b",
+    };
+    reserve(&db.pool, "p9", "r9", &held)
+        .await
+        .expect_ok("another request holds one target");
+
+    let targets = [
+        IntentTarget {
+            collection: "c1".to_string(),
+            entry_id: "spec.a".to_string(),
+        },
+        IntentTarget {
+            collection: "c1".to_string(),
+            entry_id: "spec.b".to_string(),
+        },
+    ];
+    let inserted = insert_intent(
+        &db.pool,
+        &NewIntent {
+            principal_id: "p1",
+            request_id: "r1",
+            session_id: "s1",
+            request_digest: DIGEST,
+            tool: "knowledge-port",
+            compiler: "canonical-knowledge/2",
+            targets: &targets,
+            dependencies: &[],
+            lease_expires_at: "2026-11-30T01:00:00Z",
+        },
+    )
+    .await;
+    match inserted {
+        SpokeResult::Reject(reject) => assert_eq!(reject.code, SpokeRejectCode::RevisionConflict),
+        SpokeResult::Ok(()) => panic!("the second target is held"),
+    }
+    assert!(
+        read_intent(&db.pool, "p1", "r1")
+            .await
+            .expect_ok("read the refused intent")
+            .is_none(),
+        "the refused transaction leaves no intent behind"
+    );
+    assert!(
+        read_claim(&db.pool, "c1", "spec.a")
+            .await
+            .expect_ok("read the first target")
+            .is_none(),
+        "the reservation the same transaction wrote is rolled back"
+    );
+    assert_eq!(
+        read_claim(&db.pool, "c1", "spec.b")
+            .await
+            .expect_ok("read the held target")
+            .expect("the holder's claim stands")
+            .request_id
+            .as_deref(),
+        Some("r9"),
+        "the loser cannot disturb the winner"
+    );
+}
+
+#[tokio::test]
+async fn the_request_id_domain_is_counted_in_bytes() {
+    let temp = TempDir::new().expect("temporary root");
+    let db = tenant(&temp, "request-id-bytes").await;
+    let targets = [IntentTarget {
+        collection: "c1".to_string(),
+        entry_id: "spec.a".to_string(),
+    }];
+
+    // 64 two-byte characters: 64 characters, which the DDL's `CHECK` would admit, and 128 bytes.
+    let boundary = "é".repeat(64);
+    assert_eq!(boundary.len(), 128, "the boundary case is 128 bytes");
+    insert(&db.pool, "p1", &boundary, &targets)
+        .await
+        .expect_ok("a 128-byte request id is inside the domain");
+
+    let over = "é".repeat(65);
+    assert_eq!(over.len(), 130, "the refused case is 130 bytes");
+    match insert(&db.pool, "p1", &over, &targets).await {
+        SpokeResult::Reject(reject) => {
+            assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
+            assert_eq!(
+                reject.details.expect("details").get("reason").cloned(),
+                Some(json!("REQUEST_ID_REQUIRED"))
+            );
+        }
+        SpokeResult::Ok(()) => panic!("a request id over 128 bytes must be refused"),
+    }
+    assert!(
+        read_intent(&db.pool, "p1", &over)
+            .await
+            .expect_ok("read the refused intent")
+            .is_none(),
+        "nothing is recorded for a refused id"
+    );
+}
+
+#[tokio::test]
+async fn an_exhausted_attempt_sequence_refuses_and_leaves_the_row() {
+    let temp = TempDir::new().expect("temporary root");
+    let db = tenant(&temp, "attempt-overflow").await;
+    let targets = [IntentTarget {
+        collection: "c1".to_string(),
+        entry_id: "spec.a".to_string(),
+    }];
+    insert(&db.pool, "p1", "r1", &targets)
+        .await
+        .expect_ok("the intent");
+    sqlx::query(
+        "UPDATE write_intents SET attempt = 'last', attempt_seq = ? WHERE principal_id = ? \
+         AND request_id = ?",
+    )
+    .bind(i64::MAX)
+    .bind("p1")
+    .bind("r1")
+    .execute(&db.pool)
+    .await
+    .expect("stage the last attempt");
+
+    match advance_intent(
+        &db.pool,
+        "p1",
+        "r1",
+        i64::MAX,
+        "next",
+        "2026-11-30T02:00:00Z",
+    )
+    .await
+    {
+        SpokeResult::Reject(reject) => assert_eq!(reject.code, SpokeRejectCode::InternalError),
+        SpokeResult::Ok(_) => panic!("the sequence cannot advance past i64::MAX"),
+    }
+    let intent = read_intent(&db.pool, "p1", "r1")
+        .await
+        .expect_ok("re-read the intent")
+        .expect("the intent exists");
+    assert_eq!(
+        intent.attempt.as_deref(),
+        Some("last"),
+        "the row is unchanged"
+    );
+    assert_eq!(intent.attempt_seq, i64::MAX);
+}
+
+/// One intent as its own transaction, with one target per named document.
+async fn insert(
+    pool: &SqlitePool,
+    principal_id: &str,
+    request_id: &str,
+    targets: &[IntentTarget],
+) -> SpokeResult<()> {
+    insert_intent(
+        pool,
+        &NewIntent {
+            principal_id,
+            request_id,
+            session_id: "s1",
+            request_digest: DIGEST,
+            tool: "knowledge-port",
+            compiler: "canonical-knowledge/2",
+            targets,
+            dependencies: &[],
+            lease_expires_at: "2026-11-30T01:00:00Z",
+        },
+    )
+    .await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_linked_tenant_directory_is_refused_before_it_opens() {
+    let temp = TempDir::new().expect("temporary root");
+    let authorities = TenantAuthorities::open(temp.path().join("root"))
+        .await
+        .expect_ok("authority root");
+    let real = authorities
+        .for_tenant("acme")
+        .await
+        .expect_ok("the real tenant");
+
+    let tenants = temp.path().join("root").join("tenants");
+    std::os::unix::fs::symlink(&real.directory, tenants.join("globex"))
+        .expect("link one tenant at another");
+
+    match authorities.for_tenant("globex").await {
+        SpokeResult::Reject(reject) => {
+            assert_eq!(reject.code, SpokeRejectCode::InternalError);
+        }
+        SpokeResult::Ok(_) => panic!("two names must not reach one authority"),
+    }
+    assert!(
+        !tenants.join("globex").join("knowledge.git").exists(),
+        "no repository is created behind the link"
+    );
+    assert!(
+        std::fs::canonicalize(tenants.join("globex")).expect("the link resolves") == real.directory,
+        "the link still points at the tenant it aliases"
     );
 }
 
@@ -847,10 +1101,19 @@ async fn a_claim_moves_reserved_to_published_and_releases_only_while_reserved() 
         entry_id: "spec.b",
     };
 
-    reserve_claim(&db.pool, "p1", "r1", &target)
-        .await
-        .expect_ok("reserve");
-    reserve_claim(&db.pool, "p1", "r1", &other)
+    // I1 admits the request and reserves its own target in one transaction; I2 then publishes it.
+    insert(
+        &db.pool,
+        "p1",
+        "r1",
+        &[IntentTarget {
+            collection: "c1".to_string(),
+            entry_id: "spec.a".to_string(),
+        }],
+    )
+    .await
+    .expect_ok("admit the request");
+    reserve(&db.pool, "p1", "r1", &other)
         .await
         .expect_ok("reserve the second id");
     let claim = read_claim(&db.pool, "c1", "spec.a")
@@ -861,17 +1124,33 @@ async fn a_claim_moves_reserved_to_published_and_releases_only_while_reserved() 
     assert_eq!(claim.principal_id.as_deref(), Some("p1"));
     assert_eq!(claim.request_id.as_deref(), Some("r1"));
 
-    let contention = reserve_claim(&db.pool, "p2", "r2", &target).await;
+    let contention = reserve(&db.pool, "p2", "r2", &target).await;
     match contention {
         SpokeResult::Reject(reject) => {
             assert_eq!(reject.code, SpokeRejectCode::RevisionConflict);
             assert_eq!(
                 reject.details.expect("details").get("reason").cloned(),
-                Some(json!("CLAIM_TAKEN"))
+                Some(json!("CLAIM_RESERVED")),
+                "the wire rule names the reservation, not the losing insert"
             );
         }
         SpokeResult::Ok(()) => panic!("two requests cannot reserve one id"),
     }
+    assert_eq!(
+        read_claim(&db.pool, "c1", "spec.a")
+            .await
+            .expect_ok("read the contended id")
+            .expect("the reservation stands")
+            .request_id
+            .as_deref(),
+        Some("r1"),
+        "the refused reservation changed nothing"
+    );
+
+    // A replay of the same reservation by its own request is a no-op.
+    reserve(&db.pool, "p1", "r1", &target)
+        .await
+        .expect_ok("a replay of one's own reservation");
 
     publish_claim(&db.pool, "p1", "r1", &target)
         .await
@@ -887,7 +1166,79 @@ async fn a_claim_moves_reserved_to_published_and_releases_only_while_reserved() 
     );
     assert_eq!(published.request_id, None);
 
-    release_claims(&db.pool, "p1", "r1", &[target, other])
+    // A repair writes the same published row again and leaves its stamp alone.
+    publish_claim(&db.pool, "p1", "r1", &target)
+        .await
+        .expect_ok("a repair of an already-published claim");
+    assert_eq!(
+        read_claim(&db.pool, "c1", "spec.a")
+            .await
+            .expect_ok("read the repaired id")
+            .expect("the published claim stays")
+            .updated_at,
+        published.updated_at,
+        "a repair does not rewrite updated_at"
+    );
+    match publish_claim(&db.pool, "p9", "r9", &target).await {
+        SpokeResult::Reject(reject) => assert_eq!(
+            reject.code,
+            SpokeRejectCode::InvalidInput,
+            "a request with no admitted intent cannot publish"
+        ),
+        SpokeResult::Ok(()) => panic!("only an admitted request may publish"),
+    }
+    match publish_claim(
+        &db.pool,
+        "p1",
+        "r1",
+        &ClaimTarget {
+            collection: "c1",
+            entry_id: "spec.never",
+        },
+    )
+    .await
+    {
+        SpokeResult::Reject(reject) => assert_eq!(
+            reject.code,
+            SpokeRejectCode::InvalidInput,
+            "a target the intent never declared cannot be published"
+        ),
+        SpokeResult::Ok(()) => panic!("a request publishes only its declared targets"),
+    }
+    // A declared target whose reservation vanished is a contradiction, not a success.
+    sqlx::query(
+        "INSERT INTO write_intents (\
+             principal_id, request_id, session_id, request_digest, tool, compiler, targets, \
+             dependencies, state, attempt, attempt_seq, lease_expires_at, receipt, outcomes, \
+             created_at, updated_at\
+         ) VALUES ('p2', 'r2', 's1', ?, 'knowledge-port', 'canonical-knowledge/2', \
+                   '[{\"collection\":\"c1\",\"entry_id\":\"spec.never\"}]', '[]', 'staging', \
+                   NULL, 0, '2026-11-30T01:00:00Z', NULL, NULL, 'now', 'now')",
+    )
+    .bind(DIGEST)
+    .execute(&db.pool)
+    .await
+    .expect("an intent whose reservation never landed");
+    match publish_claim(
+        &db.pool,
+        "p2",
+        "r2",
+        &ClaimTarget {
+            collection: "c1",
+            entry_id: "spec.never",
+        },
+    )
+    .await
+    {
+        SpokeResult::Reject(reject) => assert_eq!(
+            reject.code,
+            SpokeRejectCode::InternalError,
+            "an absent reservation is an error, not a silent success"
+        ),
+        SpokeResult::Ok(()) => panic!("a reservation that does not exist cannot be published"),
+    }
+
+    release_claims(&db.pool, "p1", "r1", 0, &[target, other])
         .await
         .expect_ok("release");
     assert!(

@@ -63,7 +63,8 @@ async fn each_tenant_gets_its_own_repository_beside_its_authority() {
     expect_ok(repos.for_tenant("acme").await, "open acme's store");
     expect_ok(repos.for_tenant("globex").await, "open globex's store");
 
-    let root = temp.path().join("root").join("tenants");
+    let root = std::fs::canonicalize(temp.path().join("root").join("tenants"))
+        .expect("the tenant root exists");
     assert_eq!(
         acme.repo_path,
         root.join("acme").join("knowledge.git"),
