@@ -542,11 +542,23 @@ pub fn recover(repo: &Repo) -> Result<(), KnowledgeError> {
     Ok(())
 }
 
+/// The batch record a decision ref points at.
+///
+/// `NotFound` means exactly one thing here: **no decision ref**. A ref that exists but whose
+/// commit cannot be read is corruption — the ref outlived its object — and answering `NotFound`
+/// for it would tell a caller (and `settle`'s probe) that the operation was never decided,
+/// silently skipping recovery of a decided batch. Every object-level failure after the ref is
+/// found is therefore `ProviderFailed`.
 fn read_batch(repo: &Repo, operation_id: &str) -> Result<BatchRecord, KnowledgeError> {
     let commit = repo
         .read_ref(&refs::batch(operation_id)?)?
         .ok_or_else(|| KnowledgeError::NotFound(format!("batch {operation_id}")))?;
-    let bytes = objects::read_document(&repo.local(), commit)?;
+    let bytes = objects::read_document(&repo.local(), commit).map_err(|error| match error {
+        KnowledgeError::NotFound(_) => KnowledgeError::ProviderFailed(format!(
+            "batch ref {operation_id} names commit {commit}, which is missing from the store"
+        )),
+        other => other,
+    })?;
     serde_json::from_slice(&bytes).map_err(|error| {
         KnowledgeError::ProviderFailed(format!("batch record {operation_id}: {error}"))
     })
@@ -1910,6 +1922,67 @@ mod tests {
                 })
                 .await,
             Err(mindcore_spi::knowledge::KnowledgeError::AttemptRevoked)
+        );
+    }
+
+    /// A decision ref whose commit is missing is corruption, not an undecided operation.
+    ///
+    /// `NotFound` from the probe means "no decision ref" and drives the never-decided path. If an
+    /// object-level miss also answered `NotFound`, a store whose batch object had been pruned
+    /// would look undecided and recovery would silently skip it. The ref existing is the fact
+    /// that distinguishes the two, so it must produce `ProviderFailed`.
+    #[tokio::test]
+    async fn a_decision_ref_with_a_missing_object_is_corruption_not_absence() {
+        let (dir, store) = store().await;
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let document = entry("orphaned-batch");
+        let candidate = stage_one(&store, &attempt, &document, None, b"# O\n").await;
+        store
+            .publish_batch(
+                "op-orphaned",
+                &attempt,
+                std::slice::from_ref(&candidate),
+                None,
+                false,
+            )
+            .await
+            .expect("decide");
+        let batch_commit = store
+            .repo()
+            .read_ref(&crate::store::refs::batch("op-orphaned").expect("ref"))
+            .expect("read")
+            .expect("decision");
+
+        // Delete the record commit's loose object, leaving the ref in place: the ref outlives its
+        // object, which is exactly the corruption this branch reports.
+        let hex = batch_commit.to_string();
+        let loose = dir.path().join("objects").join(&hex[..2]).join(&hex[2..]);
+        std::fs::remove_file(&loose).expect("remove the record object");
+        assert!(
+            store
+                .repo()
+                .read_ref(&crate::store::refs::batch("op-orphaned").expect("ref"))
+                .expect("read")
+                .is_some(),
+            "the ref survives, which is what makes this corruption rather than absence"
+        );
+
+        assert!(
+            matches!(
+                super::read_batch(store.repo(), "op-orphaned"),
+                Err(mindcore_spi::knowledge::KnowledgeError::ProviderFailed(_))
+            ),
+            "a ref whose object is gone must not read as an undecided operation"
+        );
+        // And through `settle`, so the probe cannot swallow it either.
+        assert!(matches!(
+            super::settle(store.repo(), "op-orphaned", batch_commit),
+            Err(mindcore_spi::knowledge::KnowledgeError::ProviderFailed(_))
+        ));
+        // A genuinely undecided id still answers `Ok(None)` — the distinction the branch exists for.
+        assert_eq!(
+            super::settle(store.repo(), "op-never-decided", batch_commit),
+            Ok(None)
         );
     }
 }
