@@ -44,18 +44,35 @@ impl TenantRepos {
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         let store = match storage_leaf(&db.directory, "knowledge.git") {
-            SpokeResult::Ok(path) => match GitDocumentStore::init(&path) {
-                Ok(store) => Arc::new(store),
-                Err(error) => {
-                    return spoke_reject(
-                        SpokeRejectCode::InternalError,
-                        format!(
+            SpokeResult::Ok(path) => {
+                // A repository that already exists is claimed before its open: `init` runs recovery,
+                // which moves refs, so a hard link into another tenant's repository must be refused
+                // before the first read rather than after it.
+                if let SpokeResult::Reject(reject) = self.authorities.claim_leaf(tenant, &path) {
+                    return SpokeResult::Reject(reject);
+                }
+                match GitDocumentStore::init(&path) {
+                    Ok(store) => {
+                        // The init created a directory that was absent: register its identity so a
+                        // later tenant that hard-links it is refused by the same registry.
+                        if let SpokeResult::Reject(reject) =
+                            self.authorities.claim_leaf(tenant, &path)
+                        {
+                            return SpokeResult::Reject(reject);
+                        }
+                        Arc::new(store)
+                    }
+                    Err(error) => {
+                        return spoke_reject(
+                            SpokeRejectCode::InternalError,
+                            format!(
                             "the document store for tenant {tenant} could not be opened: {error}"
                         ),
-                        None,
-                    )
+                            None,
+                        )
+                    }
                 }
-            },
+            }
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         opened.insert(tenant.to_string(), Arc::clone(&store));

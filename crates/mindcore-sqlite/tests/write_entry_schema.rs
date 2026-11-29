@@ -1680,6 +1680,346 @@ async fn one_document_declared_at_two_versions_encodes_canonically() {
     );
 }
 
+#[tokio::test]
+async fn a_retry_must_name_exactly_the_persisted_targets() {
+    let temp = TempDir::new().expect("temporary root");
+    let db = tenant(&temp, "intent-targets").await;
+    let targets = [
+        IntentTarget {
+            collection: "c1".to_string(),
+            entry_id: "spec.a".to_string(),
+        },
+        IntentTarget {
+            collection: "c1".to_string(),
+            entry_id: "spec.b".to_string(),
+        },
+    ];
+    insert(&db.pool, "p1", "r1", &targets)
+        .await
+        .expect_ok("the intent reserves both targets");
+    release_claims(
+        &db.pool,
+        "p1",
+        "r1",
+        0,
+        &[
+            ClaimTarget {
+                collection: "c1",
+                entry_id: "spec.a",
+            },
+            ClaimTarget {
+                collection: "c1",
+                entry_id: "spec.b",
+            },
+        ],
+    )
+    .await
+    .expect_ok("release both claims");
+    assert!(
+        read_claim(&db.pool, "c1", "spec.a")
+            .await
+            .expect_ok("read a")
+            .is_none()
+            && read_claim(&db.pool, "c1", "spec.b")
+                .await
+                .expect_ok("read b")
+                .is_none(),
+        "the fixture starts from a released intent"
+    );
+
+    // A retry that names nothing would advance the row with no claim it declared.
+    let empty: [AdmittedTarget<'_>; 0] = [];
+    assert_refused(
+        advance_intent(&db.pool, "p1", "r1", 0, "a1", LEASE, &empty).await,
+        "an empty list",
+    );
+    assert_released_and_unclaimed(&db.pool, "an empty list").await;
+
+    // A retry that names one of the two would leave the other staging without its claim.
+    let partial = admitted(&targets[..1], TargetOperation::Create);
+    assert_refused(
+        advance_intent(&db.pool, "p1", "r1", 0, "a1", LEASE, &partial).await,
+        "a partial list",
+    );
+    assert_released_and_unclaimed(&db.pool, "a partial list").await;
+
+    // A substituted address would reserve a claim the intent never named.
+    let substituted = [IntentTarget {
+        collection: "c1".to_string(),
+        entry_id: "spec.c".to_string(),
+    }];
+    let substituted = admitted(&substituted, TargetOperation::Create);
+    assert_refused(
+        advance_intent(&db.pool, "p1", "r1", 0, "a1", LEASE, &substituted).await,
+        "a substituted address",
+    );
+    assert!(
+        read_claim(&db.pool, "c1", "spec.c")
+            .await
+            .expect_ok("read the substituted id")
+            .is_none(),
+        "the substituted address is never reserved"
+    );
+    assert_released_and_unclaimed(&db.pool, "a substituted address").await;
+
+    // A superset: the declared pair plus one more.
+    let mut extra = admitted(&targets, TargetOperation::Create);
+    extra.push(AdmittedTarget {
+        collection: "c1",
+        entry_id: "spec.c",
+        operation: TargetOperation::Create,
+    });
+    assert_refused(
+        advance_intent(&db.pool, "p1", "r1", 0, "a1", LEASE, &extra).await,
+        "a superset",
+    );
+    assert!(
+        read_claim(&db.pool, "c1", "spec.c")
+            .await
+            .expect_ok("read the superset id")
+            .is_none(),
+        "the extra address is never reserved"
+    );
+    assert_released_and_unclaimed(&db.pool, "a superset").await;
+
+    // Same length and same collections, one address swapped: only the entry-id comparison catches
+    // it, since the length and collection checks both pass.
+    let renamed = [
+        IntentTarget {
+            collection: "c1".to_string(),
+            entry_id: "spec.a".to_string(),
+        },
+        IntentTarget {
+            collection: "c1".to_string(),
+            entry_id: "spec.c".to_string(),
+        },
+    ];
+    let renamed = admitted(&renamed, TargetOperation::Create);
+    assert_refused(
+        advance_intent(&db.pool, "p1", "r1", 0, "a1", LEASE, &renamed).await,
+        "a list of the right length whose second address differs",
+    );
+    assert!(
+        read_claim(&db.pool, "c1", "spec.c")
+            .await
+            .expect_ok("read the renamed id")
+            .is_none(),
+        "the renamed address is never reserved"
+    );
+    assert_released_and_unclaimed(&db.pool, "a renamed address").await;
+
+    // The exact list advances and re-reserves both.
+    let exact = admitted(&targets, TargetOperation::Create);
+    let advanced = advance_intent(&db.pool, "p1", "r1", 0, "a1", LEASE, &exact)
+        .await
+        .expect_ok("the exact list advances");
+    assert_eq!(advanced, Some(1));
+    for entry_id in ["spec.a", "spec.b"] {
+        assert_eq!(
+            read_claim(&db.pool, "c1", entry_id)
+                .await
+                .expect_ok("read the re-reserved claim")
+                .expect("the retry re-reserved every persisted target")
+                .request_id
+                .as_deref(),
+            Some("r1")
+        );
+    }
+}
+
+/// The lease every retry test writes.
+const LEASE: &str = "2026-11-30T02:00:00Z";
+
+/// Assert a retry refused with `DOCUMENT_REF_MISMATCH`.
+fn assert_refused(result: SpokeResult<Option<i64>>, context: &str) {
+    match result {
+        SpokeResult::Reject(reject) => {
+            assert_eq!(
+                reject.code,
+                SpokeRejectCode::InvalidInput,
+                "{context}: the refusal names a caller member"
+            );
+            let details = reject.details.expect("details");
+            assert_eq!(
+                details.get("reason").cloned(),
+                Some(json!("DOCUMENT_REF_MISMATCH")),
+                "{context}: the wire reason is the declared one"
+            );
+        }
+        SpokeResult::Ok(_) => panic!("{context} must refuse the advance"),
+    }
+}
+
+/// Assert the intent is still released at sequence zero with no reserved claim of its own.
+async fn assert_released_and_unclaimed(pool: &SqlitePool, context: &str) {
+    let intent = read_intent(pool, "p1", "r1")
+        .await
+        .expect_ok("re-read the refused intent")
+        .expect("the intent stands");
+    assert_eq!(
+        intent.state,
+        IntentState::Released,
+        "{context}: the row did not move"
+    );
+    assert_eq!(
+        intent.attempt_seq, 0,
+        "{context}: the sequence did not move"
+    );
+    assert_eq!(intent.attempt, None, "{context}: no attempt was recorded");
+    for entry_id in ["spec.a", "spec.b"] {
+        assert!(
+            read_claim(pool, "c1", entry_id)
+                .await
+                .expect_ok("read a target")
+                .is_none(),
+            "{context}: the refused advance reserved nothing"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_hard_linked_authority_database_is_refused_by_its_storage_identity() {
+    use std::os::unix::fs::MetadataExt;
+
+    let temp = TempDir::new().expect("temporary root");
+    let authorities = TenantAuthorities::open(temp.path().join("root"))
+        .await
+        .expect_ok("authority root");
+    let acme = authorities
+        .for_tenant("acme")
+        .await
+        .expect_ok("the real tenant");
+    let database = acme.directory.join("authority.sqlite3");
+    assert!(
+        std::fs::metadata(&database)
+            .expect("acme's database exists")
+            .nlink()
+            == 1,
+        "the fixture starts from one name"
+    );
+
+    // A hard link keeps its own path and canonical form: the path guard cannot see it, so only the
+    // storage identity can refuse it.
+    let tenants = temp.path().join("root").join("tenants");
+    let linked = tenants.join("linked");
+    std::fs::create_dir_all(&linked).expect("the aliasing tenant's directory");
+    std::fs::hard_link(&database, linked.join("authority.sqlite3")).expect("link the database");
+
+    match authorities.for_tenant("linked").await {
+        SpokeResult::Reject(reject) => {
+            assert_eq!(reject.code, SpokeRejectCode::InternalError);
+            assert!(
+                reject.message.contains("acme") && reject.message.contains("linked"),
+                "the refusal names both tenants: {}",
+                reject.message
+            );
+        }
+        SpokeResult::Ok(_) => panic!("one authority database must not answer two tenants"),
+    }
+    assert!(
+        read_claim_via(&acme.pool).await == 0,
+        "acme's own handle is untouched by the refused open"
+    );
+    assert!(
+        !linked.join("authority.sqlite3-wal").exists()
+            && !linked.join("authority.sqlite3-shm").exists(),
+        "the claim precedes the pool open, so SQLite never logged under the aliasing name"
+    );
+
+    // A hard link keeps its own path and canonical form: the path guard cannot see it, and the two
+    // names resolve to different paths while naming one file. That is why only the identity can
+    // refuse it — and the assertion above proved the refusal names both tenants.
+    assert_ne!(
+        std::fs::canonicalize(linked.join("authority.sqlite3")).expect("the link resolves"),
+        std::fs::canonicalize(&database).expect("the database resolves"),
+        "each name keeps its own canonical path, so a path check passes the alias"
+    );
+    assert_eq!(
+        std::fs::metadata(linked.join("authority.sqlite3"))
+            .expect("the alias exists")
+            .ino(),
+        std::fs::metadata(&database)
+            .expect("the database exists")
+            .ino(),
+        "the two names are one storage node"
+    );
+}
+
+/// The registry on its own, with a synthetic identity: a directory hard link is not portable, so
+/// the repository half is proved where the check lives rather than through a link that no
+/// fixture can create on every filesystem.
+#[cfg(unix)]
+#[test]
+fn the_identity_registry_refuses_one_identity_under_two_tenants() {
+    let temp = TempDir::new().expect("temporary root");
+    let root = temp.path().join("root");
+    let tenants = root.join("tenants");
+    std::fs::create_dir_all(tenants.join("acme")).expect("acme's directory");
+    std::fs::create_dir_all(tenants.join("linked")).expect("linked's directory");
+    let authorities = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a runtime for the open")
+        .block_on(TenantAuthorities::open(root))
+        .expect_ok("authority root");
+
+    let acme = tenants.join("acme").join("knowledge.git");
+    std::fs::create_dir_all(&acme).expect("a first repository");
+    authorities
+        .claim_leaf("acme", &acme)
+        .expect_ok("the first claim is admitted");
+    authorities
+        .claim_leaf("acme", &acme)
+        .expect_ok("re-claiming one's own leaf is idempotent");
+
+    // A directory cannot be hard-linked on every filesystem, so the second tenant names the same
+    // node through the same path: the registry keys on the identity it reads, not on the tenant or
+    // the path, which is exactly the check a directory link would exercise.
+    let identity = mindcore_sqlite::storage_identity(&acme)
+        .expect("read the identity")
+        .expect("the leaf exists");
+    match authorities.claim_leaf("linked", &acme) {
+        SpokeResult::Reject(reject) => {
+            assert_eq!(reject.code, SpokeRejectCode::InternalError);
+            assert!(
+                reject.message.contains("acme"),
+                "the refusal names the holder: {}",
+                reject.message
+            );
+        }
+        SpokeResult::Ok(()) => panic!("one storage identity must not serve two tenants"),
+    }
+
+    // The very same claim stays available to the tenant that made it.
+    authorities
+        .claim_leaf("acme", &acme)
+        .expect_ok("the holder is not refused by its own claim");
+
+    // A third tenant with its own repository claims its own identity.
+    let own = tenants.join("third").join("knowledge.git");
+    std::fs::create_dir_all(&own).expect("a third repository");
+    assert_ne!(
+        identity,
+        mindcore_sqlite::storage_identity(&own)
+            .expect("read the third identity")
+            .expect("the third exists"),
+        "the fixture's third leaf is a distinct node"
+    );
+    authorities
+        .claim_leaf("third", &own)
+        .expect_ok("a distinct identity is admitted");
+}
+
+/// The claim count of one authority database, read through its pool.
+#[cfg(unix)]
+async fn read_claim_via(pool: &SqlitePool) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM knowledge_claims")
+        .fetch_one(pool)
+        .await
+        .expect("count the claims")
+}
+
 #[cfg(unix)]
 #[tokio::test]
 async fn an_aliased_storage_leaf_is_refused_at_the_open_boundary() {

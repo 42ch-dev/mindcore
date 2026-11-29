@@ -14,10 +14,20 @@
 //! error and are refused, not shared. The same holds one level down: a leaf that aliases another
 //! tenant's `authority.sqlite3` or `knowledge.git` is refused by [`storage_leaf`] at the boundary
 //! that opens it.
+//!
+//! A canonical path is not the whole boundary, because a hard link keeps its path and still names
+//! one file. Each opened leaf is therefore also claimed by its storage identity — `(device, inode)`
+//! — in [`TenantAuthorities`], which refuses a leaf whose identity the process already holds under
+//! a different tenant. The claim is taken once the leaf exists and before the first statement runs
+//! on its pool or its repository handle is retained, so no two tenants can reach one database or
+//! one repository through a link of any kind.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
 use sqlx::sqlite::SqlitePoolOptions;
@@ -30,6 +40,40 @@ const TENANTS: &str = "tenants";
 
 /// Longest tenant token, in bytes.
 const MAX_TENANT: usize = 63;
+
+/// The file identity of one opened leaf: `(device, inode)`.
+///
+/// Two names for one file share this pair whatever the path says, which is what a hard link is;
+/// see [`TenantAuthorities::claim_leaf`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct StorageIdentity {
+    pub device: u64,
+    pub inode: u64,
+}
+
+/// The identity of `path`, read without following a link.
+///
+/// An absent leaf answers `None`: the open that follows creates it, and the caller takes the
+/// identity again once it exists ([`TenantAuthorities::claim_leaf`] is called after the file is
+/// created, never before).
+#[cfg(unix)]
+pub fn storage_identity(path: &Path) -> std::io::Result<Option<StorageIdentity>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(file) => Ok(Some(StorageIdentity {
+            device: file.dev(),
+            inode: file.ino(),
+        })),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+// shortcut: no portable file identity outside unix, so the registry holds nothing there; add a
+// Windows identity (volume serial + file index) when a Windows target ships.
+#[cfg(not(unix))]
+pub fn storage_identity(_path: &Path) -> std::io::Result<Option<StorageIdentity>> {
+    Ok(None)
+}
 
 /// One tenant's authority: its migrated database pool and the path its document repository
 /// lives at.
@@ -46,12 +90,19 @@ pub struct TenantDb {
 }
 
 /// The tenant authorities under one root, each opened on first use and cached.
+///
+/// The set of storage identities the process holds is shared by every clone, so the repository
+/// cache in another crate sees the claims the pool cache made.
 #[derive(Clone)]
 pub struct TenantAuthorities {
     /// `<root>/tenants`, canonical once at open, so every tenant directory is compared on the
     /// same resolved form.
     tenants: PathBuf,
     opened: Arc<tokio::sync::Mutex<BTreeMap<String, Arc<TenantDb>>>>,
+    /// The `(device, inode)` of every leaf this process holds, under the tenant that holds it.
+    /// A leaf whose identity is already here under another tenant is refused, which is the check a
+    /// canonical path cannot make: a hard link keeps its path and still names one file.
+    identities: Arc<std::sync::Mutex<BTreeMap<StorageIdentity, (String, PathBuf)>>>,
 }
 
 impl TenantAuthorities {
@@ -72,6 +123,7 @@ impl TenantAuthorities {
         SpokeResult::Ok(Self {
             tenants,
             opened: Arc::new(tokio::sync::Mutex::new(BTreeMap::new())),
+            identities: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
         })
     }
 
@@ -113,12 +165,49 @@ impl TenantAuthorities {
                 "the tenant directory is a link or resolves outside the tenant root",
             );
         }
-        let db = match open_tenant(tenant, &canonical).await {
+        let db = match open_tenant(tenant, &canonical, self).await {
             SpokeResult::Ok(db) => Arc::new(db),
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         opened.insert(tenant.to_string(), Arc::clone(&db));
         SpokeResult::Ok(db)
+    }
+
+    /// Claim one opened leaf for `tenant` by its storage identity, in the process-wide registry.
+    ///
+    /// The leaf must exist: call this once the open created it and before the first statement runs
+    /// on its pool or its handle is retained. An identity already held under another tenant is
+    /// refused — that is a hard link, which keeps its own path and canonical form and would
+    /// otherwise hand two tenants one database or one repository. Claiming the same leaf again
+    /// under the same tenant is the idempotent re-open.
+    ///
+    /// The refusal is the same `INTERNAL_ERROR` a leaf outside its directory gets: no wire member
+    /// selects a tenant's storage, so reaching this is a deployment fault, and the message names
+    /// both tenants and both paths.
+    pub fn claim_leaf(&self, tenant: &str, leaf: &Path) -> SpokeResult<()> {
+        let identity = match storage_identity(leaf) {
+            Ok(Some(identity)) => identity,
+            Ok(None) => return SpokeResult::Ok(()),
+            Err(error) => return unopenable(leaf, &error.to_string()),
+        };
+        let mut held = match self.identities.lock() {
+            Ok(held) => held,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        match held.get(&identity) {
+            Some((holder, first)) if holder != tenant => unopenable(
+                leaf,
+                &format!(
+                    "its storage identity is already held by tenant {holder} at {}",
+                    first.display()
+                ),
+            ),
+            Some(_) => SpokeResult::Ok(()),
+            None => {
+                held.insert(identity, (tenant.to_string(), leaf.to_path_buf()));
+                SpokeResult::Ok(())
+            }
+        }
     }
 
     /// Open every tenant directory under the root and return their names in path order.
@@ -159,7 +248,15 @@ impl TenantAuthorities {
 }
 
 /// Open and migrate one tenant directory's authority database.
-async fn open_tenant(tenant: &str, directory: &Path) -> SpokeResult<TenantDb> {
+///
+/// The database leaf is claimed by its storage identity **after** the open created the file and
+/// **before** the migration's first statement runs, so a hard link into another tenant's
+/// `authority.sqlite3` is refused without that database ever being written through this handle.
+async fn open_tenant(
+    tenant: &str,
+    directory: &Path,
+    authorities: &TenantAuthorities,
+) -> SpokeResult<TenantDb> {
     let path = match storage_leaf(directory, "authority.sqlite3") {
         SpokeResult::Ok(path) => path,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -168,6 +265,11 @@ async fn open_tenant(tenant: &str, directory: &Path) -> SpokeResult<TenantDb> {
         SpokeResult::Ok(path) => path,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
+    // A leaf that already exists is claimed before the pool opens it: `connect_with` sets
+    // `journal_mode=Wal`, which writes to the file, so the identity has to be taken first.
+    if let SpokeResult::Reject(reject) = authorities.claim_leaf(tenant, &path) {
+        return SpokeResult::Reject(reject);
+    }
     let pool = match SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(authority_options(&path))
@@ -176,6 +278,11 @@ async fn open_tenant(tenant: &str, directory: &Path) -> SpokeResult<TenantDb> {
         Ok(pool) => pool,
         Err(error) => return unopenable(&path, &error.to_string()),
     };
+    // The open created a leaf that was absent: claim it now, before the migration writes.
+    if let SpokeResult::Reject(reject) = authorities.claim_leaf(tenant, &path) {
+        pool.close().await;
+        return SpokeResult::Reject(reject);
+    }
     if let Err(error) = MIGRATOR.run(&pool).await {
         pool.close().await;
         return unopenable(&path, &error.to_string());

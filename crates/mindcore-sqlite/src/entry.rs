@@ -351,10 +351,15 @@ pub async fn insert_intent_row(
 /// in one transaction.
 ///
 /// A row that moved under the caller answers `None`; the caller re-reads and re-decides. The
-/// targets are admitted in the same transaction as the advance, so a claim another request took
-/// after this one released it rolls the advance back: no intent can read `staging` while a target
-/// it must own is held elsewhere (`tenant-authority.md` §2.1). A published claim that belongs to
-/// the document stays in place exactly as it does in I1.
+/// retry's target list is compared with the persisted one **first**, in the same transaction, so an
+/// empty, partial, superset or substituted list refuses `DOCUMENT_REF_MISMATCH` before the row is
+/// touched. The targets are then admitted in the same transaction as the advance, so a claim
+/// another request took after this one released it rolls the advance back: no intent can read
+/// `staging` while a target it must own is held elsewhere (`tenant-authority.md` §2.1). A published
+/// claim that belongs to the document stays in place exactly as it does in I1.
+///
+/// The comparison is on the stored addresses only, because the stored target carries no operation:
+/// an operation kind is what the gate resolved for this request, and admission reads it per target.
 pub async fn advance_intent(
     pool: &SqlitePool,
     principal_id: &str,
@@ -365,6 +370,10 @@ pub async fn advance_intent(
     targets: &[AdmittedTarget<'_>],
 ) -> SpokeResult<Option<i64>> {
     let mut tx = ok!(begin(pool, "the attempt transaction").await);
+    let Some(declared) = (ok!(read_intent_targets(&mut tx, principal_id, request_id).await)) else {
+        return SpokeResult::Ok(None);
+    };
+    ok!(same_targets(&declared, targets));
     let advanced = ok!(advance_intent_row(
         &mut tx,
         principal_id,
@@ -392,6 +401,57 @@ pub async fn advance_intent(
     }
     ok!(commit(tx, "the attempt transaction").await);
     SpokeResult::Ok(advanced)
+}
+
+/// The persisted target list of one intent, read through the caller's connection.
+///
+/// `None` means the key holds no row; an empty list is stored, never possible — the DDL's
+/// `json_array_length(targets) > 0` — so a stored empty list is an error, not a mismatch.
+async fn read_intent_targets(
+    conn: &mut SqliteConnection,
+    principal_id: &str,
+    request_id: &str,
+) -> SpokeResult<Option<Vec<IntentTarget>>> {
+    let declared: Result<Option<String>, sqlx::Error> = sqlx::query_scalar(
+        "SELECT targets FROM write_intents WHERE principal_id = ? AND request_id = ?",
+    )
+    .bind(principal_id)
+    .bind(request_id)
+    .fetch_optional(&mut *conn)
+    .await;
+    match declared {
+        Ok(Some(stored)) => match decode_json("targets", &stored) {
+            SpokeResult::Ok(targets) => SpokeResult::Ok(Some(targets)),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        },
+        Ok(None) => SpokeResult::Ok(None),
+        Err(error) => storage("the write intent could not be read", &error),
+    }
+}
+
+/// Refuse unless `requested` names exactly the persisted addresses, in the same order.
+///
+/// Order is part of the stored value (`encode_targets` keeps input order) and the retry re-reads
+/// the row it is retrying, so an exact list reproduces it. A duplicate address in the request is a
+/// different multiset even when the addresses are the right ones, and is refused: the intent stores
+/// one object per document, so its list never repeats one.
+fn same_targets(declared: &[IntentTarget], requested: &[AdmittedTarget<'_>]) -> SpokeResult<()> {
+    let same = declared.len() == requested.len()
+        && declared.iter().zip(requested).all(|(stored, asked)| {
+            stored.collection == asked.collection && stored.entry_id == asked.entry_id
+        });
+    if same {
+        return SpokeResult::Ok(());
+    }
+    refusal(
+        SpokeRejectCode::InvalidInput,
+        DOCUMENT_REF_MISMATCH,
+        &format!(
+            "the retry names {} target(s); this request declared {}",
+            requested.len(),
+            declared.len()
+        ),
+    )
 }
 
 /// Advance one intent row under a new attempt, inside the caller's transaction.

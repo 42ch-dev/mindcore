@@ -160,6 +160,72 @@ async fn an_invalid_tenant_never_reaches_the_repository_cache() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn an_opened_repository_registers_its_identity_for_other_tenants() {
+    let temp = TempDir::new().expect("temporary root");
+    let authorities = authorities(&temp).await;
+    let repos = TenantRepos::new(Arc::clone(&authorities));
+
+    // The repository did not exist before this open, so its identity can only be taken after the
+    // init created it — and it must be taken then, or a later tenant naming the same directory
+    // would be admitted by a registry that never learned about it.
+    let acme = db(&authorities, "acme").await;
+    expect_ok(repos.for_tenant("acme").await, "open acme's store");
+    assert!(
+        acme.repo_path.join("HEAD").is_file(),
+        "the open created the repository"
+    );
+
+    match authorities.claim_leaf("initech", &acme.repo_path) {
+        SpokeResult::Reject(reject) => {
+            assert_eq!(
+                reject.code,
+                spoke_operations::SpokeRejectCode::InternalError
+            );
+            assert!(
+                reject.message.contains("acme"),
+                "the refusal names the holder: {}",
+                reject.message
+            );
+        }
+        SpokeResult::Ok(()) => panic!("an opened repository's identity must be held by its tenant"),
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_repository_identity_held_elsewhere_refuses_the_store_open() {
+    let temp = TempDir::new().expect("temporary root");
+    let authorities = authorities(&temp).await;
+    let repos = TenantRepos::new(Arc::clone(&authorities));
+
+    // The registry is process-wide, so a repository already held under another tenant is refused
+    // when this tenant's open consults it — the same answer a hard link would get, without needing
+    // a filesystem that can link a directory.
+    let acme = db(&authorities, "acme").await;
+    std::fs::create_dir_all(&acme.repo_path).expect("the repository directory");
+    expect_ok(
+        authorities.claim_leaf("initech", &acme.repo_path),
+        "hold it elsewhere",
+    );
+
+    match repos.for_tenant("acme").await {
+        SpokeResult::Reject(reject) => {
+            assert_eq!(
+                reject.code,
+                spoke_operations::SpokeRejectCode::InternalError
+            );
+            assert!(
+                reject.message.contains("initech"),
+                "the refusal names the holder: {}",
+                reject.message
+            );
+        }
+        SpokeResult::Ok(_) => panic!("the repository open must consult the identity registry"),
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn an_aliased_repository_is_refused_before_it_opens() {
     let temp = TempDir::new().expect("temporary root");
     let authorities = authorities(&temp).await;
