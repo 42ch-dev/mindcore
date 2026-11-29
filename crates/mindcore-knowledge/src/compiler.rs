@@ -313,15 +313,20 @@ fn check_heading_text(
     line: &Range<usize>,
     violations: &mut Vec<Violation>,
 ) {
-    let invalid = heading_text(text, heading)
-        .as_bytes()
-        .iter()
-        .any(|byte| *byte < 0x20 || *byte == 0x7f)
-        || heading.text.is_none();
+    let (span, heading_text) = heading_text_span(text, heading);
+    let invalid = heading_text.is_empty()
+        || heading_text
+            .as_bytes()
+            .iter()
+            .any(|byte| *byte < 0x20 || *byte == 0x7f);
     if invalid {
         violations.push(violation(
             grammar::HEADING_TEXT_INVALID,
-            heading.text.clone().unwrap_or_else(|| line.clone()),
+            if heading_text.is_empty() {
+                line.clone()
+            } else {
+                span
+            },
         ));
     }
 }
@@ -370,13 +375,45 @@ fn link_reference_definitions(
     // recognised at a block boundary: the metadata block's end, after a blank line, or
     // at the top. Mid-paragraph lines are the parser's lazy continuation and are not
     // definitions.
+    //
+    // The metadata block is itself a block, so the line after its closing delimiter is a
+    // block start — including when no blank line separates them. Treating that closer as
+    // ordinary content would hide a definition that directly follows it.
     let mut at_block_start = true;
     let mut out = Vec::new();
-    for line in lines.lines.iter() {
+    // The opening `---` is skipped by index, not by the closing test: it looks exactly like
+    // a closing delimiter, so testing every line would treat the opener as the closer and
+    // expose the metadata content lines as ordinary blocks.
+    let opens_metadata = lines
+        .lines
+        .first()
+        .is_some_and(|line| &text.as_bytes()[line.clone()] == b"---");
+    let mut in_metadata = opens_metadata;
+    for (index, line) in lines.lines.iter().enumerate() {
         if line.start >= limit {
             break;
         }
         let content = &text.as_bytes()[line.clone()];
+        if in_metadata {
+            if index == 0 {
+                continue;
+            }
+            // Skip the header wholesale; its closing delimiter ends it.
+            let marker = content.first().copied();
+            let closing = matches!(marker, Some(b'-' | b'.'))
+                && content.len() >= 3
+                && content
+                    .iter()
+                    .take_while(|byte| Some(**byte) == marker)
+                    .count()
+                    == 3
+                && content[3..].iter().all(|byte| *byte == b' ');
+            if closing {
+                in_metadata = false;
+                at_block_start = true;
+            }
+            continue;
+        }
         // A blank line always ends the preceding block, and a fenced line is content
         // that also ends it, so either makes the next line a block start.
         if content.iter().all(u8::is_ascii_whitespace) {
@@ -762,6 +799,12 @@ fn link_title(bytes: &[u8]) -> Option<usize> {
             // A bare `(` cannot appear inside a parenthesised title, per the CommonMark
             // link-title rule the parser cites.
             b'(' if closing == b')' => return None,
+            // A backslash escapes the next byte unconditionally here (the parser skips it
+            // without checking that the byte is punctuation), so `"ti\"tle"` keeps its
+            // quote. A backslash immediately before a line break escapes the break.
+            b'\\' => {
+                bytecount_advance(&mut cursor, bytes);
+            }
             // A title spans at most one line break; anything past that belongs to the
             // next block, and the caller decides whether the titleless form survives.
             b'\n' | b'\r' => {
@@ -829,8 +872,8 @@ fn link_destination(bytes: &[u8], cursor: usize) -> Option<(usize, ())> {
     Some((index - cursor, ()))
 }
 
-/// An ATX heading line: one to six `#` bytes after at most three spaces, then a/// An ATX heading line: one to six `#` bytes after at most three spaces, then a/// An ATX heading line: one to six `#` bytes after at most three spaces, then a
-/// space or the line's end. A setext heading's first line fails this test.
+/// An ATX heading line: one to six `#` bytes after at most three spaces, then a space or the
+/// line's end. A setext heading's first line fails this test.
 fn is_atx(line: &[u8]) -> bool {
     let indent = line.iter().take_while(|byte| **byte == b' ').count();
     if indent > 3 {
@@ -856,15 +899,91 @@ fn is_id(value: &str) -> bool {
         })
 }
 
-/// The heading's text, taken verbatim from the source.
-fn heading_text<'a>(text: &'a str, heading: &Heading) -> &'a str {
-    heading
-        .text
-        .clone()
-        .and_then(|range| text.get(range))
-        .unwrap_or_default()
+/// The heading's text, taken verbatim from the source, and its byte range.
+///
+/// The parser's text events cannot be concatenated for this: inline markup such as
+/// `**Setup**` emits a `Strong` tag whose delimiters live outside the text events, so
+/// concatenation yields `Setup` and drops the `**`. The text is therefore the heading's own
+/// source extent, with the ATX marker run, the leading whitespace, the trailing attribute
+/// block, the setext underline and the trailing whitespace all removed — and the range says
+/// where those bytes are, so a `heading_text_invalid` can point at the text rather than the
+/// whole line.
+fn heading_text_span<'a>(text: &'a str, heading: &Heading) -> (Range<usize>, &'a str) {
+    let Some(source) = text.get(heading.range.clone()) else {
+        return (heading.range.start..heading.range.start, "");
+    };
+    // Every trim below is expressed as an index into `source`, so the range stays exact.
+    let mut start = 0usize;
+    let mut end = source.len();
+    while end > start && matches!(source.as_bytes()[end - 1], b'\n' | b'\r') {
+        end -= 1;
+    }
+    if !heading.atx {
+        // A setext extent spans its underline as well; the text ends before that line.
+        if let Some(newline) = source[..end].rfind(['\n', '\r']) {
+            if is_setext_underline(&source[newline + 1..end]) {
+                end = newline;
+            }
+        }
+    }
+    while end > start && matches!(source.as_bytes()[end - 1], b' ' | b'\t') {
+        end -= 1;
+    }
+    if heading.atx {
+        let marker = source[start..end].len() - source[start..end].trim_start_matches('#').len();
+        if (1..=6).contains(&marker)
+            && source[start + marker..end]
+                .chars()
+                .next()
+                .is_some_and(|byte| byte == ' ' || byte == '\t')
+        {
+            start += marker;
+        }
+    }
+    while start < end && matches!(source.as_bytes()[start], b' ' | b'\t') {
+        start += 1;
+    }
+    // A trailing attribute block is `…}` with a matching `{` on the same line.
+    if end > start && source.as_bytes()[end - 1] == b'}' {
+        if let Some(brace) = source[start..end].rfind('{') {
+            end = start + brace;
+            while end > start && matches!(source.as_bytes()[end - 1], b' ' | b'\t') {
+                end -= 1;
+            }
+        }
+    }
+    let range = heading.range.start + start..heading.range.start + end;
+    (range.clone(), text.get(range).unwrap_or_default())
 }
 
+/// Advance `cursor` past a backslash and the byte it escapes, unless that byte is a line
+/// break (the parser leaves the break for the newline branch, which permits one).
+fn bytecount_advance(cursor: &mut usize, bytes: &[u8]) {
+    if !matches!(bytes.get(*cursor + 1), Some(b'\n' | b'\r')) {
+        *cursor += 2;
+    } else {
+        *cursor += 1;
+    }
+}
+
+/// Whether `line` is a setext underline: a run of `=` or `-` and nothing else.
+fn is_setext_underline(line: &str) -> bool {
+    let Some(marker) = line
+        .chars()
+        .next()
+        .filter(|byte| *byte == '=' || *byte == '-')
+    else {
+        return false;
+    };
+    !line.is_empty() && line.chars().all(|byte| byte == marker)
+}
+
+/// The heading's text, verbatim from the source.
+fn heading_text<'a>(text: &'a str, heading: &Heading) -> &'a str {
+    heading_text_span(text, heading).1
+}
+
+/// Whether `line` is a setext underline: a run of `=` or `-` and nothing else.
 /// One document's line boundaries, built once and then only searched.
 ///
 /// Heading offsets arrive in document order, so a per-heading backward scan would
@@ -922,9 +1041,9 @@ struct Heading {
     /// heading. Zero means a top-level block, which is what the document's H1
     /// must be.
     depth: usize,
-    /// The heading text's own byte range: the source slice without the
-    /// attribute braces, or `None` when the heading has no text at all.
-    text: Option<Range<usize>>,
+    /// Whether the parser read this as an ATX heading, so its marker run is stripped from
+    /// the text. A setext heading reports `false`.
+    atx: bool,
     has_attributes: bool,
 }
 
@@ -953,7 +1072,6 @@ fn parse(text: &str) -> Parsed {
         html: Vec::new(),
     };
     let mut depth = 0usize;
-    let mut open: Option<usize> = None;
     let mut html_block = false;
     for (event, range) in Parser::new_ext(text, digest::options()).into_offset_iter() {
         if depth == 0 {
@@ -985,35 +1103,25 @@ fn parse(text: &str) -> Parsed {
                     if level == HeadingLevel::H1 && depth == 0 {
                         parsed.first_h1.get_or_insert(parsed.headings.len());
                     }
+                    let start = range.start;
                     parsed.headings.push(Heading {
                         level: level as u8,
                         range,
                         depth,
-                        text: None,
+                        // A setext heading's extent begins with its text; an ATX one begins
+                        // with its marker run. Reading the source at the extent's start is
+                        // enough to tell them apart, so no second scan is needed.
+                        atx: text.as_bytes().get(start).is_some_and(|byte| *byte == b'#'),
                         has_attributes: id.is_some() || !classes.is_empty() || !attrs.is_empty(),
                     });
-                    open = Some(parsed.headings.len() - 1);
                 }
                 depth += 1;
             }
             Event::End(end) => {
                 depth = depth.saturating_sub(1);
-                if matches!(end, TagEnd::Heading(_)) {
-                    open = None;
-                }
+
                 if matches!(end, TagEnd::HtmlBlock) {
                     html_block = false;
-                }
-            }
-            // Every text node widens the heading's text range; the value is the
-            // source slice, never the decoded event text.
-            Event::Text(_) | Event::Code(_) => {
-                if let Some(index) = open {
-                    let heading = &mut parsed.headings[index];
-                    heading.text = Some(match heading.text.take() {
-                        None => range,
-                        Some(span) => span.start..range.end,
-                    });
                 }
             }
             Event::InlineHtml(_) => parsed.html.push(range),

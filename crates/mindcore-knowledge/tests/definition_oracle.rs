@@ -18,6 +18,9 @@ use pulldown_cmark::{Event, Options, Parser, Tag};
 
 const META: &str = "---\ncanonical_path: a/b\nsummary: s\n---\n\n";
 
+/// The header with **no** blank line after the closing delimiter, for the adjacent case.
+const HEADER: &str = "---\ncanonical_path: a/b\nsummary: s\n---\n";
+
 /// The dialect's options, duplicated here on purpose: the oracle must not share the
 /// compiler's option helper, or a change to it would move both sides of the comparison.
 fn oracle_options() -> Options {
@@ -225,6 +228,22 @@ fn matrix() -> Vec<String> {
     // The same lines inside a fence are content, never definitions.
     for defect in DEFECTS {
         cases.push(format!("{META}```\n{defect}```\n\n# Title\n"));
+    }
+    // A definition directly after the metadata closing delimiter, with no blank line: the
+    // closer ends a block, so the next line is a block start. (PR #76 finding 1.)
+    for defect in DEFECTS {
+        cases.push(format!("{HEADER}{defect}\n# Title\n"));
+    }
+    // Escaped-title and duplicate-label forms the reviewer named.
+    for body in [
+        "[a]: http://x \"ti\\\"tle\"\n",
+        "[a]: http://x 'ti\\'tle'\n",
+        "[a]: http://x (ti\\)tle)\n",
+        "[a]: http://a1\n[a]: http://a2\n",
+        "[a]: http://a1\n[b]: http://a2\n[a]: http://a3\n",
+    ] {
+        cases.push(format!("{META}{body}\n# Title\n"));
+        cases.push(format!("{HEADER}{body}\n# Title\n"));
     }
     cases
 }

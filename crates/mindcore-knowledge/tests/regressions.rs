@@ -705,7 +705,55 @@ fn a_cr_only_setext_pair_shares_one_lf_line() {
     assert_eq!(&document.as_bytes()[84..87], b"Bad");
 }
 
-/// QC3-02: many headings on one physical line/// QC3-02: many headings on one physical line/// QC3-02: many headings on one physical line must not cost a rescan of that line
+/// QC3-02: many headings on one physical line
+/// QC3-02: many headings on one physical line/// PR #76 finding 1: a definition directly after the metadata closing delimiter, with no blank line between, is still invisible content before the H1. The closer ends a block, so the
+/// next line is a block start.
+///
+/// Measured against the pinned parser first: the document emits no paragraph, so the bytes are
+/// consumed invisibly and must be reported.
+#[test]
+fn a_definition_immediately_after_the_metadata_closer_is_reported() {
+    let document = "---\ncanonical_path: a/b\nsummary: s\n---\n[a]: http://x\n\n# Title\n";
+    let compilation = CanonicalCompiler
+        .compile(document.as_bytes())
+        .expect("never fails");
+    let reported: Vec<(&str, Range<usize>)> = reported(&compilation);
+    assert!(
+        reported.contains(&("content_before_h1", 39..52)),
+        "the definition is reported at its own bytes, not hidden by the closer: {reported:?}"
+    );
+    assert_eq!(&document.as_bytes()[39..52], b"[a]: http://x");
+    // The metadata card still parses; the closer was not consumed as content.
+    assert!(compilation.metadata.is_some());
+}
+
+/// PR #76 finding 2: the heading text is the source slice, so inline markup is preserved.
+/// The parser's text events omit the delimiters (`**Setup**` arrives as `Setup` plus
+/// ` notes`), so concatenating them drops the opening `**` and keeps the closing one.
+#[test]
+fn heading_text_keeps_inline_markup_verbatim() {
+    for (markup, expected) in [
+        ("**Setup** notes", "**Setup** notes"),
+        ("*Setup* notes", "*Setup* notes"),
+        ("[Setup](http://x) notes", "[Setup](http://x) notes"),
+        ("Setup notes", "Setup notes"),
+    ] {
+        let document = format!("{PRE}## {markup} {{#setup kind=note}}\n");
+        let compilation = compile(&document);
+        assert_eq!(
+            compilation.outline,
+            [format!("2\tsetup\tnote\t{expected}")],
+            "the outline carries the verbatim heading text for {markup:?}"
+        );
+        assert_eq!(
+            section(&compilation, "setup").heading,
+            expected,
+            "Section.heading matches for {markup:?}"
+        );
+    }
+}
+
+/// QC3-02: many headings on one physical line must not cost a rescan of that line
 /// per heading. A bare `\r` ends an ATX heading for the pinned parser, so `n` copies
 /// of `##\r` with no LF between them are `n` headings whose physical line start is the
 /// same offset. A per-heading backward scan would walk that prefix `n` times.
