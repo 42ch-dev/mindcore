@@ -764,4 +764,253 @@ pub(super) async fn writable_publication_group(store: &dyn DocumentStore) {
         assert_published(store, &decided, &[(&candidate, b"# Atomic\n")]).await;
         // AC14 AC15
     }
+
+    // I-000192 residual (2), through the *shared* helper: publish a tombstone through
+    // `publish_batch` so `assert_published` itself sees an empty candidate. The helper's
+    // persisted-entry assertion then requires `entry.deleted == true` and the staged commit, so a
+    // witness that hardcodes `deleted: false` — or that mints a fresh tombstone commit — fails
+    // here rather than only in the Git-only history test.
+    let buried = doc("buried");
+    let burial_attempt = store.begin_attempt().await.expect("attempt");
+    let alive = stage(store, &burial_attempt, &buried, None, b"# Buried\n").await;
+    let decided = store
+        .publish_batch(
+            "op-burial",
+            &burial_attempt,
+            std::slice::from_ref(&alive),
+            None,
+            false,
+        )
+        .await
+        .expect("publish the live version");
+    assert_published(store, &decided, &[(&alive, b"# Buried\n")]).await;
+
+    let tombstone = stage(store, &burial_attempt, &buried, Some(1), b"").await;
+    let decided = store
+        .publish_batch(
+            "op-burial-2",
+            &burial_attempt,
+            std::slice::from_ref(&tombstone),
+            None,
+            false,
+        )
+        .await
+        .expect("publish the tombstone");
+    assert_published(store, &decided, &[(&tombstone, b"")]).await;
+
+    // I-000192 residual (3): a diff over a tombstone target, and a heading delta that is not in
+    // lexical order. A provider that compared section *sets*, or that sorted them, would report
+    // a different delta or a different order here; one that returned an empty diff for a
+    // tombstone would fail the deleted flag and the removals.
+    //
+    // The live delta is deliberately more than one heading each way, and neither the additions
+    // nor the removals are in lexical or address order, so ordering by document order is the
+    // only way to reproduce them. `Delta` is retained in both versions, so it appears in neither
+    // list.
+    let history = doc("history");
+    let v1_bytes = b"# History\n\n## Zulu\n\nz\n\n## Delta\n\nd\n\n## Alpha\n\na\n";
+    let v2_bytes = b"# History\n\n## Yankee\n\ny\n\n## Delta\n\nd\n\n## Beta\n\nb\n";
+    let v1 = stage(store, &attempt, &history, None, v1_bytes).await;
+    store.publish(&attempt, &v1).await.expect("publish v1");
+    let v2 = stage(store, &attempt, &history, Some(1), v2_bytes).await;
+    store.publish(&attempt, &v2).await.expect("publish v2");
+    let delta = store
+        .diff(&version(&history, 1), &version(&history, 2))
+        .await
+        .expect("diff");
+    assert_eq!(
+        delta.added_sections,
+        vec!["Yankee".to_owned(), "Beta".to_owned()],
+        "additions are in the target document's order: Yankee precedes Beta there, and neither \
+         lexical nor address order reproduces it"
+    );
+    assert_eq!(
+        delta.removed_sections,
+        vec!["Zulu".to_owned(), "Alpha".to_owned()],
+        "removals are in the source document's order: Zulu precedes Alpha there"
+    );
+    assert!(
+        !delta.added_sections.contains(&"Delta".to_owned())
+            && !delta.removed_sections.contains(&"Delta".to_owned()),
+        "the retained heading appears in neither list"
+    );
+    assert!(!delta.deleted);
+
+    // The reverse direction: v2 -> v1 is a legal diff with the endpoints swapped, not a
+    // newest-first refusal. The additions are what v1 has and v2 lacks, in v1's order.
+    let backward = store
+        .diff(&version(&history, 2), &version(&history, 1))
+        .await
+        .expect("diff backwards");
+    assert_eq!(
+        backward.from,
+        version(&history, 2),
+        "the endpoints are echoed in caller order"
+    );
+    assert_eq!(backward.to, version(&history, 1));
+    assert_eq!(
+        backward.added_sections,
+        vec!["Zulu".to_owned(), "Alpha".to_owned()],
+        "going backwards, what v1 has and v2 lacks arrives in v1's order"
+    );
+    assert_eq!(
+        backward.removed_sections,
+        vec!["Yankee".to_owned(), "Beta".to_owned()]
+    );
+    assert!(!backward.deleted);
+
+    // The tombstone target removes every remaining section, in the source document's order,
+    // and reports the deleted flag.
+    let stone = stage(store, &attempt, &history, Some(2), b"").await;
+    store
+        .publish(&attempt, &stone)
+        .await
+        .expect("publish tombstone");
+    let gone = store
+        .diff(&version(&history, 2), &version(&history, 3))
+        .await
+        .expect("diff");
+    assert!(gone.deleted, "a tombstone target reports the deleted flag");
+    assert_eq!(
+        gone.removed_sections,
+        vec![
+            "History".to_owned(),
+            "Yankee".to_owned(),
+            "Delta".to_owned(),
+            "Beta".to_owned()
+        ],
+        "every section leaves, in document order"
+    );
+    assert!(gone.added_sections.is_empty());
+    assert_eq!(store.blob(&version(&history, 3)).await, Ok(Vec::new()));
+
+    // And the reverse of the tombstone: a live target against a tombstone source adds every
+    // heading, in the target's order, and is not deleted.
+    let revived = store
+        .diff(&version(&history, 3), &version(&history, 2))
+        .await
+        .expect("diff from a tombstone");
+    assert!(!revived.deleted, "the target is live");
+    assert_eq!(
+        revived.added_sections,
+        vec![
+            "History".to_owned(),
+            "Yankee".to_owned(),
+            "Delta".to_owned(),
+            "Beta".to_owned()
+        ],
+        "the tombstone source contributes no sections, so every target heading is an addition"
+    );
+    assert!(revived.removed_sections.is_empty());
+}
+
+/// QC1-06: the heading-scanner parity matrix.
+///
+/// The Git provider and the memory provider each carry their own ATX/fence scanner — the
+/// disposition chose independent implementations. Independence is only defensible if both answer
+/// the same way on the same inputs, so this runs the identical matrix through both via `diff` and
+/// compares the section deltas. Closure, unclosed fences, separators and heading levels are covered
+/// equally, and every case is a document pair so the delta names the sections the scanner saw.
+pub(super) async fn heading_scanner_parity_group(
+    git: &dyn DocumentStore,
+    memory: &dyn DocumentStore,
+) {
+    // Every case is (from, to, expected added, expected removed).
+    /// One parity case: the two document bodies and the sections the delta must report.
+    type ParityCase = (
+        &'static [u8],
+        &'static [u8],
+        Vec<&'static str>,
+        Vec<&'static str>,
+    );
+
+    let cases: Vec<ParityCase> = vec![
+        // Plain headings, and a level-7 line that is not a heading at all.
+        (
+            b"# A\n",
+            b"# A\n\n####### Not a heading\n\n## B\n",
+            vec!["B"],
+            vec![],
+        ),
+        // A closing fence with trailing whitespace closes: `## After` follows the closer, so a
+        // scanner that rejected the whitespace would swallow it and report no addition at all.
+        (
+            b"# A\n\n```\n# hidden\n```   \n\n## After\n",
+            b"~~~\n# hidden\n~~~\n\n## Tilde\n",
+            vec!["Tilde"],
+            vec!["A", "After"],
+        ),
+        // A longer run closes a shorter opener, and a *shorter* run inside does not close it: the
+        // heading between them must be swallowed, and the one after the real closer must not.
+        //
+        // The matching closer is **five** backticks against a four-backtick opener, so `run >=
+        // opener` and `run == opener` disagree observably: an `==` comparison would not close the
+        // block, `## Survives` would be swallowed, and the delta would lose it.
+        (
+            b"````\n```\n## swallowed\n`````\n\n## Survives\n",
+            b"```\n~~~~\n## swallowed\n```\n\n## AlsoSurvives\n",
+            vec!["AlsoSurvives"],
+            vec!["Survives"],
+        ),
+        // An unclosed fence swallows everything after it — no later heading is a section.
+        (
+            b"# A\n\n## B\n",
+            b"# A\n\n```\n## swallowed\n",
+            vec![],
+            vec!["B"],
+        ),
+        // Separators: space, tab and the line break itself all count; a non-space does not. A bare
+        // `#` is a heading with an empty text, which both scanners report.
+        (
+            b"# A\n",
+            b"# A\n#\tTabbed\n#\n#Packed\n## B\n",
+            vec!["Tabbed", "", "B"],
+            vec![],
+        ),
+        // Every level 1..=6 is a section; 7 is not.
+        (
+            b"# A\n",
+            b"# A\n## One\n### Two\n#### Three\n##### Four\n###### Five\n##### Six\n####### Seven\n",
+            vec!["One", "Two", "Three", "Four", "Five", "Six"],
+            vec![],
+        ),
+    ];
+
+    for (index, (from, to, added, removed)) in cases.into_iter().enumerate() {
+        let mut deltas = Vec::new();
+        for (label, store) in [("git", git), ("memory", memory)] {
+            let attempt = store.begin_attempt().await.expect("attempt");
+            let document = super::DocumentRef {
+                collection: "mind:parity".to_owned(),
+                entry_id: format!("scanner-{index}-{label}"),
+            };
+            let first = super::stage(store, &attempt, &document, None, from).await;
+            store.publish(&attempt, &first).await.expect("publish from");
+            let second = super::stage(store, &attempt, &document, Some(1), to).await;
+            store.publish(&attempt, &second).await.expect("publish to");
+            let delta = store
+                .diff(&super::version(&document, 1), &super::version(&document, 2))
+                .await
+                .expect("diff");
+            deltas.push((label, delta.added_sections, delta.removed_sections));
+        }
+        assert_eq!(
+            deltas[0].1, deltas[1].1,
+            "case {index}: the two scanners disagree on added sections"
+        );
+        assert_eq!(
+            deltas[0].2, deltas[1].2,
+            "case {index}: the two scanners disagree on removed sections"
+        );
+        assert_eq!(
+            deltas[0].1,
+            added.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            "case {index}: added sections"
+        );
+        assert_eq!(
+            deltas[0].2,
+            removed.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            "case {index}: removed sections"
+        );
+    }
 }
