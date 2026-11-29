@@ -497,9 +497,13 @@ pub fn require_live(repo: &Repo, attempt: &AttemptCredential) -> Result<(), Know
 
 /// `stage`: fence the request against the head, write the commit, then create the
 /// staging ref.
+///
+/// `attribution` is the host-attested set the candidate commit carries; the trait's `stage`
+/// passes [`objects::Attribution::none`], which composes no `Write-*` line.
 pub async fn stage(
     repo: &Repo,
     request: StageRequest<'_>,
+    attribution: &objects::Attribution,
 ) -> Result<StagedCandidate, KnowledgeError> {
     require_live(repo, request.attempt)?;
     let _fence = Fence::acquire(repo, &request.attempt.0)?;
@@ -556,17 +560,18 @@ pub async fn stage(
     // different OID a second later. Look for a candidate this attempt already staged from exactly
     // this content before composing another; the attempt's staging set is small and its refs are
     // already the store's own record of what it has staged.
-    if let Some(existing) = find_repeat(repo, &request, parent)? {
+    if let Some(existing) = find_repeat(repo, &request, parent, attribution)? {
         return Ok(existing);
     }
 
-    let commit = objects::write_document(
+    let commit = objects::write_document_attributed(
         &repo.local(),
         request.document,
         request.path,
         request.bytes,
         parent,
         version,
+        attribution,
     )?;
 
     match repo.cas_create(&refs::staging(&request.attempt.0, commit)?, commit)? {
@@ -595,16 +600,21 @@ pub async fn stage(
 
 /// A candidate this attempt already staged from exactly `request`'s content, if any.
 ///
-/// The comparison is on everything a stage request names — address, expected base, path, bytes —
-/// plus the version those imply, so two requests are "the same" only when they would publish the
-/// same document change. Reading each candidate's bytes is the cost; it is bounded by this
-/// attempt's staging set, which is the set of candidates the caller itself staged.
+/// The comparison is on everything a stage request names — address, expected base, path, bytes,
+/// and the attribution the commit carries — plus the version those imply, so two requests are
+/// "the same" only when they would publish the same document change under the same proof.
+/// Reading each candidate's bytes is the cost; it is bounded by this attempt's staging set,
+/// which is the set of candidates the caller itself staged.
 fn find_repeat(
     repo: &Repo,
     request: &StageRequest<'_>,
     parent: Option<gix::hash::ObjectId>,
+    attribution: &objects::Attribution,
 ) -> Result<Option<StagedCandidate>, KnowledgeError> {
     let local = repo.local();
+    // `None` for the unattributed path: an attributed request must not be answered with a
+    // commit that carries no proof, because the receipt decider reads that proof.
+    let expected = (attribution != &objects::Attribution::none()).then_some(attribution);
     for (_, commit) in repo.list_refs(&staging_prefix(&request.attempt.0)?)? {
         let trailers = objects::read_trailers(&local, commit)?;
 
@@ -615,6 +625,11 @@ fn find_repeat(
         // The version the request would produce: one past its base, or 1 for a root.
         let expected_version = request.expected_base.map_or(1, |base| base + 1);
         if trailers.version != expected_version {
+            continue;
+        }
+        // The proof rides the commit, so a candidate carrying a different attribution is a
+        // different candidate even when everything else matches.
+        if objects::read_attribution(&local, commit)?.as_ref() != expected {
             continue;
         }
         // The parent is the one `stage` already observed and fenced against `expected_base`; the

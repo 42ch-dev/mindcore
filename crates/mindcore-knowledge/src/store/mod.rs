@@ -51,6 +51,8 @@ mod stage;
 /// (QC3-06).
 pub use objects::reads;
 
+pub use objects::{read_attribution, Attribution, Dependency};
+
 pub use recovery::SettledRecord;
 
 use std::path::{Path, PathBuf};
@@ -418,6 +420,15 @@ impl GitDocumentStore {
         Ok(store)
     }
 
+    /// Open without recovery: a read-only handle for an export while a writer serves.
+    ///
+    /// This is [`GitDocumentStore::open`] minus the recovery pass, so it writes no ref and
+    /// needs no store lock. A caller that may write, or that must observe a settled store,
+    /// wants `open`; a decided batch stays decided here.
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, KnowledgeError> {
+        Self::open_raw(path)
+    }
+
     /// Create the bare repository at `path`, or adopt the one already there, and run recovery.
     ///
     /// Adoption does not imply cleanliness: a store a previous process interrupted carries the
@@ -455,10 +466,40 @@ impl GitDocumentStore {
         &self.repo
     }
 
+    /// Stage with the host-attested attribution the candidate commit carries.
+    ///
+    /// The frozen seam carries no attribution channel, so the gate holds this concrete
+    /// provider and the six scalars plus the declared dependencies reach the commit as
+    /// trailers. [`DocumentStore::stage`] is the same operation with [`Attribution::none`],
+    /// which composes no `Write-*` line.
+    pub async fn stage_attributed(
+        &self,
+        request: StageRequest<'_>,
+        attribution: &Attribution,
+    ) -> Result<StagedCandidate, KnowledgeError> {
+        stage::stage(&self.repo, request, attribution).await
+    }
+
     /// Settle every decided batch that has no settled record, in ascending ref order.
     /// Returns the operations this pass settled; a busy target leaves its batch decided.
     pub fn settle_pending(&self) -> Result<Vec<String>, KnowledgeError> {
         recovery::settle_pending(self.repo())
+    }
+
+    /// The operation ids that own a `batch/<op>` ref and no `settled/<op>` record.
+    ///
+    /// This is the decided-but-unsettled set: `settle_pending` answers what one pass
+    /// finished, and this answers what is still waiting, in ascending operation order.
+    pub fn pending_batches(&self) -> Result<Vec<String>, KnowledgeError> {
+        let repo = self.repo();
+        let settled: std::collections::HashSet<String> =
+            operation_ids(repo, &format!("{}/settled/", refs::ROOT))?
+                .into_iter()
+                .collect();
+        Ok(operation_ids(repo, &format!("{}/batch/", refs::ROOT))?
+            .into_iter()
+            .filter(|operation| !settled.contains(operation))
+            .collect())
     }
 
     /// Every head in one collection: one ref listing plus one commit read per head, with no
@@ -474,6 +515,20 @@ impl GitDocumentStore {
     ) -> Result<Option<recovery::SettledRecord>, KnowledgeError> {
         recovery::settled_outcome(self.repo(), operation_id)
     }
+}
+
+/// The decoded operation ids of one retained namespace, in ascending ref order.
+///
+/// An operation id is the ref's last component, encoded like every other component; the
+/// batch reader decodes it the same way, so the two agree on the spelling.
+fn operation_ids(repo: &Repo, prefix: &str) -> Result<Vec<String>, KnowledgeError> {
+    let mut ids = Vec::new();
+    for (name, _) in repo.list_refs(prefix)? {
+        if let Some(component) = name.rsplit('/').next() {
+            ids.push(String::from_utf8_lossy(&refs::dec(component)).into_owned());
+        }
+    }
+    Ok(ids)
 }
 
 #[async_trait]
@@ -495,7 +550,7 @@ impl DocumentStore for GitDocumentStore {
     }
 
     async fn stage(&self, request: StageRequest<'_>) -> Result<StagedCandidate, KnowledgeError> {
-        stage::stage(&self.repo, request).await
+        stage::stage(&self.repo, request, &Attribution::none()).await
     }
 
     async fn publish(
@@ -897,6 +952,150 @@ mod tests {
         assert!(!dir.path().join("index").exists());
         assert!(!dir.path().join(".git").exists());
         assert_eq!(repo.local().workdir(), None);
+    }
+
+    #[tokio::test]
+    async fn an_attributed_candidate_publishes_and_its_head_carries_the_attribution() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = GitDocumentStore::init(dir.path()).expect("bare repository");
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let document = mind_contract("attributed");
+        let attribution = Attribution {
+            principal: "p_wren".to_owned(),
+            session: "1733020800000000000-4".to_owned(),
+            request_id: "6b0f0d1e-4a3c-4f6e-9a52-0d7f2c1b8e44".to_owned(),
+            digest: "3f9a1c07d8b2e45f60a1c3d95e7b284f0a6c1d3e9b42f7a8c05d61e2b9f04a37".to_owned(),
+            tool: "knowledge-port".to_owned(),
+            compiler: "canonical-knowledge/2".to_owned(),
+            dependencies: Vec::new(),
+        };
+        let candidate = store
+            .stage_attributed(
+                StageRequest {
+                    document: &document,
+                    path: "docs/a.md",
+                    bytes: b"# A\n",
+                    expected_base: None,
+                    attempt: &attempt,
+                },
+                &attribution,
+            )
+            .await
+            .expect("stage");
+
+        // The staged-record binding is unchanged: `publish` compares only the document
+        // version and address against the staged commit.
+        assert_eq!(
+            store
+                .publish(&attempt, &candidate)
+                .await
+                .expect("publish")
+                .version,
+            1
+        );
+
+        let head = store
+            .repo()
+            .read_ref(&refs::document_head(&document).expect("ref"))
+            .expect("read")
+            .expect("head");
+        assert_eq!(
+            read_attribution(&store.repo().local(), head).expect("attribution"),
+            Some(attribution)
+        );
+        assert_eq!(
+            read_trailers(&store.repo().local(), head)
+                .expect("document commit")
+                .version,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_batches_answers_a_decision_until_it_settles() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = GitDocumentStore::init(dir.path()).expect("bare repository");
+        assert!(store.pending_batches().expect("pending").is_empty());
+
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let document = mind_contract("pending");
+        let candidate = store
+            .stage(StageRequest {
+                document: &document,
+                path: "docs/a.md",
+                bytes: b"# P\n",
+                expected_base: None,
+                attempt: &attempt,
+            })
+            .await
+            .expect("stage");
+        store
+            .publish_batch(
+                "op-pending",
+                &attempt,
+                std::slice::from_ref(&candidate),
+                None,
+                false,
+            )
+            .await
+            .expect("batch");
+
+        assert_eq!(
+            store.pending_batches().expect("pending"),
+            vec!["op-pending".to_owned()]
+        );
+        assert_eq!(
+            store.settle_pending().expect("settle"),
+            vec!["op-pending".to_owned()]
+        );
+        assert!(store.pending_batches().expect("pending").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_read_only_open_runs_no_recovery() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = GitDocumentStore::init(dir.path()).expect("bare repository");
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let document = mind_contract("read-only");
+        let candidate = store
+            .stage(StageRequest {
+                document: &document,
+                path: "docs/a.md",
+                bytes: b"# R\n",
+                expected_base: None,
+                attempt: &attempt,
+            })
+            .await
+            .expect("stage");
+        store
+            .publish_batch(
+                "op-read-only",
+                &attempt,
+                std::slice::from_ref(&candidate),
+                None,
+                false,
+            )
+            .await
+            .expect("batch");
+
+        let read_only = GitDocumentStore::open_read_only(dir.path()).expect("read-only");
+        assert_eq!(
+            read_only.pending_batches().expect("pending"),
+            vec!["op-read-only".to_owned()]
+        );
+        assert_eq!(
+            read_only
+                .head(&document)
+                .await
+                .expect("head")
+                .expect("head")
+                .version,
+            1
+        );
+
+        // The same store opened for writing settles the decision, which is the difference.
+        let writing = GitDocumentStore::open(dir.path()).expect("recovering");
+        assert!(writing.pending_batches().expect("pending").is_empty());
     }
 
     fn mind_contract(entry_id: &str) -> mindcore_spi::knowledge::DocumentRef {
