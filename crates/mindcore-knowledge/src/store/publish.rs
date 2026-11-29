@@ -95,9 +95,10 @@ pub async fn publish(
     }
 
     // Best-effort consumption: the head has moved, so the version is committed either way and
-    // the caller is owed the answer. A leftover credential stays resolvable, and the recovery
-    // sweep replays its removal — failing here would report an error for a publication that
-    // already succeeded and strand its retry on `StaleBase`.
+    // the caller is owed the answer — failing here would report an error for a publication that
+    // already succeeded and strand its retry on `StaleBase`. A leftover credential stays
+    // resolvable and is reclaimed when the attempt is revoked or a decision sweeps it; recovery
+    // does not replay a live attempt's refs (`recover` phase 4), so nothing here may rely on it.
     if let Some(commit) = unclaimed {
         if let Ok(staging_ref) = refs::staging(&attempt.0, commit) {
             let _ = repo.cas_delete(&staging_ref, commit);
