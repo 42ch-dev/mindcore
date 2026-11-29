@@ -348,11 +348,16 @@ pub struct GitDocumentStore {
 }
 
 impl GitDocumentStore {
-    /// Open the bare repository at `path`, computing its attempt sentinels.
+    /// Open the bare repository at `path` and run recovery.
+    ///
+    /// Recovery is what makes a crash transparent rather than something the caller has to
+    /// know about: every interrupted settlement completes, every decided batch rolls
+    /// forward, and every released attempt's staging set is swept. It is idempotent and
+    /// costs two listings when nothing is pending.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, KnowledgeError> {
-        Ok(Self {
-            repo: Arc::new(Repo::open(path)?),
-        })
+        let store = Self::open_raw(path)?;
+        recovery::recover(store.repo())?;
+        Ok(store)
     }
 
     /// Create the bare repository at `path`, or adopt the one already there.
@@ -362,15 +367,15 @@ impl GitDocumentStore {
         })
     }
 
-    /// Open and run recovery: complete every interrupted settlement, roll forward every
-    /// decided batch, and sweep the staging set of every released attempt.
+    /// Open without replay, for a test or diagnostic that must observe the on-disk state
+    /// the previous process left.
     ///
-    /// Idempotent, and cheap when nothing is pending. [`GitDocumentStore::open`] does not
-    /// recover, so a caller that wants the replay names it.
-    pub async fn open_recovered(path: impl AsRef<Path>) -> Result<Self, KnowledgeError> {
-        let store = Self::open(path)?;
-        recovery::recover(store.repo()).await?;
-        Ok(store)
+    /// [`GitDocumentStore::open`] runs recovery; this is the constructor that does not.
+    /// A production caller wants `open`.
+    pub fn open_raw(path: impl AsRef<Path>) -> Result<Self, KnowledgeError> {
+        Ok(Self {
+            repo: Arc::new(Repo::open(path)?),
+        })
     }
 
     /// The repository handle this store owns.
@@ -380,8 +385,8 @@ impl GitDocumentStore {
 
     /// Settle every decided batch that has no settled record, in ascending ref order.
     /// Returns the operations this pass settled; a busy target leaves its batch decided.
-    pub async fn settle_pending(&self) -> Result<Vec<String>, KnowledgeError> {
-        recovery::settle_pending(self.repo()).await
+    pub fn settle_pending(&self) -> Result<Vec<String>, KnowledgeError> {
+        recovery::settle_pending(self.repo())
     }
 
     /// The retained settlement record for `operation_id`, or `None` while undecided.

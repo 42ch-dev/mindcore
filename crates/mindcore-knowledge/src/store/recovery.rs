@@ -102,7 +102,7 @@ impl SettledRecord {
 ///
 /// Returns the operations this pass settled, in the order it processed them. A batch
 /// whose roll-forward stays busy is left decided for the next pass.
-pub async fn settle_pending(repo: &Repo) -> Result<Vec<String>, KnowledgeError> {
+pub fn settle_pending(repo: &Repo) -> Result<Vec<String>, KnowledgeError> {
     let mut settled = Vec::new();
     for (name, batch_commit) in repo.list_refs(&format!("{}/batch/", refs::ROOT))? {
         let Some(operation_id) = name.rsplit('/').next().map(refs::dec) else {
@@ -233,7 +233,7 @@ fn roll_forward(repo: &Repo, target: &BatchTarget) -> Result<PublishOutcome, Kno
 }
 
 /// `open()` recovery. Idempotent; leaves live attempts alone.
-pub async fn recover(repo: &Repo) -> Result<(), KnowledgeError> {
+pub fn recover(repo: &Repo) -> Result<(), KnowledgeError> {
     // 1. Settled operations complete their own settlement and are never re-decided.
     for (name, _) in repo.list_refs(&format!("{}/settled/", refs::ROOT))? {
         let Some(operation_id) = name.rsplit('/').next().map(refs::dec) else {
@@ -251,7 +251,7 @@ pub async fn recover(repo: &Repo) -> Result<(), KnowledgeError> {
     }
 
     // 2. Decided, unsettled operations roll forward.
-    settle_pending(repo).await?;
+    settle_pending(repo)?;
 
     // 3. A revoked attempt's remaining staging refs belong to an interrupted discard.
     for (name, _) in repo.list_refs(&format!("{}/attempts/", refs::ROOT))? {
@@ -462,7 +462,7 @@ mod tests {
             .is_some());
         assert_eq!(store.settled_outcome("op-ac9").expect("read"), None);
 
-        let settled = store.settle_pending().await.expect("settle");
+        let settled = store.settle_pending().expect("settle");
         assert_eq!(settled, vec!["op-ac9".to_owned()]);
         let record = store
             .settled_outcome("op-ac9")
@@ -509,9 +509,7 @@ mod tests {
         // Restart: recovery completes whatever is pending and never re-decides, and the
         // settled content is byte-identical to what was read above.
         drop(store);
-        let reopened = GitDocumentStore::open_recovered(dir.path())
-            .await
-            .expect("reopen");
+        let reopened = GitDocumentStore::open(dir.path()).expect("reopen");
         assert_eq!(
             reopened.settled_outcome("op-ac9").expect("read"),
             Some(record),
@@ -551,9 +549,7 @@ mod tests {
         assert_eq!(store.settled_outcome("op-ac14").expect("read"), None);
 
         drop(store);
-        let reopened = GitDocumentStore::open_recovered(dir.path())
-            .await
-            .expect("reopen");
+        let reopened = GitDocumentStore::open(dir.path()).expect("reopen");
 
         let record = reopened
             .settled_outcome("op-ac14")
@@ -604,20 +600,20 @@ mod tests {
             )
             .await
             .expect("decide");
-        let first = store.settle_pending().await.expect("settle");
+        let first = store.settle_pending().expect("settle");
         assert_eq!(first, vec!["op-idempotent".to_owned()]);
         let settled = store
             .settled_outcome("op-idempotent")
             .expect("read")
             .expect("record");
 
-        let second = store.settle_pending().await.expect("settle again");
+        let second = store.settle_pending().expect("settle again");
         assert!(second.is_empty(), "nothing is pending a second time");
         assert_eq!(
             store.settled_outcome("op-idempotent").expect("read"),
             Some(settled.clone())
         );
-        super::recover(store.repo()).await.expect("recover");
+        super::recover(store.repo()).expect("recover");
         assert_eq!(
             store.settled_outcome("op-idempotent").expect("read"),
             Some(settled)
@@ -805,9 +801,7 @@ mod tests {
             .is_some());
 
         drop(store);
-        let reopened = GitDocumentStore::open_recovered(dir.path())
-            .await
-            .expect("reopen");
+        let reopened = GitDocumentStore::open(dir.path()).expect("reopen");
 
         // Recovery completed steps 3–5 without changing the outcome.
         assert_eq!(
@@ -835,7 +829,7 @@ mod tests {
         let document = entry("live");
         let candidate = stage_one(&store, &live, &document, None, b"# Live\n").await;
 
-        super::recover(store.repo()).await.expect("recover");
+        super::recover(store.repo()).expect("recover");
 
         assert_eq!(
             stage::state(store.repo(), &live).expect("state"),
@@ -864,5 +858,62 @@ mod tests {
                 version: 1
             }
         );
+    }
+
+    /// The spec's guarantee, pinned: `open` recovers, so crash recovery is transparent
+    /// rather than something a caller must know to ask for.
+    #[tokio::test]
+    async fn open_runs_recovery_and_open_raw_does_not() {
+        let (dir, store) = store().await;
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let document = entry("transparent");
+        let candidate = stage_one(&store, &attempt, &document, None, b"# T\n").await;
+        store
+            .publish_batch(
+                "op-transparent",
+                &attempt,
+                std::slice::from_ref(&candidate),
+                None,
+                false,
+            )
+            .await
+            .expect("decide");
+        // Roll the head back so the target is unpublished: a decided, unsettled batch
+        // whose replay has real work to do.
+        let name = crate::store::refs::document_head(&document).expect("ref");
+        let head = store.repo().read_ref(&name).expect("read").expect("head");
+        store.repo().cas_delete(&name, head).expect("unpublish");
+        drop(store);
+
+        // A diagnostic handle neither replays nor settles.
+        let raw = GitDocumentStore::open_raw(dir.path()).expect("raw handle");
+        assert_eq!(raw.settled_outcome("op-transparent").expect("read"), None);
+        assert_eq!(raw.head(&document).await.expect("head"), None);
+        assert!(raw
+            .repo()
+            .read_ref(&crate::store::refs::batch("op-transparent").expect("ref"))
+            .expect("read")
+            .is_some());
+        drop(raw);
+
+        // `open` does, with no extra call.
+        let opened = GitDocumentStore::open(dir.path()).expect("open");
+        assert!(opened
+            .settled_outcome("op-transparent")
+            .expect("read")
+            .is_some());
+        assert_eq!(
+            opened
+                .head(&document)
+                .await
+                .expect("head")
+                .map(|head| head.version),
+            Some(1)
+        );
+        assert!(opened
+            .repo()
+            .read_ref(&crate::store::refs::batch("op-transparent").expect("ref"))
+            .expect("read")
+            .is_none());
     }
 }

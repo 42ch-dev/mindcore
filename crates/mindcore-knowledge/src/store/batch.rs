@@ -817,7 +817,7 @@ mod tests {
         let mut config = std::fs::read_to_string(dir.join("config")).expect("config");
         config.push_str("[core]\n\tfilesRefLockTimeout = 0\n");
         std::fs::write(dir.join("config"), config).expect("config");
-        GitDocumentStore::open(dir).expect("store")
+        GitDocumentStore::open_raw(dir).expect("store")
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1176,7 +1176,7 @@ mod tests {
             if index == 2 {
                 // Another writer takes the document to a different version while the
                 // last lock is still held.
-                let other = GitDocumentStore::open(dir.path()).expect("handle");
+                let other = GitDocumentStore::open_raw(dir.path()).expect("handle");
                 let rival = objects::write_document(
                     &other.repo().local(),
                     &document,

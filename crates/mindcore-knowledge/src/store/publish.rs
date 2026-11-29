@@ -370,7 +370,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let first =
             std::sync::Arc::new(GitDocumentStore::init(dir.path()).expect("bare repository"));
-        let second = GitDocumentStore::open(dir.path()).expect("second handle");
+        let second = GitDocumentStore::open_raw(dir.path()).expect("second handle");
 
         let attempt = first.begin_attempt().await.expect("attempt");
         let document = entry("publish-race");
