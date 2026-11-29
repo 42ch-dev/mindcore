@@ -124,6 +124,18 @@ pub struct AcceptedLineage {
     pub entries: Vec<ValidatedEntry>,
 }
 
+/// One write's accepted lineage plus the document that declared it. Entries
+/// are document-scoped: their `from` ids name sections of `document`, never
+/// bare ids. `classify` receives one of these per write in the operation, so
+/// an inbound cross-document target is visible to the destination write's
+/// classification and a foreign entry can never capture an unrelated same-id
+/// deletion.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcceptedWrite<'a> {
+    pub document: &'a DocumentRef,
+    pub lineage: &'a AcceptedLineage,
+}
+
 /// One validated identity change. `Move` drops the declared fingerprint:
 /// validation has already proven it, so the accepted form carries the fact,
 /// not the evidence.

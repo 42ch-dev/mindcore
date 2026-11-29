@@ -13,11 +13,13 @@
 //! document's own parent/candidate pair from `named_documents`, never against
 //! the source document's.
 
+use std::collections::HashSet;
+
 use mindcore_spi::knowledge::{Compilation, DocumentRef, Violation};
 
 use crate::lineage::{
-    AcceptedLineage, LineageViolation, ManifestEntry, SectionEvent, Successor, ValidatedEntry,
-    WriteCandidate,
+    AcceptedLineage, AcceptedWrite, LineageViolation, ManifestEntry, SectionEvent, Successor,
+    ValidatedEntry, WriteCandidate,
 };
 
 pub const LINEAGE_ID_REUSED: &str = "lineage_id_reused";
@@ -49,13 +51,26 @@ fn lineage_violation(rule: &'static str, entry: Option<usize>) -> LineageViolati
 
 /// Validate one write against its history, its address and its declared
 /// lineage. Pure: same inputs, same outputs, no I/O, no clock, no entropy.
+///
+/// Precondition: `candidate.compilation.violations` is empty. The compiler's
+/// document-local rule set must be empty before the validator runs — a dirty
+/// compilation is refused by the caller with those violations, and this
+/// function does not re-run document-local rules.
+///
+/// A tombstone (a zero-byte candidate) is never byte-compiled, but its
+/// manifest IS validated: the gate constructs the canonical empty compilation
+/// and calls this function normally. Every document-local rule is then vacuous
+/// (no sections, no spans), declared `Delete` entries are checked against the
+/// parent compilation exactly as for a normal write, and a tombstone may
+/// declare `Delete` only — `Move`/`Split`/`Rename` require surviving byte
+/// content and are refused with `lineage_target_not_new_only`.
 pub fn validate_write(candidate: &WriteCandidate<'_>) -> crate::lineage::Validation {
     let mut violations = Vec::new();
 
     // `lineage_id_reused`: a section id absent from the parent's sections is
     // present in the id history. A create has no parent, so every id is
     // "absent from the parent" and any carried or targeted id refuses it.
-    let parent_ids: Vec<&str> = candidate.parent.map_or(Vec::new(), |parent| {
+    let parent_ids: HashSet<&str> = candidate.parent.map_or_else(HashSet::new, |parent| {
         parent
             .compilation
             .sections
@@ -64,7 +79,7 @@ pub fn validate_write(candidate: &WriteCandidate<'_>) -> crate::lineage::Validat
             .collect()
     });
     for section in &candidate.compilation.sections {
-        if parent_ids.contains(&section.id.as_str()) {
+        if parent_ids.contains(section.id.as_str()) {
             continue;
         }
         if candidate.id_history.carried.contains(&section.id)
@@ -168,7 +183,10 @@ fn accept(
 
 /// Evaluate the seven manifest rules. Every rule is evaluated; the output is
 /// ordered by `(entry, rule)` with `entry: None` first.
-fn check_manifest(candidate: &WriteCandidate<'_>, parent_ids: &[&str]) -> Vec<LineageViolation> {
+fn check_manifest(
+    candidate: &WriteCandidate<'_>,
+    parent_ids: &HashSet<&str>,
+) -> Vec<LineageViolation> {
     let Some(manifest) = candidate.manifest else {
         return Vec::new();
     };
@@ -184,53 +202,59 @@ fn check_manifest(candidate: &WriteCandidate<'_>, parent_ids: &[&str]) -> Vec<Li
         out.push(lineage_violation(LINEAGE_OPERATION_ID_INVALID, None));
     }
 
-    let candidate_ids: Vec<&str> = candidate
-        .compilation
-        .sections
-        .iter()
-        .map(|section| section.id.as_str())
-        .collect();
+    // Id sets are indexed once per document and used for lookup only — never
+    // iterated for output — so validation stays linear in the section count
+    // however many entries one operation declares.
+    fn id_set(compilation: &Compilation) -> HashSet<&str> {
+        compilation
+            .sections
+            .iter()
+            .map(|section| section.id.as_str())
+            .collect()
+    }
+    let candidate_ids = id_set(candidate.compilation);
+    let candidate_parent_ids: HashSet<&str> = candidate
+        .parent
+        .map_or_else(HashSet::new, |parent| id_set(&parent.compilation));
     let named = |document: &DocumentRef| {
         candidate
             .named_documents
             .iter()
             .find(|named| *named.document == *document)
     };
+    // One `(candidate ids, parent ids)` pair per named document, built once.
+    let document_sets: Vec<(&DocumentRef, HashSet<&str>, HashSet<&str>)> = candidate
+        .named_documents
+        .iter()
+        .map(|named| {
+            (
+                named.document,
+                id_set(named.candidate),
+                named
+                    .parent
+                    .map_or_else(HashSet::new, |parent| id_set(&parent.compilation)),
+            )
+        })
+        .collect();
 
     // The compilation pair a target is validated against: same-document
     // targets check the write's own candidate/parent, cross-document targets
     // check the target document's pair from `named_documents` — never the
-    // source document's.
-    let target_pair = |document: &DocumentRef| {
-        if document == candidate.document {
-            Some((
-                Some(candidate.compilation),
-                candidate.parent.map(|parent| &parent.compilation),
-            ))
-        } else {
-            named(document).map(|named| {
-                (
-                    Some(named.candidate),
-                    named.parent.map(|parent| &parent.compilation),
-                )
-            })
-        }
-    };
-    fn ids_of(compilation: Option<&Compilation>) -> Vec<&str> {
-        compilation.map_or(Vec::new(), |compilation| {
-            compilation
-                .sections
-                .iter()
-                .map(|section| section.id.as_str())
-                .collect()
-        })
-    }
+    // source document's. The lookup is inlined at the use site rather than
+    // closed over, so the references keep the vector's own lifetime.
+
+    // A tombstone is the canonical empty compilation: no sections and no
+    // metadata card. It may declare `Delete` only — every other entry kind
+    // requires surviving byte content and refuses with
+    // `lineage_target_not_new_only`.
+    let tombstone =
+        candidate.compilation.sections.is_empty() && candidate.compilation.metadata.is_none();
 
     // `lineage_section_named_twice`: one pass over every (document, id) pair
     // any entry names — `from` first then targets — reporting each repeated
     // occurrence. Section ids are document-scoped, so the same id targeted in
     // two different documents is legal; a `from` names the candidate document.
-    let mut seen: Vec<(&DocumentRef, &str)> = Vec::new();
+    let mut seen: HashSet<(&DocumentRef, &str)> = HashSet::new();
 
     for (index, entry) in manifest.entries.iter().enumerate() {
         let (from, targets): (&str, Vec<(&DocumentRef, &str)>) = match entry {
@@ -251,32 +275,41 @@ fn check_manifest(candidate: &WriteCandidate<'_>, parent_ids: &[&str]) -> Vec<Li
             ManifestEntry::Delete { from } => (from, Vec::new()),
         };
 
-        if !parent_ids.contains(&from) || candidate_ids.contains(&from) {
+        if !parent_ids.contains(from) || candidate_ids.contains(from) {
             out.push(lineage_violation(LINEAGE_FROM_NOT_OLD_ONLY, Some(index)));
         }
-        for (document, target) in &targets {
-            // Absent from the target document's own candidate, or present in
-            // its parent. An unnamed target document is refused on its own
-            // rule below; this rule does not pile on a guess.
-            if let Some((compilation, parent)) = target_pair(document) {
-                let target_candidate_ids = ids_of(compilation);
-                let target_parent_ids = ids_of(parent);
-                if !target_candidate_ids.contains(target) || target_parent_ids.contains(target) {
-                    out.push(lineage_violation(LINEAGE_TARGET_NOT_NEW_ONLY, Some(index)));
+        if tombstone && !matches!(entry, ManifestEntry::Delete { .. }) {
+            // A tombstone may declare `Delete` only: the entry's target can
+            // never be new-only in a document that carries nothing.
+            out.push(lineage_violation(LINEAGE_TARGET_NOT_NEW_ONLY, Some(index)));
+        } else {
+            for (document, target) in &targets {
+                // Absent from the target document's own candidate, or present in
+                // its parent. An unnamed target document is refused on its own
+                // rule below; this rule does not pile on a guess.
+                let target_pair = if *document == candidate.document {
+                    Some((&candidate_ids, &candidate_parent_ids))
+                } else {
+                    document_sets
+                        .iter()
+                        .find(|(named, _, _)| *named == *document)
+                        .map(|(_, candidate_ids, parent_ids)| (candidate_ids, parent_ids))
+                };
+                if let Some((target_candidate_ids, target_parent_ids)) = target_pair {
+                    if !target_candidate_ids.contains(target) || target_parent_ids.contains(target)
+                    {
+                        out.push(lineage_violation(LINEAGE_TARGET_NOT_NEW_ONLY, Some(index)));
+                    }
                 }
             }
         }
         let from_pair = (candidate.document, from);
-        if seen.contains(&from_pair) {
+        if !seen.insert(from_pair) {
             out.push(lineage_violation(LINEAGE_SECTION_NAMED_TWICE, Some(index)));
-        } else {
-            seen.push(from_pair);
         }
         for pair in &targets {
-            if seen.contains(pair) {
+            if !seen.insert(*pair) {
                 out.push(lineage_violation(LINEAGE_SECTION_NAMED_TWICE, Some(index)));
-            } else {
-                seen.push(*pair);
             }
         }
 
@@ -322,8 +355,12 @@ fn check_manifest(candidate: &WriteCandidate<'_>, parent_ids: &[&str]) -> Vec<Li
                 });
                 if let Some(from_fingerprint) = from_fingerprint {
                     let declared_differs = to_fingerprint != from_fingerprint;
-                    let target_differs = target_pair(target_document)
-                        .and_then(|(compilation, _)| compilation)
+                    let target_compilation = if target_document == candidate.document {
+                        Some(candidate.compilation)
+                    } else {
+                        named(target_document).map(|named| named.candidate)
+                    };
+                    let target_differs = target_compilation
                         .and_then(|compilation| {
                             compilation
                                 .sections
@@ -355,28 +392,49 @@ fn check_manifest(candidate: &WriteCandidate<'_>, parent_ids: &[&str]) -> Vec<Li
 /// Implement the stable-section-identity table as events, in order: candidate
 /// sections in document order, then parent sections the candidate does not
 /// carry, in parent order. Fingerprints come from the two compilations;
-/// intent comes from `accepted`. Pure.
+/// intent comes from `accepted` — the accepted lineage of **every write in
+/// the same operation**, each tagged with the document that declared it.
+///
+/// Entries are document-scoped, so the addition row's "not a target"
+/// condition spans documents: when document A moves `alpha` to `gamma` in
+/// document B and both writes belong to one operation, B's classification
+/// treats `gamma` as inbound and emits no `SectionAdded`, while A's
+/// classification emits the source deletion. Matching on the `(document,
+/// id)` pair is what keeps this sound: an entry declared by A can never
+/// suppress or capture an unrelated same-id deletion in B. Pure.
+///
+/// `document` names the candidate document. The spec's signature omits it,
+/// but the identity is underivable for a create (no parent) and is what
+/// inbound suppression keys on — the reading recorded in the task report.
 pub fn classify(
+    document: &DocumentRef,
     parent: Option<&crate::lineage::ParentCompilation>,
     candidate: &Compilation,
-    accepted: Option<&AcceptedLineage>,
+    accepted: &[AcceptedWrite<'_>],
 ) -> Vec<SectionEvent> {
     let mut events = Vec::new();
-    let parent_compilation = parent.map(|parent| &parent.compilation);
-    let candidate_ids: Vec<&str> = candidate
+    // Id sets indexed once per call, lookup only — never iterated for output.
+    let candidate_ids: HashSet<&str> = candidate
         .sections
         .iter()
         .map(|section| section.id.as_str())
         .collect();
+    let parent_compilation = parent.map(|parent| &parent.compilation);
 
     let parent_section = |id: &str| {
         parent_compilation
             .and_then(|compilation| compilation.sections.iter().find(|section| section.id == id))
     };
     let candidate_section = |id: &str| candidate.sections.iter().find(|section| section.id == id);
+    // The entry declaring `from`, but only when the declaring document is the
+    // candidate document itself: entries are document-scoped, so an entry
+    // some other document declared never matches here.
     let entry_for = |from: &str| {
-        accepted.and_then(|lineage| {
-            lineage.entries.iter().find(|entry| match entry {
+        accepted.iter().find_map(|write| {
+            if write.document != document {
+                return None;
+            }
+            write.lineage.entries.iter().find(|entry| match entry {
                 ValidatedEntry::Rename { from: f, .. }
                 | ValidatedEntry::Move { from: f, .. }
                 | ValidatedEntry::Split { from: f, .. }
@@ -384,25 +442,22 @@ pub fn classify(
             })
         })
     };
-    // True when the id is a target of some accepted entry *in this document*;
-    // a target is an identity succession, never an addition. Section ids are
-    // document-scoped, so a target declared for another document does not
-    // suppress a same-id addition here. The candidate document is the one
-    // `parent` versions — a create has no parent and cannot hold an accepted
-    // lineage entry, so no target is local to it.
-    let candidate_document = parent.map(|parent| &parent.version.document);
+    // True when the id is a target of some accepted entry *for this
+    // document* — from any write in the operation, the document's own or
+    // another's. A target is an identity succession, never an addition; a
+    // rename targets the declaring write's own document.
     let is_target = |id: &str| {
-        accepted.is_some_and(|lineage| {
-            lineage.entries.iter().any(|entry| match entry {
-                ValidatedEntry::Rename { to, .. } => to == id,
+        accepted.iter().any(|write| {
+            write.lineage.entries.iter().any(|entry| match entry {
+                ValidatedEntry::Rename { to, .. } => to == id && write.document == document,
                 ValidatedEntry::Move {
                     target_document,
                     to,
                     ..
-                } => to == id && candidate_document == Some(target_document),
-                ValidatedEntry::Split { targets, .. } => targets.iter().any(|target| {
-                    target.section == id && candidate_document == Some(&target.document)
-                }),
+                } => to == id && target_document == document,
+                ValidatedEntry::Split { targets, .. } => targets
+                    .iter()
+                    .any(|target| target.section == id && target.document == *document),
                 ValidatedEntry::Delete { .. } => false,
             })
         })
@@ -431,7 +486,7 @@ pub fn classify(
 
     if let Some(parent) = parent {
         for section in &parent.compilation.sections {
-            if candidate_ids.contains(&section.id.as_str()) {
+            if candidate_ids.contains(section.id.as_str()) {
                 continue;
             }
             let parent_fingerprint = section.fingerprint.as_str();

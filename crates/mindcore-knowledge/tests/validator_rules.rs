@@ -3,8 +3,9 @@
 
 use mindcore_knowledge::compiler;
 use mindcore_knowledge::lineage::{
-    AcceptedLineage, IdHistory, LineageManifest, ManifestEntry, NamedDocument, ParentCompilation,
-    SectionEvent, SplitTarget, Successor, ValidatedEntry, Validation, WriteCandidate,
+    AcceptedLineage, AcceptedWrite, IdHistory, LineageManifest, ManifestEntry, NamedDocument,
+    ParentCompilation, SectionEvent, SplitTarget, Successor, ValidatedEntry, Validation,
+    WriteCandidate,
 };
 use mindcore_knowledge::validator::{
     classify, validate_write, LINEAGE_FROM_NOT_OLD_ONLY, LINEAGE_ID_REUSED,
@@ -644,6 +645,7 @@ fn refusals_order_by_span_then_rule_and_entry_then_rule() {
     ]);
     manifest.operation_id = "bad id".to_string();
     let mut fixture = Fixture {
+        expected_path: Some("docs/elsewhere"),
         parent: Some(&parent),
         manifest: Some(&manifest),
         ..Fixture::default()
@@ -651,15 +653,28 @@ fn refusals_order_by_span_then_rule_and_entry_then_rule() {
     fixture.id_history.carried = vec!["gamma".to_string()];
     let validation = validate(&compilation, &fixture);
 
-    // Candidate side: exactly the reuse, at gamma's id token.
+    // Candidate side: two violations at two real positions, ordered by span
+    // start — the canonical_path value (inside the metadata block, the
+    // document's head) before gamma's id token (much later in the body).
     let gamma = compilation
         .sections
         .iter()
         .find(|section| section.id == "gamma")
         .expect("gamma compiled");
-    assert_eq!(validation.violations.len(), 1);
-    assert_eq!(validation.violations[0].rule, LINEAGE_ID_REUSED);
-    assert_eq!(validation.violations[0].span, gamma.id_span);
+    let metadata = compilation.metadata.as_ref().expect("metadata card");
+    assert!(metadata.canonical_path_span.start < gamma.id_span.start);
+    let candidate_rules: Vec<(&str, std::ops::Range<usize>)> = validation
+        .violations
+        .iter()
+        .map(|violation| (violation.rule, violation.span.clone()))
+        .collect();
+    assert_eq!(
+        candidate_rules,
+        vec![
+            (PATH_MISMATCH, metadata.canonical_path_span.clone()),
+            (LINEAGE_ID_REUSED, gamma.id_span.clone()),
+        ]
+    );
 
     // Manifest side: manifest-level invalid id first, then per entry in
     // index order, rules ordered by name within one entry. Entry 0 targets
@@ -728,7 +743,7 @@ fn retained_id_heading_level_position_change_is_accepted_silently() {
     assert!(rules(&validation).is_empty());
     assert!(validation.accepted.is_some());
 
-    let events = classify(Some(&parent), &compilation, validation.accepted.as_ref());
+    let events = classify_doc(Some(&parent), &compilation, validation.accepted.as_ref());
     assert_eq!(events, Vec::new());
 }
 
@@ -793,13 +808,35 @@ fn accepted_of(entries: Vec<ValidatedEntry>) -> AcceptedLineage {
     }
 }
 
+/// The write-scope helper every classification fixture needs: one accepted
+/// lineage declared by `document`.
+fn write_of<'a>(document: &'a DocumentRef, lineage: &'a AcceptedLineage) -> AcceptedWrite<'a> {
+    AcceptedWrite { document, lineage }
+}
+
+/// The per-document classification view the table fixtures need: every
+/// existing fixture classifies the write document `document()` with either no
+/// operation context or its own single accepted lineage.
+fn classify_doc(
+    parent: Option<&ParentCompilation>,
+    candidate: &Compilation,
+    accepted: Option<&AcceptedLineage>,
+) -> Vec<SectionEvent> {
+    let document = document();
+    let writes: Vec<_> = accepted
+        .map(|lineage| write_of(&document, lineage))
+        .into_iter()
+        .collect();
+    classify(&document, parent, candidate, &writes)
+}
+
 #[test]
 fn classify_case_retained_equal_fingerprint_emits_nothing() {
     // Covered end to end in `retained_id_heading_level_position_change_is_accepted_silently`;
     // this pins the table row directly.
     let parent = parent(1, &[ALPHA]);
     let compilation = compiled(PATH, &[("alpha", "Alpha edited", 3, "Body of alpha.")]);
-    assert_eq!(classify(Some(&parent), &compilation, None), Vec::new());
+    assert_eq!(classify_doc(Some(&parent), &compilation, None), Vec::new());
 }
 
 #[test]
@@ -807,7 +844,7 @@ fn classify_case_retained_body_changed_is_modified() {
     let parent = parent(1, &[ALPHA]);
     let compilation = compiled(PATH, &[("alpha", "Alpha", 2, "Body of alpha, edited.")]);
     assert_eq!(
-        classify(Some(&parent), &compilation, None),
+        classify_doc(Some(&parent), &compilation, None),
         vec![SectionEvent::SectionModified {
             id: "alpha".to_string()
         }]
@@ -823,7 +860,7 @@ fn classify_case_rename_body_equal_is_auto_repairable() {
         to: "gamma".to_string(),
     }]);
     assert_eq!(
-        classify(Some(&parent), &compilation, Some(&accepted)),
+        classify_doc(Some(&parent), &compilation, Some(&accepted)),
         vec![SectionEvent::SectionDeleted {
             id: "alpha".to_string(),
             intentional: false,
@@ -845,7 +882,7 @@ fn classify_case_rename_body_changed_is_not_auto_repairable() {
         to: "gamma".to_string(),
     }]);
     assert_eq!(
-        classify(Some(&parent), &compilation, Some(&accepted)),
+        classify_doc(Some(&parent), &compilation, Some(&accepted)),
         vec![SectionEvent::SectionDeleted {
             id: "alpha".to_string(),
             intentional: false,
@@ -868,7 +905,7 @@ fn classify_case_move_reports_the_target_document() {
         to: "gamma".to_string(),
     }]);
     assert_eq!(
-        classify(Some(&parent), &compilation, Some(&accepted)),
+        classify_doc(Some(&parent), &compilation, Some(&accepted)),
         vec![SectionEvent::SectionDeleted {
             id: "alpha".to_string(),
             intentional: false,
@@ -895,7 +932,7 @@ fn classify_case_foreign_target_does_not_suppress_a_local_addition() {
         to: "gamma".to_string(),
     }]);
     assert_eq!(
-        classify(Some(&parent), &compilation, Some(&accepted)),
+        classify_doc(Some(&parent), &compilation, Some(&accepted)),
         vec![
             SectionEvent::SectionAdded {
                 id: "gamma".to_string()
@@ -931,7 +968,7 @@ fn classify_case_split_reports_every_target() {
         ],
     }]);
     assert_eq!(
-        classify(Some(&parent), &compilation, Some(&accepted)),
+        classify_doc(Some(&parent), &compilation, Some(&accepted)),
         vec![SectionEvent::SectionSplit {
             from: "alpha".to_string(),
             successors: vec![
@@ -948,7 +985,7 @@ fn classify_case_split_reports_every_target() {
     );
     // Neither same-document target is an addition; the foreign target is not
     // this document's concern at all.
-    assert!(!classify(Some(&parent), &compilation, Some(&accepted))
+    assert!(!classify_doc(Some(&parent), &compilation, Some(&accepted))
         .iter()
         .any(|event| matches!(event, SectionEvent::SectionAdded { .. })));
 }
@@ -961,7 +998,7 @@ fn classify_case_declared_delete_is_intentional() {
         from: "alpha".to_string(),
     }]);
     assert_eq!(
-        classify(Some(&parent), &compilation, Some(&accepted)),
+        classify_doc(Some(&parent), &compilation, Some(&accepted)),
         vec![SectionEvent::SectionDeleted {
             id: "alpha".to_string(),
             intentional: true,
@@ -976,7 +1013,7 @@ fn classify_case_undeclared_removal_is_not_intentional() {
     let parent = parent(1, &[ALPHA, BETA]);
     let compilation = compiled(PATH, &[BETA]);
     assert_eq!(
-        classify(Some(&parent), &compilation, None),
+        classify_doc(Some(&parent), &compilation, None),
         vec![SectionEvent::SectionDeleted {
             id: "alpha".to_string(),
             intentional: false,
@@ -994,7 +1031,7 @@ fn classify_case_addition_in_document_order_before_removals() {
     let parent = parent(1, &[ALPHA, BETA]);
     let compilation = compiled(PATH, &[ALPHA, ("gamma", "Gamma", 2, "Body of gamma.")]);
     assert_eq!(
-        classify(Some(&parent), &compilation, None),
+        classify_doc(Some(&parent), &compilation, None),
         vec![
             SectionEvent::SectionAdded {
                 id: "gamma".to_string()
@@ -1007,4 +1044,252 @@ fn classify_case_addition_in_document_order_before_removals() {
             },
         ]
     );
+}
+
+// ---------------------------------------------------------------------------
+// D25: tombstone validation and inbound classification
+// ---------------------------------------------------------------------------
+
+/// The canonical empty compilation a tombstone write validates against: no
+/// sections, no metadata, no violations.
+fn empty_compilation() -> Compilation {
+    Compilation {
+        metadata: None,
+        sections: Vec::new(),
+        outline: Vec::new(),
+        digest: "0".repeat(32),
+        violations: Vec::new(),
+    }
+}
+
+#[test]
+fn tombstone_validates_delete_against_the_parent() {
+    // A tombstone is never byte-compiled, but its manifest is validated: a
+    // declared delete whose `from` the parent carries is accepted, and the
+    // classification reports one intentional deletion per declared `Delete`.
+    let parent = parent(1, &[ALPHA, BETA]);
+    let compilation = empty_compilation();
+    let manifest = manifest_of(vec![ManifestEntry::Delete {
+        from: "alpha".to_string(),
+    }]);
+    let fixture = Fixture {
+        parent: Some(&parent),
+        manifest: Some(&manifest),
+        ..Fixture::default()
+    };
+    let validation = validate(&compilation, &fixture);
+    assert_eq!(rules(&validation), Vec::<&str>::new());
+    let accepted = validation.accepted.expect("a valid tombstone delete");
+    assert_eq!(accepted.entries.len(), 1);
+
+    let document = document();
+    let writes = [write_of(&document, &accepted)];
+    assert_eq!(
+        classify(&document, Some(&parent), &compilation, &writes),
+        vec![
+            SectionEvent::SectionDeleted {
+                id: "alpha".to_string(),
+                intentional: true,
+                auto_repairable: false,
+                successors: Vec::new(),
+            },
+            // Beta is undeclared: an inferred removal, never silent.
+            SectionEvent::SectionDeleted {
+                id: "beta".to_string(),
+                intentional: false,
+                auto_repairable: false,
+                successors: Vec::new(),
+            },
+        ]
+    );
+
+    // A `Delete` whose `from` the parent does not carry is refused.
+    let manifest = manifest_of(vec![ManifestEntry::Delete {
+        from: "missing".to_string(),
+    }]);
+    let fixture = Fixture {
+        parent: Some(&parent),
+        manifest: Some(&manifest),
+        ..Fixture::default()
+    };
+    let validation = validate(&compilation, &fixture);
+    assert_eq!(rules(&validation), vec![LINEAGE_FROM_NOT_OLD_ONLY]);
+}
+
+#[test]
+fn tombstone_refuses_move_split_and_rename() {
+    // A tombstone may declare `Delete` only: every other entry kind requires
+    // surviving byte content and refuses with `lineage_target_not_new_only`,
+    // even when the target document's own candidate carries the target.
+    let parent = parent(1, &[ALPHA, BETA]);
+    let compilation = empty_compilation();
+    let other_candidate = compiled(OTHER_PATH, &[("gamma", "Gamma", 2, "Body of alpha.")]);
+    let manifest = manifest_of(vec![
+        ManifestEntry::Move {
+            from: "alpha".to_string(),
+            target_document: other_document(),
+            to: "gamma".to_string(),
+            to_fingerprint: fingerprint(&parent.compilation, "alpha"),
+        },
+        ManifestEntry::Rename {
+            from: "beta".to_string(),
+            to: "delta".to_string(),
+        },
+    ]);
+    let fixture = Fixture {
+        parent: Some(&parent),
+        manifest: Some(&manifest),
+        others: vec![(other_document(), None, other_candidate)],
+        ..Fixture::default()
+    };
+    let validation = validate(&compilation, &fixture);
+    assert_eq!(
+        rules(&validation),
+        vec![LINEAGE_TARGET_NOT_NEW_ONLY, LINEAGE_TARGET_NOT_NEW_ONLY]
+    );
+    assert!(validation.accepted.is_none());
+}
+
+#[test]
+fn classify_inbound_move_suppresses_the_destination_addition() {
+    // One operation, two writes: A moves `alpha` to `gamma` in newly created
+    // B. B's classification sees the target as inbound and emits nothing for
+    // `gamma`; A's classification emits the source deletion with `gamma` in B
+    // as its successor.
+    let a = document();
+    let b = other_document();
+    let parent_a = parent(1, &[ALPHA]);
+    let accepted = accepted_of(vec![ValidatedEntry::Move {
+        from: "alpha".to_string(),
+        target_document: b.clone(),
+        to: "gamma".to_string(),
+    }]);
+
+    // B is a create (no parent) whose candidate carries gamma.
+    let b_candidate = compiled(OTHER_PATH, &[("gamma", "Gamma", 2, "Body of alpha.")]);
+    let writes = [write_of(&a, &accepted)];
+    assert_eq!(
+        classify(&b, None, &b_candidate, &writes),
+        Vec::new(),
+        "the inbound target is a succession, never an addition"
+    );
+
+    // A drops alpha; the source side reports the deletion with its successor.
+    let a_candidate = compiled(PATH, &[BETA]);
+    assert_eq!(
+        classify(&a, Some(&parent_a), &a_candidate, &writes),
+        vec![
+            SectionEvent::SectionAdded {
+                id: "beta".to_string()
+            },
+            SectionEvent::SectionDeleted {
+                id: "alpha".to_string(),
+                intentional: false,
+                auto_repairable: true,
+                successors: vec![Successor {
+                    document: b.clone(),
+                    section: "gamma".to_string(),
+                }],
+            },
+        ]
+    );
+}
+
+#[test]
+fn classify_foreign_entry_never_captures_a_same_id_deletion() {
+    // Capture-proof: document A declares a rename alpha→beta *in A*. Document
+    // B's write drops its own `alpha` undeclared. Entries are document-scoped,
+    // so A's entry must not interpret B's deletion: the classification of B
+    // reports one undeclared, unintentional deletion with no successors.
+    let a = document();
+    let b = other_document();
+    let parent_b = other_parent(2, &[ALPHA]);
+    let accepted = accepted_of(vec![ValidatedEntry::Rename {
+        from: "alpha".to_string(),
+        to: "beta".to_string(),
+    }]);
+    let writes = [write_of(&a, &accepted)];
+
+    // B dropped alpha and declared nothing.
+    let b_candidate = compiled(OTHER_PATH, &[]);
+    assert_eq!(
+        classify(&b, Some(&parent_b), &b_candidate, &writes),
+        vec![SectionEvent::SectionDeleted {
+            id: "alpha".to_string(),
+            intentional: false,
+            auto_repairable: false,
+            successors: Vec::new(),
+        }]
+    );
+
+    // Nor may A's rename suppress a same-id addition in B.
+    let b_candidate = compiled(OTHER_PATH, &[("beta", "Beta", 2, "Body of beta.")]);
+    assert_eq!(
+        classify(&b, Some(&parent_b), &b_candidate, &writes)
+            .iter()
+            .any(|event| matches!(
+                event,
+                SectionEvent::SectionAdded { id } if id == "beta"
+            )),
+        true,
+        "B's unrelated beta is an addition in B whatever A renamed"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// QC2-004: target-side move negative and the upper-bound split witness
+// ---------------------------------------------------------------------------
+
+#[test]
+fn lineage_move_fingerprint_refuses_a_diverging_target_body() {
+    // Declaration correct (names the parent fingerprint), but the target
+    // section's body in the candidate differs: the target-side comparison is
+    // the only thing that can refuse this.
+    let parent = parent(1, &[ALPHA]);
+    let compilation = compiled(PATH, &[("gamma", "Gamma", 2, "Body of gamma.")]);
+    let manifest = manifest_of(vec![ManifestEntry::Move {
+        from: "alpha".to_string(),
+        target_document: document(),
+        to: "gamma".to_string(),
+        to_fingerprint: fingerprint(&parent.compilation, "alpha"),
+    }]);
+    let fixture = Fixture {
+        parent: Some(&parent),
+        manifest: Some(&manifest),
+        ..Fixture::default()
+    };
+    let validation = validate(&compilation, &fixture);
+    assert_eq!(rules(&validation), vec![LINEAGE_MOVE_FINGERPRINT]);
+    assert_eq!(validation.lineage[0].entry, Some(0));
+    assert!(validation.accepted.is_none());
+}
+
+#[test]
+fn lineage_split_accepts_eight_distinct_targets() {
+    // The inclusive upper bound: exactly 8 distinct targets is a valid split.
+    let parent = parent(1, &[ALPHA]);
+    let ids: Vec<String> = (0..8).map(|index| format!("part{index}")).collect();
+    let sections: Vec<SectionSpec> = ids
+        .iter()
+        .map(|id| (id.as_str(), "Part", 2u8, "Body of a part."))
+        .collect();
+    let compilation = compiled(PATH, &sections);
+    let manifest = manifest_of(vec![ManifestEntry::Split {
+        from: "alpha".to_string(),
+        targets: ids
+            .iter()
+            .map(|id| SplitTarget {
+                document: document(),
+                section: id.clone(),
+            })
+            .collect(),
+    }]);
+    let fixture = Fixture {
+        parent: Some(&parent),
+        manifest: Some(&manifest),
+        ..Fixture::default()
+    };
+    let validation = validate(&compilation, &fixture);
+    assert_eq!(rules(&validation), Vec::<&str>::new());
+    assert!(validation.accepted.is_some());
 }
