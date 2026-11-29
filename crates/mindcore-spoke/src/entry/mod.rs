@@ -1,6 +1,7 @@
 //! The write entry: per-tenant storage handles and the state machines that drive a write through
 //! the bare-Git store.
 
+pub mod activation;
 pub mod authority;
 pub mod deps;
 pub mod intent;
