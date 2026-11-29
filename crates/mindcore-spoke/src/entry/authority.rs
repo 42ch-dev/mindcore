@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use mindcore_knowledge::store::GitDocumentStore;
-use mindcore_sqlite::{storage_leaf, TenantAuthorities};
+use mindcore_sqlite::{directory_leaf, storage_leaf, TenantAuthorities};
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
 use tokio::sync::Mutex;
 
@@ -92,14 +92,9 @@ impl TenantRepos {
                 // The directory is created here and the identity taken before `init` runs recovery,
                 // which moves refs: a repository that already exists is refused before the first
                 // read, and a fresh one is registered before its initialization writes anything.
-                if let Err(error) = std::fs::create_dir_all(&path) {
-                    return spoke_reject(
-                        SpokeRejectCode::InternalError,
-                        format!(
-                            "the document store for tenant {tenant} could not be opened: {error}"
-                        ),
-                        None,
-                    );
+                // A leaf that is not a directory is refused by its type, never opened.
+                if let SpokeResult::Reject(reject) = directory_leaf(&path) {
+                    return SpokeResult::Reject(reject);
                 }
                 let claim = match self.authorities.claim_leaf(tenant, &path) {
                     SpokeResult::Ok(claim) => claim,
@@ -115,13 +110,10 @@ impl TenantRepos {
                         Arc::new(store)
                     }
                     Err(error) => {
-                        return spoke_reject(
-                            SpokeRejectCode::InternalError,
-                            format!(
+                        let reason = format!(
                             "the document store for tenant {tenant} could not be opened: {error}"
-                        ),
-                            None,
-                        )
+                        );
+                        return spoke_reject(SpokeRejectCode::InternalError, reason, None);
                     }
                 }
             }
@@ -217,6 +209,38 @@ mod tests {
             SpokeResult::Reject(reject) => {
                 panic!("an unrelated tenant after the failure: {reject:?}")
             }
+        }
+    }
+
+    /// The repository leaf must be a directory: a file at that path is refused by its type before
+    /// `init` runs.
+    #[tokio::test]
+    async fn a_repository_leaf_that_is_not_a_directory_is_refused() {
+        let temp = tempfile::TempDir::new().expect("temporary root");
+        let authorities = Arc::new(
+            match TenantAuthorities::open(temp.path().join("root")).await {
+                SpokeResult::Ok(authorities) => authorities,
+                SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
+            },
+        );
+        let repos = TenantRepos::new(Arc::clone(&authorities));
+        let acme = match authorities.for_tenant("acme").await {
+            SpokeResult::Ok(db) => db,
+            SpokeResult::Reject(reject) => panic!("acme: {reject:?}"),
+        };
+        std::fs::write(&acme.repo_path, b"not a repository")
+            .expect("a file at the repository leaf");
+
+        match repos.for_tenant("acme").await {
+            SpokeResult::Reject(reject) => {
+                assert_eq!(reject.code, SpokeRejectCode::InternalError);
+                assert!(
+                    reject.message.contains("not a directory"),
+                    "the refusal names the type: {}",
+                    reject.message
+                );
+            }
+            SpokeResult::Ok(_) => panic!("a file cannot be a repository"),
         }
     }
 }

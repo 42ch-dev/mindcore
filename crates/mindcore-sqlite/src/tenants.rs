@@ -19,10 +19,13 @@
 //! one file. Each opened leaf is therefore also claimed by its storage identity — `(device, inode)`
 //! — in [`TenantAuthorities`], which refuses a leaf whose identity the process already holds under
 //! a different tenant. The leaf is created (file or directory), claimed, and only then initialized,
-//! so the claim precedes the first statement on its pool and the first read of its repository; and
-//! it is released if the open fails, so a freed inode never refuses the tenant that receives it
-//! next. No two tenants can reach one database or one repository through a link of any kind.
+//! so the claim precedes the first statement on its pool and the first read of its repository. The
+//! registration is `pending` until that handle exists and `committed` afterwards: a pending one is
+//! shared by every open of its tenant and released by the last of them, so one open's failure never
+//! frees an identity a live open still uses, and a committed one is held for the process's life.
+//! No two tenants can reach one database or one repository through a link of any kind.
 
+use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -89,6 +92,18 @@ pub struct TenantDb {
     pub repo_path: PathBuf,
 }
 
+/// One leaf's registration in the process-wide identity registry.
+///
+/// `pending` while the open that took it has not yet produced its handle, `committed` afterwards
+/// for the process's life. While pending, `holders` counts the opens sharing it, so each open
+/// releases only its own reference and the registration disappears with the last one.
+struct Registration {
+    tenant: String,
+    path: PathBuf,
+    holders: usize,
+    committed: bool,
+}
+
 /// The tenant authorities under one root, each opened on first use and cached.
 ///
 /// The set of storage identities the process holds is shared by every clone, so the repository
@@ -102,7 +117,7 @@ pub struct TenantAuthorities {
     /// The `(device, inode)` of every leaf this process holds, under the tenant that holds it.
     /// A leaf whose identity is already here under another tenant is refused, which is the check a
     /// canonical path cannot make: a hard link keeps its path and still names one file.
-    identities: Arc<std::sync::Mutex<BTreeMap<StorageIdentity, (String, PathBuf)>>>,
+    identities: Arc<std::sync::Mutex<BTreeMap<StorageIdentity, Registration>>>,
 }
 
 impl TenantAuthorities {
@@ -173,19 +188,32 @@ impl TenantAuthorities {
         SpokeResult::Ok(db)
     }
 
+    /// The identity registry's lock, taken for the shortest window a claim needs.
+    fn registry(&self) -> std::sync::MutexGuard<'_, BTreeMap<StorageIdentity, Registration>> {
+        match self.identities.lock() {
+            Ok(held) => held,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
     /// Claim one opened leaf for `tenant` by its storage identity, in the process-wide registry.
     ///
     /// The leaf must exist: call this before the first statement runs on its pool or its handle is
     /// retained. An identity already held under another tenant is refused — that is a hard link,
     /// which keeps its own path and canonical form and would otherwise hand two tenants one
-    /// database or one repository. Claiming the same leaf again under the same tenant is the
-    /// idempotent re-open.
+    /// database or one repository.
     ///
-    /// The answer holds the claim only while it lives: [`LeafClaim::commit`] makes it permanent
-    /// once the handle it guards exists, and dropping it uncommitted releases it. The open of a
-    /// leaf fails after the claim in several ways (the pool's first statement, the migration, the
-    /// repository init), and an identity left behind by a failed open would refuse a later tenant
-    /// whose leaf received the freed inode on the same device.
+    /// A registration belongs to an open, not to a call. One opened by an earlier open that has
+    /// not produced its handle yet is `pending`, and this claim takes a reference to it: the
+    /// identity then survives either open's failure and disappears only when the last holder is
+    /// gone. A `committed` registration is held for the process's life, so it is neither extended
+    /// nor released here.
+    ///
+    /// The answer holds this claim only while it lives: [`LeafClaim::commit`] makes it permanent
+    /// once the handle it guards exists, and dropping it pending releases its own reference. The
+    /// open of a leaf fails after the claim in several ways (the pool's first statement, the
+    /// migration, the repository init), and an identity left behind by a failed open would refuse
+    /// a later tenant whose leaf received the freed inode on the same device.
     ///
     /// The refusal is the same `INTERNAL_ERROR` a leaf outside its directory gets: no wire member
     /// selects a tenant's storage, so reaching this is a deployment fault, and the message names
@@ -196,32 +224,47 @@ impl TenantAuthorities {
             Ok(None) => {
                 return SpokeResult::Ok(LeafClaim {
                     authorities: self,
-                    fresh: None,
+                    identity: None,
                 })
             }
             Err(error) => return unopenable(leaf, &error.to_string()),
         };
-        let mut held = match self.identities.lock() {
-            Ok(held) => held,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        match held.get(&identity) {
-            Some((holder, first)) if holder != tenant => unopenable(
-                leaf,
-                &format!(
-                    "its storage identity is already held by tenant {holder} at {}",
-                    first.display()
-                ),
-            ),
-            Some(_) => SpokeResult::Ok(LeafClaim {
-                authorities: self,
-                fresh: None,
-            }),
-            None => {
-                held.insert(identity, (tenant.to_string(), leaf.to_path_buf()));
+        let mut held = self.registry();
+        match held.entry(identity) {
+            Entry::Occupied(mut entry) => {
+                let registration = entry.get_mut();
+                if registration.tenant != tenant {
+                    return unopenable(
+                        leaf,
+                        &format!(
+                            "its storage identity is already held by tenant {} at {}",
+                            registration.tenant,
+                            registration.path.display()
+                        ),
+                    );
+                }
+                if registration.committed {
+                    return SpokeResult::Ok(LeafClaim {
+                        authorities: self,
+                        identity: None,
+                    });
+                }
+                registration.holders += 1;
                 SpokeResult::Ok(LeafClaim {
                     authorities: self,
-                    fresh: Some(identity),
+                    identity: Some(identity),
+                })
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(Registration {
+                    tenant: tenant.to_string(),
+                    path: leaf.to_path_buf(),
+                    holders: 1,
+                    committed: false,
+                });
+                SpokeResult::Ok(LeafClaim {
+                    authorities: self,
+                    identity: Some(identity),
                 })
             }
         }
@@ -301,48 +344,60 @@ fn note_claim_at_connect(authorities: &TenantAuthorities, tenant: &str, leaf: &P
         Ok(Some(identity)) => identity,
         _ => return probe::record(leaf, false),
     };
-    let claimed = match authorities.identities.lock() {
-        Ok(held) => matches!(held.get(&identity), Some((holder, _)) if holder == tenant),
-        Err(poisoned) => matches!(
-            poisoned.into_inner().get(&identity),
-            Some((holder, _)) if holder == tenant
-        ),
-    };
+    let claimed = matches!(
+        authorities.registry().get(&identity),
+        Some(registration) if registration.tenant == tenant
+    );
     probe::record(leaf, claimed);
 }
 
-/// A storage identity claimed for a tenant, held only until the handle it guards exists.
+/// One open's reference to a storage identity, held only until the handle it guards exists.
 ///
-/// [`TenantAuthorities::claim_leaf`] answers this: the identity is in the registry from the claim
-/// until the answer is dropped or committed. The open sequence takes it before the pool's first
+/// [`TenantAuthorities::claim_leaf`] answers this: the identity is registered from the claim until
+/// the answer is dropped or committed. The open sequence takes it before the pool's first
 /// statement or the repository's first read, and commits it once the handle is cached; every
 /// failure in between drops it, so a failed open cannot keep an identity that a later tenant's
 /// leaf may receive from the freed inode on the same device.
 ///
-/// An identity that was already held by this tenant — the idempotent re-open — is not the guard's
-/// to release, so dropping it leaves that live claim alone.
+/// The reference is this open's own: dropping it while the identity is `pending` releases one
+/// holder, and the registration goes with the last. A claim that holds nothing — an absent leaf,
+/// or an identity already committed for the process — owns no reference, so dropping it is inert.
 pub struct LeafClaim<'a> {
     authorities: &'a TenantAuthorities,
-    fresh: Option<StorageIdentity>,
+    /// The identity this claim holds a reference to; `None` when it holds nothing to release.
+    identity: Option<StorageIdentity>,
 }
 
 impl LeafClaim<'_> {
-    /// Keep the claim for the process's life: the handle it guards is now cached.
+    /// Keep the claim for the process's life: the handle it guards is now cached. A registration
+    /// shared with another open is promoted whole, so that open's failure cannot release it.
     pub fn commit(mut self) {
-        self.fresh = None;
+        let Some(identity) = self.identity.take() else {
+            return;
+        };
+        let mut held = self.authorities.registry();
+        if let Some(registration) = held.get_mut(&identity) {
+            registration.committed = true;
+        }
     }
 }
 
 impl Drop for LeafClaim<'_> {
     fn drop(&mut self) {
-        let Some(identity) = self.fresh else {
+        let Some(identity) = self.identity else {
             return;
         };
-        let mut held = match self.authorities.identities.lock() {
-            Ok(held) => held,
-            Err(poisoned) => poisoned.into_inner(),
+        let mut held = self.authorities.registry();
+        let last = match held.get_mut(&identity) {
+            Some(registration) if !registration.committed => {
+                registration.holders -= 1;
+                registration.holders == 0
+            }
+            _ => false,
         };
-        held.remove(&identity);
+        if last {
+            held.remove(&identity);
+        }
     }
 }
 
@@ -368,14 +423,10 @@ async fn open_tenant(
     };
     // The file is created here, before the claim: `connect_with` sets `journal_mode=Wal`, which
     // writes to the file, so a fresh leaf would otherwise be claimed only after SQLite's first
-    // statement had already run on it.
-    if let Err(error) = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&path)
-    {
-        return unopenable(&path, &error.to_string());
+    // statement had already run on it. An existing leaf is judged by its type and never opened
+    // here, so a FIFO or a device at this path cannot stall the open on a blocking write.
+    if let SpokeResult::Reject(reject) = regular_file_leaf(&path) {
+        return SpokeResult::Reject(reject);
     }
     // The claim drops — and so releases the identity — on every path that fails before the handle
     // is cached, so a failed open never keeps a claim that could refuse a later tenant.
@@ -430,6 +481,46 @@ pub fn storage_leaf(directory: &Path, name: &str) -> SpokeResult<PathBuf> {
         },
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => SpokeResult::Ok(leaf),
         Err(error) => unopenable(&leaf, &error.to_string()),
+    }
+}
+
+/// Materialize the database leaf: an existing path must be a regular file, and an absent one is
+/// created with `create_new`.
+///
+/// An existing leaf is never opened here: opening a FIFO or a device write-blocking would stall
+/// the open before its pool or its timeout, so the type is judged from metadata instead. Only a
+/// regular file is storage.
+pub fn regular_file_leaf(path: &Path) -> SpokeResult<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(existing) if existing.is_file() => SpokeResult::Ok(()),
+        Ok(_) => unopenable(path, "the storage path is not a regular file"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+            {
+                Ok(_) => SpokeResult::Ok(()),
+                Err(error) => unopenable(path, &error.to_string()),
+            }
+        }
+        Err(error) => unopenable(path, &error.to_string()),
+    }
+}
+
+/// Materialize the repository leaf: an existing path must be a directory, and an absent one is
+/// created.
+pub fn directory_leaf(path: &Path) -> SpokeResult<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(existing) if existing.is_dir() => SpokeResult::Ok(()),
+        Ok(_) => unopenable(path, "the storage path is not a directory"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::create_dir_all(path) {
+                Ok(()) => SpokeResult::Ok(()),
+                Err(error) => unopenable(path, &error.to_string()),
+            }
+        }
+        Err(error) => unopenable(path, &error.to_string()),
     }
 }
 
@@ -532,6 +623,129 @@ mod tests {
             SpokeResult::Reject(reject) => {
                 panic!("an unrelated tenant after the failure: {reject:?}")
             }
+        }
+    }
+
+    /// A registration belongs to the opens that hold it: a second open of the same tenant takes a
+    /// reference to the pending one, so the first open's failure leaves the identity held, and
+    /// committing the second keeps it for the process's life.
+    #[tokio::test]
+    async fn a_pending_registration_outlives_one_holder_and_commits_for_the_process() {
+        let temp = tempfile::TempDir::new().expect("temporary root");
+        let authorities = match TenantAuthorities::open(temp.path().join("root")).await {
+            SpokeResult::Ok(authorities) => authorities,
+            SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
+        };
+        let leaf = temp.path().join("authority.sqlite3");
+        std::fs::write(&leaf, b"").expect("a leaf to claim");
+
+        let first = match authorities.claim_leaf("acme", &leaf) {
+            SpokeResult::Ok(claim) => claim,
+            SpokeResult::Reject(reject) => panic!("the first claim: {reject:?}"),
+        };
+        let second = match authorities.claim_leaf("acme", &leaf) {
+            SpokeResult::Ok(claim) => claim,
+            SpokeResult::Reject(reject) => panic!("the second claim: {reject:?}"),
+        };
+
+        // The first open fails: its reference goes, the second's keeps the registration.
+        drop(first);
+        match authorities.claim_leaf("linked", &leaf) {
+            SpokeResult::Reject(reject) => assert!(
+                reject.message.contains("acme"),
+                "the refusal names the holder: {}",
+                reject.message
+            ),
+            SpokeResult::Ok(_) => panic!("a registration another open still holds must refuse"),
+        }
+
+        // Committing the second open promotes the shared registration: nothing releases it now.
+        second.commit();
+        match authorities.claim_leaf("linked", &leaf) {
+            SpokeResult::Reject(reject) => assert!(
+                reject.message.contains("acme"),
+                "the refusal names the holder: {}",
+                reject.message
+            ),
+            SpokeResult::Ok(_) => panic!("a committed identity is held for the process's life"),
+        };
+    }
+
+    /// A leaf that is not a regular file is refused before anything opens it: a directory where
+    /// the database belongs cannot be a database.
+    #[tokio::test]
+    async fn a_non_regular_database_leaf_is_refused() {
+        let temp = tempfile::TempDir::new().expect("temporary root");
+        let root = temp.path().join("root");
+        let authorities = match TenantAuthorities::open(root.clone()).await {
+            SpokeResult::Ok(authorities) => authorities,
+            SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
+        };
+        std::fs::create_dir_all(
+            root.join(TENANTS)
+                .join("notafile")
+                .join("authority.sqlite3"),
+        )
+        .expect("a directory at the database leaf");
+
+        match authorities.for_tenant("notafile").await {
+            SpokeResult::Reject(reject) => {
+                assert_eq!(reject.code, SpokeRejectCode::InternalError);
+                assert!(
+                    reject.message.contains("not a regular file"),
+                    "the refusal names the type: {}",
+                    reject.message
+                );
+            }
+            SpokeResult::Ok(_) => panic!("a directory cannot be a database"),
+        }
+    }
+
+    /// A write-only open of a FIFO with no reader never returns, so the leaf is judged by its type
+    /// and never opened: the refusal is bounded instead of stalling the open.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_fifo_database_leaf_is_refused_without_blocking() {
+        let temp = tempfile::TempDir::new().expect("temporary root");
+        let root = temp.path().join("root");
+        let directory = root.join(TENANTS).join("fifo");
+        std::fs::create_dir_all(&directory).expect("the tenant's directory");
+        let leaf = directory.join("authority.sqlite3");
+        if !matches!(
+            std::process::Command::new("mkfifo").arg(&leaf).status(),
+            Ok(status) if status.success()
+        ) {
+            // No `mkfifo` on this host: the directory case carries the type refusal.
+            return;
+        }
+
+        // The open runs off this thread, so a blocking one fails the bounded wait rather than the
+        // suite.
+        let (sender, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("a runtime for the open");
+            let refusal = runtime.block_on(async {
+                match TenantAuthorities::open(root).await {
+                    SpokeResult::Ok(authorities) => match authorities.for_tenant("fifo").await {
+                        SpokeResult::Reject(reject) => Some(reject.message),
+                        SpokeResult::Ok(_) => None,
+                    },
+                    SpokeResult::Reject(reject) => Some(reject.message),
+                }
+            });
+            let _ = sender.send(refusal);
+        });
+
+        match answer.recv_timeout(std::time::Duration::from_secs(10)) {
+            Ok(Some(message)) => assert!(
+                message.contains("not a regular file"),
+                "the refusal names the type: {message}"
+            ),
+            Ok(None) => panic!("a FIFO cannot be a database"),
+            Err(_) => panic!("the open blocked on the FIFO instead of refusing it"),
         }
     }
 }

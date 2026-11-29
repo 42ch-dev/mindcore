@@ -1969,7 +1969,8 @@ fn the_identity_registry_refuses_one_identity_under_two_tenants() {
     let acme_claim = authorities
         .claim_leaf("acme", &acme)
         .expect_ok("the first claim is admitted");
-    // Re-claiming one's own leaf answers a guard that owns nothing, so the live claim survives it.
+    // A second open of the same tenant shares the pending registration and commits it, so the
+    // identity now outlives the first open's guard.
     authorities
         .claim_leaf("acme", &acme)
         .expect_ok("re-claiming one's own leaf is idempotent")
@@ -2012,17 +2013,26 @@ fn the_identity_registry_refuses_one_identity_under_two_tenants() {
         .claim_leaf("third", &own)
         .expect_ok("a distinct identity is admitted");
 
-    // Dropping the guard releases the identity: the registry holds it only while an open does.
+    // The commit made the registration permanent: dropping the first guard releases only that
+    // open's reference, so the identity stays with acme.
     drop(acme_claim);
-    let rebound = authorities
-        .claim_leaf("third", &acme)
-        .expect_ok("a released identity is claimable by another tenant");
-    drop(rebound);
+    match authorities.claim_leaf("third", &acme) {
+        SpokeResult::Reject(reject) => {
+            assert_eq!(reject.code, SpokeRejectCode::InternalError);
+            assert!(
+                reject.message.contains("acme"),
+                "the refusal names the holder: {}",
+                reject.message
+            );
+        }
+        SpokeResult::Ok(_) => panic!("a committed identity is held for the process's life"),
+    }
+
+    // A pending guard releases the reference it took: its identity serves another tenant again.
     drop(third_claim);
     authorities
-        .claim_leaf("acme", &acme)
-        .expect_ok("the identity is free again")
-        .commit();
+        .claim_leaf("acme", &own)
+        .expect_ok("a released identity is claimable by another tenant");
 }
 
 /// The claim count of one authority database, read through its pool.
