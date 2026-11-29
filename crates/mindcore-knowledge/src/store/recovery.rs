@@ -39,9 +39,9 @@
 //! fence, by contrast, is an OS file lock: it is released by the kernel on process exit and needs
 //! no such attention.
 
-use mindcore_spi::knowledge::{
-    BatchCredential, BatchOutcome, DocumentRef, KnowledgeError, PublishOutcome, UnpublishedReason,
-};
+#[cfg(test)]
+use mindcore_spi::knowledge::{BatchCredential, BatchOutcome};
+use mindcore_spi::knowledge::{DocumentRef, KnowledgeError, PublishOutcome, UnpublishedReason};
 
 use super::batch::{self, BatchRecord, BatchTarget};
 use super::objects;
@@ -82,7 +82,12 @@ pub struct SettledOutcome {
 
 impl SettledRecord {
     /// The `BatchOutcome` this record reports, in target order.
-    pub fn outcome(&self, operation_id: &str) -> BatchOutcome {
+    ///
+    /// `cfg(test)`: a settled record is a retained fact, and this projection exists only so
+    /// recovery's own tests can read it back as the seam's outcome. Nothing in the provider calls
+    /// it, and a public projection would be a second outcome contract beside the seam's (QC1-07).
+    #[cfg(test)]
+    pub(crate) fn outcome(&self, operation_id: &str) -> BatchOutcome {
         BatchOutcome {
             batch: BatchCredential(operation_id.to_owned()),
             outcomes: self
@@ -104,9 +109,14 @@ impl SettledRecord {
                     } else {
                         PublishOutcome::Unpublished {
                             document,
+                            // A record is terminal state. `ref_busy` is a retryable answer that
+                            // settlement never writes, so a stored one is corruption rather than a
+                            // reason to report.
                             reason: match outcome.reason.as_deref() {
                                 Some("not_found") => UnpublishedReason::NotFound,
-                                Some("ref_busy") => UnpublishedReason::RefBusy,
+                                // `head_moved` is the only other terminal reason a record can
+                                // carry; anything else — including a persisted `ref_busy` — reads as
+                                // a moved head rather than as a retryable answer.
                                 _ => UnpublishedReason::HeadMoved,
                             },
                         }
@@ -502,9 +512,16 @@ fn attempt_pending(
             continue;
         }
         for target in &peer.targets {
-            if let Ok(commit) = gix::hash::ObjectId::from_hex(target.commit.as_bytes()) {
-                pending.shared.insert(commit);
-            }
+            // A candidate id the store cannot parse is a malformed record, and the ownership check
+            // must not read it as "no shared commit" — that would sweep a credential the peer names.
+            // Same discipline as the typed reader: fail closed at the boundary (QC1-04).
+            let commit = gix::hash::ObjectId::from_hex(target.commit.as_bytes()).map_err(|_| {
+                KnowledgeError::ProviderFailed(format!(
+                    "batch record {name} names a malformed candidate id: {}",
+                    target.commit
+                ))
+            })?;
+            pending.shared.insert(commit);
         }
         pending.operations.push(candidate);
     }
@@ -645,6 +662,16 @@ fn parse_commit(
     })
 }
 
+/// The persisted spelling of a terminal refusal, and `None` for the one that is not terminal.
+fn terminal_reason(reason: UnpublishedReason) -> Option<&'static str> {
+    match reason {
+        UnpublishedReason::HeadMoved => Some("head_moved"),
+        UnpublishedReason::NotFound => Some("not_found"),
+        // Not terminal, so never persisted; settlement aborts first.
+        UnpublishedReason::RefBusy => None,
+    }
+}
+
 fn to_settled(
     document: &DocumentRef,
     commit: &str,
@@ -666,14 +693,11 @@ fn to_settled(
             published: false,
             version,
             commit: Some(commit.to_owned()),
-            reason: Some(
-                match reason {
-                    UnpublishedReason::HeadMoved => "head_moved",
-                    UnpublishedReason::NotFound => "not_found",
-                    UnpublishedReason::RefBusy => "ref_busy",
-                }
-                .to_owned(),
-            ),
+            // Only a terminal refusal reaches a record: the settlement pass aborts on `RefBusy`
+            // before writing anything, because that answer is never terminal. The `Option` is what
+            // the record schema uses for "no terminal reason", and a retryable one must never be
+            // spelled into it (QC1-07).
+            reason: terminal_reason(reason).map(str::to_owned),
         },
     }
 }
@@ -2486,5 +2510,73 @@ mod tests {
         let hex = commit.to_string();
         let loose = objects.join("objects").join(&hex[..2]).join(&hex[2..]);
         std::fs::remove_file(loose).expect("remove the object");
+    }
+
+    /// QC1-04 residual: a pending record whose candidate id cannot be parsed is a fault at the
+    /// ownership boundary, not "no shared commit".
+    ///
+    /// The scan must not read an uninterpretable peer record as carrying nothing, because that would
+    /// let settlement sweep a credential the peer actually names.
+    #[tokio::test]
+    async fn a_pending_record_with_a_malformed_candidate_id_fails_ownership() {
+        let (_dir, store) = store().await;
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let document = entry("malformed-peer");
+        let candidate = stage_one(&store, &attempt, &document, None, b"# M\n").await;
+        store
+            .publish_batch(
+                "op-malformed-peer",
+                &attempt,
+                std::slice::from_ref(&candidate),
+                None,
+                false,
+            )
+            .await
+            .expect("decide");
+
+        // A peer record for the same attempt whose target names an unparseable commit id.
+        let peer = objects::record_commit_with_tree(
+            &store.repo().local(),
+            "mindcore batch\n",
+            objects::single_entry_tree(
+                &store.repo().local(),
+                "batch.json",
+                store
+                    .repo()
+                    .local()
+                    .write_blob(
+                        format!(
+                            r#"{{"operation_id":"op-malformed-peer-2","attempt":"{}","targets":[{{"collection":"{}","entry_id":"{}","version":1,"commit":"not-a-hex-id","expected_parent":null}}]}}"#,
+                            attempt.0, document.collection, document.entry_id
+                        )
+                        .as_bytes(),
+                    )
+                    .expect("blob")
+                    .detach(),
+            )
+            .expect("tree"),
+        )
+        .expect("peer record");
+        store
+            .repo()
+            .cas_create(
+                &crate::store::refs::batch("op-malformed-peer-2").expect("ref"),
+                peer,
+            )
+            .expect("a peer decision");
+
+        assert!(
+            matches!(
+                super::attempt_pending(store.repo(), &attempt.0, "op-malformed-peer"),
+                Err(mindcore_spi::knowledge::KnowledgeError::ProviderFailed(ref message))
+                    if message.contains("malformed candidate id")
+            ),
+            "an unparseable peer candidate must fail closed at the ownership boundary"
+        );
+        // And settlement therefore refuses rather than sweeping.
+        assert!(matches!(
+            store.settle_pending(),
+            Err(mindcore_spi::knowledge::KnowledgeError::ProviderFailed(_))
+        ));
     }
 }
