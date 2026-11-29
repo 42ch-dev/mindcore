@@ -366,6 +366,12 @@ pub async fn stage(
     // refuse before any object is written, this one is what makes it refuse before
     // the staging ref exists.
     require_live(repo, request.attempt)?;
+    // A test can park a stage here — inside the fence, past the liveness re-read, before
+    // the staging ref exists. This is the exact window in which an unfenced settlement
+    // could revoke and sweep, leaving this stage to create a credential on a revoked
+    // attempt; with settlement fenced, that interleaving is impossible.
+    #[cfg(test)]
+    gate::wait(&format!("in-fence-stage:{}", request.attempt.0));
 
     // One observation of the head supplies both the version and the parent the
     // publication will compare-and-swap against. Reading the trailer version and

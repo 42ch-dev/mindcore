@@ -138,16 +138,32 @@ pub fn settle(
     operation_id: &str,
     batch_commit: gix::hash::ObjectId,
 ) -> Result<Option<SettledRecord>, KnowledgeError> {
-    // An already-settled operation is terminal: complete steps 3–5 and write nothing.
+    // An already-settled operation is terminal: complete the cleanup in the replay order
+    // and write nothing.
     if let Some(record) = read_settled(repo, operation_id)? {
-        finish(repo, &record, batch_commit)?;
+        let _fence = stage::Fence::acquire(repo, &record.attempt)?;
+        complete_settled(repo, &record, batch_commit)?;
         return Ok(Some(record));
     }
 
     let record = read_batch(repo, operation_id)?;
 
-    // Step 1: roll forward every target, in input order. A busy target aborts the pass
-    // before anything is written.
+    // The attempt fence covers the roll-forward and the whole cleanup. Without it a
+    // `stage` that passed its own in-fence liveness check could create a staging ref
+    // after the sweep, leaving a credential on a revoked attempt.
+    let _fence = stage::Fence::acquire(repo, &record.attempt)?;
+
+    // Step 1: roll forward every target, in input order.
+    //
+    // The guarantee when a later target stays `RefBusy` is narrower than "nothing was
+    // written": targets before it may already have advanced their heads, and those
+    // advances stand. Rolling them back is not possible — the CAS has applied and a
+    // later writer may already have built on it — and pretending a preflight could make
+    // sequential swaps atomic would be the same false advertisement the capability
+    // answer refuses. What is guaranteed is the part that must hold: no settled record
+    // is written and no credential is removed, so the pass is retryable and every
+    // target still has its credential. The spec's "without writing anything" is read
+    // that way, since step 1 itself mandates ordered CAS.
     let mut outcomes = Vec::with_capacity(record.targets.len());
     for target in &record.targets {
         let outcome = roll_forward(repo, target)?;
@@ -158,6 +174,8 @@ pub fn settle(
                 ..
             }
         ) {
+            // The pass aborts here: no settled record, no revocation, no sweep, no
+            // decision-ref delete. Heads already advanced by earlier targets stay.
             return Ok(None);
         }
         outcomes.push(to_settled(
@@ -182,36 +200,152 @@ pub fn settle(
     // Step 2: the durable outcome, before any credential is touched.
     write_settled(repo, &record)?;
     // Steps 3–5.
-    finish(repo, &record, batch_commit)?;
+    revoke_then_clean(repo, &record, batch_commit)?;
     Ok(Some(record))
 }
 
-/// Steps 3 to 5, in order, for one settled record.
-fn finish(
+/// Settlement steps 3 to 5, in order, for one settled record.
+///
+/// The caller holds the attempt fence from before step 2's neighbours: this whole
+/// sequence and the roll-forward are one critical section, so no `stage` can slip a
+/// credential in between the revoke and the sweep.
+fn revoke_then_clean(
     repo: &Repo,
     record: &SettledRecord,
     batch_commit: gix::hash::ObjectId,
 ) -> Result<(), KnowledgeError> {
+    // Steps 3 and 4 depend on whether this attempt carries another decision.
+    //
+    // The seam permits an attempt to decide more than one operation (`publish_batch`
+    // refuses a repeated *operation id*, not a repeated attempt). When a sibling
+    // decision is still undecided, revoking the attempt or sweeping its whole staging set
+    // would strip that sibling's candidates before its own outcome is durable. So in that
+    // case this settlement owns only the credentials its record names and leaves the
+    // marker live.
+    //
+    // With no sibling, the whole attempt is this settlement's, and the caller holds the
+    // attempt fence — so sweeping everything is safe, and necessary: a credential staged
+    // by this attempt for an operation that never decided must not survive the revoke.
+    let siblings = other_decisions(repo, &record.attempt, &record.operation_id)?;
+
     // Step 3: the marker, live → revoked.
-    let name = refs::attempt(&record.attempt)?;
-    if let Some(target) = repo.read_ref(&name)? {
-        let sentinels = repo.sentinels();
-        if sentinels.classify(&target) == Some(true) {
-            match repo.cas_advance(&name, sentinels.live, sentinels.revoked)? {
-                Cas::Applied | Cas::Refused(Precondition::Mismatch) => {}
-                Cas::Refused(other) => return Err(stage::busy(other)),
+    if siblings.is_empty() {
+        let name = refs::attempt(&record.attempt)?;
+        if let Some(target) = repo.read_ref(&name)? {
+            let sentinels = repo.sentinels();
+            if sentinels.classify(&target) == Some(true) {
+                match repo.cas_advance(&name, sentinels.live, sentinels.revoked)? {
+                    Cas::Applied | Cas::Refused(Precondition::Mismatch) => {}
+                    Cas::Refused(other) => return Err(stage::busy(other)),
+                }
             }
         }
     }
 
-    // Step 4: every staging ref of that attempt.
-    stage::sweep_staging(repo, &record.attempt)?;
+    // Step 4: the staging refs this settlement owns.
+    if siblings.is_empty() {
+        stage::sweep_staging(repo, &record.attempt)?;
+    } else {
+        sweep_targets(repo, record)?;
+    }
 
-    // Step 5: the decision ref, compared against the record it was created with.
-    match repo.cas_delete(&refs::batch(&record.operation_id)?, batch_commit)? {
+    // Step 5: the decision ref, compared against the record it was created with. An
+    // absent ref is already the end state, so it is not an error and not an edit.
+    let name = refs::batch(&record.operation_id)?;
+    if repo.read_ref(&name)?.is_none() {
+        return Ok(());
+    }
+    match repo.cas_delete(&name, batch_commit)? {
         Cas::Applied | Cas::Refused(Precondition::Mismatch | Precondition::Missing) => Ok(()),
         Cas::Refused(other) => Err(stage::busy(other)),
     }
+}
+
+/// Recovery's order for an operation that already has a settled record, which is not the
+/// settlement order: sweep the staging set, delete a surviving batch ref, and only then
+/// revoke a still-live attempt.
+///
+/// The difference is deliberate. A replay must leave an attempt revocable as late as
+/// possible, so a failure part-way through cleanup leaves the marker as it found it and
+/// the next pass can finish. Normal settlement revokes first because the outcome is
+/// already durable and the credentials must not outlive it.
+fn complete_settled(
+    repo: &Repo,
+    record: &SettledRecord,
+    batch_commit: gix::hash::ObjectId,
+) -> Result<(), KnowledgeError> {
+    sweep_targets(repo, record)?;
+
+    let name = refs::batch(&record.operation_id)?;
+    if repo.read_ref(&name)?.is_some() {
+        match repo.cas_delete(&name, batch_commit)? {
+            Cas::Applied | Cas::Refused(Precondition::Mismatch | Precondition::Missing) => {}
+            Cas::Refused(other) => return Err(stage::busy(other)),
+        }
+    }
+
+    if other_decisions(repo, &record.attempt, &record.operation_id)?.is_empty() {
+        let name = refs::attempt(&record.attempt)?;
+        if let Some(target) = repo.read_ref(&name)? {
+            let sentinels = repo.sentinels();
+            if sentinels.classify(&target) == Some(true) {
+                match repo.cas_advance(&name, sentinels.live, sentinels.revoked)? {
+                    Cas::Applied | Cas::Refused(Precondition::Mismatch) => {}
+                    Cas::Refused(other) => return Err(stage::busy(other)),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Delete the staging refs this record owns: one per target, matched by the commit the
+/// record names. A sibling decision's candidates are left where they are.
+fn sweep_targets(repo: &Repo, record: &SettledRecord) -> Result<(), KnowledgeError> {
+    for outcome in &record.outcomes {
+        let Some(commit) = outcome.commit.as_deref() else {
+            continue;
+        };
+        let Ok(commit) = gix::hash::ObjectId::from_hex(commit.as_bytes()) else {
+            continue;
+        };
+        let name = refs::staging(&record.attempt, commit)?;
+        match repo.read_ref(&name)? {
+            Some(target) if target == commit => match repo.cas_delete(&name, target)? {
+                Cas::Applied | Cas::Refused(Precondition::Mismatch | Precondition::Missing) => {}
+                Cas::Refused(other) => return Err(stage::busy(other)),
+            },
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// The operations other than `operation_id` that this attempt has decided and not yet
+/// settled.
+fn other_decisions(
+    repo: &Repo,
+    attempt: &str,
+    operation_id: &str,
+) -> Result<Vec<String>, KnowledgeError> {
+    let mut others = Vec::new();
+    for (name, commit) in repo.list_refs(&format!("{}/batch/", refs::ROOT))? {
+        let Some(candidate) = name.rsplit('/').next().map(refs::dec) else {
+            continue;
+        };
+        let candidate = String::from_utf8_lossy(&candidate).into_owned();
+        if candidate == operation_id {
+            continue;
+        }
+        let bytes = objects::read_document(&repo.local(), commit)?;
+        let record: BatchRecord = serde_json::from_slice(&bytes).map_err(|error| {
+            KnowledgeError::ProviderFailed(format!("batch record {name}: {error}"))
+        })?;
+        if record.attempt == attempt {
+            others.push(candidate);
+        }
+    }
+    Ok(others)
 }
 
 /// Step 1 for one target: the same compare-and-swap a publish-time swap performs.
@@ -234,6 +368,17 @@ fn roll_forward(repo: &Repo, target: &BatchTarget) -> Result<PublishOutcome, Kno
 
 /// `open()` recovery. Idempotent; leaves live attempts alone.
 pub fn recover(repo: &Repo) -> Result<(), KnowledgeError> {
+    // The fast path, and the only work a settled repository does: two listings. Every
+    // phase below leaves work only as a staging ref or a decision ref, so if both
+    // namespaces are empty there is nothing to replay — no settled record is decoded, no
+    // attempt is read, and no ref edit is attempted. This is what keeps a reopen's cost
+    // independent of how many operations the store has ever run.
+    let pending_staging = repo.list_refs(&format!("{}/staging/", refs::ROOT))?;
+    let pending_batch = repo.list_refs(&format!("{}/batch/", refs::ROOT))?;
+    if pending_staging.is_empty() && pending_batch.is_empty() {
+        return Ok(());
+    }
+
     // 1. Settled operations complete their own settlement and are never re-decided.
     for (name, _) in repo.list_refs(&format!("{}/settled/", refs::ROOT))? {
         let Some(operation_id) = name.rsplit('/').next().map(refs::dec) else {
@@ -243,22 +388,39 @@ pub fn recover(repo: &Repo) -> Result<(), KnowledgeError> {
         let Some(record) = read_settled(repo, &operation_id)? else {
             continue;
         };
-        let batch_commit = match repo.read_ref(&refs::batch(&operation_id)?)? {
-            Some(commit) => commit,
-            None => gix::hash::ObjectId::null(gix::hash::Kind::Sha1),
-        };
-        finish(repo, &record, batch_commit)?;
+        // Nothing left to clean is the common case on a settled repository: one listing
+        // of the attempt's staging namespace and one ref read decide it.
+        let pending_batch = repo.read_ref(&refs::batch(&operation_id)?)?.is_some();
+        let pending_staging = !repo
+            .list_refs(&stage::staging_prefix(&record.attempt)?)?
+            .is_empty();
+        let batch_commit = repo
+            .read_ref(&refs::batch(&operation_id)?)?
+            .unwrap_or_else(|| gix::hash::ObjectId::null(gix::hash::Kind::Sha1));
+        if !pending_batch && !pending_staging {
+            continue;
+        }
+        let _fence = stage::Fence::acquire(repo, &record.attempt)?;
+        complete_settled(repo, &record, batch_commit)?;
     }
 
     // 2. Decided, unsettled operations roll forward.
     settle_pending(repo)?;
 
     // 3. A revoked attempt's remaining staging refs belong to an interrupted discard.
-    for (name, _) in repo.list_refs(&format!("{}/attempts/", refs::ROOT))? {
-        let Some(attempt) = name.rsplit('/').next().map(refs::dec) else {
-            continue;
-        };
-        let attempt = String::from_utf8_lossy(&attempt).into_owned();
+    //    Only attempts that still have a staging ref can need this, so the listing above
+    //    is the whole input: a revoked attempt with none is already clean, and the
+    //    permanent `attempts/` namespace is never scanned.
+    let mut attempts: Vec<String> = Vec::new();
+    for (name, _) in &pending_staging {
+        if let Some(attempt) = name.split('/').nth(3) {
+            let attempt = String::from_utf8_lossy(&refs::dec(attempt)).into_owned();
+            if !attempts.contains(&attempt) {
+                attempts.push(attempt);
+            }
+        }
+    }
+    for attempt in attempts {
         let credential = mindcore_spi::knowledge::AttemptCredential(attempt.clone());
         if matches!(
             stage::state(repo, &credential)?,
@@ -491,7 +653,7 @@ mod tests {
         );
         assert_eq!(
             store.lineage("op-ac9").await.expect("lineage"),
-            Some(lineage)
+            Some(lineage.clone())
         );
 
         // A re-decision after settlement is refused by the settled record.
@@ -514,6 +676,24 @@ mod tests {
             reopened.settled_outcome("op-ac9").expect("read"),
             Some(record),
             "the settled record content is unchanged across a restart"
+        );
+        // The lineage record is durable across the restart, and the reopened store still
+        // refuses the reused operation id — the two things the records exist for.
+        assert_eq!(
+            reopened.lineage("op-ac9").await.expect("lineage"),
+            Some(lineage.clone()),
+            "the lineage record survives restart"
+        );
+        let fresh = reopened.begin_attempt().await.expect("attempt");
+        let again = stage_one(&reopened, &fresh, &entry("ac9-after"), None, b"# After\n").await;
+        assert_eq!(
+            reopened
+                .publish_batch("op-ac9", &fresh, &[again], None, false)
+                .await,
+            Err(mindcore_spi::knowledge::KnowledgeError::AlreadyExists(
+                "op-ac9".to_owned()
+            )),
+            "a settled operation id is refused on the reopened store too"
         );
     }
 
@@ -680,6 +860,28 @@ mod tests {
             let right = entry(&format!("mutual-right-{reversed}"));
             let left_candidate = stage_one(&store, &attempt, &left, None, b"# Left\n").await;
             let right_candidate = stage_one(&store, &attempt, &right, None, b"# Right\n").await;
+            // A genuine paired move: one record naming both directions, written before the
+            // decision and read back afterwards.
+            let pairing = LineageRecord {
+                operation_id: if reversed {
+                    "op-mutual-r"
+                } else {
+                    "op-mutual-l"
+                }
+                .to_owned(),
+                bindings: vec![
+                    LineageBinding {
+                        document: left.clone(),
+                        from_section: "OldLeft".to_owned(),
+                        to_section: "Right".to_owned(),
+                    },
+                    LineageBinding {
+                        document: right.clone(),
+                        from_section: "OldRight".to_owned(),
+                        to_section: "Left".to_owned(),
+                    },
+                ],
+            };
 
             let pair = if reversed {
                 vec![right_candidate.clone(), left_candidate.clone()]
@@ -695,7 +897,7 @@ mod tests {
                     },
                     &attempt,
                     &pair,
-                    None,
+                    Some(&pairing),
                     false,
                 )
                 .await
@@ -717,6 +919,32 @@ mod tests {
                     .map(|head| head.version),
                 Some(1)
             );
+            // The pairing is durable in the record, both directions included, and survives
+            // settlement.
+            assert_eq!(
+                store
+                    .lineage(&pairing.operation_id)
+                    .await
+                    .expect("lineage before settle"),
+                Some(pairing.clone()),
+                "DEBUG: the record must exist right after the decision"
+            );
+            store.settle_pending().expect("settle");
+            assert_eq!(
+                store.lineage(&pairing.operation_id).await.expect("lineage"),
+                Some(pairing.clone()),
+                "both directions of a mutual move are retained"
+            );
+            assert_eq!(
+                store
+                    .settled_outcome(&pairing.operation_id)
+                    .expect("read")
+                    .expect("record")
+                    .outcomes
+                    .len(),
+                2
+            );
+
             // No commit names the other document's candidate: the pairing lives in the
             // batch record, not in a trailer.
             let left_commit = store
@@ -789,6 +1017,19 @@ mod tests {
             store.settled_outcome(operation_id).expect("read"),
             Some(record.clone())
         );
+        // The staging ref is present at the crash point. If production cleanup were moved
+        // before `write_settled`, this fixture would be describing a state the producer
+        // cannot produce — and the post-reopen assertion below would pass for the wrong
+        // reason. Asserting presence here is what ties the fixture to the write order.
+        assert_eq!(
+            store
+                .repo()
+                .list_refs(&stage::staging_prefix(&attempt.0).expect("prefix"))
+                .expect("listing")
+                .len(),
+            1,
+            "the credential outlives the durable outcome, which is the order being pinned"
+        );
         // The credentials really are still present at this point.
         assert_eq!(
             stage::state(store.repo(), &attempt).expect("state"),
@@ -818,6 +1059,11 @@ mod tests {
             .read_ref(&crate::store::refs::batch(operation_id).expect("ref"))
             .expect("read")
             .is_none());
+        assert!(reopened
+            .repo()
+            .list_refs(&stage::staging_prefix(&attempt.0).expect("prefix"))
+            .expect("listing")
+            .is_empty());
     }
 
     /// Recovery's fourth step: a live attempt is another process's operation in flight,
@@ -915,5 +1161,380 @@ mod tests {
             .read_ref(&crate::store::refs::batch("op-transparent").expect("ref"))
             .expect("read")
             .is_none());
+    }
+
+    /// Settlement is serialised against a stage by the attempt fence, and the stage is
+    /// parked in the one window where an unfenced settlement would leave a credential on
+    /// a revoked attempt.
+    ///
+    /// The stage holds the fence, has passed its in-fence liveness re-read, and has not
+    /// created its ref. Settlement is started on another thread: it must *block* on the
+    /// fence rather than revoke and sweep underneath the stage. Once the stage is
+    /// released and finishes, settlement proceeds and the attempt is terminal.
+    ///
+    /// The discriminating assertion is that settlement did not complete while the stage
+    /// was parked: an unfenced settlement finishes inside that window, and the test then
+    /// sees the outcome before the stage's own fence is released.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn settlement_blocks_on_the_fence_a_stage_holds() {
+        let (_dir, store) = store().await;
+        let store = std::sync::Arc::new(store);
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let document = entry("fenced-settle");
+        let candidate = stage_one(&store, &attempt, &document, None, b"# F\n").await;
+        store
+            .publish_batch(
+                "op-fenced-settle",
+                &attempt,
+                std::slice::from_ref(&candidate),
+                None,
+                false,
+            )
+            .await
+            .expect("decide");
+
+        let stage_attempt = attempt.clone();
+        let handle = crate::store::stage::gate::arm(&format!("in-fence-stage:{}", stage_attempt.0));
+        let parked = {
+            let store = std::sync::Arc::clone(&store);
+            tokio::spawn(async move {
+                store
+                    .stage(StageRequest {
+                        document: &entry("parked-stage"),
+                        path: "docs/parked.md",
+                        bytes: b"# Parked\n",
+                        expected_base: None,
+                        attempt: &stage_attempt,
+                    })
+                    .await
+            })
+        };
+        handle.arrived().expect("the stage is inside its fence");
+
+        let settling = {
+            let store = std::sync::Arc::clone(&store);
+            std::thread::spawn(move || store.settle_pending())
+        };
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert_eq!(
+            store.settled_outcome("op-fenced-settle").expect("read"),
+            None,
+            "settlement must not finish while a stage holds the attempt fence"
+        );
+        assert_eq!(
+            stage::state(store.repo(), &attempt).expect("state"),
+            Some(stage::AttemptState::Live),
+            "the marker is untouched while the stage holds the fence"
+        );
+
+        // Release the stage: it finishes, and then settlement takes the fence.
+        handle.release();
+        let staged = parked.await.expect("task");
+        assert!(staged.is_ok(), "the stage succeeded before settlement ran");
+        let settled = settling.join().expect("thread").expect("settle");
+        assert_eq!(settled, vec!["op-fenced-settle".to_owned()]);
+        assert_eq!(
+            stage::state(store.repo(), &attempt).expect("state"),
+            Some(stage::AttemptState::Revoked)
+        );
+        assert!(store
+            .repo()
+            .list_refs(&stage::staging_prefix(&attempt.0).expect("prefix"))
+            .expect("listing")
+            .is_empty());
+    }
+
+    /// Two operations may share one attempt, and settling the first must not strip the
+    /// second's credentials.
+    ///
+    /// The seam permits this (`publish_batch` refuses a repeated operation id, not a
+    /// repeated attempt), so settlement owns only the credentials its own record names.
+    #[tokio::test]
+    async fn settling_one_operation_leaves_a_sibling_decisions_credentials() {
+        let (_dir, store) = store().await;
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let first = entry("owner-a");
+        let second = entry("owner-b");
+        let a = stage_one(&store, &attempt, &first, None, b"# A\n").await;
+        let b = stage_one(&store, &attempt, &second, None, b"# B\n").await;
+        store
+            .publish_batch(
+                "op-owner-1",
+                &attempt,
+                std::slice::from_ref(&a),
+                None,
+                false,
+            )
+            .await
+            .expect("first decision");
+        store
+            .publish_batch(
+                "op-owner-2",
+                &attempt,
+                std::slice::from_ref(&b),
+                None,
+                false,
+            )
+            .await
+            .expect("a second decision on the same attempt is allowed");
+
+        store.settle_pending().expect("settle both");
+        // Both settled, both heads moved, every credential gone.
+        for (operation, document) in [("op-owner-1", &first), ("op-owner-2", &second)] {
+            assert_eq!(
+                store
+                    .settled_outcome(operation)
+                    .expect("read")
+                    .expect("record")
+                    .state,
+                SettledState::Committed
+            );
+            assert_eq!(
+                store
+                    .head(document)
+                    .await
+                    .expect("head")
+                    .map(|head| head.version),
+                Some(1)
+            );
+        }
+        assert!(store
+            .repo()
+            .list_refs(&stage::staging_prefix(&attempt.0).expect("prefix"))
+            .expect("listing")
+            .is_empty());
+        assert_eq!(
+            stage::state(store.repo(), &attempt).expect("state"),
+            Some(stage::AttemptState::Revoked)
+        );
+    }
+
+    /// The sequencing that the one-operation rule would have prevented: settle the first
+    /// decision while the second is still decided, and the second's credential survives
+    /// so its own roll-forward can still publish.
+    #[tokio::test]
+    async fn settling_one_decision_does_not_strand_another() {
+        let (_dir, store) = store().await;
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let first = entry("strand-a");
+        let second = entry("strand-b");
+        let a = stage_one(&store, &attempt, &first, None, b"# A\n").await;
+        let b = stage_one(&store, &attempt, &second, None, b"# B\n").await;
+        store
+            .publish_batch(
+                "op-strand-1",
+                &attempt,
+                std::slice::from_ref(&a),
+                None,
+                false,
+            )
+            .await
+            .expect("first decision");
+        store
+            .publish_batch(
+                "op-strand-2",
+                &attempt,
+                std::slice::from_ref(&b),
+                None,
+                false,
+            )
+            .await
+            .expect("second decision");
+
+        // Settle only the first, by naming it.
+        let batch_commit = store
+            .repo()
+            .read_ref(&crate::store::refs::batch("op-strand-1").expect("ref"))
+            .expect("read")
+            .expect("decision");
+        super::settle(store.repo(), "op-strand-1", batch_commit)
+            .expect("settle the first")
+            .expect("settled");
+
+        // The second decision's credential and decision ref are untouched, and the
+        // attempt is still live because a decision still holds it.
+        let commit: gix::hash::ObjectId = b.commit.0.parse().expect("object id");
+        assert_eq!(
+            store
+                .repo()
+                .read_ref(&crate::store::refs::staging(&attempt.0, commit).expect("ref"))
+                .expect("read"),
+            Some(commit),
+            "a sibling decision keeps its credential"
+        );
+        assert!(store
+            .repo()
+            .read_ref(&crate::store::refs::batch("op-strand-2").expect("ref"))
+            .expect("read")
+            .is_some());
+        assert_eq!(
+            stage::state(store.repo(), &attempt).expect("state"),
+            Some(stage::AttemptState::Live),
+            "the attempt still carries a decided operation"
+        );
+
+        // Its own settlement then publishes it.
+        assert_eq!(
+            store.settle_pending().expect("settle the second"),
+            vec!["op-strand-2".to_owned()]
+        );
+        assert_eq!(
+            store
+                .head(&second)
+                .await
+                .expect("head")
+                .map(|head| head.version),
+            Some(1)
+        );
+        assert_eq!(
+            stage::state(store.repo(), &attempt).expect("state"),
+            Some(stage::AttemptState::Revoked)
+        );
+    }
+
+    /// The busy-target boundary, exactly: earlier targets may have advanced, but no
+    /// settled record is written and no credential is removed, so the pass retries.
+    #[tokio::test]
+    async fn a_later_busy_target_aborts_without_settling_but_keeps_earlier_advances() {
+        let (dir, store) = store().await;
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let first = entry("busy-first");
+        let second = entry("busy-second");
+        let a = stage_one(&store, &attempt, &first, None, b"# A\n").await;
+        // The second target is deliberately left unpublished at settle time; its head is
+        // then locked so its compare-and-swap stays busy.
+        let b = stage_one(&store, &attempt, &second, None, b"# B\n").await;
+        store
+            .publish_batch(
+                "op-busy-boundary",
+                &attempt,
+                &[a.clone(), b.clone()],
+                None,
+                false,
+            )
+            .await
+            .expect("decide");
+
+        // Roll the second document back so its roll-forward has work to do, then hold its
+        // ref lock past the retry budget.
+        let name = crate::store::refs::document_head(&second).expect("ref");
+        let head = store.repo().read_ref(&name).expect("read").expect("head");
+        store.repo().cas_delete(&name, head).expect("unpublish");
+        let lock = dir.path().join(format!("{name}.lock"));
+        std::fs::create_dir_all(lock.parent().expect("parent")).expect("dirs");
+        std::fs::write(&lock, b"held").expect("lock");
+
+        // The first target publishes during the pass; the second stays busy.
+        assert_eq!(
+            store.settle_pending().expect("settle pass"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            store
+                .head(&first)
+                .await
+                .expect("head")
+                .map(|head| head.version),
+            Some(1),
+            "the earlier target's advance stands"
+        );
+        assert_eq!(
+            store.settled_outcome("op-busy-boundary").expect("read"),
+            None
+        );
+        assert!(store
+            .repo()
+            .read_ref(&crate::store::refs::batch("op-busy-boundary").expect("ref"))
+            .expect("read")
+            .is_some());
+        assert_eq!(
+            stage::state(store.repo(), &attempt).expect("state"),
+            Some(stage::AttemptState::Live),
+            "no credential is removed by an aborted pass"
+        );
+
+        // The retry finishes once the lock is gone.
+        std::fs::remove_file(&lock).expect("release");
+        assert_eq!(
+            store.settle_pending().expect("retry"),
+            vec!["op-busy-boundary".to_owned()]
+        );
+        assert_eq!(
+            store
+                .settled_outcome("op-busy-boundary")
+                .expect("read")
+                .expect("record")
+                .state,
+            SettledState::Committed
+        );
+    }
+
+    /// A settled repository reopens without writing anything.
+    ///
+    /// This asserts the *effect*, not the cost: with step 5 skipping an absent decision ref,
+    /// even the slow path writes nothing on a settled repository, so the two-listing fast
+    /// path cannot be distinguished by observing the filesystem. What the fast path buys is
+    /// that nothing is decoded, which no black-box test can see. The fast path is therefore
+    /// asserted only by the code shape in [`recover`]'s first lines.
+    #[tokio::test]
+    async fn an_idle_reopen_writes_nothing() {
+        let (dir, store) = store().await;
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let document = entry("idle");
+        let candidate = stage_one(&store, &attempt, &document, None, b"# I\n").await;
+        store
+            .publish_batch(
+                "op-idle",
+                &attempt,
+                std::slice::from_ref(&candidate),
+                None,
+                false,
+            )
+            .await
+            .expect("decide");
+        store.settle_pending().expect("settle");
+        let settled = store
+            .settled_outcome("op-idle")
+            .expect("read")
+            .expect("record");
+        drop(store);
+
+        // Snapshot every mutable store path, reopen, and require the set to be unchanged.
+        let snapshot = |root: &std::path::Path| {
+            let mut seen = Vec::new();
+            for namespace in ["refs/mindcore", "mindcore-locks"] {
+                let base = root.join(namespace);
+                if !base.exists() {
+                    continue;
+                }
+                let mut stack = vec![base];
+                while let Some(path) = stack.pop() {
+                    for entry in std::fs::read_dir(&path).expect("listing") {
+                        let entry = entry.expect("entry");
+                        let meta = entry.metadata().expect("metadata");
+                        seen.push((entry.path(), meta.len(), meta.modified().ok()));
+                        if meta.is_dir() {
+                            stack.push(entry.path());
+                        }
+                    }
+                }
+            }
+            seen.sort();
+            seen
+        };
+        let before = snapshot(dir.path());
+
+        let reopened = GitDocumentStore::open(dir.path()).expect("reopen");
+        assert_eq!(
+            reopened.settled_outcome("op-idle").expect("read"),
+            Some(settled)
+        );
+        drop(reopened);
+
+        assert_eq!(
+            snapshot(dir.path()),
+            before,
+            "an idle reopen must not write, delete or rewrite anything"
+        );
     }
 }
