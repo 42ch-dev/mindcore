@@ -67,7 +67,7 @@ two copies of the same types.
 | `mindcore-base` | SemVer 2.0; before 1.0 the minor bump is the breaking release ([policy](docs/semver.md)) | crates.io `0.1.0`: `mindcore-base = "0.1"` |
 | `mindcore-spi` | SemVer 2.0, same pre-1.0 rule | crates.io `0.1.0`: `mindcore-spi = "0.1"` |
 | `mindcore-sqlite` | SemVer 2.0, same pre-1.0 rule; the shipped migration set is immutable | crates.io `0.1.0`: `mindcore-sqlite = "0.1"` |
-| `mindcore-knowledge` | the same SemVer policy from its first upload; no registry version yet | git — publishable, not yet published; requires the same-revision git `mindcore-spi` (registry SPI `0.1.0` predates the knowledge module, so mixing registry SPI with git knowledge does not produce the same DTO types) |
+| `mindcore-knowledge` | the same SemVer policy from its first upload; no registry version yet | git — publishable, not yet published; requires the same-revision git `mindcore-spi` (registry SPI `0.1.0` predates the knowledge module, so mixing registry SPI with git knowledge does not produce the same DTO types); its first registry upload gates on a published SPI minor carrying the knowledge module |
 | `mindcore-spoke` | none outside this workspace: internal, moves with the workspace | git, `publish = false` |
 | `mindcore-runtime` | none outside this workspace: internal | git, `publish = false` |
 | `mindcore-daemon` | none outside this workspace: internal | git, `publish = false`; the `mindcore-daemon` binary |
