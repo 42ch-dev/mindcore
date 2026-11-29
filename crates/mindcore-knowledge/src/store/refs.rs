@@ -33,7 +33,10 @@ pub const MAX_COMPONENT: usize = 64;
 /// `MAX_COMPONENT * 3` bytes — so this is a guarantee, not a refusal branch.
 pub const MAX_REF: usize = 512;
 
-const ROOT: &str = "refs/mindcore";
+pub const ROOT: &str = "refs/mindcore";
+
+/// The staging namespace every candidate ref lives under.
+pub const STAGING_ROOT: &str = "refs/mindcore/staging";
 
 /// Encode one component of `value`, naming `field` when it is refused.
 pub fn enc(field: &str, value: &[u8]) -> Result<String, KnowledgeError> {

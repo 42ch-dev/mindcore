@@ -1,0 +1,125 @@
+//! The retained lineage record at `lineage/<op>`.
+//!
+//! One JSON blob in one record commit: the seam's `LineageRecord`, serialised as
+//! `{"operation_id", "bindings": [{"document": {"collection", "entry_id"},
+//! "from_section", "to_section"}]}`. The record commit uses the fixed identity and
+//! timestamp zero, so the same record content yields the same object id and a
+//! retried write is idempotent.
+//!
+//! The ref is deleted never. A record written for an operation that never decides
+//! is retained too: it is one small object, and no attempt is recorded on it to
+//! make collection possible.
+//!
+//! Task 3 adds the guard that a decided operation id may not acquire a record
+//! afterwards; nothing here can decide a batch yet.
+
+use mindcore_spi::knowledge::{DocumentRef, KnowledgeError, LineageBinding, LineageRecord};
+use serde::{Deserialize, Serialize};
+
+use super::objects;
+use super::{refs, Cas, Precondition, Repo};
+
+#[derive(Serialize, Deserialize)]
+struct StoredRecord {
+    operation_id: String,
+    bindings: Vec<StoredBinding>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredBinding {
+    document: StoredDocument,
+    from_section: String,
+    to_section: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredDocument {
+    collection: String,
+    entry_id: String,
+}
+
+impl StoredRecord {
+    fn of(record: &LineageRecord) -> Self {
+        Self {
+            operation_id: record.operation_id.clone(),
+            bindings: record
+                .bindings
+                .iter()
+                .map(|binding| StoredBinding {
+                    document: StoredDocument {
+                        collection: binding.document.collection.clone(),
+                        entry_id: binding.document.entry_id.clone(),
+                    },
+                    from_section: binding.from_section.clone(),
+                    to_section: binding.to_section.clone(),
+                })
+                .collect(),
+        }
+    }
+
+    fn into_record(self) -> LineageRecord {
+        LineageRecord {
+            operation_id: self.operation_id,
+            bindings: self
+                .bindings
+                .into_iter()
+                .map(|binding| LineageBinding {
+                    document: DocumentRef {
+                        collection: binding.document.collection,
+                        entry_id: binding.document.entry_id,
+                    },
+                    from_section: binding.from_section,
+                    to_section: binding.to_section,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// `write_lineage`: an identical record is idempotent, a different one conflicts.
+pub async fn write(repo: &Repo, record: &LineageRecord) -> Result<(), KnowledgeError> {
+    if let Some(existing) = read(repo, &record.operation_id).await? {
+        return if existing == *record {
+            Ok(())
+        } else {
+            Err(KnowledgeError::AlreadyExists(record.operation_id.clone()))
+        };
+    }
+    let bytes = serde_json::to_vec(&StoredRecord::of(record)).map_err(|error| {
+        KnowledgeError::ProviderFailed(format!("serialising lineage record: {error}"))
+    })?;
+    let blob = repo
+        .local()
+        .write_blob(&bytes)
+        .map_err(|error| KnowledgeError::ProviderFailed(error.to_string()))?
+        .detach();
+    // One blob at the leaf `lineage.json`, so the record commit's tree carries the
+    // record and nothing else.
+    let tree = objects::single_entry_tree(&repo.local(), "lineage.json", blob)?;
+    let commit = objects::record_commit_with_tree(&repo.local(), "mindcore lineage\n", tree)?;
+    match repo.cas_create(&refs::lineage(&record.operation_id)?, commit)? {
+        Cas::Applied => Ok(()),
+        // A concurrent writer of the same id: an identical record is still the
+        // idempotent answer, a different one is the conflict.
+        Cas::Refused(Precondition::Exists) => match read(repo, &record.operation_id).await? {
+            Some(existing) if existing == *record => Ok(()),
+            _ => Err(KnowledgeError::AlreadyExists(record.operation_id.clone())),
+        },
+        Cas::Refused(other) => Err(super::stage::busy(other)),
+    }
+}
+
+/// `lineage`: the retained record, or `None` when the operation has none.
+pub async fn read(
+    repo: &Repo,
+    operation_id: &str,
+) -> Result<Option<LineageRecord>, KnowledgeError> {
+    let Some(commit) = repo.read_ref(&refs::lineage(operation_id)?)? else {
+        return Ok(None);
+    };
+    let bytes = objects::read_document(&repo.local(), commit)?;
+    let stored: StoredRecord = serde_json::from_slice(&bytes).map_err(|error| {
+        KnowledgeError::ProviderFailed(format!("lineage record {operation_id}: {error}"))
+    })?;
+    Ok(Some(stored.into_record()))
+}

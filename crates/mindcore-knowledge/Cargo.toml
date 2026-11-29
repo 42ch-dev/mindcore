@@ -9,6 +9,7 @@ description = "MIND knowledge layer: canonical document grammar, deterministic c
 
 [dependencies]
 mindcore-spi = { path = "../mindcore-spi", version = "0.1.0" }
+async-trait.workspace = true
 pulldown-cmark = { version = "=0.13.6", default-features = false }
 blake3 = "1"
 # The store's medium: a bare repository per tenant, read and written through the
@@ -22,9 +23,11 @@ gix = { version = "0.91", default-features = false, features = [
     # `DocumentStore: Send + Sync` requires it across every async method.
     "parallel",
 ] }
-# `serde` and `serde_json` are not yet a dependency: the durable record writers
-# that need them (batch, lineage, settlement) land with the batch and settlement
-# tasks, and this crate does not carry a dependency it cannot use.
+# The retained lineage record is a JSON blob; the batch and settlement records take
+# the same shape. Only the store path names these.
+serde = { workspace = true }
+serde_json = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3.27.0"
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

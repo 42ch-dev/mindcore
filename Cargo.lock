@@ -3023,11 +3023,15 @@ dependencies = [
 name = "mindcore-knowledge"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "blake3",
  "gix",
  "mindcore-spi",
  "pulldown-cmark",
+ "serde",
+ "serde_json",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -3061,10 +3065,12 @@ dependencies = [
  "chrono",
  "futures-timer",
  "mindcore-base",
+ "mindcore-knowledge",
  "serde",
  "serde_json",
  "spoke-operations",
  "spoke-schemas",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
 ]

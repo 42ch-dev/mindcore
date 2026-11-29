@@ -56,8 +56,8 @@ impl Sentinels {
     /// Deterministic content makes either path produce the same ids.
     pub fn write(repo: &gix::Repository) -> Result<Self, KnowledgeError> {
         Ok(Self {
-            live: record_commit(repo, LIVE_MARKER)?,
-            revoked: record_commit(repo, REVOKED_MARKER)?,
+            live: sentinel_commit(repo, LIVE_MARKER)?,
+            revoked: sentinel_commit(repo, REVOKED_MARKER)?,
         })
     }
 
@@ -73,25 +73,37 @@ impl Sentinels {
     }
 }
 
-/// Write one commit with the record identity, the empty tree, no parents and
-/// timestamp zero. Same message, same object id, whoever writes it.
-pub fn record_commit(repo: &gix::Repository, message: &str) -> Result<ObjectId, KnowledgeError> {
+/// Write one tree holding `oid` under `name`. The record commits use this to
+/// carry their blob; a document commit builds its path tree instead.
+pub fn single_entry_tree(
+    repo: &gix::Repository,
+    name: &str,
+    oid: ObjectId,
+) -> Result<ObjectId, KnowledgeError> {
+    write_tree_node(repo, name, EntryKind::Blob, oid)
+}
+
+/// Write one commit with the record identity and timestamp zero around `tree`.
+pub fn record_commit_with_tree(
+    repo: &gix::Repository,
+    message: &str,
+    tree: ObjectId,
+) -> Result<ObjectId, KnowledgeError> {
     let signature = SignatureRef {
         name: IDENTITY_NAME.into(),
         email: IDENTITY_EMAIL.into(),
         time: RECORD_TIME,
     };
-    let tree = repo.empty_tree();
     let commit = repo
-        .new_commit_as(
-            signature,
-            signature,
-            message,
-            tree.id,
-            Vec::<ObjectId>::new(),
-        )
+        .new_commit_as(signature, signature, message, tree, Vec::<ObjectId>::new())
         .map_err(provider_failed)?;
     Ok(commit.id().detach())
+}
+
+/// One sentinel commit: the record identity and timestamp zero around the empty
+/// tree. Same message, same object id, whoever writes it.
+fn sentinel_commit(repo: &gix::Repository, message: &str) -> Result<ObjectId, KnowledgeError> {
+    record_commit_with_tree(repo, message, repo.empty_tree().id)
 }
 
 /// Write one document commit and return its object id.

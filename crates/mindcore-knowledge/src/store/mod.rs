@@ -17,7 +17,11 @@
 //! ```
 //!
 //! [`refs`] holds the encoding and the constructors, [`objects`] the blob, tree
-//! and commit reads and writes.
+//! and commit reads and writes, [`stage`] the attempt and staging lifecycle,
+//! [`publish`] the single-document compare-and-swap, [`lineage`] the retained
+//! record, and [`history`] the version-chain reads. The `DocumentStore`
+//! implementation lives at the bottom of this file, so one place answers what the
+//! provider implements.
 //!
 //! # Purity
 //!
@@ -26,15 +30,25 @@
 //! do neither, which is what keeps a compilation a function of submitted bytes
 //! alone.
 
+pub mod history;
+pub mod lineage;
 pub mod objects;
+pub mod publish;
 pub mod refs;
+pub mod stage;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use async_trait::async_trait;
 use gix::hash::ObjectId;
 use gix::refs::transaction::{Change, LogChange, PreviousValue, RefEdit};
 use gix::refs::{FullName, Target};
-use mindcore_spi::knowledge::KnowledgeError;
+use mindcore_spi::knowledge::{
+    AttemptCredential, BatchOutcome, ChangeEntry, DocumentDiff, DocumentHead, DocumentRef,
+    DocumentStore, DocumentVersion, KnowledgeError, LineageRecord, StageRequest, StagedCandidate,
+    StoreCapabilities,
+};
 
 use objects::Sentinels;
 
@@ -179,6 +193,35 @@ impl Repo {
             })
     }
 
+    /// Every ref below `prefix`, in ascending ref-name order.
+    ///
+    /// A listing is a read: it never decides anything, and every caller that then
+    /// edits one of these refs compares against the value it saw here.
+    pub fn list_refs(&self, prefix: &str) -> Result<Vec<(String, ObjectId)>, KnowledgeError> {
+        let local = self.local();
+        let platform = local.references().map_err(provider_failed)?;
+        let mut found = Vec::new();
+        for reference in platform.all().map_err(provider_failed)? {
+            let reference = reference.map_err(provider_failed)?;
+            let name = reference.name().as_bstr().to_string();
+            if !name.starts_with(prefix) {
+                continue;
+            }
+            let id = reference
+                .target()
+                .try_id()
+                .map(|id| id.to_owned())
+                .ok_or_else(|| {
+                    KnowledgeError::ProviderFailed(format!(
+                        "{name} is symbolic, which this store never writes"
+                    ))
+                })?;
+            found.push((name, id));
+        }
+        found.sort();
+        Ok(found)
+    }
+
     /// One ref edit: at most one ref, one explicit precondition, no transaction
     /// over several refs.
     fn edit(
@@ -274,6 +317,126 @@ fn storage_fault(error: &gix::Error) -> bool {
 
 fn provider_failed(error: gix::Error) -> KnowledgeError {
     KnowledgeError::ProviderFailed(error.to_string())
+}
+
+// ---------------------------------------------------------------------------
+// the provider
+// ---------------------------------------------------------------------------
+
+/// `GitDocumentStore`: the bare-Git provider behind the frozen `DocumentStore`.
+///
+/// The trait impl is a table of delegations to the sibling modules — [`history`]
+/// for the reads, [`stage`] for the attempt and staging lifecycle, [`publish`] for
+/// the single-document compare-and-swap, [`lineage`] for the retained record.
+/// Adding the provider here rather than in a sixth file keeps one place that
+/// answers "what does this store implement".
+///
+/// `atomic_multi_publish` is false: git publishes refs one at a time, so a crash
+/// between two head compare-and-awps leaves a mix that only roll-forward closes
+/// after a restart. `publish_batch` answers the seam's capability name until the
+/// batch task takes it over; every other member is implemented, which is what the
+/// read and write-refusal groups of the S1 contract suite exercise.
+pub struct GitDocumentStore {
+    repo: Arc<Repo>,
+}
+
+impl GitDocumentStore {
+    /// Open the bare repository at `path`, computing its attempt sentinels.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, KnowledgeError> {
+        Ok(Self {
+            repo: Arc::new(Repo::open(path)?),
+        })
+    }
+
+    /// Create the bare repository at `path`, or adopt the one already there.
+    pub fn init(path: impl AsRef<Path>) -> Result<Self, KnowledgeError> {
+        Ok(Self {
+            repo: Arc::new(Repo::init(path)?),
+        })
+    }
+
+    /// The repository handle this store owns.
+    pub fn repo(&self) -> &Repo {
+        &self.repo
+    }
+}
+
+#[async_trait]
+impl DocumentStore for GitDocumentStore {
+    fn capabilities(&self) -> StoreCapabilities {
+        StoreCapabilities {
+            atomic_multi_publish: false,
+        }
+    }
+
+    async fn begin_attempt(&self) -> Result<AttemptCredential, KnowledgeError> {
+        stage::begin_attempt(&self.repo).await
+    }
+
+    async fn head(&self, document: &DocumentRef) -> Result<Option<DocumentHead>, KnowledgeError> {
+        history::head(&self.repo, document).await
+    }
+
+    async fn blob(&self, version: &DocumentVersion) -> Result<Vec<u8>, KnowledgeError> {
+        history::blob(&self.repo, version).await
+    }
+
+    async fn stage(&self, request: StageRequest<'_>) -> Result<StagedCandidate, KnowledgeError> {
+        stage::stage(&self.repo, request).await
+    }
+
+    async fn publish(
+        &self,
+        attempt: &AttemptCredential,
+        candidate: &StagedCandidate,
+    ) -> Result<DocumentVersion, KnowledgeError> {
+        publish::publish(&self.repo, attempt, candidate).await
+    }
+
+    async fn publish_batch(
+        &self,
+        _operation_id: &str,
+        _attempt: &AttemptCredential,
+        _candidates: &[StagedCandidate],
+        _lineage: Option<&LineageRecord>,
+        _require_atomic: bool,
+    ) -> Result<BatchOutcome, KnowledgeError> {
+        Err(KnowledgeError::CapabilityUnavailable(
+            publish::CAPABILITY_RELATED_SET,
+        ))
+    }
+
+    async fn discard(&self, attempt: &AttemptCredential) -> Result<(), KnowledgeError> {
+        stage::discard(&self.repo, attempt).await
+    }
+
+    async fn lineage(&self, operation_id: &str) -> Result<Option<LineageRecord>, KnowledgeError> {
+        lineage::read(&self.repo, operation_id).await
+    }
+
+    async fn write_lineage(&self, record: &LineageRecord) -> Result<(), KnowledgeError> {
+        lineage::write(&self.repo, record).await
+    }
+
+    async fn changes(&self, document: &DocumentRef) -> Result<Vec<ChangeEntry>, KnowledgeError> {
+        history::changes(&self.repo, document).await
+    }
+
+    async fn log(
+        &self,
+        from: &DocumentVersion,
+        to: &DocumentVersion,
+    ) -> Result<Vec<ChangeEntry>, KnowledgeError> {
+        history::log(&self.repo, from, to).await
+    }
+
+    async fn diff(
+        &self,
+        from: &DocumentVersion,
+        to: &DocumentVersion,
+    ) -> Result<DocumentDiff, KnowledgeError> {
+        history::diff(&self.repo, from, to).await
+    }
 }
 
 #[cfg(test)]

@@ -11,6 +11,7 @@
 //! publication case.
 
 mod external;
+mod git;
 mod read;
 mod writable;
 mod write_refusal;
