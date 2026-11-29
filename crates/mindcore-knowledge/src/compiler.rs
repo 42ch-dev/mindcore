@@ -1,10 +1,21 @@
 //! `CanonicalCompiler`: one pure function from submitted bytes to a
-//! [`Compilation`]. No I/O, no clock, no model and no entropy source; the same
-//! bytes produce byte-identical output on any host.
+//! [`Compilation`].
+//!
+//! Purity is a property of the result, not of every dependency's internals: this
+//! crate's compile path performs no I/O, reads no clock, calls no model and
+//! draws no entropy, and nothing constructs an output by iterating a hash
+//! container. `pulldown-cmark` internally backs two delimiter tables with
+//! default-hashed `HashMap`s, so it does touch a per-thread randomized seed; the
+//! tables are used for lookup only, never for ordering, so they cannot change a
+//! `Compilation` field. The same bytes therefore produce byte-identical output on
+//! any host.
 
+use std::collections::BTreeSet;
 use std::ops::Range;
 
-use mindcore_spi::knowledge::{Compilation, Compiler, KnowledgeError, Section, Violation};
+use mindcore_spi::knowledge::{
+    Compilation, Compiler, KnowledgeError, MetadataCard, Section, Violation,
+};
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
 use crate::digest;
@@ -32,6 +43,7 @@ impl Compiler for CanonicalCompiler {
 pub fn compile(bytes: &[u8]) -> Compilation {
     let document_digest = digest::digest(&digest::normalise(bytes));
     let mut violations = Vec::new();
+
     // `\r` is refused anywhere, inside a fence included, so the byte scan runs
     // before the text rules and before a non-UTF-8 document short-circuits them.
     for (index, byte) in bytes.iter().enumerate() {
@@ -42,43 +54,61 @@ pub fn compile(bytes: &[u8]) -> Compilation {
             ));
         }
     }
+
     // Bytes that are not UTF-8 are not a document at all: every remaining rule
-    // reads text, so nothing else can be classified.
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        violations.push(violation(grammar::DOCUMENT_NOT_UTF8, 0..bytes.len()));
-        return Compilation {
-            metadata: None,
-            sections: Vec::new(),
-            outline: Vec::new(),
-            digest: document_digest,
-            violations,
-        };
+    // reads text, so nothing else can be classified. Both detections survive,
+    // and the single sort below orders them like any other pair.
+    let (metadata_card, sections, outline) = match std::str::from_utf8(bytes) {
+        Ok(text) => classify(text, bytes, &mut violations),
+        Err(_) => {
+            violations.push(violation(grammar::DOCUMENT_NOT_UTF8, 0..bytes.len()));
+            (None, Vec::new(), Vec::new())
+        }
     };
 
+    violations
+        .sort_by(|left, right| (left.span.start, left.rule).cmp(&(right.span.start, right.rule)));
+    Compilation {
+        metadata: metadata_card,
+        sections,
+        outline,
+        digest: document_digest,
+        violations,
+    }
+}
+
+/// Every rule that reads text, for a document that is valid UTF-8.
+fn classify(
+    text: &str,
+    bytes: &[u8],
+    violations: &mut Vec<Violation>,
+) -> (Option<MetadataCard>, Vec<Section>, Vec<String>) {
     let parsed = parse(text);
 
+    // The canonical block is the one at byte zero. A metadata event anywhere else
+    // is an ordinary block before the H1, not the document's metadata.
+    let canonical = parsed.metadata.clone().filter(|block| block.start == 0);
     let first_line = line_range(bytes, 0);
-    let metadata_block = parsed.metadata.clone();
-    let metadata_card = match &metadata_block {
-        Some(block) => {
+    let metadata_card = match (&canonical, bytes[first_line.clone()] == *b"---") {
+        (Some(block), _) => {
             let (card, metadata_violations) = metadata::parse(text, block.clone());
             violations.extend(metadata_violations);
             card
         }
-        None if bytes[first_line.clone()] == *b"---" => {
+        (None, true) => {
             violations.push(violation(grammar::METADATA_UNTERMINATED, first_line));
             None
         }
-        None => {
+        (None, false) => {
             violations.push(violation(grammar::METADATA_MISSING, 0..text.len()));
             None
         }
     };
 
     if let Some(first_h1) = parsed.first_h1 {
-        let h1_start = parsed.headings[first_h1].range.start;
+        let h1_start = physical_line_start(bytes, parsed.headings[first_h1].range.start);
         for block in &parsed.top {
-            if block.start < h1_start && Some(block) != metadata_block.as_ref() {
+            if block.start < h1_start && Some(block) != canonical.as_ref() {
                 violations.push(violation(grammar::CONTENT_BEFORE_H1, block.clone()));
             }
         }
@@ -86,20 +116,23 @@ pub fn compile(bytes: &[u8]) -> Compilation {
     for span in &parsed.html {
         violations.push(violation(grammar::HTML_NOT_ALLOWED, span.clone()));
     }
-    check_trailing_whitespace(bytes, &mut violations);
+    check_trailing_whitespace(bytes, violations);
     if parsed.first_h1.is_none() {
         violations.push(violation(grammar::HEADING_H1_MISSING, 0..text.len()));
     }
 
     let mut sections = Vec::new();
     let mut outline = Vec::new();
-    let mut seen_ids: Vec<&str> = Vec::new();
+    let mut seen_ids: BTreeSet<&str> = BTreeSet::new();
     for (index, heading) in parsed.headings.iter().enumerate() {
-        let line = line_range(bytes, heading.range.start);
+        // The parser's heading offset points at the first `#`, past any consumed
+        // indentation; a span is anchored at the physical line start instead.
+        let start = physical_line_start(bytes, heading.range.start);
+        let line = line_range(bytes, start);
         if !is_atx(&bytes[line.clone()]) {
             violations.push(violation(grammar::HEADING_NOT_ATX, line.clone()));
         }
-        check_heading_text(text, heading, &line, &mut violations);
+        check_heading_text(text, heading, &line, violations);
         if heading.level == 1 {
             if heading.has_attributes {
                 violations.push(violation(grammar::HEADING_H1_ATTRIBUTE, line.clone()));
@@ -109,16 +142,14 @@ pub fn compile(bytes: &[u8]) -> Compilation {
             }
             continue;
         }
-        let Some((id, kind)) =
-            section_attributes(text, heading, &line, &mut seen_ids, &mut violations)
+        let Some((id, kind)) = section_attributes(text, heading, &line, &mut seen_ids, violations)
         else {
             continue;
         };
-        let end = parsed
-            .headings
-            .get(index + 1)
-            .map_or(text.len(), |next| next.range.start);
-        let span = heading.range.start..end;
+        let end = parsed.headings.get(index + 1).map_or(text.len(), |next| {
+            physical_line_start(bytes, next.range.start)
+        });
+        let span = start..end;
         let heading_text = heading_text(text, heading);
         outline.push(format!("{}\t{id}\t{kind}\t{heading_text}", heading.level));
         sections.push(Section {
@@ -134,15 +165,7 @@ pub fn compile(bytes: &[u8]) -> Compilation {
         });
     }
 
-    violations
-        .sort_by(|left, right| (left.span.start, left.rule).cmp(&(right.span.start, right.rule)));
-    Compilation {
-        metadata: metadata_card,
-        sections,
-        outline,
-        digest: document_digest,
-        violations,
-    }
+    (metadata_card, sections, outline)
 }
 
 /// The id and `kind` of one level 2 to 6 heading, or `None` when a rule already
@@ -151,7 +174,7 @@ fn section_attributes<'a>(
     text: &'a str,
     heading: &Heading,
     line: &Range<usize>,
-    seen_ids: &mut Vec<&'a str>,
+    seen_ids: &mut BTreeSet<&'a str>,
     violations: &mut Vec<Violation>,
 ) -> Option<(&'a str, &'a str)> {
     if !heading.has_attributes {
@@ -179,20 +202,19 @@ fn section_attributes<'a>(
                 violations.push(violation(grammar::HEADING_ID_INVALID, chosen.name.clone()));
                 None
             } else {
-                if seen_ids.contains(&value) {
+                if !seen_ids.insert(value) {
                     violations.push(violation(
                         grammar::HEADING_ID_DUPLICATE,
                         chosen.name.clone(),
                     ));
                 }
-                seen_ids.push(value);
                 Some(value)
             }
         }
     };
 
-    // The parser keeps the last `#id` it sees, so the grammar's "exactly one"
-    // rule reports every earlier one as the unexpected attribute.
+    // The parser keeps the last `#id` and the last `kind` it sees, so the
+    // grammar's "exactly one" rule reports every earlier one as unexpected.
     let kinds: Vec<&Attribute> = attributes
         .iter()
         .filter(|attribute| attribute.is_named("kind", text))
@@ -309,7 +331,17 @@ fn heading_text<'a>(text: &'a str, heading: &Heading) -> &'a str {
         .unwrap_or_default()
 }
 
-/// The line's byte range, its terminator excluded.
+/// The first byte of the physical line holding `offset`. The parser consumes a
+/// heading's indentation before recording its offset, so spans anchored on parser
+/// offsets alone would start two or three bytes late.
+fn physical_line_start(bytes: &[u8], offset: usize) -> usize {
+    bytes[..offset.min(bytes.len())]
+        .iter()
+        .rposition(|byte| *byte == b'\n')
+        .map_or(0, |index| index + 1)
+}
+
+/// The line's byte range from `start`, its terminator excluded.
 fn line_range(bytes: &[u8], start: usize) -> Range<usize> {
     let end = bytes[start.min(bytes.len())..]
         .iter()
@@ -435,12 +467,13 @@ impl Attribute {
 /// Tokenise the heading line's trailing attribute block. A heading whose text
 /// merely holds braces is not a block: the parser saw no attributes, and this is
 /// only called when it did.
+///
+/// The trailing-whitespace trim matches the pinned parser's own boundary
+/// (`\n`, `\r`, space and tab). Trimming spaces alone would miss a tab-suffixed
+/// block the parser recognized, and report the block's attributes as absent.
 fn attributes(line: &str, base: usize) -> Vec<Attribute> {
-    let trimmed = line.trim_end_matches(' ');
-    if !trimmed.ends_with('}') {
-        return Vec::new();
-    }
-    let Some(brace) = trimmed.rfind('{') else {
+    let trimmed = line.trim_end_matches(['\n', '\r', ' ', '\t']);
+    let Some(brace) = trimmed.strip_suffix('}').and_then(|head| head.rfind('{')) else {
         return Vec::new();
     };
     let inner = &trimmed[brace + 1..trimmed.len() - 1];

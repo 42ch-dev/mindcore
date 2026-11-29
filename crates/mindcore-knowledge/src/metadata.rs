@@ -5,6 +5,7 @@
 //! several events, and its block range also swallows a blank line that follows
 //! the closing marker.
 
+use std::collections::BTreeSet;
 use std::ops::Range;
 
 use mindcore_spi::knowledge::{MetadataCard, Violation};
@@ -34,17 +35,17 @@ pub(crate) fn parse(text: &str, block: Range<usize>) -> (Option<MetadataCard>, V
         }
     }
 
-    for (index, field) in fields.iter().enumerate() {
+    // Membership tracking keeps this linear in the block's line count; the
+    // grammar bounds neither the key count nor the line count.
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for field in &fields {
         if !KEYS.contains(&field.key) {
             violations.push(violation(
                 grammar::METADATA_UNKNOWN_KEY,
                 field.key_range.clone(),
             ));
         }
-        if fields[..index]
-            .iter()
-            .any(|earlier| earlier.key == field.key)
-        {
+        if !seen.insert(field.key) {
             violations.push(violation(
                 grammar::METADATA_DUPLICATE_KEY,
                 field.key_range.clone(),
