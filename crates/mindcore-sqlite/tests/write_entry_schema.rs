@@ -1,0 +1,1016 @@
+//! Migration 0003 and the statement layer over it: every column, index and `CHECK` the write
+//! entry's DDL declares, the tenant boundary the schema relies on, and the four transactions'
+//! statements.
+//!
+//! The schema proofs insert raw rows: the statements in `mindcore_sqlite::entry` only ever write
+//! values the `CHECK`s admit, so a violated constraint can only be reached through SQL. Each case
+//! asserts the *kind* of refusal, so a case can never pass because an unrelated primary key
+//! collided instead.
+
+use std::sync::Arc;
+
+use serde_json::json;
+use sqlx::{Row, SqlitePool};
+use tempfile::TempDir;
+
+use mindcore_sqlite::entry::{
+    activate, advance_intent, insert_finding, insert_intent, is_activated, publish_claim,
+    read_claim, read_findings, read_intent, release_claims, reserve_claim, ClaimState, ClaimTarget,
+    Dependency, DependencyMove, IntentState, IntentTarget, NewIntent, ACTIVATION_ACTIVE,
+    ACTIVATION_KEY,
+};
+use mindcore_sqlite::{is_tenant_token, TenantAuthorities};
+use spoke_operations::{SpokeRejectCode, SpokeResult};
+
+const DIGEST: &str = "00000000000000000000000000000000000000000000000000000000000000ff";
+
+/// One write_intents row's sixteen members, in declared order.
+#[derive(Clone)]
+struct IntentRow {
+    principal_id: String,
+    request_id: String,
+    session_id: String,
+    request_digest: String,
+    tool: String,
+    compiler: String,
+    targets: String,
+    dependencies: String,
+    state: String,
+    attempt: Option<String>,
+    attempt_seq: i64,
+    lease_expires_at: String,
+    receipt: Option<String>,
+    outcomes: Option<String>,
+}
+
+impl Default for IntentRow {
+    fn default() -> Self {
+        Self {
+            principal_id: "p1".to_string(),
+            request_id: "r1".to_string(),
+            session_id: "s1".to_string(),
+            request_digest: DIGEST.to_string(),
+            tool: "knowledge-port".to_string(),
+            compiler: "canonical-knowledge/2".to_string(),
+            targets: r#"[{"collection":"c1","entry_id":"spec.a"}]"#.to_string(),
+            dependencies: "[]".to_string(),
+            state: "staging".to_string(),
+            attempt: None,
+            attempt_seq: 0,
+            lease_expires_at: "2026-11-30T00:00:00Z".to_string(),
+            receipt: None,
+            outcomes: None,
+        }
+    }
+}
+
+/// One schema case: a label and the mutation that makes a valid row violate one `CHECK`.
+type IntentCase = (&'static str, Box<dyn Fn(&mut IntentRow)>);
+
+/// One claim case: the label, the row's five constrained members.
+type ClaimCase = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    Option<&'static str>,
+    Option<&'static str>,
+);
+
+/// One finding case: the label and the row's seven members.
+type FindingCase = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    i64,
+    &'static str,
+    &'static str,
+);
+
+async fn insert_row(pool: &SqlitePool, row: &IntentRow) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO write_intents (\
+             principal_id, request_id, session_id, request_digest, tool, compiler, targets, \
+             dependencies, state, attempt, attempt_seq, lease_expires_at, receipt, outcomes, \
+             created_at, updated_at\
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'now', 'now')",
+    )
+    .bind(&row.principal_id)
+    .bind(&row.request_id)
+    .bind(&row.session_id)
+    .bind(&row.request_digest)
+    .bind(&row.tool)
+    .bind(&row.compiler)
+    .bind(&row.targets)
+    .bind(&row.dependencies)
+    .bind(&row.state)
+    .bind(&row.attempt)
+    .bind(row.attempt_seq)
+    .bind(&row.lease_expires_at)
+    .bind(&row.receipt)
+    .bind(&row.outcomes)
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
+async fn tenant(temp: &TempDir, name: &str) -> Arc<mindcore_sqlite::TenantDb> {
+    let root = temp.path().join(name);
+    let authorities = TenantAuthorities::open(root)
+        .await
+        .expect_ok("authority root");
+    match authorities.for_tenant("acme").await {
+        SpokeResult::Ok(db) => db,
+        SpokeResult::Reject(reject) => panic!("tenant {name}: {reject:?}"),
+    }
+}
+
+fn check_violation(error: sqlx::Error, context: &str) {
+    match &error {
+        sqlx::Error::Database(database) if database.is_check_violation() => {}
+        other => panic!("{context}: expected a CHECK violation, got {other:?}"),
+    }
+}
+
+fn unique_violation(error: sqlx::Error, context: &str) {
+    match &error {
+        sqlx::Error::Database(database) if database.is_unique_violation() => {}
+        other => panic!("{context}: expected a unique violation, got {other:?}"),
+    }
+}
+
+/// One table's declared columns, in declared order, through its own `pragma_table_info` row set.
+async fn columns_of(pool: &SqlitePool, table: &str) -> Vec<String> {
+    let rows = sqlx::query("SELECT name FROM pragma_table_info(?1) ORDER BY cid")
+        .bind(table)
+        .fetch_all(pool)
+        .await
+        .expect("read the table's columns");
+    rows.iter().map(|row| row.get::<String, _>(0)).collect()
+}
+
+#[tokio::test]
+async fn the_three_tables_carry_exactly_the_declared_columns() {
+    let temp = TempDir::new().expect("temporary root");
+    let db = tenant(&temp, "columns").await;
+
+    let expected = [
+        (
+            "write_intents",
+            vec![
+                "principal_id",
+                "request_id",
+                "session_id",
+                "request_digest",
+                "tool",
+                "compiler",
+                "targets",
+                "dependencies",
+                "state",
+                "attempt",
+                "attempt_seq",
+                "lease_expires_at",
+                "receipt",
+                "outcomes",
+                "created_at",
+                "updated_at",
+            ],
+        ),
+        (
+            "knowledge_claims",
+            vec![
+                "collection",
+                "entry_id",
+                "state",
+                "principal_id",
+                "request_id",
+                "created_at",
+                "updated_at",
+            ],
+        ),
+        (
+            "knowledge_write_findings",
+            vec![
+                "request_id",
+                "document_collection",
+                "document_entry_id",
+                "document_version",
+                "document_commit",
+                "moves",
+                "created_at",
+            ],
+        ),
+    ];
+    for (table, columns) in expected {
+        let present = columns_of(&db.pool, table).await;
+        assert_eq!(
+            present, columns,
+            "{table} declares its columns in spec order"
+        );
+    }
+    let alive: i64 = sqlx::query_scalar("SELECT 1")
+        .fetch_one(&db.pool)
+        .await
+        .expect("the tenant pool serves a statement");
+    assert_eq!(
+        alive, 1,
+        "the tenant pool stays open for the process's life"
+    );
+}
+
+#[tokio::test]
+async fn each_declared_index_exists_with_its_partial_predicate() {
+    let temp = TempDir::new().expect("temporary root");
+    let db = tenant(&temp, "indexes").await;
+
+    let expected = [
+        ("idx_write_intents_lease", "WHERE state = 'staging'"),
+        ("idx_knowledge_claims_reserved", "WHERE state = 'reserved'"),
+        ("idx_knowledge_write_findings_document", ""),
+    ];
+    for (name, predicate) in expected {
+        let sql: Option<String> =
+            sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?1")
+                .bind(name)
+                .fetch_optional(&db.pool)
+                .await
+                .expect("read the index definition");
+        let sql = sql.unwrap_or_else(|| panic!("{name} is declared"));
+        if !predicate.is_empty() {
+            assert!(
+                sql.contains(predicate),
+                "{name} is partial on {predicate}: {sql}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn every_write_intent_check_refuses_a_violating_row() {
+    let temp = TempDir::new().expect("temporary root");
+    let db = tenant(&temp, "intent-checks").await;
+
+    let valid = IntentRow {
+        request_id: "valid".to_string(),
+        ..IntentRow::default()
+    };
+    assert!(
+        insert_row(&db.pool, &valid).await.is_ok(),
+        "the base row inserts"
+    );
+
+    let cases: Vec<IntentCase> = vec![
+        ("empty principal", Box::new(|r| r.principal_id.clear())),
+        ("empty request id", Box::new(|r| r.request_id.clear())),
+        (
+            "request id over 128 bytes",
+            Box::new(|r| r.request_id = "x".repeat(129)),
+        ),
+        (
+            "digest short of 64",
+            Box::new(|r| r.request_digest = "0".repeat(63)),
+        ),
+        (
+            "digest over 64",
+            Box::new(|r| r.request_digest = "0".repeat(65)),
+        ),
+        (
+            "digest with a non-hex byte",
+            Box::new(|r| r.request_digest = format!("g{}", "0".repeat(63))),
+        ),
+        ("empty session", Box::new(|r| r.session_id.clear())),
+        ("empty tool", Box::new(|r| r.tool.clear())),
+        ("empty compiler", Box::new(|r| r.compiler.clear())),
+        (
+            "targets not JSON",
+            Box::new(|r| r.targets = "nope".to_string()),
+        ),
+        (
+            "targets an object",
+            Box::new(|r| r.targets = "{}".to_string()),
+        ),
+        ("targets empty", Box::new(|r| r.targets = "[]".to_string())),
+        (
+            "dependencies not JSON",
+            Box::new(|r| r.dependencies = "nope".to_string()),
+        ),
+        (
+            "dependencies an object",
+            Box::new(|r| r.dependencies = "{}".to_string()),
+        ),
+        (
+            "unknown state",
+            Box::new(|r| r.state = "decided".to_string()),
+        ),
+        (
+            "negative attempt sequence",
+            Box::new(|r| r.attempt_seq = -1),
+        ),
+        (
+            "an attempt at sequence zero",
+            Box::new(|r| {
+                r.attempt = Some("a1".to_string());
+                r.attempt_seq = 0;
+            }),
+        ),
+        (
+            "a sequence without an attempt",
+            Box::new(|r| {
+                r.attempt = None;
+                r.attempt_seq = 1;
+            }),
+        ),
+        (
+            "settled without a receipt",
+            Box::new(|r| r.state = "settled".to_string()),
+        ),
+        (
+            "a receipt while staging",
+            Box::new(|r| {
+                r.receipt = Some("committed".to_string());
+                r.outcomes = Some("[]".to_string());
+            }),
+        ),
+        (
+            "an unknown receipt state",
+            Box::new(|r| {
+                r.state = "settled".to_string();
+                r.receipt = Some("unknown".to_string());
+                r.outcomes = Some("[]".to_string());
+            }),
+        ),
+        (
+            "outcomes that are not JSON",
+            Box::new(|r| {
+                r.state = "settled".to_string();
+                r.receipt = Some("incomplete".to_string());
+                r.outcomes = Some("nope".to_string());
+            }),
+        ),
+        (
+            "outcomes an object",
+            Box::new(|r| {
+                r.state = "settled".to_string();
+                r.receipt = Some("committed".to_string());
+                r.outcomes = Some("{}".to_string());
+            }),
+        ),
+        (
+            "outcomes without a receipt",
+            Box::new(|r| r.outcomes = Some("[]".to_string())),
+        ),
+        (
+            "a receipt without outcomes",
+            Box::new(|r| {
+                r.state = "settled".to_string();
+                r.receipt = Some("committed".to_string());
+            }),
+        ),
+    ];
+
+    for (index, (context, mutate)) in cases.iter().enumerate() {
+        let mut row = IntentRow {
+            request_id: format!("case-{index}"),
+            ..IntentRow::default()
+        };
+        mutate(&mut row);
+        let error = insert_row(&db.pool, &row)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{context} must be refused"));
+        check_violation(error, context);
+    }
+
+    let duplicate = IntentRow {
+        request_id: valid.request_id.clone(),
+        ..valid.clone()
+    };
+    unique_violation(
+        insert_row(&db.pool, &duplicate)
+            .await
+            .expect_err("one principal's request id is taken"),
+        "the intent primary key",
+    );
+    let other_principal = IntentRow {
+        principal_id: "p2".to_string(),
+        ..valid
+    };
+    assert!(
+        insert_row(&db.pool, &other_principal).await.is_ok(),
+        "two principals use one request id independently"
+    );
+}
+
+#[tokio::test]
+async fn every_claim_check_refuses_a_violating_row() {
+    let temp = TempDir::new().expect("temporary root");
+    let db = tenant(&temp, "claim-checks").await;
+
+    async fn insert_claim(
+        pool: &SqlitePool,
+        collection: &str,
+        entry_id: &str,
+        state: &str,
+        principal: Option<&str>,
+        request: Option<&str>,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO knowledge_claims (\
+                 collection, entry_id, state, principal_id, request_id, created_at, updated_at\
+             ) VALUES (?, ?, ?, ?, ?, 'now', 'now')",
+        )
+        .bind(collection)
+        .bind(entry_id)
+        .bind(state)
+        .bind(principal)
+        .bind(request)
+        .execute(pool)
+        .await
+        .map(|_| ())
+    }
+
+    assert!(
+        insert_claim(&db.pool, "c1", "spec.a", "reserved", Some("p1"), Some("r1"))
+            .await
+            .is_ok(),
+        "a reservation inserts"
+    );
+
+    let cases: [ClaimCase; 6] = [
+        ("empty collection", "", "spec.b", "published", None, None),
+        ("empty entry id", "c1", "", "published", None, None),
+        (
+            "the unclaimed state has no row",
+            "c1",
+            "spec.c",
+            "absent",
+            None,
+            None,
+        ),
+        (
+            "reserved without an owner",
+            "c1",
+            "spec.d",
+            "reserved",
+            None,
+            None,
+        ),
+        (
+            "reserved without a request",
+            "c1",
+            "spec.e",
+            "reserved",
+            Some("p1"),
+            None,
+        ),
+        (
+            "an owner outside a reservation",
+            "c1",
+            "spec.f",
+            "published",
+            Some("p1"),
+            Some("r1"),
+        ),
+    ];
+    for (context, collection, entry_id, state, principal, request) in cases {
+        let error = insert_claim(&db.pool, collection, entry_id, state, principal, request)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{context} must be refused"));
+        check_violation(error, context);
+    }
+
+    unique_violation(
+        insert_claim(&db.pool, "c1", "spec.a", "published", None, None)
+            .await
+            .expect_err("one document id holds one claim"),
+        "the claim primary key",
+    );
+    assert!(
+        insert_claim(&db.pool, "c1", "spec.g", "legacy_occupied", None, None)
+            .await
+            .is_ok(),
+        "an activation seed carries no owner"
+    );
+}
+
+#[tokio::test]
+async fn every_finding_check_refuses_a_violating_row() {
+    let temp = TempDir::new().expect("temporary root");
+    let db = tenant(&temp, "finding-checks").await;
+
+    async fn insert_finding_row(
+        pool: &SqlitePool,
+        request: &str,
+        collection: &str,
+        entry_id: &str,
+        version: i64,
+        commit: &str,
+        moves: &str,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO knowledge_write_findings (\
+                 request_id, document_collection, document_entry_id, document_version, \
+                 document_commit, moves, created_at\
+             ) VALUES (?, ?, ?, ?, ?, ?, 'now')",
+        )
+        .bind(request)
+        .bind(collection)
+        .bind(entry_id)
+        .bind(version)
+        .bind(commit)
+        .bind(moves)
+        .execute(pool)
+        .await
+        .map(|_| ())
+    }
+
+    let commit = "5f1c2d9e07ab34c8d61e0b9a7f3c48e2d5107b6a";
+    let moves = json!([{
+        "collection": "c1",
+        "entry_id": "spec.dep",
+        "declared_version": 2,
+        "observed_version": 3
+    }])
+    .to_string();
+
+    assert!(
+        insert_finding_row(&db.pool, "r1", "c1", "spec.a", 1, commit, &moves)
+            .await
+            .is_ok(),
+        "a finding inserts"
+    );
+
+    let cases: [FindingCase; 7] = [
+        ("empty request", "", "c1", "spec.a", 1, commit, "[]"),
+        ("empty collection", "r2", "", "spec.a", 1, commit, "[]"),
+        ("empty entry id", "r2", "c1", "", 1, commit, "[]"),
+        ("version zero", "r2", "c1", "spec.a", 0, commit, "[]"),
+        (
+            "a commit that is not forty bytes",
+            "r2",
+            "c1",
+            "spec.a",
+            1,
+            &commit[..39],
+            "[]",
+        ),
+        ("moves empty", "r2", "c1", "spec.a", 1, commit, "[]"),
+        ("moves not JSON", "r2", "c1", "spec.a", 1, commit, "nope"),
+    ];
+    for (context, request, collection, entry_id, version, commit, moves) in cases {
+        let error = insert_finding_row(
+            &db.pool, request, collection, entry_id, version, commit, moves,
+        )
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("{context} must be refused"));
+        check_violation(error, context);
+    }
+
+    unique_violation(
+        insert_finding_row(&db.pool, "r1", "c1", "spec.a", 1, commit, &moves)
+            .await
+            .expect_err("one request records one finding per document"),
+        "the finding primary key",
+    );
+}
+
+#[tokio::test]
+async fn two_tenants_hold_disjoint_intents_and_claims() {
+    let temp = TempDir::new().expect("temporary root");
+    let root = temp.path().join("root");
+    let authorities = TenantAuthorities::open(root)
+        .await
+        .expect_ok("authority root");
+
+    let acme = match authorities.for_tenant("acme").await {
+        SpokeResult::Ok(db) => db,
+        SpokeResult::Reject(reject) => panic!("{reject:?}"),
+    };
+    let globex = match authorities.for_tenant("globex").await {
+        SpokeResult::Ok(db) => db,
+        SpokeResult::Reject(reject) => panic!("{reject:?}"),
+    };
+    assert!(
+        !Arc::ptr_eq(&acme, &globex),
+        "one authority handle per tenant"
+    );
+    assert_ne!(
+        acme.repo_path, globex.repo_path,
+        "one repository per tenant"
+    );
+
+    let targets = [IntentTarget {
+        collection: "c1".to_string(),
+        entry_id: "spec.a".to_string(),
+    }];
+    insert_intent(
+        &acme.pool,
+        &NewIntent {
+            principal_id: "p1",
+            request_id: "r1",
+            session_id: "s1",
+            request_digest: DIGEST,
+            tool: "knowledge-port",
+            compiler: "canonical-knowledge/2",
+            targets: &targets,
+            dependencies: &[],
+            lease_expires_at: "2026-11-30T01:00:00Z",
+        },
+    )
+    .await
+    .expect_ok("the intent under acme");
+    reserve_claim(
+        &acme.pool,
+        "p1",
+        "r1",
+        &ClaimTarget {
+            collection: "c1",
+            entry_id: "spec.a",
+        },
+    )
+    .await
+    .expect_ok("the claim under acme");
+
+    match read_intent(&globex.pool, "p1", "r1").await {
+        SpokeResult::Ok(intent) => assert!(intent.is_none(), "globex cannot see acme's intent"),
+        SpokeResult::Reject(reject) => panic!("{reject:?}"),
+    }
+    match read_claim(&globex.pool, "c1", "spec.a").await {
+        SpokeResult::Ok(claim) => assert!(claim.is_none(), "globex cannot see acme's claim"),
+        SpokeResult::Reject(reject) => panic!("{reject:?}"),
+    }
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM write_intents")
+        .fetch_one(&globex.pool)
+        .await
+        .expect("count globex's intents");
+    assert_eq!(rows, 0, "the file is the tenant boundary");
+
+    let opened = authorities.open_all().await.expect_ok("open every tenant");
+    assert_eq!(
+        opened,
+        vec!["acme".to_string(), "globex".to_string()],
+        "both tenant directories are found in path order"
+    );
+}
+
+#[tokio::test]
+async fn opening_one_tenant_twice_yields_one_pool() {
+    let temp = TempDir::new().expect("temporary root");
+    let authorities = TenantAuthorities::open(temp.path().join("root"))
+        .await
+        .expect_ok("authority root");
+
+    let first = authorities.for_tenant("acme").await.expect_ok("first open");
+    let second = authorities
+        .for_tenant("acme")
+        .await
+        .expect_ok("second open");
+    assert!(
+        Arc::ptr_eq(&first, &second),
+        "the second open answers the cached handle"
+    );
+
+    let (left, right) = tokio::join!(
+        authorities.for_tenant("globex"),
+        authorities.for_tenant("globex")
+    );
+    let left = left.expect_ok("concurrent open left");
+    let right = right.expect_ok("concurrent open right");
+    assert!(
+        Arc::ptr_eq(&left, &right),
+        "two concurrent opens build one pool"
+    );
+}
+
+#[tokio::test]
+async fn a_tenant_name_is_one_directory_component() {
+    for accepted in ["acme", "a", "0", "tenant-1_x", &"a".repeat(63)] {
+        assert!(is_tenant_token(accepted), "{accepted:?} is a tenant token");
+    }
+    for refused in [
+        "",
+        ".",
+        "..",
+        "Acme",
+        "-a",
+        "_a",
+        "a/b",
+        "a.b",
+        &"a".repeat(64),
+    ] {
+        assert!(
+            !is_tenant_token(refused),
+            "{refused:?} is not a tenant token"
+        );
+    }
+
+    let temp = TempDir::new().expect("temporary root");
+    let authorities = TenantAuthorities::open(temp.path().join("root"))
+        .await
+        .expect_ok("authority root");
+    match authorities.for_tenant("../escape").await {
+        SpokeResult::Reject(reject) => {
+            assert_eq!(
+                reject.code,
+                SpokeRejectCode::InternalError,
+                "config load refuses an invalid token before a peer carries one"
+            );
+        }
+        SpokeResult::Ok(_) => panic!("a name that leaves the root must be refused"),
+    }
+    assert!(
+        !temp.path().join("root").join("escape").exists(),
+        "no directory outside the tenant root is created"
+    );
+}
+
+#[tokio::test]
+async fn an_intent_round_trips_and_advances_once() {
+    let temp = TempDir::new().expect("temporary root");
+    let db = tenant(&temp, "intent-lifecycle").await;
+
+    let targets = [
+        IntentTarget {
+            collection: "c1".to_string(),
+            entry_id: "spec.a".to_string(),
+        },
+        IntentTarget {
+            collection: "c1".to_string(),
+            entry_id: "spec.b".to_string(),
+        },
+    ];
+    let dependencies = [
+        Dependency {
+            collection: "c2".to_string(),
+            entry_id: "spec.z".to_string(),
+            version: 3,
+        },
+        Dependency {
+            collection: "c1".to_string(),
+            entry_id: "spec.y".to_string(),
+            version: 1,
+        },
+    ];
+    insert_intent(
+        &db.pool,
+        &NewIntent {
+            principal_id: "p1",
+            request_id: "r1",
+            session_id: "s1",
+            request_digest: DIGEST,
+            tool: "knowledge-port",
+            compiler: "canonical-knowledge/2",
+            targets: &targets,
+            dependencies: &dependencies,
+            lease_expires_at: "2026-11-30T01:00:00Z",
+        },
+    )
+    .await
+    .expect_ok("record the intent");
+
+    let intent = read_intent(&db.pool, "p1", "r1")
+        .await
+        .expect_ok("read the intent")
+        .expect("the intent exists");
+    assert_eq!(intent.state, IntentState::Staging);
+    assert_eq!(intent.targets, targets, "targets keep their input order");
+    assert_eq!(
+        intent.dependencies,
+        vec![dependencies[1].clone(), dependencies[0].clone()],
+        "dependencies are stored sorted by (collection, entry_id)"
+    );
+    assert_eq!(intent.attempt, None);
+    assert_eq!(intent.attempt_seq, 0);
+    assert_eq!(intent.receipt, None);
+    assert_eq!(intent.outcomes, None);
+
+    let advanced = advance_intent(&db.pool, "p1", "r1", 0, "attempt-1", "2026-11-30T02:00:00Z")
+        .await
+        .expect_ok("advance the intent");
+    assert_eq!(advanced, Some(1));
+    let advanced = read_intent(&db.pool, "p1", "r1")
+        .await
+        .expect_ok("re-read the intent")
+        .expect("the intent exists");
+    assert_eq!(advanced.attempt.as_deref(), Some("attempt-1"));
+    assert_eq!(advanced.attempt_seq, 1);
+    assert_eq!(advanced.lease_expires_at, "2026-11-30T02:00:00Z");
+
+    let stale = advance_intent(&db.pool, "p1", "r1", 0, "attempt-2", "2026-11-30T03:00:00Z")
+        .await
+        .expect_ok("a stale advance writes nothing");
+    assert_eq!(
+        stale, None,
+        "the guard refuses a sequence the retry did not read"
+    );
+
+    let duplicate = insert_intent(
+        &db.pool,
+        &NewIntent {
+            principal_id: "p1",
+            request_id: "r1",
+            session_id: "s1",
+            request_digest: DIGEST,
+            tool: "knowledge-port",
+            compiler: "canonical-knowledge/2",
+            targets: &targets,
+            dependencies: &[],
+            lease_expires_at: "2026-11-30T01:00:00Z",
+        },
+    )
+    .await;
+    match duplicate {
+        SpokeResult::Reject(reject) => {
+            assert_eq!(reject.code, SpokeRejectCode::IdempotencyConflict);
+            assert_eq!(
+                reject.details.expect("details").get("reason").cloned(),
+                Some(json!("REQUEST_ID_TAKEN"))
+            );
+        }
+        SpokeResult::Ok(()) => panic!("a taken request id must be refused"),
+    }
+}
+
+#[tokio::test]
+async fn a_claim_moves_reserved_to_published_and_releases_only_while_reserved() {
+    let temp = TempDir::new().expect("temporary root");
+    let db = tenant(&temp, "claims").await;
+    let target = ClaimTarget {
+        collection: "c1",
+        entry_id: "spec.a",
+    };
+    let other = ClaimTarget {
+        collection: "c1",
+        entry_id: "spec.b",
+    };
+
+    reserve_claim(&db.pool, "p1", "r1", &target)
+        .await
+        .expect_ok("reserve");
+    reserve_claim(&db.pool, "p1", "r1", &other)
+        .await
+        .expect_ok("reserve the second id");
+    let claim = read_claim(&db.pool, "c1", "spec.a")
+        .await
+        .expect_ok("read")
+        .expect("the claim exists");
+    assert_eq!(claim.state, ClaimState::Reserved);
+    assert_eq!(claim.principal_id.as_deref(), Some("p1"));
+    assert_eq!(claim.request_id.as_deref(), Some("r1"));
+
+    let contention = reserve_claim(&db.pool, "p2", "r2", &target).await;
+    match contention {
+        SpokeResult::Reject(reject) => {
+            assert_eq!(reject.code, SpokeRejectCode::RevisionConflict);
+            assert_eq!(
+                reject.details.expect("details").get("reason").cloned(),
+                Some(json!("CLAIM_TAKEN"))
+            );
+        }
+        SpokeResult::Ok(()) => panic!("two requests cannot reserve one id"),
+    }
+
+    publish_claim(&db.pool, "p1", "r1", &target)
+        .await
+        .expect_ok("publish");
+    let published = read_claim(&db.pool, "c1", "spec.a")
+        .await
+        .expect_ok("read")
+        .expect("the claim exists");
+    assert_eq!(published.state, ClaimState::Published);
+    assert_eq!(
+        published.principal_id, None,
+        "a published claim has no owner"
+    );
+    assert_eq!(published.request_id, None);
+
+    release_claims(&db.pool, "p1", "r1", &[target, other])
+        .await
+        .expect_ok("release");
+    assert!(
+        read_claim(&db.pool, "c1", "spec.b")
+            .await
+            .expect_ok("read the freed id")
+            .is_none(),
+        "a reservation this request owned is deleted"
+    );
+    assert_eq!(
+        read_claim(&db.pool, "c1", "spec.a")
+            .await
+            .expect_ok("read the published id")
+            .expect("the published claim stays")
+            .state,
+        ClaimState::Published,
+        "a claim is never released while a head exists"
+    );
+}
+
+#[tokio::test]
+async fn a_repeated_finding_and_a_second_activation_write_nothing() {
+    let temp = TempDir::new().expect("temporary root");
+    let db = tenant(&temp, "idempotence").await;
+
+    let moves = [DependencyMove {
+        collection: "c1".to_string(),
+        entry_id: "spec.dep".to_string(),
+        declared_version: 2,
+        observed_version: 3,
+    }];
+    let commit = "5f1c2d9e07ab34c8d61e0b9a7f3c48e2d5107b6a";
+    insert_finding(&db.pool, "r1", "c1", "spec.a", 1, commit, &moves)
+        .await
+        .expect_ok("record the finding");
+    insert_finding(&db.pool, "r1", "c1", "spec.a", 1, commit, &moves)
+        .await
+        .expect_ok("a repeated post-check is harmless");
+    let findings = read_findings(&db.pool, "r1")
+        .await
+        .expect_ok("read the findings");
+    assert_eq!(
+        findings.len(),
+        1,
+        "the primary key makes the write idempotent"
+    );
+    assert_eq!(findings[0].document_version, 1);
+    assert_eq!(findings[0].document_commit, commit);
+    let stored: Vec<DependencyMove> =
+        serde_json::from_str(&findings[0].moves).expect("the moves round-trip");
+    assert_eq!(stored, moves.to_vec());
+
+    sqlx::query(
+        "INSERT INTO knowledge_entries (\
+             collection, entry_id, revision, payload, created_at, updated_at\
+         ) VALUES ('c1', 'spec.legacy', 1, '{}', 'now', 'now')",
+    )
+    .execute(&db.pool)
+    .await
+    .expect("an existing spec row");
+    sqlx::query(
+        "INSERT INTO knowledge_entries (\
+             collection, entry_id, revision, payload, created_at, updated_at\
+         ) VALUES ('c1', 'ke_dynamic', 1, '{}', 'now', 'now')",
+    )
+    .execute(&db.pool)
+    .await
+    .expect("an existing dynamic row");
+
+    assert!(
+        !is_activated(&db.pool).await.expect_ok("read the marker"),
+        "a fresh authority is not activated"
+    );
+    assert_eq!(
+        activate(&db.pool).await.expect_ok("activate"),
+        1,
+        "every existing spec. row is seeded"
+    );
+    assert!(is_activated(&db.pool).await.expect_ok("read the marker"));
+    let marker: String = sqlx::query_scalar("SELECT value FROM memory_provider_meta WHERE key = ?")
+        .bind(ACTIVATION_KEY)
+        .fetch_one(&db.pool)
+        .await
+        .expect("the marker row");
+    assert_eq!(marker, ACTIVATION_ACTIVE);
+    assert_eq!(
+        read_claim(&db.pool, "c1", "spec.legacy")
+            .await
+            .expect_ok("read the seeded claim")
+            .expect("the seeded claim")
+            .state,
+        ClaimState::LegacyOccupied
+    );
+    assert!(
+        read_claim(&db.pool, "c1", "ke_dynamic")
+            .await
+            .expect_ok("read the dynamic id")
+            .is_none(),
+        "an unprefixed id stays a dynamic row"
+    );
+
+    assert_eq!(
+        activate(&db.pool).await.expect_ok("a second activation"),
+        0,
+        "a second run seeds nothing"
+    );
+    let claims: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM knowledge_claims")
+        .fetch_one(&db.pool)
+        .await
+        .expect("count the claims");
+    assert_eq!(claims, 1, "no second row is written");
+}
+
+/// `SpokeResult` has no `unwrap` for tests, and a panic message must name the refusal.
+trait ExpectOk<T> {
+    fn expect_ok(self, context: &str) -> T;
+}
+
+impl<T> ExpectOk<T> for SpokeResult<T> {
+    fn expect_ok(self, context: &str) -> T {
+        match self {
+            SpokeResult::Ok(value) => value,
+            SpokeResult::Reject(reject) => panic!("{context}: {reject:?}"),
+        }
+    }
+}

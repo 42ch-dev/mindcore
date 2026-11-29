@@ -23,6 +23,8 @@ mod transfer;
 mod wire;
 mod workflows;
 
+pub mod entry;
+
 pub use reject::is_mind_admission_refusal;
 pub use serve::{ServedMemory, TransferService};
 pub use served_history::MindHistoryPort;

@@ -11,6 +11,9 @@ publish = false
 mindcore-base = { path = "../mindcore-base" }
 mindcore-sqlite = { path = "../mindcore-sqlite" }
 mindcore-spi = { path = "../mindcore-spi" }
+# The write entry holds the tenant's bare-Git store beside its pool: only this layer depends on
+# both halves of the dual-store boundary (write-entry-orchestration.md §7.1).
+mindcore-knowledge = { path = "../mindcore-knowledge" }
 async-trait.workspace = true
 base64 = "0.23"
 spoke-connect = { workspace = true, features = ["remote-adapter"] }

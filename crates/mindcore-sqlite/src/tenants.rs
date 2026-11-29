@@ -1,0 +1,190 @@
+//! One authority database per tenant, opened by name.
+//!
+//! The daemon's `store_path` is the root directory; each tenant's rows and its bare document
+//! repository live under `<root>/tenants/<tenant>/`. The tenant is a directory component, so a
+//! handle that names one tenant cannot reach another's rows or refs: the file is the boundary,
+//! which is why the entry tables carry no tenant column.
+//!
+//! Opening is lazy and cached for the process's life. The tenant set is the configured peer set,
+//! so the cache is bounded by configuration rather than by traffic, and no eviction runs.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
+use sqlx::sqlite::SqlitePoolOptions;
+use sqlx::SqlitePool;
+
+use crate::store::{authority_options, MIGRATOR};
+
+/// The directory under the authority root that holds one directory per tenant.
+const TENANTS: &str = "tenants";
+
+/// Longest tenant token, in bytes.
+const MAX_TENANT: usize = 63;
+
+/// One tenant's authority: its migrated database pool and the path its document repository
+/// lives at.
+///
+/// Reachable only through [`TenantAuthorities::for_tenant`], so a statement that wants a pool
+/// must name a tenant first. That is the static form of "selection precedes every query".
+pub struct TenantDb {
+    pub tenant: String,
+    pub pool: SqlitePool,
+    /// This tenant's bare document repository, beside its authority database.
+    pub repo_path: PathBuf,
+}
+
+/// The tenant authorities under one root, each opened on first use and cached.
+#[derive(Clone)]
+pub struct TenantAuthorities {
+    root: PathBuf,
+    opened: Arc<tokio::sync::Mutex<BTreeMap<String, Arc<TenantDb>>>>,
+}
+
+impl TenantAuthorities {
+    /// Adopt `root` as the authority root and create `<root>/tenants` beneath it.
+    ///
+    /// A root that cannot be created is an environment fault, not a caller's mistake: no wire
+    /// member ever names it.
+    pub async fn open(root: PathBuf) -> SpokeResult<Self> {
+        let tenants = root.join(TENANTS);
+        if let Err(error) = std::fs::create_dir_all(&tenants) {
+            return unopenable(&tenants, &error.to_string());
+        }
+        SpokeResult::Ok(Self {
+            root,
+            opened: Arc::new(tokio::sync::Mutex::new(BTreeMap::new())),
+        })
+    }
+
+    /// The tenant's authority, created and migrated on first use.
+    ///
+    /// A tenant name that is not one directory component is refused before any path is built, so
+    /// no name can select a directory outside `<root>/tenants`. The cache lock is held across the
+    /// open, so two concurrent callers cannot build two pools for one tenant.
+    ///
+    /// An invalid name answers `INTERNAL_ERROR`: config load refuses a peer row's invalid token
+    /// before a peer can carry one, so reaching this guard is a deployment fault, not caller input.
+    pub async fn for_tenant(&self, tenant: &str) -> SpokeResult<Arc<TenantDb>> {
+        if !is_tenant_token(tenant) {
+            return invalid_tenant(tenant);
+        }
+        let mut opened = self.opened.lock().await;
+        if let Some(db) = opened.get(tenant) {
+            return SpokeResult::Ok(Arc::clone(db));
+        }
+        let directory = self.root.join(TENANTS).join(tenant);
+        if let Err(error) = std::fs::create_dir_all(&directory) {
+            return unopenable(&directory, &error.to_string());
+        }
+        let db = match open_tenant(tenant, &directory).await {
+            SpokeResult::Ok(db) => Arc::new(db),
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        opened.insert(tenant.to_string(), Arc::clone(&db));
+        SpokeResult::Ok(db)
+    }
+
+    /// Open every tenant directory under the root and return their names in path order.
+    ///
+    /// This is the startup warm: a peer never pays for a first-use open, and no write can race
+    /// its tenant's activation.
+    pub async fn open_all(&self) -> SpokeResult<Vec<String>> {
+        let tenants = self.root.join(TENANTS);
+        let entries = match std::fs::read_dir(&tenants) {
+            Ok(entries) => entries,
+            Err(error) => return unopenable(&tenants, &error.to_string()),
+        };
+        let mut names = Vec::new();
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => return unopenable(&tenants, &error.to_string()),
+            };
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Ok(name) = entry.file_name().into_string() else {
+                return unopenable(&path, "the directory name is not UTF-8");
+            };
+            if !is_tenant_token(&name) {
+                return unopenable(&path, "the directory name is not a tenant id");
+            }
+            names.push(name);
+        }
+        names.sort();
+        for name in &names {
+            if let SpokeResult::Reject(reject) = self.for_tenant(name).await {
+                return SpokeResult::Reject(reject);
+            }
+        }
+        SpokeResult::Ok(names)
+    }
+}
+
+/// Open and migrate one tenant directory's authority database.
+async fn open_tenant(tenant: &str, directory: &Path) -> SpokeResult<TenantDb> {
+    let path = directory.join("authority.sqlite3");
+    let pool = match SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(authority_options(&path))
+        .await
+    {
+        Ok(pool) => pool,
+        Err(error) => return unopenable(&path, &error.to_string()),
+    };
+    if let Err(error) = MIGRATOR.run(&pool).await {
+        pool.close().await;
+        return unopenable(&path, &error.to_string());
+    }
+    // `crate::entry::activate` is the seed transaction; starting it here rather than at
+    // `for_tenant`'s return keeps this module to the open policy and leaves the call site to the
+    // activation task, which owns the marker's gate.
+    SpokeResult::Ok(TenantDb {
+        tenant: tenant.to_string(),
+        pool,
+        repo_path: directory.join("knowledge.git"),
+    })
+}
+
+/// Whether `tenant` is one directory component: `^[a-z0-9][a-z0-9_-]{0,62}$`.
+///
+/// The token grammar also keeps a name from being `.`, `..` or a path with a separator, so no
+/// tenant can name a directory outside `<root>/tenants`.
+pub fn is_tenant_token(tenant: &str) -> bool {
+    let bytes = tenant.as_bytes();
+    let Some((first, rest)) = bytes.split_first() else {
+        return false;
+    };
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) || tenant.len() > MAX_TENANT {
+        return false;
+    }
+    rest.iter().all(|byte| {
+        byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'_' || *byte == b'-'
+    })
+}
+
+/// The one answer a path the daemon cannot use gives: no wire member selects it.
+fn unopenable<T>(path: &Path, reason: &str) -> SpokeResult<T> {
+    spoke_reject(
+        SpokeRejectCode::InternalError,
+        format!(
+            "the tenant authority {} could not be opened: {reason}",
+            path.display()
+        ),
+        None,
+    )
+}
+
+/// A tenant name outside the token grammar never reaches a path: config load refuses an invalid
+/// token before a peer can carry it, so this guard is the deployment fault the layout relies on.
+fn invalid_tenant<T>(tenant: &str) -> SpokeResult<T> {
+    spoke_reject(
+        SpokeRejectCode::InternalError,
+        format!("{tenant:?} is not a tenant id: `^[a-z0-9][a-z0-9_-]{{0,62}}$`"),
+        None,
+    )
+}
