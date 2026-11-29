@@ -149,7 +149,7 @@ bytes of the BLAKE3 output, hex-encoded.
 | Digest | Input | Job |
 |--------|-------|-----|
 | `Section.span_digest` | the section's span bytes, verbatim | prove a hydration returned the bytes the handle names |
-| `Section.fingerprint` | `normalise(span bytes after the heading line)` | decide drift, so a heading edit, a level change, a position change, a child edit or a blank-line-only change never drifts a section |
+| `Section.fingerprint` | `normalise(span bytes after the heading line, document fence map)` — the body bytes plus the full-document fence map projected onto them; a fingerprint is a function of the **document** bytes, since container context outside the span decides where a fence inside it ends | decide drift, so a heading edit, a level change, a position change, a child edit or a blank-line-only change never drifts a section |
 | `Compilation.digest` | `normalise(whole document bytes)` | the document's stable identity across blank-line-only changes |
 
 `normalise(bytes, fence_map)` is a pure function of the bytes plus the document's fence
@@ -172,7 +172,7 @@ not exist outside the full document.
 
 Inside a fence nothing is normalised, because inside a fence a blank line is content. The
 output remains a pure function of the input bytes: the fence map is itself a deterministic
-function of those bytes under the pinned parser version. (Amended in iteration 018 task 3:
+function of those bytes under the pinned parser version, and every digest input — including a section fingerprint's — is therefore a pure function of the whole document's bytes, never of the section's bytes alone. (Amended in iteration 018 task 3:
 the earlier "reads lines and the fence rule, not parser events" formulation described an
 independent scan that cannot agree with the parser's container-aware boundaries.)
 

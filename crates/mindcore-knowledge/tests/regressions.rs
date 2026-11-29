@@ -466,7 +466,7 @@ fn an_ordered_list_continuation_keeps_its_fenced_blank_lines() {
     // The fingerprint must come from the document's fence map, which knows the
     // five-space fence belongs to the list and holds its blank lines. A
     // fingerprint-only reparse of the slice would see indented code instead,
-    // collapse the two blank lines, and land on a different digest.
+    // collapse the two blank lines to one, and land on a different digest.
     assert_eq!(
         section(&compilation, "c").fingerprint,
         digest::digest(b"     ~~~\n     code\n\n\n     ~~~\n"),
@@ -474,8 +474,8 @@ fn an_ordered_list_continuation_keeps_its_fenced_blank_lines() {
     );
     assert_ne!(
         section(&compilation, "c").fingerprint,
-        digest::digest(b"     ~~~\n     code\n     ~~~\n"),
-        "so the assertion above is not the collapsed-bytes value"
+        digest::digest(b"     ~~~\n     code\n\n     ~~~\n"),
+        "so the assertion above is not the run-collapsed value, which keeps one blank line"
     );
 }
 
