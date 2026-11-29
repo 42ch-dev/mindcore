@@ -12,7 +12,6 @@ members = [
 ]
 default-members = [
     "crates/mindcore-base",
-    "crates/mindcore-knowledge",
     "crates/mindcore-spi",
     "crates/mindcore-sqlite",
     "crates/mindcore-spoke",
