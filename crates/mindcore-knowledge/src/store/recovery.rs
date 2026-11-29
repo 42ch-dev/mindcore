@@ -357,21 +357,20 @@ fn complete_settled(
     record: &SettledRecord,
     batch_commit: gix::hash::ObjectId,
 ) -> Result<(), KnowledgeError> {
-    // The replay order, as the spec fixes it: **sweep, then revoke, then delete the decision**.
+    // The replay order, as the spec fixes it: **sweep → revoke → delete the decision**.
     //
     // The last owner sweeps the attempt's *whole* staging set, not just this record's targets:
     // a credential staged for an operation that never decided belongs to no record and must
     // not outlive the revoke. A non-last owner sweeps only its own targets, because the peer's
     // candidates are still needed.
     //
-    // Two deviations from the literal spec text, both recorded:
-    //  - R12: the last-owner **revoke precedes the decision delete**. The spec's
-    //    `delete → revoke` leaves an interrupt window with no staging ref, no decision ref and a
-    //    live attempt, which recovery's fast path cannot see. Revoking first means an
-    //    interruption leaves either the decision ref (phase 2 replays it) or a revoked marker
-    //    (phase 3 sweeps its staging), and `settled/<op>` keeps the revoke idempotent.
-    //  - The sweep is the *whole attempt's* for the last owner, which is what makes the phase-3
-    //    sweep afterwards a no-op instead of the only sweep.
+    // The revoke precedes the decision delete (R12, now part of the spec): an interruption must
+    // always leave a discoverable artefact. Revoking first means a crash leaves either the
+    // decision ref, which phase 2 replays, or the revoked marker, whose staging phase 3 sweeps —
+    // never a live attempt with no evidence at all.
+    //
+    // Sweeping the *whole* attempt for the last owner is what makes the phase-3 sweep afterwards
+    // a no-op instead of the only sweep.
     let last_owner = other_decisions(repo, &record.attempt, &record.operation_id)?.is_empty();
 
     if last_owner {
@@ -1945,12 +1944,11 @@ mod tests {
 
     /// The replay order leaves recoverable work at every interruption point.
     ///
-    /// The fixture reproduces the state at the pre-delete revocation point: the operation is
+    /// The fixture reproduces the state just before the decision delete: the operation is
     /// settled, the staging set is swept, the marker is revoked, and the decision ref has not
     /// been deleted. That state is invisible to the fast path (no staging ref), so what makes
-    /// it recoverable is exactly the ordering under test — with the spec's order the decision
-    /// ref would have been deleted before the revoke, and the attempt would be left live with
-    /// nothing to find.
+    /// it recoverable is exactly the ordering under test — deleting the decision before the
+    /// revoke would have left the attempt live with nothing to find.
     #[tokio::test]
     async fn a_revoked_attempt_with_a_surviving_decision_is_replayed() {
         let (_dir, store) = store().await;
@@ -2113,10 +2111,10 @@ mod tests {
 
     /// The replay path's last-owner sweep covers the whole attempt before the revoke.
     ///
-    /// Settlement itself keeps the spec's step order (revoke, then sweep), so this is about
-    /// `complete_settled` — the order an operation with an already-settled record is replayed
-    /// in. Phase 3 would sweep a stray credential anyway, which is why only a gate at the
-    /// sweep/revoke boundary can see whether the replay order did it.
+    /// Settlement itself keeps its five-step order (revoke, then sweep); the replay order is
+    /// sweep → revoke → delete, so this is about `complete_settled`. Phase 3 would sweep a stray
+    /// credential anyway, which is why only a gate at the sweep/revoke boundary can see whether
+    /// the replay order did it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_replay_sweeps_every_credential_before_revoking() {
         let (_dir, store) = store().await;
