@@ -222,7 +222,8 @@ pub struct DocumentDiff {
 pub struct Section {
     pub id: String,
     pub heading: String,
-    /// ATX heading level, 1 to 6.
+    /// ATX heading level. The H1 names the document, so every compiled
+    /// section is level 2 to 6.
     pub level: u8,
     /// The heading's `kind` attribute; the grammar fixes the token shape only.
     pub kind: String,

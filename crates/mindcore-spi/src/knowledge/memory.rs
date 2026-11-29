@@ -777,6 +777,9 @@ mod tests {
 
         fn compile(&self, bytes: &[u8]) -> Result<Compilation, KnowledgeError> {
             let text = String::from_utf8_lossy(bytes).into_owned();
+            // (span start, level, absolute end of the heading line, heading text).
+            // The line end is absolute, so an indented heading cannot make the
+            // body slice run past the span.
             let mut headings: Vec<(usize, u8, usize, String)> = Vec::new();
             let mut offset = 0usize;
             for line in text.split_inclusive('\n') {
@@ -784,9 +787,9 @@ mod tests {
                 let hashes = trimmed.len() - trimmed.trim_start_matches('#').len();
                 if hashes > 0 && trimmed[hashes..].starts_with(' ') {
                     headings.push((
-                        offset + (line.len() - trimmed.len()),
+                        offset,
                         u8::try_from(hashes).unwrap_or(6),
-                        line.len(),
+                        offset + line.len(),
                         trimmed[hashes..].trim().to_owned(),
                     ));
                 }
@@ -795,7 +798,7 @@ mod tests {
             let sections = headings
                 .iter()
                 .enumerate()
-                .map(|(index, (start, level, line_len, heading))| {
+                .map(|(index, (start, level, line_end, heading))| {
                     let end = headings
                         .get(index + 1)
                         .map_or(text.len(), |(next, ..)| *next);
@@ -806,7 +809,7 @@ mod tests {
                         kind: "section".to_owned(),
                         span: *start..end,
                         span_digest: digest(&text[*start..end]),
-                        fingerprint: digest(&text[start + line_len..end]),
+                        fingerprint: digest(&text[*line_end..end]),
                     }
                 })
                 .collect();
@@ -1934,5 +1937,22 @@ mod tests {
             binding.ensure_view(&scope(), &doc).await,
             Err(KnowledgeError::NotFound("mind:test/alpha".to_owned()))
         );
+    }
+
+    // The witness derives the body boundary from the untrimmed line offset, so
+    // an indented heading cannot make the fingerprint slice run past the span.
+    #[test]
+    fn an_indented_heading_fingerprints_its_body_without_panicking() {
+        // A heading-only document: the old length arithmetic asked for 9..7.
+        let alone = HeadingsCompiler.compile(b"  ## A\n").expect("compile");
+        assert_eq!(alone.sections[0].span, 0..7);
+        assert_eq!(alone.sections[0].fingerprint, digest(""));
+
+        let compilation = HeadingsCompiler.compile(b"  ## A\n  x\n").expect("compile");
+        assert_eq!(compilation.sections.len(), 1);
+        let section = &compilation.sections[0];
+        assert_eq!(section.span, 0..11);
+        assert_eq!(section.level, 2);
+        assert_eq!(section.fingerprint, digest("  x\n"));
     }
 }

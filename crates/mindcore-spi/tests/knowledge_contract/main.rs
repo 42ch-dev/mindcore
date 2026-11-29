@@ -495,11 +495,14 @@ fn line_compiler_splits_atx_headings_into_half_open_spans() {
         ]
     );
     let (alpha, beta) = (&compilation.sections[0], &compilation.sections[1]);
+    // The span digest covers the span's exact bytes, trailing blank line and all.
     assert_eq!(alpha.span_digest, digest("# Alpha\n\none\n\n"));
-    assert_eq!(alpha.fingerprint, digest("\none\n\n"));
     assert_eq!(beta.span_digest, digest("## Beta\n\ntwo\n"));
+    // The fingerprint covers the body after the heading line. Both bodies below
+    // hold no blank-line run for the product normaliser to drop, so the raw
+    // fixture value is the value a normalising compiler derives too.
     assert_eq!(beta.fingerprint, digest("\ntwo\n"));
-    assert_ne!(alpha.span_digest, alpha.fingerprint);
+    assert_ne!(beta.span_digest, beta.fingerprint);
     assert_eq!(
         compilation.outline,
         vec!["Alpha".to_owned(), "Beta".to_owned()]
@@ -508,4 +511,13 @@ fn line_compiler_splits_atx_headings_into_half_open_spans() {
     let single = LineCompiler.compile(V1).expect("compile");
     assert_eq!(single.sections.len(), 1);
     assert_eq!(single.sections[0].span, 0..V1.len());
+    assert_eq!(single.sections[0].fingerprint, digest("\none\n"));
+
+    // A heading-only edit moves the span bytes but leaves the body, and so the
+    // fingerprint, equal.
+    let retitled = LineCompiler
+        .compile(b"# Alpha\n\none\n\n## Better\n\ntwo\n")
+        .expect("compile");
+    assert_ne!(retitled.sections[1].span_digest, beta.span_digest);
+    assert_eq!(retitled.sections[1].fingerprint, beta.fingerprint);
 }
