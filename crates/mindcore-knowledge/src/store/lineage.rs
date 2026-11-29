@@ -92,8 +92,9 @@ pub async fn write(repo: &Repo, record: &LineageRecord) -> Result<(), KnowledgeE
 /// acquire would block on the first.
 async fn write_fenced(repo: &Repo, record: &LineageRecord) -> Result<(), KnowledgeError> {
     // The point a race test needs: after the decision read, before the record's ref
-    // is created. It is independent of the fence, so removing the fence does not
-    // remove the hook a test synchronises on.
+    // is created. It sits outside the fence, so removing the fence does not remove the
+    // hook a test synchronises on — the hook stays reachable and the failure becomes
+    // the late record. The read below is the one the fence makes conclusive.
     #[cfg(test)]
     if !decided(repo, &record.operation_id)? {
         super::stage::gate::wait(&super::stage::decision_gate_key(&record.operation_id));
