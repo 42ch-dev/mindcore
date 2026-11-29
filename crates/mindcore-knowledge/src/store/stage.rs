@@ -347,8 +347,13 @@ pub(crate) fn fence_file_name(file_key: &str) -> String {
 /// The test gate key for a head compare-and-swap point, scoped by repository so two stores never
 /// share a slot.
 #[cfg(test)]
-pub(crate) fn head_cas_gate_key(repo: &Repo, identity: &str) -> String {
-    format!("head-cas:{}:{identity}", repo.path().display())
+pub(crate) fn head_cas_gate_key(repo: &Repo, document: &DocumentRef, identity: &str) -> String {
+    format!(
+        "head-cas:{}:{}/{}:{identity}",
+        repo.path().display(),
+        document.collection,
+        document.entry_id
+    )
 }
 
 /// The test gate key for a retry refusal, scoped by repository.

@@ -942,8 +942,12 @@ pub(super) async fn heading_scanner_parity_group(
         ),
         // A longer run closes a shorter opener, and a *shorter* run inside does not close it: the
         // heading between them must be swallowed, and the one after the real closer must not.
+        //
+        // The matching closer is **five** backticks against a four-backtick opener, so `run >=
+        // opener` and `run == opener` disagree observably: an `==` comparison would not close the
+        // block, `## Survives` would be swallowed, and the delta would lose it.
         (
-            b"````\n```\n## swallowed\n````\n\n## Survives\n",
+            b"````\n```\n## swallowed\n`````\n\n## Survives\n",
             b"```\n~~~~\n## swallowed\n```\n\n## AlsoSurvives\n",
             vec!["AlsoSurvives"],
             vec!["Survives"],

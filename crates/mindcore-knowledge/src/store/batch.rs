@@ -165,6 +165,7 @@ pub async fn publish_batch(
         #[cfg(test)]
         stage::gate::wait(&stage::head_cas_gate_key(
             repo,
+            &target.candidate.document,
             &target.candidate.document.entry_id,
         ));
         outcomes.push(publish_target(
@@ -1073,6 +1074,7 @@ mod tests {
 
         let handle = crate::store::stage::gate::arm(&crate::store::stage::head_cas_gate_key(
             store.repo(),
+            &entry("release-b"),
             "release-b",
         ));
         let batch = {
@@ -1403,6 +1405,7 @@ mod tests {
 
         let handle = crate::store::stage::gate::arm(&crate::store::stage::head_cas_gate_key(
             store.repo(),
+            &entry("post-decision-parent"),
             "post-decision-parent",
         ));
         let batch = {
@@ -1475,6 +1478,7 @@ mod tests {
 
         let gate = crate::store::stage::gate::arm(&crate::store::stage::head_cas_gate_key(
             store.repo(),
+            &entry("superseded-by-later"),
             "superseded-by-later",
         ));
         let batch = {

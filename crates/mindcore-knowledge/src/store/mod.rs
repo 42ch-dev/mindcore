@@ -399,9 +399,11 @@ impl GitDocumentStore {
     ///
     /// - **A lock on a head ref, when that head still has to move.** The compare-and-swap cannot
     ///   proceed, so the target stays `RefBusy`; the pass leaves the batch decided and returns.
-    ///   **`open` succeeds and the batch stays unsettled**, and `settle_pending` lists it again on the
-    ///   next call. A head that *already points at the candidate* needs no write, so a lock on it
-    ///   changes nothing and the target settles — the lock matters only where a swap is required.
+    ///   **`open` succeeds and the batch stays unsettled.** The operation is retried on the next
+    ///   settlement pass; `settle_pending` **lists it only once it has settled**, so a busy target
+    ///   does not appear in that pass's result — the batch remains decided and is picked up again
+    ///   later. A head that *already points at the candidate* needs no write, so a lock on it changes
+    ///   nothing and the target settles — the lock matters only where a swap is required.
     /// - **A lock on a cleanup ref** — a staging, attempt or decision ref. The pass cannot complete
     ///   steps 3–5 and surfaces a bounded `ProviderFailed`; **`open` fails** until the lock clears.
     ///
