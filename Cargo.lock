@@ -2165,6 +2165,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "mindcore-knowledge"
+version = "0.1.0"
+
+[[package]]
 name = "mindcore-runtime"
 version = "0.1.0"
 dependencies = [
