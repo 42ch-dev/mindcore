@@ -249,7 +249,7 @@ impl Fence {
     fn acquire_in(repo: &Repo, kind: &str, key: &str) -> Result<Self, KnowledgeError> {
         let file_key = format!("{kind}-{key}");
         #[cfg(test)]
-        gate::wait(&fence_gate_key(&file_key));
+        gate::wait(&fence_gate_key(repo, &file_key));
         let directory = repo.path().join("mindcore-locks");
         std::fs::create_dir_all(&directory).map_err(|error| {
             KnowledgeError::ProviderFailed(format!("attempt fence directory: {error}"))
@@ -351,11 +351,15 @@ pub(crate) fn decision_gate_key(operation_id: &str) -> String {
     format!("decision:{operation_id}")
 }
 
-/// The test gate key for one fence file. The operation and attempt namespaces share
-/// one registry, so the key repeats the namespaced file name.
+/// The test gate key for one fence file, scoped by the repository and the phase.
+///
+/// Two tests arming the same attempt id — which is possible, since attempt ids are opaque strings a
+/// fixture can also write — must not share a slot. The repository's own path identifies the store
+/// instance, and `file_key` already names the phase (`attempt-…` / `operation-…`), so the key is
+/// unique to (repository, phase, identity).
 #[cfg(test)]
-pub(crate) fn fence_gate_key(file_key: &str) -> String {
-    format!("fence:{file_key}")
+pub(crate) fn fence_gate_key(repo: &Repo, file_key: &str) -> String {
+    format!("fence:{}:{file_key}", repo.path().display())
 }
 
 /// The fence one operation id's *decision* is serialized under.
@@ -506,7 +510,7 @@ pub async fn stage(
     // different OID a second later. Look for a candidate this attempt already staged from exactly
     // this content before composing another; the attempt's staging set is small and its refs are
     // already the store's own record of what it has staged.
-    if let Some(existing) = find_repeat(repo, &request)? {
+    if let Some(existing) = find_repeat(repo, &request, parent)? {
         return Ok(existing);
     }
 
@@ -514,7 +518,7 @@ pub async fn stage(
     // different OID a second later. Look for a candidate this attempt already staged from exactly
     // this content before composing another; the attempt's staging set is small, and its refs are
     // already the store's own record of what it has staged.
-    if let Some(existing) = find_repeat(repo, &request)? {
+    if let Some(existing) = find_repeat(repo, &request, parent)? {
         return Ok(existing);
     }
 
@@ -560,6 +564,7 @@ pub async fn stage(
 fn find_repeat(
     repo: &Repo,
     request: &StageRequest<'_>,
+    parent: Option<gix::hash::ObjectId>,
 ) -> Result<Option<StagedCandidate>, KnowledgeError> {
     let local = repo.local();
     for (_, commit) in repo.list_refs(&staging_prefix(&request.attempt.0)?)? {
@@ -575,14 +580,14 @@ fn find_repeat(
         if trailers.version != expected_version {
             continue;
         }
-        // The parent must match what this request expects: a root for `None`, the current head
-        // for `Some(n)`. `stage` already fenced the head against `expected_base`, so the head it
-        // would use is the one this check sees.
-        let expected_parent = match request.expected_base {
-            None => None,
-            Some(_) => repo.read_ref(&refs::document_head(request.document)?)?,
-        };
-        if objects::first_parent(&local, commit)? != expected_parent {
+        // The parent is the one `stage` already observed and fenced against `expected_base`; the
+        // head is not re-read here, so the comparison cannot see a second snapshot.
+        if objects::first_parent(&local, commit)? != parent {
+            continue;
+        }
+        // The path is part of the candidate's identity: the tree spells it, so two requests that
+        // differ only in path are different candidates.
+        if objects::tree_path(&local, commit)?.as_deref() != Some(request.path) {
             continue;
         }
         if objects::read_document(&local, commit)? != request.bytes {
@@ -1197,7 +1202,10 @@ mod tests {
         let attempt = first.begin_attempt().await.expect("attempt");
         let document = entry("raced");
 
-        let handle = gate::arm(&fence_gate_key(&format!("attempt-{}", attempt.0)));
+        let handle = gate::arm(&fence_gate_key(
+            first.repo(),
+            &format!("attempt-{}", attempt.0),
+        ));
         let racing = {
             let first = std::sync::Arc::clone(&first);
             let attempt = attempt.clone();

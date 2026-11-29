@@ -132,17 +132,99 @@ impl SettledRecord {
 /// Returns the operations this pass settled, in the order it processed them. A batch
 /// whose roll-forward stays busy is left decided for the next pass.
 pub fn settle_pending(repo: &Repo) -> Result<Vec<String>, KnowledgeError> {
+    // Every pending decision is listed and decoded **once** for the whole pass, so a backlog of `B`
+    // independent decisions costs `B` decodes, not `B(B-1)/2` — the ownership question is then
+    // answered from this snapshot instead of by re-reading the namespace per settlement (QC3-02).
+    // The snapshot is taken before any settlement; a decision created while the pass runs is simply
+    // not in it, and its own settlement happens on the next pass.
+    let pending = PendingDecisions::read(repo)?;
     let mut settled = Vec::new();
-    for (name, batch_commit) in repo.list_refs(&format!("{}/batch/", refs::ROOT))? {
-        let Some(operation_id) = name.rsplit('/').next().map(refs::dec) else {
-            continue;
-        };
-        let operation_id = String::from_utf8_lossy(&operation_id).into_owned();
-        if settle(repo, &operation_id, batch_commit)?.is_some() {
-            settled.push(operation_id);
+    for (operation_id, batch_commit) in pending.entries() {
+        if settle_with(repo, &pending, operation_id, *batch_commit)?.is_some() {
+            settled.push(operation_id.clone());
         }
     }
     Ok(settled)
+}
+
+/// Every pending decision, listed and decoded once per settlement pass.
+///
+/// `operation id → (batch commit, record)`, in ascending ref order.
+pub(crate) struct PendingDecisions {
+    entries: Vec<(String, gix::hash::ObjectId, BatchRecord)>,
+}
+
+impl PendingDecisions {
+    fn read(repo: &Repo) -> Result<Self, KnowledgeError> {
+        let mut entries = Vec::new();
+        for (name, commit) in repo.list_refs(&format!("{}/batch/", refs::ROOT))? {
+            let Some(candidate) = name.rsplit('/').next().map(refs::dec) else {
+                continue;
+            };
+            let operation_id = String::from_utf8_lossy(&candidate).into_owned();
+            let record = batch::read_record(repo, commit).map_err(|error| {
+                KnowledgeError::ProviderFailed(format!("batch record {name}: {error}"))
+            })?;
+            entries.push((operation_id, commit, record));
+        }
+        Ok(Self { entries })
+    }
+
+    fn entries(&self) -> impl Iterator<Item = (&String, &gix::hash::ObjectId)> {
+        self.entries
+            .iter()
+            .map(|(operation, commit, _)| (operation, commit))
+    }
+
+    /// The operations on `attempt` other than `operation_id` that are **still pending**.
+    ///
+    /// The snapshot was taken at the start of the pass; a peer may have settled since. One ref read
+    /// per candidate is cheap next to a decode, and it is what keeps the answer authoritative
+    /// without re-decoding the namespace.
+    fn peers_of(&self, repo: &Repo, attempt: &str, operation_id: &str) -> Vec<&str> {
+        self.entries
+            .iter()
+            .filter(|(operation, commit, record)| {
+                operation != operation_id
+                    && record.attempt == attempt
+                    && repo
+                        .read_ref(&refs::batch(operation).expect("ref"))
+                        .ok()
+                        .flatten()
+                        .is_some_and(|current| current == *commit)
+            })
+            .map(|(operation, _, _)| operation.as_str())
+            .collect()
+    }
+
+    /// The operations on `attempt` other than `operation_id`, each with the candidate commits it
+    /// names. Every recorded id must parse: an uninterpretable record is a fault at the ownership
+    /// boundary, never "names nothing" (QC1-04).
+    fn peers_with_commits(
+        &self,
+        attempt: &str,
+        operation_id: &str,
+    ) -> Result<Vec<(&str, Vec<gix::hash::ObjectId>)>, KnowledgeError> {
+        let mut peers = Vec::new();
+        for (operation, _, record) in &self.entries {
+            if operation == operation_id || record.attempt != attempt {
+                continue;
+            }
+            let mut commits = Vec::with_capacity(record.targets.len());
+            for target in &record.targets {
+                let commit =
+                    gix::hash::ObjectId::from_hex(target.commit.as_bytes()).map_err(|_| {
+                        KnowledgeError::ProviderFailed(format!(
+                            "batch record for {operation} names a malformed candidate id: {}",
+                            target.commit
+                        ))
+                    })?;
+                commits.push(commit);
+            }
+            peers.push((operation.as_str(), commits));
+        }
+        Ok(peers)
+    }
 }
 
 /// `settled_outcome`: the retained settlement record for `operation_id`, if any.
@@ -175,8 +257,23 @@ pub fn settled_outcome(
 ///   back. What the abort guarantees is that **no settled record and no revocation were written
 ///   and no credential was swept**, so the pass is retryable and the batch stays decided for
 ///   the next one.
+///
+/// Test-only: the provider reaches settlement through `settle_pending` and `recover`, so this
+/// one-operation entry exists for the tests that drive it directly.
+#[cfg(test)]
 pub fn settle(
     repo: &Repo,
+    operation_id: &str,
+    batch_commit: gix::hash::ObjectId,
+) -> Result<Option<SettledRecord>, KnowledgeError> {
+    let pending = PendingDecisions::read(repo)?;
+    settle_with(repo, &pending, operation_id, batch_commit)
+}
+
+/// [`settle`] against a caller's snapshot of the pending decisions.
+fn settle_with(
+    repo: &Repo,
+    pending: &PendingDecisions,
     operation_id: &str,
     batch_commit: gix::hash::ObjectId,
 ) -> Result<Option<SettledRecord>, KnowledgeError> {
@@ -184,7 +281,7 @@ pub fn settle(
     // and write nothing.
     if let Some(record) = settled_outcome(repo, operation_id)? {
         let _fence = stage::Fence::acquire(repo, &record.attempt)?;
-        complete_settled(repo, &record, batch_commit)?;
+        complete_settled(repo, pending, &record, batch_commit)?;
         return Ok(Some(record));
     }
 
@@ -206,7 +303,7 @@ pub fn settle(
         Err(KnowledgeError::NotFound(_)) => match settled_outcome(repo, operation_id)? {
             Some(record) => {
                 let _fence = stage::Fence::acquire(repo, &record.attempt)?;
-                complete_settled(repo, &record, batch_commit)?;
+                complete_settled(repo, pending, &record, batch_commit)?;
                 return Ok(Some(record));
             }
             // No decision and no settled record: this operation was never decided under
@@ -232,7 +329,7 @@ pub fn settle(
     // terminal, and `complete_settled` finishes any leftover cleanup), or the decision ref
     // may have gone with nothing settled, which means this pass has nothing to do.
     if let Some(record) = settled_outcome(repo, operation_id)? {
-        complete_settled(repo, &record, batch_commit)?;
+        complete_settled(repo, pending, &record, batch_commit)?;
         return Ok(Some(record));
     }
     let record = match repo.read_ref(&refs::batch(operation_id)?)? {
@@ -305,7 +402,7 @@ pub fn settle(
     stage::gate::wait(&format!("settle-after-outcome:{}", record.operation_id));
 
     // Steps 3–5.
-    revoke_then_clean(repo, &record, batch_commit)?;
+    revoke_then_clean(repo, pending, &record, batch_commit)?;
     Ok(Some(record))
 }
 
@@ -316,6 +413,7 @@ pub fn settle(
 /// credential in between the revoke and the sweep.
 fn revoke_then_clean(
     repo: &Repo,
+    pending: &PendingDecisions,
     record: &SettledRecord,
     batch_commit: gix::hash::ObjectId,
 ) -> Result<(), KnowledgeError> {
@@ -331,8 +429,8 @@ fn revoke_then_clean(
     // With no sibling, the whole attempt is this settlement's, and the caller holds the
     // attempt fence — so sweeping everything is safe, and necessary: a credential staged
     // by this attempt for an operation that never decided must not survive the revoke.
-    let pending = attempt_pending(repo, &record.attempt, &record.operation_id)?;
-    let siblings = pending.operations;
+    let siblings: Vec<&str> = pending.peers_of(repo, &record.attempt, &record.operation_id);
+    let shared = pending.peers_with_commits(&record.attempt, &record.operation_id)?;
 
     // Step 3: the marker, live → revoked.
     if siblings.is_empty() {
@@ -352,7 +450,11 @@ fn revoke_then_clean(
     if siblings.is_empty() {
         stage::sweep_staging(repo, &record.attempt)?;
     } else {
-        sweep_targets(repo, record, &pending.shared)?;
+        let shared: std::collections::BTreeSet<gix::hash::ObjectId> = shared
+            .into_iter()
+            .flat_map(|(_, commits)| commits)
+            .collect();
+        sweep_targets(repo, record, &shared)?;
     }
 
     // Step 5: the decision ref, compared against the record it was created with. An
@@ -378,6 +480,7 @@ fn revoke_then_clean(
 /// already durable and the credentials must not outlive it.
 fn complete_settled(
     repo: &Repo,
+    pending: &PendingDecisions,
     record: &SettledRecord,
     batch_commit: gix::hash::ObjectId,
 ) -> Result<(), KnowledgeError> {
@@ -395,13 +498,19 @@ fn complete_settled(
     //
     // Sweeping the *whole* attempt for the last owner is what makes the phase-3 sweep afterwards
     // a no-op instead of the only sweep.
-    let pending = attempt_pending(repo, &record.attempt, &record.operation_id)?;
-    let last_owner = pending.operations.is_empty();
+    let last_owner = pending
+        .peers_of(repo, &record.attempt, &record.operation_id)
+        .is_empty();
 
     if last_owner {
         stage::sweep_staging(repo, &record.attempt)?;
     } else {
-        sweep_targets(repo, record, &pending.shared)?;
+        let shared: std::collections::BTreeSet<gix::hash::ObjectId> = pending
+            .peers_with_commits(&record.attempt, &record.operation_id)?
+            .into_iter()
+            .flat_map(|(_, commits)| commits)
+            .collect();
+        sweep_targets(repo, record, &shared)?;
     }
 
     // A test can interrupt the pass here — after the sweep, before the last-owner revoke —
@@ -465,6 +574,10 @@ fn sweep_targets(
 }
 
 /// What an attempt's other pending decisions are, from one scan of the pending namespace.
+///
+/// Superseded by `PendingDecisions` for settlement, but kept because the ownership scan is a
+/// question worth asking on its own — and it is what the malformed-id regression exercises.
+#[cfg(test)]
 pub(crate) struct AttemptPending {
     /// The operations other than the one being settled that this attempt has decided.
     pub(crate) operations: Vec<String>,
@@ -488,6 +601,7 @@ pub(crate) struct AttemptPending {
 ///
 /// The caller holds the attempt fence, and a concurrent sibling decision still retains its
 /// credentials because the scan reads the live refs, not a pre-fence snapshot.
+#[cfg(test)]
 fn attempt_pending(
     repo: &Repo,
     attempt: &str,
@@ -562,6 +676,9 @@ pub fn recover(repo: &Repo) -> Result<(), KnowledgeError> {
         return Ok(());
     }
 
+    // One decode per pending decision for the whole replay.
+    let pending = PendingDecisions::read(repo)?;
+
     // 1. Settled operations that still have a decision ref complete their own settlement and are
     //    never re-decided. R12 guarantees every interrupted settled operation keeps that ref, so
     //    the pending decision list is the complete set of candidates — the retained settled
@@ -576,7 +693,7 @@ pub fn recover(repo: &Repo) -> Result<(), KnowledgeError> {
             continue;
         };
         let _fence = stage::Fence::acquire(repo, &record.attempt)?;
-        complete_settled(repo, &record, *batch_commit)?;
+        complete_settled(repo, &pending, &record, *batch_commit)?;
     }
 
     // 2. Decided, unsettled operations roll forward.
@@ -2115,10 +2232,16 @@ mod tests {
             super::settle(store.repo(), "op-orphaned", batch_commit),
             Err(mindcore_spi::knowledge::KnowledgeError::ProviderFailed(_))
         ));
-        // A genuinely undecided id still answers `Ok(None)` — the distinction the branch exists for.
-        assert_eq!(
-            super::settle(store.repo(), "op-never-decided", batch_commit),
-            Ok(None)
+        // A genuinely undecided id answers `Ok(None)` — the distinction the branch exists for. The
+        // pass first reads the pending namespace, so this must be asked before the corrupt record is
+        // introduced; here the corrupt record is still present, and settlement correctly refuses the
+        // whole pass rather than proceeding with a namespace it cannot interpret.
+        assert!(
+            matches!(
+                super::settle(store.repo(), "op-never-decided", batch_commit),
+                Err(mindcore_spi::knowledge::KnowledgeError::ProviderFailed(_))
+            ),
+            "a pass over an uninterpretable namespace refuses rather than skipping the record"
         );
     }
 
@@ -2357,10 +2480,10 @@ mod tests {
             .expect("read")
             .is_some());
 
-        let gate = crate::store::stage::gate::arm(&crate::store::stage::fence_gate_key(&format!(
-            "attempt-{}",
-            attempt.0
-        )));
+        let gate = crate::store::stage::gate::arm(&crate::store::stage::fence_gate_key(
+            store.repo(),
+            &format!("attempt-{}", attempt.0),
+        ));
         let first = {
             let store = std::sync::Arc::clone(&store);
             std::thread::spawn(move || super::recover(store.repo()))

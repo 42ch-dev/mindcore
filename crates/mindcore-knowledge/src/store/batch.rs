@@ -282,12 +282,16 @@ fn verify_candidate(
             version
         )));
     }
-    // A2: the recorded parent must be the commit's *actual* parent. Without this, a decision record
-    // naming a different history under the same OID would pass every other check.
-    let actual = objects::first_parent(&repo.local(), commit)?;
-    if actual != expected_parent {
+    // A2: a knowledge document commit carries **exactly** the recorded parent — no parent for a
+    // root, one parent otherwise. A merge commit is not a document version, and a record naming a
+    // different history under the same OID must not pass, so the whole parent list is compared,
+    // not just its first entry.
+    let actual = objects::parents(&repo.local(), commit)?;
+    let recorded: Vec<gix::hash::ObjectId> = expected_parent.into_iter().collect();
+    if actual != recorded {
         return Err(KnowledgeError::ProviderFailed(format!(
-            "candidate {commit} for {}@{} has parent {actual:?}, not the recorded {expected_parent:?}",
+            "candidate {commit} for {}@{} has parents {actual:?}, not the recorded {recorded:?} \
+             (a knowledge document has exactly its recorded parent)",
             stage::label(document),
             version
         )));
@@ -466,11 +470,24 @@ pub fn claimed_by_pending(
         if record.attempt != attempt {
             continue;
         }
-        if record
+        // Every recorded candidate id must parse. An unparseable one is a malformed record, and
+        // reading it as "does not name this commit" would let the caller delete a credential the
+        // record owns — the same fail-closed rule the settlement scan follows (QC1-04).
+        let names_this = record
             .targets
             .iter()
-            .any(|target| target.commit.eq_ignore_ascii_case(&commit.to_string()))
-        {
+            .map(|target| {
+                gix::hash::ObjectId::from_hex(target.commit.as_bytes()).map_err(|_| {
+                    KnowledgeError::ProviderFailed(format!(
+                        "batch record for {} names a malformed candidate id: {}",
+                        record.operation_id, target.commit
+                    ))
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .any(|recorded| recorded == commit);
+        if names_this {
             return Ok(Some(record.operation_id));
         }
     }
@@ -1553,5 +1570,68 @@ mod tests {
         // And with the true parent it passes.
         super::verify_candidate(store.repo(), &document, second_commit, 2, Some(root_commit))
             .expect("the true parent binds");
+    }
+
+    /// QC2-01 strict parent equality: a merge commit is not a knowledge document.
+    ///
+    /// A candidate whose commit carries two parents cannot be a document version even when its first
+    /// parent is the recorded one, so the check compares the whole parent list.
+    #[tokio::test]
+    async fn a_candidate_with_extra_parents_is_refused() {
+        let (_dir, store) = store().await;
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let document = entry("merge-candidate");
+        let root = stage_one(&store, &attempt, &document, None, b"# A\n").await;
+        store.publish(&attempt, &root).await.expect("v1");
+        let root_commit: gix::hash::ObjectId = root.commit.0.parse().expect("object id");
+
+        // A commit with the right address, version and first parent, but two parents.
+        let tree = objects::single_entry_tree(
+            &store.repo().local(),
+            "a.md",
+            store
+                .repo()
+                .local()
+                .write_blob(b"# B\n")
+                .expect("blob")
+                .detach(),
+        )
+        .expect("tree");
+        let signature = gix::actor::SignatureRef {
+            name: "fixture".into(),
+            email: "fixture@invalid".into(),
+            time: "0 +0000",
+        };
+        let message = format!(
+            "mindcore document v2\n\nDocument-Version: 2\nDocument-State: live\n\
+             Document-Address: {}/{}\n",
+            crate::store::refs::enc("collection", document.collection.as_bytes()).expect("enc"),
+            crate::store::refs::enc("entry id", document.entry_id.as_bytes()).expect("enc")
+        );
+        let merged = store
+            .repo()
+            .local()
+            .new_commit_as(
+                signature,
+                signature,
+                message,
+                tree,
+                vec![
+                    root_commit,
+                    gix::hash::ObjectId::null(gix::hash::Kind::Sha1),
+                ],
+            )
+            .expect("merge commit")
+            .id()
+            .detach();
+
+        assert!(
+            matches!(
+                super::verify_candidate(store.repo(), &document, merged, 2, Some(root_commit)),
+                Err(mindcore_spi::knowledge::KnowledgeError::ProviderFailed(ref message))
+                    if message.contains("parents")
+            ),
+            "a two-parent candidate is not a document version"
+        );
     }
 }

@@ -384,6 +384,7 @@ mod tests {
         let commit: gix::hash::ObjectId = candidate.commit.0.parse().expect("object id");
 
         let handle = crate::store::stage::gate::arm(&crate::store::stage::fence_gate_key(
+            first.repo(),
             &format!("attempt-{}", attempt.0),
         ));
         let racing = {

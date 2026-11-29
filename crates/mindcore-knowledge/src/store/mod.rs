@@ -16,10 +16,10 @@
 //! refs/mindcore/settled/<enc operation id>                  retained settlement record
 //! ```
 //!
-//! [`refs`] holds the encoding and the constructors, [`objects`] the blob, tree
-//! and commit reads and writes, [`stage`] the attempt and staging lifecycle,
-//! [`publish`] the single-document compare-and-swap, [`lineage`] the retained
-//! record, and [`history`] the version-chain reads. The `DocumentStore`
+//! `refs` holds the encoding and the constructors, `objects` the blob, tree
+//! and commit reads and writes, `stage` the attempt and staging lifecycle,
+//! `publish` the single-document compare-and-swap, `lineage` the retained
+//! record, and `history` the version-chain reads. The `DocumentStore`
 //! implementation lives at the bottom of this file, so one place answers what the
 //! provider implements.
 //!
@@ -369,9 +369,9 @@ fn provider_failed(error: gix::Error) -> KnowledgeError {
 
 /// `GitDocumentStore`: the bare-Git provider behind the frozen `DocumentStore`.
 ///
-/// The trait impl is a table of delegations to the sibling modules — [`history`]
-/// for the reads, [`stage`] for the attempt and staging lifecycle, [`publish`] for
-/// the single-document compare-and-swap, [`lineage`] for the retained record.
+/// The trait impl is a table of delegations to the sibling modules — `history`
+/// for the reads, `stage` for the attempt and staging lifecycle, `publish` for
+/// the single-document compare-and-swap, `lineage` for the retained record.
 /// Adding the provider here rather than in a sixth file keeps one place that
 /// answers "what does this store implement".
 ///
@@ -392,21 +392,22 @@ impl GitDocumentStore {
     /// released attempt's staging set is swept. It is idempotent, and costs two listings when
     /// nothing is pending.
     ///
-    /// **Recovery is best-effort, and success here does not mean the store is fully settled.** Two
-    /// outcomes are outside its reach and are reported as follows:
+    /// **Recovery is best-effort, and success here does not mean the store is fully settled.** What
+    /// happens depends on **where** a lock is held, not on whether its holder is alive — a lock left
+    /// by a killed process behaves exactly like one held by a live writer, because the store cannot
+    /// tell them apart without risking corruption:
     ///
-    /// - A head whose Git ref lock is still held by another process keeps that target `RefBusy`.
-    ///   The pass leaves the batch decided and returns; **`open` succeeds and the batch stays
-    ///   unsettled**, which `settle_pending` will list again on the next open or call. A later
-    ///   independent writer is what eventually clears the contention.
-    /// - A killed process that died inside a Git ref edit leaves a `.lock` behind. Every attempt to
-    ///   take that ref then reports contention, and the store cannot distinguish that from a live
-    ///   holder without risking corruption, so the failure surfaces as a bounded `ProviderFailed`
-    ///   and **needs operator attention** — the lock is the operator's decision, as it is for
-    ///   `git` itself.
+    /// - **A lock on a head ref.** That target's compare-and-swap cannot proceed, so it stays
+    ///   `RefBusy`; the pass leaves the batch decided and returns. **`open` succeeds and the batch
+    ///   stays unsettled**, and `settle_pending` lists it again on the next call.
+    /// - **A lock on a cleanup ref** — a staging, attempt or decision ref. The pass cannot complete
+    ///   steps 3–5 and surfaces a bounded `ProviderFailed`; **`open` fails** until the lock clears.
     ///
-    /// The attempt fence has no such limit: it is an OS file lock, released by the kernel on
-    /// process exit.
+    /// Both are the same for a dead holder and a live one, so neither is a transient to retry
+    /// blindly: clearing a lock whose owner may still be alive is the corruption `git` itself
+    /// refuses to risk, and a lock that outlives every wait is an **operator's** decision. The
+    /// attempt fence has no such limit — it is an OS file lock, released by the kernel on process
+    /// exit — so it never strands.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, KnowledgeError> {
         let store = Self::open_raw(path)?;
         recovery::recover(store.repo())?;

@@ -220,8 +220,8 @@ fn write_tree_node(
 /// A process-global tally of the object reads the store performs, so a cost claim can be
 /// asserted rather than argued.
 ///
-/// The counters sit on the only three functions that reach an object: [`read_document`] (blob
-/// bytes and the trees above them), [`read_trailers`] (one commit), and [`first_parent`] (one
+/// The counters sit on the only three functions that reach an object: `read_document` (blob
+/// bytes and the trees above them), `read_trailers` (one commit), and `first_parent` (one
 /// commit's parent link). Reset, run an operation, read the tally.
 ///
 /// Compiled in every build — an integration test links this crate as an ordinary dependency, so
@@ -381,6 +381,76 @@ pub fn read_record_bytes(
         )),
         other => other,
     })
+}
+
+/// The path a document commit's tree spells, `/`-joined leaf-last, or `None` for a tombstone's
+/// empty tree.
+///
+/// A tree this store writes is a single-segment chain, so the spelling is the only thing to report;
+/// any other shape is a provider failure rather than an address.
+pub fn tree_path(
+    repo: &gix::Repository,
+    commit: ObjectId,
+) -> Result<Option<String>, KnowledgeError> {
+    let mut tree = commit_object(repo, commit)?
+        .tree()
+        .map_err(provider_failed)?;
+    let mut segments = Vec::new();
+    loop {
+        let only = {
+            let mut entries = tree.iter();
+            let first = entries.next().transpose().map_err(provider_failed)?;
+            if entries.next().is_some() {
+                return Err(KnowledgeError::ProviderFailed(format!(
+                    "document commit {commit} holds more than one path"
+                )));
+            }
+            first.map(|entry| {
+                (
+                    entry.kind(),
+                    entry.oid().to_owned(),
+                    entry.filename().to_owned(),
+                )
+            })
+        };
+        let Some((kind, oid, name)) = only else {
+            return if segments.is_empty() {
+                Ok(None)
+            } else {
+                Err(KnowledgeError::ProviderFailed(format!(
+                    "document commit {commit} has a directory without a leaf"
+                )))
+            };
+        };
+        let name = name.to_string();
+        match kind {
+            EntryKind::Tree => {
+                segments.push(name);
+                tree = repo.find_tree(oid).map_err(provider_failed)?;
+            }
+            EntryKind::Blob => {
+                // The walk descends from the root, so the names arrive root-first already; joining
+                // in that order spells the request's path.
+                segments.push(name);
+                return Ok(Some(segments.join("/")));
+            }
+            _ => {
+                return Err(KnowledgeError::ProviderFailed(format!(
+                    "document commit {commit} holds a non-file entry"
+                )))
+            }
+        }
+    }
+}
+
+/// A commit's full parent list.
+///
+/// A document commit carries exactly its recorded parent, so the caller compares the whole list:
+/// a merge commit is not a document version and must not be mistaken for one whose first parent
+/// matches.
+pub fn parents(repo: &gix::Repository, commit: ObjectId) -> Result<Vec<ObjectId>, KnowledgeError> {
+    let object = commit_object(repo, commit)?;
+    Ok(object.parent_ids().map(|id| id.detach()).collect())
 }
 
 /// One version's trailers and its first parent, decoded from a single commit read.

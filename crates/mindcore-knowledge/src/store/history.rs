@@ -125,11 +125,21 @@ pub fn range_at(
         return Err(KnowledgeError::NotFound(label(to)));
     };
     let local = repo.local();
+    // Read the head's own version first: an upper endpoint above the chain is `NotFound` without
+    // walking to the root, which is the case the reviewer named (QC3-05).
+    let (head_trailers, head_parent) = objects::version_and_parent(&local, head)?;
+    if to.version > head_trailers.version {
+        return Err(KnowledgeError::NotFound(label(to)));
+    }
     let mut collected = Vec::new();
     let mut saw_to = false;
     let mut cursor = Some(head);
+    let mut first = Some((head_trailers, head_parent));
     while let Some(commit) = cursor {
-        let (trailers, parent) = objects::version_and_parent(&local, commit)?;
+        let (trailers, parent) = match first.take() {
+            Some(pair) => pair,
+            None => objects::version_and_parent(&local, commit)?,
+        };
         let observed = trailers.version;
         if observed == to.version {
             // `to` itself must exist; `to` above the head never reaches here.
@@ -226,12 +236,32 @@ pub async fn diff(
     let head = repo
         .read_ref(&refs::document_head(&from.document)?)?
         .ok_or_else(|| KnowledgeError::NotFound(label(from)))?;
-    let from_record = version_from(repo, head, from.version)?;
-    let to_record = if from.version == to.version {
-        from_record.clone()
-    } else {
-        version_from(repo, head, to.version)?
+    // One walk from the head to the *older* endpoint, collecting every commit it passes — the newer
+    // endpoint is on that same path, so the shared prefix is read once rather than twice (QC3-05).
+    let older = if from.version <= to.version { from } else { to };
+    let mut prefix = Vec::new();
+    let local = repo.local();
+    let mut cursor = Some(head);
+    while let Some(commit) = cursor {
+        let (trailers, parent) = objects::version_and_parent(&local, commit)?;
+        let observed = trailers.version;
+        prefix.push(Version { commit, trailers });
+        // Stop at the *older* endpoint: both endpoints are on this path, so walking past it would
+        // read commits neither endpoint needs.
+        if observed <= older.version {
+            break;
+        }
+        cursor = parent;
+    }
+    let find = |version: u64| {
+        prefix
+            .iter()
+            .find(|entry| entry.trailers.version == version)
+            .cloned()
+            .ok_or_else(|| KnowledgeError::NotFound(format!("version {version}")))
     };
+    let from_record = find(from.version)?;
+    let to_record = find(to.version)?;
     let local = repo.local();
     let from_bytes = objects::read_document(&local, from_record.commit)?;
     let to_bytes = objects::read_document(&local, to_record.commit)?;
