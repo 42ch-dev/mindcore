@@ -154,4 +154,74 @@ async fn heads_costs_one_commit_read_per_head_and_nothing_else() {
             "head() reads one commit whatever the chain length"
         );
     }
+
+    // QC3-05: a bounded read touches only the commits between the head and the requested version.
+    // Eight versions of one document, then reads of the newest ones: the work must be local, not
+    // linear in the document's whole history.
+    {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = GitDocumentStore::init(dir.path()).expect("bare repository");
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let document = entry("deep");
+        for version in 1..=8u64 {
+            let body = format!("# Deep\n\nv{version}\n");
+            let candidate = store
+                .stage(StageRequest {
+                    document: &document,
+                    path: "docs/deep.md",
+                    bytes: body.as_bytes(),
+                    expected_base: (version > 1).then_some(version - 1),
+                    attempt: &attempt,
+                })
+                .await
+                .expect("stage");
+            store.publish(&attempt, &candidate).await.expect("publish");
+        }
+
+        // `blob` of the head: one commit for the version lookup, one document read for the bytes.
+        reads::reset();
+        let bytes = store
+            .blob(&mindcore_spi::knowledge::DocumentVersion {
+                document: document.clone(),
+                version: 8,
+            })
+            .await
+            .expect("blob");
+        assert_eq!(bytes, b"# Deep\n\nv8\n".to_vec());
+        assert_eq!(
+            reads::tally(),
+            (1, 1, 0),
+            "reading the head version must not walk the chain: one commit, one document"
+        );
+
+        let head = store.head(&document).await.expect("head").expect("head");
+        let newest = mindcore_spi::knowledge::DocumentVersion {
+            document: document.clone(),
+            version: head.version,
+        };
+
+        // `log` of the single head version: one commit, no document.
+        reads::reset();
+        let log = store.log(&newest, &newest).await.expect("log");
+        assert_eq!(log.len(), 1);
+        assert_eq!(
+            reads::tally(),
+            (0, 1, 0),
+            "a one-version log stops at its endpoint instead of walking to the root"
+        );
+
+        // A three-version range walks exactly three commits.
+        reads::reset();
+        let from = mindcore_spi::knowledge::DocumentVersion {
+            document: document.clone(),
+            version: 6,
+        };
+        let log = store.log(&from, &newest).await.expect("log");
+        assert_eq!(log.len(), 3);
+        assert_eq!(
+            reads::tally(),
+            (0, 3, 0),
+            "a bounded range costs one commit per version in the range"
+        );
+    }
 }

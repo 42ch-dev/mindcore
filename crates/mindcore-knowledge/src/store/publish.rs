@@ -81,10 +81,16 @@ pub async fn publish(
             version: staged.trailers.version,
         });
     };
-    match repo.cas_delete(&refs::staging(&attempt.0, commit)?, commit)? {
-        Cas::Applied => {}
-        Cas::Refused(Precondition::Mismatch | Precondition::Missing) => {}
-        Cas::Refused(other) => return Err(stage::busy(other)),
+    // QC2-03: a pending decision on this attempt may still name this candidate — a non-strict
+    // batch that returned `RefBusy` leaves its target decided with its credential in place. The
+    // publication above still stands (the head moved), but the credential is the decision's until
+    // it settles, so it is not this call's to remove.
+    if super::batch::claimed_by_pending(repo, &attempt.0, commit)?.is_none() {
+        match repo.cas_delete(&refs::staging(&attempt.0, commit)?, commit)? {
+            Cas::Applied => {}
+            Cas::Refused(Precondition::Mismatch | Precondition::Missing) => {}
+            Cas::Refused(other) => return Err(stage::busy(other)),
+        }
     }
     Ok(DocumentVersion {
         document: candidate.document.clone(),

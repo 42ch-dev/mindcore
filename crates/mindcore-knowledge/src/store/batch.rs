@@ -195,6 +195,12 @@ pub(crate) fn publish_target(
 ) -> Result<PublishOutcome, KnowledgeError> {
     let name = refs::document_head(document)?;
 
+    // QC2-01: the recorded OID is a claim, not proof. Before this target can move a head — or be
+    // certified `Published` — its commit must exist and carry the address it is filed under, or a
+    // dangling object behind an existing ref would be recorded as a publication. `ProviderFailed`
+    // here leaves the decision recoverable, which is what the caller needs to retry.
+    verify_candidate(repo, document, commit, version)?;
+
     #[cfg_attr(not(test), allow(unused_variables))]
     for attempt_index in 0..CAS_ATTEMPTS {
         let current = repo.read_ref(&name)?;
@@ -224,7 +230,7 @@ pub(crate) fn publish_target(
             #[cfg(test)]
             stage::gate::wait(&format!("cas-busy:{}:{attempt_index}", document.entry_id));
         }
-        match resolve_outcome(repo, document, commit, parent)? {
+        match resolve_outcome(repo, document, commit, version, parent)? {
             Resolution::Published => {
                 return Ok(PublishOutcome::Published {
                     document: document.clone(),
@@ -248,13 +254,53 @@ enum Resolution {
     Unpublished(UnpublishedReason),
 }
 
+/// The candidate commit must be readable and filed under `document` at `version`.
+///
+/// Used by both entry points — the live head swap and the replay classifier — so a dangling or
+/// mismatched object is `ProviderFailed` in either path rather than a certified publication.
+fn verify_candidate(
+    repo: &Repo,
+    document: &DocumentRef,
+    commit: gix::hash::ObjectId,
+    version: u64,
+) -> Result<(), KnowledgeError> {
+    // A recorded OID whose object is gone is corruption, not absence: `NotFound` here would
+    // travel out as "no such version" and read like a normal empty answer (QC2-01).
+    let trailers = objects::read_trailers(&repo.local(), commit).map_err(|error| match error {
+        KnowledgeError::NotFound(_) => KnowledgeError::ProviderFailed(format!(
+            "decision candidate {commit} for {} is missing from the store",
+            stage::label(document)
+        )),
+        other => other,
+    })?;
+    let address = objects::address_of(document)?;
+    if trailers.version != version || trailers.address.as_ref() != Some(&address) {
+        return Err(KnowledgeError::ProviderFailed(format!(
+            "candidate {commit} for {}@{} is not that document version",
+            stage::label(document),
+            version
+        )));
+    }
+    Ok(())
+}
+
 fn resolve_outcome(
     repo: &Repo,
     document: &DocumentRef,
     commit: gix::hash::ObjectId,
+    version: u64,
     parent: Option<gix::hash::ObjectId>,
 ) -> Result<Resolution, KnowledgeError> {
-    let Some(head) = repo.read_ref(&refs::document_head(document)?)? else {
+    // QC3-03: the exact parent is the cheapest and most likely answer, and a current parent can
+    // never contain its own child. Comparing it first keeps a persistently held lock from paying
+    // a full first-parent walk on every refusal.
+    let head = repo.read_ref(&refs::document_head(document)?)?;
+    if let (Some(head), Some(parent)) = (head, parent) {
+        if head == parent {
+            return Ok(Resolution::Retry);
+        }
+    }
+    let Some(head) = head else {
         // No head at all: a root expected it, so the create is retried; a later
         // version expected one, so the document is gone.
         return Ok(if parent.is_none() {
@@ -263,18 +309,19 @@ fn resolve_outcome(
             Resolution::Unpublished(UnpublishedReason::NotFound)
         });
     };
-    if head == commit || is_ancestor(repo, head, commit)? {
-        // The candidate is the head or was superseded by a later version, which is
-        // still a publication.
+    if head == commit {
+        // The candidate is the head. Confirm it is readable and address-bound before certifying
+        // it: a ref can outlive its object (QC2-01).
+        verify_candidate(repo, document, commit, version)?;
         return Ok(Resolution::Published);
     }
-    // The recorded parent is the object the swap names, so its identity is what
-    // decides "still current" — not the version it happened to carry.
-    Ok(if Some(head) == parent {
-        Resolution::Retry
-    } else {
-        Resolution::Unpublished(UnpublishedReason::HeadMoved)
-    })
+    if is_ancestor(repo, head, commit)? {
+        // Superseded by a later version, which is still a publication — subject to the same
+        // proof.
+        verify_candidate(repo, document, commit, version)?;
+        return Ok(Resolution::Published);
+    }
+    Ok(Resolution::Unpublished(UnpublishedReason::HeadMoved))
 }
 
 /// Whether `ancestor` is on `head`'s first-parent chain.
@@ -344,6 +391,34 @@ fn decide(
     objects::record_commit_with_tree(&repo.local(), "mindcore batch\n", tree)
 }
 
+/// Read a decision record from its commit.
+///
+/// One typed reader for every consumer — `publish`'s ownership check, `recovery`'s settlement and
+/// its sibling scans, and `decided_operation` — so a dangling or malformed payload has one policy:
+/// `ProviderFailed`. A syntactically valid record missing its `attempt` is refused rather than read
+/// as "no match", because treating it as no match would let an ownership scan authorize a revoke
+/// on an attempt whose records it could not interpret (QC1-04, QC2-06).
+pub(crate) fn read_record(
+    repo: &Repo,
+    commit: gix::hash::ObjectId,
+) -> Result<BatchRecord, KnowledgeError> {
+    let bytes = objects::read_document(&repo.local(), commit).map_err(|error| match error {
+        KnowledgeError::NotFound(_) => KnowledgeError::ProviderFailed(format!(
+            "batch ref names commit {commit}, which is missing from the store"
+        )),
+        other => other,
+    })?;
+    let record: BatchRecord = serde_json::from_slice(&bytes).map_err(|error| {
+        KnowledgeError::ProviderFailed(format!("batch record {commit}: {error}"))
+    })?;
+    if record.attempt.is_empty() || record.operation_id.is_empty() {
+        return Err(KnowledgeError::ProviderFailed(format!(
+            "batch record {commit} has no operation id or attempt"
+        )));
+    }
+    Ok(record)
+}
+
 /// `{"operation_id", "attempt", "targets": [{"collection", "entry_id", "version",
 /// "commit", "expected_parent"}]}`, targets in input order and `expected_parent`
 /// null for a create.
@@ -363,26 +438,51 @@ pub(crate) struct BatchTarget {
     pub(crate) expected_parent: Option<String>,
 }
 
+/// Whether a pending decision on this attempt claims `commit`.
+///
+/// A decision's record names every candidate it may later publish, so a credential whose commit
+/// appears in a surviving `batch/<op>` record belongs to that operation until it settles.
+/// `publish` asks this before deleting a credential: a non-strict batch that returned `RefBusy`
+/// left the target decided and its credential in place, and a later standalone publish of the
+/// same candidate must not consume it out from under the settlement (QC2-03).
+pub fn claimed_by_pending(
+    repo: &Repo,
+    attempt: &str,
+    commit: gix::hash::ObjectId,
+) -> Result<Option<String>, KnowledgeError> {
+    for (_, decision) in repo.list_refs(&format!("{}/batch/", refs::ROOT))? {
+        let record = read_record(repo, decision)?;
+        if record.attempt != attempt {
+            continue;
+        }
+        if record
+            .targets
+            .iter()
+            .any(|target| target.commit.eq_ignore_ascii_case(&commit.to_string()))
+        {
+            return Ok(Some(record.operation_id));
+        }
+    }
+    Ok(None)
+}
+
 /// Whether `attempt` decided any batch, and if so which operation.
 ///
 /// Recovery and `discard` both ask this; one scan of the `batch/` namespace answers
 /// it, and a decision ref holds exactly one record.
 pub fn decided_operation(repo: &Repo, attempt: &str) -> Result<Option<String>, KnowledgeError> {
     for (name, commit) in repo.list_refs(&format!("{}/batch/", refs::ROOT))? {
-        let bytes = objects::read_document(&repo.local(), commit)?;
-        let record: serde_json::Value = serde_json::from_slice(&bytes).map_err(|error| {
-            KnowledgeError::ProviderFailed(format!("batch record {name}: {error}"))
+        // One reader, one policy: a record this scan cannot interpret is a fault, not a
+        // non-match — treating it as no match would let `discard` revoke an attempt whose
+        // decision it could not read (QC1-04).
+        let record = read_record(repo, commit).map_err(|error| match error {
+            KnowledgeError::ProviderFailed(message) => {
+                KnowledgeError::ProviderFailed(format!("{name}: {message}"))
+            }
+            other => other,
         })?;
-        if record.get("attempt").and_then(|value| value.as_str()) == Some(attempt) {
-            let operation = record
-                .get("operation_id")
-                .and_then(|value| value.as_str())
-                .ok_or_else(|| {
-                    KnowledgeError::ProviderFailed(format!(
-                        "batch record {name} has no operation id"
-                    ))
-                })?;
-            return Ok(Some(operation.to_owned()));
+        if record.attempt == attempt {
+            return Ok(Some(record.operation_id));
         }
     }
     Ok(None)
@@ -1098,12 +1198,13 @@ mod tests {
 
         // The candidate is the head: published.
         assert!(matches!(
-            resolve_outcome(store.repo(), &document, v2_commit, Some(v1_commit)).expect("resolve"),
+            resolve_outcome(store.repo(), &document, v2_commit, 2, Some(v1_commit))
+                .expect("resolve"),
             Resolution::Published
         ));
         // A superseded ancestor of the head: published.
         assert!(matches!(
-            resolve_outcome(store.repo(), &document, v1_commit, None).expect("resolve"),
+            resolve_outcome(store.repo(), &document, v1_commit, 1, None).expect("resolve"),
             Resolution::Published
         ));
         // A staged-but-unpublished candidate whose recorded parent is the head:
@@ -1113,13 +1214,14 @@ mod tests {
         let pending_commit: gix::hash::ObjectId = pending.commit.0.parse().expect("object id");
         assert!(!is_ancestor(store.repo(), head, pending_commit).expect("walk"));
         assert!(matches!(
-            resolve_outcome(store.repo(), &document, pending_commit, Some(head)).expect("resolve"),
+            resolve_outcome(store.repo(), &document, pending_commit, 3, Some(head))
+                .expect("resolve"),
             Resolution::Retry
         ));
         // The same candidate with a recorded parent that is no longer the head: the
         // lock was released but the head moved on, so the outcome is `HeadMoved`.
         assert!(matches!(
-            resolve_outcome(store.repo(), &document, pending_commit, Some(v1_commit))
+            resolve_outcome(store.repo(), &document, pending_commit, 3, Some(v1_commit))
                 .expect("resolve"),
             Resolution::Unpublished(UnpublishedReason::HeadMoved)
         ));

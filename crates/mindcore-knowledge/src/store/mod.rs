@@ -116,7 +116,9 @@ impl Repo {
     /// of truth on disk.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, KnowledgeError> {
         let path = path.as_ref().to_path_buf();
-        let repo = gix::open(&path).map_err(provider_failed)?.into_sync();
+        let repo = open_with_bounded_ref_locks(&path)
+            .map_err(provider_failed)?
+            .into_sync();
         if repo.work_dir().is_some() {
             return Err(KnowledgeError::ProviderFailed(format!(
                 "{} is not usable as a store: a bare repository is required",
@@ -320,6 +322,27 @@ fn storage_fault(error: &gix::Error) -> bool {
     error
         .iter_errors()
         .any(|source| source.downcast_ref::<std::io::Error>().is_some())
+}
+
+/// Open the repository with an explicit ref-lock timeout in force.
+///
+/// `gix`'s defaults are a 100 ms backoff for loose refs and 1000 ms for packed refs, and a negative
+/// configuration value means "wait forever". Inheriting them would make the store's three-attempt
+/// budget a fiction: a single CAS could sit in gix longer than the whole retry policy, and
+/// `set_config_overrides` applies only to this handle — it never writes the repository's config
+/// (QC3-04).
+fn open_with_bounded_ref_locks(path: &Path) -> Result<gix::Repository, gix::Error> {
+    // 250 ms: long enough to ride out a real concurrent edit, short enough that three attempts
+    // still finish inside a second. Both lock kinds are set, since either can be the one a ref
+    // edit takes, and an override here is a per-handle option — the repository's own config is
+    // never written.
+    gix::open_opts(
+        path,
+        // `Options::default()`, not `isolated()`: the repository's own config must still load
+        // (it is how `core.bare` is known); the overrides are layered on top for this handle only.
+        gix::open::Options::default()
+            .config_overrides(["core.filesRefLockTimeout=250", "core.packedRefsTimeout=250"]),
+    )
 }
 
 fn provider_failed(error: gix::Error) -> KnowledgeError {

@@ -24,22 +24,112 @@ pub struct Version {
 
 /// The whole chain of `document`, oldest first, or `None` when no head exists.
 pub fn chain(repo: &Repo, document: &DocumentRef) -> Result<Option<Vec<Version>>, KnowledgeError> {
-    let name = refs::document_head(document)?;
-    let Some(mut commit) = repo.read_ref(&name)? else {
+    let Some(head) = repo.read_ref(&refs::document_head(document)?)? else {
         return Ok(None);
     };
+    // `changes()` needs every version, so this walks the whole chain — the one caller where that
+    // is the output. Bounded reads go through `version_at` / `range_at` below.
     let local = repo.local();
     let mut versions = Vec::new();
-    loop {
-        let trailers = objects::read_trailers(&local, commit)?;
+    let mut cursor = Some(head);
+    while let Some(commit) = cursor {
+        let (trailers, parent) = objects::version_and_parent(&local, commit)?;
         versions.push(Version { commit, trailers });
-        match objects::first_parent(&local, commit)? {
-            Some(parent) => commit = parent,
-            None => break,
-        }
+        cursor = parent;
     }
     versions.reverse();
     Ok(Some(versions))
+}
+
+/// The chain entry named by `version`, reading **only** the commits between the head and that
+/// version — no blob, and no commit the caller did not ask for (QC3-05).
+///
+/// Versions are contiguous from 1, so the distance to walk is the head's own version minus the
+/// requested one; each step decodes one commit once, for both its trailers and its parent link.
+pub fn version_at(
+    repo: &Repo,
+    document: &DocumentRef,
+    version: u64,
+) -> Result<Version, KnowledgeError> {
+    let not_found = || {
+        KnowledgeError::NotFound(format!(
+            "{}/{}@{version}",
+            document.collection, document.entry_id
+        ))
+    };
+    if version == 0 {
+        return Err(not_found());
+    }
+    let Some(head) = repo.read_ref(&refs::document_head(document)?)? else {
+        return Err(not_found());
+    };
+    let local = repo.local();
+    let mut cursor = head;
+    loop {
+        let (trailers, parent) = objects::version_and_parent(&local, cursor)?;
+        if trailers.version == version {
+            return Ok(Version {
+                commit: cursor,
+                trailers,
+            });
+        }
+        // A version above the head, or a chain that does not contain it.
+        if trailers.version < version {
+            return Err(not_found());
+        }
+        match parent {
+            Some(parent) => cursor = parent,
+            None => return Err(not_found()),
+        }
+    }
+}
+
+/// Versions `from..=to`, walking no further than `to` and stopping once `from` is reached.
+pub fn range_at(
+    repo: &Repo,
+    from: &DocumentVersion,
+    to: &DocumentVersion,
+) -> Result<Vec<Version>, KnowledgeError> {
+    if from.document != to.document {
+        return Err(KnowledgeError::InvalidDocument(
+            "log range spans two documents".to_owned(),
+        ));
+    }
+    if from.version == 0 || from.version > to.version {
+        return Err(KnowledgeError::InvalidDocument(
+            "log range is newest-first".to_owned(),
+        ));
+    }
+    let Some(head) = repo.read_ref(&refs::document_head(&to.document)?)? else {
+        return Err(KnowledgeError::NotFound(label(to)));
+    };
+    let local = repo.local();
+    let mut collected = Vec::new();
+    let mut cursor = Some(head);
+    while let Some(commit) = cursor {
+        let (trailers, parent) = objects::version_and_parent(&local, commit)?;
+        let observed = trailers.version;
+        if observed > to.version {
+            cursor = parent;
+            continue;
+        }
+        if observed < from.version {
+            return Err(KnowledgeError::NotFound(format!(
+                "{}/{} log {}..{}",
+                to.document.collection, to.document.entry_id, from.version, to.version
+            )));
+        }
+        collected.push(Version { commit, trailers });
+        if observed == from.version {
+            collected.reverse();
+            return Ok(collected);
+        }
+        cursor = parent;
+    }
+    Err(KnowledgeError::NotFound(format!(
+        "{}/{} log {}..{}",
+        to.document.collection, to.document.entry_id, from.version, to.version
+    )))
 }
 
 /// `head`: the version and deleted flag of the head commit, from one ref read
@@ -62,12 +152,7 @@ pub async fn head(
 
 /// One version's document bytes, the tombstone version included.
 pub async fn blob(repo: &Repo, version: &DocumentVersion) -> Result<Vec<u8>, KnowledgeError> {
-    let versions =
-        chain(repo, &version.document)?.ok_or_else(|| KnowledgeError::NotFound(label(version)))?;
-    let record = versions
-        .get(usize::try_from(version.version.saturating_sub(1)).unwrap_or(usize::MAX))
-        .filter(|record| record.trailers.version == version.version)
-        .ok_or_else(|| KnowledgeError::NotFound(label(version)))?;
+    let record = version_at(repo, &version.document, version.version)?;
     objects::read_document(&repo.local(), record.commit)
 }
 
@@ -88,8 +173,7 @@ pub async fn log(
     from: &DocumentVersion,
     to: &DocumentVersion,
 ) -> Result<Vec<ChangeEntry>, KnowledgeError> {
-    let versions = range(repo, from, to)?;
-    Ok(entries(&versions))
+    Ok(entries(&range_at(repo, from, to)?))
 }
 
 /// The section delta between two versions of one document.
@@ -108,77 +192,35 @@ pub async fn diff(
             "diff spans two documents".to_owned(),
         ));
     }
-    let versions = chain(repo, &to.document)?.ok_or_else(|| KnowledgeError::NotFound(label(to)))?;
-    let from_record = endpoint(&versions, from)?;
-    let to_record = endpoint(&versions, to)?;
+    // Each endpoint is read up to its own version: no chain beyond them (QC3-05).
+    let from_record = version_at(repo, &from.document, from.version)?;
+    let to_record = version_at(repo, &to.document, to.version)?;
     let local = repo.local();
     let from_bytes = objects::read_document(&local, from_record.commit)?;
     let to_bytes = objects::read_document(&local, to_record.commit)?;
     let from_sections = heading_ids(&from_bytes);
     let to_sections = heading_ids(&to_bytes);
+    // Membership sets of borrowed strings: the output still iterates the original vectors, so
+    // document order and duplicate behaviour are unchanged, but the comparison is not H₁ × H₂
+    // (QC3-07).
+    let from_set: std::collections::HashSet<&str> =
+        from_sections.iter().map(String::as_str).collect();
+    let to_set: std::collections::HashSet<&str> = to_sections.iter().map(String::as_str).collect();
     Ok(DocumentDiff {
         from: from.clone(),
         to: to.clone(),
         deleted: to_record.trailers.deleted,
         added_sections: to_sections
             .iter()
-            .filter(|id| !from_sections.contains(id))
+            .filter(|id| !from_set.contains(id.as_str()))
             .cloned()
             .collect(),
         removed_sections: from_sections
             .iter()
-            .filter(|id| !to_sections.contains(id))
+            .filter(|id| !to_set.contains(id.as_str()))
             .cloned()
             .collect(),
     })
-}
-
-/// The chain entry `version` names, whatever its position in the chain.
-fn endpoint<'a>(
-    versions: &'a [Version],
-    version: &DocumentVersion,
-) -> Result<&'a Version, KnowledgeError> {
-    if version.version == 0 {
-        return Err(KnowledgeError::NotFound(label(version)));
-    }
-    versions
-        .get(usize::try_from(version.version - 1).unwrap_or(usize::MAX))
-        .filter(|entry| entry.trailers.version == version.version)
-        .ok_or_else(|| KnowledgeError::NotFound(label(version)))
-}
-
-/// The chain slice `from..=to`. A reversed range is a caller error; a version the
-/// chain does not hold at the position its trailer names is `NotFound`.
-fn range(
-    repo: &Repo,
-    from: &DocumentVersion,
-    to: &DocumentVersion,
-) -> Result<Vec<Version>, KnowledgeError> {
-    if from.document != to.document {
-        return Err(KnowledgeError::InvalidDocument(
-            "log range spans two documents".to_owned(),
-        ));
-    }
-    if from.version > to.version {
-        return Err(KnowledgeError::InvalidDocument(
-            "log range is newest-first".to_owned(),
-        ));
-    }
-    let versions = chain(repo, &to.document)?.ok_or_else(|| KnowledgeError::NotFound(label(to)))?;
-    let start = usize::try_from(from.version.saturating_sub(1)).unwrap_or(usize::MAX);
-    let end = usize::try_from(to.version).unwrap_or(usize::MAX);
-    if from.version == 0
-        || to.version == 0
-        || end > versions.len()
-        || versions[start].trailers.version != from.version
-        || versions[end - 1].trailers.version != to.version
-    {
-        return Err(KnowledgeError::NotFound(format!(
-            "{}/{} log {}..{}",
-            to.document.collection, to.document.entry_id, from.version, to.version
-        )));
-    }
-    Ok(versions[start..end].to_vec())
 }
 
 fn entries(versions: &[Version]) -> Vec<ChangeEntry> {

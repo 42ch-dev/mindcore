@@ -232,17 +232,72 @@ impl Fence {
             .map_err(|error| {
                 KnowledgeError::ProviderFailed(format!("fence {file_key}: {error}"))
             })?;
-        // Test-only: report whether the lock was already held when this call tried it,
-        // so a regression can prove a contender reached the lock *while* another holder
-        // was parked, instead of inferring exclusion from elapsed time.
+        // Test-only: report real contention — `WouldBlock`, meaning another handle holds the
+        // lock — so a regression can prove a contender arrived *while* a holder was parked. An
+        // `Ok` here means this handle already holds the lock (reentrancy), and any other error is
+        // an I/O failure: neither is contention, and neither may proceed to block on the same
+        // handle. `File::lock` on a handle that already holds it is documented as
+        // platform-dependent and potentially deadlocking, so the `Ok` case skips the blocking
+        // call and the error case propagates.
         #[cfg(test)]
-        if file.try_lock().is_err() {
-            gate::report_contended(&file_key);
+        let held = match file.try_lock() {
+            // Already held by this process: the guard is ours, and blocking on the same handle
+            // is what Rust documents as potentially deadlocking.
+            Ok(()) => true,
+            // Real contention: another holder. Report it, then block as production does.
+            // `TryLockError::WouldBlock` is contention; its other variant wraps an I/O failure.
+            Err(std::fs::TryLockError::WouldBlock) => {
+                gate::report_contended(&file_key);
+                false
+            }
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(KnowledgeError::ProviderFailed(format!(
+                    "fence {file_key}: {error}"
+                )))
+            }
+        };
+        #[cfg(not(test))]
+        let held = false;
+        if !held {
+            // An explicit, finite contention policy. `File::lock` blocks forever, so a second
+            // handle — or a stale holder — could stall a write, and `open()` with it, with no
+            // bound at all. The fence is held only for one operation's critical section, so a
+            // hold longer than this budget is either a stuck peer or a leak; either way the
+            // caller gets an answer instead of hanging (QC3-04).
+            lock_within(&file, &file_key)?;
         }
-        file.lock().map_err(|error| {
-            KnowledgeError::ProviderFailed(format!("fence {file_key}: {error}"))
-        })?;
         Ok(Self { file })
+    }
+}
+
+/// How long a fence acquisition waits before reporting the lock as held elsewhere.
+///
+/// The fence is held for one operation's critical section — a handful of ref and object reads —
+/// so this is generous by orders of magnitude while still bounding a stuck holder. A caller that
+/// exhausts it gets `ProviderFailed`, which `settle_pending` treats as "this pass aborted", the
+/// same answer a busy head produces.
+const FENCE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Wait for `file`'s exclusive lock, polling until [`FENCE_WAIT`] elapses.
+fn lock_within(file: &std::fs::File, file_key: &str) -> Result<(), KnowledgeError> {
+    let deadline = std::time::Instant::now() + FENCE_WAIT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(()),
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(KnowledgeError::ProviderFailed(format!(
+                    "fence {file_key}: still held after {FENCE_WAIT:?}"
+                )))
+            }
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(KnowledgeError::ProviderFailed(format!(
+                    "fence {file_key}: {error}"
+                )))
+            }
+        }
     }
 }
 
@@ -422,6 +477,12 @@ pub async fn stage(
 
     match repo.cas_create(&refs::staging(&request.attempt.0, commit)?, commit)? {
         Cas::Applied => {}
+        // QC2-05: an identical request repeated inside one wall-clock second composes the same
+        // commit, so the second create finds its own ref. That is the same candidate, not a
+        // conflict: answer with the credential it already has, which keeps `stage` idempotent for
+        // a repeat and keeps distinct bytes distinct. A different candidate has a different
+        // commit, hence a different ref, and never lands here.
+        Cas::Refused(Precondition::Exists) => {}
         Cas::Refused(other) => return Err(busy(other)),
     }
     Ok(StagedCandidate {
@@ -1070,5 +1131,66 @@ mod tests {
             !locks.exists() || std::fs::read_dir(&locks).expect("listing").next().is_none(),
             "a refusal must not write store state"
         );
+    }
+
+    /// QC2-05: the same stage request repeated inside one wall-clock second must answer with the
+    /// candidate it already composed, not fail as a storage fault.
+    ///
+    /// Identical address, parent, path and bytes compose one commit, so the second create finds its
+    /// own ref. Before this, that raced the clock: two calls in one second failed, two across a
+    /// boundary succeeded.
+    #[tokio::test]
+    async fn repeating_a_valid_stage_is_idempotent() {
+        let (_dir, store) = store().await;
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let document = entry("repeat");
+        let request = || StageRequest {
+            document: &document,
+            path: "docs/a.md",
+            bytes: b"# Same\n",
+            expected_base: None,
+            attempt: &attempt,
+        };
+
+        let first = store.stage(request()).await.expect("first");
+        // Immediately again: same second, same composition.
+        let second = store
+            .stage(request())
+            .await
+            .expect("the repeat is idempotent, not a fault");
+
+        assert_eq!(
+            first.commit, second.commit,
+            "identical input composes one commit"
+        );
+        assert_eq!(
+            first.staging, second.staging,
+            "so both calls name the same credential"
+        );
+        assert_eq!(first.version, second.version);
+        // And it publishes exactly once.
+        store.publish(&attempt, &second).await.expect("publish");
+        assert_eq!(
+            store
+                .head(&document)
+                .await
+                .expect("head")
+                .map(|head| head.version),
+            Some(1)
+        );
+        // A different payload against the now-published head is a different candidate, and the
+        // discriminator does not merge it with the first.
+        let other = store
+            .stage(StageRequest {
+                document: &document,
+                path: "docs/a.md",
+                bytes: b"# Other\n",
+                expected_base: Some(1),
+                attempt: &attempt,
+            })
+            .await
+            .expect("a distinct candidate still stages");
+        assert_ne!(other.commit, first.commit);
+        assert_ne!(other.staging, first.staging);
     }
 }

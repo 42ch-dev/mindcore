@@ -303,6 +303,11 @@ pub fn read_trailers(repo: &gix::Repository, commit: ObjectId) -> Result<Trailer
     reads::trailers();
     let object = commit_object(repo, commit)?;
     let message = object.message_raw().map_err(provider_failed)?;
+    trailers_of(commit, message)
+}
+
+/// The trailer parser both readers share.
+fn trailers_of(commit: ObjectId, message: &[u8]) -> Result<Trailers, KnowledgeError> {
     let text = std::str::from_utf8(message).map_err(|_| {
         KnowledgeError::ProviderFailed(format!("commit {commit} has a non-UTF-8 message"))
     })?;
@@ -356,6 +361,21 @@ pub fn read_trailers(repo: &gix::Repository, commit: ObjectId) -> Result<Trailer
         )));
     }
     Ok(trailers)
+}
+
+/// One version's trailers and its first parent, decoded from a single commit read.
+///
+/// A chain walk needs both facts for every step; asking for them separately loads each commit
+/// twice, which is the cost the bounded readers exist to avoid.
+pub fn version_and_parent(
+    repo: &gix::Repository,
+    commit: ObjectId,
+) -> Result<(Trailers, Option<ObjectId>), KnowledgeError> {
+    reads::trailers();
+    let object = commit_object(repo, commit)?;
+    let parent = object.parent_ids().next().map(|id| id.detach());
+    let message = object.message_raw().map_err(provider_failed)?;
+    Ok((trailers_of(commit, message)?, parent))
 }
 
 /// The first parent of a document commit, if it has one.
