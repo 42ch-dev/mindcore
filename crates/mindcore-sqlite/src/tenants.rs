@@ -629,6 +629,9 @@ mod tests {
     /// A registration belongs to the opens that hold it: a second open of the same tenant takes a
     /// reference to the pending one, so the first open's failure leaves the identity held, and
     /// committing the second keeps it for the process's life.
+    ///
+    /// Unix only: [`storage_identity`] answers `None` elsewhere, so no registration is ever made.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_pending_registration_outlives_one_holder_and_commits_for_the_process() {
         let temp = tempfile::TempDir::new().expect("temporary root");
