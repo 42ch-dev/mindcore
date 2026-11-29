@@ -338,9 +338,13 @@ span starts at the `## Decision` line and ends at the `## Cost` line.
   exact rule) **or** when the projected full-document fence context reclassifies the same
   body bytes. In practice: a heading edit, a level change, a position change or a child edit
   never drifts a section **provided the edit does not alter which body lines the parser
-  counts as fenced**; an edit that does (for example de-indenting a list-item heading so
-  its five-space body stops being a fence) changes the fingerprint even though the body
-  bytes are identical, because drift truthfully reflects the canonical content.
+  counts as fenced**; an edit that does alter it (for example de-indenting a list-item
+  heading so its five-space body stops being a fence) changes the fingerprint **when the
+  reclassification changes the normalised bytes** — in the example the former fence content
+  becomes indented code, whose blank runs the normaliser now collapses — because drift
+  truthfully reflects the canonical content. A reclassification that leaves the normalised
+  bytes unchanged (for instance a body whose lines are all non-blank either way) changes
+  nothing.
 - Rule names are stable strings: a fixture asserts each one verbatim.
 
 ## Where it lives

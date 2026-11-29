@@ -654,6 +654,47 @@ fn two_setext_headings_share_one_physical_line_and_stay_separate() {
     );
 }
 
+/// QC3-02 (setext attribute tokens): an H2-level setext pair with `---` underlines,
+/// separated by a bare `\r`, puts two attributed headings on one physical LF line while
+/// still reaching `section_attributes` (the `===` form is H1 and short-circuits before it).
+/// Each heading's attribute token must be scanned within its own extent, so a malformed
+/// token in one is reported at that token, not at the other's or at the shared line.
+///
+/// Measured against the pinned parser first: `## A {#Bad kind=na}\n---\r## B {#beta
+/// kind=Bad}\n---\r` yields headings at `45..71` and `71..96`, both sections.
+#[test]
+fn a_cr_separated_setext_pair_reports_each_attribute_token_separately() {
+    let document = format!("{PRE}## A {{#Bad kind=na}}\n---\r## B {{#beta kind=Bad}}\n---\r");
+    let compilation = compile(&document);
+    let reported: Vec<(&str, Range<usize>)> = reported(&compilation);
+    assert_eq!(
+        reported,
+        [
+            // The first heading's invalid id token, inside heading 45..71.
+            ("heading_id_invalid", 56..59),
+            ("document_carriage_return", 72..73),
+            // The second heading's invalid kind value token, inside the second section.
+            ("heading_kind_invalid", 90..93),
+            ("document_carriage_return", 98..99),
+        ],
+        "each attribute token span points at its own token, not the shared line"
+    );
+    assert_eq!(&document.as_bytes()[56..59], b"Bad");
+    assert_eq!(&document.as_bytes()[90..93], b"Bad");
+    // Both headings were refused for their bad token, so neither became a section; what
+    // the test pins is that the two diagnostics come from two different headings on one
+    // physical line. The `A`/`B` text proves the offsets are in the first and second
+    // heading respectively, not both in the shared line.
+    assert!(
+        compilation.sections.is_empty(),
+        "both headings were refused"
+    );
+    let first_heading = document.find("## A").expect("first heading");
+    let second_heading = document.find("## B").expect("second heading");
+    assert!(reported[0].1.start > first_heading && reported[0].1.end < second_heading);
+    assert!(reported[2].1.start > second_heading);
+}
+
 /// QC3-02: many headings on one physical line must not cost a rescan of that line
 /// per heading. A bare `\r` ends an ATX heading for the pinned parser, so `n` copies
 /// of `##\r` with no LF between them are `n` headings whose physical line start is the

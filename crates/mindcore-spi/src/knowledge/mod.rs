@@ -243,11 +243,12 @@ pub struct Section {
     /// leading/trailing boundary runs (interior 0↔1 transitions are significant).
     ///
     /// This is the canonical compiler's promise, not a requirement on every
-    /// `Compiler`. It holds for edits that leave the body's **effective fence
-    /// context** unchanged: fence membership comes from the whole document, so the
-    /// same body bytes under a list marker and without it can classify differently
-    /// and legitimately produce different fingerprints. A provider over another
-    /// dialect may promise less.
+    /// `Compiler`. It holds for edits that leave the normalised body bytes
+    /// unchanged: fence membership comes from the whole document, so the same
+    /// body bytes under a list marker and without it can classify differently,
+    /// and when the reclassification changes the normalised bytes (fence content
+    /// becoming indented code, whose blank runs now collapse) the fingerprints
+    /// legitimately differ. A provider over another dialect may promise less.
     pub fingerprint: String,
 }
 
