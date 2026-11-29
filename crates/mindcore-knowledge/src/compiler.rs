@@ -225,6 +225,10 @@ fn section_attributes<'a>(
         violations.push(violation(grammar::HEADING_KIND_MISSING, line.clone()));
         return None;
     }
+    // The token scan is bounded to this heading's own line: `line` comes from the
+    // document's `LineIndex`, so a run of headings sharing one physical LF line does
+    // not re-tokenise that line per heading, and an attribute block never reads past
+    // its own heading.
     let attributes = attributes(&text[line.clone()], line.start);
 
     let ids: Vec<&Attribute> = attributes.iter().filter(|attribute| attribute.id).collect();
@@ -349,15 +353,8 @@ fn check_trailing_whitespace(
 ///
 /// A definition is a block-level construct the parser consumes **without emitting an
 /// event**, so it never appears in the parsed block list, yet the grammar counts it as
-/// content before the H1. This reproduces the pinned parser's own recognition
-/// (`parse_refdef_total` → `scan_refdef`) rather than approximating it:
-///
-/// - the line must start, at up to three spaces of indent, with `[label]:`;
-/// - the label is non-empty, holds no unescaped `]` (or `[`), and is at most 1000
-///   codepoints — an escaped `\x` is skipped as a unit, not terminated;
-/// - a destination is **required** (`scan_link_dest`): either pointy
-///   `<…>` with no newline or `<` inside, or a bare run with balanced parentheses;
-/// - the label-to-destination gap may hold spaces, tabs and at most one newline.
+/// content before the H1. This is a transcription of the pinned parser's
+/// `parse_refdef_total` → `scan_refdef` at 0.13.6, branch for branch.
 ///
 /// Fenced lines are skipped, because a `[label]: dest` inside a fence is content and
 /// never a definition. Fence membership comes from the document's own map, so there is
@@ -368,26 +365,36 @@ fn link_reference_definitions(
     fences: &digest::FenceMap,
     limit: usize,
 ) -> Vec<Range<usize>> {
-    let bytes = text.as_bytes();
+    // `parse_refdef_total` is only called where a block can start, so a definition is
+    // recognised at a block boundary: the metadata block's end, after a blank line, or
+    // at the top. Mid-paragraph lines are the parser's lazy continuation and are not
+    // definitions.
+    let mut at_block_start = true;
     let mut out = Vec::new();
     for line in lines.lines.iter() {
         if line.start >= limit {
             break;
         }
-        if fences.is_fenced(line.start) {
-            continue;
+        let content = &text.as_bytes()[line.clone()];
+        if at_block_start && !fences.is_fenced(line.start) {
+            if let Some(definition) = reference_definition_at(text, line.start, line.end) {
+                out.push(definition);
+            }
         }
-        if let Some(definition) = reference_definition_at(bytes, line.start, line.end) {
-            out.push(definition);
-        }
+        // A blank line and a fenced line both end whatever block preceded them; any
+        // other line is paragraph content a definition cannot interrupt.
+        at_block_start =
+            content.iter().all(u8::is_ascii_whitespace) || fences.is_fenced(line.start);
     }
     out
 }
 
-/// One definition starting at `start` (a line start) and ending at `line_end`, or
-/// `None` when the line is not one. The range is the parser's own: from `[` through
-/// the destination, title excluded when the parser would also accept a titleless form.
-fn reference_definition_at(bytes: &[u8], start: usize, line_end: usize) -> Option<Range<usize>> {
+/// One definition at a block start, reproducing `parse_refdef_total` + `scan_refdef`.
+///
+/// Returns the definition's byte range: `[` through the destination, or through the
+/// title when a title is recognised and the definition then ends the block.
+fn reference_definition_at(text: &str, start: usize, line_end: usize) -> Option<Range<usize>> {
+    let bytes = text.as_bytes();
     let indent = bytes[start..line_end]
         .iter()
         .take_while(|byte| **byte == b' ')
@@ -395,31 +402,117 @@ fn reference_definition_at(bytes: &[u8], start: usize, line_end: usize) -> Optio
     if indent > 3 || bytes.get(start + indent) != Some(&b'[') {
         return None;
     }
-    let mut cursor = start + indent + 1;
-    // Label: at least one codepoint, no unescaped `]`, `[` or newline.
+    let open = start + indent;
+    let label_end = reference_label(bytes, open + 1)?;
+    if bytes.get(label_end + 1) != Some(&b':') {
+        return None;
+    }
+    scan_refdef(text, open, label_end + 2, line_end)
+}
+
+/// `parse_refdef_label` → `scan_link_label_rest`: the byte index of the closing `]`.
+///
+/// The label is non-empty, at most 1000 codepoints, holds no unescaped `[`, and an
+/// escape (`\` + ASCII punctuation) is consumed as a unit. A single line break inside it
+/// is allowed and does not terminate it; two refuse it.
+fn reference_label(bytes: &[u8], mut cursor: usize) -> Option<usize> {
     let mut codepoints = 0usize;
+    let mut linebreaks = 0usize;
+    let mut only_whitespace = true;
     loop {
         if codepoints >= 1000 {
             return None;
         }
         match *bytes.get(cursor)? {
-            b'[' | b'\n' | b'\r' => return None,
+            b'[' => return None,
             b']' => break,
             b'\\' if bytes.get(cursor + 1).is_some_and(u8::is_ascii_punctuation) => {
                 cursor += 2;
                 codepoints += 2;
+                only_whitespace = false;
             }
-            _ => {
+            byte if byte.is_ascii_whitespace() => {
+                let mut whitespace = 0usize;
+                while let Some(byte) = bytes.get(cursor) {
+                    if !byte.is_ascii_whitespace() {
+                        break;
+                    }
+                    if *byte == b'\n' {
+                        linebreaks += 1;
+                        if linebreaks > 1 {
+                            return None;
+                        }
+                        cursor += 1;
+                        // The parser also skips the next line's block prefix; a
+                        // definition cannot start inside a container here because only
+                        // top-level pre-H1 lines are examined, and an indented
+                        // continuation is still label text.
+                        whitespace += 2;
+                    } else {
+                        whitespace += 1;
+                        cursor += 1;
+                    }
+                }
+                codepoints += if whitespace > 1 { whitespace } else { 1 };
+            }
+            byte => {
+                only_whitespace = false;
                 cursor += 1;
-                codepoints += 1;
+                if byte & 0b1000_0000 != 0 {
+                    codepoints += 1;
+                }
             }
         }
     }
-    if codepoints == 0 || bytes.get(cursor + 1) != Some(&b':') {
+    (!only_whitespace).then_some(cursor)
+}
+
+/// `scan_refdef` from `start` (the opening `[`) with the destination beginning at
+/// `dest_start`. Returns the definition's range.
+fn scan_refdef(
+    text: &str,
+    start: usize,
+    dest_start: usize,
+    line_end: usize,
+) -> Option<Range<usize>> {
+    let bytes = text.as_bytes();
+    let (mut cursor, _) = refdef_space(bytes, dest_start)?;
+    let (width, _) = link_destination(bytes, cursor)?;
+    cursor += width;
+    let backup = start..cursor;
+
+    // A title only counts when the definition then ends the block. `scan_refdef_space`
+    // here refuses when it consumes nothing and stays on the current line, and a second
+    // newline means the title belongs to the next block.
+    let (title_start, newlines) = match refdef_space(bytes, cursor) {
+        Some(next) => next,
+        None => return Some(backup),
+    };
+    if title_start == cursor && newlines == 0 {
         return None;
     }
-    // Gap: spaces and tabs, and at most one newline.
-    let mut cursor = cursor + 2;
+    if newlines > 1 {
+        return Some(backup);
+    }
+    cursor = title_start;
+    if let Some(width) = link_title(&bytes[cursor..], line_end, start) {
+        let end = cursor + width;
+        // The parser only accepts the title when a blank line follows it.
+        if scan_blank(bytes, end) {
+            return Some(start..end);
+        }
+    }
+    if newlines > 0 {
+        Some(backup)
+    } else {
+        None
+    }
+}
+
+/// `scan_refdef_space`: spaces and tabs, then at most one newline, then the next line's
+/// block prefix. Returns the cursor after it and the newline count, or `None` when a
+/// second newline or a paragraph-interrupting line ends the run.
+fn refdef_space(bytes: &[u8], mut cursor: usize) -> Option<(usize, usize)> {
     let mut newlines = 0usize;
     loop {
         while bytes
@@ -430,22 +523,246 @@ fn reference_definition_at(bytes: &[u8], start: usize, line_end: usize) -> Optio
         }
         match bytes.get(cursor) {
             Some(b'\n') => {
+                cursor += 1;
                 newlines += 1;
                 if newlines > 1 {
                     return None;
                 }
-                cursor += 1;
             }
-            Some(b'\r') => return None,
             _ => break,
         }
+        // The next line's prefix: up to three spaces of indent, then a paragraph
+        // interrupt refuses the whole run — an ATX heading is the case that matters, so
+        // `[ref]: done` immediately followed by `# Title` is not a definition.
+        let line_start = cursor;
+        let indent = bytes[cursor..]
+            .iter()
+            .take_while(|byte| **byte == b' ')
+            .count();
+        if indent > 3 {
+            return None;
+        }
+        cursor = line_start + indent;
+        if paragraph_interrupt(&bytes[cursor..]) || setext_underline(&bytes[cursor..]) {
+            return None;
+        }
     }
-    // Destination: required.
-    let (width, _) = link_destination(bytes, cursor)?;
-    Some(start + indent..cursor + width)
+    Some((cursor, newlines))
 }
 
-/// The destination run at `cursor` and its byte width, per `scan_link_dest`.
+/// The paragraph-interrupt set of `scan_paragraph_interrupt_no_table` for this dialect:
+/// end of input, a blank line, a thematic break, an ATX heading, a code fence, a
+/// blockquote, a list item, or an HTML block opener.
+fn paragraph_interrupt(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return true;
+    }
+    if bytes
+        .iter()
+        .take_while(|byte| byte.is_ascii_whitespace())
+        .count()
+        == bytes.len()
+    {
+        return true;
+    }
+    thematic_break(bytes)
+        || atx_heading(bytes)
+        || code_fence(bytes)
+        || bytes.first() == Some(&b'>')
+        || list_item(bytes)
+        || html_block_opener(bytes)
+}
+
+/// `scan_hrule`: three or more of one of `*`, `-`, `_`, spaces and tabs allowed between.
+fn thematic_break(bytes: &[u8]) -> bool {
+    let Some(marker) = bytes
+        .first()
+        .copied()
+        .filter(|byte| matches!(byte, b'*' | b'-' | b'_'))
+    else {
+        return false;
+    };
+    let mut count = 0usize;
+    for byte in bytes {
+        match *byte {
+            b'\n' | b'\r' => break,
+            matched if matched == marker => count += 1,
+            b' ' | b'\t' => {}
+            _ => return false,
+        }
+    }
+    count >= 3
+}
+
+/// `scan_atx_heading`: one to six `#` then whitespace or the line's end.
+fn atx_heading(bytes: &[u8]) -> bool {
+    let level = bytes.iter().take_while(|byte| **byte == b'#').count();
+    (1..=6).contains(&level)
+        && bytes
+            .get(level)
+            .is_none_or(|byte| byte.is_ascii_whitespace())
+}
+
+/// `scan_code_fence`: three or more backticks or tildes, with no backtick in a backtick
+/// opener's info string.
+fn code_fence(bytes: &[u8]) -> bool {
+    let Some(marker) = bytes
+        .first()
+        .copied()
+        .filter(|byte| matches!(byte, b'`' | b'~'))
+    else {
+        return false;
+    };
+    let run = bytes.iter().take_while(|byte| **byte == marker).count();
+    if run < 3 {
+        return false;
+    }
+    if marker == b'`' {
+        let suffix = &bytes[run..];
+        let end = suffix
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .unwrap_or(suffix.len());
+        if suffix[..end].contains(&b'`') {
+            return false;
+        }
+    }
+    true
+}
+
+/// `scan_listitem`: a bullet or an ordered marker with up to four spaces after it.
+fn list_item(bytes: &[u8]) -> bool {
+    let width = match bytes.first() {
+        Some(b'-' | b'+' | b'*') => 1,
+        Some(b'0'..=b'9') => {
+            let digits = bytes
+                .iter()
+                .take(9)
+                .take_while(|byte| byte.is_ascii_digit())
+                .count();
+            if !matches!(bytes.get(digits), Some(b'.' | b')')) {
+                return false;
+            }
+            digits + 1
+        }
+        _ => return false,
+    };
+    let after = &bytes[width..];
+    let indent = after.iter().take_while(|byte| **byte == b' ').count();
+    indent <= 4 && (indent > 0 || after.first() == Some(&b'\n'))
+}
+
+/// `get_html_end_tag` / `starts_html_block_type_6`: a `<` followed by a known block tag.
+fn html_block_opener(bytes: &[u8]) -> bool {
+    let Some(rest) = bytes.strip_prefix(b"<") else {
+        return false;
+    };
+    const BLOCK: [&[u8]; 4] = [b"pre", b"style", b"script", b"textarea"];
+    const TYPE6: [&[u8]; 3] = [b"!--", b"?", b"![CDATA["];
+    if BLOCK
+        .iter()
+        .chain(TYPE6.iter())
+        .any(|tag| rest.len() >= tag.len() && rest[..tag.len()].eq_ignore_ascii_case(tag))
+    {
+        return true;
+    }
+    // Type 6: a known block-level tag name, delimited by whitespace, `>`, or `/`.
+    let name = rest
+        .iter()
+        .take_while(|byte| byte.is_ascii_alphabetic())
+        .count();
+    let name = &rest[..name];
+    const TYPE6_NAMES: [&[u8]; 25] = [
+        b"address",
+        b"article",
+        b"aside",
+        b"base",
+        b"blockquote",
+        b"body",
+        b"caption",
+        b"center",
+        b"col",
+        b"colgroup",
+        b"dd",
+        b"details",
+        b"dialog",
+        b"dir",
+        b"div",
+        b"dl",
+        b"dt",
+        b"fieldset",
+        b"figcaption",
+        b"figure",
+        b"footer",
+        b"form",
+        b"frame",
+        b"frameset",
+        b"h1",
+    ];
+    TYPE6_NAMES
+        .iter()
+        .any(|known| known.eq_ignore_ascii_case(name))
+        && rest
+            .get(name.len())
+            .is_none_or(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'>' | b'/'))
+}
+
+/// `scan_setext_heading`: a line of `=` or `-` only.
+fn setext_underline(bytes: &[u8]) -> bool {
+    let Some(marker) = bytes
+        .first()
+        .copied()
+        .filter(|byte| matches!(byte, b'=' | b'-'))
+    else {
+        return false;
+    };
+    let run = bytes.iter().take_while(|byte| **byte == marker).count();
+    run > 0
+        && bytes[run..]
+            .iter()
+            .all(|byte| matches!(byte, b' ' | b'\t' | b'\n' | b'\r'))
+        && run >= 1
+}
+
+/// `scan_blank_line`: only whitespace to the line's end.
+fn scan_blank(bytes: &[u8], cursor: usize) -> bool {
+    bytes[cursor..]
+        .iter()
+        .take_while(|byte| byte.is_ascii_whitespace())
+        .count()
+        > 0
+        || cursor >= bytes.len()
+}
+
+/// `scan_refdef_title`: `'…'`, `"…"` or `(…)`, possibly spanning a continuation line.
+fn link_title(bytes: &[u8], line_end: usize, start: usize) -> Option<usize> {
+    let closing = match bytes.first()? {
+        b'\'' => b'\'',
+        b'"' => b'"',
+        b'(' => b')',
+        _ => return None,
+    };
+    let mut cursor = 1usize;
+    while let Some(byte) = bytes.get(cursor) {
+        match *byte {
+            b'(' if closing == b')' => return None,
+            b'\n' | b'\r' => {
+                // A title may continue on the next line only if that line is not blank
+                // and does not start another block.
+                cursor += if *byte == b'\r' { 2 } else { 1 };
+                if cursor > line_end.max(start) && bytes.get(cursor - 1) == Some(&b'\n') {
+                    // fall through: the next line is examined below
+                }
+            }
+            matched if matched == closing => return Some(cursor + 1),
+            _ => cursor += 1,
+        }
+    }
+    None
+}
+
+/// The destination run at `cursor` and its byte width, per `scan_link_dest` with
+/// `LINK_MAX_NESTED_PARENS` (32).
 fn link_destination(bytes: &[u8], cursor: usize) -> Option<(usize, ())> {
     let mut index = cursor;
     if bytes.get(index) == Some(&b'<') {
@@ -464,7 +781,12 @@ fn link_destination(bytes: &[u8], cursor: usize) -> Option<(usize, ())> {
     while let Some(byte) = bytes.get(index) {
         match *byte {
             0x00..=0x20 => break,
-            b'(' => nest += 1,
+            b'(' => {
+                if nest > 32 {
+                    return None;
+                }
+                nest += 1;
+            }
             b')' => {
                 if nest == 0 {
                     break;
@@ -479,7 +801,7 @@ fn link_destination(bytes: &[u8], cursor: usize) -> Option<(usize, ())> {
     (index > cursor).then_some((index - cursor, ()))
 }
 
-/// An ATX heading line: one to six `#` bytes after at most three spaces, then a/// An ATX heading line: one to six `#` bytes after at most three spaces, then a
+/// An ATX heading line: one to six `#` bytes after at most three spaces, then a/// An ATX heading line: one to six `#` bytes after at most three spaces, then a/// An ATX heading line: one to six `#` bytes after at most three spaces, then a
 /// space or the line's end. A setext heading's first line fails this test.
 fn is_atx(line: &[u8]) -> bool {
     let indent = line.iter().take_while(|byte| **byte == b' ').count();

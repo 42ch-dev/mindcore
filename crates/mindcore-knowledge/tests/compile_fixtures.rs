@@ -284,13 +284,12 @@ fn negative_fixtures_report_their_complete_diagnostic_set() {
         .filter(|name| name.starts_with("negative-") && name.ends_with(".md"))
         .collect();
     names.sort();
-    // 23 rule-named fixtures, plus the two document-shape cases D22 adds: a
-    // container is not the document's heading (the rule table reports no H1) and a
-    // link-reference definition is invisible content before it.
+    // 23 rule-named fixtures, plus the document-shape and definition-form cases D22
+    // and the QC2-001 transcription matrix add.
     assert_eq!(
         names.len(),
-        25,
-        "one negative fixture per rule, plus the two shape cases"
+        28,
+        "one negative fixture per rule, plus the shape and definition-form cases"
     );
 
     for name in names {

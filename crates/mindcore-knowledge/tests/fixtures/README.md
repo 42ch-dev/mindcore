@@ -65,6 +65,9 @@ content_before_h1,negative-metadata-unterminated.md,0..4
 content_before_h1,negative-metadata-unterminated.md,4..35
 metadata_value_invalid,negative-metadata-value-invalid.md,20..23
 content_before_h1,negative-link-reference-before-h1.md,40..65
+content_before_h1,negative-link-reference-titled.md,40..75
+content_before_h1,negative-link-reference-multiline-destination.md,40..67
+content_before_h1,negative-link-reference-balanced-parens.md,40..71
 trailing_whitespace,negative-trailing-whitespace.md,84..85
 ```
 

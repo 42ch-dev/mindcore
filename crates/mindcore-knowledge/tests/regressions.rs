@@ -575,6 +575,51 @@ fn a_real_definition_before_the_h1_reports_its_exact_range() {
     );
 }
 
+/// Interior 0↔1: inserting the FIRST interior blank line between two adjacent
+/// section headings is significant. The normaliser collapses an interior run of 1..n
+/// to exactly one line, so a run that did not exist becoming a run of one changes the
+/// document digest. This is the companion to the existing 1↔n vector.
+#[test]
+fn the_first_interior_blank_line_between_headings_changes_the_document_digest() {
+    let adjacent = format!("{PRE}## One {{#one kind=n}}\nbody\n## Two {{#two kind=n}}\nbody\n");
+    let separated = format!("{PRE}## One {{#one kind=n}}\nbody\n\n## Two {{#two kind=n}}\nbody\n");
+    let (before, after) = (compile(&adjacent), compile(&separated));
+    assert_eq!(rules(&before), Vec::<&str>::new());
+    assert_eq!(rules(&after), Vec::<&str>::new());
+    assert_ne!(
+        before.digest, after.digest,
+        "a 0-to-1 interior run is not equivalent to a length change"
+    );
+    // The following 1-to-2 change is invisible, which is the contrast that makes the
+    // 0-to-1 assertion above meaningful.
+    let longer = format!("{PRE}## One {{#one kind=n}}\nbody\n\n\n## Two {{#two kind=n}}\nbody\n");
+    assert_eq!(
+        after.digest,
+        compile(&longer).digest,
+        "lengthening an existing interior run is not drift"
+    );
+}
+
+/// Interior 0↔1 inside a section body: the first blank line in a body changes that
+/// section's fingerprint, while a second one does not.
+#[test]
+fn the_first_blank_line_inside_a_section_body_changes_the_fingerprint() {
+    let tight = format!("{PRE}## Sec {{#s kind=n}}\nline one\nline two\n");
+    let one = format!("{PRE}## Sec {{#s kind=n}}\nline one\n\nline two\n");
+    let two = format!("{PRE}## Sec {{#s kind=n}}\nline one\n\n\nline two\n");
+    let tight_fp = fingerprint(&tight, "s");
+    let one_fp = fingerprint(&one, "s");
+    assert_ne!(
+        tight_fp, one_fp,
+        "a 0-to-1 interior run in the body changes the fingerprint"
+    );
+    assert_eq!(
+        one_fp,
+        fingerprint(&two, "s"),
+        "lengthening that run to two does not"
+    );
+}
+
 /// QC3-02: many headings on one physical line must not cost a rescan of that line
 /// per heading. A bare `\r` ends an ATX heading for the pinned parser, so `n` copies
 /// of `##\r` with no LF between them are `n` headings whose physical line start is the

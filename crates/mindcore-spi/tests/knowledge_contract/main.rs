@@ -204,14 +204,13 @@ fn headings(bytes: &[u8]) -> Vec<(usize, String, usize)> {
             None | Some(b' ' | b'\t' | b'\n')
         );
         if (1..=6).contains(&level) && separated {
-            // The text starts after the marker run and the single separating space,
-            // so `id_span` is the text itself and not `# ` plus part of it.
-            let text_start = offset + indent + level + 1;
-            found.push((
-                offset + indent,
-                trimmed[level..].trim().to_owned(),
-                text_start,
-            ));
+            // The text starts after the marker run and ALL the separating whitespace,
+            // not after an assumed single space, so a multi-space heading still yields a
+            // real text slice rather than one shifted into the gap.
+            let after_marker = &trimmed[level..];
+            let gap = after_marker.len() - after_marker.trim_start().len();
+            let text_start = offset + indent + level + gap;
+            found.push((offset + indent, after_marker.trim().to_owned(), text_start));
         }
         offset += line.len();
     }
@@ -508,6 +507,15 @@ fn line_compiler_splits_atx_headings_into_half_open_spans() {
     // `# Alp`, which is why asserting the enclosing span alone proves nothing here.
     assert_eq!(&V2[alpha.id_span.clone()], b"Alpha");
     assert_eq!(&V2[beta.id_span.clone()], b"Beta");
+    // A heading whose marker is followed by more than one space still slices its text,
+    // not the gap: the offset comes from the real text start.
+    let wide = LineCompiler
+        .compile(b"#   Wide\n\nbody\n")
+        .expect("compile");
+    assert_eq!(
+        &b"#   Wide\n\nbody\n"[wide.sections[0].id_span.clone()],
+        b"Wide"
+    );
     // Preceded by exactly `# ` (the marker and its one separating space).
     assert_eq!(&V2[alpha.id_span.start - 2..alpha.id_span.start], b"# ");
     // The span digest covers the span's exact bytes, trailing blank line and all.
