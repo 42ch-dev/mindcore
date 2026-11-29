@@ -24,6 +24,10 @@ pub async fn publish(
     candidate: &Candidate,
 ) -> Result<DocumentVersion, KnowledgeError> {
     stage::require_live(repo, attempt)?;
+    let _fence = stage::Fence::acquire(repo, &attempt.0)?;
+    // Re-check under the fence: a `discard` that finished before this call must
+    // not be overtaken by a publication that passed its liveness check earlier.
+    stage::require_live(repo, attempt)?;
     let staged = resolve(repo, attempt, candidate)?;
 
     let name = refs::document_head(&candidate.document)?;
@@ -41,36 +45,20 @@ pub async fn publish(
         });
     }
 
-    // The head compare-and-swap is the publication: a create is
-    // `MustNotExist`, an advance is `MustExistAndMatch` the staged parent.
-    match current {
+    // The head compare-and-swap is the publication. A create is `MustNotExist`; an
+    // advance compares against the exact parent the staged commit recorded, not
+    // against whatever head this call happened to read, so two same-version heads
+    // can never be substituted for one another.
+    match staged.parent {
         None => match repo.cas_create(&name, staged.commit)? {
             Cas::Applied => {}
-            Cas::Refused(Precondition::Exists) => {
-                return Err(KnowledgeError::StaleBase {
-                    document: stage::label(&candidate.document),
-                    expected,
-                    current: 0,
-                })
-            }
+            Cas::Refused(Precondition::Exists) => return Err(stale(repo, candidate, expected)),
             Cas::Refused(other) => return Err(stage::busy(other)),
         },
         Some(parent) => match repo.cas_advance(&name, parent, staged.commit)? {
             Cas::Applied => {}
             Cas::Refused(Precondition::Mismatch | Precondition::Missing) => {
-                let current = repo
-                    .read_ref(&name)?
-                    .map(|commit| {
-                        objects::read_trailers(&repo.local(), commit)
-                            .map(|trailers| trailers.version)
-                    })
-                    .transpose()?
-                    .unwrap_or(0);
-                return Err(KnowledgeError::StaleBase {
-                    document: stage::label(&candidate.document),
-                    expected,
-                    current,
-                });
+                return Err(stale(repo, candidate, expected))
             }
             Cas::Refused(other) => return Err(stage::busy(other)),
         },
@@ -95,6 +83,26 @@ pub async fn publish(
     })
 }
 
+/// The `StaleBase` a lost head compare-and-swap reports, naming the version the
+/// head now carries. The re-read is a witness, not a fact the caller may act on:
+/// the head can move again between it and the answer.
+fn stale(repo: &Repo, candidate: &Candidate, expected: u64) -> KnowledgeError {
+    let current = refs::document_head(&candidate.document)
+        .and_then(|name| repo.read_ref(&name))
+        .and_then(|head| match head {
+            Some(commit) => {
+                objects::read_trailers(&repo.local(), commit).map(|trailers| trailers.version)
+            }
+            None => Ok(0),
+        })
+        .unwrap_or(0);
+    KnowledgeError::StaleBase {
+        document: stage::label(&candidate.document),
+        expected,
+        current,
+    }
+}
+
 /// The capability name the seam uses for related-set publication. This provider
 /// answers it until the batch task takes that member over; it is not the read-only
 /// face, because one document does publish here.
@@ -105,6 +113,7 @@ mod tests {
     use mindcore_spi::knowledge::{DocumentRef, DocumentStore, StageRequest};
 
     use super::super::GitDocumentStore;
+    use super::stale;
 
     fn entry(id: &str) -> DocumentRef {
         DocumentRef {
@@ -223,6 +232,118 @@ mod tests {
         assert_eq!(
             store.publish(&attempt, &candidate).await,
             Err(mindcore_spi::knowledge::KnowledgeError::StagingExpired)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lost_create_race_reports_the_winning_version_and_keeps_the_credential() {
+        let (_dir, store) = store().await;
+        let document = entry("race-witness");
+        let first = store.begin_attempt().await.expect("attempt");
+        let second = store.begin_attempt().await.expect("attempt");
+        // Both stage against the absent head, so only the publish-time CAS decides.
+        let one = stage_one(&store, &first, &document, None, b"# One\n").await;
+        let two = stage_one(&store, &second, &document, None, b"# Two\n").await;
+        store.publish(&first, &one).await.expect("first wins");
+
+        assert_eq!(
+            store.publish(&second, &two).await,
+            Err(mindcore_spi::knowledge::KnowledgeError::StaleBase {
+                document: "mind:contract/race-witness".to_owned(),
+                expected: 0,
+                // The winner's version, not the hardcoded zero.
+                current: 1,
+            })
+        );
+        // The loser keeps its credential, so the caller can tell a race from an
+        // expired staging ref.
+        assert_eq!(
+            store.publish(&second, &two).await,
+            Err(mindcore_spi::knowledge::KnowledgeError::StaleBase {
+                document: "mind:contract/race-witness".to_owned(),
+                expected: 0,
+                current: 1,
+            }),
+            "the refused credential must still resolve"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_head_swap_names_the_parent_recorded_at_stage() {
+        // Reaching the CAS branch needs the pre-check to pass, so the rival head
+        // carries the same *version* and a different *commit*: only an exact-parent
+        // compare can refuse it.
+        let (_dir, store) = store().await;
+        let document = entry("exact-parent");
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let root = stage_one(&store, &attempt, &document, None, b"# A\n").await;
+        store.publish(&attempt, &root).await.expect("v1");
+        let root_id: gix::hash::ObjectId = root.commit.0.parse().expect("object id");
+
+        // Stage version 2 against the recorded parent, then rewrite the head's
+        // version-1 commit to a different object. The pre-check still sees 1.
+        let v2 = stage_one(&store, &attempt, &document, Some(1), b"# B\n").await;
+        let rival = crate::store::objects::write_document(
+            &store.repo().local(),
+            &document,
+            "docs/a.md",
+            b"# rewritten\n",
+            None,
+            1,
+        )
+        .expect("rival v1");
+        let name = crate::store::refs::document_head(&document).expect("ref");
+        assert_eq!(
+            store.repo().cas_advance(&name, root_id, rival),
+            Ok(crate::store::Cas::Applied)
+        );
+
+        // Same version, different commit: a version-only precondition would
+        // publish, the recorded parent cannot be substituted.
+        assert_eq!(
+            store.publish(&attempt, &v2).await,
+            Err(mindcore_spi::knowledge::KnowledgeError::StaleBase {
+                document: "mind:contract/exact-parent".to_owned(),
+                expected: 1,
+                current: 1,
+            })
+        );
+        assert_eq!(
+            store.repo().read_ref(&name).expect("read"),
+            Some(rival),
+            "the rival head is untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lost_head_swap_reports_the_head_it_observed() {
+        // The witness the create and update branches share. A sequential test
+        // cannot force a lost CAS past the pre-check, so the function is presented
+        // a real head directly — that is what pins the answer to the observed
+        // version rather than a hardcoded zero.
+        let (_dir, store) = store().await;
+        let document = entry("witness");
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let candidate = stage_one(&store, &attempt, &document, None, b"# W\n").await;
+        let commit = crate::store::objects::write_document(
+            &store.repo().local(),
+            &document,
+            "docs/a.md",
+            b"# head\n",
+            None,
+            1,
+        )
+        .expect("commit");
+        let name = crate::store::refs::document_head(&document).expect("ref");
+        store.repo().cas_create(&name, commit).expect("create");
+
+        assert_eq!(
+            stale(store.repo(), &candidate, 0),
+            mindcore_spi::knowledge::KnowledgeError::StaleBase {
+                document: "mind:contract/witness".to_owned(),
+                expected: 0,
+                current: 1,
+            }
         );
     }
 }

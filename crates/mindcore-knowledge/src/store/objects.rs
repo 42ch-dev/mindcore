@@ -32,12 +32,21 @@ const REVOKED_MARKER: &str = "mindcore-attempt: revoked";
 
 const TRAILER_VERSION: &str = "Document-Version: ";
 const TRAILER_STATE: &str = "Document-State: ";
+/// The staged document's address, escaped as one component per field. This is the
+/// binding of a staging credential to its address: neither the staging ref name nor
+/// the version/state trailers can carry it, and a candidate's `DocumentRef` is a
+/// caller-held value. `%` never appears literally in an encoded component (it opens
+/// an escape token), so the separator is unambiguous.
+const TRAILER_ADDRESS: &str = "Document-Address: ";
 
 /// What a document commit's trailers say.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Trailers {
     pub version: u64,
     pub deleted: bool,
+    /// The two encoded components naming the document, or `None` for a commit this
+    /// store did not write as a document version.
+    pub address: Option<(String, String)>,
 }
 
 /// The two attempt sentinel object ids, computed once when the store opens.
@@ -113,6 +122,7 @@ fn sentinel_commit(repo: &gix::Repository, message: &str) -> Result<ObjectId, Kn
 /// the empty tree, and `Document-State: deleted`.
 pub fn write_document(
     repo: &gix::Repository,
+    document: &mindcore_spi::knowledge::DocumentRef,
     path: &str,
     bytes: &[u8],
     parent: Option<ObjectId>,
@@ -134,9 +144,13 @@ pub fn write_document(
         email: IDENTITY_EMAIL.into(),
         time: &time,
     };
+    let address = address_of(document)?;
     let message = format!(
-        "mindcore document v{version}\n\n{TRAILER_VERSION}{version}\n{TRAILER_STATE}{}\n",
-        if deleted { "deleted" } else { "live" }
+        "mindcore document v{version}\n\n{TRAILER_VERSION}{version}\n{TRAILER_STATE}{}\n\
+         {TRAILER_ADDRESS}{}/{}\n",
+        if deleted { "deleted" } else { "live" },
+        address.0,
+        address.1
     );
     let commit = repo
         .new_commit_as(
@@ -235,6 +249,7 @@ pub fn read_trailers(repo: &gix::Repository, commit: ObjectId) -> Result<Trailer
     let mut trailers = Trailers {
         version: 0,
         deleted: false,
+        address: None,
     };
     let mut seen_version = false;
     let mut seen_state = false;
@@ -257,9 +272,16 @@ pub fn read_trailers(repo: &gix::Repository, commit: ObjectId) -> Result<Trailer
                 }
             };
             seen_state = true;
+        } else if let Some(value) = line.strip_prefix(TRAILER_ADDRESS) {
+            let (collection, entry_id) = value.split_once('/').ok_or_else(|| {
+                KnowledgeError::ProviderFailed(format!(
+                    "commit {commit} has a malformed address trailer"
+                ))
+            })?;
+            trailers.address = Some((collection.to_owned(), entry_id.to_owned()));
         }
     }
-    if !seen_version || !seen_state {
+    if !seen_version || !seen_state || trailers.address.is_none() {
         return Err(KnowledgeError::ProviderFailed(format!(
             "commit {commit} is not a document commit"
         )));
@@ -314,6 +336,16 @@ fn lookup_object<'repo>(
     }
 }
 
+/// The two encoded components naming `document`.
+pub fn address_of(
+    document: &mindcore_spi::knowledge::DocumentRef,
+) -> Result<(String, String), KnowledgeError> {
+    Ok((
+        crate::store::refs::enc("collection", document.collection.as_bytes())?,
+        crate::store::refs::enc("entry id", document.entry_id.as_bytes())?,
+    ))
+}
+
 fn provider_failed(error: gix::Error) -> KnowledgeError {
     KnowledgeError::ProviderFailed(error.to_string())
 }
@@ -321,6 +353,17 @@ fn provider_failed(error: gix::Error) -> KnowledgeError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn objects_address() -> (String, String) {
+        address_of(&document()).expect("address")
+    }
+
+    fn document() -> mindcore_spi::knowledge::DocumentRef {
+        mindcore_spi::knowledge::DocumentRef {
+            collection: "mind".to_owned(),
+            entry_id: "doc".to_owned(),
+        }
+    }
 
     fn repository() -> (tempfile::TempDir, gix::Repository) {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -347,18 +390,21 @@ mod tests {
     #[test]
     fn a_root_commit_has_version_one_and_no_parent() {
         let (_dir, repo) = repository();
-        let commit = write_document(&repo, "docs/a", b"body", None, 1).expect("commit");
+        let commit =
+            write_document(&repo, &document(), "docs/a", b"body", None, 1).expect("commit");
 
         assert!(parent_list(&repo, commit).is_empty());
         assert_eq!(
             raw_message(&repo, commit),
-            "mindcore document v1\n\nDocument-Version: 1\nDocument-State: live\n"
+            "mindcore document v1\n\nDocument-Version: 1\nDocument-State: live\n\
+             Document-Address: mind/doc\n"
         );
         assert_eq!(
             read_trailers(&repo, commit).expect("trailers"),
             Trailers {
                 version: 1,
-                deleted: false
+                deleted: false,
+                address: Some(objects_address())
             }
         );
         assert_eq!(read_document(&repo, commit).expect("bytes"), b"body");
@@ -367,8 +413,9 @@ mod tests {
     #[test]
     fn a_tombstone_has_the_empty_tree_and_exactly_one_parent() {
         let (_dir, repo) = repository();
-        let root = write_document(&repo, "docs/a", b"body", None, 1).expect("root");
-        let tombstone = write_document(&repo, "docs/a", b"", Some(root), 2).expect("tombstone");
+        let root = write_document(&repo, &document(), "docs/a", b"body", None, 1).expect("root");
+        let tombstone =
+            write_document(&repo, &document(), "docs/a", b"", Some(root), 2).expect("tombstone");
 
         // Read the stored objects through gix directly: a zero-byte blob, a
         // second parent, or renamed trailers all have to fail here, not merely
@@ -376,7 +423,8 @@ mod tests {
         assert_eq!(parent_list(&repo, tombstone), vec![root]);
         assert_eq!(
             raw_message(&repo, tombstone),
-            "mindcore document v2\n\nDocument-Version: 2\nDocument-State: deleted\n"
+            "mindcore document v2\n\nDocument-Version: 2\nDocument-State: deleted\n\
+             Document-Address: mind/doc\n"
         );
         let tree = repo
             .find_commit(tombstone)
@@ -390,13 +438,15 @@ mod tests {
             read_trailers(&repo, tombstone).expect("trailers"),
             Trailers {
                 version: 2,
-                deleted: true
+                deleted: true,
+                address: Some(objects_address())
             }
         );
         assert_eq!(read_document(&repo, tombstone).expect("bytes"), b"");
         assert_eq!(
             raw_message(&repo, root),
-            "mindcore document v1\n\nDocument-Version: 1\nDocument-State: live\n"
+            "mindcore document v1\n\nDocument-Version: 1\nDocument-State: live\n\
+             Document-Address: mind/doc\n"
         );
     }
 
@@ -453,7 +503,8 @@ mod tests {
     #[test]
     fn a_corrupt_loose_object_is_a_provider_failure() {
         let (dir, repo) = repository();
-        let commit = write_document(&repo, "docs/a", b"body", None, 1).expect("commit");
+        let commit =
+            write_document(&repo, &document(), "docs/a", b"body", None, 1).expect("commit");
         let hex = commit.to_string();
         let loose = dir.path().join("objects").join(&hex[..2]).join(&hex[2..]);
         {
@@ -485,10 +536,11 @@ mod tests {
     #[test]
     fn a_nested_path_stores_the_blob_at_the_leaf() {
         let (_dir, repo) = repository();
-        let commit = write_document(&repo, "mind/docs/a", b"nested", None, 1).expect("commit");
+        let commit =
+            write_document(&repo, &document(), "mind/docs/a", b"nested", None, 1).expect("commit");
         assert_eq!(read_document(&repo, commit).expect("bytes"), b"nested");
         assert_eq!(
-            write_document(&repo, "docs//a", b"x", None, 1),
+            write_document(&repo, &document(), "docs//a", b"x", None, 1),
             Err(KnowledgeError::InvalidDocument(
                 "path has an empty segment: docs//a".to_owned()
             ))
@@ -518,8 +570,8 @@ mod tests {
     #[test]
     fn equal_bytes_share_one_blob_and_clocks_stay_out_of_record_commits() {
         let (_dir, repo) = repository();
-        let a = write_document(&repo, "a", b"same", None, 1).expect("a");
-        let b = write_document(&repo, "b", b"same", None, 1).expect("b");
+        let a = write_document(&repo, &document(), "a", b"same", None, 1).expect("a");
+        let b = write_document(&repo, &document(), "b", b"same", None, 1).expect("b");
         let a_blob = repo
             .find_commit(a)
             .expect("commit")

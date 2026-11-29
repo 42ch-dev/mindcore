@@ -12,6 +12,23 @@
 //!
 //! `discard` writes the revocation marker before removing the staging set, so a
 //! crash in between leaves staging refs that recovery deletes.
+//!
+//! # The attempt fence
+//!
+//! Liveness is checked, and then the mutation happens, as two ref operations. A
+//! concurrent `discard` between them would revoke and sweep an attempt whose
+//! `stage` had already passed its check, so the store serialises the two: every
+//! mutating transition of one attempt holds an exclusive advisory lock on that
+//! attempt's own file under the repository's `mindcore-locks/` directory.
+//!
+//! The lock is per attempt, not Mind-wide, and it is held only for the span of one
+//! operation — `stage`, `publish` or `discard` — so unrelated documents and
+//! unrelated attempts never wait on each other. It is a filesystem lock rather than
+//! a ref because a ref edit locks and releases by itself and cannot be held out
+//! across the two operations the fence must cover. A process that ignores the lock
+//! (an older build, or a hand edit) can still race the pair; what the fence buys is
+//! that a `discard` which completes before a `stage` starts, or after it ends, is
+//! ordered against it, and `discard` re-reads the marker while holding it.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -29,6 +46,44 @@ const MINT_ATTEMPTS: u32 = 8;
 /// Attempt-id counter. It only decorrelates two mints inside one nanosecond; the
 /// ref create is what decides a name, so no two processes share this value.
 static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// One attempt's exclusive fence. The lock is released when the guard drops, which
+/// is also when a panicking operation releases it.
+pub struct Fence {
+    file: std::fs::File,
+}
+
+impl Fence {
+    /// Take the fence for `attempt`, creating its file if this is the first user.
+    ///
+    /// The directory sits beside `refs/` inside the repository: it is store state,
+    /// never a commit, and `gix` never reads it.
+    pub fn acquire(repo: &Repo, attempt: &str) -> Result<Self, KnowledgeError> {
+        let directory = repo.path().join("mindcore-locks");
+        std::fs::create_dir_all(&directory).map_err(|error| {
+            KnowledgeError::ProviderFailed(format!("attempt fence directory: {error}"))
+        })?;
+        let path = directory.join(refs::enc("attempt", attempt.as_bytes())?);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|error| {
+                KnowledgeError::ProviderFailed(format!("attempt fence {attempt}: {error}"))
+            })?;
+        file.lock().map_err(|error| {
+            KnowledgeError::ProviderFailed(format!("attempt fence {attempt}: {error}"))
+        })?;
+        Ok(Self { file })
+    }
+}
+
+impl Drop for Fence {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
 
 /// What an attempt's marker currently says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,8 +146,20 @@ pub async fn stage(
     request: StageRequest<'_>,
 ) -> Result<StagedCandidate, KnowledgeError> {
     require_live(repo, request.attempt)?;
+    let _fence = Fence::acquire(repo, &request.attempt.0)?;
+    // Re-check under the fence: the first read is what makes a released attempt
+    // refuse before any object is written, this one is what makes it refuse before
+    // the staging ref exists.
+    require_live(repo, request.attempt)?;
 
-    let head = super::history::head(repo, request.document).await?;
+    // One observation of the head supplies both the version and the parent the
+    // publication will compare-and-swap against. Reading the trailer version and
+    // then the ref again could pair a version from the old head with a parent from
+    // the new one.
+    let head_commit = repo.read_ref(&refs::document_head(request.document)?)?;
+    let head = head_commit
+        .map(|commit| objects::read_trailers(&repo.local(), commit))
+        .transpose()?;
     let parent = match (request.expected_base, &head) {
         // `Some(n)` names an existing version, so an absent head can never match
         // it — `Some(0)` included. Zero appears only in the payload.
@@ -104,8 +171,7 @@ pub async fn stage(
                     current: head.as_ref().map_or(0, |head| head.version),
                 });
             }
-            let name = refs::document_head(request.document)?;
-            repo.read_ref(&name)?
+            head_commit
         }
         (None, None) => {
             if request.bytes.is_empty() {
@@ -124,8 +190,14 @@ pub async fn stage(
     };
 
     let version = head.as_ref().map_or(1, |head| head.version + 1);
-    let commit =
-        objects::write_document(&repo.local(), request.path, request.bytes, parent, version)?;
+    let commit = objects::write_document(
+        &repo.local(),
+        request.document,
+        request.path,
+        request.bytes,
+        parent,
+        version,
+    )?;
 
     match repo.cas_create(&refs::staging(&request.attempt.0, commit)?, commit)? {
         Cas::Applied => {}
@@ -140,9 +212,12 @@ pub async fn stage(
 }
 
 /// What a resolved staging credential proves.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Staged {
     pub commit: gix::hash::ObjectId,
+    /// The parent commit read from the staged commit itself: the exact object the
+    /// publication must compare-and-swap against, or `None` for a root.
+    pub parent: Option<gix::hash::ObjectId>,
     pub trailers: Trailers,
 }
 
@@ -153,10 +228,10 @@ pub struct Staged {
 /// `StagingExpired`. A ref that still holds a different object is the same answer —
 /// a credential is only a claim on one commit.
 ///
-/// The document's address is the caller's, not the commit's: neither the staging
-/// ref nor the commit trailer block has a field for it (see the layout spec's
-/// commit shape). Trusting it does not widen authority, because holding the
-/// attempt credential already permits staging any address under that attempt.
+/// The candidate's address must be the one its commit recorded at `stage`, and the
+/// commit's tree must spell the candidate's path. Both are the binding of a
+/// credential to what it staged: a candidate staged and validated for one document
+/// cannot be submitted for another.
 pub fn resolve(
     repo: &Repo,
     attempt: &AttemptCredential,
@@ -174,17 +249,27 @@ pub fn resolve(
     }
     let trailers = objects::read_trailers(&repo.local(), commit)?;
     let named = gix::hash::ObjectId::from_hex(candidate.commit.0.as_bytes()).ok();
-    if named != Some(commit) || candidate.version != trailers.version {
+    let address = objects::address_of(&candidate.document)?;
+    if named != Some(commit)
+        || candidate.version != trailers.version
+        || trailers.address.as_ref() != Some(&address)
+    {
         return Err(KnowledgeError::InvalidDocument(format!(
             "candidate disagrees with its staged record: {}",
             label(&candidate.document)
         )));
     }
-    Ok(Staged { commit, trailers })
+    let parent = objects::first_parent(&repo.local(), commit)?;
+    Ok(Staged {
+        commit,
+        parent,
+        trailers,
+    })
 }
 
 /// `discard`: the revoked marker first, then the staging set.
 pub async fn discard(repo: &Repo, attempt: &AttemptCredential) -> Result<(), KnowledgeError> {
+    let _fence = Fence::acquire(repo, &attempt.0)?;
     match state(repo, attempt)? {
         Some(AttemptState::Revoked) => return Ok(()),
         Some(AttemptState::Live) => {}
@@ -215,9 +300,12 @@ pub fn sweep_staging(repo: &Repo, attempt: &str) -> Result<(), KnowledgeError> {
 
 /// `refs/mindcore/staging/<enc attempt>/` — the prefix every candidate of one
 /// attempt shares, so a sweep is one directory listing.
+///
+/// The trailing `/` is the component boundary. Without it, attempts `ab` and `abc`
+/// would share a prefix and releasing one would sweep the other's candidates.
 pub fn staging_prefix(attempt: &str) -> Result<String, KnowledgeError> {
     Ok(format!(
-        "{}/{}",
+        "{}/{}/",
         refs::STAGING_ROOT,
         refs::enc("attempt", attempt.as_bytes())?
     ))
@@ -430,8 +518,15 @@ mod tests {
         let (_dir, store) = store().await;
         let attempt = store.begin_attempt().await.expect("attempt");
         // Point the marker at a document commit: neither live nor revoked.
-        let commit = objects::write_document(&store.repo().local(), "docs/a", b"x", None, 1)
-            .expect("commit");
+        let commit = objects::write_document(
+            &store.repo().local(),
+            &entry("probe"),
+            "docs/a",
+            b"x",
+            None,
+            1,
+        )
+        .expect("commit");
         let name = refs::attempt(&attempt.0).expect("ref");
         let current = store.repo().read_ref(&name).expect("read").expect("marker");
         assert_eq!(
@@ -442,5 +537,226 @@ mod tests {
             state(store.repo(), &attempt),
             Err(KnowledgeError::ProviderFailed(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn a_candidate_cannot_be_reassigned_to_another_address() {
+        let (_dir, store) = store().await;
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let first = entry("first");
+        let second = entry("second");
+        let candidate = stage_one(&store, &attempt, &first, None, b"# Shared\n")
+            .await
+            .expect("stage");
+        let commit: gix::hash::ObjectId = candidate.commit.0.parse().expect("object id");
+
+        // Only the address is changed; the commit, version and credential are the
+        // ones staged for `first`.
+        let reassigned = StagedCandidate {
+            document: second.clone(),
+            ..candidate.clone()
+        };
+        assert_eq!(
+            store.publish(&attempt, &reassigned).await,
+            Err(KnowledgeError::InvalidDocument(
+                "candidate disagrees with its staged record: mind:contract/second".to_owned()
+            ))
+        );
+        // Neither head moved, and the original candidate is still publishable.
+        assert_eq!(store.head(&second).await.expect("head"), None);
+        assert_eq!(store.head(&first).await.expect("head"), None);
+        assert!(store
+            .repo()
+            .list_refs(&staging_prefix(&attempt.0).expect("prefix"))
+            .expect("listing")
+            .iter()
+            .any(|(_, target)| *target == commit));
+        assert_eq!(
+            store
+                .publish(&attempt, &candidate)
+                .await
+                .expect("the original publishes"),
+            mindcore_spi::knowledge::DocumentVersion {
+                document: first,
+                version: 1
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn two_addresses_sharing_one_path_and_payload_stage_separately() {
+        // Distinct addresses may share a path, and identical bytes may yield the
+        // same commit id inside one wall-clock second; the address trailer is what
+        // keeps the two candidates apart.
+        let (_dir, store) = store().await;
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let left = DocumentRef {
+            collection: "a/b".to_owned(),
+            entry_id: "c".to_owned(),
+        };
+        let right = DocumentRef {
+            collection: "a".to_owned(),
+            entry_id: "b/c".to_owned(),
+        };
+        let one = store
+            .stage(StageRequest {
+                document: &left,
+                path: "docs/shared.md",
+                bytes: b"# Shared\n",
+                expected_base: None,
+                attempt: &attempt,
+            })
+            .await
+            .expect("left");
+        let two = store
+            .stage(StageRequest {
+                document: &right,
+                path: "docs/shared.md",
+                bytes: b"# Shared\n",
+                expected_base: None,
+                attempt: &attempt,
+            })
+            .await
+            .expect("right");
+
+        assert_eq!(
+            store.publish(&attempt, &one).await.expect("publish left"),
+            mindcore_spi::knowledge::DocumentVersion {
+                document: left.clone(),
+                version: 1
+            }
+        );
+        assert_eq!(
+            store.publish(&attempt, &two).await.expect("publish right"),
+            mindcore_spi::knowledge::DocumentVersion {
+                document: right.clone(),
+                version: 1
+            }
+        );
+        assert_eq!(
+            store
+                .head(&left)
+                .await
+                .expect("left head")
+                .map(|h| h.version),
+            Some(1)
+        );
+        assert_eq!(
+            store
+                .head(&right)
+                .await
+                .expect("right head")
+                .map(|h| h.version),
+            Some(1)
+        );
+    }
+
+    #[tokio::test]
+    async fn sweeping_one_attempt_leaves_a_prefix_neighbour_alone() {
+        let (_dir, store) = store().await;
+        let repo = store.repo();
+        // Two minted names where one is a strict string prefix of the other — the
+        // shape a shared timestamp with counters 1 and 10 produces.
+        let short = AttemptCredential("ab".to_owned());
+        let long = AttemptCredential("abc".to_owned());
+        for attempt in [&short, &long] {
+            assert_eq!(
+                repo.cas_create(
+                    &refs::attempt(&attempt.0).expect("ref"),
+                    repo.sentinels().live
+                ),
+                Ok(Cas::Applied)
+            );
+        }
+        let keep = objects::write_document(
+            &repo.local(),
+            &entry("kept"),
+            "docs/a",
+            b"# Kept\n",
+            None,
+            1,
+        )
+        .expect("commit");
+        assert_eq!(
+            repo.cas_create(&refs::staging("abc", keep).expect("ref"), keep),
+            Ok(Cas::Applied)
+        );
+
+        sweep_staging(repo, "ab").expect("sweep the neighbour's own set");
+        assert_eq!(
+            repo.read_ref(&refs::staging("abc", keep).expect("ref"))
+                .expect("read"),
+            Some(keep),
+            "a sibling attempt's candidate must survive the sweep"
+        );
+    }
+
+    /// Whether an attempt's fence reads as held from a second handle, the way a
+    /// concurrent process would see it.
+    fn fence_is_held(repo: &crate::store::Repo, attempt: &str) -> bool {
+        let path = repo
+            .path()
+            .join("mindcore-locks")
+            .join(refs::enc("attempt", attempt.as_bytes()).expect("name"));
+        let Ok(file) = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+        else {
+            return false;
+        };
+        match file.try_lock() {
+            Ok(()) => {
+                let _ = file.unlock();
+                false
+            }
+            Err(_) => true,
+        }
+    }
+
+    #[tokio::test]
+    async fn stage_and_discard_hold_the_attempt_fence() {
+        // The fence is what orders a completed `discard` against a `stage` that
+        // began before it. The observable contract is that each mutating operation
+        // holds it while it runs, which a second handle can see.
+        let (_dir, store) = store().await;
+        let attempt = store.begin_attempt().await.expect("attempt");
+        assert!(!fence_is_held(store.repo(), &attempt.0), "idle: no fence");
+
+        {
+            let _held = Fence::acquire(store.repo(), &attempt.0).expect("fence");
+            assert!(
+                fence_is_held(store.repo(), &attempt.0),
+                "a held fence must read as held from another handle"
+            );
+        }
+        assert!(!fence_is_held(store.repo(), &attempt.0), "released on drop");
+
+        // Ordered after a completed discard: the marker is revoked under the
+        // fence, so a stage that follows observes it.
+        store.discard(&attempt).await.expect("discard");
+        assert_eq!(
+            stage_one(&store, &attempt, &entry("late"), None, b"# Late\n").await,
+            Err(KnowledgeError::AttemptRevoked)
+        );
+        assert!(store
+            .repo()
+            .list_refs(&staging_prefix(&attempt.0).expect("prefix"))
+            .expect("listing")
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_fence_is_per_attempt_not_global() {
+        let (_dir, store) = store().await;
+        let one = store.begin_attempt().await.expect("attempt");
+        let two = store.begin_attempt().await.expect("attempt");
+        let held = Fence::acquire(store.repo(), &one.0).expect("fence");
+        // A second attempt's fence is a different file, so it is free while the
+        // first is held — the fence is per attempt, not Mind-wide.
+        assert!(fence_is_held(store.repo(), &one.0));
+        assert!(!fence_is_held(store.repo(), &two.0));
+        drop(held);
     }
 }

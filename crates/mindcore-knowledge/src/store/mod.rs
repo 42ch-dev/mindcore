@@ -461,7 +461,8 @@ mod tests {
         let (_dir, repo) = store();
         let path = "docs/a";
         let name = refs::document_head(&mind_contract("a")).expect("ref");
-        let root = write_document(&repo.local(), path, b"body", None, 1).expect("commit");
+        let root = write_document(&repo.local(), &mind_contract("a"), path, b"body", None, 1)
+            .expect("commit");
 
         assert_eq!(repo.cas_create(&name, root), Ok(Cas::Applied));
         let head = repo.read_ref(&name).expect("read").expect("head");
@@ -479,14 +480,29 @@ mod tests {
     fn a_create_against_an_existing_head_is_refused() {
         let (_dir, repo) = store();
         let name = refs::document_head(&mind_contract("a")).expect("ref");
-        let root = write_document(&repo.local(), "docs/a", b"body", None, 1).expect("root");
+        let root = write_document(
+            &repo.local(),
+            &mind_contract("a"),
+            "docs/a",
+            b"body",
+            None,
+            1,
+        )
+        .expect("root");
         assert_eq!(repo.cas_create(&name, root), Ok(Cas::Applied));
 
         // Different bytes, so the candidate is certainly not the id already stored
         // and the refusal must come from the typed precondition, not from gix's
         // same-value no-op path.
-        let different =
-            write_document(&repo.local(), "docs/a", b"other bytes", None, 1).expect("different");
+        let different = write_document(
+            &repo.local(),
+            &mind_contract("a"),
+            "docs/a",
+            b"other bytes",
+            None,
+            1,
+        )
+        .expect("different");
         assert_ne!(different, root);
         assert_eq!(
             repo.cas_create(&name, different),
@@ -505,11 +521,26 @@ mod tests {
     fn a_tombstone_appends_and_keeps_the_head() {
         let (_dir, repo) = store();
         let name = refs::document_head(&mind_contract("a")).expect("ref");
-        let root = write_document(&repo.local(), "docs/a", b"body", None, 1).expect("root");
+        let root = write_document(
+            &repo.local(),
+            &mind_contract("a"),
+            "docs/a",
+            b"body",
+            None,
+            1,
+        )
+        .expect("root");
         assert_eq!(repo.cas_create(&name, root), Ok(Cas::Applied));
 
-        let tombstone =
-            write_document(&repo.local(), "docs/a", b"", Some(root), 2).expect("tombstone");
+        let tombstone = write_document(
+            &repo.local(),
+            &mind_contract("a"),
+            "docs/a",
+            b"",
+            Some(root),
+            2,
+        )
+        .expect("tombstone");
         assert_eq!(repo.cas_advance(&name, root, tombstone), Ok(Cas::Applied));
         let head = repo.read_ref(&name).expect("read").expect("head");
         assert_eq!(head, tombstone);
@@ -517,7 +548,8 @@ mod tests {
             read_trailers(&repo.local(), head).expect("trailers"),
             objects::Trailers {
                 version: 2,
-                deleted: true
+                deleted: true,
+                address: Some(objects::address_of(&mind_contract("a")).expect("address"))
             }
         );
         assert_eq!(
@@ -536,8 +568,24 @@ mod tests {
     fn a_lost_compare_and_swap_reports_the_observation() {
         let (_dir, repo) = store();
         let name = refs::document_head(&mind_contract("a")).expect("ref");
-        let root = write_document(&repo.local(), "docs/a", b"one", None, 1).expect("root");
-        let other = write_document(&repo.local(), "docs/a", b"two", None, 1).expect("other");
+        let root = write_document(
+            &repo.local(),
+            &mind_contract("a"),
+            "docs/a",
+            b"one",
+            None,
+            1,
+        )
+        .expect("root");
+        let other = write_document(
+            &repo.local(),
+            &mind_contract("a"),
+            "docs/a",
+            b"two",
+            None,
+            1,
+        )
+        .expect("other");
         assert_eq!(repo.cas_create(&name, root), Ok(Cas::Applied));
 
         assert_eq!(
@@ -569,10 +617,24 @@ mod tests {
         let lower = refs::document_head(&mind_contract("doc")).expect("ref");
         assert_ne!(upper, lower);
 
-        let upper_commit =
-            write_document(&repo.local(), "docs/Doc", b"upper", None, 1).expect("upper");
-        let lower_commit =
-            write_document(&repo.local(), "docs/doc", b"lower", None, 1).expect("lower");
+        let upper_commit = write_document(
+            &repo.local(),
+            &mind_contract("a"),
+            "docs/Doc",
+            b"upper",
+            None,
+            1,
+        )
+        .expect("upper");
+        let lower_commit = write_document(
+            &repo.local(),
+            &mind_contract("a"),
+            "docs/doc",
+            b"lower",
+            None,
+            1,
+        )
+        .expect("lower");
         assert_eq!(repo.cas_create(&upper, upper_commit), Ok(Cas::Applied));
         assert_eq!(repo.cas_create(&lower, lower_commit), Ok(Cas::Applied));
 
@@ -619,7 +681,15 @@ mod tests {
     fn a_storage_fault_is_not_reported_as_an_absent_ref() {
         let (dir, repo) = store();
         let name = refs::document_head(&mind_contract("a")).expect("ref");
-        let root = write_document(&repo.local(), "docs/a", b"one", None, 1).expect("root");
+        let root = write_document(
+            &repo.local(),
+            &mind_contract("a"),
+            "docs/a",
+            b"one",
+            None,
+            1,
+        )
+        .expect("root");
 
         // A file where the ref's parent directory belongs makes the lock write
         // fail with a native I/O error. `gix-error` classifies some of those as
@@ -643,7 +713,15 @@ mod tests {
     fn a_held_ref_lock_is_reported_as_busy() {
         let (dir, repo) = store();
         let name = refs::document_head(&mind_contract("a")).expect("ref");
-        let root = write_document(&repo.local(), "docs/a", b"one", None, 1).expect("root");
+        let root = write_document(
+            &repo.local(),
+            &mind_contract("a"),
+            "docs/a",
+            b"one",
+            None,
+            1,
+        )
+        .expect("root");
         // A stale lock file is what a concurrent writer leaves while it edits.
         let lock = dir.path().join(format!("{name}.lock"));
         std::fs::create_dir_all(lock.parent().expect("parent")).expect("dirs");
@@ -682,7 +760,15 @@ mod tests {
     fn writes_materialise_no_working_tree_for_the_document_path() {
         let (dir, repo) = store();
         let name = refs::document_head(&mind_contract("a")).expect("ref");
-        let root = write_document(&repo.local(), "mind/docs/a", b"body", None, 1).expect("commit");
+        let root = write_document(
+            &repo.local(),
+            &mind_contract("a"),
+            "mind/docs/a",
+            b"body",
+            None,
+            1,
+        )
+        .expect("commit");
         assert_eq!(repo.cas_create(&name, root), Ok(Cas::Applied));
 
         // The document's own path is what a checkout would create, and a bare

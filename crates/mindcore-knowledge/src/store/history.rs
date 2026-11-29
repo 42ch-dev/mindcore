@@ -16,7 +16,7 @@ use super::refs;
 use super::Repo;
 
 /// One version, oldest first.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Version {
     pub commit: gix::hash::ObjectId,
     pub trailers: Trailers,
