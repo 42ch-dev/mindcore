@@ -15,11 +15,11 @@
 use mindcore_knowledge::store::GitDocumentStore;
 use mindcore_spi::knowledge::{AttemptCredential, DocumentRef, DocumentStore, PublishOutcome};
 use mindcore_sqlite::entry::{
-    insert_finding, Dependency, DependencyMove, IntentTarget, WriteIntent,
+    insert_finding_row, Dependency, DependencyMove, IntentTarget, WriteIntent,
 };
 use serde_json::{Map, Value};
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
-use sqlx::SqlitePool;
+use sqlx::SqliteConnection;
 
 macro_rules! ok {
     ($result:expr) => {
@@ -68,6 +68,11 @@ pub fn declare(
     }
     let mut dependencies = Vec::with_capacity(members.len());
     for member in members {
+        if !member.is_object() {
+            return invalid(format!(
+                "a dependency must be an object with collection, entry_id and version: {member}"
+            ));
+        }
         let Ok(dependency) = serde_json::from_value::<Dependency>(member.clone()) else {
             return invalid(format!(
                 "a dependency must be an object with collection, entry_id and version: {member}"
@@ -144,10 +149,15 @@ pub async fn check_dependencies(store: &GitDocumentStore, intent: &WriteIntent) 
 /// The post-publication finding (§4.3).
 ///
 /// Re-reads the same heads once; when any moved, records one finding per published outcome, naming
-/// the document that was written and the whole moved set. The write stands. `insert_finding` is
+/// the document that was written and the whole moved set. The write stands. `insert_finding_row` is
 /// idempotent by its primary key, so a repeated post-check writes nothing.
+///
+/// The findings land on the caller's connection, so the gate's I2 transaction commits them with the
+/// claim updates and the terminal receipt, and a failure part-way through the set rolls back every
+/// row written so far. The function acquires no pool connection: the tenant pool has exactly one,
+/// which the caller's I2 already holds.
 pub async fn record_dependency_moves(
-    pool: &SqlitePool,
+    conn: &mut SqliteConnection,
     store: &GitDocumentStore,
     intent: &WriteIntent,
     outcomes: &[PublishOutcome],
@@ -168,8 +178,8 @@ pub async fn record_dependency_moves(
         else {
             continue;
         };
-        ok!(insert_finding(
-            pool,
+        ok!(insert_finding_row(
+            &mut *conn,
             &intent.request_id,
             &document.collection,
             &document.entry_id,
@@ -490,6 +500,19 @@ mod tests {
             assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
             assert_eq!(reason(&reject), None, "a malformed member names no rule");
         }
+        // A member is an object, never a positional sequence or a scalar: the derived
+        // deserializer would otherwise accept `["mind_wren", "spec.a", 1]` as the struct.
+        let non_objects = [
+            json!([["mind_wren", "spec.a", 1]]),
+            json!(["spec.a"]),
+            json!([3]),
+            json!([null]),
+        ];
+        for value in non_objects {
+            let reject = expect_reject(declare(Some(&value), &targets), "the non-object member");
+            assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
+            assert_eq!(reason(&reject), None, "a malformed member names no rule");
+        }
         let too_many: Vec<Value> = (0..=MAX_DEPENDENCIES)
             .map(|index| json!({"collection": COLLECTION, "entry_id": format!("spec.{index}"), "version": 1}))
             .collect();
@@ -616,9 +639,10 @@ mod tests {
             commit: CommitRef(candidate.commit.0.clone()),
         };
 
+        let mut tx = fixture.db.pool.begin().await.expect("the I2 transaction");
         expect_ok(
             record_dependency_moves(
-                &fixture.db.pool,
+                &mut tx,
                 &fixture.store,
                 &intent,
                 std::slice::from_ref(&published),
@@ -626,6 +650,7 @@ mod tests {
             .await,
             "the post-publication check",
         );
+        tx.commit().await.expect("the I2 commit");
         let findings = expect_ok(
             read_findings(&fixture.db.pool, REQUEST).await,
             "the findings",
@@ -646,10 +671,17 @@ mod tests {
         );
 
         // A repeated post-check (a replay, or the sweeper re-running the record step) writes none.
+        let mut tx = fixture
+            .db
+            .pool
+            .begin()
+            .await
+            .expect("the replay transaction");
         expect_ok(
-            record_dependency_moves(&fixture.db.pool, &fixture.store, &intent, &[published]).await,
+            record_dependency_moves(&mut tx, &fixture.store, &intent, &[published]).await,
             "the repeated post-publication check",
         );
+        tx.commit().await.expect("the replay commit");
         assert_eq!(
             expect_ok(
                 read_findings(&fixture.db.pool, REQUEST).await,
@@ -679,9 +711,10 @@ mod tests {
             .expect("the publication")
             .version;
 
+        let mut tx = fixture.db.pool.begin().await.expect("the I2 transaction");
         expect_ok(
             record_dependency_moves(
-                &fixture.db.pool,
+                &mut tx,
                 &fixture.store,
                 &intent,
                 &[PublishOutcome::Published {
@@ -693,6 +726,7 @@ mod tests {
             .await,
             "the post-publication check",
         );
+        tx.commit().await.expect("the I2 commit");
         assert!(
             expect_ok(
                 read_findings(&fixture.db.pool, REQUEST).await,
@@ -704,9 +738,15 @@ mod tests {
 
         // A target that did not publish names no document; a moved set cannot attach to it.
         publish(&fixture.store, "spec.a", "# a v2\n").await;
+        let mut tx = fixture
+            .db
+            .pool
+            .begin()
+            .await
+            .expect("the replay transaction");
         expect_ok(
             record_dependency_moves(
-                &fixture.db.pool,
+                &mut tx,
                 &fixture.store,
                 &intent,
                 &[PublishOutcome::Unpublished {
@@ -717,10 +757,78 @@ mod tests {
             .await,
             "the post-publication check over an unpublished target",
         );
+        tx.commit().await.expect("the replay commit");
         assert!(expect_ok(
             read_findings(&fixture.db.pool, REQUEST).await,
             "the findings after an unpublished target",
         )
         .is_empty());
+    }
+
+    // sqlx 0.9 implements `Executor` for `&mut SqliteConnection` only, not for `&mut Transaction`,
+    // so the in-transaction count needs the explicit deref; clippy's auto-deref advice does not
+    // type-check there.
+    #[allow(clippy::explicit_auto_deref)]
+    #[tokio::test]
+    async fn a_failed_post_check_leaves_no_finding_row() {
+        let fixture = fixture().await;
+        publish(&fixture.store, "spec.a", "# a v1\n").await;
+
+        let admitted = admit(&fixture, &dependencies(&[("spec.a", 1)])).await;
+        let (attempt, candidate) = fence_and_stage(&fixture, &admitted).await;
+        let intent = reload(&fixture).await;
+        expect_ok(
+            check_dependencies(&fixture.store, &intent).await,
+            "the passing check",
+        );
+        let version = fixture
+            .store
+            .publish(&attempt, &candidate)
+            .await
+            .expect("the publication")
+            .version;
+        publish(&fixture.store, "spec.a", "# a v2\n").await;
+
+        // The first finding is valid; the second names a commit that violates the finding's CHECK,
+        // so the set fails after one row has been written.
+        let good = PublishOutcome::Published {
+            document: document("spec.ours"),
+            version,
+            commit: CommitRef(candidate.commit.0.clone()),
+        };
+        let bad = PublishOutcome::Published {
+            document: document("spec.twin"),
+            version,
+            commit: CommitRef("not-a-commit".to_string()),
+        };
+
+        // The writer takes no pool connection: this transaction holds the tenant's only one.
+        let mut tx = fixture.db.pool.begin().await.expect("the I2 transaction");
+        let reject = expect_reject(
+            record_dependency_moves(&mut tx, &fixture.store, &intent, &[good, bad]).await,
+            "the failed post-publication check",
+        );
+        assert_eq!(reject.code, SpokeRejectCode::InternalError);
+
+        let in_transaction: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM knowledge_write_findings")
+                .fetch_one(&mut *tx)
+                .await
+                .expect("the in-transaction count");
+        assert_eq!(
+            in_transaction, 1,
+            "the earlier finding was written before the failure"
+        );
+
+        // The caller's rollback is what makes the set atomic: no row survives it.
+        tx.rollback().await.expect("the I2 rollback");
+        assert!(
+            expect_ok(
+                read_findings(&fixture.db.pool, REQUEST).await,
+                "the findings after the rollback",
+            )
+            .is_empty(),
+            "a failed set leaves no finding row"
+        );
     }
 }
