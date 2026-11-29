@@ -22,8 +22,9 @@ pub use knowledge::{
     AnchoredEntry, AttemptCredential, BatchCredential, BatchOutcome, ChangeEntry, CommitRef,
     Compilation, Compiler, CurrentView, DocumentDiff, DocumentHead, DocumentRef, DocumentStore,
     DocumentVersion, Finding, HydratedSpan, KnowledgeError, LineageBinding, LineageRecord,
-    PublishOutcome, ReadBinding, ReadScope, SearchHit, Section, SectionHandle, StageRequest,
-    StagedCandidate, StagingCredential, StoreCapabilities, UnpublishedReason, Violation,
+    MetadataCard, PublishOutcome, ReadBinding, ReadScope, SearchHit, Section, SectionHandle,
+    StageRequest, StagedCandidate, StagingCredential, StoreCapabilities, UnpublishedReason,
+    Violation,
 };
 pub use workflows::{
     page_fact, snapshot_fact, AbsorbSnapshot, CandidateLifecycle, CaptureOutcome,

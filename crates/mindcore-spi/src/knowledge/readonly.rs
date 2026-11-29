@@ -247,11 +247,16 @@ mod tests {
             fn compile(&self, bytes: &[u8]) -> Result<Compilation, KnowledgeError> {
                 let len = bytes.len();
                 Ok(Compilation {
+                    metadata: None,
                     sections: vec![Section {
                         id: "Alpha".to_owned(),
+                        id_span: 0..len,
                         heading: "Alpha".to_owned(),
+                        level: 1,
+                        kind: "section".to_owned(),
                         span: 0..len,
-                        digest: "digest".to_owned(),
+                        span_digest: "digest".to_owned(),
+                        fingerprint: "digest".to_owned(),
                     }],
                     outline: vec!["Alpha".to_owned()],
                     digest: "digest".to_owned(),

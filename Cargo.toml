@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/mindcore-knowledge",
     "crates/mindcore-base",
     "crates/mindcore-spi",
     "crates/mindcore-sqlite",

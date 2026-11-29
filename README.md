@@ -56,6 +56,23 @@ The binding calls the facade in-process rather than dialling another process, an
 that connects to a daemon is using the SPOKE-peer form, not the TypeScript one. Every form reads
 and writes the same SQLite store through `mindcore-sqlite`.
 
+## Crates
+
+Eight crates, one repository. A `crates.io` row takes a plain `"0.1"` requirement; a `git` row means
+`{ git = "https://github.com/42ch-dev/mindcore" }` — the family at one revision, so no host holds
+two copies of the same types.
+
+| Crate | Stability promise | Consumed as |
+| --- | --- | --- |
+| `mindcore-base` | SemVer 2.0; before 1.0 the minor bump is the breaking release ([policy](docs/semver.md)) | crates.io `0.1.0`: `mindcore-base = "0.1"` |
+| `mindcore-spi` | SemVer 2.0, same pre-1.0 rule | crates.io `0.1.0`: `mindcore-spi = "0.1"` |
+| `mindcore-sqlite` | SemVer 2.0, same pre-1.0 rule; the shipped migration set is immutable | crates.io `0.1.0`: `mindcore-sqlite = "0.1"` |
+| `mindcore-knowledge` | the same SemVer policy from its first upload; no registry version yet | git-only today (the manifest still requires SPI `0.1.0`, which predates the knowledge module, and the release scope does not yet list this crate — first registry upload gated as noted); requires the same-revision git `mindcore-spi` (registry SPI `0.1.0` predates the knowledge module, so mixing registry SPI with git knowledge does not produce the same DTO types); its first registry upload gates on a published SPI minor carrying the knowledge module |
+| `mindcore-spoke` | none outside this workspace: internal, moves with the workspace | git, `publish = false` |
+| `mindcore-runtime` | none outside this workspace: internal | git, `publish = false` |
+| `mindcore-daemon` | none outside this workspace: internal | git, `publish = false`; the `mindcore-daemon` binary |
+| `mindcore-binding` | none outside this workspace: internal | git, `publish = false`; the addon `bindings/node` loads |
+
 ## Quickstart
 
 ```toml
@@ -189,9 +206,6 @@ version policy behind it is [SemVer](docs/semver.md).
 
 ## Status and limits
 
-- **Alpha, and mostly unpublished.** `mindcore-base`, `mindcore-spi` and `mindcore-sqlite` are on
-  crates.io at `0.1.0`; `mindcore-spoke`, `mindcore-runtime`, `mindcore-daemon` and
-  `mindcore-binding` are `publish = false` and come from this repository.
 - **Mind-level only.** The facade and the served surface expose Mind-level operations. The
   space-level capabilities beneath them are an advanced surface that is not exposed, and the
   operations not yet served per Mind are not composed.

@@ -221,18 +221,61 @@ pub struct DocumentDiff {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Section {
     pub id: String,
+    /// Byte range of the identifier token in the source document, half-open and
+    /// without the `#` prefix. Carried so a rule that refuses a named document can
+    /// point at the id the author wrote rather than at the whole heading line.
+    pub id_span: std::ops::Range<usize>,
     pub heading: String,
+    /// ATX heading level. The H1 names the document, so every compiled
+    /// section is level 2 to 6.
+    pub level: u8,
+    /// The heading's `kind` attribute; the grammar fixes the token shape only.
+    pub kind: String,
     /// Byte range in the source document, half-open.
     pub span: std::ops::Range<usize>,
-    pub digest: String,
+    /// BLAKE3-128 of the span bytes, so a hydration can prove it returned
+    /// the bytes the handle names.
+    pub span_digest: String,
+    /// BLAKE3-128 of the normalised body after the heading line. An edit never
+    /// drifts a section iff it leaves the normalised body bytes unchanged: a
+    /// heading, level, position or child edit, or a blank-line edit that only
+    /// changes the length of an existing interior run or touches only the body's
+    /// leading/trailing boundary runs (interior 0↔1 transitions are significant).
+    ///
+    /// This is the canonical compiler's promise, not a requirement on every
+    /// `Compiler`. It holds for edits that leave the normalised body bytes
+    /// unchanged: fence membership comes from the whole document, so the same
+    /// body bytes under a list marker and without it can classify differently,
+    /// and when the reclassification changes the normalised bytes (fence content
+    /// becoming indented code, whose blank runs now collapse) the fingerprints
+    /// legitimately differ. A provider over another dialect may promise less.
+    pub fingerprint: String,
+}
+
+/// The metadata block a compiled document declares, in the key table's fixed
+/// field order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetadataCard {
+    pub canonical_path: String,
+    /// Byte range of the `canonical_path` value in the source document, half-open
+    /// and excluding the key, colon and separating space. Carried so a path rule
+    /// can point at the value the author wrote.
+    pub canonical_path_span: std::ops::Range<usize>,
+    pub summary: String,
+    pub kind: Option<String>,
+    pub tags: Vec<String>,
 }
 
 /// The deterministic compilation of one document version.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Compilation {
+    /// The card, or `None` when there is none to report: the bytes are not a UTF-8
+    /// document, no metadata block is recognised, or the block parsed but violated a
+    /// key rule. A consumer reads it only when `violations` is empty.
+    pub metadata: Option<MetadataCard>,
     pub sections: Vec<Section>,
     pub outline: Vec<String>,
-    /// Whole-document digest, stable across blank-line-only changes outside fences.
+    /// Whole-document digest, stable across blank-line edits that only change the length of existing interior runs or touch only boundary runs, outside fences.
     pub digest: String,
     /// Non-empty when the document violates a rule; the compiler never repairs.
     pub violations: Vec<Violation>,
