@@ -359,6 +359,33 @@ async fn a_re_staged_target_answers_committed_when_every_target_published() {
     assert_eq!(stored.state, IntentState::Settled);
 }
 
+/// §2.5: the request segment is a digest, so the schema's 128-byte maximum, and an id whose escaped
+/// form would exceed one ref component, both name a valid operation — and the decider answers from
+/// that operation's settled record.
+#[tokio::test]
+async fn a_request_id_too_long_to_escape_reads_its_own_settled_record() {
+    let tenant = tenant().await;
+    for (request, entry) in [
+        ("a".repeat(128), "spec.long-ascii"),
+        ("é".repeat(40), "spec.long-escaped"),
+    ] {
+        admit(&tenant.db.pool, PRINCIPAL, &request, &[entry]).await;
+        let attempt = tenant.store.begin_attempt().await.expect("attempt");
+        let candidate = stage(&tenant.store, &attempt, entry, PRINCIPAL, &request, None).await;
+        let op = operation(PRINCIPAL, &request);
+        tenant
+            .store
+            .publish_batch(&op, &attempt, std::slice::from_ref(&candidate), None, false)
+            .await
+            .expect("the decision");
+        assert_eq!(tenant.store.settle_pending().expect("settlement"), vec![op]);
+        assert_eq!(
+            decide(&tenant, PRINCIPAL, &request).await,
+            Receipt::Committed(vec![published(entry, 1, candidate.commit.0.clone())])
+        );
+    }
+}
+
 /// Row 5 accepts a superseded publication: a later legitimate write moved the head, so the head no
 /// longer names this request, and the bounded history walk finds the commit this request made.
 #[tokio::test]

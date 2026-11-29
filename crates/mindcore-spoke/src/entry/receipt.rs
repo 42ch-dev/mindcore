@@ -658,7 +658,7 @@ mod tests {
             updated_at: "2030-01-01T00:00:00.000000000Z".to_string(),
         };
         let record: SettledRecord = serde_json::from_value(serde_json::json!({
-            "operation_id": "peer.acme/req-0001",
+            "operation_id": "peer%2Eacme/0123456789abcdef0123456789abcdef",
             "attempt": "attempt-1",
             "state": "incomplete",
             "outcomes": [
