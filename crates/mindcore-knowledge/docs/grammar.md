@@ -125,8 +125,13 @@ ancestor's span: a parent's bytes are its heading line plus its direct body.
   is content.
 - A fenced block opens on a line whose first non-space run is at least three backticks or
   at least three tildes (with at most three leading spaces) and closes on a line whose
-  first non-space run is at least as long, of the same character, followed by whitespace
-  only; an unclosed fence runs to end of input.
+  first non-space run is at least as long, of the same character, followed by spaces only
+  (never a tab); an unclosed fence runs to end of input. Fence recognition is exactly the
+  pinned parser's: the opening plus closing indentation together may not exceed three
+  spaces, and a backtick opener's info string may not contain a backtick — the compiler
+  never recognises a fence the parser does not, because a divergent scan would drop or
+  re-slice sections the parser produced. (Aligned to parser behaviour in iteration 018
+  task 3; the earlier "whitespace only" wording admitted tabs the pinned parser rejects.)
 - An explicit hard break is a backslash immediately before the line's `\n`. Two trailing
   spaces are not the hard-break form: they are refused.
 - No HTML: an HTML block or inline HTML event violates `html_not_allowed`. The dialect's
@@ -285,6 +290,10 @@ span starts at the `## Decision` line and ends at the `## Cost` line.
 
 - Compilation is a pure function of `(bytes, compiler version)`: no model, no network, no
   clock, no randomness, and the same bytes produce byte-identical `Compilation` on any host.
+  "No randomness" constrains the output: the compile path performs no IO, clock, model or
+  entropy work of its own, and no output is ever constructed by iterating a hash-based
+  container. Lookup tables inside the pinned parser are keyed by entropy-seeded hashers but
+  are never iterated for output, so they cannot affect any `Compilation` field.
 - Every accepted or refused byte sequence is decided by a named rule above; there is no
   unclassified input and no repair path.
 - The only bytes ever exempted from comparison are blank-line runs outside fences, and only
