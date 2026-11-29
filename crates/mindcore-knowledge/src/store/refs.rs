@@ -149,6 +149,31 @@ pub fn operation_id(principal_id: &str, request_id: &str) -> Result<String, Know
     ))
 }
 
+/// Validate an operation id by its shape, the way the operation refs will spell it.
+///
+/// A qualified id is a canonical escaped principal plus a 32-character request digest; each segment
+/// is checked on its own (the principal after decode/re-encode, the digest as lowercase hex). A bare
+/// id is one component and must fit the component limit. The joined id is never compared with the
+/// component limit: the principal's escaping can make the qualified id longer than any one segment,
+/// and only the assembled ref (checked against [`MAX_REF`] by the constructor) is a ref.
+pub fn validate_operation(operation_id: &str) -> Result<(), KnowledgeError> {
+    match operation_id.split_once('/') {
+        Some((principal, request_digest)) => {
+            let canonical = enc("principal id", &dec(principal))?;
+            if canonical != principal || !is_request_digest(request_digest) {
+                return Err(KnowledgeError::InvalidDocument(
+                    "the operation id is not the canonical principal-qualified form".to_owned(),
+                ));
+            }
+            Ok(())
+        }
+        None => {
+            enc("operation id", operation_id.as_bytes())?;
+            Ok(())
+        }
+    }
+}
+
 /// Whether `value` is the request segment of a qualified operation id: 32 lowercase hex digits.
 fn is_request_digest(value: &str) -> bool {
     value.len() == 32
@@ -166,30 +191,29 @@ fn is_request_digest(value: &str) -> bool {
 /// [`operation_id`]; the one-component form is the store's own tests and any operation a caller
 /// named before the principal became part of the id.
 fn operation_ref(namespace: &str, operation_id: &str) -> Result<String, KnowledgeError> {
+    validate_operation(operation_id)?;
     let name = match operation_id.split_once('/') {
-        Some((principal, request_digest)) => {
-            let canonical = enc("principal id", &dec(principal))?;
-            if canonical != principal || !is_request_digest(request_digest) {
-                return Err(KnowledgeError::InvalidDocument(
-                    "the operation id is not the canonical principal-qualified form".to_owned(),
-                ));
-            }
-            format!("{ROOT}/{namespace}/{principal}/{request_digest}")
-        }
+        // The qualified id is already the canonical two-segment spelling.
+        Some(_) => format!("{ROOT}/{namespace}/{operation_id}"),
         None => format!(
             "{ROOT}/{namespace}/{}",
             enc("operation id", operation_id.as_bytes())?
         ),
     };
+    if name.len() > MAX_REF {
+        return Err(KnowledgeError::InvalidDocument(format!(
+            "the {namespace} ref would exceed {MAX_REF} bytes"
+        )));
+    }
     checked(name)
 }
 
 /// The operation id a `batch/`, `lineage/` or `settled/` ref name carries.
 ///
-/// The answer is the encoded spelling the constructors take back verbatim. Two segments are a
-/// qualified id — `enc(principal)` and the 32-character request digest, neither of which needs
-/// re-encoding here — and one segment is a bare id in its encoded spelling (the shape bare ids keep).
-/// `None` for a name outside the namespace, an empty segment, or more than two segments.
+/// Two segments are a qualified id — `enc(principal)` and the 32-character request digest, returned
+/// verbatim because the constructors insert them as they are. One segment is a bare id, returned
+/// **decoded** so a consumer that builds its sibling ref encodes it exactly once. `None` for a name
+/// outside the namespace, an empty segment, or more than two segments.
 pub fn operation_of(name: &str, namespace: &str) -> Option<String> {
     let suffix = name.strip_prefix(&format!("{ROOT}/{namespace}/"))?;
     let mut segments = suffix.split('/');
@@ -197,7 +221,9 @@ pub fn operation_of(name: &str, namespace: &str) -> Option<String> {
     match segments.next() {
         Some(second) if !second.is_empty() => Some(format!("{first}/{second}")),
         Some(_) => None,
-        None => Some(first.to_string()),
+        // A bare id is decoded once: consumers hand it back to a ref constructor, which encodes it
+        // exactly once. Returning the escaped spelling here would double-encode it on recovery.
+        None => Some(String::from_utf8_lossy(&dec(first)).into_owned()),
     }
 }
 
@@ -400,7 +426,7 @@ mod tests {
         );
         assert_eq!(
             operation_of("refs/mindcore/settled/op%201", "settled").as_deref(),
-            Some("op%201")
+            Some("op 1")
         );
         // Two candidates of one document under one attempt never collide.
         let other =
@@ -438,6 +464,27 @@ mod tests {
                 Some(operation.as_str()),
                 "the ref answers the operation id it was built from"
             );
+        }
+    }
+
+    #[test]
+    fn a_long_principal_forms_a_valid_operation_id() {
+        // 32 bytes escaping to 96 characters, and the 63-byte component maximum: in both cases the
+        // qualified id is longer than one ref component, which the whole-id check refused.
+        for principal in ["é".repeat(16), "a".repeat(MAX_COMPONENT - 1)] {
+            let operation = operation_id(&principal, "req").expect("operation id");
+            assert!(
+                operation.len() > MAX_COMPONENT,
+                "the qualified id exceeds one component: {operation}"
+            );
+            assert_eq!(operation.split('/').count(), 2);
+            let batch = batch(&operation).expect("batch ref");
+            assert!(batch.len() <= MAX_REF);
+            assert_eq!(
+                operation_of(&batch, "batch").as_deref(),
+                Some(operation.as_str())
+            );
+            validate_operation(&operation).expect("valid by shape");
         }
     }
 

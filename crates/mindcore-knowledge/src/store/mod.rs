@@ -1131,6 +1131,112 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_long_principal_publishes_and_writes_lineage_under_its_operation_id() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = GitDocumentStore::init(dir.path()).expect("bare repository");
+        for (index, principal) in ["é".repeat(16), "a".repeat(refs::MAX_COMPONENT - 1)]
+            .into_iter()
+            .enumerate()
+        {
+            let operation = refs::operation_id(&principal, "req-1").expect("operation id");
+            assert!(
+                operation.len() > refs::MAX_COMPONENT,
+                "the qualified id exceeds one component"
+            );
+            let lineage = LineageRecord {
+                operation_id: operation.clone(),
+                bindings: Vec::new(),
+            };
+            store
+                .write_lineage(&lineage)
+                .await
+                .expect("lineage under a qualified id");
+            assert_eq!(
+                store.lineage(&operation).await.expect("lineage"),
+                Some(lineage.clone())
+            );
+
+            let attempt = store.begin_attempt().await.expect("attempt");
+            let document = mind_contract(&format!("long-{index}"));
+            let candidate = store
+                .stage(StageRequest {
+                    document: &document,
+                    path: "docs/a.md",
+                    bytes: b"# L\n",
+                    expected_base: None,
+                    attempt: &attempt,
+                })
+                .await
+                .expect("stage");
+            store
+                .publish_batch(
+                    &operation,
+                    &attempt,
+                    std::slice::from_ref(&candidate),
+                    Some(&lineage),
+                    false,
+                )
+                .await
+                .expect("batch under a qualified id");
+            assert_eq!(
+                store.settle_pending().expect("settle"),
+                vec![operation.clone()]
+            );
+            assert!(store
+                .settled_outcome(&operation)
+                .expect("settled")
+                .is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bare_escaped_operation_id_is_found_and_settled_after_a_reopen() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let operation = "op 1";
+        let store = GitDocumentStore::init(dir.path()).expect("bare repository");
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let document = mind_contract("escaped-op");
+        let candidate = store
+            .stage(StageRequest {
+                document: &document,
+                path: "docs/a.md",
+                bytes: b"# E\n",
+                expected_base: None,
+                attempt: &attempt,
+            })
+            .await
+            .expect("stage");
+        store
+            .publish_batch(
+                operation,
+                &attempt,
+                std::slice::from_ref(&candidate),
+                None,
+                false,
+            )
+            .await
+            .expect("batch");
+        assert_eq!(
+            store.pending_batches().expect("pending"),
+            vec![operation.to_owned()],
+            "the listing answers the decoded bare id"
+        );
+        drop(store);
+
+        // The reopen replays the residual decision; a double-encoded id would miss both its
+        // decision ref and its retained record and leave the batch pending.
+        let reopened = GitDocumentStore::open(dir.path()).expect("reopen");
+        assert!(
+            reopened.pending_batches().expect("pending").is_empty(),
+            "the reopen settled the pending batch"
+        );
+        assert!(reopened
+            .settled_outcome(operation)
+            .expect("settled")
+            .is_some());
+    }
+
+    #[tokio::test]
     async fn pending_batches_does_not_list_a_batch_that_settled_mid_read() {
         let dir = tempfile::tempdir().expect("temp dir");
         let store =
