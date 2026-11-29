@@ -7,6 +7,20 @@
 //! [`grammar`] one constant per document-local refusal rule; [`validator`]
 //! the write-gate rules a single compilation cannot see, with [`lineage`]
 //! holding its DTOs.
+//!
+//! # Compile/validate purity boundary
+//!
+//! Those six modules — `compiler`, `grammar`, `metadata`, `digest`, `validator`,
+//! `lineage` — are this crate's compile and validate surface, and none of them
+//! names `gix`, `serde_json`, `std::time`, `std::net` or a randomness source:
+//! they reach `pulldown-cmark`, `blake3`, `std` and the `mindcore-spi` DTOs and
+//! nothing else. A store provider living beside them may read the clock and the
+//! process; the compile path may not, which is what makes a [`Compilation`] a
+//! function of the submitted bytes alone. Scanning those six files for those
+//! names is the check — see the purity note on [`compiler`] for the one
+//! dependency-internal caveat.
+//!
+//! [`Compilation`]: mindcore_spi::knowledge::Compilation
 
 pub mod compiler;
 pub mod digest;
