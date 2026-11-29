@@ -23,3 +23,8 @@ futures-timer = "3"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+# The contract suite's Git call site: an external provider is the only way to run
+# the groups against a real medium. A dev-dependency cycle is legal and the
+# published dependency graph is unchanged.
+mindcore-knowledge = { path = "./../mindcore-knowledge" }
+tempfile = "3.27.0"

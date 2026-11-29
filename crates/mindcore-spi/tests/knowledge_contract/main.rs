@@ -11,6 +11,7 @@
 //! publication case.
 
 mod external;
+mod git;
 mod read;
 mod writable;
 mod write_refusal;
@@ -263,6 +264,67 @@ async fn assert_published(
             candidate.version
         );
     }
+
+    // I-000192 residuals (1) and (2): the *persisted* history for each published version must
+    // name the staged commit, carry the deleted flag the candidate implies, and be the whole chain
+    // oldest first. One read per document serves every assertion about it (QC1-07): a provider that
+    // walked the same history twice would learn nothing more, and the outcome's `commit` alone
+    // cannot prove what the store keeps.
+    let mut history: Vec<(&DocumentRef, Vec<ChangeEntry>)> = Vec::new();
+    for (candidate, _) in expected {
+        if !history
+            .iter()
+            .any(|(document, _)| *document == &candidate.document)
+        {
+            let changes = store
+                .changes(&candidate.document)
+                .await
+                .unwrap_or_else(|error| {
+                    panic!("changes of {}: {error}", label(&candidate.document))
+                });
+            history.push((&candidate.document, changes));
+        }
+    }
+    for (candidate, bytes) in expected {
+        let changes = history
+            .iter()
+            .find(|(document, _)| *document == &candidate.document)
+            .map(|(_, changes)| changes)
+            .expect("the document was read above");
+        let entry = changes
+            .iter()
+            .find(|entry| entry.version == candidate.version)
+            .unwrap_or_else(|| {
+                panic!(
+                    "{}@{} is missing from changes(): {changes:?}",
+                    label(&candidate.document),
+                    candidate.version
+                )
+            });
+        assert_eq!(
+            entry.commit,
+            candidate.commit,
+            "the persisted ChangeEntry for {}@{} names the staged commit",
+            label(&candidate.document),
+            candidate.version
+        );
+        assert_eq!(
+            entry.deleted,
+            bytes.is_empty(),
+            "the persisted ChangeEntry for {}@{} carries the deleted flag the candidate implies",
+            label(&candidate.document),
+            candidate.version
+        );
+        assert_eq!(
+            changes
+                .iter()
+                .map(|entry| entry.version)
+                .collect::<Vec<_>>(),
+            (1..=candidate.version).collect::<Vec<_>>(),
+            "changes({}) is the whole chain, oldest first",
+            label(&candidate.document)
+        );
+    }
 }
 
 /// A batch that names no target is not a commit: `publish_batch` answers one
@@ -425,6 +487,19 @@ impl DocumentStore for NonAtomicStore {
 // ---------------------------------------------------------------------------
 
 /// AC4: the writable reference provider passes all three groups.
+/// QC1-06: both providers' heading scanners must answer identically on the parity matrix.
+///
+/// The disposition chose independent implementations, which is only defensible with equal
+/// coverage: fence closure, unclosed fences, separators and levels are each a pair of documents
+/// whose `diff` names the sections the scanner saw.
+#[tokio::test]
+async fn providers_agree_on_the_heading_scanner() {
+    let (dir, git) = git::empty_store().await;
+    let memory = MemoryDocumentStore::new();
+    writable::heading_scanner_parity_group(git.as_ref(), &memory).await;
+    drop(dir);
+}
+
 #[tokio::test]
 async fn memory_provider_passes_the_three_groups() {
     let store: Arc<dyn DocumentStore> = Arc::new(MemoryDocumentStore::new());
