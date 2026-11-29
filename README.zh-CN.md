@@ -52,6 +52,23 @@ collection、owner 或视角，也没有任何方法替你选择 subject。
 binding 在自己的进程内调用 facade，而不是去连另一个进程；而一个连接 daemon 的 TypeScript 宿主用的
 是 SPOKE 对端形态，不是 TypeScript 形态。三种形态都通过 `mindcore-sqlite` 读写同一个 SQLite 存储。
 
+## crate 一览
+
+八个 crate，一个仓库。`crates.io` 那一行可以直接写 `"0.1"` 要求；`git` 那一行指
+`{ git = "https://github.com/42ch-dev/mindcore" }`——整个 family 取自同一个 revision，因此没有宿主会
+持有同一套类型的两份副本。
+
+| crate | 稳定性承诺 | 消费方式 |
+| --- | --- | --- |
+| `mindcore-base` | SemVer 2.0；1.0 之前 minor 位就是破坏性发布位（[策略](docs/semver.md)） | crates.io `0.1.0`：`mindcore-base = "0.1"` |
+| `mindcore-spi` | SemVer 2.0，同一条 1.0 前规则 | crates.io `0.1.0`：`mindcore-spi = "0.1"` |
+| `mindcore-sqlite` | SemVer 2.0，同一条 1.0 前规则；已发布的 migration 集合不可变 | crates.io `0.1.0`：`mindcore-sqlite = "0.1"` |
+| `mindcore-knowledge` | 自首次上传起适用同一 SemVer 策略；registry 上还没有版本 | git——可发布，尚未发布 |
+| `mindcore-spoke` | 本 workspace 之外无承诺：内部 crate，随 workspace 一起移动 | git，`publish = false` |
+| `mindcore-runtime` | 本 workspace 之外无承诺：内部 crate | git，`publish = false` |
+| `mindcore-daemon` | 本 workspace 之外无承诺：内部 crate | git，`publish = false`；产出 `mindcore-daemon` 可执行文件 |
+| `mindcore-binding` | 本 workspace 之外无承诺：内部 crate | git，`publish = false`；`bindings/node` 加载的 addon |
+
 ## 快速开始
 
 ```toml
@@ -175,9 +192,6 @@ transport、身份、准入与 journal publisher。提供同样东西的嵌入�
 
 ## 状态与边界
 
-- **alpha，且大多未发布。** `mindcore-base`、`mindcore-spi` 与 `mindcore-sqlite` 已发布到
-  crates.io 的 `0.1.0`；`mindcore-spoke`、`mindcore-runtime`、`mindcore-daemon` 与
-  `mindcore-binding` 均为 `publish = false`，由本仓库引入。
 - **只到 Mind 层。** facade 与 served surface 只暴露 Mind 层操作。其下的 space 层能力属于尚未暴露
   的高级表面，尚未按 Mind 提供的操作也不会被组合。
 - **没有 HTTP 表面。** 本仓库不含任何 HTTP listener、route 或 request type；跨进程契约是
