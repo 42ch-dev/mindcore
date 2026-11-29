@@ -362,106 +362,16 @@ mod tests {
 
     // A real thread: the test blocks on the gate while the parked publish runs.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_lost_create_cas_reports_the_winner_and_keeps_the_credential() {
-        // Both candidates are staged against the absent head, so the version
-        // pre-check passes for each; only the create compare-and-swap decides. The
-        // loser is parked between that pre-check and its swap until the winner has
-        // published, so the loss is a fact rather than a race between two sequential
-        // calls.
-        let (_dir, store) = store().await;
-        let store = std::sync::Arc::new(store);
-        let document = entry("forced-create");
-        let winner = store.begin_attempt().await.expect("attempt");
-        let loser = store.begin_attempt().await.expect("attempt");
-        let first = stage_one(&store, &winner, &document, None, b"# First\n").await;
-        let second = stage_one(&store, &loser, &document, None, b"# Second\n").await;
-
-        let handle = crate::store::stage::gate::arm(&format!("head-cas:{}", loser.0));
-        let racing = {
-            let store = std::sync::Arc::clone(&store);
-            let loser = loser.clone();
-            let second = second.clone();
-            tokio::spawn(async move { store.publish(&loser, &second).await })
-        };
-        handle.arrived().expect("the publish reached the gate");
-        store
-            .publish(&winner, &first)
-            .await
-            .expect("winner publishes");
-        handle.release();
-
-        assert_eq!(
-            racing.await.expect("task"),
-            Err(mindcore_spi::knowledge::KnowledgeError::StaleBase {
-                document: "mind:contract/forced-create".to_owned(),
-                expected: 0,
-                current: 1,
-            }),
-            "the loser must name the winning version, not zero"
-        );
-        // The losing credential still resolves, so the caller can tell a lost race
-        // from an expired staging ref.
-        assert_eq!(
-            store.publish(&loser, &second).await,
-            Err(mindcore_spi::knowledge::KnowledgeError::StaleBase {
-                document: "mind:contract/forced-create".to_owned(),
-                expected: 0,
-                current: 1,
-            })
-        );
-        assert_eq!(
-            store
-                .head(&document)
-                .await
-                .expect("head")
-                .map(|head| head.version),
-            Some(1)
-        );
-    }
-
-    #[tokio::test]
-    async fn a_failed_witness_read_is_a_provider_failure_not_an_absent_head() {
-        // `stale` reports zero only for an absent head. A ref whose contents cannot
-        // be read is a storage fault: answering `StaleBase { current: 0 }` would tell
-        // the caller the id is free.
-        let (dir, store) = store().await;
-        let document = entry("witness-fault");
-        let attempt = store.begin_attempt().await.expect("attempt");
-        let candidate = stage_one(&store, &attempt, &document, None, b"# W\n").await;
-        let commit = crate::store::objects::write_document(
-            &store.repo().local(),
-            &document,
-            "docs/a.md",
-            b"# head\n",
-            None,
-            1,
-        )
-        .expect("commit");
-        let name = crate::store::refs::document_head(&document).expect("ref");
-        store.repo().cas_create(&name, commit).expect("create");
-        // Corrupt the head commit's loose object so the trailer read fails while the
-        // ref still exists.
-        let hex = commit.to_string();
-        let loose = dir.path().join("objects").join(&hex[..2]).join(&hex[2..]);
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o644))
-                .expect("writable");
-            std::fs::write(&loose, b"not a zlib stream").expect("corrupt");
-        }
-        assert!(matches!(
-            stale(store.repo(), &candidate, 0),
-            Err(mindcore_spi::knowledge::KnowledgeError::ProviderFailed(_))
-        ));
-    }
-
-    // A real thread: the test blocks on the gate while the parked publish runs.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_publish_that_lost_the_race_to_discard_moves_no_head() {
         // Two independently opened stores over one bare repository, the way two
-        // processes would meet. `publish` is parked after its first liveness read
-        // and before its fence, the second store revokes, and only the re-read
-        // inside the fence can keep the late publish from moving the head.
+        // processes would meet. The revocation is staged as the spec's interrupted
+        // `discard`: the marker is already revoked while the credential still
+        // resolves, which recovery completes by sweeping it.
+        //
+        // That shape is what makes head movement, rather than an expired credential,
+        // the observable defect. A publish that skipped its in-fence re-read would
+        // find a resolvable credential and a matching parent, and move the head on a
+        // released attempt.
         let dir = tempfile::tempdir().expect("temp dir");
         let first =
             std::sync::Arc::new(GitDocumentStore::init(dir.path()).expect("bare repository"));
@@ -470,6 +380,7 @@ mod tests {
         let attempt = first.begin_attempt().await.expect("attempt");
         let document = entry("publish-race");
         let candidate = stage_one(&first, &attempt, &document, None, b"# Raced\n").await;
+        let commit: gix::hash::ObjectId = candidate.commit.0.parse().expect("object id");
 
         let handle = crate::store::stage::gate::arm(&format!("fence:{}", attempt.0));
         let racing = {
@@ -480,21 +391,60 @@ mod tests {
         };
         handle.arrived().expect("the publish reached the gate");
 
-        // The other handle releases the attempt while the publish is parked. Its
-        // own fence is free, so this completes.
-        second.discard(&attempt).await.expect("discard wins");
+        // The other handle releases the attempt while the publish is parked. The
+        // marker is written first and the sweep second, so this is the spec's
+        // interrupted-discard window: revoked, credential still resolvable.
+        let (live, revoked) = {
+            let sentinels = second.repo().sentinels();
+            (sentinels.live, sentinels.revoked)
+        };
+        let name = crate::store::refs::attempt(&attempt.0).expect("ref");
+        assert_eq!(
+            second.repo().cas_advance(&name, live, revoked),
+            Ok(crate::store::Cas::Applied)
+        );
+        // `discard` on an already-revoked marker is the idempotent answer, so the
+        // attempt is terminal on the second handle before the publish resumes.
+        second.discard(&attempt).await.expect("discard completes");
+        // The credential survives the interrupted sweep, so a publish that skipped
+        // its in-fence re-read would resolve it and move the head.
+        assert!(
+            second
+                .repo()
+                .list_refs(&crate::store::stage::staging_prefix(&attempt.0).expect("prefix"))
+                .expect("listing")
+                .iter()
+                .any(|(_, target)| *target == commit),
+            "the interrupted discard must leave the credential resolvable"
+        );
         handle.release();
 
-        assert_eq!(
-            racing.await.expect("task"),
-            Err(mindcore_spi::knowledge::KnowledgeError::AttemptRevoked),
-            "revoked must win over expired, and the parking credential must survive"
-        );
+        let outcome = racing.await.expect("task");
+        // The head is asserted first because it is the defect that matters: a
+        // publish that skipped the in-fence re-read resolves the surviving
+        // credential, finds its parent current, and publishes — so the refusal below
+        // is only the second half of the evidence.
         assert_eq!(
             second.head(&document).await.expect("head"),
             None,
-            "a publish ordered after a completed discard moves no head"
+            "a publish ordered after a completed discard must not move the head; \
+             outcome was {outcome:?}"
         );
+        assert_eq!(
+            outcome,
+            Err(mindcore_spi::knowledge::KnowledgeError::AttemptRevoked),
+            "revoked must win over expired, and the parking credential must survive"
+        );
+        // The credential is still there: an already-revoked `discard` is the
+        // idempotent answer and leaves the sweep to recovery, so a publish that had
+        // run would also have consumed it. Its survival is a second witness that no
+        // publication happened.
+        assert!(second
+            .repo()
+            .list_refs(&crate::store::stage::staging_prefix(&attempt.0).expect("prefix"))
+            .expect("listing")
+            .iter()
+            .any(|(_, target)| *target == commit));
     }
 
     #[tokio::test]

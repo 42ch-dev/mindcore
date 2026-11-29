@@ -900,29 +900,35 @@ mod tests {
 
     // A real thread, because the test blocks on the gate while the parked
     // operation must keep running.
+    // A real thread: the test blocks on the gate while the parked stage runs.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_stage_that_lost_the_race_to_discard_creates_no_staging_ref() {
-        // Park `stage` after its first liveness read and before its fence. The
-        // completed `discard` then wins outright; only the re-read inside the fence
-        // can keep the late stage from creating a staging ref on a released
-        // attempt.
-        let (_dir, store) = store().await;
-        let attempt = store.begin_attempt().await.expect("attempt");
-        let key = format!("fence:{}", attempt.0);
+        // Two independently opened stores over one bare repository, the way two
+        // processes would meet. `stage` is parked after its first liveness read and
+        // before its fence, the second handle releases the attempt, and only the
+        // re-read inside the fence can keep the late stage from creating a staging
+        // ref on a released attempt.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let first =
+            std::sync::Arc::new(GitDocumentStore::init(dir.path()).expect("bare repository"));
+        let second = GitDocumentStore::open(dir.path()).expect("second handle");
 
-        let handle = gate::arm(&key);
-        let store = std::sync::Arc::new(store);
+        let attempt = first.begin_attempt().await.expect("attempt");
+        let document = entry("raced");
+
+        let handle = gate::arm(&format!("fence:{}", attempt.0));
         let racing = {
-            let store = std::sync::Arc::clone(&store);
+            let first = std::sync::Arc::clone(&first);
             let attempt = attempt.clone();
-            tokio::spawn(async move {
-                stage_one(&store, &attempt, &entry("raced"), None, b"# Raced\n").await
-            })
+            let document = document.clone();
+            tokio::spawn(
+                async move { stage_one(&first, &attempt, &document, None, b"# Raced\n").await },
+            )
         };
 
         // The stage is parked now, past its liveness read and short of the fence.
         handle.arrived().expect("the stage reached the gate");
-        store.discard(&attempt).await.expect("discard wins");
+        second.discard(&attempt).await.expect("discard wins");
         handle.release();
 
         assert_eq!(
@@ -930,14 +936,14 @@ mod tests {
             Err(KnowledgeError::AttemptRevoked)
         );
         assert!(
-            store
+            second
                 .repo()
                 .list_refs(&staging_prefix(&attempt.0).expect("prefix"))
                 .expect("listing")
                 .is_empty(),
             "a released attempt must have no staging ref"
         );
-        assert_eq!(store.head(&entry("raced")).await.expect("head"), None);
+        assert_eq!(second.head(&document).await.expect("head"), None);
     }
 
     #[tokio::test]
