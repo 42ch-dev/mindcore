@@ -53,7 +53,8 @@ pub use objects::reads;
 
 pub use objects::{read_attribution, Attribution, Dependency};
 
-pub use recovery::SettledRecord;
+pub use recovery::{SettledRecord, SettledState};
+pub use stage::AttemptState;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -386,6 +387,17 @@ pub struct GitDocumentStore {
     repo: Arc<Repo>,
 }
 
+/// A document's head commit and the write attribution that commit carries.
+///
+/// The two are read from one ref snapshot: the receipt decider treats the commit as proof that a
+/// request published the target only when the attribution names that request and principal
+/// (`write-entry-orchestration.md` §2.2 row 5).
+pub struct HeadAttribution {
+    pub head: DocumentHead,
+    pub commit: String,
+    pub attribution: Option<Attribution>,
+}
+
 impl GitDocumentStore {
     /// Open the bare repository at `path` and run recovery.
     ///
@@ -518,6 +530,39 @@ impl GitDocumentStore {
         operation_id: &str,
     ) -> Result<Option<recovery::SettledRecord>, KnowledgeError> {
         recovery::settled_outcome(self.repo(), operation_id)
+    }
+
+    /// `document`'s head commit and the attribution it carries; `None` when no head exists.
+    ///
+    /// One ref read, then the commit's trailers and its `Write-*` lines. A commit composed without
+    /// attribution answers `attribution: None`, which is not proof of any request.
+    pub fn head_attribution(
+        &self,
+        document: &DocumentRef,
+    ) -> Result<Option<HeadAttribution>, KnowledgeError> {
+        let Some(commit) = self.repo.read_ref(&refs::document_head(document)?)? else {
+            return Ok(None);
+        };
+        let local = self.repo.local();
+        let trailers = objects::read_trailers(&local, commit)?;
+        let attribution = objects::read_attribution(&local, commit)?;
+        Ok(Some(HeadAttribution {
+            head: DocumentHead {
+                document: document.clone(),
+                version: trailers.version,
+                deleted: trailers.deleted,
+            },
+            commit: commit.to_string(),
+            attribution,
+        }))
+    }
+
+    /// What `attempt`'s marker reads; `None` when this store never issued that attempt.
+    pub fn attempt_state(
+        &self,
+        attempt: &str,
+    ) -> Result<Option<stage::AttemptState>, KnowledgeError> {
+        stage::state(&self.repo, &AttemptCredential(attempt.to_owned()))
     }
 }
 
