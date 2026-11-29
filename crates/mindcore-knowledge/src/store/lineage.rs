@@ -97,7 +97,7 @@ async fn write_fenced(repo: &Repo, record: &LineageRecord) -> Result<(), Knowled
     // the late record. The read below is the one the fence makes conclusive.
     #[cfg(test)]
     if !decided(repo, &record.operation_id)? {
-        super::stage::gate::wait(&super::stage::decision_gate_key(&record.operation_id));
+        super::stage::gate::signal(&super::stage::decision_gate_key(&record.operation_id));
     }
     // A decided operation id may not acquire a record afterwards: the record must be
     // stored before the decision, so attaching one late would describe a decision that

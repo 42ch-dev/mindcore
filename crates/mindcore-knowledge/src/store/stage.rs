@@ -96,6 +96,16 @@ pub(crate) mod gate {
     }
 
     impl Handle {
+        /// Block until the parked operation arrives, failing after `timeout`.
+        pub(crate) fn arrived_within(&self, timeout: Duration) -> Result<(), String> {
+            self.arrived.recv_timeout(timeout).map_err(|_| {
+                format!(
+                    "no operation reached gate `{}` within {timeout:?}",
+                    self.key
+                )
+            })
+        }
+
         /// Block until the parked operation arrives, failing after [`TIMEOUT`].
         pub(crate) fn arrived(&self) -> Result<(), String> {
             self.arrived.recv_timeout(self.timeout).map_err(|_| {
@@ -154,6 +164,33 @@ pub(crate) mod gate {
         }
     }
 
+    /// Report arrival at `key` without waiting. A test that wants to hold the point
+    /// open uses [`wait`]; one that only needs to know the operation got there uses
+    /// this, so a late arrival can never stall the operation.
+    pub(crate) fn signal(key: &str) {
+        let taken = registry().lock().expect("gate").remove(key);
+        if let Some(parked) = taken {
+            let _ = parked.arrived.send(());
+        }
+    }
+
+    /// Report that a fence was taken while already held, at `fence:<key>`.
+    ///
+    /// A test parks a contender here by arming the key; the arrival is proof that the
+    /// contender tried the lock under contention rather than being sampled after the
+    /// holder had already finished.
+    /// Report contention without waiting: the reporting thread must never block, or a
+    /// test that arms nothing would stall it. The sender is consumed here, so a later
+    /// `arrived()` on an unarmed key simply times out and the test decides what that
+    /// means.
+    pub(crate) fn report_contended(file_key: &str) {
+        let key = format!("contended:{file_key}");
+        let taken = registry().lock().expect("gate").remove(&key);
+        if let Some(parked) = taken {
+            let _ = parked.arrived.send(());
+        }
+    }
+
     /// Wait at `key` while a test holds it armed. A no-op in every other test.
     pub(crate) fn wait(key: &str) {
         let taken = registry().lock().expect("gate").remove(key);
@@ -205,6 +242,13 @@ impl Fence {
             .map_err(|error| {
                 KnowledgeError::ProviderFailed(format!("fence {file_key}: {error}"))
             })?;
+        // Test-only: report whether the lock was already held when this call tried it,
+        // so a regression can prove a contender reached the lock *while* another holder
+        // was parked, instead of inferring exclusion from elapsed time.
+        #[cfg(test)]
+        if file.try_lock().is_err() {
+            gate::report_contended(&file_key);
+        }
         file.lock().map_err(|error| {
             KnowledgeError::ProviderFailed(format!("fence {file_key}: {error}"))
         })?;

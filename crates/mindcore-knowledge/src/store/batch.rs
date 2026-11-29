@@ -720,15 +720,11 @@ mod tests {
     // A real thread: the test blocks on the operation gate while the parked writer runs.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_lineage_writer_cannot_attach_after_the_decision() {
-        // The hook is the writer's own post-read window, reached without the fence, so
-        // removing the fence leaves the hook reachable and the failure becomes the late
-        // record rather than a missing arrival.
-        //
-        // The contender is a real same-id batch, not a hand-written ref: it takes the
-        // operation lock the writer already holds, so with the fence in place it cannot
-        // decide until the writer finishes — which is the ordering the fence exists to
-        // provide. Without the fence it decides inside the window and the writer's
-        // re-read is what refuses the record.
+        // The writer parks past its own decision read (the hook is outside the fence, so
+        // removing the fence leaves it reachable). A real same-id batch is then started
+        // and *its fence attempt* is armed: the arrival proves the contender reached the
+        // operation lock while the writer held it, rather than the test sampling a ref
+        // after some sleep.
         let (_dir, store) = store().await;
         let store = std::sync::Arc::new(store);
         let document = entry("late-lineage");
@@ -736,21 +732,21 @@ mod tests {
         let candidate = stage_one(&store, &attempt, &document, None, b"# L\n").await;
         let record = record("op-late-lineage", &document);
 
-        let handle = crate::store::stage::gate::arm(&crate::store::stage::decision_gate_key(
+        let writer_gate = crate::store::stage::gate::arm(&crate::store::stage::decision_gate_key(
             "op-late-lineage",
         ));
+        // Armed before the batch starts, so the contender cannot miss it.
+        let contention_gate = crate::store::stage::gate::arm("contended:operation-op-late-lineage");
+
         let writing = {
             let store = std::sync::Arc::clone(&store);
             let record = record.clone();
             tokio::spawn(async move { store.write_lineage(&record).await })
         };
-        handle
+        writer_gate
             .arrived()
             .expect("the writer is past its decision read");
 
-        // The same-id contender must be *excluded* while the writer holds the fence, so
-        // the batch is started and given time to block. Releasing the gate then lets the
-        // writer finish, and only afterwards can the batch decide.
         let batch = {
             let store = std::sync::Arc::clone(&store);
             let attempt = attempt.clone();
@@ -767,26 +763,42 @@ mod tests {
                     .await
             })
         };
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        let decided_during_window = store
-            .repo()
-            .read_ref(&crate::store::refs::batch("op-late-lineage").expect("ref"))
-            .expect("read")
-            .is_some();
 
-        handle.release();
-        assert!(
-            !decided_during_window,
-            "the contender must be excluded while the writer holds the operation fence"
-        );
+        // The batch found the operation lock held — proven by arrival, not by a sleep.
+        // Whether it *did* is recorded rather than asserted here, because the ordering is
+        // what the test is about: with the fence removed the batch does not contend, and
+        // the assertions below are the ones that must fail.
+        let contended = contention_gate
+            .arrived_within(std::time::Duration::from_millis(500))
+            .is_ok();
+        contention_gate.release();
+
+        // The hook signals without waiting, so an unarmed late arrival is harmless.
+        drop(writer_gate);
+        let written = writing.await.expect("task");
+        let outcome = batch.await.expect("task").expect("decide");
+
+        // The discriminating assertions. With the fence, the writer's record exists and
+        // the batch decided under it; without it, the batch decides first and the writer
+        // is refused — so these fail on the *lineage outcome*.
         assert_eq!(
-            writing.await.expect("task"),
+            written,
             Ok(()),
             "with the fence in place the writer's record lands first"
         );
-        // The batch then decides, and its own record read is what it decided under.
-        let outcome = batch.await.expect("task").expect("decide");
+        assert!(
+            store
+                .lineage("op-late-lineage")
+                .await
+                .expect("lineage")
+                .is_some(),
+            "the record the writer stored must exist"
+        );
         assert!(outcome.is_committed());
+        assert!(
+            contended,
+            "the batch must have met the writer's operation lock: exclusion is the              ordering mechanism this test exists to pin"
+        );
     }
 
     /// A store whose ref edits fail at once when the lock is held, instead of
@@ -1106,32 +1118,42 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_head_moved_after_the_final_busy_is_head_moved_not_ref_busy() {
-        // The scenario the reviewer named: the head changes while the last attempt's
-        // lock is held, so the final refusal must classify the *head*, not answer
-        // `RefBusy`. The final attempt is armed through the per-attempt hook, and the
-        // head is moved by another writer before the batch is released.
+        // The head changes while the last attempt's lock is held, so the final refusal
+        // must classify the *head*. An independent target is published first, so a
+        // tail that reported `RefBusy` for the second target would also be visible in
+        // the first outcome.
+        //
+        // Every gate is armed before the batch starts: a worker that reached an unarmed
+        // key would be a no-op and the test would wait for an arrival that never comes.
         let dir = tempfile::tempdir().expect("temp dir");
         GitDocumentStore::init(dir.path()).expect("bare repository");
         let store = std::sync::Arc::new(impatient_store(dir.path()));
 
         let attempt = store.begin_attempt().await.expect("attempt");
+        let first = entry("final-busy-first");
         let document = entry("final-busy");
+        let first_candidate = stage_one(&store, &attempt, &first, None, b"# First\n").await;
         let candidate = stage_one(&store, &attempt, &document, None, b"# F\n").await;
         let name = crate::store::refs::document_head(&document).expect("ref");
         let lock = dir.path().join(format!("{name}.lock"));
         std::fs::create_dir_all(lock.parent().expect("parent")).expect("dirs");
         std::fs::write(&lock, b"held throughout").expect("lock");
 
+        let gates: Vec<_> = (0..3)
+            .map(|index| crate::store::stage::gate::arm(&format!("cas-busy:final-busy:{index}")))
+            .collect();
+
         let batch = {
             let store = std::sync::Arc::clone(&store);
             let attempt = attempt.clone();
+            let first_candidate = first_candidate.clone();
             let candidate = candidate.clone();
             tokio::spawn(async move {
                 store
                     .publish_batch(
                         "op-final-busy",
                         &attempt,
-                        std::slice::from_ref(&candidate),
+                        &[first_candidate, candidate],
                         None,
                         false,
                     )
@@ -1139,9 +1161,8 @@ mod tests {
             })
         };
 
-        for index in 0..3 {
-            let handle = crate::store::stage::gate::arm(&format!("cas-busy:final-busy:{index}"));
-            handle.arrived().expect("a refusal");
+        for (index, gate) in gates.into_iter().enumerate() {
+            gate.arrived().expect("a refusal");
             if index == 2 {
                 // Another writer takes the document to a different version while the
                 // last lock is still held.
@@ -1162,18 +1183,25 @@ mod tests {
                     .expect("the rival takes the head");
                 std::fs::write(&lock, b"held again").expect("re-lock");
             }
-            handle.release();
+            gate.release();
         }
         let outcome = batch.await.expect("task").expect("batch");
         std::fs::remove_file(&lock).expect("release");
 
         assert_eq!(
             outcome.outcomes,
-            vec![PublishOutcome::Unpublished {
-                document: document.clone(),
-                reason: UnpublishedReason::HeadMoved,
-            }],
-            "a head that moved during the last refusal is HeadMoved, never RefBusy"
+            vec![
+                PublishOutcome::Published {
+                    document: first.clone(),
+                    version: 1,
+                    commit: first_candidate.commit.clone(),
+                },
+                PublishOutcome::Unpublished {
+                    document: document.clone(),
+                    reason: UnpublishedReason::HeadMoved,
+                },
+            ],
+            "the first target publishes and the last refusal classifies the moved head"
         );
         assert_eq!(
             store
@@ -1253,73 +1281,80 @@ mod tests {
         assert!(!is_ancestor(store.repo(), rival, candidate_commit).expect("walk"));
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_candidate_superseded_by_a_later_version_is_published() {
-        // The candidate publishes, a later version supersedes it, and a *second* batch
-        // naming the superseded candidate again must report the batch's own outcome for
-        // it: `Published` by reachability, not `HeadMoved`.
+        // The batch tail itself must return `Published` for a superseded candidate. The
+        // v2 batch is parked after its decision and before its own target swap, the head
+        // is advanced *through that exact v2 commit* to v3, and the batch then runs its
+        // swap: the candidate is neither head nor parent, only an ancestor, so only the
+        // reachability branch can answer `Published`.
         let (_dir, store) = store().await;
+        let store = std::sync::Arc::new(store);
         let attempt = store.begin_attempt().await.expect("attempt");
-        let document = entry("later-version");
-        let first = stage_one(&store, &attempt, &document, None, b"# A\n").await;
-        store.publish(&attempt, &first).await.expect("v1");
+        let document = entry("superseded-by-later");
+        let v1 = stage_one(&store, &attempt, &document, None, b"# A\n").await;
+        store.publish(&attempt, &v1).await.expect("v1");
+        let v1_commit: gix::hash::ObjectId = v1.commit.0.parse().expect("object id");
 
-        let second = stage_one(&store, &attempt, &document, Some(1), b"# B\n").await;
-        let outcome = store
-            .publish_batch(
-                "op-later-version",
-                &attempt,
-                std::slice::from_ref(&second),
-                None,
-                false,
-            )
-            .await
-            .expect("decide");
+        let v2 = stage_one(&store, &attempt, &document, Some(1), b"# B\n").await;
+        let v2_commit: gix::hash::ObjectId = v2.commit.0.parse().expect("object id");
+        let name = crate::store::refs::document_head(&document).expect("ref");
+
+        let gate = crate::store::stage::gate::arm("head-cas:superseded-by-later");
+        let batch = {
+            let store = std::sync::Arc::clone(&store);
+            let attempt = attempt.clone();
+            let v2 = v2.clone();
+            tokio::spawn(async move {
+                store
+                    .publish_batch(
+                        "op-superseded-by-later",
+                        &attempt,
+                        std::slice::from_ref(&v2),
+                        None,
+                        false,
+                    )
+                    .await
+            })
+        };
+        gate.arrived().expect("the v2 batch decided");
+
+        // Advance the head through the exact v2 commit to a v3 written here, so the
+        // batch's candidate is a genuine ancestor of the head when its swap runs.
+        let v3 = objects::write_document(
+            &store.repo().local(),
+            &document,
+            "docs/a.md",
+            b"# C\n",
+            Some(v2_commit),
+            3,
+        )
+        .expect("v3");
+        // v2 must land first, then v3 on top, so the chain is v1 <- v2 <- v3.
+        assert_eq!(
+            store.repo().cas_advance(&name, v1_commit, v2_commit),
+            Ok(crate::store::Cas::Applied)
+        );
+        assert_eq!(
+            store.repo().cas_advance(&name, v2_commit, v3),
+            Ok(crate::store::Cas::Applied)
+        );
+        gate.release();
+        let outcome = batch.await.expect("task").expect("batch");
+
         assert_eq!(
             outcome.outcomes,
             vec![PublishOutcome::Published {
                 document: document.clone(),
                 version: 2,
-                commit: second.commit.clone(),
-            }]
+                commit: v2.commit.clone(),
+            }],
+            "a superseded candidate is Published by reachability, through the batch tail"
         );
-
-        // A later version supersedes it. A fresh batch naming a new candidate reports
-        // its own publication, and the superseded commit is still reachable.
-        let third = stage_one(&store, &attempt, &document, Some(2), b"# C\n").await;
-        store.publish(&attempt, &third).await.expect("v3");
-        let head = store
-            .repo()
-            .read_ref(&crate::store::refs::document_head(&document).expect("ref"))
-            .expect("read")
-            .expect("head");
-        assert!(is_ancestor(
-            store.repo(),
-            head,
-            second.commit.0.parse().expect("object id")
-        )
-        .expect("walk"));
-
-        // And the batch reports the superseded candidate as published when it is the
-        // target of its own decision, reached through the classifier's first branch.
-        let fourth = stage_one(&store, &attempt, &document, Some(3), b"# D\n").await;
-        let later = store
-            .publish_batch(
-                "op-later-version-2",
-                &attempt,
-                std::slice::from_ref(&fourth),
-                None,
-                false,
-            )
-            .await
-            .expect("decide");
         assert_eq!(
-            later.outcomes,
-            vec![PublishOutcome::Published {
-                document: document.clone(),
-                version: 4,
-                commit: fourth.commit.clone(),
-            }]
+            store.repo().read_ref(&name).expect("read"),
+            Some(v3),
+            "the later version stays head"
         );
     }
 
