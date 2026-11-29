@@ -241,12 +241,15 @@ fn matrix() -> Vec<String> {
         "[a]: http://x (ti\\)tle)\n",
         "[a]: http://a1\n[a]: http://a2\n",
         "[a]: http://a1\n[b]: http://a2\n[a]: http://a3\n",
-        // A title that would run past the heading line if the continuation rules were lax.
-        "[a]: http://x \"cap\n# Title\n",
-        "[a]: http://x \"cap\n---\n",
-        "[a]: http://x \"cap\n\n",
+        // Title continuation shapes. The closing quote sits after the interrupting line, so a
+        // title that ran past it would close there and make the definition invisible; a correct
+        // scan refuses at the interruption and leaves the lines visible. The H1 is appended
+        // **after** these bodies, so the bytes under test stay inside the oracle's pre-H1 region.
+        "[a]: http://x \"cap\n## H \"x\"\nmore\n",
+        "[a]: http://x \"cap\n---\nend\"\n",
+        "[a]: http://x \"cap\n\nmore \"q\"\n",
         "[a]: http://x \"ti\\\"tle\"\n\nbody \"here\"\n",
-        // Literal braces in the heading text: the attribute block is the trailing one only.
+        // A closed title on the first line: no continuation branch is entered.
         "[a]: http://x \"cap\"\n",
     ] {
         cases.push(format!("{META}{body}\n# Title\n"));
