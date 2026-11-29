@@ -10,7 +10,10 @@ Authoritative grammar: `../../docs/grammar.md` (verbatim copy of
   before `\n`), three sections at levels 2, 2, 3 each carrying `#id` and `kind=`
   attributes, and a fenced block containing trailing spaces (content inside a fence).
 - `negative-<rule>.md` — exactly 23 documents, one per rule in the spec § Rule list.
-  Each negative triggers its expected rule and no other rule.
+  Each negative triggers exactly its declared diagnostic set: single-rule for every
+  fixture except where the input inherently cannot isolate one rule (the unterminated
+  metadata case — see Caveats). Task 3 assertions must match the complete declared
+  (rule, span) list for each fixture exactly — no more, no fewer.
 
 ## Loader contract
 
