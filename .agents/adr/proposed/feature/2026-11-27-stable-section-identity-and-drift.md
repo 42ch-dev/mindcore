@@ -79,7 +79,7 @@ Two rules make the table deterministic. A `move` requires an equal fingerprint i
 - A declared split into three within one published document will produce one split finding with three successors; a split whose targets publish in part will list the published ones and open `lineage_target_unpublished` for each missing one; an undeclared split will produce a deletion and additions.
 - A declared delete will produce a deletion with `intentional: true`; an undeclared removal will produce a deletion without it.
 - A duplicate id and a reused id will each be refused at the gate with its rule and byte range.
-- Lengthening or shortening an existing interior blank-line run outside a fence, or changing boundary runs, will produce no finding (inserting a blank line where there were zero interior blanks is significant and classifies normally); trailing whitespace will be refused by the gate; an indentation change that alters block structure will be `section_modified`; a whitespace change inside a fence will be `section_modified`.
+- Lengthening or shortening an existing interior blank-line run outside a fence, or changing boundary runs, will produce no finding (inserting a blank line where there were zero interior blanks is significant and classifies normally) — all under unchanged projected fence membership; trailing whitespace will be refused by the gate; an indentation change that alters block structure will be `section_modified`; a whitespace change inside a fence will be `section_modified`.
 - A crash after the commit and before projection will be repaired by replaying the commit's lineage, producing the same classification.
 - A dismiss or accept decision will survive a projection rebuild, and no finding will be resolved or re-anchored automatically.
 
