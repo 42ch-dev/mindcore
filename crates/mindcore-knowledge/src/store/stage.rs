@@ -770,6 +770,23 @@ pub async fn discard(repo: &Repo, attempt: &AttemptCredential) -> Result<(), Kno
     sweep_staging(repo, &attempt.0)
 }
 
+/// `discard_staging`: collect the staging refs an interrupted `discard` left behind.
+///
+/// R1 revokes the marker and R2 deletes the staging set; a crash between them leaves a revoked
+/// marker whose refs can never publish, and `discard` is terminal on an already-revoked marker, so
+/// repeating it cannot collect them. This is R2 alone (`write-entry-orchestration.md` §5.3,
+/// "Collection is not revocation"): the marker is never touched, a live marker is refused because
+/// its staging set belongs to an attempt that can still publish (`discard` is the call that
+/// revokes it), and an absent marker or an empty set is success.
+pub fn discard_staging(repo: &Repo, attempt: &AttemptCredential) -> Result<(), KnowledgeError> {
+    match state(repo, attempt)? {
+        Some(AttemptState::Live) => Err(KnowledgeError::InvalidDocument(
+            "attempt is live".to_owned(),
+        )),
+        Some(AttemptState::Revoked) | None => sweep_staging(repo, &attempt.0),
+    }
+}
+
 /// Delete every staging ref of `attempt`; a ref that moved or went is not an error.
 pub fn sweep_staging(repo: &Repo, attempt: &str) -> Result<(), KnowledgeError> {
     for (name, target) in repo.list_refs(&staging_prefix(attempt)?)? {

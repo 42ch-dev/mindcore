@@ -3,14 +3,15 @@
 //!
 //! One pass (§5.2), per tenant in path order: [`GitDocumentStore::settle_pending`] rolls every
 //! decided batch forward; then at most `pass_budget` expired `staging` intents are read in lease
-//! order and each is released ([`release`]) unless a decided batch owns its attempt. The store's
-//! `discard` refuses that one attempt with `InvalidDocument("attempt decided a batch")`, so the row
-//! is reported as skipped and a later pass settles it; a decided batch is never abandoned.
+//! order and each is released ([`release`]) unless a decided batch owns its request. The decision is
+//! read from the store's own `has_batch` ref before release, so the row is reported as skipped and a
+//! later pass settles it; a decided batch is never abandoned.
 //!
 //! [`release`] is the ADR's R1/R2/R3 order and is the same code the retry path calls: revoke the
-//! attempt marker, delete the staging set, then transaction I3. The intent snapshot the revocation
-//! ran against is the one handed to I3's guarded update, so a retry that advanced the row after the
-//! observation cannot be released by this pass.
+//! attempt marker, delete the staging set, then transaction I3. R2 runs on every pass, including
+//! one whose marker is already revoked, through `discard_staging` (§5.3, "Collection is not
+//! revocation"). The intent snapshot the revocation ran against is the one handed to I3's guarded
+//! update, so a retry that advanced the row after the observation cannot be released by this pass.
 //!
 //! The pass is synchronous because the store's settlement path is blocking and §5.4 runs it on
 //! `spawn_blocking`; its SQLite reads are awaited through the caller's runtime handle, the same way
@@ -20,8 +21,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{SecondsFormat, Utc};
-use mindcore_knowledge::store::GitDocumentStore;
-use mindcore_spi::knowledge::{AttemptCredential, DocumentStore, KnowledgeError};
+use mindcore_knowledge::store::{operation_id, AttemptState, GitDocumentStore};
+use mindcore_spi::knowledge::{AttemptCredential, DocumentStore};
 use mindcore_sqlite::entry::{expired_intents, read_intent, IntentState, WriteIntent};
 use mindcore_sqlite::TenantAuthorities;
 use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
@@ -29,12 +30,6 @@ use sqlx::SqlitePool;
 use tokio::runtime::Handle;
 
 use super::{intent, TenantRepos};
-
-/// The refusal `stage::discard` answers when the attempt owns a decided batch.
-///
-/// The store has no typed variant for this state; the message is its only spelling, and a decided
-/// batch is never released (`## 5.2` step 3). Settlement owns it, so the sweep reports it skipped.
-const DECIDED_BATCH: &str = "attempt decided a batch";
 
 /// The counts one pass reports (§5.1).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -54,8 +49,6 @@ pub struct SweepReport {
 pub enum Release {
     /// R1/R2 revoked the attempt (or none existed) and transaction I3 released the intent.
     Released,
-    /// The attempt owns a decided batch: nothing was revoked or released; settlement owns it.
-    DecidedBatch,
     /// The row moved before I3 (a retry or another release won), so this pass changed nothing.
     NotReleased,
 }
@@ -162,9 +155,30 @@ impl Sweeper {
             if observed.state != IntentState::Staging || observed.lease_expires_at > now {
                 continue;
             }
+            // The decided-batch skip is a ref read, not the store's refusal text: a decision this
+            // request owns is settled by a later pass and is never released (§5.2 step 3).
+            let operation = match operation_id(&principal_id, &request_id) {
+                Ok(operation) => operation,
+                Err(error) => {
+                    return Err(internal(format!(
+                        "the write operation id of {request_id} could not be formed: {error}"
+                    )))
+                }
+            };
+            match store.has_batch(&operation) {
+                Ok(true) => {
+                    report.skipped.push(request_id);
+                    continue;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    return Err(internal(format!(
+                        "the decision of {request_id} could not be read: {error}"
+                    )))
+                }
+            }
             match release(&db.pool, &store, &observed).await {
                 SpokeResult::Ok(Release::Released) => report.released.push(request_id),
-                SpokeResult::Ok(Release::DecidedBatch) => report.skipped.push(request_id),
                 SpokeResult::Ok(Release::NotReleased) => {}
                 SpokeResult::Reject(reject) => return Err(reject),
             }
@@ -175,16 +189,16 @@ impl Sweeper {
 
 /// Release one observed `staging` intent in the ADR's order (§5.3).
 ///
-/// R1 revokes the attempt marker — creating that inability is the store's `discard`, which answers
-/// `Ok` for an already-revoked marker — and R2 deletes the staging set inside the same call. R3 is
-/// transaction I3 over `observed`, never a re-read: the sequence the revocation was based on is the
-/// only one the guarded update accepts, so a retry that advanced the row keeps its reservation.
+/// R1 revokes a live attempt marker through the store's `discard`, which also performs R2. R2 is
+/// then run on every path — including a marker that was already revoked or absent — through
+/// `discard_staging`: `discard` is terminal on a revoked marker, so only that call can collect a
+/// sweep a crashed pass left behind. R3 is transaction I3 over `observed`, never a re-read: the
+/// sequence the revocation was based on is the only one the guarded update accepts, so a retry that
+/// advanced the row keeps its reservation.
 ///
 /// A `None` attempt never reached the store, so R1/R2 are skipped and R3 alone releases the row. An
-/// attempt this store never issued is the same shape: no marker and no staging set exist, so
-/// nothing can publish and I3 is the whole release. (Creating that marker revoked would need a
-/// store entry point outside this task's ownership; a credential the store never minted cannot be
-/// replayed, because a retry mints a fresh one.)
+/// attempt this store never issued has no marker and no staging set, so nothing can publish and R3
+/// is the whole release.
 pub async fn release(
     pool: &SqlitePool,
     store: &GitDocumentStore,
@@ -194,18 +208,31 @@ pub async fn release(
         return SpokeResult::Ok(Release::NotReleased);
     }
     if let Some(attempt) = &observed.attempt {
-        match store.discard(&AttemptCredential(attempt.clone())).await {
-            Ok(()) => {}
-            Err(KnowledgeError::InvalidDocument(message)) if message == DECIDED_BATCH => {
-                return SpokeResult::Ok(Release::DecidedBatch)
-            }
-            Err(KnowledgeError::NotFound(_)) => {}
+        let credential = AttemptCredential(attempt.clone());
+        let marker = match store.attempt_state(attempt) {
+            Ok(marker) => marker,
             Err(error) => {
                 return SpokeResult::Reject(internal(format!(
-                    "the attempt of {} could not be revoked: {error}",
+                    "the attempt of {} could not be read: {error}",
                     observed.request_id
                 )))
             }
+        };
+        if marker == Some(AttemptState::Live) {
+            if let Err(error) = store.discard(&credential).await {
+                return SpokeResult::Reject(internal(format!(
+                    "the attempt of {} could not be revoked: {error}",
+                    observed.request_id
+                )));
+            }
+        }
+        // R2 on every pass. A concurrent releaser may have revoked the marker between the read
+        // above and `discard`, which leaves the staging set of that interrupted sweep to this pass.
+        if let Err(error) = store.discard_staging(&credential) {
+            return SpokeResult::Reject(internal(format!(
+                "the staging set of {} could not be collected: {error}",
+                observed.request_id
+            )));
         }
     }
     match intent::release(pool, observed).await {
@@ -231,7 +258,7 @@ mod tests {
 
     use mindcore_knowledge::store::{operation_id, AttemptState, Attribution, OperationId};
     use mindcore_spi::knowledge::{
-        PublishOutcome, StageRequest, StagedCandidate, UnpublishedReason,
+        KnowledgeError, PublishOutcome, StageRequest, StagedCandidate, UnpublishedReason,
     };
     use mindcore_sqlite::entry::{
         read_claim, AdmittedTarget, NewIntent, TargetOperation, WriteIntent,
@@ -518,7 +545,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn release_revokes_before_i3_and_recovery_completes_an_interrupted_sweep() {
+    async fn release_collects_an_interrupted_sweep_on_the_next_pass() {
         let world = world(&["acme"]).await;
         let tenant = &world.tenants["acme"];
         admit(&tenant.db, PRINCIPAL, "req-one", &["alpha"], EXPIRED).await;
@@ -565,12 +592,17 @@ mod tests {
             read_row(&tenant.db, PRINCIPAL, "req-one").await.state,
             IntentState::Released
         );
-        // The store's `discard` treats an already-revoked marker as terminal and leaves an
-        // interrupted sweep to recovery (`publish.rs` pins that shape), so the release pass
-        // completes R3 and a reopened store completes R2.
-        assert_eq!(staging_refs(tenant), staging);
-        GitDocumentStore::open(&tenant.db.repo_path).expect("recovery");
-        assert!(staging_refs(tenant).is_empty(), "recovery completes R2");
+        // Collection is not revocation (§5.3, D27): `discard` is terminal on the revoked marker,
+        // so the pass re-runs R2 alone through `discard_staging` before R3.
+        assert!(
+            staging_refs(tenant).is_empty(),
+            "the next pass collected the interrupted R2"
+        );
+        assert_eq!(
+            sweep(&sweeper(&world, 64)).await,
+            SweepReport::default(),
+            "a pass after the release is a no-op"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -629,6 +661,11 @@ mod tests {
             IntentState::Staging
         );
         assert_eq!(
+            tenant.store.attempt_state(&attempt.0).expect("marker"),
+            Some(AttemptState::Live),
+            "the decided-batch skip never enters release, so the marker stays live"
+        );
+        assert_eq!(
             tenant.store.pending_batches().expect("pending"),
             vec![operation.clone()]
         );
@@ -658,6 +695,35 @@ mod tests {
             .expect("settled")
             .is_some());
         assert_eq!(read_row(&tenant.db, PRINCIPAL, "req-batch").await, released);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn discard_staging_refuses_a_live_marker_and_is_idempotent_on_an_empty_set() {
+        let world = world(&["acme"]).await;
+        let tenant = &world.tenants["acme"];
+        let attempt = tenant.store.begin_attempt().await.expect("attempt");
+        stage(&tenant.store, &attempt, PRINCIPAL, "req-live", "alpha").await;
+
+        assert_eq!(
+            tenant.store.discard_staging(&attempt),
+            Err(KnowledgeError::InvalidDocument(
+                "attempt is live".to_owned()
+            )),
+            "a live attempt's staging set belongs to a write that can still publish"
+        );
+        assert_eq!(staging_refs(tenant).len(), 1, "nothing was deleted");
+        assert_eq!(
+            tenant.store.attempt_state(&attempt.0).expect("marker"),
+            Some(AttemptState::Live),
+            "the marker was not touched"
+        );
+        assert_eq!(
+            tenant
+                .store
+                .discard_staging(&AttemptCredential("never-issued".to_owned())),
+            Ok(()),
+            "an absent marker has no staging set to collect"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

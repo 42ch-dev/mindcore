@@ -622,6 +622,17 @@ impl GitDocumentStore {
     ) -> Result<Option<stage::AttemptState>, KnowledgeError> {
         stage::state(&self.repo, &AttemptCredential(attempt.to_owned()))
     }
+
+    /// Collect the staging refs an interrupted `discard` left behind (R2 alone).
+    ///
+    /// The release order's R1 revokes the marker and R2 deletes the staging set; a crash between
+    /// them leaves a revoked marker with refs that can never publish, and [`Self::discard`] is
+    /// terminal on a revoked marker, so repeating it cannot collect them. This method never touches
+    /// the marker: an absent marker or an empty set is success, and a live marker is refused with
+    /// `InvalidDocument` because its set belongs to an attempt that can still publish.
+    pub fn discard_staging(&self, attempt: &AttemptCredential) -> Result<(), KnowledgeError> {
+        stage::discard_staging(&self.repo, attempt)
+    }
 }
 
 /// The decoded operation ids of one retained namespace, in ascending ref order.
