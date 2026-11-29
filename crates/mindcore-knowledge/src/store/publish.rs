@@ -377,7 +377,9 @@ mod tests {
         let candidate = stage_one(&first, &attempt, &document, None, b"# Raced\n").await;
         let commit: gix::hash::ObjectId = candidate.commit.0.parse().expect("object id");
 
-        let handle = crate::store::stage::gate::arm(&format!("fence:{}", attempt.0));
+        let handle = crate::store::stage::gate::arm(&crate::store::stage::fence_gate_key(
+            &format!("attempt-{}", attempt.0),
+        ));
         let racing = {
             let first = std::sync::Arc::clone(&first);
             let attempt = attempt.clone();

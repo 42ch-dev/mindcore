@@ -78,6 +78,19 @@ impl StoredRecord {
 
 /// `write_lineage`: an identical record is idempotent, a different one conflicts.
 pub async fn write(repo: &Repo, record: &LineageRecord) -> Result<(), KnowledgeError> {
+    // The decision check and the record's own ref create must be one step. A batch
+    // decides under this same operation fence, so a writer that observed "no
+    // decision" cannot pause and create `lineage/<op>` after a batch decided.
+    let _fence = super::stage::OperationFence::acquire(repo, &record.operation_id)?;
+    write_fenced(repo, record).await
+}
+
+/// The body of [`write`] with the caller already holding the operation's fence.
+///
+/// [`require_stored`] is called from inside a batch, which holds the fence itself, so
+/// it must not try to take it again: the lock is not re-entrant and the second
+/// acquire would block on the first.
+async fn write_fenced(repo: &Repo, record: &LineageRecord) -> Result<(), KnowledgeError> {
     // A decided operation id may not acquire a record afterwards: the record must be
     // stored before the decision, so attaching one late would describe a decision that
     // never saw it.
@@ -129,7 +142,7 @@ pub fn decided(repo: &Repo, operation_id: &str) -> Result<bool, KnowledgeError> 
 /// record that names an already-decided operation id is refused there for the same
 /// reason a direct call is: the decision never used it.
 pub async fn require_stored(repo: &Repo, record: &LineageRecord) -> Result<(), KnowledgeError> {
-    write(repo, record).await
+    write_fenced(repo, record).await
 }
 
 /// `lineage`: the retained record, or `None` when the operation has none.

@@ -73,6 +73,11 @@ pub async fn publish_batch(
 
     let _fence = stage::Fence::acquire(repo, &attempt.0)?;
     stage::require_live(repo, attempt)?;
+    // The decision is keyed by an operation, not by this attempt: a lineage writer
+    // for the same id, or a second batch on another attempt, must be ordered against
+    // it. Taken after the attempt fence and dropped before the outcomes, so the two
+    // locks never nest in the other order.
+    let _operation = stage::OperationFence::acquire(repo, operation_id)?;
 
     // Step 4: resolve every credential, in input order, through the same resolver a
     // single publish uses — so a reassigned address is refused here too.
@@ -84,25 +89,33 @@ pub async fn publish_batch(
         });
     }
 
-    // Step 5: one credential publishes once.
+    // Step 5: one credential publishes once. Keyed by the resolved commit, not the
+    // caller's spelling: the credential's hex case is not significant, so two
+    // spellings of one staged ref are one credential.
     let mut seen = BTreeSet::new();
     for target in &targets {
-        if !seen.insert(target.candidate.staging.0.as_str()) {
+        if !seen.insert(target.staged.commit) {
             return Err(KnowledgeError::InvalidDocument(
                 "duplicate staging credential".to_owned(),
             ));
         }
     }
 
-    // Step 6: the first moved parent, in input order.
+    // Step 6: the first moved parent, in input order. The comparison is the exact
+    // parent commit the staged commit recorded, since that is the object the
+    // head compare-and-swap will name; a version alone would accept a different
+    // commit that happens to sit at the same version.
     for target in &targets {
-        let expected = target.staged.trailers.version - 1;
-        let current = head_version(repo, &target.candidate.document)?.unwrap_or(0);
-        if current != expected {
+        let current = head_commit(repo, &target.candidate.document)?;
+        if current != target.staged.parent {
+            let trailers = match current {
+                Some(commit) => Some(objects::read_trailers(&repo.local(), commit)?),
+                None => None,
+            };
             return Err(KnowledgeError::StaleBase {
                 document: stage::label(&target.candidate.document),
-                expected,
-                current,
+                expected: target.staged.trailers.version - 1,
+                current: trailers.map_or(0, |trailers| trailers.version),
             });
         }
     }
@@ -153,7 +166,6 @@ pub async fn publish_batch(
 fn publish_target(repo: &Repo, target: &Target<'_>) -> Result<PublishOutcome, KnowledgeError> {
     let document = &target.candidate.document;
     let commit = target.staged.commit;
-    let expected_version = target.staged.trailers.version - 1;
     let name = refs::document_head(document)?;
 
     for _ in 0..CAS_ATTEMPTS {
@@ -177,10 +189,15 @@ fn publish_target(repo: &Repo, target: &Target<'_>) -> Result<PublishOutcome, Kn
                     commit: target.candidate.commit.clone(),
                 })
             }
+            // A held lock establishes nothing about the value, so it spends an
+            // attempt and the loop re-reads the head; the spec's budget is three.
             Cas::Refused(Precondition::Busy) => {
-                return Ok(unpublished(document, UnpublishedReason::RefBusy))
+                #[cfg(test)]
+                stage::gate::wait(&format!("cas-busy:{}", document.entry_id));
+                continue;
             }
-            Cas::Refused(_) => match resolve_outcome(repo, document, commit, expected_version)? {
+            Cas::Refused(_) => match resolve_outcome(repo, document, commit, target.staged.parent)?
+            {
                 Resolution::Published => {
                     return Ok(PublishOutcome::Published {
                         document: document.clone(),
@@ -209,12 +226,12 @@ fn resolve_outcome(
     repo: &Repo,
     document: &DocumentRef,
     commit: gix::hash::ObjectId,
-    expected_version: u64,
+    parent: Option<gix::hash::ObjectId>,
 ) -> Result<Resolution, KnowledgeError> {
     let Some(head) = repo.read_ref(&refs::document_head(document)?)? else {
         // No head at all: a root expected it, so the create is retried; a later
         // version expected one, so the document is gone.
-        return Ok(if expected_version == 0 {
+        return Ok(if parent.is_none() {
             Resolution::Retry
         } else {
             Resolution::Unpublished(UnpublishedReason::NotFound)
@@ -225,8 +242,9 @@ fn resolve_outcome(
         // still a publication.
         return Ok(Resolution::Published);
     }
-    let observed = objects::read_trailers(&repo.local(), head)?.version;
-    Ok(if observed == expected_version {
+    // The recorded parent is the object the swap names, so its identity is what
+    // decides "still current" — not the version it happened to carry.
+    Ok(if Some(head) == parent {
         Resolution::Retry
     } else {
         Resolution::Unpublished(UnpublishedReason::HeadMoved)
@@ -257,12 +275,12 @@ fn unpublished(document: &DocumentRef, reason: UnpublishedReason) -> PublishOutc
     }
 }
 
-/// The head's version, or `None` when the document has no head.
-fn head_version(repo: &Repo, document: &DocumentRef) -> Result<Option<u64>, KnowledgeError> {
-    match repo.read_ref(&refs::document_head(document)?)? {
-        Some(commit) => Ok(Some(objects::read_trailers(&repo.local(), commit)?.version)),
-        None => Ok(None),
-    }
+/// The head commit, or `None` when the document has no head.
+fn head_commit(
+    repo: &Repo,
+    document: &DocumentRef,
+) -> Result<Option<gix::hash::ObjectId>, KnowledgeError> {
+    repo.read_ref(&refs::document_head(document)?)
 }
 
 /// The batch record: its commit, and the ref the decision creates.
@@ -283,7 +301,7 @@ fn decide(
                 collection: &target.candidate.document.collection,
                 entry_id: &target.candidate.document.entry_id,
                 version: target.staged.trailers.version,
-                commit: target.candidate.commit.0.clone(),
+                commit: target.staged.commit.to_string(),
                 expected_parent: target.staged.parent.map(|parent| parent.to_string()),
             })
             .collect(),
@@ -360,6 +378,7 @@ mod tests {
 
     use super::super::GitDocumentStore;
     use super::CAPABILITY_ATOMIC;
+    use crate::store::objects;
 
     fn entry(id: &str) -> DocumentRef {
         DocumentRef {
@@ -597,5 +616,249 @@ mod tests {
                 "attempt".to_owned()
             ))
         );
+    }
+
+    #[tokio::test]
+    async fn a_case_alias_of_one_credential_is_a_duplicate_before_any_write() {
+        // The credential's hex case is not significant, so the two spellings name
+        // one staged ref. Keying the check on the caller's string would decide the
+        // batch and publish the same commit twice.
+        let (_dir, store) = store().await;
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let document = entry("alias");
+        let candidate = stage_one(&store, &attempt, &document, None, b"# Alias\n").await;
+        let (attempt_id, commit) =
+            crate::store::refs::parse_staging_credential(&candidate.staging.0).expect("credential");
+        let alias = StagedCandidate {
+            staging: mindcore_spi::knowledge::StagingCredential(format!(
+                "{attempt_id}/{}",
+                commit.to_string().to_uppercase()
+            )),
+            ..candidate.clone()
+        };
+        assert_ne!(alias.staging.0, candidate.staging.0);
+
+        assert_eq!(
+            store
+                .publish_batch("op-alias", &attempt, &[candidate, alias], None, false)
+                .await,
+            Err(mindcore_spi::knowledge::KnowledgeError::InvalidDocument(
+                "duplicate staging credential".to_owned()
+            ))
+        );
+        // Refused before the decision and before any head.
+        assert_eq!(store.head(&document).await.expect("head"), None);
+        assert!(store
+            .repo()
+            .read_ref(&crate::store::refs::batch("op-alias").expect("ref"))
+            .expect("read")
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn a_same_version_different_parent_is_a_moved_parent() {
+        // Step 6 compares the exact parent commit. A head at the same *version* but a
+        // different object cannot satisfy the swap, so it is `StaleBase` — not a
+        // batch that proceeds and then reports `RefBusy` for a lock nobody held.
+        let (_dir, store) = store().await;
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let document = entry("rewound");
+        let root = stage_one(&store, &attempt, &document, None, b"# A\n").await;
+        store.publish(&attempt, &root).await.expect("v1");
+
+        let second = stage_one(&store, &attempt, &document, Some(1), b"# B\n").await;
+        // Replace the head's version-1 commit with a different object written for the
+        // same document: the version stays 1, the identity does not.
+        let rival = objects::write_document(
+            &store.repo().local(),
+            &document,
+            "docs/a.md",
+            b"# rewritten\n",
+            None,
+            1,
+        )
+        .expect("rival");
+        let name = crate::store::refs::document_head(&document).expect("ref");
+        let parent: gix::hash::ObjectId = root.commit.0.parse().expect("object id");
+        assert_eq!(
+            store.repo().cas_advance(&name, parent, rival),
+            Ok(crate::store::Cas::Applied)
+        );
+
+        assert_eq!(
+            store
+                .publish_batch(
+                    "op-rewound",
+                    &attempt,
+                    std::slice::from_ref(&second),
+                    None,
+                    false
+                )
+                .await,
+            Err(mindcore_spi::knowledge::KnowledgeError::StaleBase {
+                document: "mind:contract/rewound".to_owned(),
+                expected: 1,
+                current: 1,
+            })
+        );
+        assert_eq!(
+            store.repo().read_ref(&name).expect("read"),
+            Some(rival),
+            "the refusal moved nothing"
+        );
+    }
+
+    // A real thread: the test blocks on the operation gate while the parked writer runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lineage_writer_cannot_attach_after_the_decision() {
+        // The decision check and the record's ref create are one step under the
+        // operation fence. Park the writer after it has read "no decision" and let a
+        // batch decide the same id: the writer must then answer `AlreadyExists` and
+        // create nothing.
+        let (_dir, store) = store().await;
+        let store = std::sync::Arc::new(store);
+        let document = entry("late-lineage");
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let candidate = stage_one(&store, &attempt, &document, None, b"# L\n").await;
+        let record = record("op-late-lineage", &document);
+
+        let handle = crate::store::stage::gate::arm(&crate::store::stage::fence_gate_key(
+            "operation-op-late-lineage",
+        ));
+        let writing = {
+            let store = std::sync::Arc::clone(&store);
+            let record = record.clone();
+            tokio::spawn(async move { store.write_lineage(&record).await })
+        };
+        handle.arrived().expect("the writer reached the gate");
+
+        // The batch decides under the same fence; it does not need the record.
+        store
+            .publish_batch(
+                "op-late-lineage",
+                &attempt,
+                std::slice::from_ref(&candidate),
+                None,
+                false,
+            )
+            .await
+            .expect("decide");
+        handle.release();
+
+        assert_eq!(
+            writing.await.expect("task"),
+            Err(mindcore_spi::knowledge::KnowledgeError::AlreadyExists(
+                "op-late-lineage".to_owned()
+            )),
+            "a decided operation id must not acquire a record afterwards"
+        );
+        assert_eq!(
+            store.lineage("op-late-lineage").await.expect("lineage"),
+            None,
+            "the refused write persisted nothing"
+        );
+    }
+
+    /// A store whose ref edits fail at once when the lock is held, instead of
+    /// waiting out gix's own lock timeout. That makes one attempt one compare-and-
+    /// swap, which is what lets a test observe the retry budget.
+    fn impatient_store(dir: &std::path::Path) -> GitDocumentStore {
+        let mut config = std::fs::read_to_string(dir.join("config")).expect("config");
+        config.push_str("[core]\n\tfilesRefLockTimeout = 0\n");
+        std::fs::write(dir.join("config"), config).expect("config");
+        GitDocumentStore::open(dir).expect("store")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_transient_head_lock_is_retried_rather_than_reported_terminal() {
+        // A held lock establishes nothing about the head, so it spends an attempt.
+        // With the lock released before the second attempt, the batch must publish —
+        // an implementation that answers `RefBusy` on the first refusal fails here.
+        let dir = tempfile::tempdir().expect("temp dir");
+        GitDocumentStore::init(dir.path()).expect("bare repository");
+        let store = std::sync::Arc::new(impatient_store(dir.path()));
+
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let document = entry("busy-transient");
+        let candidate = stage_one(&store, &attempt, &document, None, b"# Busy\n").await;
+
+        let head = crate::store::refs::document_head(&document).expect("ref");
+        let lock = dir.path().join(format!("{head}.lock"));
+        std::fs::create_dir_all(lock.parent().expect("parent")).expect("dirs");
+        std::fs::write(&lock, b"held elsewhere").expect("lock");
+
+        // Park the retry loop on its first refusal, release the lock, then let it go:
+        // the second attempt is the one that publishes.
+        let handle = crate::store::stage::gate::arm("cas-busy:busy-transient");
+        let batch = {
+            let store = std::sync::Arc::clone(&store);
+            let attempt = attempt.clone();
+            let candidate = candidate.clone();
+            tokio::spawn(async move {
+                store
+                    .publish_batch(
+                        "op-busy-transient",
+                        &attempt,
+                        std::slice::from_ref(&candidate),
+                        None,
+                        false,
+                    )
+                    .await
+            })
+        };
+        handle.arrived().expect("the retry loop reached the gate");
+        std::fs::remove_file(&lock).expect("release the lock");
+        handle.release();
+        let outcome = batch.await.expect("task").expect("the batch decides");
+
+        assert_eq!(
+            outcome.outcomes,
+            vec![PublishOutcome::Published {
+                document: document.clone(),
+                version: 1,
+                commit: candidate.commit.clone(),
+            }],
+            "a transient lock must not be reported as terminal RefBusy"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_head_lock_held_past_the_budget_is_ref_busy_not_terminal() {
+        // A lock that outlives the whole budget spends every attempt, and the head
+        // must still be untouched: `RefBusy` is a retryable outcome, not a
+        // publication.
+        let dir = tempfile::tempdir().expect("temp dir");
+        GitDocumentStore::init(dir.path()).expect("bare repository");
+        let store = impatient_store(dir.path());
+
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let document = entry("busy");
+        let candidate = stage_one(&store, &attempt, &document, None, b"# Busy\n").await;
+
+        let head = crate::store::refs::document_head(&document).expect("ref");
+        let lock = dir.path().join(format!("{head}.lock"));
+        std::fs::create_dir_all(lock.parent().expect("parent")).expect("dirs");
+        std::fs::write(&lock, b"held elsewhere").expect("lock");
+
+        let outcome = store
+            .publish_batch(
+                "op-busy",
+                &attempt,
+                std::slice::from_ref(&candidate),
+                None,
+                false,
+            )
+            .await
+            .expect("the batch decides");
+        std::fs::remove_file(&lock).expect("release");
+
+        assert_eq!(
+            outcome.outcomes,
+            vec![PublishOutcome::Unpublished {
+                document,
+                reason: UnpublishedReason::RefBusy,
+            }]
+        );
+        assert!(!outcome.is_committed());
     }
 }

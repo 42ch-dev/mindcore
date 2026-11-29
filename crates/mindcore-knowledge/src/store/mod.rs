@@ -201,8 +201,11 @@ impl Repo {
     pub fn list_refs(&self, prefix: &str) -> Result<Vec<(String, ObjectId)>, KnowledgeError> {
         let local = self.local();
         let platform = local.references().map_err(provider_failed)?;
+        // Scoped at the platform, so a caller that only needs one namespace walks
+        // that namespace and not every head and staging ref in the repository.
+        let scope = gix::bstr::BStr::new(prefix.trim_end_matches('/'));
         let mut found = Vec::new();
-        for reference in platform.all().map_err(provider_failed)? {
+        for reference in platform.prefixed(scope).map_err(provider_failed)? {
             let reference = reference.map_err(provider_failed)?;
             let name = reference.name().as_bstr().to_string();
             if !name.starts_with(prefix) {

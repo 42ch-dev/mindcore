@@ -178,25 +178,58 @@ impl Fence {
     /// The directory sits beside `refs/` inside the repository: it is store state,
     /// never a commit, and `gix` never reads it.
     pub fn acquire(repo: &Repo, attempt: &str) -> Result<Self, KnowledgeError> {
+        Self::acquire_in(repo, "attempt", attempt)
+    }
+
+    /// The same lock under another namespace of fence files. Attempt and operation
+    /// fences never collide because their keys are drawn from disjoint spaces.
+    fn acquire_in(repo: &Repo, kind: &str, key: &str) -> Result<Self, KnowledgeError> {
+        let file_key = format!("{kind}-{key}");
         #[cfg(test)]
-        gate::wait(&format!("fence:{attempt}"));
+        gate::wait(&fence_gate_key(&file_key));
         let directory = repo.path().join("mindcore-locks");
         std::fs::create_dir_all(&directory).map_err(|error| {
             KnowledgeError::ProviderFailed(format!("attempt fence directory: {error}"))
         })?;
-        let path = directory.join(refs::enc("attempt", attempt.as_bytes())?);
+        let path = directory.join(refs::enc("fence", file_key.as_bytes())?);
         let file = std::fs::OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(false)
             .open(&path)
             .map_err(|error| {
-                KnowledgeError::ProviderFailed(format!("attempt fence {attempt}: {error}"))
+                KnowledgeError::ProviderFailed(format!("fence {file_key}: {error}"))
             })?;
         file.lock().map_err(|error| {
-            KnowledgeError::ProviderFailed(format!("attempt fence {attempt}: {error}"))
+            KnowledgeError::ProviderFailed(format!("fence {file_key}: {error}"))
         })?;
         Ok(Self { file })
+    }
+}
+
+/// The test gate key for one fence file. The operation and attempt namespaces share
+/// one registry, so the key repeats the namespaced file name.
+#[cfg(test)]
+pub(crate) fn fence_gate_key(file_key: &str) -> String {
+    format!("fence:{file_key}")
+}
+
+/// The fence one operation id's *decision* is serialized under.
+///
+/// Separate from [`Fence`] because an operation's decision is not owned by one
+/// attempt: a lineage writer and a batch on another attempt both touch
+/// `lineage/<op>` and `batch/<op>`, and only a lock keyed by the operation id orders
+/// them. The two lock different files, so neither can deadlock the other.
+pub struct OperationFence {
+    _fence: Fence,
+}
+
+impl OperationFence {
+    /// Take the fence for `operation_id`, creating its file if this is the first user.
+    pub fn acquire(repo: &Repo, operation_id: &str) -> Result<Self, KnowledgeError> {
+        Ok(Self {
+            _fence: Fence::acquire_in(repo, "operation", operation_id)?,
+        })
     }
 }
 
@@ -845,7 +878,7 @@ mod tests {
         let path = repo
             .path()
             .join("mindcore-locks")
-            .join(refs::enc("attempt", attempt.as_bytes()).expect("name"));
+            .join(refs::enc("fence", format!("attempt-{attempt}").as_bytes()).expect("name"));
         let Ok(file) = std::fs::OpenOptions::new()
             .create(true)
             .write(true)
@@ -926,7 +959,7 @@ mod tests {
         let attempt = first.begin_attempt().await.expect("attempt");
         let document = entry("raced");
 
-        let handle = gate::arm(&format!("fence:{}", attempt.0));
+        let handle = gate::arm(&fence_gate_key(&format!("attempt-{}", attempt.0)));
         let racing = {
             let first = std::sync::Arc::clone(&first);
             let attempt = attempt.clone();
