@@ -93,6 +93,11 @@ pub async fn log(
 }
 
 /// The section delta between two versions of one document.
+///
+/// Unlike [`log`], the endpoints are **not** ordered: the seam's `diff` takes them in caller
+/// order and both reference providers resolve each independently, so `diff(v3, v2)` compares a
+/// tombstone source against a live target. Both are resolved against one chain snapshot here for
+/// the same reason `log` is — one walk, one consistent view — but neither direction is refused.
 pub async fn diff(
     repo: &Repo,
     from: &DocumentVersion,
@@ -103,23 +108,18 @@ pub async fn diff(
             "diff spans two documents".to_owned(),
         ));
     }
-    let versions = range(repo, from, to)?;
+    let versions = chain(repo, &to.document)?.ok_or_else(|| KnowledgeError::NotFound(label(to)))?;
+    let from_record = endpoint(&versions, from)?;
+    let to_record = endpoint(&versions, to)?;
     let local = repo.local();
-    let from_bytes = objects::read_document(&local, versions[0].commit)?;
-    let to_bytes = objects::read_document(
-        &local,
-        versions
-            .last()
-            .map_or(versions[0].commit, |version| version.commit),
-    )?;
+    let from_bytes = objects::read_document(&local, from_record.commit)?;
+    let to_bytes = objects::read_document(&local, to_record.commit)?;
     let from_sections = heading_ids(&from_bytes);
     let to_sections = heading_ids(&to_bytes);
     Ok(DocumentDiff {
         from: from.clone(),
         to: to.clone(),
-        deleted: versions
-            .last()
-            .is_some_and(|version| version.trailers.deleted),
+        deleted: to_record.trailers.deleted,
         added_sections: to_sections
             .iter()
             .filter(|id| !from_sections.contains(id))
@@ -131,6 +131,20 @@ pub async fn diff(
             .cloned()
             .collect(),
     })
+}
+
+/// The chain entry `version` names, whatever its position in the chain.
+fn endpoint<'a>(
+    versions: &'a [Version],
+    version: &DocumentVersion,
+) -> Result<&'a Version, KnowledgeError> {
+    if version.version == 0 {
+        return Err(KnowledgeError::NotFound(label(version)));
+    }
+    versions
+        .get(usize::try_from(version.version - 1).unwrap_or(usize::MAX))
+        .filter(|entry| entry.trailers.version == version.version)
+        .ok_or_else(|| KnowledgeError::NotFound(label(version)))
 }
 
 /// The chain slice `from..=to`. A reversed range is a caller error; a version the
@@ -433,6 +447,8 @@ mod tests {
         let only = stage_bytes(&store, &attempt, &short, None, b"# Small\n").await;
         store.publish(&attempt, &only).await.expect("v1");
 
+        // The read-cost tally lives in `tests/store_cost.rs`: the counters are process-global,
+        // so a measurement only discriminates in a binary where nothing else shares them.
         let heads = store.heads("mind:contract").expect("heads");
         assert_eq!(
             heads

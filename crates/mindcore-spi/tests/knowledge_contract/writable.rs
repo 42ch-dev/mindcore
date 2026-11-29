@@ -765,13 +765,51 @@ pub(super) async fn writable_publication_group(store: &dyn DocumentStore) {
         // AC14 AC15
     }
 
+    // I-000192 residual (2), through the *shared* helper: publish a tombstone through
+    // `publish_batch` so `assert_published` itself sees an empty candidate. The helper's
+    // persisted-entry assertion then requires `entry.deleted == true` and the staged commit, so a
+    // witness that hardcodes `deleted: false` — or that mints a fresh tombstone commit — fails
+    // here rather than only in the Git-only history test.
+    let buried = doc("buried");
+    let burial_attempt = store.begin_attempt().await.expect("attempt");
+    let alive = stage(store, &burial_attempt, &buried, None, b"# Buried\n").await;
+    let decided = store
+        .publish_batch(
+            "op-burial",
+            &burial_attempt,
+            std::slice::from_ref(&alive),
+            None,
+            false,
+        )
+        .await
+        .expect("publish the live version");
+    assert_published(store, &decided, &[(&alive, b"# Buried\n")]).await;
+
+    let tombstone = stage(store, &burial_attempt, &buried, Some(1), b"").await;
+    let decided = store
+        .publish_batch(
+            "op-burial-2",
+            &burial_attempt,
+            std::slice::from_ref(&tombstone),
+            None,
+            false,
+        )
+        .await
+        .expect("publish the tombstone");
+    assert_published(store, &decided, &[(&tombstone, b"")]).await;
+
     // I-000192 residual (3): a diff over a tombstone target, and a heading delta that is not in
     // lexical order. A provider that compared section *sets*, or that sorted them, would report
     // a different delta or a different order here; one that returned an empty diff for a
     // tombstone would fail the deleted flag and the removals.
+    //
+    // The live delta is deliberately more than one heading each way, and neither the additions
+    // nor the removals are in lexical or address order, so ordering by document order is the
+    // only way to reproduce them. `Delta` is retained in both versions, so it appears in neither
+    // list.
     let history = doc("history");
-    let v1_bytes = b"# History\n\n## Zulu\n\nz\n\n## Alpha\n\na\n";
-    let v2_bytes = b"# History\n\n## Yankee\n\ny\n\n## Alpha\n\na\n";
+    let v1_bytes = b"# History\n\n## Zulu\n\nz\n\n## Delta\n\nd\n\n## Alpha\n\na\n";
+    let v2_bytes = b"# History\n\n## Yankee\n\ny\n\n## Delta\n\nd\n\n## Beta\n\nb\n";
     let v1 = stage(store, &attempt, &history, None, v1_bytes).await;
     store.publish(&attempt, &v1).await.expect("publish v1");
     let v2 = stage(store, &attempt, &history, Some(1), v2_bytes).await;
@@ -782,15 +820,44 @@ pub(super) async fn writable_publication_group(store: &dyn DocumentStore) {
         .expect("diff");
     assert_eq!(
         delta.added_sections,
-        vec!["Yankee".to_owned()],
-        "the added heading is the one that arrived, not a set difference"
+        vec!["Yankee".to_owned(), "Beta".to_owned()],
+        "additions are in the target document's order: Yankee precedes Beta there, and neither \
+         lexical nor address order reproduces it"
     );
     assert_eq!(
         delta.removed_sections,
-        vec!["Zulu".to_owned()],
-        "the removed heading is the one that left"
+        vec!["Zulu".to_owned(), "Alpha".to_owned()],
+        "removals are in the source document's order: Zulu precedes Alpha there"
+    );
+    assert!(
+        !delta.added_sections.contains(&"Delta".to_owned())
+            && !delta.removed_sections.contains(&"Delta".to_owned()),
+        "the retained heading appears in neither list"
     );
     assert!(!delta.deleted);
+
+    // The reverse direction: v2 -> v1 is a legal diff with the endpoints swapped, not a
+    // newest-first refusal. The additions are what v1 has and v2 lacks, in v1's order.
+    let backward = store
+        .diff(&version(&history, 2), &version(&history, 1))
+        .await
+        .expect("diff backwards");
+    assert_eq!(
+        backward.from,
+        version(&history, 2),
+        "the endpoints are echoed in caller order"
+    );
+    assert_eq!(backward.to, version(&history, 1));
+    assert_eq!(
+        backward.added_sections,
+        vec!["Zulu".to_owned(), "Alpha".to_owned()],
+        "going backwards, what v1 has and v2 lacks arrives in v1's order"
+    );
+    assert_eq!(
+        backward.removed_sections,
+        vec!["Yankee".to_owned(), "Beta".to_owned()]
+    );
+    assert!(!backward.deleted);
 
     // The tombstone target removes every remaining section, in the source document's order,
     // and reports the deleted flag.
@@ -809,10 +876,30 @@ pub(super) async fn writable_publication_group(store: &dyn DocumentStore) {
         vec![
             "History".to_owned(),
             "Yankee".to_owned(),
-            "Alpha".to_owned()
+            "Delta".to_owned(),
+            "Beta".to_owned()
         ],
         "every section leaves, in document order"
     );
     assert!(gone.added_sections.is_empty());
     assert_eq!(store.blob(&version(&history, 3)).await, Ok(Vec::new()));
+
+    // And the reverse of the tombstone: a live target against a tombstone source adds every
+    // heading, in the target's order, and is not deleted.
+    let revived = store
+        .diff(&version(&history, 3), &version(&history, 2))
+        .await
+        .expect("diff from a tombstone");
+    assert!(!revived.deleted, "the target is live");
+    assert_eq!(
+        revived.added_sections,
+        vec![
+            "History".to_owned(),
+            "Yankee".to_owned(),
+            "Delta".to_owned(),
+            "Beta".to_owned()
+        ],
+        "the tombstone source contributes no sections, so every target heading is an addition"
+    );
+    assert!(revived.removed_sections.is_empty());
 }

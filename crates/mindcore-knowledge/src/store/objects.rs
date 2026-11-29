@@ -216,9 +216,56 @@ fn write_tree_node(
         .map_err(provider_failed)
 }
 
+/// A process-global tally of the object reads the store performs, so a cost claim can be
+/// asserted rather than argued.
+///
+/// The counters sit on the only three functions that reach an object: [`read_document`] (blob
+/// bytes and the trees above them), [`read_trailers`] (one commit), and [`first_parent`] (one
+/// commit's parent link). Reset, run an operation, read the tally.
+///
+/// Compiled in every build — an integration test links this crate as an ordinary dependency, so
+/// `cfg(test)` would hide the counter from it. Outside a test nothing reads the tally, so the
+/// three relaxed increments are the whole cost.
+pub mod reads {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static DOCUMENTS: AtomicUsize = AtomicUsize::new(0);
+    static TRAILERS: AtomicUsize = AtomicUsize::new(0);
+    static PARENTS: AtomicUsize = AtomicUsize::new(0);
+
+    /// Zero all three counters.
+    pub fn reset() {
+        DOCUMENTS.store(0, Ordering::SeqCst);
+        TRAILERS.store(0, Ordering::SeqCst);
+        PARENTS.store(0, Ordering::SeqCst);
+    }
+
+    /// `(document reads, commit reads, parent-link reads)` since the last [`reset`].
+    pub fn tally() -> (usize, usize, usize) {
+        (
+            DOCUMENTS.load(Ordering::SeqCst),
+            TRAILERS.load(Ordering::SeqCst),
+            PARENTS.load(Ordering::SeqCst),
+        )
+    }
+
+    pub(crate) fn document() {
+        DOCUMENTS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn trailers() {
+        TRAILERS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn parent() {
+        PARENTS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// The document bytes a commit holds: the leaf blob's bytes, or empty for a
 /// tombstone's empty tree.
 pub fn read_document(repo: &gix::Repository, commit: ObjectId) -> Result<Vec<u8>, KnowledgeError> {
+    reads::document();
     let mut tree = commit_object(repo, commit)?
         .tree()
         .map_err(provider_failed)?;
@@ -253,6 +300,7 @@ pub fn read_document(repo: &gix::Repository, commit: ObjectId) -> Result<Vec<u8>
 
 /// The version and deleted flag of a document commit, from its trailers.
 pub fn read_trailers(repo: &gix::Repository, commit: ObjectId) -> Result<Trailers, KnowledgeError> {
+    reads::trailers();
     let object = commit_object(repo, commit)?;
     let message = object.message_raw().map_err(provider_failed)?;
     let text = std::str::from_utf8(message).map_err(|_| {
@@ -315,6 +363,7 @@ pub fn first_parent(
     repo: &gix::Repository,
     commit: ObjectId,
 ) -> Result<Option<ObjectId>, KnowledgeError> {
+    reads::parent();
     let object = commit_object(repo, commit)?;
     let parent = object.parent_ids().next().map(|id| id.detach());
     Ok(parent)
