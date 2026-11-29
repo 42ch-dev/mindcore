@@ -1,0 +1,753 @@
+//! The daemon sweeper: expired attempts released, decided batches settled
+//! (`write-entry-orchestration.md` §5).
+//!
+//! One pass (§5.2), per tenant in path order: [`GitDocumentStore::settle_pending`] rolls every
+//! decided batch forward; then at most `pass_budget` expired `staging` intents are read in lease
+//! order and each is released ([`release`]) unless a decided batch owns its attempt. The store's
+//! `discard` refuses that one attempt with `InvalidDocument("attempt decided a batch")`, so the row
+//! is reported as skipped and a later pass settles it; a decided batch is never abandoned.
+//!
+//! [`release`] is the ADR's R1/R2/R3 order and is the same code the retry path calls: revoke the
+//! attempt marker, delete the staging set, then transaction I3. The intent snapshot the revocation
+//! ran against is the one handed to I3's guarded update, so a retry that advanced the row after the
+//! observation cannot be released by this pass.
+//!
+//! The pass is synchronous because the store's settlement path is blocking and §5.4 runs it on
+//! `spawn_blocking`; its SQLite reads are awaited through the caller's runtime handle, the same way
+//! the runtime facade drives its synchronous admission callbacks.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::{SecondsFormat, Utc};
+use mindcore_knowledge::store::GitDocumentStore;
+use mindcore_spi::knowledge::{AttemptCredential, DocumentStore, KnowledgeError};
+use mindcore_sqlite::entry::{expired_intents, read_intent, IntentState, WriteIntent};
+use mindcore_sqlite::TenantAuthorities;
+use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
+use sqlx::SqlitePool;
+use tokio::runtime::Handle;
+
+use super::{intent, TenantRepos};
+
+/// The refusal `stage::discard` answers when the attempt owns a decided batch.
+///
+/// The store has no typed variant for this state; the message is its only spelling, and a decided
+/// batch is never released (`## 5.2` step 3). Settlement owns it, so the sweep reports it skipped.
+const DECIDED_BATCH: &str = "attempt decided a batch";
+
+/// The counts one pass reports (§5.1).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SweepReport {
+    /// Operation ids settled this pass, in ref order per tenant.
+    pub settled: Vec<String>,
+    /// Request ids released this pass, in selection order per tenant.
+    pub released: Vec<String>,
+    /// Request ids whose attempt a decided batch owns, in selection order per tenant.
+    pub skipped: Vec<String>,
+    /// Per-tenant refusals this pass; each is logged with its tenant.
+    pub failures: usize,
+}
+
+/// What one [`release`] did with one intent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Release {
+    /// R1/R2 revoked the attempt (or none existed) and transaction I3 released the intent.
+    Released,
+    /// The attempt owns a decided batch: nothing was revoked or released; settlement owns it.
+    DecidedBatch,
+    /// The row moved before I3 (a retry or another release won), so this pass changed nothing.
+    NotReleased,
+}
+
+/// The daemon's sweeper: one pass over every tenant's authority and document store.
+///
+/// `ttl` is the attempt lease the daemon grants writes. The row's `lease_expires_at` is absolute,
+/// so the pass compares it rather than re-deriving it; the value is kept on the handle so the
+/// daemon configures the lease and the sweeper from one place.
+#[derive(Clone)]
+pub struct Sweeper {
+    tenants: Arc<TenantAuthorities>,
+    repos: Arc<TenantRepos>,
+    ttl: Duration,
+    pass_budget: usize,
+}
+
+impl Sweeper {
+    pub fn new(
+        tenants: Arc<TenantAuthorities>,
+        repos: Arc<TenantRepos>,
+        ttl: Duration,
+        pass_budget: usize,
+    ) -> Self {
+        Self {
+            tenants,
+            repos,
+            ttl,
+            pass_budget,
+        }
+    }
+
+    /// The configured attempt lease.
+    pub fn ttl(&self) -> Duration {
+        self.ttl
+    }
+
+    /// One sweep pass over every opened tenant (§5.2).
+    ///
+    /// Run this on a blocking thread (`tokio::task::spawn_blocking`): the store's settlement is
+    /// blocking, and the pass therefore blocks the thread it runs on. An unreadable authority root
+    /// is the pass's only whole-pass refusal; one tenant's refusal is counted in `failures` and the
+    /// next tenant still runs.
+    pub fn run_once(&self) -> Result<SweepReport, SpokeReject> {
+        match Handle::try_current() {
+            Ok(handle) => handle.block_on(self.pass()),
+            Err(_) => Err(internal(
+                "the sweeper needs the daemon's runtime to read the tenant authorities",
+            )),
+        }
+    }
+
+    async fn pass(&self) -> Result<SweepReport, SpokeReject> {
+        let tenants = match self.tenants.open_all().await {
+            SpokeResult::Ok(tenants) => tenants,
+            SpokeResult::Reject(reject) => return Err(reject),
+        };
+        let mut report = SweepReport::default();
+        for tenant in &tenants {
+            if let Err(reject) = self.pass_tenant(tenant, &mut report).await {
+                eprintln!("mindcore sweeper: tenant {tenant}: {reject:?}");
+                report.failures += 1;
+            }
+        }
+        Ok(report)
+    }
+
+    async fn pass_tenant(&self, tenant: &str, report: &mut SweepReport) -> Result<(), SpokeReject> {
+        let db = match self.tenants.for_tenant(tenant).await {
+            SpokeResult::Ok(db) => db,
+            SpokeResult::Reject(reject) => return Err(reject),
+        };
+        let store = match self.repos.for_tenant(tenant).await {
+            SpokeResult::Ok(store) => store,
+            SpokeResult::Reject(reject) => return Err(reject),
+        };
+        let settled = match store.settle_pending() {
+            Ok(settled) => settled,
+            Err(error) => {
+                return Err(internal(format!(
+                    "the document store could not settle its decided batches: {error}"
+                )))
+            }
+        };
+        report
+            .settled
+            .extend(settled.into_iter().map(|operation| operation.key()));
+
+        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
+        let limit = i64::try_from(self.pass_budget).unwrap_or(i64::MAX);
+        let rows = match expired_intents(&db.pool, &now, limit).await {
+            SpokeResult::Ok(rows) => rows,
+            SpokeResult::Reject(reject) => return Err(reject),
+        };
+        for (principal_id, request_id, _) in rows {
+            let observed = match read_intent(&db.pool, &principal_id, &request_id).await {
+                SpokeResult::Ok(Some(observed)) => observed,
+                SpokeResult::Ok(None) => continue,
+                SpokeResult::Reject(reject) => return Err(reject),
+            };
+            // Selection and read are two statements; a retry may have advanced the row in between.
+            // The advanced row's lease is in the future, so its new attempt is not this pass's to
+            // revoke.
+            if observed.state != IntentState::Staging || observed.lease_expires_at > now {
+                continue;
+            }
+            match release(&db.pool, &store, &observed).await {
+                SpokeResult::Ok(Release::Released) => report.released.push(request_id),
+                SpokeResult::Ok(Release::DecidedBatch) => report.skipped.push(request_id),
+                SpokeResult::Ok(Release::NotReleased) => {}
+                SpokeResult::Reject(reject) => return Err(reject),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Release one observed `staging` intent in the ADR's order (§5.3).
+///
+/// R1 revokes the attempt marker — creating that inability is the store's `discard`, which answers
+/// `Ok` for an already-revoked marker — and R2 deletes the staging set inside the same call. R3 is
+/// transaction I3 over `observed`, never a re-read: the sequence the revocation was based on is the
+/// only one the guarded update accepts, so a retry that advanced the row keeps its reservation.
+///
+/// A `None` attempt never reached the store, so R1/R2 are skipped and R3 alone releases the row. An
+/// attempt this store never issued is the same shape: no marker and no staging set exist, so
+/// nothing can publish and I3 is the whole release. (Creating that marker revoked would need a
+/// store entry point outside this task's ownership; a credential the store never minted cannot be
+/// replayed, because a retry mints a fresh one.)
+pub async fn release(
+    pool: &SqlitePool,
+    store: &GitDocumentStore,
+    observed: &WriteIntent,
+) -> SpokeResult<Release> {
+    if observed.state != IntentState::Staging {
+        return SpokeResult::Ok(Release::NotReleased);
+    }
+    if let Some(attempt) = &observed.attempt {
+        match store.discard(&AttemptCredential(attempt.clone())).await {
+            Ok(()) => {}
+            Err(KnowledgeError::InvalidDocument(message)) if message == DECIDED_BATCH => {
+                return SpokeResult::Ok(Release::DecidedBatch)
+            }
+            Err(KnowledgeError::NotFound(_)) => {}
+            Err(error) => {
+                return SpokeResult::Reject(internal(format!(
+                    "the attempt of {} could not be revoked: {error}",
+                    observed.request_id
+                )))
+            }
+        }
+    }
+    match intent::release(pool, observed).await {
+        SpokeResult::Ok(true) => SpokeResult::Ok(Release::Released),
+        SpokeResult::Ok(false) => SpokeResult::Ok(Release::NotReleased),
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
+}
+
+fn internal(message: impl Into<String>) -> SpokeReject {
+    SpokeReject {
+        code: SpokeRejectCode::InternalError,
+        message: message.into(),
+        details: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+
+    use mindcore_knowledge::store::{operation_id, AttemptState, Attribution, OperationId};
+    use mindcore_spi::knowledge::{
+        PublishOutcome, StageRequest, StagedCandidate, UnpublishedReason,
+    };
+    use mindcore_sqlite::entry::{
+        read_claim, AdmittedTarget, NewIntent, TargetOperation, WriteIntent,
+    };
+    use mindcore_sqlite::TenantDb;
+    use tempfile::TempDir;
+
+    use crate::entry::receipt::{receipt, Receipt};
+
+    const PRINCIPAL: &str = "peer.acme";
+    const COLLECTION: &str = "mind_wren";
+    const EXPIRED: &str = "2020-01-01T00:00:00.000000000Z";
+    const FUTURE: &str = "2030-01-01T00:00:00.000000000Z";
+
+    struct Tenant {
+        db: Arc<TenantDb>,
+        store: Arc<GitDocumentStore>,
+    }
+
+    struct World {
+        _temp: TempDir,
+        authorities: Arc<TenantAuthorities>,
+        repos: Arc<TenantRepos>,
+        tenants: BTreeMap<String, Tenant>,
+    }
+
+    async fn world(names: &[&str]) -> World {
+        let temp = TempDir::new().expect("temporary root");
+        let authorities = Arc::new(expect_ok(
+            TenantAuthorities::open(temp.path().join("root")).await,
+            "the authority root",
+        ));
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
+        let mut tenants = BTreeMap::new();
+        for name in names {
+            let db = expect_ok(authorities.for_tenant(name).await, name);
+            let store = expect_ok(repos.for_tenant(name).await, name);
+            tenants.insert(name.to_string(), Tenant { db, store });
+        }
+        World {
+            _temp: temp,
+            authorities,
+            repos,
+            tenants,
+        }
+    }
+
+    fn sweeper(world: &World, pass_budget: usize) -> Arc<Sweeper> {
+        Arc::new(Sweeper::new(
+            Arc::clone(&world.authorities),
+            Arc::clone(&world.repos),
+            Duration::from_secs(600),
+            pass_budget,
+        ))
+    }
+
+    async fn sweep(sweeper: &Arc<Sweeper>) -> SweepReport {
+        let sweeper = Arc::clone(sweeper);
+        tokio::task::spawn_blocking(move || match sweeper.run_once() {
+            Ok(report) => report,
+            Err(reject) => panic!("the sweep: {reject:?}"),
+        })
+        .await
+        .expect("the sweep task")
+    }
+
+    fn expect_ok<T>(result: SpokeResult<T>, context: &str) -> T {
+        match result {
+            SpokeResult::Ok(value) => value,
+            SpokeResult::Reject(reject) => panic!("{context}: {reject:?}"),
+        }
+    }
+
+    fn operation(principal_id: &str, request_id: &str) -> OperationId {
+        operation_id(principal_id, request_id).expect("the operation id")
+    }
+
+    async fn admit(
+        db: &TenantDb,
+        principal_id: &str,
+        request_id: &str,
+        entries: &[&str],
+        lease_expires_at: &str,
+    ) {
+        let digest = "0".repeat(64);
+        let targets: Vec<AdmittedTarget<'_>> = entries
+            .iter()
+            .map(|entry_id| AdmittedTarget {
+                collection: COLLECTION,
+                entry_id,
+                operation: TargetOperation::Create,
+            })
+            .collect();
+        let intent = NewIntent {
+            principal_id,
+            request_id,
+            session_id: "session-7",
+            request_digest: &digest,
+            tool: "knowledge-port",
+            compiler: "canonical-knowledge/2",
+            targets: &targets,
+            dependencies: &[],
+            lease_expires_at,
+        };
+        assert_eq!(
+            expect_ok(intent::admit(&db.pool, &intent).await, "the admission"),
+            intent::Admission::Fresh
+        );
+    }
+
+    /// The gate's re-fence: begin an attempt and record it on the intent (I1′).
+    async fn begin_attempt(
+        db: &TenantDb,
+        store: &GitDocumentStore,
+        principal_id: &str,
+        request_id: &str,
+        entries: &[&'static str],
+        lease_expires_at: &str,
+    ) -> AttemptCredential {
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let observed = read_row(db, principal_id, request_id).await;
+        let targets: Vec<AdmittedTarget<'static>> = entries
+            .iter()
+            .map(|entry_id| AdmittedTarget {
+                collection: COLLECTION,
+                entry_id,
+                operation: TargetOperation::Create,
+            })
+            .collect();
+        let advanced = expect_ok(
+            intent::retry(&db.pool, &observed, &attempt.0, lease_expires_at, &targets).await,
+            "the attempt is recorded",
+        );
+        assert!(advanced.is_some(), "a staging row advances under I1′");
+        attempt
+    }
+
+    async fn stage(
+        store: &GitDocumentStore,
+        attempt: &AttemptCredential,
+        principal_id: &str,
+        request_id: &str,
+        entry_id: &str,
+    ) -> StagedCandidate {
+        let document = mindcore_spi::knowledge::DocumentRef {
+            collection: COLLECTION.to_string(),
+            entry_id: entry_id.to_string(),
+        };
+        store
+            .stage_attributed(
+                StageRequest {
+                    document: &document,
+                    path: &format!("docs/{entry_id}"),
+                    bytes: format!("# {entry_id}\n").as_bytes(),
+                    expected_base: None,
+                    attempt,
+                },
+                &Attribution {
+                    principal: principal_id.to_string(),
+                    session: "session-7".to_string(),
+                    request_id: request_id.to_string(),
+                    digest: "0".repeat(64),
+                    tool: "knowledge-port".to_string(),
+                    compiler: "canonical-knowledge/2".to_string(),
+                    dependencies: Vec::new(),
+                },
+            )
+            .await
+            .expect("stage")
+    }
+
+    async fn read_row(db: &TenantDb, principal_id: &str, request_id: &str) -> WriteIntent {
+        expect_ok(
+            read_intent(&db.pool, principal_id, request_id).await,
+            "the write intent",
+        )
+        .expect("the write intent exists")
+    }
+
+    /// The loose ref files below one ref namespace, `.lock` files excluded.
+    fn loose_refs(repo_path: &Path, namespace: &str) -> Vec<PathBuf> {
+        fn walk(directory: &Path, found: &mut Vec<PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(directory) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, found);
+                } else if !path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.ends_with(".lock"))
+                {
+                    found.push(path);
+                }
+            }
+        }
+        let mut found = Vec::new();
+        walk(&repo_path.join(namespace), &mut found);
+        found.sort();
+        found
+    }
+
+    fn staging_refs(tenant: &Tenant) -> Vec<PathBuf> {
+        loose_refs(&tenant.db.repo_path, "refs/mindcore/staging")
+    }
+
+    fn lock(path: &Path) -> PathBuf {
+        let lock = PathBuf::from(format!("{}.lock", path.display()));
+        std::fs::create_dir_all(lock.parent().expect("parent")).expect("dirs");
+        std::fs::write(&lock, b"held elsewhere").expect("lock");
+        lock
+    }
+
+    fn lock_head(tenant: &Tenant, entry_id: &str) -> PathBuf {
+        lock(
+            &tenant
+                .db
+                .repo_path
+                .join(format!("refs/mindcore/docs/{COLLECTION}/{entry_id}/head")),
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_expired_undecided_intent_releases_once_and_a_revoked_attempt_is_never_in_flight() {
+        let world = world(&["acme"]).await;
+        let tenant = &world.tenants["acme"];
+        admit(&tenant.db, PRINCIPAL, "req-one", &["alpha"], EXPIRED).await;
+        let attempt = begin_attempt(
+            &tenant.db,
+            &tenant.store,
+            PRINCIPAL,
+            "req-one",
+            &["alpha"],
+            EXPIRED,
+        )
+        .await;
+        stage(&tenant.store, &attempt, PRINCIPAL, "req-one", "alpha").await;
+        assert_eq!(staging_refs(tenant).len(), 1, "the candidate is staged");
+
+        let report = sweep(&sweeper(&world, 64)).await;
+        assert_eq!(
+            report,
+            SweepReport {
+                settled: Vec::new(),
+                released: vec!["req-one".to_string()],
+                skipped: Vec::new(),
+                failures: 0,
+            }
+        );
+        let released = read_row(&tenant.db, PRINCIPAL, "req-one").await;
+        assert_eq!(released.state, IntentState::Released);
+        assert_eq!(
+            tenant.store.attempt_state(&attempt.0).expect("marker"),
+            Some(AttemptState::Revoked),
+            "R1 rewrote the marker before the row released"
+        );
+        assert!(
+            staging_refs(tenant).is_empty(),
+            "R2 deleted the staging set"
+        );
+        assert!(
+            expect_ok(
+                read_claim(&tenant.db.pool, COLLECTION, "alpha").await,
+                "the claim"
+            )
+            .is_none(),
+            "R3 deleted this request's reservation"
+        );
+        assert_eq!(
+            expect_ok(
+                receipt(&tenant.db.pool, &tenant.store, PRINCIPAL, "req-one").await,
+                "the receipt"
+            ),
+            Receipt::Unknown,
+            "a revoked attempt is never in_flight"
+        );
+
+        // Two passes on one store are idempotent: the second selects nothing and moves nothing.
+        let once = read_row(&tenant.db, PRINCIPAL, "req-one").await;
+        assert_eq!(sweep(&sweeper(&world, 64)).await, SweepReport::default());
+        assert_eq!(read_row(&tenant.db, PRINCIPAL, "req-one").await, once);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn release_revokes_before_i3_and_recovery_completes_an_interrupted_sweep() {
+        let world = world(&["acme"]).await;
+        let tenant = &world.tenants["acme"];
+        admit(&tenant.db, PRINCIPAL, "req-one", &["alpha"], EXPIRED).await;
+        let attempt = begin_attempt(
+            &tenant.db,
+            &tenant.store,
+            PRINCIPAL,
+            "req-one",
+            &["alpha"],
+            EXPIRED,
+        )
+        .await;
+        stage(&tenant.store, &attempt, PRINCIPAL, "req-one", "alpha").await;
+
+        // A held staging lock makes R2 fail after R1 succeeded.
+        let staging = staging_refs(tenant);
+        assert_eq!(staging.len(), 1);
+        let guard = lock(&staging[0]);
+
+        let report = sweep(&sweeper(&world, 64)).await;
+        assert_eq!(report.failures, 1, "the tenant's pass is refused");
+        assert!(report.released.is_empty());
+        assert_eq!(
+            read_row(&tenant.db, PRINCIPAL, "req-one").await.state,
+            IntentState::Staging,
+            "I3 must not run before the revocation completed"
+        );
+        assert_eq!(
+            tenant.store.attempt_state(&attempt.0).expect("marker"),
+            Some(AttemptState::Revoked),
+            "R1 ran before the failing R2"
+        );
+        assert_eq!(
+            staging_refs(tenant),
+            staging,
+            "R2 failed, so the staging set is still there"
+        );
+
+        std::fs::remove_file(&guard).expect("release the staging lock");
+        let report = sweep(&sweeper(&world, 64)).await;
+        assert_eq!(report.released, vec!["req-one".to_string()]);
+        assert_eq!(report.failures, 0);
+        assert_eq!(
+            read_row(&tenant.db, PRINCIPAL, "req-one").await.state,
+            IntentState::Released
+        );
+        // The store's `discard` treats an already-revoked marker as terminal and leaves an
+        // interrupted sweep to recovery (`publish.rs` pins that shape), so the release pass
+        // completes R3 and a reopened store completes R2.
+        assert_eq!(staging_refs(tenant), staging);
+        GitDocumentStore::open(&tenant.db.repo_path).expect("recovery");
+        assert!(staging_refs(tenant).is_empty(), "recovery completes R2");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_decided_batch_is_skipped_while_busy_and_settles_exactly_once() {
+        let world = world(&["acme"]).await;
+        let tenant = &world.tenants["acme"];
+        let entries = ["alpha", "beta"];
+        admit(&tenant.db, PRINCIPAL, "req-batch", &entries, EXPIRED).await;
+        let attempt = begin_attempt(
+            &tenant.db,
+            &tenant.store,
+            PRINCIPAL,
+            "req-batch",
+            &entries,
+            EXPIRED,
+        )
+        .await;
+        let alpha = stage(&tenant.store, &attempt, PRINCIPAL, "req-batch", "alpha").await;
+        let beta = stage(&tenant.store, &attempt, PRINCIPAL, "req-batch", "beta").await;
+        let operation = operation(PRINCIPAL, "req-batch");
+
+        // One target cannot move while its head is locked, so the batch decides but does not
+        // settle: the decision ref is retained, which is the state settlement owns.
+        let guard = lock_head(tenant, "beta");
+        let outcome = tenant
+            .store
+            .publish_batch_typed(&operation, &attempt, &[alpha, beta], None, false)
+            .await
+            .expect("the decision");
+        assert!(
+            outcome.outcomes.iter().any(|outcome| matches!(
+                outcome,
+                PublishOutcome::Unpublished {
+                    reason: UnpublishedReason::RefBusy,
+                    ..
+                }
+            )),
+            "the locked target stays unpublished: {:?}",
+            outcome.outcomes
+        );
+        assert_eq!(
+            tenant.store.pending_batches().expect("pending"),
+            vec![operation.clone()]
+        );
+
+        let report = sweep(&sweeper(&world, 64)).await;
+        assert_eq!(report.settled, Vec::<String>::new(), "a busy batch waits");
+        assert_eq!(report.skipped, vec!["req-batch".to_string()]);
+        assert!(
+            report.released.is_empty(),
+            "a decided batch is never released"
+        );
+        assert_eq!(report.failures, 0);
+        assert_eq!(
+            read_row(&tenant.db, PRINCIPAL, "req-batch").await.state,
+            IntentState::Staging
+        );
+        assert_eq!(
+            tenant.store.pending_batches().expect("pending"),
+            vec![operation.clone()]
+        );
+
+        std::fs::remove_file(&guard).expect("release the head lock");
+        let report = sweep(&sweeper(&world, 64)).await;
+        assert_eq!(report.settled, vec![operation.key()]);
+        assert_eq!(report.released, vec!["req-batch".to_string()]);
+        assert!(report.skipped.is_empty());
+        assert!(tenant.store.pending_batches().expect("pending").is_empty());
+        assert!(
+            tenant
+                .store
+                .settled_outcome(&operation)
+                .expect("settled")
+                .is_some(),
+            "the batch settled"
+        );
+        let released = read_row(&tenant.db, PRINCIPAL, "req-batch").await;
+        assert_eq!(released.state, IntentState::Released);
+
+        // The settled record is durable and is not settled a second time.
+        assert_eq!(sweep(&sweeper(&world, 64)).await, SweepReport::default());
+        assert!(tenant
+            .store
+            .settled_outcome(&operation)
+            .expect("settled")
+            .is_some());
+        assert_eq!(read_row(&tenant.db, PRINCIPAL, "req-batch").await, released);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_budget_and_the_lease_order_are_per_tenant() {
+        let world = world(&["acme", "globex"]).await;
+        let acme = &world.tenants["acme"];
+        let globex = &world.tenants["globex"];
+        admit(&acme.db, PRINCIPAL, "req-a", &["alpha"], EXPIRED).await;
+        admit(&acme.db, PRINCIPAL, "req-b", &["beta"], EXPIRED).await;
+        admit(&acme.db, PRINCIPAL, "req-live", &["gamma"], FUTURE).await;
+        admit(&globex.db, PRINCIPAL, "req-g", &["alpha"], EXPIRED).await;
+
+        let sweeper = sweeper(&world, 1);
+        assert_eq!(
+            sweep(&sweeper).await.released,
+            vec!["req-a".to_string(), "req-g".to_string()],
+            "one row per tenant per pass, tenants in path order"
+        );
+        assert_eq!(
+            sweep(&sweeper).await.released,
+            vec!["req-b".to_string()],
+            "the next pass continues the tenant's own order"
+        );
+        assert_eq!(sweep(&sweeper).await, SweepReport::default());
+        assert_eq!(
+            read_row(&acme.db, PRINCIPAL, "req-live").await.state,
+            IntentState::Staging,
+            "a lease in the future is not expired"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_release_off_a_superseded_snapshot_releases_nothing() {
+        let world = world(&["acme"]).await;
+        let tenant = &world.tenants["acme"];
+        admit(&tenant.db, PRINCIPAL, "req-one", &["alpha"], EXPIRED).await;
+        let first = begin_attempt(
+            &tenant.db,
+            &tenant.store,
+            PRINCIPAL,
+            "req-one",
+            &["alpha"],
+            EXPIRED,
+        )
+        .await;
+        let observed = read_row(&tenant.db, PRINCIPAL, "req-one").await;
+
+        // A retry advances the row to a new attempt after the release decided from the snapshot.
+        let second = tenant.store.begin_attempt().await.expect("attempt");
+        let targets = [AdmittedTarget {
+            collection: COLLECTION,
+            entry_id: "alpha",
+            operation: TargetOperation::Create,
+        }];
+        assert_eq!(
+            expect_ok(
+                intent::retry(&tenant.db.pool, &observed, &second.0, FUTURE, &targets).await,
+                "the retry"
+            ),
+            Some(2)
+        );
+
+        assert_eq!(
+            expect_ok(
+                release(&tenant.db.pool, &tenant.store, &observed).await,
+                "the stale release"
+            ),
+            Release::NotReleased,
+            "I3 is guarded by the observed sequence, never a re-read"
+        );
+        let row = read_row(&tenant.db, PRINCIPAL, "req-one").await;
+        assert_eq!(row.state, IntentState::Staging);
+        assert_eq!(row.attempt.as_deref(), Some(second.0.as_str()));
+        assert_eq!(
+            tenant.store.attempt_state(&first.0).expect("marker"),
+            Some(AttemptState::Revoked),
+            "R1 acted on the observed attempt"
+        );
+        assert_eq!(
+            tenant.store.attempt_state(&second.0).expect("marker"),
+            Some(AttemptState::Live),
+            "the newer attempt was not revoked"
+        );
+        assert!(
+            expect_ok(
+                read_claim(&tenant.db.pool, COLLECTION, "alpha").await,
+                "the claim"
+            )
+            .is_some(),
+            "the newer attempt keeps its reservation"
+        );
+    }
+}
