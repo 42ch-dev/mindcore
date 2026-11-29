@@ -139,11 +139,18 @@ pub fn settled_outcome(
 
 /// Settle one decided operation.
 ///
-/// `Ok(None)` means this pass aborted on a busy target. **That is not "wrote nothing"**:
-/// targets before the busy one may already have advanced their heads, and those advances
-/// stand — the CAS has applied and cannot be rolled back. What the abort guarantees is that
-/// **no settled record and no revocation were written and no credential was swept**, so the
-/// pass is retryable and the batch stays decided for the next one.
+/// `Ok(None)` has exactly two causes, and neither is an error:
+///
+/// - **Nothing to settle.** No decision ref and no settled record: the id was never decided
+///   under this operation (or its decision ref has already been deleted with its outcome
+///   durable, in which case `Ok(Some(record))` is returned instead). Nothing was read that
+///   could be settled and nothing was written.
+/// - **Aborted on a busy target.** A target's head compare-and-swap stayed `RefBusy` through
+///   the retry budget. **That is not "wrote nothing"**: targets before the busy one may already
+///   have advanced their heads, and those advances stand — the CAS applied and cannot be rolled
+///   back. What the abort guarantees is that **no settled record and no revocation were written
+///   and no credential was swept**, so the pass is retryable and the batch stays decided for
+///   the next one.
 pub fn settle(
     repo: &Repo,
     operation_id: &str,
@@ -865,8 +872,11 @@ mod tests {
     async fn ac14_a_decided_batch_rolls_forward_to_the_same_state_after_restart() {
         let (dir, store) = store().await;
         let attempt = store.begin_attempt().await.expect("attempt");
-        let first = entry("ac14-a");
-        let second = entry("ac14-b");
+        // The input order is deliberately the reverse of address order, so the ordered-target
+        // assertion below is discriminating: a store that sorted its targets by address, or
+        // rebuilt the list from a set, would fail it.
+        let first = entry("ac14-z");
+        let second = entry("ac14-a");
         let a = stage_one(&store, &attempt, &first, None, b"# A14\n").await;
         let b = stage_one(&store, &attempt, &second, None, b"# B14\n").await;
         store
@@ -896,12 +906,17 @@ mod tests {
             2,
             "a multi-target decision keeps every target, in input order"
         );
+        // Every persisted field of every target, in input order.
         assert_eq!(pending.targets[0].collection, first.collection);
         assert_eq!(pending.targets[0].entry_id, first.entry_id);
+        assert_eq!(pending.targets[0].version, 1);
         assert_eq!(pending.targets[0].commit, a.commit.0);
         assert_eq!(pending.targets[0].expected_parent, None);
+        assert_eq!(pending.targets[1].collection, second.collection);
         assert_eq!(pending.targets[1].entry_id, second.entry_id);
+        assert_eq!(pending.targets[1].version, 1);
         assert_eq!(pending.targets[1].commit, b.commit.0);
+        assert_eq!(pending.targets[1].expected_parent, None);
         drop(pending_handle);
 
         // `open` then replays it to completion.
@@ -1283,6 +1298,14 @@ mod tests {
             .list_refs(&stage::staging_prefix(&attempt.0).expect("prefix"))
             .expect("listing")
             .is_empty());
+        assert!(
+            reopened
+                .repo()
+                .read_ref(&crate::store::refs::batch(operation_id).expect("ref"))
+                .expect("read")
+                .is_none(),
+            "recovery deleted the decision ref once the outcome and the marker were durable"
+        );
     }
 
     /// The spec's guarantee, pinned: `open` recovers, so crash recovery is transparent
