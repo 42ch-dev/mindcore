@@ -603,14 +603,19 @@ fn paragraph_interrupt(bytes: &[u8]) -> bool {
     if bytes.is_empty() {
         return true;
     }
-    if bytes
+    // Only the **first line** matters: a blank first line interrupts, but a non-blank line
+    // followed by a blank one does not make the whole tail blank.
+    let line_end = bytes
         .iter()
-        .take_while(|byte| byte.is_ascii_whitespace())
-        .count()
-        == bytes.len()
+        .position(|byte| *byte == b'\n' || *byte == b'\r')
+        .unwrap_or(bytes.len());
+    if bytes[..line_end]
+        .iter()
+        .all(|byte| matches!(byte, b' ' | b'\t'))
     {
         return true;
     }
+    let bytes = &bytes[..line_end];
     thematic_break(bytes)
         || atx_heading(bytes)
         || code_fence(bytes)
@@ -817,16 +822,21 @@ fn link_title(bytes: &[u8]) -> Option<usize> {
                     1
                 };
                 let rest = &bytes[cursor..];
-                let indent = rest.iter().take_while(|byte| **byte == b' ').count();
-                let line = &rest[indent..];
-                // A blank continuation line is not allowed.
-                if line
+                // Slice the continuation **line** out of the tail: testing the whole tail
+                // against a whitespace count can only fire when the entire remaining document
+                // is blank, so it would never catch a blank continuation line.
+                let line_end = rest
                     .iter()
-                    .take_while(|byte| matches!(byte, b' ' | b'\t'))
-                    .count()
-                    == line.len()
-                    || paragraph_interrupt(line)
-                    || is_setext_underline_bytes(line)
+                    .position(|byte| *byte == b'\n' || *byte == b'\r')
+                    .unwrap_or(rest.len());
+                let line = &rest[..line_end];
+                let indent = line.iter().take_while(|byte| **byte == b' ').count();
+                let content = &line[indent..];
+                // A blank continuation line is not allowed, and a line that opens another
+                // block ends the title.
+                if content.iter().all(|byte| matches!(byte, b' ' | b'\t'))
+                    || paragraph_interrupt(content)
+                    || is_setext_underline_bytes(content)
                 {
                     return None;
                 }

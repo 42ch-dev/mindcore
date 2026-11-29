@@ -737,6 +737,20 @@ fn the_attribute_block_is_the_trailing_brace_run_only() {
         "empty text is refused as empty text"
     );
 
+    // The scan-back stops at an inner `}`, `<`, `>` or `\\`. With a valid trailing block present,
+    // text holding one of those before it is still text: measured against the pinned parser,
+    // `## A {x} y {#id kind=k}` has text `A {x} y`, `{x<y` gives `A {x`+`<`+`y`, and `{x\\y`
+    // gives `A {x\\y`. `rfind('{')` would strip from the inner `{` and yield `A `.
+    for markup in ["A {x} y", "A {x<y", "A {x\\y"] {
+        let document = format!("{PRE}## {markup} {{#id kind=k}}\n");
+        let compilation = compile(&document);
+        assert_eq!(
+            compilation.outline,
+            [format!("2\tid\tk\t{markup}")],
+            "the inner brace run stays text for {markup:?}"
+        );
+    }
+
     // A run that does not reach a `{` is not a block, so the whole line is text.
     let no_block = format!("{PRE}## A {{b}} c\n");
     let compilation = compile(&no_block);
@@ -751,44 +765,60 @@ fn the_attribute_block_is_the_trailing_brace_run_only() {
     );
 }
 
-/// PR #76 round 2, finding 2: a link title stops at the heading line. A title whose
-/// continuation would open another block (an ATX heading, a setext underline) or a blank line
-/// is refused, so the definition does not swallow the following lines and its diagnostic
-/// cannot extend past its own bytes.
+/// PR #76 round 2, finding 2 / inspector round 3, finding 4: a link title stops at a blank
+/// continuation line. The discriminating shape is an open title, a **blank** line, then a line
+/// holding the closing quote: if the title scanned through the blank line it would close on
+/// that quote and swallow both lines into one definition diagnostic.
 ///
-/// Measured against the pinned parser first: with `"cap` left open, the line becomes a
-/// paragraph — no definition — and only the heading it ran into is emitted.
+/// Measured against the pinned parser first: it emits two paragraphs, `40..59` and `60..73`,
+/// so the first line is not a definition at all.
 #[test]
-fn a_link_title_does_not_run_past_its_heading_line() {
-    let document = format!("{META}[a]: http://x \"cap\n# Title\n");
+fn a_link_title_does_not_run_through_a_blank_line() {
+    let document = format!("{META}[a]: http://x \"cap\n\nmore \"quote\"\n\n# Title\n");
     let compilation = compile(&document);
-    let definition_spans: Vec<Range<usize>> = compilation
-        .violations
-        .iter()
-        .filter(|violation| violation.rule == "content_before_h1")
-        .map(|violation| violation.span.clone())
-        .collect();
-    // No definition diagnostic reaches into the heading: the only content before the H1 is
-    // the paragraph the open quote started.
-    for span in &definition_spans {
-        assert!(
-            span.end <= document.find("# Title").expect("heading"),
-            "a definition span must not run past the heading line: {span:?}"
-        );
-    }
-    // An escaped quote inside a closed title does not make the title run on: the definition's
-    // span ends at its own closing quote, and the body's quote is a separate paragraph.
-    let closed = format!("{META}[a]: http://x \"ti\\\"tle\"\n\nbody \"here\"\n\n# T\n");
-    let compilation = compile(&closed);
     let reported: Vec<(&str, Range<usize>)> = reported(&compilation);
     assert_eq!(
         reported,
-        [("content_before_h1", 40..63), ("content_before_h1", 65..77),],
-        "the definition's span ends at its own title, not at a quote in the body"
+        [("content_before_h1", 40..59), ("content_before_h1", 60..73),],
+        "two paragraphs, so the open title did not close on the later quote"
     );
+    // Non-vacuity: the region really does hold pre-H1 content this test can inspect.
+    assert!(!reported.is_empty());
 }
 
-/// QC3-02: many headings on one physical line
+/// The same rule for an **interrupting** continuation line: `## H "x"` after the open title is
+/// an ATX heading, so the title cannot continue into it. Measured against the pinned parser
+/// first: it emits `PARA 40..59` (`[a]: http://x "cap`), then the H2 at `59..68`, then
+/// `PARA 68..73`.
+///
+/// This is the discriminating shape: if the title scanned past the heading, it would close on
+/// the quote inside `## H "x"` and the first paragraph would become a definition with a longer
+/// span. The pre-fix code did exactly that, and reported no `content_before_h1` for the
+/// paragraph at all.
+#[test]
+fn a_link_title_does_not_run_through_an_interrupting_heading_line() {
+    let document = format!("{META}[a]: http://x \"cap\n## H \"x\"\nmore\n\n# T\n");
+    let compilation = compile(&document);
+    let reported: Vec<(&str, Range<usize>)> = reported(&compilation);
+    assert!(
+        !reported.is_empty(),
+        "the open-quote paragraph must be reported, or this test proves nothing"
+    );
+    assert_eq!(
+        reported,
+        [
+            ("content_before_h1", 40..59),
+            ("content_before_h1", 59..68),
+            ("heading_id_missing", 59..67),
+            ("heading_kind_missing", 59..67),
+            ("content_before_h1", 68..73),
+        ],
+        "the open-quote paragraph ends at the heading line; the title did not run into it"
+    );
+    assert_eq!(&document.as_bytes()[40..59], b"[a]: http://x \"cap\n");
+}
+
+/// QC3-02: many headings on one physical line/// QC3-02: many headings on one physical line/// QC3-02: many headings on one physical line
 /// QC3-02: many headings on one physical line/// PR #76 finding 1: a definition directly after the metadata closing delimiter, with no blank line between, is still invisible content before the H1. The closer ends a block, so the
 /// next line is a block start.
 ///
