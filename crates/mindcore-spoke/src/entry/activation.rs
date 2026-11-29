@@ -30,6 +30,9 @@ pub async fn activate(pool: &SqlitePool) -> SpokeResult<u64> {
 
 /// Refuse a document write unless this tenant's activation marker exists (`tenant-authority.md`
 /// §3.3).
+///
+/// The marker's presence is the activation fact; its value is not interpreted, so the gate and the
+/// activation transaction agree on any row a hand or a future version writes.
 pub async fn require_activated(pool: &SqlitePool) -> SpokeResult<()> {
     match entry::is_activated(pool).await {
         SpokeResult::Ok(true) => SpokeResult::Ok(()),
@@ -213,6 +216,38 @@ mod tests {
         expect_ok(
             require_activated(pool).await,
             "a document write after activation",
+        );
+    }
+
+    #[tokio::test]
+    async fn a_marker_row_with_another_value_admits_and_activation_writes_nothing() {
+        let fixture = fixture().await;
+        let pool = &fixture.db.pool;
+        insert_entry(pool, "spec.a").await;
+        sqlx::query(
+            "INSERT INTO memory_provider_meta (key, value, updated_at) VALUES (?, 'manual', 'now')",
+        )
+        .bind(ACTIVATION_KEY)
+        .execute(pool)
+        .await
+        .expect("a hand-written marker row");
+
+        expect_ok(
+            require_activated(pool).await,
+            "the marker's presence is the activation fact",
+        );
+        assert_eq!(
+            expect_ok(activate(pool).await, "activate"),
+            0,
+            "a present marker ends the activation transaction"
+        );
+        assert!(
+            expect_ok(
+                read_claim(pool, COLLECTION, "spec.a").await,
+                "read the unseeded claim"
+            )
+            .is_none(),
+            "the transaction wrote no seed"
         );
     }
 }

@@ -1107,6 +1107,10 @@ pub async fn read_findings(pool: &SqlitePool, request_id: &str) -> SpokeResult<V
 }
 
 /// Whether this authority has run its activation transaction.
+///
+/// The marker's presence is the activation fact (`write-entry-orchestration.md` §6.3): the
+/// transaction answers a present row before writing, so its value is never interpreted and a
+/// hand-written value cannot leave a tenant refusing every document write that no re-run clears.
 pub async fn is_activated(pool: &SqlitePool) -> SpokeResult<bool> {
     let marker: Result<Option<String>, sqlx::Error> =
         sqlx::query_scalar("SELECT value FROM memory_provider_meta WHERE key = ?")
@@ -1114,7 +1118,7 @@ pub async fn is_activated(pool: &SqlitePool) -> SpokeResult<bool> {
             .fetch_optional(pool)
             .await;
     match marker {
-        Ok(Some(value)) => SpokeResult::Ok(value == ACTIVATION_ACTIVE),
+        Ok(Some(_)) => SpokeResult::Ok(true),
         Ok(None) => SpokeResult::Ok(false),
         Err(error) => storage("the activation marker could not be read", &error),
     }
