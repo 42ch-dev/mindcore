@@ -20,8 +20,11 @@ pub struct WriteCandidate<'a> {
     pub parent: Option<&'a ParentCompilation>,
     /// The operation's declared lineage, when the write changes an identity.
     pub manifest: Option<&'a LineageManifest>,
-    /// Every document this operation names, the candidate included.
-    pub named_documents: &'a [DocumentRef],
+    /// Every document this operation names, each with its parent compilation (when it
+    /// exists) and its submitted candidate compilation. The write's own document is
+    /// always present; cross-document move/split targets are validated against the
+    /// target document's own parent/candidate pair, never the source document's.
+    pub named_documents: &'a [NamedDocument<'a>],
     /// What the document has ever carried.
     pub id_history: &'a IdHistory,
 }
@@ -31,6 +34,15 @@ pub struct WriteCandidate<'a> {
 pub struct ParentCompilation {
     pub version: DocumentVersion,
     pub compilation: Compilation,
+}
+
+/// One document an operation names, with the evidence validation needs for it.
+pub struct NamedDocument<'a> {
+    pub document: &'a DocumentRef,
+    /// The target document's previous compilation, or `None` for a create.
+    pub parent: Option<&'a ParentCompilation>,
+    /// The target document's submitted candidate compilation.
+    pub candidate: &'a Compilation,
 }
 
 /// Section ids this document has already used. Both lists are deduplicated and

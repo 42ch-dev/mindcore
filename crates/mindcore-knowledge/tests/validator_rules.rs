@@ -1,9 +1,10 @@
 //! Write-gate validator fixtures: one refusal per rule, the acceptance cases,
 //! and the nine classification-table cases.
 
+use mindcore_knowledge::compiler;
 use mindcore_knowledge::lineage::{
-    AcceptedLineage, IdHistory, LineageManifest, ManifestEntry, ParentCompilation, SectionEvent,
-    SplitTarget, Successor, ValidatedEntry, WriteCandidate,
+    AcceptedLineage, IdHistory, LineageManifest, ManifestEntry, NamedDocument, ParentCompilation,
+    SectionEvent, SplitTarget, Successor, ValidatedEntry, Validation, WriteCandidate,
 };
 use mindcore_knowledge::validator::{
     classify, validate_write, LINEAGE_FROM_NOT_OLD_ONLY, LINEAGE_ID_REUSED,
@@ -11,7 +12,6 @@ use mindcore_knowledge::validator::{
     LINEAGE_SPLIT_OUT_OF_BOUNDS, LINEAGE_TARGET_NOT_NEW_ONLY, LINEAGE_TARGET_UNNAMED_DOCUMENT,
     PATH_ENTRY_ID_MISMATCH, PATH_MISMATCH,
 };
-use mindcore_knowledge::{compiler, lineage};
 use mindcore_spi::knowledge::{Compilation, DocumentRef, DocumentVersion};
 
 fn document() -> DocumentRef {
@@ -57,6 +57,7 @@ fn compiled(path: &str, sections: &[SectionSpec<'_>]) -> Compilation {
 }
 
 const PATH: &str = "docs/test-doc";
+const OTHER_PATH: &str = "docs/other-doc";
 
 fn parent(version: u64, sections: &[SectionSpec<'_>]) -> ParentCompilation {
     ParentCompilation {
@@ -68,11 +69,24 @@ fn parent(version: u64, sections: &[SectionSpec<'_>]) -> ParentCompilation {
     }
 }
 
+fn other_parent(version: u64, sections: &[SectionSpec<'_>]) -> ParentCompilation {
+    ParentCompilation {
+        version: DocumentVersion {
+            document: other_document(),
+            version,
+        },
+        compilation: compiled(OTHER_PATH, sections),
+    }
+}
+
 struct Fixture<'a> {
     expected_path: Option<&'a str>,
     parent: Option<&'a ParentCompilation>,
     manifest: Option<&'a LineageManifest>,
-    named_documents: Vec<DocumentRef>,
+    /// Additional documents the operation names beyond the write's own, each
+    /// with its own parent compilation (when it exists) and candidate
+    /// compilation.
+    others: Vec<(DocumentRef, Option<ParentCompilation>, Compilation)>,
     id_history: IdHistory,
 }
 
@@ -82,7 +96,7 @@ impl Default for Fixture<'_> {
             expected_path: None,
             parent: None,
             manifest: None,
-            named_documents: vec![document()],
+            others: Vec::new(),
             id_history: IdHistory {
                 carried: Vec::new(),
                 targeted: Vec::new(),
@@ -91,15 +105,27 @@ impl Default for Fixture<'_> {
     }
 }
 
-fn validate<'a>(compilation: &'a Compilation, fixture: &'a Fixture<'a>) -> lineage::Validation {
+fn validate<'a>(compilation: &'a Compilation, fixture: &'a Fixture<'a>) -> Validation {
     let document = document();
+    let mut named = vec![NamedDocument {
+        document: &document,
+        parent: fixture.parent,
+        candidate: compilation,
+    }];
+    for (other_document, other_parent, other_candidate) in &fixture.others {
+        named.push(NamedDocument {
+            document: other_document,
+            parent: other_parent.as_ref(),
+            candidate: other_candidate,
+        });
+    }
     validate_write(&WriteCandidate {
         document: &document,
         expected_path: fixture.expected_path,
         compilation,
         parent: fixture.parent,
         manifest: fixture.manifest,
-        named_documents: &fixture.named_documents,
+        named_documents: &named,
         id_history: &fixture.id_history,
     })
 }
@@ -111,13 +137,23 @@ fn manifest_of(entries: Vec<ManifestEntry>) -> LineageManifest {
     }
 }
 
-fn rules(validation: &lineage::Validation) -> Vec<&'static str> {
+fn rules(validation: &Validation) -> Vec<&'static str> {
     validation
         .violations
         .iter()
         .map(|violation| violation.rule)
         .chain(validation.lineage.iter().map(|violation| violation.rule))
         .collect()
+}
+
+fn fingerprint(compilation: &Compilation, id: &str) -> String {
+    compilation
+        .sections
+        .iter()
+        .find(|section| section.id == id)
+        .unwrap_or_else(|| panic!("{id} compiled"))
+        .fingerprint
+        .clone()
 }
 
 const ALPHA: SectionSpec = ("alpha", "Alpha", 2, "Body of alpha.");
@@ -143,10 +179,8 @@ fn lineage_id_reused_refuses_a_carried_id() {
         .find(|section| section.id == "gamma")
         .expect("gamma compiled");
     assert_eq!(rules(&validation), vec![LINEAGE_ID_REUSED]);
-    assert_eq!(
-        validation.violations[0].span,
-        gamma.span.start..gamma.span.start
-    );
+    // The span is the id token itself, the bytes that equal `Section.id`.
+    assert_eq!(validation.violations[0].span, gamma.id_span);
     assert!(validation.accepted.is_none());
 
     // The `targeted` half refuses the same way.
@@ -169,30 +203,42 @@ fn path_entry_id_mismatch_refuses_a_foreign_tail() {
     let compilation = compiled(PATH, &[ALPHA]);
     let document = other_document();
     let fixture = Fixture::default();
+    let named = [NamedDocument {
+        document: &document,
+        parent: None,
+        candidate: &compilation,
+    }];
     let validation = validate_write(&WriteCandidate {
         document: &document,
         expected_path: None,
         compilation: &compilation,
         parent: None,
         manifest: None,
-        named_documents: &[other_document()],
+        named_documents: &named,
         id_history: &fixture.id_history,
     });
     assert_eq!(rules(&validation), vec![PATH_ENTRY_ID_MISMATCH]);
+    // The span is the canonical_path value range.
+    let metadata = compilation.metadata.as_ref().expect("metadata card");
+    assert_eq!(validation.violations[0].span, metadata.canonical_path_span);
     assert!(validation.accepted.is_none());
 }
 
 #[test]
-fn path_mismatch_refuses_a_diverging_expected_path() {
+fn path_mismatch_compares_tenant_relative_paths() {
     let compilation = compiled(PATH, &[ALPHA]);
+    let metadata = compilation.metadata.as_ref().expect("metadata card");
+
+    // A genuinely different tenant-relative path refuses at the value range.
     let fixture = Fixture {
-        expected_path: Some("tenant/mind/docs/test-doc"),
+        expected_path: Some("docs/other-place"),
         ..Fixture::default()
     };
     let validation = validate(&compilation, &fixture);
     assert_eq!(rules(&validation), vec![PATH_MISMATCH]);
+    assert_eq!(validation.violations[0].span, metadata.canonical_path_span);
 
-    // An expected path equal to the declared canonical path passes.
+    // The tenant-relative path equal to the declared canonical path passes.
     let fixture = Fixture {
         expected_path: Some(PATH),
         ..Fixture::default()
@@ -300,6 +346,58 @@ fn lineage_target_not_new_only_refuses_old_or_missing_targets() {
 }
 
 #[test]
+fn lineage_target_not_new_only_checks_the_targets_own_document() {
+    // A cross-document move validates against the target document's own
+    // pair: `gamma` absent from the target's candidate refuses, `gamma`
+    // present in the target's parent refuses, and a fresh target passes.
+    let parent = parent(1, &[ALPHA]);
+    let source_candidate = compiled(PATH, &[BETA]);
+    let from_fingerprint = fingerprint(&parent.compilation, "alpha");
+
+    // Target document B's candidate does not carry `gamma`.
+    let other_candidate = compiled(OTHER_PATH, &[BETA]);
+    let manifest = manifest_of(vec![ManifestEntry::Move {
+        from: "alpha".to_string(),
+        target_document: other_document(),
+        to: "gamma".to_string(),
+        to_fingerprint: from_fingerprint.clone(),
+    }]);
+    let fixture = Fixture {
+        parent: Some(&parent),
+        manifest: Some(&manifest),
+        others: vec![(other_document(), None, other_candidate)],
+        ..Fixture::default()
+    };
+    let validation = validate(&source_candidate, &fixture);
+    assert_eq!(rules(&validation), vec![LINEAGE_TARGET_NOT_NEW_ONLY]);
+
+    // Target document B's parent already carried `gamma`.
+    let other_parent = other_parent(3, &[("gamma", "Gamma", 2, "Body of gamma.")]);
+    let other_candidate = compiled(OTHER_PATH, &[BETA, ("gamma", "Gamma", 2, "Body of gamma.")]);
+    let fixture = Fixture {
+        parent: Some(&parent),
+        manifest: Some(&manifest),
+        others: vec![(other_document(), Some(other_parent), other_candidate)],
+        ..Fixture::default()
+    };
+    let validation = validate(&source_candidate, &fixture);
+    assert!(rules(&validation).contains(&LINEAGE_TARGET_NOT_NEW_ONLY));
+
+    // B freshly carries `gamma` with a body equal to alpha's: the move is
+    // valid end to end.
+    let other_candidate = compiled(OTHER_PATH, &[BETA, ("gamma", "Gamma", 2, "Body of alpha.")]);
+    let fixture = Fixture {
+        parent: Some(&parent),
+        manifest: Some(&manifest),
+        others: vec![(other_document(), None, other_candidate)],
+        ..Fixture::default()
+    };
+    let validation = validate(&source_candidate, &fixture);
+    assert_eq!(rules(&validation), Vec::<&str>::new());
+    assert!(validation.accepted.is_some());
+}
+
+#[test]
 fn lineage_section_named_twice_refuses_repeated_ids() {
     let parent = parent(1, &[ALPHA, BETA]);
     let compilation = compiled(PATH, &[("gamma", "Gamma", 2, "Body of gamma.")]);
@@ -348,6 +446,55 @@ fn lineage_section_named_twice_refuses_repeated_ids() {
 }
 
 #[test]
+fn lineage_section_named_twice_pins_the_split_and_document_boundary() {
+    // One split naming the same target id twice in the same document is
+    // refused: two equal (document, id) successors cannot both exist.
+    let parent = parent(1, &[ALPHA]);
+    let compilation = compiled(PATH, &[("gamma", "Gamma", 2, "Body of gamma.")]);
+    let twice = || SplitTarget {
+        document: document(),
+        section: "gamma".to_string(),
+    };
+    let manifest = manifest_of(vec![ManifestEntry::Split {
+        from: "alpha".to_string(),
+        targets: vec![twice(), twice()],
+    }]);
+    let fixture = Fixture {
+        parent: Some(&parent),
+        manifest: Some(&manifest),
+        ..Fixture::default()
+    };
+    let validation = validate(&compilation, &fixture);
+    assert_eq!(rules(&validation), vec![LINEAGE_SECTION_NAMED_TWICE]);
+    assert_eq!(validation.lineage[0].entry, Some(0));
+
+    // The same id targeted in two *different* documents is legal: section
+    // ids are document-scoped, so (A, gamma) and (B, gamma) are distinct.
+    let other_candidate = compiled(OTHER_PATH, &[("gamma", "Gamma", 2, "Body of gamma.")]);
+    let manifest = manifest_of(vec![ManifestEntry::Split {
+        from: "alpha".to_string(),
+        targets: vec![
+            SplitTarget {
+                document: document(),
+                section: "gamma".to_string(),
+            },
+            SplitTarget {
+                document: other_document(),
+                section: "gamma".to_string(),
+            },
+        ],
+    }]);
+    let fixture = Fixture {
+        parent: Some(&parent),
+        manifest: Some(&manifest),
+        others: vec![(other_document(), None, other_candidate)],
+        ..Fixture::default()
+    };
+    let validation = validate(&compilation, &fixture);
+    assert!(!rules(&validation).contains(&LINEAGE_SECTION_NAMED_TWICE));
+}
+
+#[test]
 fn lineage_split_out_of_bounds_refuses_wrong_target_counts() {
     let parent = parent(1, &[ALPHA]);
     // One target is not a split.
@@ -370,35 +517,63 @@ fn lineage_split_out_of_bounds_refuses_wrong_target_counts() {
 }
 
 #[test]
-fn lineage_move_fingerprint_refuses_a_diverging_declaration() {
+fn lineage_move_fingerprint_proves_source_target_equality() {
+    // The reviewer's counterexample: parent alpha has fingerprint A, the
+    // candidate drops alpha and introduces gamma with a *different* body, and
+    // the declaration honestly names gamma's own fingerprint. Under the old
+    // reading this was accepted; the amended rule compares the parent's
+    // `from` section against both the declaration and the `to` section.
     let parent = parent(1, &[ALPHA]);
+    let compilation = compiled(PATH, &[("gamma", "Gamma", 2, "Body of gamma.")]);
+    let gamma_fingerprint = fingerprint(&compilation, "gamma");
+    let alpha_fingerprint = fingerprint(&parent.compilation, "alpha");
+    assert_ne!(gamma_fingerprint, alpha_fingerprint);
+    let manifest = manifest_of(vec![ManifestEntry::Move {
+        from: "alpha".to_string(),
+        target_document: document(),
+        to: "gamma".to_string(),
+        to_fingerprint: gamma_fingerprint.clone(),
+    }]);
+    let fixture = Fixture {
+        parent: Some(&parent),
+        manifest: Some(&manifest),
+        ..Fixture::default()
+    };
+    let validation = validate(&compilation, &fixture);
+    assert_eq!(rules(&validation), vec![LINEAGE_MOVE_FINGERPRINT]);
+    assert!(validation.accepted.is_none());
+
+    // A declaration that matches neither compilation is equally refused.
+    let manifest = manifest_of(vec![ManifestEntry::Move {
+        from: "alpha".to_string(),
+        target_document: document(),
+        to: "gamma".to_string(),
+        to_fingerprint: "0".repeat(32),
+    }]);
+    let fixture = Fixture {
+        parent: Some(&parent),
+        manifest: Some(&manifest),
+        ..Fixture::default()
+    };
+    let validation = validate(&compilation, &fixture);
+    assert!(rules(&validation).contains(&LINEAGE_MOVE_FINGERPRINT));
+
+    // Bodies equal and declaration honest: accepted.
     let compilation = compiled(PATH, &[("gamma", "Gamma", 2, "Body of alpha.")]);
-    let right = compilation
-        .sections
-        .iter()
-        .find(|section| section.id == "gamma")
-        .expect("gamma compiled")
-        .fingerprint
-        .clone();
-    for (declared, expect_refusal) in [("0".repeat(32), true), (right, false)] {
-        let manifest = manifest_of(vec![ManifestEntry::Move {
-            from: "alpha".to_string(),
-            target_document: document(),
-            to: "gamma".to_string(),
-            to_fingerprint: declared.clone(),
-        }]);
-        let fixture = Fixture {
-            parent: Some(&parent),
-            manifest: Some(&manifest),
-            ..Fixture::default()
-        };
-        let validation = validate(&compilation, &fixture);
-        assert_eq!(
-            rules(&validation).contains(&LINEAGE_MOVE_FINGERPRINT),
-            expect_refusal,
-            "fingerprint {declared:?}"
-        );
-    }
+    let manifest = manifest_of(vec![ManifestEntry::Move {
+        from: "alpha".to_string(),
+        target_document: document(),
+        to: "gamma".to_string(),
+        to_fingerprint: alpha_fingerprint.clone(),
+    }]);
+    let fixture = Fixture {
+        parent: Some(&parent),
+        manifest: Some(&manifest),
+        ..Fixture::default()
+    };
+    let validation = validate(&compilation, &fixture);
+    assert_eq!(rules(&validation), Vec::<&str>::new());
+    assert!(validation.accepted.is_some());
 }
 
 #[test]
@@ -413,7 +588,7 @@ fn lineage_target_unnamed_document_refuses_foreign_targets() {
         from: "alpha".to_string(),
         target_document: foreign.clone(),
         to: "gamma".to_string(),
-        to_fingerprint: "0".repeat(32),
+        to_fingerprint: fingerprint(&parent.compilation, "alpha"),
     }]);
     let fixture = Fixture {
         parent: Some(&parent),
@@ -428,6 +603,78 @@ fn lineage_target_unnamed_document_refuses_foreign_targets() {
         .find(|violation| violation.rule == LINEAGE_TARGET_UNNAMED_DOCUMENT)
         .expect("the rule fired");
     assert_eq!(violation.entry, Some(0));
+}
+
+// ---------------------------------------------------------------------------
+// Ordering: one compact multi-refusal fixture asserts both whole lists
+// ---------------------------------------------------------------------------
+
+#[test]
+fn refusals_order_by_span_then_rule_and_entry_then_rule() {
+    // Two manifest entries, three manifest refusals plus two candidate
+    // refusals at different positions: the whole ordered output is the
+    // contract. Entry-level violations come after the manifest-level one,
+    // ordered by entry index; candidate violations order by span start.
+    let parent = parent(1, &[ALPHA, BETA]);
+    // gamma reuses a carried id; the canonical path's tail matches the
+    // document's entry id here, so only the reuse fires on the candidate side.
+    let compilation = compiled(
+        PATH,
+        &[
+            ("beta", "Beta", 2, "Body of beta."),
+            ("gamma", "Gamma", 2, "Body of gamma."),
+        ],
+    );
+    let mut manifest = manifest_of(vec![
+        ManifestEntry::Rename {
+            from: "alpha".to_string(),
+            to: "beta".to_string(),
+        },
+        ManifestEntry::Rename {
+            from: "missing".to_string(),
+            to: "beta".to_string(),
+        },
+    ]);
+    manifest.operation_id = "bad id".to_string();
+    let mut fixture = Fixture {
+        parent: Some(&parent),
+        manifest: Some(&manifest),
+        ..Fixture::default()
+    };
+    fixture.id_history.carried = vec!["gamma".to_string()];
+    let validation = validate(&compilation, &fixture);
+
+    // Candidate side: exactly the reuse, at gamma's id token.
+    let gamma = compilation
+        .sections
+        .iter()
+        .find(|section| section.id == "gamma")
+        .expect("gamma compiled");
+    assert_eq!(validation.violations.len(), 1);
+    assert_eq!(validation.violations[0].rule, LINEAGE_ID_REUSED);
+    assert_eq!(validation.violations[0].span, gamma.id_span);
+
+    // Manifest side: manifest-level invalid id first, then per entry in
+    // index order, rules ordered by name within one entry. Entry 0 targets
+    // `beta`, which the parent already carries — not new-only. Entry 1's
+    // `from` is absent from the parent, its target repeats entry 0's, and
+    // `beta` is not new-only either.
+    let lineage_rules: Vec<(&str, Option<usize>)> = validation
+        .lineage
+        .iter()
+        .map(|violation| (violation.rule, violation.entry))
+        .collect();
+    assert_eq!(
+        lineage_rules,
+        vec![
+            (LINEAGE_OPERATION_ID_INVALID, None),
+            (LINEAGE_TARGET_NOT_NEW_ONLY, Some(0)),
+            (LINEAGE_FROM_NOT_OLD_ONLY, Some(1)),
+            (LINEAGE_SECTION_NAMED_TWICE, Some(1)),
+            (LINEAGE_TARGET_NOT_NEW_ONLY, Some(1)),
+        ]
+    );
+    assert!(validation.accepted.is_none());
 }
 
 // ---------------------------------------------------------------------------
@@ -505,25 +752,23 @@ fn valid_rename_is_accepted_and_cross_document_is_computed() {
         }]
     );
 
-    // A move to another named document is cross-document.
+    // A move to another named document is cross-document. The target
+    // document's own candidate carries `gamma` with alpha's body.
+    let other_candidate = compiled(OTHER_PATH, &[("gamma", "Gamma", 2, "Body of alpha.")]);
     let manifest = manifest_of(vec![ManifestEntry::Move {
         from: "alpha".to_string(),
         target_document: other_document(),
         to: "gamma".to_string(),
-        to_fingerprint: compilation
-            .sections
-            .iter()
-            .find(|section| section.id == "gamma")
-            .expect("gamma compiled")
-            .fingerprint
-            .clone(),
+        to_fingerprint: fingerprint(&parent.compilation, "alpha"),
     }]);
-    let mut fixture = Fixture {
+    // The source document's own candidate no longer carries alpha or gamma.
+    let compilation = compiled(PATH, &[BETA]);
+    let fixture = Fixture {
         parent: Some(&parent),
         manifest: Some(&manifest),
+        others: vec![(other_document(), None, other_candidate)],
         ..Fixture::default()
     };
-    fixture.named_documents.push(other_document());
     let validation = validate(&compilation, &fixture);
     let accepted = validation.accepted.expect("a valid move is accepted");
     assert!(accepted.cross_document);
@@ -630,15 +875,41 @@ fn classify_case_move_reports_the_target_document() {
 }
 
 #[test]
+fn classify_case_foreign_target_does_not_suppress_a_local_addition() {
+    // The move targets `gamma` in the *other* document. The candidate itself
+    // carries a new section that happens to share the id `gamma`: section ids
+    // are document-scoped, so this is a genuine addition, not the move's
+    // succession.
+    let parent = parent(1, &[ALPHA]);
+    let compilation = compiled(PATH, &[("gamma", "Gamma", 2, "Body of gamma.")]);
+    let accepted = accepted_of(vec![ValidatedEntry::Move {
+        from: "alpha".to_string(),
+        target_document: other_document(),
+        to: "gamma".to_string(),
+    }]);
+    assert_eq!(
+        classify(Some(&parent), &compilation, Some(&accepted)),
+        vec![
+            SectionEvent::SectionAdded {
+                id: "gamma".to_string()
+            },
+            SectionEvent::SectionDeleted {
+                id: "alpha".to_string(),
+                intentional: false,
+                auto_repairable: true,
+                successors: vec![Successor {
+                    document: other_document(),
+                    section: "gamma".to_string(),
+                }],
+            },
+        ]
+    );
+}
+
+#[test]
 fn classify_case_split_reports_every_target() {
     let parent = parent(1, &[ALPHA]);
-    let compilation = compiled(
-        PATH,
-        &[
-            ("gamma", "Gamma", 2, "Body of gamma."),
-            ("delta", "Delta", 2, "Body of delta."),
-        ],
-    );
+    let compilation = compiled(PATH, &[("gamma", "Gamma", 2, "Body of gamma.")]);
     let accepted = accepted_of(vec![ValidatedEntry::Split {
         from: "alpha".to_string(),
         targets: vec![
@@ -668,7 +939,8 @@ fn classify_case_split_reports_every_target() {
             ],
         }]
     );
-    // Neither target is an addition.
+    // Neither same-document target is an addition; the foreign target is not
+    // this document's concern at all.
     assert!(!classify(Some(&parent), &compilation, Some(&accepted))
         .iter()
         .any(|event| matches!(event, SectionEvent::SectionAdded { .. })));

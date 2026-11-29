@@ -6,13 +6,12 @@
 //! takes a trait object. Every rule is evaluated; nothing short-circuits, so
 //! one call reports every refusal it can prove.
 //!
-//! Two span readings the spec names but the inputs cannot pin exactly, both
-//! documented in the task report: `Compilation` carries no byte positions for
-//! section attribute tokens or metadata values, so `lineage_id_reused` reports
-//! a zero-width span at the heading line's first byte (deterministically
-//! derived from `Section.span.start`) and the two path rules report `0..0`
-//! (the document head, where the metadata block must start). Neither span is
-//! fabricated information: both are derivable from the inputs alone.
+//! The candidate-anchored rules point at real byte ranges the revised DTOs
+//! carry: `Section.id_span` (the id token without its `#`) and
+//! `MetadataCard.canonical_path_span` (the value, key and separator excluded).
+//! Cross-document move and split targets are validated against the target
+//! document's own parent/candidate pair from `named_documents`, never against
+//! the source document's.
 
 use mindcore_spi::knowledge::{Compilation, DocumentRef, Violation};
 
@@ -71,27 +70,27 @@ pub fn validate_write(candidate: &WriteCandidate<'_>) -> crate::lineage::Validat
         if candidate.id_history.carried.contains(&section.id)
             || candidate.id_history.targeted.contains(&section.id)
         {
-            // The spec points at the heading's id token; `Compilation` carries
-            // no token span, so this is the zero-width span at the heading
-            // line's first byte, derivable from `Section.span` alone.
-            violations.push(violation(
-                LINEAGE_ID_REUSED,
-                section.span.start..section.span.start,
-            ));
+            violations.push(violation(LINEAGE_ID_REUSED, section.id_span.clone()));
         }
     }
 
-    // The path rules read the declared canonical path. `Compilation` carries
-    // no metadata byte span, so both point at the document head (`0..0`),
-    // where the grammar fixes the metadata block's start.
+    // The path rules compare tenant-relative paths on both sides (S4 owns root
+    // composition) and point at the `canonical_path` value range the revised
+    // `MetadataCard` carries.
     if let Some(metadata) = &candidate.compilation.metadata {
         if metadata.canonical_path.rsplit('/').next() != Some(candidate.document.entry_id.as_str())
         {
-            violations.push(violation(PATH_ENTRY_ID_MISMATCH, 0..0));
+            violations.push(violation(
+                PATH_ENTRY_ID_MISMATCH,
+                metadata.canonical_path_span.clone(),
+            ));
         }
         if let Some(expected) = candidate.expected_path {
             if expected != metadata.canonical_path {
-                violations.push(violation(PATH_MISMATCH, 0..0));
+                violations.push(violation(
+                    PATH_MISMATCH,
+                    metadata.canonical_path_span.clone(),
+                ));
             }
         }
     }
@@ -191,20 +190,62 @@ fn check_manifest(candidate: &WriteCandidate<'_>, parent_ids: &[&str]) -> Vec<Li
         .iter()
         .map(|section| section.id.as_str())
         .collect();
+    let named = |document: &DocumentRef| {
+        candidate
+            .named_documents
+            .iter()
+            .find(|named| *named.document == *document)
+    };
 
-    // `lineage_section_named_twice`: one pass over every id any entry names,
-    // `from` first then targets, reporting each repeated occurrence.
-    let mut seen: Vec<&str> = Vec::new();
+    // The compilation pair a target is validated against: same-document
+    // targets check the write's own candidate/parent, cross-document targets
+    // check the target document's pair from `named_documents` — never the
+    // source document's.
+    let target_pair = |document: &DocumentRef| {
+        if document == candidate.document {
+            Some((
+                Some(candidate.compilation),
+                candidate.parent.map(|parent| &parent.compilation),
+            ))
+        } else {
+            named(document).map(|named| {
+                (
+                    Some(named.candidate),
+                    named.parent.map(|parent| &parent.compilation),
+                )
+            })
+        }
+    };
+    fn ids_of(compilation: Option<&Compilation>) -> Vec<&str> {
+        compilation.map_or(Vec::new(), |compilation| {
+            compilation
+                .sections
+                .iter()
+                .map(|section| section.id.as_str())
+                .collect()
+        })
+    }
+
+    // `lineage_section_named_twice`: one pass over every (document, id) pair
+    // any entry names — `from` first then targets — reporting each repeated
+    // occurrence. Section ids are document-scoped, so the same id targeted in
+    // two different documents is legal; a `from` names the candidate document.
+    let mut seen: Vec<(&DocumentRef, &str)> = Vec::new();
 
     for (index, entry) in manifest.entries.iter().enumerate() {
-        let (from, targets): (&str, Vec<&str>) = match entry {
-            ManifestEntry::Rename { from, to } => (from, vec![to]),
-            ManifestEntry::Move { from, to, .. } => (from, vec![to]),
+        let (from, targets): (&str, Vec<(&DocumentRef, &str)>) = match entry {
+            ManifestEntry::Rename { from, to } => (from, vec![(candidate.document, to)]),
+            ManifestEntry::Move {
+                from,
+                target_document,
+                to,
+                ..
+            } => (from, vec![(target_document, to)]),
             ManifestEntry::Split { from, targets } => (
                 from,
                 targets
                     .iter()
-                    .map(|target| target.section.as_str())
+                    .map(|target| (&target.document, target.section.as_str()))
                     .collect(),
             ),
             ManifestEntry::Delete { from } => (from, Vec::new()),
@@ -213,21 +254,29 @@ fn check_manifest(candidate: &WriteCandidate<'_>, parent_ids: &[&str]) -> Vec<Li
         if !parent_ids.contains(&from) || candidate_ids.contains(&from) {
             out.push(lineage_violation(LINEAGE_FROM_NOT_OLD_ONLY, Some(index)));
         }
-        for target in &targets {
-            if !candidate_ids.contains(target) || parent_ids.contains(target) {
-                out.push(lineage_violation(LINEAGE_TARGET_NOT_NEW_ONLY, Some(index)));
+        for (document, target) in &targets {
+            // Absent from the target document's own candidate, or present in
+            // its parent. An unnamed target document is refused on its own
+            // rule below; this rule does not pile on a guess.
+            if let Some((compilation, parent)) = target_pair(document) {
+                let target_candidate_ids = ids_of(compilation);
+                let target_parent_ids = ids_of(parent);
+                if !target_candidate_ids.contains(target) || target_parent_ids.contains(target) {
+                    out.push(lineage_violation(LINEAGE_TARGET_NOT_NEW_ONLY, Some(index)));
+                }
             }
         }
-        if seen.contains(&from) {
+        let from_pair = (candidate.document, from);
+        if seen.contains(&from_pair) {
             out.push(lineage_violation(LINEAGE_SECTION_NAMED_TWICE, Some(index)));
         } else {
-            seen.push(from);
+            seen.push(from_pair);
         }
-        for target in &targets {
-            if seen.contains(target) {
+        for pair in &targets {
+            if seen.contains(pair) {
                 out.push(lineage_violation(LINEAGE_SECTION_NAMED_TWICE, Some(index)));
             } else {
-                seen.push(*target);
+                seen.push(*pair);
             }
         }
 
@@ -237,7 +286,7 @@ fn check_manifest(candidate: &WriteCandidate<'_>, parent_ids: &[&str]) -> Vec<Li
                     out.push(lineage_violation(LINEAGE_SPLIT_OUT_OF_BOUNDS, Some(index)));
                 }
                 for target in targets {
-                    if !candidate.named_documents.contains(&target.document) {
+                    if named(&target.document).is_none() {
                         out.push(lineage_violation(
                             LINEAGE_TARGET_UNNAMED_DOCUMENT,
                             Some(index),
@@ -251,23 +300,38 @@ fn check_manifest(candidate: &WriteCandidate<'_>, parent_ids: &[&str]) -> Vec<Li
                 to_fingerprint,
                 ..
             } => {
-                if !candidate.named_documents.contains(target_document) {
+                if named(target_document).is_none() {
                     out.push(lineage_violation(
                         LINEAGE_TARGET_UNNAMED_DOCUMENT,
                         Some(index),
                     ));
                 }
-                // The declared fingerprint must match the `to` section's
-                // fingerprint in the candidate — the section the move
-                // creates. When that section is absent the target rule has
-                // already refused the entry, so this rule does not pile on.
-                if let Some(section) = candidate
-                    .compilation
-                    .sections
-                    .iter()
-                    .find(|section| section.id == *to)
-                {
-                    if section.fingerprint != *to_fingerprint {
+                // The declared fingerprint, the parent compilation's `from`
+                // section and the target document candidate's `to` section
+                // must all agree: both directions prove the same equality.
+                // A missing side is already refused by its own rule, so this
+                // rule compares only what exists; either mismatch is one
+                // violation of the one rule.
+                let from_fingerprint = candidate.parent.and_then(|parent| {
+                    parent
+                        .compilation
+                        .sections
+                        .iter()
+                        .find(|section| section.id == *from)
+                        .map(|section| section.fingerprint.as_str())
+                });
+                if let Some(from_fingerprint) = from_fingerprint {
+                    let declared_differs = to_fingerprint != from_fingerprint;
+                    let target_differs = target_pair(target_document)
+                        .and_then(|(compilation, _)| compilation)
+                        .and_then(|compilation| {
+                            compilation
+                                .sections
+                                .iter()
+                                .find(|section| section.id == *to)
+                        })
+                        .is_some_and(|to_section| to_section.fingerprint != from_fingerprint);
+                    if declared_differs || target_differs {
                         out.push(lineage_violation(LINEAGE_MOVE_FINGERPRINT, Some(index)));
                     }
                 }
@@ -320,15 +384,25 @@ pub fn classify(
             })
         })
     };
-    // True when the id is the target of some accepted entry; a target is an
-    // identity succession, never an addition.
+    // True when the id is a target of some accepted entry *in this document*;
+    // a target is an identity succession, never an addition. Section ids are
+    // document-scoped, so a target declared for another document does not
+    // suppress a same-id addition here. The candidate document is the one
+    // `parent` versions — a create has no parent and cannot hold an accepted
+    // lineage entry, so no target is local to it.
+    let candidate_document = parent.map(|parent| &parent.version.document);
     let is_target = |id: &str| {
         accepted.is_some_and(|lineage| {
             lineage.entries.iter().any(|entry| match entry {
-                ValidatedEntry::Rename { to, .. } | ValidatedEntry::Move { to, .. } => to == id,
-                ValidatedEntry::Split { targets, .. } => {
-                    targets.iter().any(|target| target.section == id)
-                }
+                ValidatedEntry::Rename { to, .. } => to == id,
+                ValidatedEntry::Move {
+                    target_document,
+                    to,
+                    ..
+                } => to == id && candidate_document == Some(target_document),
+                ValidatedEntry::Split { targets, .. } => targets.iter().any(|target| {
+                    target.section == id && candidate_document == Some(&target.document)
+                }),
                 ValidatedEntry::Delete { .. } => false,
             })
         })
