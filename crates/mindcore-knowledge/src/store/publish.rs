@@ -507,4 +507,109 @@ mod tests {
         let again = crate::store::stage::gate::arm(&key);
         again.release();
     }
+
+    // A real thread: the test blocks on the gate while the parked publish runs.
+    //
+    // Distinct from the interrupted-discard race: there the credential outlives a
+    // revoked attempt, here both attempts stay live and only the head
+    // compare-and-swap decides.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lost_create_cas_reports_the_winner_and_keeps_the_credential() {
+        // Both candidates are staged against the absent head, so the version
+        // pre-check passes for each; only the create compare-and-swap decides. The
+        // loser is parked between that pre-check and its swap until the winner has
+        // published, so the loss is a fact rather than a race between two sequential
+        // calls.
+        let (_dir, store) = store().await;
+        let store = std::sync::Arc::new(store);
+        let document = entry("forced-create");
+        let winner = store.begin_attempt().await.expect("attempt");
+        let loser = store.begin_attempt().await.expect("attempt");
+        let first = stage_one(&store, &winner, &document, None, b"# First\n").await;
+        let second = stage_one(&store, &loser, &document, None, b"# Second\n").await;
+
+        let handle = crate::store::stage::gate::arm(&format!("head-cas:{}", loser.0));
+        let racing = {
+            let store = std::sync::Arc::clone(&store);
+            let loser = loser.clone();
+            let second = second.clone();
+            tokio::spawn(async move { store.publish(&loser, &second).await })
+        };
+        handle.arrived().expect("the publish reached the gate");
+        store
+            .publish(&winner, &first)
+            .await
+            .expect("winner publishes");
+        handle.release();
+
+        assert_eq!(
+            racing.await.expect("task"),
+            Err(mindcore_spi::knowledge::KnowledgeError::StaleBase {
+                document: "mind:contract/forced-create".to_owned(),
+                expected: 0,
+                current: 1,
+            }),
+            "the loser must name the winning version, not zero"
+        );
+        // The losing credential still resolves, so the caller can tell a lost race
+        // from an expired staging ref.
+        assert_eq!(
+            store.publish(&loser, &second).await,
+            Err(mindcore_spi::knowledge::KnowledgeError::StaleBase {
+                document: "mind:contract/forced-create".to_owned(),
+                expected: 0,
+                current: 1,
+            })
+        );
+        assert_eq!(
+            store
+                .head(&document)
+                .await
+                .expect("head")
+                .map(|head| head.version),
+            Some(1)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_witness_read_is_a_provider_failure_not_an_absent_head() {
+        // `stale` reports zero only for an absent head. A ref whose contents cannot
+        // be read is a storage fault: answering `StaleBase { current: 0 }` would tell
+        // the caller the id is free.
+        let (dir, store) = store().await;
+        let document = entry("witness-fault");
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let candidate = stage_one(&store, &attempt, &document, None, b"# W\n").await;
+        let commit = crate::store::objects::write_document(
+            &store.repo().local(),
+            &document,
+            "docs/a.md",
+            b"# head\n",
+            None,
+            1,
+        )
+        .expect("commit");
+        let name = crate::store::refs::document_head(&document).expect("ref");
+        store.repo().cas_create(&name, commit).expect("create");
+        // Corrupt the head commit's loose object so the trailer read fails while the
+        // ref still exists.
+        let hex = commit.to_string();
+        let loose = dir.path().join("objects").join(&hex[..2]).join(&hex[2..]);
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o644))
+                .expect("writable");
+            std::fs::write(&loose, b"not a zlib stream").expect("corrupt");
+        }
+        assert!(matches!(
+            stale(store.repo(), &candidate, 0),
+            Err(mindcore_spi::knowledge::KnowledgeError::ProviderFailed(_))
+        ));
+        // The same fault through the public read, so the mapping is not only the
+        // witness helper's.
+        assert!(matches!(
+            store.head(&document).await,
+            Err(mindcore_spi::knowledge::KnowledgeError::ProviderFailed(_))
+        ));
+    }
 }
