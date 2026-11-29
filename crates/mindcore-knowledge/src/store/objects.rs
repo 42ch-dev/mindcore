@@ -181,9 +181,7 @@ fn write_tree_node(
 /// The document bytes a commit holds: the leaf blob's bytes, or empty for a
 /// tombstone's empty tree.
 pub fn read_document(repo: &gix::Repository, commit: ObjectId) -> Result<Vec<u8>, KnowledgeError> {
-    let mut tree = repo
-        .find_commit(commit)
-        .map_err(not_found(commit))?
+    let mut tree = commit_object(repo, commit)?
         .tree()
         .map_err(provider_failed)?;
     loop {
@@ -217,7 +215,7 @@ pub fn read_document(repo: &gix::Repository, commit: ObjectId) -> Result<Vec<u8>
 
 /// The version and deleted flag of a document commit, from its trailers.
 pub fn read_trailers(repo: &gix::Repository, commit: ObjectId) -> Result<Trailers, KnowledgeError> {
-    let object = repo.find_commit(commit).map_err(not_found(commit))?;
+    let object = commit_object(repo, commit)?;
     let message = object.message_raw().map_err(provider_failed)?;
     let text = std::str::from_utf8(message).map_err(|_| {
         KnowledgeError::ProviderFailed(format!("commit {commit} has a non-UTF-8 message"))
@@ -262,13 +260,28 @@ pub fn first_parent(
     repo: &gix::Repository,
     commit: ObjectId,
 ) -> Result<Option<ObjectId>, KnowledgeError> {
-    let object = repo.find_commit(commit).map_err(not_found(commit))?;
+    let object = commit_object(repo, commit)?;
     let parent = object.parent_ids().next().map(|id| id.detach());
     Ok(parent)
 }
 
-fn not_found(commit: ObjectId) -> impl FnOnce(gix::Error) -> KnowledgeError {
-    move |_| KnowledgeError::NotFound(format!("commit {commit}"))
+/// Find a commit, reporting `NotFound` only for an object that is genuinely
+/// absent.
+///
+/// An id that holds another object kind is a corrupt store, and a storage fault
+/// is a storage fault: both keep `ProviderFailed`, so no caller mistakes a broken
+/// head for an absent document or version.
+fn commit_object(
+    repo: &gix::Repository,
+    commit: ObjectId,
+) -> Result<gix::Commit<'_>, KnowledgeError> {
+    repo.find_commit(commit).map_err(|error| {
+        if error.is_not_found() {
+            KnowledgeError::NotFound(format!("commit {commit}"))
+        } else {
+            KnowledgeError::ProviderFailed(error.to_string())
+        }
+    })
 }
 
 fn provider_failed(error: gix::Error) -> KnowledgeError {
@@ -285,11 +298,32 @@ mod tests {
         (dir, repo)
     }
 
+    /// The raw commit message as gix reads it, so a trailer assertion does not
+    /// depend on this module's own parser.
+    fn raw_message(repo: &gix::Repository, commit: ObjectId) -> String {
+        let object = repo.find_commit(commit).expect("commit");
+        let message = object.message_raw().expect("message");
+        String::from_utf8(message.to_vec()).expect("utf-8 message")
+    }
+
+    fn parent_list(repo: &gix::Repository, commit: ObjectId) -> Vec<ObjectId> {
+        repo.find_commit(commit)
+            .expect("commit")
+            .parent_ids()
+            .map(|id| id.detach())
+            .collect()
+    }
+
     #[test]
     fn a_root_commit_has_version_one_and_no_parent() {
         let (_dir, repo) = repository();
         let commit = write_document(&repo, "docs/a", b"body", None, 1).expect("commit");
-        assert_eq!(first_parent(&repo, commit).expect("parent"), None);
+
+        assert!(parent_list(&repo, commit).is_empty());
+        assert_eq!(
+            raw_message(&repo, commit),
+            "mindcore document v1\n\nDocument-Version: 1\nDocument-State: live\n"
+        );
         assert_eq!(
             read_trailers(&repo, commit).expect("trailers"),
             Trailers {
@@ -301,10 +335,27 @@ mod tests {
     }
 
     #[test]
-    fn a_tombstone_has_the_empty_tree_and_a_parent() {
+    fn a_tombstone_has_the_empty_tree_and_exactly_one_parent() {
         let (_dir, repo) = repository();
         let root = write_document(&repo, "docs/a", b"body", None, 1).expect("root");
         let tombstone = write_document(&repo, "docs/a", b"", Some(root), 2).expect("tombstone");
+
+        // Read the stored objects through gix directly: a zero-byte blob, a
+        // second parent, or renamed trailers all have to fail here, not merely
+        // fail to round-trip through this module's own reader.
+        assert_eq!(parent_list(&repo, tombstone), vec![root]);
+        assert_eq!(
+            raw_message(&repo, tombstone),
+            "mindcore document v2\n\nDocument-Version: 2\nDocument-State: deleted\n"
+        );
+        let tree = repo
+            .find_commit(tombstone)
+            .expect("commit")
+            .tree()
+            .expect("tree");
+        assert_eq!(tree.id, repo.empty_tree().id);
+        assert_eq!(tree.iter().count(), 0, "a tombstone stores no blob");
+
         assert_eq!(
             read_trailers(&repo, tombstone).expect("trailers"),
             Trailers {
@@ -312,18 +363,38 @@ mod tests {
                 deleted: true
             }
         );
-        assert_eq!(
-            first_parent(&repo, tombstone).expect("parent"),
-            Some(root),
-            "a tombstone names the previous version"
-        );
         assert_eq!(read_document(&repo, tombstone).expect("bytes"), b"");
         assert_eq!(
-            read_trailers(&repo, root).expect("root trailers"),
-            Trailers {
-                version: 1,
-                deleted: false
-            }
+            raw_message(&repo, root),
+            "mindcore document v1\n\nDocument-Version: 1\nDocument-State: live\n"
+        );
+    }
+
+    #[test]
+    fn a_non_commit_object_is_a_provider_failure_not_an_absent_commit() {
+        let (_dir, repo) = repository();
+        let blob = repo.write_blob(b"not a commit").expect("blob").detach();
+
+        for result in [
+            read_document(&repo, blob).map(|_| ()),
+            read_trailers(&repo, blob).map(|_| ()),
+            first_parent(&repo, blob).map(|_| ()),
+        ] {
+            assert!(
+                matches!(result, Err(KnowledgeError::ProviderFailed(_))),
+                "a stored non-commit is corrupt, not missing: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_absent_commit_is_not_found() {
+        let (_dir, repo) = repository();
+        let missing =
+            ObjectId::from_hex(b"0000000000000000000000000000000000000001").expect("object id");
+        assert_eq!(
+            read_trailers(&repo, missing).map(|_| ()),
+            Err(KnowledgeError::NotFound(format!("commit {missing}")))
         );
     }
 

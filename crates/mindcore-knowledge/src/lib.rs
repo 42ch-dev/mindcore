@@ -34,6 +34,28 @@
 //! edge — `gix` is the store's alone, and the purity boundary above is what keeps
 //! that visible.
 //!
+//! ## Why the `gix` umbrella crate, and why these two features
+//!
+//! The store reads and writes loose objects and refs, and never the network, a
+//! worktree or a checkout, so it takes `gix` with `default-features = false`. The
+//! defaults would pull the `max-performance` bundle, the encoding transcoding
+//! tables, and the worktree and index components this provider has no use for;
+//! the broader component bundles are off for the same reason. Exactly two
+//! features are on:
+//!
+//! - `sha1` — the crate does not compile with no hash algorithm enabled, and every
+//!   object id this store names is a SHA-1 id.
+//! - `parallel` — the repository data structures are `Send + Sync` only with it,
+//!   and `DocumentStore: Send + Sync` requires that across every async method.
+//!
+//! `max-control` (the pack-cache LRU) is deliberately absent: the store reads
+//! loose objects and packs only through a later maintenance pass, so the cache is
+//! added if that pass is measured slow. Every API the store calls — `init_bare`,
+//! `open`, `write_blob`, `write_object`, `new_commit_as`, `find_commit`,
+//! `find_tree`, `find_blob`, `try_find_reference`, `edit_references_as` with a
+//! single edit — is ungated in the umbrella crate. The per-feature rationale is
+//! repeated beside the declaration in `Cargo.toml`.
+//!
 //! # The grammar, and why the parser is pinned
 //!
 //! The dialect, its rule list and the digest definitions live in

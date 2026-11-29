@@ -1,14 +1,24 @@
 //! Ref encoding and the six namespaces the store writes.
 //!
-//! `enc` maps an arbitrary non-empty byte string onto one legal ref component:
-//! `A-Z`, `a-z`, `0-9`, `-` and `_` as themselves, every other byte as `%` and
-//! two uppercase hex digits. The result never contains `/`, so a component
-//! boundary is unambiguous, and never `.`, so it cannot be `.`, `..` or end in
-//! `.lock`. `%` is itself escaped, which makes the map injective; `dec` reverses
-//! it byte for byte.
+//! [`enc`] maps an arbitrary non-empty **byte** string onto one legal ref
+//! component: `a-z`, `0-9`, `-` and `_` as themselves, every other byte as `%`
+//! and two uppercase hex digits. The output alphabet is therefore lowercase
+//! letters, digits, `-`, `_` and `%`; `%` is itself escaped to `%25`, so the
+//! decoder's segmentation is unambiguous and [`dec`] reverses it byte for byte.
+//!
+//! Uppercase letters are escaped rather than emitted, which is the one place this
+//! encoder departs from the spec's literal allowlist. A ref name is a filesystem
+//! path, and on a case-insensitive volume — macOS APFS, this project's primary
+//! target — `Doc` and `doc` would be two SPI identities sharing one loose ref.
+//! Escaping `A-Z` makes the image lowercase-only, so two distinct documents can
+//! never fold onto one path, and the spec's stated invariant (the encoding is
+//! injective) holds on the medium the store actually runs on. See
+//! `task-1-report.md` § R4; the spec page needs the same edit under its own
+//! "Change obligations" clause.
 //!
 //! Every constructor below builds one full ref name and asserts its length.
 
+use gix::hash::ObjectId;
 use mindcore_spi::knowledge::{DocumentRef, KnowledgeError};
 
 /// Longest accepted component, in bytes; one byte encodes to at most three.
@@ -22,27 +32,29 @@ pub const MAX_REF: usize = 512;
 const ROOT: &str = "refs/mindcore";
 
 /// Encode one component of `value`, naming `field` when it is refused.
-pub fn enc(field: &str, value: &str) -> Result<String, KnowledgeError> {
+pub fn enc(field: &str, value: &[u8]) -> Result<String, KnowledgeError> {
     if value.is_empty() || value.len() > MAX_COMPONENT {
         return Err(KnowledgeError::InvalidDocument(format!(
             "{field} must be 1 to {MAX_COMPONENT} bytes"
         )));
     }
     let mut out = String::with_capacity(value.len());
-    for byte in value.bytes() {
+    for byte in value {
         match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' => out.push(char::from(byte)),
+            b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' => out.push(char::from(*byte)),
             _ => out.push_str(&format!("%{byte:02X}")),
         }
     }
-    debug_assert!(out.len() <= MAX_COMPONENT * 3);
+    assert!(out.len() <= MAX_COMPONENT * 3);
     Ok(out)
 }
 
-/// Reverse one encoded component. Total: a `%` that is not followed by two hex
-/// digits, or a decoded run that is not UTF-8, passes through, because only this
-/// store's encoder writes the names it is given.
-pub fn dec(value: &str) -> String {
+/// Reverse one encoded component, byte for byte.
+///
+/// Total: a `%` that is not followed by two hex digits passes through unchanged.
+/// Only this store's encoder writes the names [`dec`] is given, and its image is
+/// a subset of the parseable inputs, so the fallback is unreachable in practice.
+pub fn dec(value: &str) -> Vec<u8> {
     let bytes = value.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -57,7 +69,7 @@ pub fn dec(value: &str) -> String {
         out.push(bytes[index]);
         index += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
 }
 
 fn hex(byte: u8) -> Option<u8> {
@@ -72,35 +84,53 @@ fn hex(byte: u8) -> Option<u8> {
 /// `refs/mindcore/docs/<enc collection>/<enc entry_id>/head` — the document's
 /// current version commit. Its existence means the id is occupied.
 pub fn document_head(document: &DocumentRef) -> Result<String, KnowledgeError> {
-    let collection = enc("collection", &document.collection)?;
-    let entry_id = enc("entry id", &document.entry_id)?;
+    let collection = enc("collection", document.collection.as_bytes())?;
+    let entry_id = enc("entry id", document.entry_id.as_bytes())?;
     checked(format!("{ROOT}/docs/{collection}/{entry_id}/head"))
 }
 
 /// `refs/mindcore/staging/<enc attempt>/<commit>` — one staged candidate. The
-/// trailing component is the candidate's object id, so two candidates of one
-/// document under one attempt never collide.
-pub fn staging(attempt: &str, commit: &str) -> Result<String, KnowledgeError> {
-    assert!(
-        commit.len() == 40 && commit.bytes().all(|byte| hex(byte).is_some()),
-        "a staging ref is keyed by a 40-digit commit id"
-    );
+/// trailing component is the candidate's object id, rendered from the typed id in
+/// its one canonical lowercase spelling, so two candidates of one document under
+/// one attempt never collide.
+pub fn staging(attempt: &str, commit: ObjectId) -> Result<String, KnowledgeError> {
     checked(format!(
-        "{ROOT}/staging/{}/{commit}",
-        enc("attempt", attempt)?
+        "{ROOT}/staging/{}/{}",
+        enc("attempt", attempt.as_bytes())?,
+        commit
     ))
+}
+
+/// Split a staging credential `"<attempt>/<commit>"` into the attempt id and the
+/// candidate's object id.
+///
+/// The credential is a bare string in the seam, so its syntax is checked here,
+/// once, before any ref is resolved: a malformed value answers `None` and the
+/// caller turns that into the seam's refusal instead of panicking. Hex case is
+/// irrelevant — the typed id renders in one lowercase spelling, so an uppercase
+/// credential resolves to the same ref the writer created.
+pub fn parse_staging_credential(value: &str) -> Option<(&str, ObjectId)> {
+    let (attempt, commit) = value.rsplit_once('/')?;
+    if attempt.is_empty() || attempt.len() > MAX_COMPONENT {
+        return None;
+    }
+    let commit = ObjectId::from_hex(commit.as_bytes()).ok()?;
+    Some((attempt, commit))
 }
 
 /// `refs/mindcore/attempts/<enc attempt>` — the attempt marker, never deleted.
 pub fn attempt(attempt: &str) -> Result<String, KnowledgeError> {
-    checked(format!("{ROOT}/attempts/{}", enc("attempt", attempt)?))
+    checked(format!(
+        "{ROOT}/attempts/{}",
+        enc("attempt", attempt.as_bytes())?
+    ))
 }
 
 /// `refs/mindcore/batch/<enc op>` — the decision ref, deleted at settlement.
 pub fn batch(operation_id: &str) -> Result<String, KnowledgeError> {
     checked(format!(
         "{ROOT}/batch/{}",
-        enc("operation id", operation_id)?
+        enc("operation id", operation_id.as_bytes())?
     ))
 }
 
@@ -108,7 +138,7 @@ pub fn batch(operation_id: &str) -> Result<String, KnowledgeError> {
 pub fn lineage(operation_id: &str) -> Result<String, KnowledgeError> {
     checked(format!(
         "{ROOT}/lineage/{}",
-        enc("operation id", operation_id)?
+        enc("operation id", operation_id.as_bytes())?
     ))
 }
 
@@ -116,7 +146,7 @@ pub fn lineage(operation_id: &str) -> Result<String, KnowledgeError> {
 pub fn settled(operation_id: &str) -> Result<String, KnowledgeError> {
     checked(format!(
         "{ROOT}/settled/{}",
-        enc("operation id", operation_id)?
+        enc("operation id", operation_id.as_bytes())?
     ))
 }
 
@@ -147,6 +177,21 @@ mod tests {
     }
 
     #[test]
+    fn case_variant_identities_never_fold_onto_one_ref() {
+        // Uppercase is escaped, so the whole name is lowercase-only and a
+        // case-insensitive volume cannot alias the two identities.
+        let upper = document_head(&document("mind", "Doc")).expect("head");
+        let lower = document_head(&document("mind", "doc")).expect("head");
+        assert_ne!(upper, lower);
+        assert_eq!(upper, "refs/mindcore/docs/mind/%44oc/head");
+        assert_eq!(lower, "refs/mindcore/docs/mind/doc/head");
+        assert!(
+            upper.bytes().all(|byte| !byte.is_ascii_uppercase()),
+            "no uppercase byte may reach a ref name: {upper}"
+        );
+    }
+
+    #[test]
     fn a_colon_in_a_collection_is_escaped() {
         let head = document_head(&document("mind:contract", "doc")).expect("head");
         assert_eq!(head, "refs/mindcore/docs/mind%3Acontract/doc/head");
@@ -163,7 +208,7 @@ mod tests {
     #[test]
     fn an_empty_component_is_refused_naming_its_field() {
         assert_eq!(
-            enc("collection", ""),
+            enc("collection", b""),
             Err(KnowledgeError::InvalidDocument(
                 "collection must be 1 to 64 bytes".to_owned()
             ))
@@ -177,8 +222,24 @@ mod tests {
     }
 
     #[test]
+    fn the_component_cap_counts_bytes_not_characters() {
+        // 32 two-byte characters are 64 bytes, which is accepted; one more
+        // character is 66 and refused. A character-count cap would accept both.
+        let at_cap = "é".repeat(32);
+        let over = "é".repeat(33);
+        assert_eq!(at_cap.len(), MAX_COMPONENT);
+        assert!(enc("collection", at_cap.as_bytes()).is_ok());
+        assert_eq!(
+            enc("collection", over.as_bytes()),
+            Err(KnowledgeError::InvalidDocument(
+                "collection must be 1 to 64 bytes".to_owned()
+            ))
+        );
+    }
+
+    #[test]
     fn an_overlong_component_is_refused_naming_its_field() {
-        let overlong = "a".repeat(MAX_COMPONENT + 1);
+        let overlong = vec![b'a'; MAX_COMPONENT + 1];
         assert_eq!(
             enc("entry id", &overlong),
             Err(KnowledgeError::InvalidDocument(
@@ -188,20 +249,54 @@ mod tests {
     }
 
     #[test]
-    fn decode_reverses_encode_for_every_byte() {
-        for value in ["mind:contract", "a/b", "%25", "知识", "a.b..c.lock"] {
+    fn every_byte_value_round_trips_individually() {
+        for byte in 0u8..=255 {
+            let encoded = enc("collection", &[byte]).expect("one byte encodes");
+            assert_eq!(dec(&encoded), vec![byte], "byte {byte:#04x}");
+        }
+    }
+
+    #[test]
+    fn invalid_utf8_bytes_round_trip_as_bytes() {
+        // A standalone continuation byte and a lone high byte are not UTF-8; the
+        // codec is defined over bytes, so both must survive unchanged.
+        let raw: &[u8] = &[0xFF, 0xFE, 0x80, 0xC3, 0x28];
+        let encoded = enc("collection", raw).expect("encodable");
+        assert_eq!(dec(&encoded), raw);
+        assert_eq!(dec("%FF"), vec![0xFF]);
+        assert_ne!(dec("%FF"), "\u{FFFD}".as_bytes());
+    }
+
+    #[test]
+    fn decode_reverses_encode_for_representative_values() {
+        for value in [
+            "mind:contract".as_bytes(),
+            b"a/b",
+            b"%25",
+            "知识".as_bytes(),
+            b"a.b..c.lock",
+            b"a%2Fb",
+        ] {
             let encoded = enc("collection", value).expect("encodable");
             assert_eq!(dec(&encoded), value);
             // A component boundary survives the round trip, so the ref layout
             // cannot be spoofed by a `%2F` that decodes to a separator.
             assert!(!encoded.contains('/'));
         }
-        // Every byte value, one at a time: the map is injective over all 256 and
-        // a one-byte value is always inside the component cap.
+    }
+
+    #[test]
+    fn every_byte_value_makes_a_legal_ref_component() {
+        // A collection may hold any byte, including NUL and 0xFF. `enc` must turn
+        // each of them into a name gix accepts, so the check runs on the encoded
+        // component rather than on a `String` that could not carry the byte.
         for byte in 0u8..=255 {
-            let value = char::from(byte).to_string();
-            let encoded = enc("collection", &value).expect("one byte encodes");
-            assert_eq!(dec(&encoded), value, "byte {byte:#04x}");
+            let component = enc("collection", &[byte]).expect("one byte encodes");
+            let head = format!("refs/mindcore/docs/{component}/{component}/head");
+            assert!(
+                gix::refs::FullName::try_from(head.as_str()).is_ok(),
+                "byte {byte:#04x} produced an illegal ref: {head}"
+            );
         }
     }
 
@@ -215,9 +310,11 @@ mod tests {
             attempt("a-1").expect("attempt"),
             "refs/mindcore/attempts/a-1"
         );
+        let commit =
+            ObjectId::from_hex(b"0123456789abcdef0123456789abcdef01234567").expect("object id");
         assert_eq!(
-            staging("a-1", &"0".repeat(40)).expect("staging"),
-            format!("refs/mindcore/staging/a-1/{}", "0".repeat(40))
+            staging("a-1", commit).expect("staging"),
+            "refs/mindcore/staging/a-1/0123456789abcdef0123456789abcdef01234567"
         );
         assert_eq!(batch("op 1").expect("batch"), "refs/mindcore/batch/op%201");
         assert_eq!(
@@ -229,30 +326,45 @@ mod tests {
             "refs/mindcore/settled/op%2F1"
         );
         // Two candidates of one document under one attempt never collide.
+        let other =
+            ObjectId::from_hex(b"0123456789abcdef0123456789abcdef01234568").expect("object id");
         assert_ne!(
-            staging("a-1", &"0".repeat(40)).expect("first"),
-            staging("a-1", &"1".repeat(40)).expect("second")
+            staging("a-1", commit).expect("first"),
+            staging("a-1", other).expect("second")
         );
     }
 
     #[test]
-    fn every_byte_value_makes_a_legal_ref_component() {
-        // `enc` turns a control byte such as NUL into `%00`, and gix must accept
-        // that name: a collection may hold any byte.
-        for byte in 0u8..=255 {
-            let value = char::from(byte).to_string();
-            let head = document_head(&document(&value, &value)).expect("head");
-            assert!(
-                gix::refs::FullName::try_from(head.as_str()).is_ok(),
-                "byte {byte:#04x} produced an illegal ref"
-            );
+    fn a_staging_credential_round_trips_and_refuses_malformed_input() {
+        let commit =
+            ObjectId::from_hex(b"0123456789abcdef0123456789abcdef01234567").expect("object id");
+        let credential = format!("a-1/{commit}");
+        assert_eq!(parse_staging_credential(&credential), Some(("a-1", commit)));
+        // Uppercase hex names the same object, so it must resolve to the same ref.
+        let uppercase = format!("a-1/{}", "0123456789ABCDEF0123456789ABCDEF01234567");
+        assert_eq!(parse_staging_credential(&uppercase), Some(("a-1", commit)));
+        // Malformed values answer `None`; none of them may panic.
+        for malformed in [
+            "",
+            "a-1",
+            "/0123456789abcdef0123456789abcdef01234567",
+            "a-1/0123456789abcdef0123456789abcdef0123456",
+            "a-1/0123456789abcdef0123456789abcdef012345678",
+            "a-1/zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+        ] {
+            assert_eq!(parse_staging_credential(malformed), None, "{malformed:?}");
         }
+        let at_cap = format!("{}/{}", "a".repeat(MAX_COMPONENT), commit);
+        assert!(parse_staging_credential(&at_cap).is_some());
+        let over = format!("{}/{}", "a".repeat(MAX_COMPONENT + 1), commit);
+        assert_eq!(parse_staging_credential(&over), None);
     }
 
     #[test]
     fn the_widest_ref_stays_under_the_length_cap() {
         let widest = "?";
-        let component = enc("collection", &widest.repeat(MAX_COMPONENT)).expect("encodable");
+        let component =
+            enc("collection", widest.repeat(MAX_COMPONENT).as_bytes()).expect("encodable");
         assert_eq!(component.len(), MAX_COMPONENT * 3);
         let head = document_head(&document(
             &widest.repeat(MAX_COMPONENT),

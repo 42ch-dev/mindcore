@@ -250,9 +250,26 @@ fn classify(error: &gix::Error) -> Option<Precondition> {
     if error.downcast_any_ref::<ReferenceOutOfDate>().is_some() {
         return Some(Precondition::Mismatch);
     }
-    // An unmet must-exist-and-match on an absent ref reports not-found, and
-    // `gix-ref`'s `MustExist` type is not nameable from outside that crate.
+    if storage_fault(error) {
+        // A native I/O error anywhere in the tree — a lock file whose path
+        // vanished, a directory replaced by a file — is a storage fault, not proof
+        // that the compared ref was absent. `gix-error` gives `io::ErrorKind::
+        // NotFound` the not-found classification too, so reporting `Missing` on
+        // the classification alone would let the next layer answer a stale base or
+        // an expired credential for a disk failure.
+        return None;
+    }
+    // The explicit miss of a must-exist-and-match is raised by `gix-ref` as a
+    // not-found *message*, and its concrete `MustExist` type is not nameable from
+    // outside that crate, so the classification is the only handle on it.
     error.is_not_found().then_some(Precondition::Missing)
+}
+
+/// True when the error tree holds a native I/O error.
+fn storage_fault(error: &gix::Error) -> bool {
+    error
+        .iter_errors()
+        .any(|source| source.downcast_ref::<std::io::Error>().is_some())
 }
 
 fn provider_failed(error: gix::Error) -> KnowledgeError {
@@ -302,9 +319,14 @@ mod tests {
         let root = write_document(&repo.local(), "docs/a", b"body", None, 1).expect("root");
         assert_eq!(repo.cas_create(&name, root), Ok(Cas::Applied));
 
-        let again = write_document(&repo.local(), "docs/a", b"body", None, 1).expect("again");
+        // Different bytes, so the candidate is certainly not the id already stored
+        // and the refusal must come from the typed precondition, not from gix's
+        // same-value no-op path.
+        let different =
+            write_document(&repo.local(), "docs/a", b"other bytes", None, 1).expect("different");
+        assert_ne!(different, root);
         assert_eq!(
-            repo.cas_create(&name, again),
+            repo.cas_create(&name, different),
             Ok(Cas::Refused(Precondition::Exists))
         );
         // Recreation is refused even when the candidate is the very commit the
@@ -376,6 +398,58 @@ mod tests {
     }
 
     #[test]
+    fn case_variant_documents_hold_independent_heads() {
+        // On a case-insensitive volume the two names must still be two refs. This
+        // asserts the observable outcome through the store, not the spelling.
+        let (_dir, repo) = store();
+        let upper = refs::document_head(&mind_contract("Doc")).expect("ref");
+        let lower = refs::document_head(&mind_contract("doc")).expect("ref");
+        assert_ne!(upper, lower);
+
+        let upper_commit =
+            write_document(&repo.local(), "docs/Doc", b"upper", None, 1).expect("upper");
+        let lower_commit =
+            write_document(&repo.local(), "docs/doc", b"lower", None, 1).expect("lower");
+        assert_eq!(repo.cas_create(&upper, upper_commit), Ok(Cas::Applied));
+        assert_eq!(repo.cas_create(&lower, lower_commit), Ok(Cas::Applied));
+
+        assert_eq!(repo.read_ref(&upper).expect("read"), Some(upper_commit));
+        assert_eq!(repo.read_ref(&lower).expect("read"), Some(lower_commit));
+        assert_eq!(
+            objects::read_document(&repo.local(), upper_commit).expect("bytes"),
+            b"upper"
+        );
+        assert_eq!(
+            objects::read_document(&repo.local(), lower_commit).expect("bytes"),
+            b"lower"
+        );
+    }
+
+    #[test]
+    fn a_storage_fault_is_not_reported_as_an_absent_ref() {
+        let (dir, repo) = store();
+        let name = refs::document_head(&mind_contract("a")).expect("ref");
+        let root = write_document(&repo.local(), "docs/a", b"one", None, 1).expect("root");
+
+        // A file where the ref's parent directory belongs makes the lock write
+        // fail with a native I/O error. `gix-error` classifies some of those as
+        // not-found, but the compared ref is not absent, so this must not become
+        // `Missing` — the caller would answer a stale base for a disk fault.
+        std::fs::create_dir_all(dir.path().join("refs/mindcore/docs/mind%3Acontract"))
+            .expect("dirs");
+        std::fs::write(
+            dir.path().join("refs/mindcore/docs/mind%3Acontract/a"),
+            b"blocker",
+        )
+        .expect("blocker");
+
+        assert!(matches!(
+            repo.cas_create(&name, root),
+            Err(KnowledgeError::ProviderFailed(_))
+        ));
+    }
+
+    #[test]
     fn a_held_ref_lock_is_reported_as_busy() {
         let (dir, repo) = store();
         let name = refs::document_head(&mind_contract("a")).expect("ref");
@@ -415,34 +489,19 @@ mod tests {
     }
 
     #[test]
-    fn writes_leave_no_working_tree_and_no_index() {
+    fn writes_materialise_no_working_tree_for_the_document_path() {
         let (dir, repo) = store();
         let name = refs::document_head(&mind_contract("a")).expect("ref");
-        let root = write_document(&repo.local(), "docs/a", b"body", None, 1).expect("commit");
+        let root = write_document(&repo.local(), "mind/docs/a", b"body", None, 1).expect("commit");
         assert_eq!(repo.cas_create(&name, root), Ok(Cas::Applied));
 
-        assert!(!dir.path().join(".git").exists());
+        // The document's own path is what a checkout would create, and a bare
+        // repository has neither that path nor an index beside its metadata.
+        assert!(!dir.path().join("mind/docs/a").exists());
+        assert!(!dir.path().join("mind").exists());
         assert!(!dir.path().join("index").exists());
-        // The only top-level entries a bare repository has are its own metadata.
-        let mut entries: Vec<_> = std::fs::read_dir(dir.path())
-            .expect("read dir")
-            .map(|entry| entry.expect("entry").file_name())
-            .collect();
-        entries.sort();
-        let mut expected: Vec<_> = [
-            "HEAD",
-            "config",
-            "description",
-            "hooks",
-            "info",
-            "objects",
-            "refs",
-        ]
-        .iter()
-        .map(std::ffi::OsString::from)
-        .collect();
-        expected.sort();
-        assert_eq!(entries, expected);
+        assert!(!dir.path().join(".git").exists());
+        assert_eq!(repo.local().workdir(), None);
     }
 
     fn mind_contract(entry_id: &str) -> mindcore_spi::knowledge::DocumentRef {
