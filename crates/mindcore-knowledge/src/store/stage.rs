@@ -344,18 +344,30 @@ pub(crate) fn fence_file_name(file_key: &str) -> String {
     digest[..32].to_owned()
 }
 
+/// One document component, in `enc` space, for a gate key.
+///
+/// `enc` refuses an empty or over-long component — a `DocumentRef` the seam accepts never holds
+/// one — and a gate key must not panic the store, so the refusal becomes a marker containing `!`,
+/// a byte `enc` never emits. A refused component therefore cannot collide with an encoded one,
+/// which a raw-string fallback could (QC1-05).
+#[cfg(test)]
+fn gate_component(field: &str, value: &str) -> String {
+    refs::enc(field, value.as_bytes()).unwrap_or_else(|_| format!("!{field}!"))
+}
+
 /// The test gate key for a head compare-and-swap point, scoped by repository so two stores never
 /// share a slot.
 #[cfg(test)]
 pub(crate) fn head_cas_gate_key(repo: &Repo, document: &DocumentRef, identity: &str) -> String {
-    // NUL-joined fields, because `("/".join)` is ambiguous: collection `a/b` with entry `c` and
-    // collection `a` with entry `b/c` both render as `a/b/c`. NUL cannot occur in a path segment,
-    // and `enc` never emits it, so two distinct identities can never produce one key (QC1-05).
+    // The document part is keyed in **`enc` space**, not on the raw strings: `enc` is injective
+    // over bytes and never emits NUL, so two distinct identities cannot render one key — not even
+    // ones that embed NUL or a separator themselves (QC1-05). It is also the identity the CAS
+    // actually targets, since the head ref is built from the same components.
     format!(
         "head-cas:{}\0{}\0{}\0{identity}",
         repo.path().display(),
-        document.collection,
-        document.entry_id
+        gate_component("collection", &document.collection),
+        gate_component("entry id", &document.entry_id)
     )
 }
 
@@ -367,13 +379,14 @@ pub(crate) fn busy_gate_key(
     identity: &str,
     attempt: u32,
 ) -> String {
-    // The same repo + collection + entry identity as `head_cas_gate_key`, NUL-joined for the same
-    // reason: a busy gate keyed by the entry id alone would collide across collections.
+    // The same `enc`-space identity as `head_cas_gate_key`, for the same reason: raw strings can
+    // embed NUL and a separator, and a busy gate keyed by the entry id alone would collide across
+    // collections.
     format!(
         "cas-busy:{}\0{}\0{}\0{identity}\0{attempt}",
         repo.path().display(),
-        document.collection,
-        document.entry_id
+        gate_component("collection", &document.collection),
+        gate_component("entry id", &document.entry_id)
     )
 }
 
@@ -1473,6 +1486,27 @@ mod tests {
         assert_ne!(
             busy_gate_key(repo, &split_entry, "T", 0),
             busy_gate_key(repo, &other_collection, "T", 0)
+        );
+
+        // And NUL survives a round trip through a `DocumentRef`, so a NUL-joined raw key would
+        // still collide for these two. Keying in `enc` space is what closes it.
+        // Under NUL-joining, `("x\0a","a")` and `("x","a\0a")` both render `x\0a\0a`.
+        let embedded_nul_entry = DocumentRef {
+            collection: "x\0a".to_owned(),
+            entry_id: "a".to_owned(),
+        };
+        let embedded_nul_collection = DocumentRef {
+            collection: "x".to_owned(),
+            entry_id: "a\0a".to_owned(),
+        };
+        assert_ne!(
+            head_cas_gate_key(repo, &embedded_nul_entry, "T"),
+            head_cas_gate_key(repo, &embedded_nul_collection, "T"),
+            "a NUL embedded in a component must not be able to shift a field boundary"
+        );
+        assert_ne!(
+            busy_gate_key(repo, &embedded_nul_entry, "T", 0),
+            busy_gate_key(repo, &embedded_nul_collection, "T", 0)
         );
     }
 }
