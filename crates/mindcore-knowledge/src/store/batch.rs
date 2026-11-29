@@ -720,11 +720,12 @@ mod tests {
     // A real thread: the test blocks on the operation gate while the parked writer runs.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_lineage_writer_cannot_attach_after_the_decision() {
-        // The writer parks past its own decision read (the hook is outside the fence, so
-        // removing the fence leaves it reachable). A real same-id batch is then started
-        // and *its fence attempt* is armed: the arrival proves the contender reached the
-        // operation lock while the writer held it, rather than the test sampling a ref
-        // after some sleep.
+        // The writer parks inside its operation fence, past its decision read. The
+        // contender's fence attempt is armed before the batch starts, and the writer is
+        // released only once that arrival has been observed — so the exclusion window is
+        // proven while the writer provably still holds the lock. Removing the writer's
+        // fence means no contention ever, which the bounded wait turns into a
+        // deterministic failure rather than a scheduling-dependent one.
         let (_dir, store) = store().await;
         let store = std::sync::Arc::new(store);
         let document = entry("late-lineage");
@@ -735,18 +736,18 @@ mod tests {
         let writer_gate = crate::store::stage::gate::arm(&crate::store::stage::decision_gate_key(
             "op-late-lineage",
         ));
-        // Armed before the batch starts, so the contender cannot miss it.
-        let contention_gate = crate::store::stage::gate::arm("contended:operation-op-late-lineage");
-
         let writing = {
             let store = std::sync::Arc::clone(&store);
             let record = record.clone();
             tokio::spawn(async move { store.write_lineage(&record).await })
         };
+        // The writer now holds the operation fence and is parked inside it.
         writer_gate
             .arrived()
             .expect("the writer is past its decision read");
 
+        // Armed before the batch runs, so the contender cannot miss it.
+        let contention_gate = crate::store::stage::gate::arm("contended:operation-op-late-lineage");
         let batch = {
             let store = std::sync::Arc::clone(&store);
             let attempt = attempt.clone();
@@ -764,23 +765,18 @@ mod tests {
             })
         };
 
-        // The batch found the operation lock held — proven by arrival, not by a sleep.
-        // Whether it *did* is recorded rather than asserted here, because the ordering is
-        // what the test is about: with the fence removed the batch does not contend, and
-        // the assertions below are the ones that must fail.
+        // Bounded: with no writer fence the batch never contends, so this is what tells
+        // the two worlds apart. The writer is still parked here.
         let contended = contention_gate
-            .arrived_within(std::time::Duration::from_millis(500))
+            .arrived_within(std::time::Duration::from_secs(2))
             .is_ok();
-        contention_gate.release();
+        writer_gate.release();
 
-        // The hook signals without waiting, so an unarmed late arrival is harmless.
-        drop(writer_gate);
         let written = writing.await.expect("task");
-        let outcome = batch.await.expect("task").expect("decide");
-
-        // The discriminating assertions. With the fence, the writer's record exists and
-        // the batch decided under it; without it, the batch decides first and the writer
-        // is refused — so these fail on the *lineage outcome*.
+        assert!(
+            contended,
+            "the batch must meet the writer's operation lock while the writer holds it"
+        );
         assert_eq!(
             written,
             Ok(()),
@@ -794,11 +790,7 @@ mod tests {
                 .is_some(),
             "the record the writer stored must exist"
         );
-        assert!(outcome.is_committed());
-        assert!(
-            contended,
-            "the batch must have met the writer's operation lock: exclusion is the              ordering mechanism this test exists to pin"
-        );
+        assert!(batch.await.expect("task").expect("decide").is_committed());
     }
 
     /// A store whose ref edits fail at once when the lock is held, instead of
@@ -1139,6 +1131,7 @@ mod tests {
         std::fs::create_dir_all(lock.parent().expect("parent")).expect("dirs");
         std::fs::write(&lock, b"held throughout").expect("lock");
 
+        let mut rival_id = None;
         let gates: Vec<_> = (0..3)
             .map(|index| crate::store::stage::gate::arm(&format!("cas-busy:final-busy:{index}")))
             .collect();
@@ -1176,6 +1169,7 @@ mod tests {
                     1,
                 )
                 .expect("rival");
+                rival_id = Some(rival);
                 std::fs::remove_file(&lock).expect("release for the rival");
                 other
                     .repo()
@@ -1203,14 +1197,20 @@ mod tests {
             ],
             "the first target publishes and the last refusal classifies the moved head"
         );
+        // The head must still be the contender's own commit bytes, not merely a head at
+        // the same version: a version-only check would accept any v1 rewrite.
+        assert_eq!(
+            store.repo().read_ref(&name).expect("read"),
+            rival_id,
+            "the rival's commit is what the batch left at the head"
+        );
         assert_eq!(
             store
                 .head(&document)
                 .await
                 .expect("head")
                 .map(|head| head.version),
-            Some(1),
-            "the rival's version is what the batch observed"
+            Some(1)
         );
     }
 

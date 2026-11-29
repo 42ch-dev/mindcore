@@ -164,16 +164,6 @@ pub(crate) mod gate {
         }
     }
 
-    /// Report arrival at `key` without waiting. A test that wants to hold the point
-    /// open uses [`wait`]; one that only needs to know the operation got there uses
-    /// this, so a late arrival can never stall the operation.
-    pub(crate) fn signal(key: &str) {
-        let taken = registry().lock().expect("gate").remove(key);
-        if let Some(parked) = taken {
-            let _ = parked.arrived.send(());
-        }
-    }
-
     /// Report that a fence was taken while already held, at `fence:<key>`.
     ///
     /// A test parks a contender here by arming the key; the arrival is proof that the
