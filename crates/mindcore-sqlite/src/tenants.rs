@@ -270,11 +270,11 @@ impl TenantAuthorities {
         }
     }
 
-    /// Open every tenant directory under the root and return their names in path order.
+    /// Every tenant directory under the root, in path order, without opening any.
     ///
-    /// This is the startup warm: a peer never pays for a first-use open, and no write can race
-    /// its tenant's activation.
-    pub async fn open_all(&self) -> SpokeResult<Vec<String>> {
+    /// A caller that must isolate one tenant's open failure — the sweeper — lists first and opens
+    /// each itself, so one unopenable tenant does not hide the rest.
+    pub fn tenant_names(&self) -> SpokeResult<Vec<String>> {
         let entries = match std::fs::read_dir(&self.tenants) {
             Ok(entries) => entries,
             Err(error) => return unopenable(&self.tenants, &error.to_string()),
@@ -298,6 +298,19 @@ impl TenantAuthorities {
             names.push(name);
         }
         names.sort();
+        SpokeResult::Ok(names)
+    }
+
+    /// Open every tenant directory under the root and return their names in path order.
+    ///
+    /// This is the startup warm: a peer never pays for a first-use open, and no write can race
+    /// its tenant's activation. It fails on the first unopenable tenant; a caller that wants the
+    /// rest despite one failure uses [`tenant_names`](Self::tenant_names) and opens each itself.
+    pub async fn open_all(&self) -> SpokeResult<Vec<String>> {
+        let names = match self.tenant_names() {
+            SpokeResult::Ok(names) => names,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
         for name in &names {
             if let SpokeResult::Reject(reject) = self.for_tenant(name).await {
                 return SpokeResult::Reject(reject);

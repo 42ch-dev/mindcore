@@ -22,8 +22,10 @@ use std::time::Duration;
 
 use chrono::{SecondsFormat, Utc};
 use mindcore_knowledge::store::{operation_id, AttemptState, GitDocumentStore};
-use mindcore_spi::knowledge::{AttemptCredential, DocumentStore};
-use mindcore_sqlite::entry::{expired_intents, read_intent, IntentState, WriteIntent};
+use mindcore_spi::knowledge::{AttemptCredential, DocumentRef, DocumentStore};
+use mindcore_sqlite::entry::{
+    expired_intents_after, publish_claim, read_intent, ClaimTarget, IntentState, WriteIntent,
+};
 use mindcore_sqlite::TenantAuthorities;
 use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
 use sqlx::SqlitePool;
@@ -102,7 +104,8 @@ impl Sweeper {
     }
 
     async fn pass(&self) -> Result<SweepReport, SpokeReject> {
-        let tenants = match self.tenants.open_all().await {
+        // List without opening: one tenant that cannot open must not hide the rest (§5.4).
+        let tenants = match self.tenants.tenant_names() {
             SpokeResult::Ok(tenants) => tenants,
             SpokeResult::Reject(reject) => return Err(reject),
         };
@@ -138,49 +141,89 @@ impl Sweeper {
             .extend(settled.into_iter().map(|operation| operation.key()));
 
         let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
-        let limit = i64::try_from(self.pass_budget).unwrap_or(i64::MAX);
-        let rows = match expired_intents(&db.pool, &now, limit).await {
-            SpokeResult::Ok(rows) => rows,
-            SpokeResult::Reject(reject) => return Err(reject),
-        };
-        for (principal_id, request_id, _) in rows {
-            let observed = match read_intent(&db.pool, &principal_id, &request_id).await {
-                SpokeResult::Ok(Some(observed)) => observed,
-                SpokeResult::Ok(None) => continue,
+        // The budget pays for release attempts, not for reads: a row skipped as busy is retried on
+        // the next pass and does not starve the rows behind it (§5.4). The keyset cursor is the
+        // total order the selection already uses.
+        let mut cursor: Option<(String, String, String)> = None;
+        let mut handled = 0usize;
+        while handled < self.pass_budget {
+            let remaining = i64::try_from(self.pass_budget - handled).unwrap_or(i64::MAX);
+            let rows = match expired_intents_after(
+                &db.pool,
+                &now,
+                cursor.as_ref().map(|(lease, principal, request)| {
+                    (lease.as_str(), principal.as_str(), request.as_str())
+                }),
+                remaining,
+            )
+            .await
+            {
+                SpokeResult::Ok(rows) => rows,
                 SpokeResult::Reject(reject) => return Err(reject),
             };
-            // Selection and read are two statements; a retry may have advanced the row in between.
-            // The advanced row's lease is in the future, so its new attempt is not this pass's to
-            // revoke.
-            if observed.state != IntentState::Staging || observed.lease_expires_at > now {
-                continue;
+            if rows.is_empty() {
+                break;
             }
-            // The decided-batch skip is a ref read, not the store's refusal text: a decision this
-            // request owns is settled by a later pass and is never released (§5.2 step 3).
-            let operation = match operation_id(&principal_id, &request_id) {
-                Ok(operation) => operation,
-                Err(error) => {
-                    return Err(internal(format!(
-                        "the write operation id of {request_id} could not be formed: {error}"
-                    )))
-                }
-            };
-            match store.has_batch(&operation) {
-                Ok(true) => {
-                    report.skipped.push(request_id);
+            for (principal_id, request_id, _, lease_expires_at) in rows {
+                cursor = Some((lease_expires_at, principal_id.clone(), request_id.clone()));
+                let observed = match read_intent(&db.pool, &principal_id, &request_id).await {
+                    SpokeResult::Ok(Some(observed)) => observed,
+                    SpokeResult::Ok(None) => continue,
+                    SpokeResult::Reject(reject) => return Err(reject),
+                };
+                // Selection and read are two statements; a retry may have advanced the row in
+                // between. The advanced row's lease is in the future, so its new attempt is not
+                // this pass's to revoke.
+                if observed.state != IntentState::Staging || observed.lease_expires_at > now {
                     continue;
                 }
-                Ok(false) => {}
-                Err(error) => {
-                    return Err(internal(format!(
-                        "the decision of {request_id} could not be read: {error}"
-                    )))
+                // The decided-batch skip is a ref read, not the store's refusal text: a decision
+                // this request owns is settled by a later pass and is never released (§5.2 step 3).
+                let operation = match operation_id(&principal_id, &request_id) {
+                    Ok(operation) => operation,
+                    Err(error) => {
+                        return Err(internal(format!(
+                            "the write operation id of {request_id} could not be formed: {error}"
+                        )))
+                    }
+                };
+                match store.has_batch(&operation) {
+                    Ok(true) => {
+                        report.skipped.push(request_id);
+                        continue;
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        return Err(internal(format!(
+                            "the decision of {request_id} could not be read: {error}"
+                        )))
+                    }
                 }
-            }
-            match release(&db.pool, &store, &observed).await {
-                SpokeResult::Ok(Release::Released) => report.released.push(request_id),
-                SpokeResult::Ok(Release::NotReleased) => {}
-                SpokeResult::Reject(reject) => return Err(reject),
+                #[cfg(test)]
+                gate::park(&format!("sweep:{principal_id}:{request_id}"));
+                match release(&db.pool, &store, &observed).await {
+                    SpokeResult::Ok(Release::Released) => {
+                        report.released.push(request_id);
+                        handled += 1;
+                    }
+                    SpokeResult::Ok(Release::NotReleased) => handled += 1,
+                    SpokeResult::Reject(reject) => {
+                        // A decision can land between the read above and `discard`; the retried
+                        // ref read decides, so a late decision is a skip, not a tenant failure.
+                        match store.has_batch(&operation) {
+                            Ok(true) => {
+                                report.skipped.push(request_id);
+                                continue;
+                            }
+                            Ok(false) => return Err(reject),
+                            Err(error) => {
+                                return Err(internal(format!(
+                                    "the decision of {request_id} could not be re-read: {error}"
+                                )))
+                            }
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -235,6 +278,9 @@ pub async fn release(
             )));
         }
     }
+    if let SpokeResult::Reject(reject) = repair_published(pool, store, observed).await {
+        return SpokeResult::Reject(reject);
+    }
     match intent::release(pool, observed).await {
         SpokeResult::Ok(true) => SpokeResult::Ok(Release::Released),
         SpokeResult::Ok(false) => SpokeResult::Ok(Release::NotReleased),
@@ -242,11 +288,158 @@ pub async fn release(
     }
 }
 
+/// R3's head check: repair this request's reservations whose target already has a head.
+///
+/// A crash between a published compare-and-swap and its I2 repair leaves the claim `reserved`
+/// while the head exists. I3 deletes reservations, so the claim must be repaired to `published`
+/// first — never deleted (§5.3). The proof is this request's durable evidence: the settled record
+/// of its operation, or the head commit's attribution naming this request and principal. A head
+/// without either is a state this request cannot explain, so the release is refused rather than
+/// silently deleting a live document's reservation.
+async fn repair_published(
+    pool: &SqlitePool,
+    store: &GitDocumentStore,
+    observed: &WriteIntent,
+) -> SpokeResult<()> {
+    let operation = match operation_id(&observed.principal_id, &observed.request_id) {
+        Ok(operation) => operation,
+        Err(error) => {
+            return SpokeResult::Reject(internal(format!(
+                "the write operation id of {} could not be formed: {error}",
+                observed.request_id
+            )))
+        }
+    };
+    let record = match store.settled_outcome(&operation) {
+        Ok(record) => record,
+        Err(error) => {
+            return SpokeResult::Reject(internal(format!(
+                "the settled record of {} could not be read: {error}",
+                observed.request_id
+            )))
+        }
+    };
+    for target in &observed.targets {
+        let document = DocumentRef {
+            collection: target.collection.clone(),
+            entry_id: target.entry_id.clone(),
+        };
+        let head = match store.head(&document).await {
+            Ok(head) => head,
+            Err(error) => {
+                return SpokeResult::Reject(internal(format!(
+                    "the head of {}/{} could not be read: {error}",
+                    target.collection, target.entry_id
+                )))
+            }
+        };
+        if head.is_none() {
+            continue;
+        }
+        let settled = record.as_ref().is_some_and(|record| {
+            record.outcomes.iter().any(|outcome| {
+                outcome.collection == target.collection
+                    && outcome.entry_id == target.entry_id
+                    && outcome.published
+            })
+        });
+        let proven = settled
+            || match store.head_attribution(&document) {
+                Ok(Some(head)) => head.attribution.is_some_and(|attribution| {
+                    attribution.request_id == observed.request_id
+                        && attribution.principal == observed.principal_id
+                }),
+                Ok(None) => false,
+                Err(error) => {
+                    return SpokeResult::Reject(internal(format!(
+                        "the attribution of {}/{} could not be read: {error}",
+                        target.collection, target.entry_id
+                    )))
+                }
+            };
+        if !proven {
+            return SpokeResult::Reject(internal(format!(
+                "the target {}/{} has a head but no durable evidence names request {}",
+                target.collection, target.entry_id, observed.request_id
+            )));
+        }
+        let claim = ClaimTarget {
+            collection: &target.collection,
+            entry_id: &target.entry_id,
+        };
+        match publish_claim(pool, &observed.principal_id, &observed.request_id, &claim).await {
+            SpokeResult::Ok(()) => {}
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        }
+    }
+    SpokeResult::Ok(())
+}
+
 fn internal(message: impl Into<String>) -> SpokeReject {
     SpokeReject {
         code: SpokeRejectCode::InternalError,
         message: message.into(),
         details: None,
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod gate {
+    use std::collections::BTreeSet;
+    use std::sync::{Condvar, LazyLock, Mutex};
+
+    #[derive(Default)]
+    struct State {
+        armed: BTreeSet<String>,
+        parked: BTreeSet<String>,
+        released: BTreeSet<String>,
+    }
+
+    static STATE: LazyLock<(Mutex<State>, Condvar)> =
+        LazyLock::new(|| (Mutex::new(State::default()), Condvar::new()));
+
+    fn state() -> &'static (Mutex<State>, Condvar) {
+        &STATE
+    }
+
+    /// Arm one park point; a pass reaching it without an arm runs through.
+    pub(crate) fn arm(key: &str) {
+        let (lock, _) = state();
+        lock.lock()
+            .expect("sweep gate")
+            .armed
+            .insert(key.to_string());
+    }
+
+    /// Park the calling thread at an armed key until it is released.
+    pub(crate) fn park(key: &str) {
+        let (lock, wake) = state();
+        let mut state = lock.lock().expect("sweep gate");
+        if !state.armed.contains(key) {
+            return;
+        }
+        state.parked.insert(key.to_string());
+        wake.notify_all();
+        while !state.released.contains(key) {
+            state = wake.wait(state).expect("sweep gate");
+        }
+    }
+
+    /// Block until a thread is parked at this key.
+    pub(crate) fn wait_until_parked(key: &str) {
+        let (lock, wake) = state();
+        let mut state = lock.lock().expect("sweep gate");
+        while !state.parked.contains(key) {
+            state = wake.wait(state).expect("sweep gate");
+        }
+    }
+
+    /// Let a parked thread continue.
+    pub(crate) fn release(key: &str) {
+        let (lock, wake) = state();
+        let mut state = lock.lock().expect("sweep gate");
+        state.released.insert(key.to_string());
+        wake.notify_all();
     }
 }
 
@@ -261,7 +454,7 @@ mod tests {
         KnowledgeError, PublishOutcome, StageRequest, StagedCandidate, UnpublishedReason,
     };
     use mindcore_sqlite::entry::{
-        read_claim, AdmittedTarget, NewIntent, TargetOperation, WriteIntent,
+        read_claim, AdmittedTarget, ClaimState, NewIntent, TargetOperation, WriteIntent,
     };
     use mindcore_sqlite::TenantDb;
     use tempfile::TempDir;
@@ -814,6 +1007,203 @@ mod tests {
             )
             .is_some(),
             "the newer attempt keeps its reservation"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_published_targets_reservation_is_repaired_not_deleted() {
+        let world = world(&["acme"]).await;
+        let tenant = &world.tenants["acme"];
+        let entries = ["alpha", "beta"];
+        admit(&tenant.db, PRINCIPAL, "req-crash", &entries, EXPIRED).await;
+        let attempt = begin_attempt(
+            &tenant.db,
+            &tenant.store,
+            PRINCIPAL,
+            "req-crash",
+            &entries,
+            EXPIRED,
+        )
+        .await;
+        let alpha = stage(&tenant.store, &attempt, PRINCIPAL, "req-crash", "alpha").await;
+        let beta = stage(&tenant.store, &attempt, PRINCIPAL, "req-crash", "beta").await;
+        let operation = operation(PRINCIPAL, "req-crash");
+
+        // The crash shape: both heads moved, no settled record, both claims still reserved.
+        let outcome = tenant
+            .store
+            .publish_batch_typed(&operation, &attempt, &[alpha, beta], None, false)
+            .await
+            .expect("the decision");
+        assert!(outcome.is_committed());
+        assert!(tenant
+            .store
+            .settled_outcome(&operation)
+            .expect("settled")
+            .is_none());
+        for entry_id in entries {
+            assert_eq!(
+                expect_ok(
+                    read_claim(&tenant.db.pool, COLLECTION, entry_id).await,
+                    "the claim"
+                )
+                .expect("the claim")
+                .state,
+                ClaimState::Reserved
+            );
+        }
+
+        let report = sweep(&sweeper(&world, 64)).await;
+        assert_eq!(report.settled, vec![operation.key()]);
+        assert_eq!(report.released, vec!["req-crash".to_string()]);
+        for entry_id in entries {
+            let claim = expect_ok(
+                read_claim(&tenant.db.pool, COLLECTION, entry_id).await,
+                "the claim survives the release",
+            )
+            .expect("the claim survives the release");
+            assert_eq!(claim.state, ClaimState::Published, "{entry_id}");
+            assert!(claim.principal_id.is_none() && claim.request_id.is_none());
+        }
+        assert!(matches!(
+            expect_ok(
+                receipt(&tenant.db.pool, &tenant.store, PRINCIPAL, "req-crash").await,
+                "the receipt"
+            ),
+            Receipt::Committed(_)
+        ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn one_unopenable_tenant_does_not_abort_the_pass() {
+        let world = world(&["zulu"]).await;
+        // A tenant that sorts first and cannot open: its authority file is not a database.
+        let broken = world._temp.path().join("root/tenants/aaa");
+        std::fs::create_dir_all(&broken).expect("the broken tenant directory");
+        std::fs::write(broken.join("authority.sqlite3"), b"not a database").expect("garbage");
+        admit(
+            &world.tenants["zulu"].db,
+            PRINCIPAL,
+            "req-z",
+            &["alpha"],
+            EXPIRED,
+        )
+        .await;
+
+        let report = sweep(&sweeper(&world, 64)).await;
+        assert_eq!(report.failures, 1, "the broken tenant is one failure");
+        assert_eq!(
+            report.released,
+            vec!["req-z".to_string()],
+            "the pass continues with the tenant after the broken one"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn busy_skips_do_not_consume_the_budget() {
+        let world = world(&["acme"]).await;
+        let tenant = &world.tenants["acme"];
+        let mut guards = Vec::new();
+        for (entry_id, request_id) in [
+            ("busy-a", "req-a"),
+            ("busy-b", "req-b"),
+            ("busy-c", "req-c"),
+        ] {
+            admit(&tenant.db, PRINCIPAL, request_id, &[entry_id], EXPIRED).await;
+            let attempt = begin_attempt(
+                &tenant.db,
+                &tenant.store,
+                PRINCIPAL,
+                request_id,
+                &[entry_id],
+                EXPIRED,
+            )
+            .await;
+            let candidate = stage(&tenant.store, &attempt, PRINCIPAL, request_id, entry_id).await;
+            let operation = operation(PRINCIPAL, request_id);
+            let guard = lock_head(tenant, entry_id);
+            let outcome = tenant
+                .store
+                .publish_batch_typed(&operation, &attempt, &[candidate], None, false)
+                .await
+                .expect("the decision");
+            assert!(matches!(
+                outcome.outcomes.as_slice(),
+                [PublishOutcome::Unpublished {
+                    reason: UnpublishedReason::RefBusy,
+                    ..
+                }]
+            ));
+            guards.push(guard);
+        }
+        admit(&tenant.db, PRINCIPAL, "req-d", &["free"], EXPIRED).await;
+
+        let report = sweep(&sweeper(&world, 2)).await;
+        assert_eq!(
+            report.skipped,
+            vec![
+                "req-a".to_string(),
+                "req-b".to_string(),
+                "req-c".to_string()
+            ],
+            "three busy records exceed the budget without consuming it"
+        );
+        assert_eq!(
+            report.released,
+            vec!["req-d".to_string()],
+            "the row behind the busy ones is handled in the same pass"
+        );
+        assert_eq!(report.failures, 0);
+        assert_eq!(guards.len(), 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_decision_landing_after_the_read_is_skipped() {
+        let world = world(&["acme"]).await;
+        let tenant = &world.tenants["acme"];
+        let entries = ["alpha", "beta"];
+        admit(&tenant.db, PRINCIPAL, "req-late", &entries, EXPIRED).await;
+        let attempt = begin_attempt(
+            &tenant.db,
+            &tenant.store,
+            PRINCIPAL,
+            "req-late",
+            &entries,
+            EXPIRED,
+        )
+        .await;
+        let alpha = stage(&tenant.store, &attempt, PRINCIPAL, "req-late", "alpha").await;
+        let beta = stage(&tenant.store, &attempt, PRINCIPAL, "req-late", "beta").await;
+        let operation = operation(PRINCIPAL, "req-late");
+
+        // Park the pass after its batch read, decide the batch, then let it continue into release.
+        let key = format!("sweep:{PRINCIPAL}:req-late");
+        gate::arm(&key);
+        let sweeper = sweeper(&world, 64);
+        let running = tokio::task::spawn_blocking(move || match sweeper.run_once() {
+            Ok(report) => report,
+            Err(reject) => panic!("the sweep: {reject:?}"),
+        });
+        gate::wait_until_parked(&key);
+        tenant
+            .store
+            .publish_batch_typed(&operation, &attempt, &[alpha, beta], None, false)
+            .await
+            .expect("the late decision");
+        gate::release(&key);
+
+        let report = running.await.expect("the sweep task");
+        assert_eq!(report.skipped, vec!["req-late".to_string()]);
+        assert!(report.released.is_empty());
+        assert_eq!(report.failures, 0, "a late decision is not a failure");
+        assert_eq!(
+            read_row(&tenant.db, PRINCIPAL, "req-late").await.state,
+            IntentState::Staging
+        );
+        assert_eq!(
+            tenant.store.attempt_state(&attempt.0).expect("marker"),
+            Some(AttemptState::Live),
+            "release never revoked the attempt it could not release"
         );
     }
 }

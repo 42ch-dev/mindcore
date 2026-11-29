@@ -536,15 +536,57 @@ pub async fn expired_intents(
     now: &str,
     limit: i64,
 ) -> SpokeResult<Vec<(String, String, Option<String>)>> {
-    let rows = sqlx::query(
-        "SELECT principal_id, request_id, attempt FROM write_intents \
-         WHERE state = 'staging' AND lease_expires_at <= ? \
-         ORDER BY lease_expires_at, principal_id, request_id LIMIT ?",
-    )
-    .bind(now)
-    .bind(limit)
-    .fetch_all(pool)
-    .await;
+    match expired_intents_after(pool, now, None, limit).await {
+        SpokeResult::Ok(rows) => SpokeResult::Ok(
+            rows.into_iter()
+                .map(|(principal_id, request_id, attempt, _)| (principal_id, request_id, attempt))
+                .collect(),
+        ),
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
+}
+
+/// Expired `staging` intents after `after` in the total `(lease, principal, request)` order.
+///
+/// The tuple carries `lease_expires_at` back so the caller can use the row it just read as the
+/// next keyset cursor. A busy row a sweep skips does not consume its budget, and this is how the
+/// pass reaches the rows behind it without an offset that a concurrent release could shift.
+pub async fn expired_intents_after(
+    pool: &SqlitePool,
+    now: &str,
+    after: Option<(&str, &str, &str)>,
+    limit: i64,
+) -> SpokeResult<Vec<(String, String, Option<String>, String)>> {
+    let rows =
+        match after {
+            Some((lease, principal_id, request_id)) => sqlx::query(
+                "SELECT principal_id, request_id, attempt, lease_expires_at FROM write_intents \
+             WHERE state = 'staging' AND lease_expires_at <= ? \
+               AND (lease_expires_at > ? \
+                    OR (lease_expires_at = ? AND principal_id > ?) \
+                    OR (lease_expires_at = ? AND principal_id = ? AND request_id > ?)) \
+             ORDER BY lease_expires_at, principal_id, request_id LIMIT ?",
+            )
+            .bind(now)
+            .bind(lease)
+            .bind(lease)
+            .bind(principal_id)
+            .bind(lease)
+            .bind(principal_id)
+            .bind(request_id)
+            .bind(limit)
+            .fetch_all(pool)
+            .await,
+            None => sqlx::query(
+                "SELECT principal_id, request_id, attempt, lease_expires_at FROM write_intents \
+             WHERE state = 'staging' AND lease_expires_at <= ? \
+             ORDER BY lease_expires_at, principal_id, request_id LIMIT ?",
+            )
+            .bind(now)
+            .bind(limit)
+            .fetch_all(pool)
+            .await,
+        };
     match rows {
         Ok(rows) => SpokeResult::Ok(
             rows.iter()
@@ -553,6 +595,7 @@ pub async fn expired_intents(
                         row.get::<String, _>(0),
                         row.get::<String, _>(1),
                         row.get::<Option<String>, _>(2),
+                        row.get::<String, _>(3),
                     )
                 })
                 .collect(),
