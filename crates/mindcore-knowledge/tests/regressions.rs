@@ -9,6 +9,10 @@ use mindcore_spi::knowledge::{Compilation, Compiler};
 
 const PRE: &str = "---\ncanonical_path: a/b\nsummary: s\n---\n\n# Title\n\n";
 
+/// The same metadata block and lead blank line, with no H1 yet, for tests that
+/// place their own pre-H1 content.
+const META: &str = "---\ncanonical_path: a/b\nsummary: s\n---\n\n";
+
 fn compile(document: &str) -> Compilation {
     CanonicalCompiler
         .compile(document.as_bytes())
@@ -510,6 +514,64 @@ fn an_ordered_list_continuation_keeps_its_fenced_blank_lines() {
         fingerprint(&top_level, "c"),
         "14386293511bf65f84d3a3d93f092e51",
         "which is the run-collapsed value"
+    );
+}
+
+/// D22 / QC2-001: the invisible-definition scan is fence-aware. A `[label]: dest`
+/// line inside a fence is content, so it is not a definition and earns no extra
+/// diagnostic. Without the fence map this line would be reported twice: once as
+/// fence content and once as a definition.
+#[test]
+fn a_definition_shaped_line_inside_a_pre_h1_fence_is_content() {
+    let document = format!("{META}```\n[ref]: http://example.com\n```\n\n# Title\n");
+    let compilation = compile(&document);
+    // The fence is itself a block before the H1, so it is reported once as that
+    // block. What must not happen is a *second* report for the `[ref]: …` line
+    // inside it: a fenced lookalike is fence content, never a definition.
+    let reported: Vec<(&str, Range<usize>)> = reported(&compilation);
+    assert_eq!(reported.len(), 1, "{reported:?}");
+    assert_eq!(reported[0].0, "content_before_h1");
+    let fence_at = document.find("```").expect("fence present");
+    assert_eq!(
+        reported[0].1,
+        // The parser's block range ends at the closing fence's last byte, before
+        // its terminator.
+        fence_at..fence_at + "```\n[ref]: http://example.com\n```".len(),
+        "one report, and it is the fence block rather than the definition line"
+    );
+    assert!(compilation.metadata.is_some());
+}
+
+/// D22 / QC2-001: the scan requires a destination per the pinned parser's own rule,
+/// so `[label]:` with nothing after it is a paragraph, not a definition, and the
+/// document is refused for that paragraph rather than for an invisible definition.
+#[test]
+fn a_definition_without_a_destination_is_not_a_definition() {
+    let document = format!("{META}[ref]:\n\n# Title\n");
+    let compilation = compile(&document);
+    let reported: Vec<(&str, Range<usize>)> = reported(&compilation);
+    assert_eq!(
+        reported,
+        [("content_before_h1", 40..47)],
+        "the paragraph is the content before the H1, not the line as a definition"
+    );
+}
+
+/// D22 / QC2-001: a real definition before the H1 is reported at exactly its own
+/// byte range, `[` through the destination.
+#[test]
+fn a_real_definition_before_the_h1_reports_its_exact_range() {
+    let document = format!("{META}[ref]: http://example.com\n\n# Title\n");
+    let compilation = compile(&document);
+    let expected = "[ref]: http://example.com";
+    assert_eq!(
+        reported(&compilation),
+        [("content_before_h1", 40..40 + expected.len())],
+        "the range starts at `[` and ends after the destination"
+    );
+    assert_eq!(
+        &document.as_bytes()[40..40 + expected.len()],
+        expected.as_bytes()
     );
 }
 

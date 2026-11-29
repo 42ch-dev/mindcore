@@ -136,7 +136,7 @@ fn classify(
         // A link-reference definition emits no event, so it cannot appear in `top`.
         // It is the one construct the parser consumes invisibly, and it still counts
         // as content before the H1.
-        for definition in link_reference_definitions(text, &lines, h1_start) {
+        for definition in link_reference_definitions(text, &lines, &fences, h1_start) {
             violations.push(violation(grammar::CONTENT_BEFORE_H1, definition));
         }
     }
@@ -345,41 +345,141 @@ fn check_trailing_whitespace(
     }
 }
 
-/// The byte ranges of link-reference definitions in `text` before `limit`.
+/// The byte ranges of link-reference definitions before `limit`.
 ///
-/// A definition is `[label]: destination [title]` at up to three spaces of indent,
-/// and the parser consumes it without emitting an event — so it never shows up as
-/// a block, yet the grammar counts it as content before the H1. The scan reuses the
-/// document's line index and reads the raw bytes, so it needs no second parse; the
-/// label must be non-empty and hold no unescaped `]`, which is the parser's rule for
-/// a definition rather than an inline link.
-fn link_reference_definitions(text: &str, lines: &LineIndex, limit: usize) -> Vec<Range<usize>> {
+/// A definition is a block-level construct the parser consumes **without emitting an
+/// event**, so it never appears in the parsed block list, yet the grammar counts it as
+/// content before the H1. This reproduces the pinned parser's own recognition
+/// (`parse_refdef_total` → `scan_refdef`) rather than approximating it:
+///
+/// - the line must start, at up to three spaces of indent, with `[label]:`;
+/// - the label is non-empty, holds no unescaped `]` (or `[`), and is at most 1000
+///   codepoints — an escaped `\x` is skipped as a unit, not terminated;
+/// - a destination is **required** (`scan_link_dest`): either pointy
+///   `<…>` with no newline or `<` inside, or a bare run with balanced parentheses;
+/// - the label-to-destination gap may hold spaces, tabs and at most one newline.
+///
+/// Fenced lines are skipped, because a `[label]: dest` inside a fence is content and
+/// never a definition. Fence membership comes from the document's own map, so there is
+/// no second parse and no parallel fence scanner.
+fn link_reference_definitions(
+    text: &str,
+    lines: &LineIndex,
+    fences: &digest::FenceMap,
+    limit: usize,
+) -> Vec<Range<usize>> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
     for line in lines.lines.iter() {
         if line.start >= limit {
             break;
         }
-        let content = &bytes[line.clone()];
-        let indent = content.iter().take_while(|byte| **byte == b' ').count();
-        if indent > 3 || content.get(indent) != Some(&b'[') {
+        if fences.is_fenced(line.start) {
             continue;
         }
-        let Some(close) = content[indent + 1..].iter().position(|byte| *byte == b']') else {
-            continue;
-        };
-        let label = &content[indent + 1..indent + 1 + close];
-        // A definition's label is non-empty, holds no unescaped `]` (already
-        // excluded by the first `]`) and is followed by `:`.
-        if label.is_empty() || content.get(indent + 1 + close + 1) != Some(&b':') {
-            continue;
+        if let Some(definition) = reference_definition_at(bytes, line.start, line.end) {
+            out.push(definition);
         }
-        out.push(line.clone());
     }
     out
 }
 
-/// An ATX heading line: one to six `#` bytes after at most three spaces, then a
+/// One definition starting at `start` (a line start) and ending at `line_end`, or
+/// `None` when the line is not one. The range is the parser's own: from `[` through
+/// the destination, title excluded when the parser would also accept a titleless form.
+fn reference_definition_at(bytes: &[u8], start: usize, line_end: usize) -> Option<Range<usize>> {
+    let indent = bytes[start..line_end]
+        .iter()
+        .take_while(|byte| **byte == b' ')
+        .count();
+    if indent > 3 || bytes.get(start + indent) != Some(&b'[') {
+        return None;
+    }
+    let mut cursor = start + indent + 1;
+    // Label: at least one codepoint, no unescaped `]`, `[` or newline.
+    let mut codepoints = 0usize;
+    loop {
+        if codepoints >= 1000 {
+            return None;
+        }
+        match *bytes.get(cursor)? {
+            b'[' | b'\n' | b'\r' => return None,
+            b']' => break,
+            b'\\' if bytes.get(cursor + 1).is_some_and(u8::is_ascii_punctuation) => {
+                cursor += 2;
+                codepoints += 2;
+            }
+            _ => {
+                cursor += 1;
+                codepoints += 1;
+            }
+        }
+    }
+    if codepoints == 0 || bytes.get(cursor + 1) != Some(&b':') {
+        return None;
+    }
+    // Gap: spaces and tabs, and at most one newline.
+    let mut cursor = cursor + 2;
+    let mut newlines = 0usize;
+    loop {
+        while bytes
+            .get(cursor)
+            .is_some_and(|byte| *byte == b' ' || *byte == b'\t')
+        {
+            cursor += 1;
+        }
+        match bytes.get(cursor) {
+            Some(b'\n') => {
+                newlines += 1;
+                if newlines > 1 {
+                    return None;
+                }
+                cursor += 1;
+            }
+            Some(b'\r') => return None,
+            _ => break,
+        }
+    }
+    // Destination: required.
+    let (width, _) = link_destination(bytes, cursor)?;
+    Some(start + indent..cursor + width)
+}
+
+/// The destination run at `cursor` and its byte width, per `scan_link_dest`.
+fn link_destination(bytes: &[u8], cursor: usize) -> Option<(usize, ())> {
+    let mut index = cursor;
+    if bytes.get(index) == Some(&b'<') {
+        index += 1;
+        loop {
+            match *bytes.get(index)? {
+                b'\n' | b'\r' | b'<' => return None,
+                b'>' => return Some((index + 1 - cursor, ())),
+                b'\\' if bytes.get(index + 1).is_some_and(u8::is_ascii_punctuation) => index += 1,
+                _ => {}
+            }
+            index += 1;
+        }
+    }
+    let mut nest = 0usize;
+    while let Some(byte) = bytes.get(index) {
+        match *byte {
+            0x00..=0x20 => break,
+            b'(' => nest += 1,
+            b')' => {
+                if nest == 0 {
+                    break;
+                }
+                nest -= 1;
+            }
+            b'\\' if bytes.get(index + 1).is_some_and(u8::is_ascii_punctuation) => index += 1,
+            _ => {}
+        }
+        index += 1;
+    }
+    (index > cursor).then_some((index - cursor, ()))
+}
+
+/// An ATX heading line: one to six `#` bytes after at most three spaces, then a/// An ATX heading line: one to six `#` bytes after at most three spaces, then a
 /// space or the line's end. A setext heading's first line fails this test.
 fn is_atx(line: &[u8]) -> bool {
     let indent = line.iter().take_while(|byte| **byte == b' ').count();

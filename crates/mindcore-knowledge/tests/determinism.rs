@@ -4,7 +4,7 @@
 use std::fs;
 use std::path::Path;
 
-use mindcore_knowledge::{CanonicalCompiler, VERSION};
+use mindcore_knowledge::CanonicalCompiler;
 use mindcore_spi::knowledge::{Compilation, Compiler};
 
 fn fixture() -> String {
@@ -39,49 +39,13 @@ fn fingerprint_of(compilation: &Compilation, id: &str) -> String {
         .clone()
 }
 
-/// A byte-identical rendering of everything a consumer can observe.
-fn rendered(compilation: &Compilation) -> String {
-    let mut out = format!(
-        "version={}\ndigest={}\nmetadata={:?}\noutline={:?}\n",
-        CanonicalCompiler.version(),
-        compilation.digest,
-        compilation.metadata,
-        compilation.outline
-    );
-    for section in &compilation.sections {
-        out.push_str(&format!(
-            "section {}|{}|{}|{}|{:?}|{}|{}\n",
-            section.level,
-            section.id,
-            section.kind,
-            section.heading,
-            section.span,
-            section.span_digest,
-            section.fingerprint
-        ));
-    }
-    for violation in &compilation.violations {
-        out.push_str(&format!(
-            "violation {} {:?} {}\n",
-            violation.rule, violation.span, violation.message
-        ));
-    }
-    out
-}
-
-#[test]
-fn compilation_is_pinned_to_the_grammar_version() {
-    assert_eq!(VERSION, "canonical-knowledge/2");
-    assert_eq!(CanonicalCompiler.version(), VERSION);
-}
-
 #[test]
 fn compiling_twice_is_byte_identical() {
     let document = fixture();
-    let first = compile(document.as_bytes());
-    let second = compile(document.as_bytes());
-    assert_eq!(first, second);
-    assert_eq!(rendered(&first), rendered(&second));
+    // `Compilation` derives `PartialEq`, so this compares every field a consumer can
+    // read — spans, both span fields and digests included. A hand-built rendering used
+    // to omit `id_span`; the derived equality cannot.
+    assert_eq!(compile(document.as_bytes()), compile(document.as_bytes()));
 }
 
 #[test]

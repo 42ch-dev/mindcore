@@ -12,9 +12,17 @@ Out of scope: lineage and history rules (they need inputs one document cannot su
 see the sibling spec `lineage-validator.md`), storage and refs (`git-store-layout.md`), and the read
 projection. Both sibling specs live in the repository's iteration control checkout
 (`.mstar/iterations/018-knowledge-write-store/specs/architecture/`), not in this crate's
-`docs/` tree, until S3/S4 promote them to durable normative locations. A rendered human
-view is a projection over these bytes; no rule here exists to make raw bytes pleasant to
-read.
+`docs/` tree, until S3/S4 promote them to durable normative locations.
+
+The compiler version `canonical-knowledge/2` is valid only in combination with the pinned
+parser release (`pulldown-cmark =0.13.6`, exact). The pin is part of the version contract:
+a parser upgrade that changes any compiler output — a digest, a span, an acceptance
+decision — requires a compiler version bump, because the cache key `(blob, compiler
+version)` must identify one reproducible byte-to-output interpretation across every
+consumer.
+
+A rendered human view is a projection over these bytes; no rule here exists to make raw
+bytes pleasant to read.
 
 ## Current state
 
@@ -157,7 +165,7 @@ bytes of the BLAKE3 output, hex-encoded.
 |--------|-------|-----|
 | `Section.span_digest` | the section's span bytes, verbatim | prove a hydration returned the bytes the handle names |
 | `Section.fingerprint` | `normalise(span bytes after the heading line, document fence map)` — the body bytes plus the full-document fence map projected onto them; a fingerprint is a function of the **document** bytes, since container context outside the span decides where a fence inside it ends | decide drift, so a heading edit, a level change, a position change, a child edit or a blank-line-only change never drifts a section as long as the edit preserves the projected fence classification of the body's lines (see Invariants) |
-| `Compilation.digest` | `normalise(whole document bytes)` | the document's stable identity across blank-line-only changes |
+| `Compilation.digest` | `normalise(whole document bytes)` | the document's stable identity across changes that only lengthen or shorten existing blank-line runs (the presence of a blank line is significant — see step 3) |
 
 `normalise(bytes, fence_map)` is a pure function of the bytes plus the document's fence
 map. The fence map is authoritative and comes from exactly one place: **the single
@@ -172,8 +180,10 @@ not exist outside the full document.
    per the fence rule above is exactly the parser's, by construction.
 3. Outside a fence, a blank line is emitted only when the previously emitted line is not
    blank, and a run of blank lines that reaches the end of the input is dropped entirely. The
-   equivalence is therefore "the number of blank lines outside a fence never matters,
-   wherever the run sits".
+   equivalence is therefore precise: **the length of a blank-line run never matters, but its
+   presence does** — changing a run of 1..n lines to a different length changes nothing, while
+   inserting a blank line where there were zero (or removing the only blank line of a run)
+   changes the digest input.
 4. Reassemble the emitted lines with `\n` between them, append one `\n` when the input ended
    with one, and yield the empty string when no line is emitted.
 

@@ -44,7 +44,7 @@ pub mod compiler;
 mod digest;
 pub mod grammar;
 pub mod lineage;
-pub mod metadata;
+mod metadata;
 pub mod validator;
 
 pub use compiler::{CanonicalCompiler, VERSION};

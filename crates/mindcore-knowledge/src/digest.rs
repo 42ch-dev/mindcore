@@ -76,6 +76,14 @@ impl FenceMap {
         Self { lines, fenced }
     }
 
+    /// Whether the line holding `offset` is inside a fenced block.
+    pub(crate) fn is_fenced(&self, offset: usize) -> bool {
+        self.fenced
+            .get(self.line_at(offset))
+            .copied()
+            .unwrap_or(false)
+    }
+
     /// The index of the line holding `offset`, or the last line when `offset`
     /// falls past the end.
     fn line_at(&self, offset: usize) -> usize {
