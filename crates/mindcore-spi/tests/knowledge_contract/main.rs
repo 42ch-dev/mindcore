@@ -277,7 +277,9 @@ fn digest(text: &str) -> String {
 }
 
 /// The suite's deterministic `Compiler`: ATX heading lines split the sections,
-/// spans are half-open byte ranges, and nothing is ever a violation.
+/// spans are half-open byte ranges, `span_digest` hashes the span bytes,
+/// `fingerprint` hashes the body after the heading line, and nothing is ever a
+/// violation.
 #[derive(Default)]
 struct LineCompiler;
 
@@ -294,15 +296,22 @@ impl Compiler for LineCompiler {
             .enumerate()
             .map(|(index, (start, heading))| {
                 let end = found.get(index + 1).map_or(text.len(), |(next, _)| *next);
+                let line = &text[*start..end];
+                let level = line.len() - line.trim_start_matches('#').len();
+                let body = line.find('\n').map_or(end, |newline| start + newline + 1);
                 Section {
                     id: heading.clone(),
                     heading: heading.clone(),
+                    level: u8::try_from(level).unwrap_or(6),
+                    kind: "section".to_owned(),
                     span: *start..end,
-                    digest: digest(&text[*start..end]),
+                    span_digest: digest(&text[*start..end]),
+                    fingerprint: digest(&text[body..end]),
                 }
             })
             .collect();
         Ok(Compilation {
+            metadata: None,
             sections,
             outline: found.into_iter().map(|(_, heading)| heading).collect(),
             digest: digest(&text),
@@ -467,7 +476,9 @@ async fn a_provider_without_atomic_publication_is_refused_before_any_write() {
     writable::writable_publication_group(&store).await;
 }
 
-/// The suite's fixture compiler itself: half-open spans over ATX headings.
+/// The suite's fixture compiler itself: half-open spans over ATX headings, the
+/// heading's level, and a span digest that covers the whole span while the
+/// fingerprint covers only the body after the heading line.
 #[test]
 fn line_compiler_splits_atx_headings_into_half_open_spans() {
     let compilation = LineCompiler.compile(V2).expect("compile");
@@ -476,13 +487,19 @@ fn line_compiler_splits_atx_headings_into_half_open_spans() {
         compilation
             .sections
             .iter()
-            .map(|section| (section.id.as_str(), section.span.clone()))
+            .map(|section| (section.id.as_str(), section.level, section.span.clone()))
             .collect::<Vec<_>>(),
         vec![
-            ("Alpha", 0..V2_BETA_OFFSET),
-            ("Beta", V2_BETA_OFFSET..V2.len())
+            ("Alpha", 1, 0..V2_BETA_OFFSET),
+            ("Beta", 2, V2_BETA_OFFSET..V2.len())
         ]
     );
+    let (alpha, beta) = (&compilation.sections[0], &compilation.sections[1]);
+    assert_eq!(alpha.span_digest, digest("# Alpha\n\none\n\n"));
+    assert_eq!(alpha.fingerprint, digest("\none\n\n"));
+    assert_eq!(beta.span_digest, digest("## Beta\n\ntwo\n"));
+    assert_eq!(beta.fingerprint, digest("\ntwo\n"));
+    assert_ne!(alpha.span_digest, alpha.fingerprint);
     assert_eq!(
         compilation.outline,
         vec!["Alpha".to_owned(), "Beta".to_owned()]

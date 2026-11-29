@@ -222,14 +222,36 @@ pub struct DocumentDiff {
 pub struct Section {
     pub id: String,
     pub heading: String,
+    /// ATX heading level, 1 to 6.
+    pub level: u8,
+    /// The heading's `kind` attribute; the grammar fixes the token shape only.
+    pub kind: String,
     /// Byte range in the source document, half-open.
     pub span: std::ops::Range<usize>,
-    pub digest: String,
+    /// BLAKE3-128 of the span bytes, so a hydration can prove it returned
+    /// the bytes the handle names.
+    pub span_digest: String,
+    /// BLAKE3-128 of the normalised body after the heading line, so a heading
+    /// edit, a level change, a position change, a child edit or a
+    /// blank-line-only change never drifts a section.
+    pub fingerprint: String,
+}
+
+/// The metadata block a compiled document declares, in the key table's fixed
+/// field order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MetadataCard {
+    pub canonical_path: String,
+    pub summary: String,
+    pub kind: Option<String>,
+    pub tags: Vec<String>,
 }
 
 /// The deterministic compilation of one document version.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Compilation {
+    /// The card, or `None` when the block parsed but violated a key rule.
+    pub metadata: Option<MetadataCard>,
     pub sections: Vec<Section>,
     pub outline: Vec<String>,
     /// Whole-document digest, stable across blank-line-only changes outside fences.

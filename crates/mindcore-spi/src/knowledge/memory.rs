@@ -764,8 +764,10 @@ mod tests {
     use super::*;
     use crate::knowledge::{Compilation, LineageBinding, Section};
 
-    /// Test fixture, not a product compiler: ATX headings split the sections
-    /// and the whole-document digest is a stable hash of the bytes.
+    /// Test fixture, not a product compiler: ATX headings split the sections,
+    /// the span digest hashes the span bytes, the fingerprint hashes the body
+    /// after the heading line, and the whole-document digest is a stable hash
+    /// of the bytes.
     struct HeadingsCompiler;
 
     impl Compiler for HeadingsCompiler {
@@ -775,7 +777,7 @@ mod tests {
 
         fn compile(&self, bytes: &[u8]) -> Result<Compilation, KnowledgeError> {
             let text = String::from_utf8_lossy(bytes).into_owned();
-            let mut headings: Vec<(usize, String)> = Vec::new();
+            let mut headings: Vec<(usize, u8, usize, String)> = Vec::new();
             let mut offset = 0usize;
             for line in text.split_inclusive('\n') {
                 let trimmed = line.trim_start();
@@ -783,6 +785,8 @@ mod tests {
                 if hashes > 0 && trimmed[hashes..].starts_with(' ') {
                     headings.push((
                         offset + (line.len() - trimmed.len()),
+                        u8::try_from(hashes).unwrap_or(6),
+                        line.len(),
                         trimmed[hashes..].trim().to_owned(),
                     ));
                 }
@@ -791,23 +795,27 @@ mod tests {
             let sections = headings
                 .iter()
                 .enumerate()
-                .map(|(index, (start, heading))| {
+                .map(|(index, (start, level, line_len, heading))| {
                     let end = headings
                         .get(index + 1)
-                        .map_or(text.len(), |(next, _)| *next);
+                        .map_or(text.len(), |(next, ..)| *next);
                     Section {
                         id: heading.clone(),
                         heading: heading.clone(),
+                        level: *level,
+                        kind: "section".to_owned(),
                         span: *start..end,
-                        digest: digest(&text[*start..end]),
+                        span_digest: digest(&text[*start..end]),
+                        fingerprint: digest(&text[start + line_len..end]),
                     }
                 })
                 .collect();
             Ok(Compilation {
+                metadata: None,
                 sections,
                 outline: headings
                     .iter()
-                    .map(|(_, heading)| heading.clone())
+                    .map(|(_, _, _, heading)| heading.clone())
                     .collect(),
                 digest: digest(&text),
                 violations: Vec::new(),
