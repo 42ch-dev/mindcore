@@ -18,6 +18,9 @@ use pulldown_cmark::{Event, Options, Parser, Tag};
 
 const META: &str = "---\ncanonical_path: a/b\nsummary: s\n---\n\n";
 
+/// The header with **no** blank line after the closing delimiter, for the adjacent case.
+const HEADER: &str = "---\ncanonical_path: a/b\nsummary: s\n---\n";
+
 /// The dialect's options, duplicated here on purpose: the oracle must not share the
 /// compiler's option helper, or a change to it would move both sides of the comparison.
 fn oracle_options() -> Options {
@@ -225,6 +228,32 @@ fn matrix() -> Vec<String> {
     // The same lines inside a fence are content, never definitions.
     for defect in DEFECTS {
         cases.push(format!("{META}```\n{defect}```\n\n# Title\n"));
+    }
+    // A definition directly after the metadata closing delimiter, with no blank line: the
+    // closer ends a block, so the next line is a block start. (PR #76 finding 1.)
+    for defect in DEFECTS {
+        cases.push(format!("{HEADER}{defect}\n# Title\n"));
+    }
+    // Escaped-title and duplicate-label forms the reviewer named.
+    for body in [
+        "[a]: http://x \"ti\\\"tle\"\n",
+        "[a]: http://x 'ti\\'tle'\n",
+        "[a]: http://x (ti\\)tle)\n",
+        "[a]: http://a1\n[a]: http://a2\n",
+        "[a]: http://a1\n[b]: http://a2\n[a]: http://a3\n",
+        // Title continuation shapes. The closing quote sits after the interrupting line, so a
+        // title that ran past it would close there and make the definition invisible; a correct
+        // scan refuses at the interruption and leaves the lines visible. The H1 is appended
+        // **after** these bodies, so the bytes under test stay inside the oracle's pre-H1 region.
+        "[a]: http://x \"cap\n## H \"x\"\nmore\n",
+        "[a]: http://x \"cap\n---\nend\"\n",
+        "[a]: http://x \"cap\n\nmore \"q\"\n",
+        "[a]: http://x \"ti\\\"tle\"\n\nbody \"here\"\n",
+        // A closed title on the first line: no continuation branch is entered.
+        "[a]: http://x \"cap\"\n",
+    ] {
+        cases.push(format!("{META}{body}\n# Title\n"));
+        cases.push(format!("{HEADER}{body}\n# Title\n"));
     }
     cases
 }
