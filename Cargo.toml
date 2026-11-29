@@ -10,6 +10,8 @@ members = [
     "crates/mindcore-daemon",
     "crates/mindcore-binding",
 ]
+# `mindcore-knowledge` and `mindcore-binding` are members but not default-members: a plain
+# `cargo build` stays on the runtime crates that ship, and they build explicitly with `-p`.
 default-members = [
     "crates/mindcore-base",
     "crates/mindcore-spi",
