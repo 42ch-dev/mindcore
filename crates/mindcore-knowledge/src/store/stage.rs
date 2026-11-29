@@ -47,6 +47,65 @@ const MINT_ATTEMPTS: u32 = 8;
 /// ref create is what decides a name, so no two processes share this value.
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// A test-only ordering gate at one named point in a mutating operation.
+///
+/// A concurrency regression cannot be pinned by timing: the window between an
+/// operation's first liveness read and the fence is microseconds wide. The gate
+/// parks the operation at exactly that point until the test says otherwise, so the
+/// interleaving is a fact rather than a hope. It is compiled out of every non-test
+/// build.
+#[cfg(test)]
+pub(crate) mod gate {
+    use std::sync::mpsc::{Receiver, Sender};
+    use std::sync::Mutex;
+
+    /// The operation's end of the gate: it reports arrival and then waits.
+    struct Parked {
+        arrived: Sender<()>,
+        release: Receiver<()>,
+    }
+
+    /// The test's end: it waits for arrival and then lets the operation go.
+    pub(crate) struct Handle {
+        pub(crate) arrived: Receiver<()>,
+        pub(crate) release: Sender<()>,
+    }
+
+    static GATE: Mutex<Option<(String, Parked)>> = Mutex::new(None);
+
+    /// Park the next operation that reaches `key`, after reporting its arrival.
+    pub(crate) fn arm(key: &str) -> Handle {
+        let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *GATE.lock().expect("gate") = Some((
+            key.to_owned(),
+            Parked {
+                arrived: arrived_tx,
+                release: release_rx,
+            },
+        ));
+        Handle {
+            arrived: arrived_rx,
+            release: release_tx,
+        }
+    }
+
+    /// Wait at `key` while a test holds it armed. A no-op in every other test.
+    pub(crate) fn wait(key: &str) {
+        let taken = {
+            let mut slot = GATE.lock().expect("gate");
+            match slot.as_ref() {
+                Some((armed, _)) if armed == key => slot.take().map(|(_, parked)| parked),
+                _ => None,
+            }
+        };
+        if let Some(parked) = taken {
+            let _ = parked.arrived.send(());
+            let _ = parked.release.recv();
+        }
+    }
+}
+
 /// One attempt's exclusive fence. The lock is released when the guard drops, which
 /// is also when a panicking operation releases it.
 pub struct Fence {
@@ -59,6 +118,8 @@ impl Fence {
     /// The directory sits beside `refs/` inside the repository: it is store state,
     /// never a commit, and `gix` never reads it.
     pub fn acquire(repo: &Repo, attempt: &str) -> Result<Self, KnowledgeError> {
+        #[cfg(test)]
+        gate::wait(&format!("fence:{attempt}"));
         let directory = repo.path().join("mindcore-locks");
         std::fs::create_dir_all(&directory).map_err(|error| {
             KnowledgeError::ProviderFailed(format!("attempt fence directory: {error}"))
@@ -228,10 +289,16 @@ pub struct Staged {
 /// `StagingExpired`. A ref that still holds a different object is the same answer —
 /// a credential is only a claim on one commit.
 ///
-/// The candidate's address must be the one its commit recorded at `stage`, and the
-/// commit's tree must spell the candidate's path. Both are the binding of a
-/// credential to what it staged: a candidate staged and validated for one document
-/// cannot be submitted for another.
+/// The candidate is bound to the commit its credential names: the address the
+/// commit recorded at `stage`, the commit id and the version must all agree with
+/// the caller's `StagedCandidate`. That is the binding of a credential to what it
+/// staged, so a candidate staged and validated for one document cannot be
+/// submitted for another.
+///
+/// The path is not re-checked here. It is a property of the staged commit's tree,
+/// recorded once at `stage`; `StagedCandidate` carries no path, and a tombstone
+/// has no path in its tree, so a second comparison could only reconstruct a value
+/// the commit already fixes.
 pub fn resolve(
     repo: &Repo,
     attempt: &AttemptCredential,
@@ -269,7 +336,18 @@ pub fn resolve(
 
 /// `discard`: the revoked marker first, then the staging set.
 pub async fn discard(repo: &Repo, attempt: &AttemptCredential) -> Result<(), KnowledgeError> {
+    // The terminal answers are settled before the fence is taken, because taking it
+    // creates the attempt's lock file: an id this store never issued must leave no
+    // trace, and a released attempt must stay idempotent even when the fence file
+    // cannot be opened.
+    match state(repo, attempt)? {
+        Some(AttemptState::Revoked) => return Ok(()),
+        Some(AttemptState::Live) => {}
+        None => return Err(KnowledgeError::NotFound("attempt".to_owned())),
+    }
     let _fence = Fence::acquire(repo, &attempt.0)?;
+    // The live answer is re-read under the fence: a concurrent release between the
+    // first read and the lock must not be overwritten.
     match state(repo, attempt)? {
         Some(AttemptState::Revoked) => return Ok(()),
         Some(AttemptState::Live) => {}
@@ -758,5 +836,63 @@ mod tests {
         assert!(fence_is_held(store.repo(), &one.0));
         assert!(!fence_is_held(store.repo(), &two.0));
         drop(held);
+    }
+
+    // A real thread, because the test blocks on the gate while the parked
+    // operation must keep running.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stage_that_lost_the_race_to_discard_creates_no_staging_ref() {
+        // Park `stage` after its first liveness read and before its fence. The
+        // completed `discard` then wins outright; only the re-read inside the fence
+        // can keep the late stage from creating a staging ref on a released
+        // attempt.
+        let (_dir, store) = store().await;
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let key = format!("fence:{}", attempt.0);
+
+        let handle = gate::arm(&key);
+        let store = std::sync::Arc::new(store);
+        let racing = {
+            let store = std::sync::Arc::clone(&store);
+            let attempt = attempt.clone();
+            tokio::spawn(async move {
+                stage_one(&store, &attempt, &entry("raced"), None, b"# Raced\n").await
+            })
+        };
+
+        // The stage is parked now, past its liveness read and short of the fence.
+        handle.arrived.recv().expect("the stage reached the gate");
+        store.discard(&attempt).await.expect("discard wins");
+        handle.release.send(()).expect("release the stage");
+
+        assert_eq!(
+            racing.await.expect("task"),
+            Err(KnowledgeError::AttemptRevoked)
+        );
+        assert!(
+            store
+                .repo()
+                .list_refs(&staging_prefix(&attempt.0).expect("prefix"))
+                .expect("listing")
+                .is_empty(),
+            "a released attempt must have no staging ref"
+        );
+        assert_eq!(store.head(&entry("raced")).await.expect("head"), None);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_attempt_leaves_no_lock_file() {
+        let (dir, store) = store().await;
+        assert_eq!(
+            store
+                .discard(&AttemptCredential("never-issued".to_owned()))
+                .await,
+            Err(KnowledgeError::NotFound("attempt".to_owned()))
+        );
+        let locks = dir.path().join("mindcore-locks");
+        assert!(
+            !locks.exists() || std::fs::read_dir(&locks).expect("listing").next().is_none(),
+            "a refusal must not write store state"
+        );
     }
 }

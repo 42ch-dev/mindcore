@@ -8,6 +8,9 @@
 //! A batch never settles here: `publish_batch`'s decision ref and the retained
 //! staging credentials belong to the later task that owns settlement, so this
 //! module writes one head and deletes one credential.
+//!
+//! The address a candidate is bound to is the one its commit recorded at `stage`;
+//! the tree path is a property of that same commit and is not re-read here.
 
 use mindcore_spi::knowledge::{
     AttemptCredential, DocumentVersion, KnowledgeError, StagedCandidate as Candidate,
@@ -45,6 +48,12 @@ pub async fn publish(
         });
     }
 
+    // Park after the pre-check, right before the swap: that is the only window a
+    // non-cooperating writer has, and the only way a test can force a lost
+    // create-CAS for a cooperating pair.
+    #[cfg(test)]
+    stage::gate::wait(&format!("head-cas:{}", attempt.0));
+
     // The head compare-and-swap is the publication. A create is `MustNotExist`; an
     // advance compares against the exact parent the staged commit recorded, not
     // against whatever head this call happened to read, so two same-version heads
@@ -52,13 +61,13 @@ pub async fn publish(
     match staged.parent {
         None => match repo.cas_create(&name, staged.commit)? {
             Cas::Applied => {}
-            Cas::Refused(Precondition::Exists) => return Err(stale(repo, candidate, expected)),
+            Cas::Refused(Precondition::Exists) => return Err(stale(repo, candidate, expected)?),
             Cas::Refused(other) => return Err(stage::busy(other)),
         },
         Some(parent) => match repo.cas_advance(&name, parent, staged.commit)? {
             Cas::Applied => {}
             Cas::Refused(Precondition::Mismatch | Precondition::Missing) => {
-                return Err(stale(repo, candidate, expected))
+                return Err(stale(repo, candidate, expected)?)
             }
             Cas::Refused(other) => return Err(stage::busy(other)),
         },
@@ -86,21 +95,25 @@ pub async fn publish(
 /// The `StaleBase` a lost head compare-and-swap reports, naming the version the
 /// head now carries. The re-read is a witness, not a fact the caller may act on:
 /// the head can move again between it and the answer.
-fn stale(repo: &Repo, candidate: &Candidate, expected: u64) -> KnowledgeError {
-    let current = refs::document_head(&candidate.document)
-        .and_then(|name| repo.read_ref(&name))
-        .and_then(|head| match head {
-            Some(commit) => {
-                objects::read_trailers(&repo.local(), commit).map(|trailers| trailers.version)
-            }
-            None => Ok(0),
-        })
-        .unwrap_or(0);
-    KnowledgeError::StaleBase {
+///
+/// Zero is the witness for an absent head only. A read that fails is a storage
+/// fault and stays `ProviderFailed` — reporting it as version zero would tell the
+/// caller the id is free.
+fn stale(
+    repo: &Repo,
+    candidate: &Candidate,
+    expected: u64,
+) -> Result<KnowledgeError, KnowledgeError> {
+    let name = refs::document_head(&candidate.document)?;
+    let current = match repo.read_ref(&name)? {
+        Some(commit) => objects::read_trailers(&repo.local(), commit)?.version,
+        None => 0,
+    };
+    Ok(KnowledgeError::StaleBase {
         document: stage::label(&candidate.document),
         expected,
         current,
-    }
+    })
 }
 
 /// The capability name the seam uses for related-set publication. This provider
@@ -338,12 +351,107 @@ mod tests {
         store.repo().cas_create(&name, commit).expect("create");
 
         assert_eq!(
-            stale(store.repo(), &candidate, 0),
+            stale(store.repo(), &candidate, 0).expect("witness"),
             mindcore_spi::knowledge::KnowledgeError::StaleBase {
                 document: "mind:contract/witness".to_owned(),
                 expected: 0,
                 current: 1,
             }
         );
+    }
+
+    // A real thread: the test blocks on the gate while the parked publish runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_lost_create_cas_reports_the_winner_and_keeps_the_credential() {
+        // Both candidates are staged against the absent head, so the version
+        // pre-check passes for each; only the create compare-and-swap decides. The
+        // loser is parked between that pre-check and its swap until the winner has
+        // published, so the loss is a fact rather than a race between two sequential
+        // calls.
+        let (_dir, store) = store().await;
+        let store = std::sync::Arc::new(store);
+        let document = entry("forced-create");
+        let winner = store.begin_attempt().await.expect("attempt");
+        let loser = store.begin_attempt().await.expect("attempt");
+        let first = stage_one(&store, &winner, &document, None, b"# First\n").await;
+        let second = stage_one(&store, &loser, &document, None, b"# Second\n").await;
+
+        let handle = crate::store::stage::gate::arm(&format!("head-cas:{}", loser.0));
+        let racing = {
+            let store = std::sync::Arc::clone(&store);
+            let loser = loser.clone();
+            let second = second.clone();
+            tokio::spawn(async move { store.publish(&loser, &second).await })
+        };
+        handle.arrived.recv().expect("the publish reached the gate");
+        store
+            .publish(&winner, &first)
+            .await
+            .expect("winner publishes");
+        handle.release.send(()).expect("release the loser");
+
+        assert_eq!(
+            racing.await.expect("task"),
+            Err(mindcore_spi::knowledge::KnowledgeError::StaleBase {
+                document: "mind:contract/forced-create".to_owned(),
+                expected: 0,
+                current: 1,
+            }),
+            "the loser must name the winning version, not zero"
+        );
+        // The losing credential still resolves, so the caller can tell a lost race
+        // from an expired staging ref.
+        assert_eq!(
+            store.publish(&loser, &second).await,
+            Err(mindcore_spi::knowledge::KnowledgeError::StaleBase {
+                document: "mind:contract/forced-create".to_owned(),
+                expected: 0,
+                current: 1,
+            })
+        );
+        assert_eq!(
+            store
+                .head(&document)
+                .await
+                .expect("head")
+                .map(|head| head.version),
+            Some(1)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_witness_read_is_a_provider_failure_not_an_absent_head() {
+        // `stale` reports zero only for an absent head. A ref whose contents cannot
+        // be read is a storage fault: answering `StaleBase { current: 0 }` would tell
+        // the caller the id is free.
+        let (dir, store) = store().await;
+        let document = entry("witness-fault");
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let candidate = stage_one(&store, &attempt, &document, None, b"# W\n").await;
+        let commit = crate::store::objects::write_document(
+            &store.repo().local(),
+            &document,
+            "docs/a.md",
+            b"# head\n",
+            None,
+            1,
+        )
+        .expect("commit");
+        let name = crate::store::refs::document_head(&document).expect("ref");
+        store.repo().cas_create(&name, commit).expect("create");
+        // Corrupt the head commit's loose object so the trailer read fails while the
+        // ref still exists.
+        let hex = commit.to_string();
+        let loose = dir.path().join("objects").join(&hex[..2]).join(&hex[2..]);
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o644))
+                .expect("writable");
+            std::fs::write(&loose, b"not a zlib stream").expect("corrupt");
+        }
+        assert!(matches!(
+            stale(store.repo(), &candidate, 0),
+            Err(mindcore_spi::knowledge::KnowledgeError::ProviderFailed(_))
+        ));
     }
 }
