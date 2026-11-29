@@ -487,6 +487,19 @@ impl DocumentStore for NonAtomicStore {
 // ---------------------------------------------------------------------------
 
 /// AC4: the writable reference provider passes all three groups.
+/// QC1-06: both providers' heading scanners must answer identically on the parity matrix.
+///
+/// The disposition chose independent implementations, which is only defensible with equal
+/// coverage: fence closure, unclosed fences, separators and levels are each a pair of documents
+/// whose `diff` names the sections the scanner saw.
+#[tokio::test]
+async fn providers_agree_on_the_heading_scanner() {
+    let (dir, git) = git::empty_store().await;
+    let memory = MemoryDocumentStore::new();
+    writable::heading_scanner_parity_group(git.as_ref(), &memory).await;
+    drop(dir);
+}
+
 #[tokio::test]
 async fn memory_provider_passes_the_three_groups() {
     let store: Arc<dyn DocumentStore> = Arc::new(MemoryDocumentStore::new());

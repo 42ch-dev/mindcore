@@ -364,6 +364,25 @@ fn trailers_of(commit: ObjectId, message: &[u8]) -> Result<Trailers, KnowledgeEr
     Ok(trailers)
 }
 
+/// A retained record's bytes, with the presence rule every durable reader shares.
+///
+/// A ref that exists but whose object cannot be read is corruption: answering `NotFound` there
+/// would tell a caller the record was never written, and a reader would take the "absent" branch
+/// over a store that has lost data. Only a missing **ref** is absence; once the ref is found, an
+/// object-level miss is `ProviderFailed` (QC2-06).
+pub fn read_record_bytes(
+    repo: &gix::Repository,
+    name: &str,
+    commit: ObjectId,
+) -> Result<Vec<u8>, KnowledgeError> {
+    read_document(repo, commit).map_err(|error| match error {
+        KnowledgeError::NotFound(_) => KnowledgeError::ProviderFailed(format!(
+            "ref {name} names commit {commit}, which is missing from the store"
+        )),
+        other => other,
+    })
+}
+
 /// One version's trailers and its first parent, decoded from a single commit read.
 ///
 /// A chain walk needs both facts for every step; asking for them separately loads each commit

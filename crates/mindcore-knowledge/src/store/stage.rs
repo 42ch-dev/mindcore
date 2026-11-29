@@ -75,8 +75,19 @@ pub(crate) mod gate {
 
     /// The operation's end: it reports arrival and then waits for release.
     struct Parked {
+        /// The registration's identity. A `Handle` only ever removes the entry carrying its own
+        /// token, so a stale handle from an earlier test cannot delete a later registration that
+        /// happens to reuse the key (QC1-05).
+        token: u64,
         arrived: Sender<()>,
         release: Receiver<()>,
+    }
+
+    /// Registration identity, unique within the process.
+    static NEXT_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+    fn next_token() -> u64 {
+        NEXT_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The test's end: wait for the operation's arrival, then let it go.
@@ -85,6 +96,7 @@ pub(crate) mod gate {
     /// leave a later operation parked on it.
     pub(crate) struct Handle {
         key: String,
+        token: u64,
         timeout: Duration,
         arrived: Receiver<()>,
         release: Option<Sender<()>>,
@@ -93,6 +105,15 @@ pub(crate) mod gate {
     fn registry() -> &'static Mutex<HashMap<String, Parked>> {
         static REGISTRY: OnceLock<Mutex<HashMap<String, Parked>>> = OnceLock::new();
         REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    /// Never poisoned: a panic inside one test's hand-rolled channel use must not abort every
+    /// other gate in the process. The registry holds no invariant a panic could leave broken — each
+    /// entry is independent, and a stale one is removed by its own `Handle`'s `Drop`.
+    fn lock_registry() -> std::sync::MutexGuard<'static, HashMap<String, Parked>> {
+        registry()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     impl Handle {
@@ -125,10 +146,17 @@ pub(crate) mod gate {
 
     impl Drop for Handle {
         fn drop(&mut self) {
-            // An armed key that no test released would park a later operation on
-            // this same key; the key is the attempt id, so that can only be this
-            // test's own operation. Remove it either way.
-            registry().lock().expect("gate").remove(&self.key);
+            // Remove the registration only if it is still *this* handle's: a stale handle from an
+            // earlier test must not delete a later registration that reused the key. The map is
+            // read first and the entry removed only when the token matches, both under the same
+            // lock, so the check and the delete cannot interleave with another arming.
+            let mut registry = lock_registry();
+            if registry
+                .get(&self.key)
+                .is_some_and(|parked| parked.token == self.token)
+            {
+                registry.remove(&self.key);
+            }
         }
     }
 
@@ -143,21 +171,29 @@ pub(crate) mod gate {
     /// [`arm`] with a chosen bound, so a regression can prove the bound without
     /// paying the production one.
     pub(crate) fn arm_within(key: &str, timeout: Duration) -> Handle {
+        let token = next_token();
         let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let displaced = registry().lock().expect("gate").insert(
+        // Check-and-insert under one lock: a duplicate key panics *instead of* displacing the
+        // first registration, so the first test's operation cannot be silently handed to the
+        // second test's handle (QC1-05).
+        let mut registry = lock_registry();
+        assert!(
+            !registry.contains_key(key),
+            "gate `{key}` is already armed; a key must be unique for the test that arms it"
+        );
+        registry.insert(
             key.to_owned(),
             Parked {
+                token,
                 arrived: arrived_tx,
                 release: release_rx,
             },
         );
-        assert!(
-            displaced.is_none(),
-            "gate `{key}` was armed twice; keys must be unique per test"
-        );
+        drop(registry);
         Handle {
             key: key.to_owned(),
+            token,
             timeout,
             arrived: arrived_rx,
             release: Some(release_tx),
@@ -175,7 +211,7 @@ pub(crate) mod gate {
     /// means.
     pub(crate) fn report_contended(file_key: &str) {
         let key = format!("contended:{file_key}");
-        let taken = registry().lock().expect("gate").remove(&key);
+        let taken = lock_registry().remove(&key);
         if let Some(parked) = taken {
             let _ = parked.arrived.send(());
         }
@@ -183,7 +219,7 @@ pub(crate) mod gate {
 
     /// Wait at `key` while a test holds it armed. A no-op in every other test.
     pub(crate) fn wait(key: &str) {
-        let taken = registry().lock().expect("gate").remove(key);
+        let taken = lock_registry().remove(key);
         if let Some(parked) = taken {
             let _ = parked.arrived.send(());
             if parked.release.recv_timeout(TIMEOUT).is_err() {
@@ -466,6 +502,22 @@ pub async fn stage(
     };
 
     let version = head.as_ref().map_or(1, |head| head.version + 1);
+    // Cross-second idempotency: the commit carries a clock, so the same request composes a
+    // different OID a second later. Look for a candidate this attempt already staged from exactly
+    // this content before composing another; the attempt's staging set is small and its refs are
+    // already the store's own record of what it has staged.
+    if let Some(existing) = find_repeat(repo, &request)? {
+        return Ok(existing);
+    }
+
+    // Cross-second idempotency: the commit carries a clock, so the same request composes a
+    // different OID a second later. Look for a candidate this attempt already staged from exactly
+    // this content before composing another; the attempt's staging set is small, and its refs are
+    // already the store's own record of what it has staged.
+    if let Some(existing) = find_repeat(repo, &request)? {
+        return Ok(existing);
+    }
+
     let commit = objects::write_document(
         &repo.local(),
         request.document,
@@ -477,11 +529,17 @@ pub async fn stage(
 
     match repo.cas_create(&refs::staging(&request.attempt.0, commit)?, commit)? {
         Cas::Applied => {}
-        // QC2-05: an identical request repeated inside one wall-clock second composes the same
-        // commit, so the second create finds its own ref. That is the same candidate, not a
-        // conflict: answer with the credential it already has, which keeps `stage` idempotent for
-        // a repeat and keeps distinct bytes distinct. A different candidate has a different
-        // commit, hence a different ref, and never lands here.
+        // An identical request repeated within one second composes the same commit, so the second
+        // create finds its own ref. Across a second boundary the clock makes a different commit,
+        // and `find_repeat` above is what keeps the answer the same either way.
+        //
+        // Reading (the seam and the layout are both silent on repeating a stage, and the layout
+        // explicitly says document commits carry a clock): a stage request names its candidate by
+        // content, so a repeat is **idempotent** and yields the credential of the candidate this
+        // attempt already composed from the same content. The alternative — a second credential for
+        // identical content — would publish the same bytes as two versions, and which one happened
+        // would depend on the wall clock. Distinct bytes compose a distinct commit and never land
+        // here.
         Cas::Refused(Precondition::Exists) => {}
         Cas::Refused(other) => return Err(busy(other)),
     }
@@ -491,6 +549,58 @@ pub async fn stage(
         version,
         staging: StagingCredential(format!("{}/{}", request.attempt.0, commit)),
     })
+}
+
+/// A candidate this attempt already staged from exactly `request`'s content, if any.
+///
+/// The comparison is on everything a stage request names — address, expected base, path, bytes —
+/// plus the version those imply, so two requests are "the same" only when they would publish the
+/// same document change. Reading each candidate's bytes is the cost; it is bounded by this
+/// attempt's staging set, which is the set of candidates the caller itself staged.
+fn find_repeat(
+    repo: &Repo,
+    request: &StageRequest<'_>,
+) -> Result<Option<StagedCandidate>, KnowledgeError> {
+    let local = repo.local();
+    for (_, commit) in repo.list_refs(&staging_prefix(&request.attempt.0)?)? {
+        let Ok(trailers) = objects::read_trailers(&local, commit) else {
+            continue;
+        };
+        let address = objects::address_of(request.document)?;
+        if trailers.address.as_ref() != Some(&address) {
+            continue;
+        }
+        // The version the request would produce: one past its base, or 1 for a root.
+        let expected_version = request.expected_base.map_or(1, |base| base + 1);
+        if trailers.version != expected_version {
+            continue;
+        }
+        // The parent must match what this request expects: a root for `None`, the current head
+        // for `Some(n)`. `stage` already fenced the head against `expected_base`, so the head it
+        // would use is the one this check sees.
+        let expected_parent = match request.expected_base {
+            None => None,
+            Some(_) => repo.read_ref(&refs::document_head(request.document)?)?,
+        };
+        if objects::first_parent(&local, commit)? != expected_parent {
+            continue;
+        }
+        if objects::read_document(&local, commit)? != request.bytes {
+            continue;
+        }
+        let Some((_, spelled)) =
+            refs::parse_staging_credential(&format!("{}/{}", request.attempt.0, commit))
+        else {
+            continue;
+        };
+        return Ok(Some(StagedCandidate {
+            document: request.document.clone(),
+            commit: CommitRef(spelled.to_string()),
+            version: trailers.version,
+            staging: StagingCredential(format!("{}/{}", request.attempt.0, spelled)),
+        }));
+    }
+    Ok(None)
 }
 
 /// What a resolved staging credential proves.
@@ -1192,5 +1302,42 @@ mod tests {
             .expect("a distinct candidate still stages");
         assert_ne!(other.commit, first.commit);
         assert_ne!(other.staging, first.staging);
+    }
+
+    /// QC2-05 residual: the repeat is idempotent **across** a wall-clock boundary, which is where
+    /// the clock used to make the answer depend on timing.
+    #[tokio::test]
+    async fn repeating_a_stage_across_a_second_boundary_is_still_idempotent() {
+        let (_dir, store) = store().await;
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let document = entry("cross-second");
+        let request = || StageRequest {
+            document: &document,
+            path: "docs/a.md",
+            bytes: b"# Same\n",
+            expected_base: None,
+            attempt: &attempt,
+        };
+
+        let first = store.stage(request()).await.expect("first");
+        // Cross the boundary: the commit's own clock would differ, so only the repeat lookup can
+        // make the second answer identical.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let second = store.stage(request()).await.expect("second");
+
+        assert_eq!(
+            first.commit, second.commit,
+            "a repeat one second later must answer the candidate already staged, not a new one"
+        );
+        assert_eq!(first.staging, second.staging);
+        // Exactly one staging ref exists for the attempt: no second candidate was composed.
+        assert_eq!(
+            store
+                .repo()
+                .list_refs(&staging_prefix(&attempt.0).expect("prefix"))
+                .expect("listing")
+                .len(),
+            1
+        );
     }
 }

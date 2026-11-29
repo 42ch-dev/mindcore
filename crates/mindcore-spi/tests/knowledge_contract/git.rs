@@ -29,6 +29,14 @@ async fn store() -> (
     (dir, store, reader)
 }
 
+/// An empty Git store for cases that do not want the seeded fixture.
+pub(super) async fn empty_store() -> (tempfile::TempDir, Arc<dyn DocumentStore>) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store: Arc<dyn DocumentStore> =
+        Arc::new(GitDocumentStore::init(dir.path()).expect("bare repository"));
+    (dir, store)
+}
+
 #[tokio::test]
 async fn git_provider_passes_the_read_group() {
     let (_dir, store, reader) = store().await;

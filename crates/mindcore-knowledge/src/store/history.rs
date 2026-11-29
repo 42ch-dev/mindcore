@@ -63,6 +63,21 @@ pub fn version_at(
     let Some(head) = repo.read_ref(&refs::document_head(document)?)? else {
         return Err(not_found());
     };
+    version_from(repo, head, version)
+}
+
+/// The chain entry for `version`, starting from the caller's own head snapshot.
+///
+/// Split out so a two-endpoint read can resolve both against one snapshot.
+fn version_from(
+    repo: &Repo,
+    head: gix::hash::ObjectId,
+    version: u64,
+) -> Result<Version, KnowledgeError> {
+    let not_found = || KnowledgeError::NotFound(format!("version {version}"));
+    if version == 0 {
+        return Err(not_found());
+    }
     let local = repo.local();
     let mut cursor = head;
     loop {
@@ -95,20 +110,31 @@ pub fn range_at(
             "log range spans two documents".to_owned(),
         ));
     }
-    if from.version == 0 || from.version > to.version {
+    // The seam's contract, exactly: a reversed range is `InvalidDocument`; a version outside the
+    // chain — zero included — is `NotFound`. Zero is not a range error, it is a version the chain
+    // does not have.
+    if from.version > to.version {
         return Err(KnowledgeError::InvalidDocument(
             "log range is newest-first".to_owned(),
         ));
+    }
+    if from.version == 0 {
+        return Err(KnowledgeError::NotFound(label(from)));
     }
     let Some(head) = repo.read_ref(&refs::document_head(&to.document)?)? else {
         return Err(KnowledgeError::NotFound(label(to)));
     };
     let local = repo.local();
     let mut collected = Vec::new();
+    let mut saw_to = false;
     let mut cursor = Some(head);
     while let Some(commit) = cursor {
         let (trailers, parent) = objects::version_and_parent(&local, commit)?;
         let observed = trailers.version;
+        if observed == to.version {
+            // `to` itself must exist; `to` above the head never reaches here.
+            saw_to = true;
+        }
         if observed > to.version {
             cursor = parent;
             continue;
@@ -121,6 +147,9 @@ pub fn range_at(
         }
         collected.push(Version { commit, trailers });
         if observed == from.version {
+            if !saw_to {
+                return Err(KnowledgeError::NotFound(label(to)));
+            }
             collected.reverse();
             return Ok(collected);
         }
@@ -192,9 +221,17 @@ pub async fn diff(
             "diff spans two documents".to_owned(),
         ));
     }
-    // Each endpoint is read up to its own version: no chain beyond them (QC3-05).
-    let from_record = version_at(repo, &from.document, from.version)?;
-    let to_record = version_at(repo, &to.document, to.version)?;
+    // Both endpoints are resolved from **one** head snapshot: two independent lookups could read
+    // two different heads and describe a document that never existed (QC3-05).
+    let head = repo
+        .read_ref(&refs::document_head(&from.document)?)?
+        .ok_or_else(|| KnowledgeError::NotFound(label(from)))?;
+    let from_record = version_from(repo, head, from.version)?;
+    let to_record = if from.version == to.version {
+        from_record.clone()
+    } else {
+        version_from(repo, head, to.version)?
+    };
     let local = repo.local();
     let from_bytes = objects::read_document(&local, from_record.commit)?;
     let to_bytes = objects::read_document(&local, to_record.commit)?;

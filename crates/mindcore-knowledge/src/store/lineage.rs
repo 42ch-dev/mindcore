@@ -162,10 +162,11 @@ pub async fn read(
     repo: &Repo,
     operation_id: &str,
 ) -> Result<Option<LineageRecord>, KnowledgeError> {
-    let Some(commit) = repo.read_ref(&refs::lineage(operation_id)?)? else {
+    let name = refs::lineage(operation_id)?;
+    let Some(commit) = repo.read_ref(&name)? else {
         return Ok(None);
     };
-    let bytes = objects::read_document(&repo.local(), commit)?;
+    let bytes = objects::read_record_bytes(&repo.local(), &name, commit)?;
     let stored: StoredRecord = serde_json::from_slice(&bytes).map_err(|error| {
         KnowledgeError::ProviderFailed(format!("lineage record {operation_id}: {error}"))
     })?;

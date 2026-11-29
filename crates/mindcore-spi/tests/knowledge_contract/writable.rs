@@ -903,3 +903,108 @@ pub(super) async fn writable_publication_group(store: &dyn DocumentStore) {
     );
     assert!(revived.removed_sections.is_empty());
 }
+
+/// QC1-06: the heading-scanner parity matrix.
+///
+/// The Git provider and the memory provider each carry their own ATX/fence scanner — the
+/// disposition chose independent implementations. Independence is only defensible if both answer
+/// the same way on the same inputs, so this runs the identical matrix through both via `diff` and
+/// compares the section deltas. Closure, unclosed fences, separators and heading levels are covered
+/// equally, and every case is a document pair so the delta names the sections the scanner saw.
+pub(super) async fn heading_scanner_parity_group(
+    git: &dyn DocumentStore,
+    memory: &dyn DocumentStore,
+) {
+    // Every case is (from, to, expected added, expected removed).
+    /// One parity case: the two document bodies and the sections the delta must report.
+    type ParityCase = (
+        &'static [u8],
+        &'static [u8],
+        Vec<&'static str>,
+        Vec<&'static str>,
+    );
+
+    let cases: Vec<ParityCase> = vec![
+        // Plain headings, and a level-7 line that is not a heading at all.
+        (
+            b"# A\n",
+            b"# A\n\n####### Not a heading\n\n## B\n",
+            vec!["B"],
+            vec![],
+        ),
+        // A fenced block hides its headings; the closing fence carries trailing whitespace.
+        (
+            b"# A\n\n```\n# hidden\n```   \n",
+            b"# A\n\n~~~\n# also hidden\n~~~\n\n## B\n",
+            vec!["B"],
+            vec![],
+        ),
+        // A fence longer than its opener closes it; a shorter run inside does not.
+        (
+            b"# A\n\n````\n```\n# still hidden\n````\n",
+            b"# A\n\n```\n~~~~\n# hidden\n```\n## B\n",
+            vec!["B"],
+            vec![],
+        ),
+        // An unclosed fence swallows everything after it — no later heading is a section.
+        (
+            b"# A\n\n## B\n",
+            b"# A\n\n```\n## swallowed\n",
+            vec![],
+            vec!["B"],
+        ),
+        // Separators: space, tab and the line break itself all count; a non-space does not. A bare
+        // `#` is a heading with an empty text, which both scanners report.
+        (
+            b"# A\n",
+            b"# A\n#\tTabbed\n#\n#Packed\n## B\n",
+            vec!["Tabbed", "", "B"],
+            vec![],
+        ),
+        // Every level 1..=6 is a section; 7 is not.
+        (
+            b"# A\n",
+            b"# A\n## One\n### Two\n#### Three\n##### Four\n###### Five\n##### Six\n####### Seven\n",
+            vec!["One", "Two", "Three", "Four", "Five", "Six"],
+            vec![],
+        ),
+    ];
+
+    for (index, (from, to, added, removed)) in cases.into_iter().enumerate() {
+        let mut deltas = Vec::new();
+        for (label, store) in [("git", git), ("memory", memory)] {
+            let attempt = store.begin_attempt().await.expect("attempt");
+            let document = super::DocumentRef {
+                collection: "mind:parity".to_owned(),
+                entry_id: format!("scanner-{index}-{label}"),
+            };
+            let first = super::stage(store, &attempt, &document, None, from).await;
+            store.publish(&attempt, &first).await.expect("publish from");
+            let second = super::stage(store, &attempt, &document, Some(1), to).await;
+            store.publish(&attempt, &second).await.expect("publish to");
+            let delta = store
+                .diff(&super::version(&document, 1), &super::version(&document, 2))
+                .await
+                .expect("diff");
+            deltas.push((label, delta.added_sections, delta.removed_sections));
+        }
+        assert_eq!(
+            deltas[0].1, deltas[1].1,
+            "case {index}: the two scanners disagree on added sections"
+        );
+        assert_eq!(
+            deltas[0].2, deltas[1].2,
+            "case {index}: the two scanners disagree on removed sections"
+        );
+        assert_eq!(
+            deltas[0].1,
+            added.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            "case {index}: added sections"
+        );
+        assert_eq!(
+            deltas[0].2,
+            removed.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            "case {index}: removed sections"
+        );
+    }
+}

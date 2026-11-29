@@ -140,10 +140,11 @@ pub fn settled_outcome(
     repo: &Repo,
     operation_id: &str,
 ) -> Result<Option<SettledRecord>, KnowledgeError> {
-    let Some(commit) = repo.read_ref(&refs::settled(operation_id)?)? else {
+    let name = refs::settled(operation_id)?;
+    let Some(commit) = repo.read_ref(&name)? else {
         return Ok(None);
     };
-    let bytes = objects::read_document(&repo.local(), commit)?;
+    let bytes = objects::read_record_bytes(&repo.local(), &name, commit)?;
     let record: SettledRecord = serde_json::from_slice(&bytes).map_err(|error| {
         KnowledgeError::ProviderFailed(format!("settled record {operation_id}: {error}"))
     })?;
@@ -465,10 +466,18 @@ pub(crate) struct AttemptPending {
 ///
 /// Both questions settlement asks — "is this the last owner?" and "does a peer still name this
 /// commit?" — are answered here from a single pass, so a settlement performs one scan of the
-/// pending namespace rather than two (QC3-02). The scan is over `batch/`, which holds only
-/// undecided operations, so its size is the outstanding backlog rather than lifetime history. The
-/// caller holds the attempt fence, and a concurrent sibling decision still retains its credentials
-/// because the scan reads the live refs, not a pre-fence snapshot.
+/// pending namespace rather than two (QC3-02).
+///
+/// **True attempt scoping needs an attempt-keyed record**, which the layout does not have: the
+/// `batch/<op>` ref name carries the operation id only, and the record's `attempt` field is inside
+/// the object. So a settlement must still *reach* each pending decision to learn whose it is; what
+/// it need not do is decode a record twice or scan twice, and it does neither. What the scan is
+/// bounded by is the undecided backlog (`batch/` holds only decisions awaiting settlement), not
+/// lifetime history — a settled operation's ref is already gone. Making this O(this attempt's
+/// decisions) would mean a decision ref keyed by attempt, a layout change the spec owns.
+///
+/// The caller holds the attempt fence, and a concurrent sibling decision still retains its
+/// credentials because the scan reads the live refs, not a pre-fence snapshot.
 fn attempt_pending(
     repo: &Repo,
     attempt: &str,
@@ -2408,5 +2417,74 @@ mod tests {
             impatient.settle_pending().expect("settle"),
             vec!["op-claimed".to_owned()]
         );
+    }
+
+    /// QC2-06 residual (C): a retained settled or lineage ref whose object is missing is
+    /// corruption, not absence — the same rule the batch reader follows.
+    #[tokio::test]
+    async fn retained_record_refs_fail_closed_when_their_object_is_missing() {
+        let (dir, store) = store().await;
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let document = entry("retained");
+        let lineage = LineageRecord {
+            operation_id: "op-retained".to_owned(),
+            bindings: vec![LineageBinding {
+                document: document.clone(),
+                from_section: "A".to_owned(),
+                to_section: "B".to_owned(),
+            }],
+        };
+        store.write_lineage(&lineage).await.expect("lineage");
+        let candidate = stage_one(&store, &attempt, &document, None, b"# R\n").await;
+        store
+            .publish_batch(
+                "op-retained",
+                &attempt,
+                std::slice::from_ref(&candidate),
+                Some(&lineage),
+                false,
+            )
+            .await
+            .expect("decide");
+        store.settle_pending().expect("settle");
+
+        // The lineage reader, on its own ref, with its own object gone.
+        let lineage_name = crate::store::refs::lineage("op-retained").expect("lineage");
+        let lineage_commit = store
+            .repo()
+            .read_ref(&lineage_name)
+            .expect("read")
+            .expect("ref");
+        remove_object(dir.path(), lineage_commit);
+        assert!(
+            matches!(
+                store.lineage("op-retained").await,
+                Err(mindcore_spi::knowledge::KnowledgeError::ProviderFailed(_))
+            ),
+            "a lineage ref whose object is gone must fail closed"
+        );
+
+        // And the settled reader, on its own ref.
+        let settled_name = crate::store::refs::settled("op-retained").expect("settled");
+        let settled_commit = store
+            .repo()
+            .read_ref(&settled_name)
+            .expect("read")
+            .expect("ref");
+        remove_object(dir.path(), settled_commit);
+        assert!(
+            matches!(
+                super::settled_outcome(store.repo(), "op-retained"),
+                Err(mindcore_spi::knowledge::KnowledgeError::ProviderFailed(_))
+            ),
+            "a settled ref whose object is gone must fail closed"
+        );
+    }
+
+    /// Delete a loose object, so its ref outlives it.
+    fn remove_object(objects: &std::path::Path, commit: gix::hash::ObjectId) {
+        let hex = commit.to_string();
+        let loose = objects.join("objects").join(&hex[..2]).join(&hex[2..]);
+        std::fs::remove_file(loose).expect("remove the object");
     }
 }

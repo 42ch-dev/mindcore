@@ -199,7 +199,7 @@ pub(crate) fn publish_target(
     // certified `Published` — its commit must exist and carry the address it is filed under, or a
     // dangling object behind an existing ref would be recorded as a publication. `ProviderFailed`
     // here leaves the decision recoverable, which is what the caller needs to retry.
-    verify_candidate(repo, document, commit, version)?;
+    verify_candidate(repo, document, commit, version, parent)?;
 
     #[cfg_attr(not(test), allow(unused_variables))]
     for attempt_index in 0..CAS_ATTEMPTS {
@@ -263,6 +263,7 @@ fn verify_candidate(
     document: &DocumentRef,
     commit: gix::hash::ObjectId,
     version: u64,
+    expected_parent: Option<gix::hash::ObjectId>,
 ) -> Result<(), KnowledgeError> {
     // A recorded OID whose object is gone is corruption, not absence: `NotFound` here would
     // travel out as "no such version" and read like a normal empty answer (QC2-01).
@@ -277,6 +278,16 @@ fn verify_candidate(
     if trailers.version != version || trailers.address.as_ref() != Some(&address) {
         return Err(KnowledgeError::ProviderFailed(format!(
             "candidate {commit} for {}@{} is not that document version",
+            stage::label(document),
+            version
+        )));
+    }
+    // A2: the recorded parent must be the commit's *actual* parent. Without this, a decision record
+    // naming a different history under the same OID would pass every other check.
+    let actual = objects::first_parent(&repo.local(), commit)?;
+    if actual != expected_parent {
+        return Err(KnowledgeError::ProviderFailed(format!(
+            "candidate {commit} for {}@{} has parent {actual:?}, not the recorded {expected_parent:?}",
             stage::label(document),
             version
         )));
@@ -312,13 +323,13 @@ fn resolve_outcome(
     if head == commit {
         // The candidate is the head. Confirm it is readable and address-bound before certifying
         // it: a ref can outlive its object (QC2-01).
-        verify_candidate(repo, document, commit, version)?;
+        verify_candidate(repo, document, commit, version, parent)?;
         return Ok(Resolution::Published);
     }
     if is_ancestor(repo, head, commit)? {
         // Superseded by a later version, which is still a publication — subject to the same
         // proof.
-        verify_candidate(repo, document, commit, version)?;
+        verify_candidate(repo, document, commit, version, parent)?;
         return Ok(Resolution::Published);
     }
     Ok(Resolution::Unpublished(UnpublishedReason::HeadMoved))
@@ -1515,5 +1526,32 @@ mod tests {
             1,
             "an illegal operation id must not leave a fence file: {files:?}"
         );
+    }
+
+    /// QC2-01 residual (A): a decision record whose `expected_parent` disagrees with the candidate
+    /// commit's actual parent is refused, even when every other field matches.
+    ///
+    /// The commit is address-bound and version-bound, so only the parent can be wrong; the check
+    /// is what stops a record from binding a candidate into a history it does not belong to.
+    #[tokio::test]
+    async fn a_candidate_whose_recorded_parent_differs_from_its_own_is_refused() {
+        let (_dir, store) = store().await;
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let document = entry("parent-binding");
+        let root = stage_one(&store, &attempt, &document, None, b"# A\n").await;
+        store.publish(&attempt, &root).await.expect("v1");
+        let second = stage_one(&store, &attempt, &document, Some(1), b"# B\n").await;
+        let second_commit: gix::hash::ObjectId = second.commit.0.parse().expect("object id");
+        let root_commit: gix::hash::ObjectId = root.commit.0.parse().expect("object id");
+
+        // The commit's real parent is the root; the record claims none.
+        assert!(matches!(
+            super::verify_candidate(store.repo(), &document, second_commit, 2, None),
+            Err(mindcore_spi::knowledge::KnowledgeError::ProviderFailed(ref message))
+                if message.contains("has parent")
+        ));
+        // And with the true parent it passes.
+        super::verify_candidate(store.repo(), &document, second_commit, 2, Some(root_commit))
+            .expect("the true parent binds");
     }
 }

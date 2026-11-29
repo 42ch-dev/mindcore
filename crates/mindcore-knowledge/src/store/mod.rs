@@ -387,10 +387,26 @@ pub struct GitDocumentStore {
 impl GitDocumentStore {
     /// Open the bare repository at `path` and run recovery.
     ///
-    /// Recovery is what makes a crash transparent rather than something the caller has to
-    /// know about: every interrupted settlement completes, every decided batch rolls
-    /// forward, and every released attempt's staging set is swept. It is idempotent and
-    /// costs two listings when nothing is pending.
+    /// Recovery is what makes a crash transparent rather than something the caller has to know
+    /// about: every interrupted settlement completes, every decided batch rolls forward, and every
+    /// released attempt's staging set is swept. It is idempotent, and costs two listings when
+    /// nothing is pending.
+    ///
+    /// **Recovery is best-effort, and success here does not mean the store is fully settled.** Two
+    /// outcomes are outside its reach and are reported as follows:
+    ///
+    /// - A head whose Git ref lock is still held by another process keeps that target `RefBusy`.
+    ///   The pass leaves the batch decided and returns; **`open` succeeds and the batch stays
+    ///   unsettled**, which `settle_pending` will list again on the next open or call. A later
+    ///   independent writer is what eventually clears the contention.
+    /// - A killed process that died inside a Git ref edit leaves a `.lock` behind. Every attempt to
+    ///   take that ref then reports contention, and the store cannot distinguish that from a live
+    ///   holder without risking corruption, so the failure surfaces as a bounded `ProviderFailed`
+    ///   and **needs operator attention** — the lock is the operator's decision, as it is for
+    ///   `git` itself.
+    ///
+    /// The attempt fence has no such limit: it is an OS file lock, released by the kernel on
+    /// process exit.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, KnowledgeError> {
         let store = Self::open_raw(path)?;
         recovery::recover(store.repo())?;
