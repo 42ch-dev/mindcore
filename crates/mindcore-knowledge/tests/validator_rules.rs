@@ -1121,7 +1121,10 @@ fn tombstone_refuses_move_split_and_rename() {
     // A tombstone may declare `Delete` only: every other entry kind requires
     // surviving byte content and refuses with `lineage_target_not_new_only`,
     // even when the target document's own candidate carries the target.
-    let parent = parent(1, &[ALPHA, BETA]);
+    let parent = parent(
+        1,
+        &[ALPHA, BETA, ("epsilon", "Epsilon", 2, "Body of epsilon.")],
+    );
     let compilation = empty_compilation();
     let other_candidate = compiled(OTHER_PATH, &[("gamma", "Gamma", 2, "Body of alpha.")]);
     let manifest = manifest_of(vec![
@@ -1135,6 +1138,19 @@ fn tombstone_refuses_move_split_and_rename() {
             from: "beta".to_string(),
             to: "delta".to_string(),
         },
+        ManifestEntry::Split {
+            from: "epsilon".to_string(),
+            targets: vec![
+                SplitTarget {
+                    document: document(),
+                    section: "zeta".to_string(),
+                },
+                SplitTarget {
+                    document: other_document(),
+                    section: "eta".to_string(),
+                },
+            ],
+        },
     ]);
     let fixture = Fixture {
         parent: Some(&parent),
@@ -1145,7 +1161,11 @@ fn tombstone_refuses_move_split_and_rename() {
     let validation = validate(&compilation, &fixture);
     assert_eq!(
         rules(&validation),
-        vec![LINEAGE_TARGET_NOT_NEW_ONLY, LINEAGE_TARGET_NOT_NEW_ONLY]
+        vec![
+            LINEAGE_TARGET_NOT_NEW_ONLY,
+            LINEAGE_TARGET_NOT_NEW_ONLY,
+            LINEAGE_TARGET_NOT_NEW_ONLY
+        ]
     );
     assert!(validation.accepted.is_none());
 }

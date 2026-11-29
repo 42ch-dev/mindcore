@@ -241,20 +241,45 @@ fn check_manifest(
             .get(document)
             .map(|index| &candidate.named_documents[*index])
     };
-    // One `(candidate ids, parent ids)` pair per named document, built once.
-    let document_sets: Vec<(&DocumentRef, HashSet<&str>, HashSet<&str>)> = candidate
-        .named_documents
-        .iter()
-        .map(|named| {
-            (
-                named.document,
-                id_set(named.candidate),
-                named
-                    .parent
-                    .map_or_else(HashSet::new, |parent| id_set(&parent.compilation)),
-            )
-        })
-        .collect();
+    // One `(candidate ids, parent ids)` pair per named document, built once
+    // and indexed by document.
+    let document_sets: std::collections::HashMap<&DocumentRef, (HashSet<&str>, HashSet<&str>)> =
+        candidate
+            .named_documents
+            .iter()
+            .map(|named| {
+                (
+                    named.document,
+                    (
+                        id_set(named.candidate),
+                        named
+                            .parent
+                            .map_or_else(HashSet::new, |parent| id_set(&parent.compilation)),
+                    ),
+                )
+            })
+            .collect();
+    // Fingerprint lookups for the fingerprint comparisons: the write's own
+    // parent and candidate indexed once, plus one lazily-built index per
+    // cross-document target compilation. Move fingerprints never scan a
+    // section vector.
+    fn fingerprint_index<'c>(
+        compilation: &'c Compilation,
+    ) -> std::collections::HashMap<&'c str, &'c str> {
+        compilation
+            .sections
+            .iter()
+            .map(|section| (section.id.as_str(), section.fingerprint.as_str()))
+            .collect()
+    }
+    let own_parent_fingerprints = candidate
+        .parent
+        .map(|parent| fingerprint_index(&parent.compilation));
+    let own_candidate_fingerprints = fingerprint_index(candidate.compilation);
+    let mut foreign_fingerprints: std::collections::HashMap<
+        &DocumentRef,
+        std::collections::HashMap<&str, &str>,
+    > = std::collections::HashMap::new();
 
     // The compilation pair a target is validated against: same-document
     // targets check the write's own candidate/parent, cross-document targets
@@ -310,9 +335,8 @@ fn check_manifest(
                     Some((&candidate_ids, &candidate_parent_ids))
                 } else {
                     document_sets
-                        .iter()
-                        .find(|(named, _, _)| *named == *document)
-                        .map(|(_, candidate_ids, parent_ids)| (candidate_ids, parent_ids))
+                        .get(document)
+                        .map(|(candidate_ids, parent_ids)| (candidate_ids, parent_ids))
                 };
                 if let Some((target_candidate_ids, target_parent_ids)) = target_pair {
                     if !target_candidate_ids.contains(target) || target_parent_ids.contains(target)
@@ -364,29 +388,25 @@ fn check_manifest(
                 // A missing side is already refused by its own rule, so this
                 // rule compares only what exists; either mismatch is one
                 // violation of the one rule.
-                let from_fingerprint = candidate.parent.and_then(|parent| {
-                    parent
-                        .compilation
-                        .sections
-                        .iter()
-                        .find(|section| section.id == *from)
-                        .map(|section| section.fingerprint.as_str())
-                });
+                let from_fingerprint = own_parent_fingerprints
+                    .as_ref()
+                    .and_then(|index| index.get(from).copied());
                 if let Some(from_fingerprint) = from_fingerprint {
                     let declared_differs = to_fingerprint != from_fingerprint;
-                    let target_compilation = if target_document == candidate.document {
-                        Some(candidate.compilation)
+                    let target_fingerprints = if target_document == candidate.document {
+                        Some(&own_candidate_fingerprints)
+                    } else if let Some(named) = named(target_document) {
+                        Some(
+                            &*foreign_fingerprints
+                                .entry(target_document)
+                                .or_insert_with(|| fingerprint_index(named.candidate)),
+                        )
                     } else {
-                        named(target_document).map(|named| named.candidate)
+                        None
                     };
-                    let target_differs = target_compilation
-                        .and_then(|compilation| {
-                            compilation
-                                .sections
-                                .iter()
-                                .find(|section| section.id == *to)
-                        })
-                        .is_some_and(|to_section| to_section.fingerprint != from_fingerprint);
+                    let target_differs = target_fingerprints
+                        .and_then(|index| index.get(to.as_str()))
+                        .is_some_and(|fingerprint| *fingerprint != from_fingerprint);
                     if declared_differs || target_differs {
                         out.push(lineage_violation(LINEAGE_MOVE_FINGERPRINT, Some(index)));
                     }
@@ -492,22 +512,25 @@ pub fn classify(
             .get(id)
             .map(|index| &candidate.sections[*index])
     };
-    // The entry declaring `from`, but only when the declaring document is the
-    // candidate document itself: entries are document-scoped, so an entry
-    // some other document declared never matches here.
-    let entry_for = |from: &str| {
-        accepted.iter().find_map(|write| {
-            if write.document != document {
-                return None;
-            }
-            write.lineage.entries.iter().find(|entry| match entry {
-                ValidatedEntry::Rename { from: f, .. }
-                | ValidatedEntry::Move { from: f, .. }
-                | ValidatedEntry::Split { from: f, .. }
-                | ValidatedEntry::Delete { from: f } => f == from,
+    // The candidate document's own accepted entries indexed by `from` once:
+    // entries are document-scoped, so an entry some other document declared
+    // never appears here at all.
+    let own_entries: std::collections::HashMap<&str, &ValidatedEntry> = accepted
+        .iter()
+        .filter(|write| write.document == document)
+        .flat_map(|write| {
+            write.lineage.entries.iter().map(|entry| {
+                let from = match entry {
+                    ValidatedEntry::Rename { from, .. }
+                    | ValidatedEntry::Move { from, .. }
+                    | ValidatedEntry::Split { from, .. }
+                    | ValidatedEntry::Delete { from } => from.as_str(),
+                };
+                (from, entry)
             })
         })
-    };
+        .collect();
+    let entry_for = |from: &str| own_entries.get(from).copied();
     // True when the id is a target of some accepted entry *for this
     // document* — from any write in the operation, the document's own or
     // another's. A target is an identity succession, never an addition.
