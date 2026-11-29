@@ -52,7 +52,7 @@ mod stage;
 pub use objects::reads;
 
 pub use objects::{read_attribution, Attribution, Dependency};
-pub use refs::operation_id;
+pub use refs::{operation_id, OperationId};
 
 pub use recovery::SettledRecord;
 pub use stage::AttemptState;
@@ -486,7 +486,7 @@ impl GitDocumentStore {
 
     /// Settle every decided batch that has no settled record, in ascending ref order.
     /// Returns the operations this pass settled; a busy target leaves its batch decided.
-    pub fn settle_pending(&self) -> Result<Vec<String>, KnowledgeError> {
+    pub fn settle_pending(&self) -> Result<Vec<OperationId>, KnowledgeError> {
         recovery::settle_pending(self.repo())
     }
 
@@ -502,17 +502,20 @@ impl GitDocumentStore {
     /// not pending; a decision whose record appears after this read was genuinely pending when
     /// it was answered. The reverse order — snapshot the settled archive, then list decisions —
     /// could report a batch that settled between the two listings.
-    pub fn pending_batches(&self) -> Result<Vec<String>, KnowledgeError> {
+    pub fn pending_batches(&self) -> Result<Vec<OperationId>, KnowledgeError> {
         let repo = self.repo();
         let operations = operation_ids(repo, "batch")?;
         // A test can park here — after the listing, before the outcome reads. This is the exact
         // window in which a settlement writes its durable record while its decision ref still
         // exists, so a snapshot taken before the listing could report the batch as pending.
         #[cfg(test)]
-        stage::gate::wait(&format!("pending-batches:{operations:?}"));
+        stage::gate::wait(&format!(
+            "pending-batches:{:?}",
+            operations.iter().map(OperationId::key).collect::<Vec<_>>()
+        ));
         let mut pending = Vec::new();
         for operation in operations {
-            if repo.read_ref(&refs::settled(&operation)?)?.is_none() {
+            if repo.read_ref(&refs::settled_of(&operation)?)?.is_none() {
                 pending.push(operation);
             }
         }
@@ -524,8 +527,8 @@ impl GitDocumentStore {
     /// The raw ref read, beside [`pending_batches`](Self::pending_batches)'s decided-and-unsettled
     /// answer: the receipt decider reads this first and the settled record second, the opposite of
     /// settlement's write order, so a batch settling between the two reads is never missed.
-    pub fn has_batch(&self, operation_id: &str) -> Result<bool, KnowledgeError> {
-        Ok(self.repo.read_ref(&refs::batch(operation_id)?)?.is_some())
+    pub fn has_batch(&self, operation: &OperationId) -> Result<bool, KnowledgeError> {
+        Ok(self.repo.read_ref(&refs::batch_of(operation)?)?.is_some())
     }
 
     /// The newest commit below `document`'s head carrying this request's and principal's
@@ -557,9 +560,9 @@ impl GitDocumentStore {
     /// The retained settlement record for `operation_id`, or `None` while undecided.
     pub fn settled_outcome(
         &self,
-        operation_id: &str,
+        operation: &OperationId,
     ) -> Result<Option<recovery::SettledRecord>, KnowledgeError> {
-        recovery::settled_outcome(self.repo(), operation_id)
+        recovery::settled_outcome(self.repo(), operation)
     }
 
     /// `document`'s head commit and the attribution it carries; `None` when no head exists.
@@ -600,7 +603,7 @@ impl GitDocumentStore {
 ///
 /// An operation id is the ref's last component, encoded like every other component; the
 /// batch reader decodes it the same way, so the two agree on the spelling.
-fn operation_ids(repo: &Repo, namespace: &str) -> Result<Vec<String>, KnowledgeError> {
+fn operation_ids(repo: &Repo, namespace: &str) -> Result<Vec<OperationId>, KnowledgeError> {
     let mut ids = Vec::new();
     for (name, _) in repo.list_refs(&format!("{}/{namespace}/", refs::ROOT))? {
         if let Some(operation) = refs::operation_of(&name, namespace) {
@@ -696,6 +699,14 @@ impl DocumentStore for GitDocumentStore {
 mod tests {
     use super::*;
     use crate::store::objects::{read_trailers, write_document};
+
+    fn op(id: &str) -> refs::OperationId {
+        refs::OperationId::parse(id).expect("operation id")
+    }
+
+    fn keys(operations: &[refs::OperationId]) -> Vec<String> {
+        operations.iter().map(refs::OperationId::key).collect()
+    }
 
     fn store() -> (tempfile::TempDir, Repo) {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -1120,11 +1131,11 @@ mod tests {
             .expect("batch");
 
         assert_eq!(
-            store.pending_batches().expect("pending"),
+            keys(&store.pending_batches().expect("pending")),
             vec!["op-pending".to_owned()]
         );
         assert_eq!(
-            store.settle_pending().expect("settle"),
+            keys(&store.settle_pending().expect("settle")),
             vec!["op-pending".to_owned()]
         );
         assert!(store.pending_batches().expect("pending").is_empty());
@@ -1140,11 +1151,11 @@ mod tests {
         {
             let operation = refs::operation_id(&principal, "req-1").expect("operation id");
             assert!(
-                operation.len() > refs::MAX_COMPONENT,
+                operation.key().len() > refs::MAX_COMPONENT,
                 "the qualified id exceeds one component"
             );
             let lineage = LineageRecord {
-                operation_id: operation.clone(),
+                operation_id: operation.key(),
                 bindings: Vec::new(),
             };
             store
@@ -1152,7 +1163,7 @@ mod tests {
                 .await
                 .expect("lineage under a qualified id");
             assert_eq!(
-                store.lineage(&operation).await.expect("lineage"),
+                store.lineage(&operation.key()).await.expect("lineage"),
                 Some(lineage.clone())
             );
 
@@ -1170,7 +1181,7 @@ mod tests {
                 .expect("stage");
             store
                 .publish_batch(
-                    &operation,
+                    &operation.key(),
                     &attempt,
                     std::slice::from_ref(&candidate),
                     Some(&lineage),
@@ -1217,7 +1228,7 @@ mod tests {
             .await
             .expect("batch");
         assert_eq!(
-            store.pending_batches().expect("pending"),
+            keys(&store.pending_batches().expect("pending")),
             vec![operation.to_owned()],
             "the listing answers the decoded bare id"
         );
@@ -1231,8 +1242,127 @@ mod tests {
             "the reopen settled the pending batch"
         );
         assert!(reopened
-            .settled_outcome(operation)
+            .settled_outcome(&op(operation))
             .expect("settled")
+            .is_some());
+    }
+
+    /// A one-segment layout id may contain a `/` once decoded. Its shape comes from the ref's
+    /// segment count, so recovery settles it instead of reading it as a qualified id.
+    #[tokio::test]
+    async fn a_slash_bearing_bare_operation_id_is_listed_and_settled_after_a_reopen() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let operation = "p/h";
+        let store = GitDocumentStore::init(dir.path()).expect("bare repository");
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let document = mind_contract("slash-op");
+        let candidate = store
+            .stage(StageRequest {
+                document: &document,
+                path: "docs/a.md",
+                bytes: b"# S\n",
+                expected_base: None,
+                attempt: &attempt,
+            })
+            .await
+            .expect("stage");
+        store
+            .publish_batch(
+                operation,
+                &attempt,
+                std::slice::from_ref(&candidate),
+                None,
+                false,
+            )
+            .await
+            .expect("batch");
+        assert_eq!(
+            store.pending_batches().expect("pending"),
+            vec![op(operation)],
+            "the listing answers the one-segment shape"
+        );
+        drop(store);
+
+        let reopened = GitDocumentStore::open(dir.path()).expect("reopen");
+        assert!(
+            reopened.pending_batches().expect("pending").is_empty(),
+            "the reopen settled the slash-bearing bare decision"
+        );
+        assert!(reopened
+            .settled_outcome(&op(operation))
+            .expect("settled")
+            .is_some());
+    }
+
+    /// A bare id whose text ends in 32 hex characters is not a qualified one: the one-segment ref
+    /// and `p/<digest>` are two different operations, and the listing keeps them apart.
+    #[tokio::test]
+    async fn a_digest_shaped_bare_operation_id_does_not_resolve_to_a_qualified_one() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = GitDocumentStore::init(dir.path()).expect("bare repository");
+        let digest = "0123456789abcdef0123456789abcdef";
+        let qualified = refs::OperationId::Qualified {
+            principal: "p".to_owned(),
+            request_digest: digest.to_owned(),
+        };
+        let bare = refs::OperationId::Bare(format!("p/{digest}"));
+
+        // Decide one real qualified batch, then keep a one-segment ref to the same decision: the
+        // exact durable pair the old layout could leave behind.
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let document = mind_contract("digest-shaped");
+        let candidate = store
+            .stage(StageRequest {
+                document: &document,
+                path: "docs/a.md",
+                bytes: b"# D\n",
+                expected_base: None,
+                attempt: &attempt,
+            })
+            .await
+            .expect("stage");
+        store
+            .publish_batch(
+                &qualified.key(),
+                &attempt,
+                std::slice::from_ref(&candidate),
+                None,
+                false,
+            )
+            .await
+            .expect("batch");
+        let decision = store
+            .repo()
+            .read_ref(&refs::batch_of(&qualified).expect("ref"))
+            .expect("read")
+            .expect("decision");
+        assert_eq!(
+            store
+                .repo()
+                .cas_create(&refs::batch_of(&bare).expect("ref"), decision),
+            Ok(Cas::Applied)
+        );
+
+        let listed = store.pending_batches().expect("pending");
+        assert!(
+            listed.contains(&bare),
+            "the one-segment decision is listed as itself: {listed:?}"
+        );
+        assert!(
+            listed.contains(&qualified),
+            "the qualified decision is unaffected: {listed:?}"
+        );
+        assert_ne!(
+            refs::settled_of(&bare).expect("bare ref"),
+            refs::settled_of(&qualified).expect("qualified ref")
+        );
+
+        // Both settle under their own ids; neither lookup reads the other's record.
+        assert_eq!(store.settle_pending().expect("settle").len(), 2);
+        assert!(store.settled_outcome(&bare).expect("bare record").is_some());
+        assert!(store
+            .settled_outcome(&qualified)
+            .expect("qualified record")
             .is_some());
     }
 
@@ -1264,7 +1394,7 @@ mod tests {
             .await
             .expect("batch");
         assert_eq!(
-            store.pending_batches().expect("pending"),
+            keys(&store.pending_batches().expect("pending")),
             vec!["op-settled-mid-read".to_owned()]
         );
 
@@ -1309,7 +1439,7 @@ mod tests {
         );
 
         assert_eq!(
-            settling.join().expect("thread").expect("settle"),
+            keys(&settling.join().expect("thread").expect("settle")),
             vec!["op-settled-mid-read".to_owned()]
         );
         assert!(store.pending_batches().expect("pending").is_empty());
@@ -1344,7 +1474,7 @@ mod tests {
 
         let read_only = GitDocumentStore::open_raw(dir.path()).expect("read-only");
         assert_eq!(
-            read_only.pending_batches().expect("pending"),
+            keys(&read_only.pending_batches().expect("pending")),
             vec!["op-read-only".to_owned()]
         );
         assert_eq!(

@@ -141,37 +141,85 @@ pub fn attempt(attempt: &str) -> Result<String, KnowledgeError> {
 /// while a request id admits 128 — the digest makes the operation id independent of that limit
 /// (`write-entry-orchestration.md` §2.5). The gate passes this value to `publish_batch` /
 /// `settle_pending`.
-pub fn operation_id(principal_id: &str, request_id: &str) -> Result<String, KnowledgeError> {
-    Ok(format!(
-        "{}/{}",
-        enc("principal id", principal_id.as_bytes())?,
-        crate::digest::digest(request_id.as_bytes())
-    ))
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OperationId {
+    /// One ref segment: an operation a caller named before the principal became part of the id.
+    /// The value is decoded, and it may itself contain a `/`.
+    Bare(String),
+    /// Two ref segments: `enc(principal_id)` and the fixed-width request digest, as written.
+    Qualified {
+        principal: String,
+        request_digest: String,
+    },
 }
 
-/// Validate an operation id by its shape, the way the operation refs will spell it.
-///
-/// A qualified id is a canonical escaped principal plus a 32-character request digest; each segment
-/// is checked on its own (the principal after decode/re-encode, the digest as lowercase hex). A bare
-/// id is one component and must fit the component limit. The joined id is never compared with the
-/// component limit: the principal's escaping can make the qualified id longer than any one segment,
-/// and only the assembled ref (checked against [`MAX_REF`] by the constructor) is a ref.
-pub fn validate_operation(operation_id: &str) -> Result<(), KnowledgeError> {
-    match operation_id.split_once('/') {
-        Some((principal, request_digest)) => {
-            let canonical = enc("principal id", &dec(principal))?;
-            if canonical != principal || !is_request_digest(request_digest) {
-                return Err(KnowledgeError::InvalidDocument(
-                    "the operation id is not the canonical principal-qualified form".to_owned(),
-                ));
+impl OperationId {
+    /// Build the qualified id for one principal's request.
+    pub fn qualified(principal_id: &str, request_id: &str) -> Result<Self, KnowledgeError> {
+        Ok(Self::Qualified {
+            principal: enc("principal id", principal_id.as_bytes())?,
+            request_digest: crate::digest::digest(request_id.as_bytes()),
+        })
+    }
+
+    /// Build a bare id, refusing one that cannot be a ref component.
+    pub fn bare(value: &str) -> Result<Self, KnowledgeError> {
+        enc("operation id", value.as_bytes())?;
+        Ok(Self::Bare(value.to_owned()))
+    }
+
+    /// The caller boundary: a string is the canonical qualified spelling when its one `/` is
+    /// followed by 32 lowercase hex digits and its principal is canonical; anything else is a bare
+    /// id. Listings never use this — they carry the shape from the ref (`operation_of`).
+    pub fn parse(value: &str) -> Result<Self, KnowledgeError> {
+        if let Some((principal, request_digest)) = value.split_once('/') {
+            if is_request_digest(request_digest)
+                && enc("principal id", &dec(principal))? == principal
+            {
+                return Ok(Self::Qualified {
+                    principal: principal.to_owned(),
+                    request_digest: request_digest.to_owned(),
+                });
             }
-            Ok(())
         }
-        None => {
-            enc("operation id", operation_id.as_bytes())?;
-            Ok(())
+        Self::bare(value)
+    }
+
+    /// The canonical spelling for logs, reports and the operation fence key.
+    pub fn key(&self) -> String {
+        match self {
+            Self::Bare(value) => value.clone(),
+            Self::Qualified {
+                principal,
+                request_digest,
+            } => format!("{principal}/{request_digest}"),
         }
     }
+
+    /// The value the ref constructors append after their namespace, validated by shape.
+    fn ref_suffix(&self) -> Result<String, KnowledgeError> {
+        match self {
+            Self::Bare(value) => enc("operation id", value.as_bytes()),
+            Self::Qualified {
+                principal,
+                request_digest,
+            } => {
+                if enc("principal id", &dec(principal))? != *principal
+                    || !is_request_digest(request_digest)
+                {
+                    return Err(KnowledgeError::InvalidDocument(
+                        "the operation id is not the canonical principal-qualified form".to_owned(),
+                    ));
+                }
+                Ok(format!("{principal}/{request_digest}"))
+            }
+        }
+    }
+}
+
+/// The qualified operation id for one principal's request (§2.5).
+pub fn operation_id(principal_id: &str, request_id: &str) -> Result<OperationId, KnowledgeError> {
+    OperationId::qualified(principal_id, request_id)
 }
 
 /// Whether `value` is the request segment of a qualified operation id: 32 lowercase hex digits.
@@ -182,24 +230,15 @@ fn is_request_digest(value: &str) -> bool {
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// One operation ref: a qualified id is two segments, a bare id is one.
+/// One operation ref from a shape-carrying id.
 ///
-/// The segments of a qualified id are already `enc`/digest output from [`operation_id`], so they are
-/// inserted verbatim — re-encoding the principal would escape every `%` a second time, and the
-/// request digest is not an escaped value at all. They are still checked once so a caller cannot
-/// inject a non-canonical principal or a malformed digest. Production names every operation through
-/// [`operation_id`]; the one-component form is the store's own tests and any operation a caller
-/// named before the principal became part of the id.
-fn operation_ref(namespace: &str, operation_id: &str) -> Result<String, KnowledgeError> {
-    validate_operation(operation_id)?;
-    let name = match operation_id.split_once('/') {
-        // The qualified id is already the canonical two-segment spelling.
-        Some(_) => format!("{ROOT}/{namespace}/{operation_id}"),
-        None => format!(
-            "{ROOT}/{namespace}/{}",
-            enc("operation id", operation_id.as_bytes())?
-        ),
-    };
+/// The segments of a qualified id are already `enc`/digest output, so they are inserted verbatim —
+/// re-encoding the principal would escape every `%` a second time, and the digest is not an escaped
+/// value. A bare id is encoded once, as one component. The assembled ref is checked against
+/// [`MAX_REF`]; the joined id is never compared with the component limit, which its escaped
+/// principal may legitimately exceed.
+fn operation_ref(namespace: &str, operation: &OperationId) -> Result<String, KnowledgeError> {
+    let name = format!("{ROOT}/{namespace}/{}", operation.ref_suffix()?);
     if name.len() > MAX_REF {
         return Err(KnowledgeError::InvalidDocument(format!(
             "the {namespace} ref would exceed {MAX_REF} bytes"
@@ -210,36 +249,65 @@ fn operation_ref(namespace: &str, operation_id: &str) -> Result<String, Knowledg
 
 /// The operation id a `batch/`, `lineage/` or `settled/` ref name carries.
 ///
-/// Two segments are a qualified id — `enc(principal)` and the 32-character request digest, returned
-/// verbatim because the constructors insert them as they are. One segment is a bare id, returned
-/// **decoded** so a consumer that builds its sibling ref encodes it exactly once. `None` for a name
-/// outside the namespace, an empty segment, or more than two segments.
-pub fn operation_of(name: &str, namespace: &str) -> Option<String> {
+/// The shape comes from the **segment count**, never from the decoded text: one segment is a bare id
+/// (decoded once), two are a qualified id whose segments are taken as written. A bare id can decode
+/// to a string containing `/` (a legacy `p/h`), so re-inferring the shape from the value would turn
+/// it into a different operation. `None` for a name outside the namespace, an empty segment, more
+/// than two segments, or segments that are not a canonical qualified spelling.
+pub fn operation_of(name: &str, namespace: &str) -> Option<OperationId> {
     let suffix = name.strip_prefix(&format!("{ROOT}/{namespace}/"))?;
     let mut segments = suffix.split('/');
     let first = segments.next().filter(|segment| !segment.is_empty())?;
     match segments.next() {
-        Some(second) if !second.is_empty() => Some(format!("{first}/{second}")),
+        Some(second) if !second.is_empty() => {
+            if segments.next().is_some()
+                || !is_request_digest(second)
+                || enc("principal id", &dec(first)).ok()? != first
+            {
+                return None;
+            }
+            Some(OperationId::Qualified {
+                principal: first.to_owned(),
+                request_digest: second.to_owned(),
+            })
+        }
         Some(_) => None,
-        // A bare id is decoded once: consumers hand it back to a ref constructor, which encodes it
-        // exactly once. Returning the escaped spelling here would double-encode it on recovery.
-        None => Some(String::from_utf8_lossy(&dec(first)).into_owned()),
+        None => Some(OperationId::Bare(
+            String::from_utf8_lossy(&dec(first)).into_owned(),
+        )),
     }
 }
 
 /// `refs/mindcore/batch/<op>` — the decision ref, deleted at settlement.
-pub fn batch(operation_id: &str) -> Result<String, KnowledgeError> {
-    operation_ref("batch", operation_id)
+pub fn batch_of(operation: &OperationId) -> Result<String, KnowledgeError> {
+    operation_ref("batch", operation)
 }
 
 /// `refs/mindcore/lineage/<op>` — the retained lineage record.
-pub fn lineage(operation_id: &str) -> Result<String, KnowledgeError> {
-    operation_ref("lineage", operation_id)
+pub fn lineage_of(operation: &OperationId) -> Result<String, KnowledgeError> {
+    operation_ref("lineage", operation)
 }
 
 /// `refs/mindcore/settled/<op>` — the retained settlement record.
+pub fn settled_of(operation: &OperationId) -> Result<String, KnowledgeError> {
+    operation_ref("settled", operation)
+}
+
+/// The caller-spelling forms of the three constructors: a string is parsed once at this boundary.
+/// A consumer of a listing must use [`operation_of`] and the `*_of` constructors instead.
+#[cfg(test)]
+pub fn batch(operation_id: &str) -> Result<String, KnowledgeError> {
+    batch_of(&OperationId::parse(operation_id)?)
+}
+
+#[cfg(test)]
+pub fn lineage(operation_id: &str) -> Result<String, KnowledgeError> {
+    lineage_of(&OperationId::parse(operation_id)?)
+}
+
+#[cfg(test)]
 pub fn settled(operation_id: &str) -> Result<String, KnowledgeError> {
-    operation_ref("settled", operation_id)
+    settled_of(&OperationId::parse(operation_id)?)
 }
 
 fn checked(name: String) -> Result<String, KnowledgeError> {
@@ -417,16 +485,16 @@ mod tests {
         // fixed-width request digest, so the `/` between them is the only literal separator.
         let qualified = operation_id("peer.acme", "req/1").expect("operation id");
         let digest = crate::digest::digest(b"req/1");
-        assert_eq!(qualified, format!("peer%2Eacme/{digest}"));
+        assert_eq!(qualified.key(), format!("peer%2Eacme/{digest}"));
         let expected_ref = format!("refs/mindcore/settled/peer%2Eacme/{digest}");
-        assert_eq!(settled(&qualified).expect("settled"), expected_ref);
+        assert_eq!(settled_of(&qualified).expect("settled"), expected_ref);
         assert_eq!(
-            operation_of(&expected_ref, "settled").as_deref(),
-            Some(qualified.as_str())
+            operation_of(&expected_ref, "settled"),
+            Some(qualified.clone())
         );
         assert_eq!(
-            operation_of("refs/mindcore/settled/op%201", "settled").as_deref(),
-            Some("op 1")
+            operation_of("refs/mindcore/settled/op%201", "settled"),
+            Some(OperationId::Bare("op 1".to_owned()))
         );
         // Two candidates of one document under one attempt never collide.
         let other =
@@ -450,7 +518,8 @@ mod tests {
         );
         for request in [ascii, escaped_too_long] {
             let operation = operation_id("peer.acme", &request).expect("operation id");
-            let digest = operation.rsplit_once('/').expect("two segments").1;
+            let key = operation.key();
+            let digest = key.rsplit_once('/').expect("two segments").1;
             assert_eq!(digest.len(), 32);
             assert!(
                 digest
@@ -458,10 +527,10 @@ mod tests {
                     .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f')),
                 "the request segment is lowercase hex: {digest}"
             );
-            let name = settled(&operation).expect("settled ref");
+            let name = settled_of(&operation).expect("settled ref");
             assert_eq!(
-                operation_of(&name, "settled").as_deref(),
-                Some(operation.as_str()),
+                operation_of(&name, "settled"),
+                Some(operation.clone()),
                 "the ref answers the operation id it was built from"
             );
         }
@@ -473,18 +542,15 @@ mod tests {
         // qualified id is longer than one ref component, which the whole-id check refused.
         for principal in ["é".repeat(16), "a".repeat(MAX_COMPONENT - 1)] {
             let operation = operation_id(&principal, "req").expect("operation id");
+            let key = operation.key();
             assert!(
-                operation.len() > MAX_COMPONENT,
-                "the qualified id exceeds one component: {operation}"
+                key.len() > MAX_COMPONENT,
+                "the qualified id exceeds one component: {key}"
             );
-            assert_eq!(operation.split('/').count(), 2);
-            let batch = batch(&operation).expect("batch ref");
+            assert_eq!(key.split('/').count(), 2);
+            let batch = batch_of(&operation).expect("batch ref");
             assert!(batch.len() <= MAX_REF);
-            assert_eq!(
-                operation_of(&batch, "batch").as_deref(),
-                Some(operation.as_str())
-            );
-            validate_operation(&operation).expect("valid by shape");
+            assert_eq!(operation_of(&batch, "batch"), Some(operation.clone()));
         }
     }
 

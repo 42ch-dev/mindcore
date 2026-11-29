@@ -61,6 +61,10 @@ pub async fn publish_batch(
     record: Option<&LineageRecord>,
     require_atomic: bool,
 ) -> Result<BatchOutcome, KnowledgeError> {
+    // The caller's spelling is parsed once here; every ref and the fence use the shape-carrying
+    // value, so a bare id is never re-inferred from a decoded string later.
+    let operation = refs::OperationId::parse(operation_id)?;
+
     // Steps 1–3, before the fence: they consult no ref this call would edit, and a
     // refusal must not create the fence file.
     stage::require_live(repo, attempt)?;
@@ -120,7 +124,7 @@ pub async fn publish_batch(
     // it. Taken only now — the candidate and parent checks above are reads this
     // operation owns, and a lock taken earlier would refuse a legal operation id
     // before the seam's own order reaches those checks.
-    let operation = stage::OperationFence::acquire(repo, operation_id)?;
+    let operation_fence = stage::OperationFence::acquire(repo, &operation)?;
 
     // Step 7: a decision ref that already exists, from this call or from a settled
     // operation, refuses the id outright.
@@ -142,8 +146,8 @@ pub async fn publish_batch(
     // Step 10, the decision: the record commit first, then the ref. A crash between
     // them leaves an unreachable object and an undecided operation whose staging set
     // is intact, so the caller retries the same operation id.
-    let decision = decide(repo, operation_id, attempt, &targets)?;
-    match repo.cas_create(&refs::batch(operation_id)?, decision)? {
+    let decision = decide(repo, &operation, attempt, &targets)?;
+    match repo.cas_create(&refs::batch_of(&operation)?, decision)? {
         Cas::Applied => {}
         // A concurrent decider of the same id: its ref is the answer.
         Cas::Refused(Precondition::Exists) => {
@@ -156,7 +160,7 @@ pub async fn publish_batch(
     // the decision ref's creation. The head swaps below are per document and need
     // only the attempt fence, so a same-id lineage writer is not made to wait behind
     // every unrelated publication.
-    drop(operation);
+    drop(operation_fence);
 
     // Step 11: one head compare-and-swap per target, in input order, and the
     // staging refs stay exactly where they are.
@@ -385,12 +389,12 @@ fn head_commit(
 /// Deterministic, so a retried write of the same decision yields the same object id.
 fn decide(
     repo: &Repo,
-    operation_id: &str,
+    operation: &refs::OperationId,
     attempt: &AttemptCredential,
     targets: &[Target<'_>],
 ) -> Result<gix::hash::ObjectId, KnowledgeError> {
     let record = BatchRecord {
-        operation_id: operation_id.to_owned(),
+        operation_id: operation.key(),
         attempt: attempt.0.clone(),
         targets: targets
             .iter()

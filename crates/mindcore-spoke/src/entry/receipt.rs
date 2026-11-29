@@ -23,7 +23,9 @@
 //! back and never past the intent's `created_at`.
 
 use chrono::DateTime;
-use mindcore_knowledge::store::{operation_id, AttemptState, GitDocumentStore, SettledRecord};
+use mindcore_knowledge::store::{
+    operation_id, AttemptState, GitDocumentStore, OperationId, SettledRecord,
+};
 use mindcore_spi::knowledge::{DocumentRef, KnowledgeError};
 use mindcore_sqlite::entry::{read_intent, settle_intent, ClaimTarget, ReceiptState, WriteIntent};
 use serde::{Deserialize, Serialize};
@@ -106,7 +108,7 @@ pub async fn receipt(
     let decided = ok!(document(store.has_batch(&operation)));
     #[cfg(test)]
     if decided {
-        gate::park(&format!("receipt-batch:{operation}"));
+        gate::park(&format!("receipt-batch:{}", operation.key()));
     }
     if decided {
         if let Some(record) = ok!(document(store.settled_outcome(&operation))) {
@@ -313,7 +315,7 @@ fn created_at_seconds(intent: &WriteIntent) -> SpokeResult<i64> {
 }
 
 /// The principal-qualified operation id every store lookup is addressed by (§2.5).
-fn operation(principal_id: &str, request_id: &str) -> SpokeResult<String> {
+fn operation(principal_id: &str, request_id: &str) -> SpokeResult<OperationId> {
     match operation_id(principal_id, request_id) {
         Ok(operation) => SpokeResult::Ok(operation),
         Err(error) => spoke_reject(
@@ -571,13 +573,19 @@ mod tests {
         };
         fixture
             .store
-            .publish_batch(&operation, &attempt, &[a.clone(), b.clone()], None, false)
+            .publish_batch(
+                &operation.key(),
+                &attempt,
+                &[a.clone(), b.clone()],
+                None,
+                false,
+            )
             .await
             .expect("the decision");
 
         let pool = fixture.db.pool.clone();
         let store = Arc::clone(&fixture.store);
-        let key = format!("receipt-batch:{operation}");
+        let key = format!("receipt-batch:{}", operation.key());
         let reader = std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()

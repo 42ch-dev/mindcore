@@ -81,8 +81,9 @@ pub async fn write(repo: &Repo, record: &LineageRecord) -> Result<(), KnowledgeE
     // The decision check and the record's own ref create must be one step. A batch
     // decides under this same operation fence, so a writer that observed "no
     // decision" cannot pause and create `lineage/<op>` after a batch decided.
-    let _fence = super::stage::OperationFence::acquire(repo, &record.operation_id)?;
-    write_fenced(repo, record).await
+    let operation = refs::OperationId::parse(&record.operation_id)?;
+    let _fence = super::stage::OperationFence::acquire(repo, &operation)?;
+    write_fenced(repo, record, &operation).await
 }
 
 /// The body of [`write`] with the caller already holding the operation's fence.
@@ -90,13 +91,17 @@ pub async fn write(repo: &Repo, record: &LineageRecord) -> Result<(), KnowledgeE
 /// [`require_stored`] is called from inside a batch, which holds the fence itself, so
 /// it must not try to take it again: the lock is not re-entrant and the second
 /// acquire would block on the first.
-async fn write_fenced(repo: &Repo, record: &LineageRecord) -> Result<(), KnowledgeError> {
+async fn write_fenced(
+    repo: &Repo,
+    record: &LineageRecord,
+    operation: &refs::OperationId,
+) -> Result<(), KnowledgeError> {
     // The point a race test needs: after the decision read, before the record's ref
     // is created. It sits outside the fence, so removing the fence does not remove the
     // hook a test synchronises on — the hook stays reachable and the failure becomes
     // the late record. The read below is the one the fence makes conclusive.
     #[cfg(test)]
-    if !decided(repo, &record.operation_id)? {
+    if !decided_of(repo, operation)? {
         // Parks: the test holds the writer here, inside its operation fence, until the
         // contender has been seen contending. Signalling without waiting would let the
         // writer finish before the batch ever tried the lock, which is scheduling
@@ -106,7 +111,7 @@ async fn write_fenced(repo: &Repo, record: &LineageRecord) -> Result<(), Knowled
     // A decided operation id may not acquire a record afterwards: the record must be
     // stored before the decision, so attaching one late would describe a decision that
     // never saw it. Re-read after the gate, which is what the fence protects.
-    if decided(repo, &record.operation_id)? {
+    if decided_of(repo, operation)? {
         return Err(KnowledgeError::AlreadyExists(record.operation_id.clone()));
     }
     if let Some(existing) = read(repo, &record.operation_id).await? {
@@ -128,7 +133,7 @@ async fn write_fenced(repo: &Repo, record: &LineageRecord) -> Result<(), Knowled
     // record and nothing else.
     let tree = objects::single_entry_tree(&repo.local(), "lineage.json", blob)?;
     let commit = objects::record_commit_with_tree(&repo.local(), "mindcore lineage\n", tree)?;
-    match repo.cas_create(&refs::lineage(&record.operation_id)?, commit)? {
+    match repo.cas_create(&refs::lineage_of(operation)?, commit)? {
         Cas::Applied => Ok(()),
         // A concurrent writer of the same id: an identical record is still the
         // idempotent answer, a different one is the conflict.
@@ -142,8 +147,13 @@ async fn write_fenced(repo: &Repo, record: &LineageRecord) -> Result<(), Knowled
 
 /// Whether `operation_id` already decided a batch or settled one.
 pub fn decided(repo: &Repo, operation_id: &str) -> Result<bool, KnowledgeError> {
-    Ok(repo.read_ref(&refs::batch(operation_id)?)?.is_some()
-        || repo.read_ref(&refs::settled(operation_id)?)?.is_some())
+    decided_of(repo, &refs::OperationId::parse(operation_id)?)
+}
+
+/// [`decided`] for a shape-carrying id.
+fn decided_of(repo: &Repo, operation: &refs::OperationId) -> Result<bool, KnowledgeError> {
+    Ok(repo.read_ref(&refs::batch_of(operation)?)?.is_some()
+        || repo.read_ref(&refs::settled_of(operation)?)?.is_some())
 }
 
 /// The precondition a batch's step 9 states: the record must be stored, and it must
@@ -154,7 +164,8 @@ pub fn decided(repo: &Repo, operation_id: &str) -> Result<bool, KnowledgeError> 
 /// record that names an already-decided operation id is refused there for the same
 /// reason a direct call is: the decision never used it.
 pub async fn require_stored(repo: &Repo, record: &LineageRecord) -> Result<(), KnowledgeError> {
-    write_fenced(repo, record).await
+    let operation = refs::OperationId::parse(&record.operation_id)?;
+    write_fenced(repo, record, &operation).await
 }
 
 /// `lineage`: the retained record, or `None` when the operation has none.
@@ -162,7 +173,8 @@ pub async fn read(
     repo: &Repo,
     operation_id: &str,
 ) -> Result<Option<LineageRecord>, KnowledgeError> {
-    let name = refs::lineage(operation_id)?;
+    let operation = refs::OperationId::parse(operation_id)?;
+    let name = refs::lineage_of(&operation)?;
     let Some(commit) = repo.read_ref(&name)? else {
         return Ok(None);
     };
