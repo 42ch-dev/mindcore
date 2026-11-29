@@ -383,12 +383,12 @@ mod tests {
             let second = second.clone();
             tokio::spawn(async move { store.publish(&loser, &second).await })
         };
-        handle.arrived.recv().expect("the publish reached the gate");
+        handle.arrived().expect("the publish reached the gate");
         store
             .publish(&winner, &first)
             .await
             .expect("winner publishes");
-        handle.release.send(()).expect("release the loser");
+        handle.release();
 
         assert_eq!(
             racing.await.expect("task"),
@@ -453,5 +453,108 @@ mod tests {
             stale(store.repo(), &candidate, 0),
             Err(mindcore_spi::knowledge::KnowledgeError::ProviderFailed(_))
         ));
+    }
+
+    // A real thread: the test blocks on the gate while the parked publish runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_publish_that_lost_the_race_to_discard_moves_no_head() {
+        // Two independently opened stores over one bare repository, the way two
+        // processes would meet. `publish` is parked after its first liveness read
+        // and before its fence, the second store revokes, and only the re-read
+        // inside the fence can keep the late publish from moving the head.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let first =
+            std::sync::Arc::new(GitDocumentStore::init(dir.path()).expect("bare repository"));
+        let second = GitDocumentStore::open(dir.path()).expect("second handle");
+
+        let attempt = first.begin_attempt().await.expect("attempt");
+        let document = entry("publish-race");
+        let candidate = stage_one(&first, &attempt, &document, None, b"# Raced\n").await;
+
+        let handle = crate::store::stage::gate::arm(&format!("fence:{}", attempt.0));
+        let racing = {
+            let first = std::sync::Arc::clone(&first);
+            let attempt = attempt.clone();
+            let candidate = candidate.clone();
+            tokio::spawn(async move { first.publish(&attempt, &candidate).await })
+        };
+        handle.arrived().expect("the publish reached the gate");
+
+        // The other handle releases the attempt while the publish is parked. Its
+        // own fence is free, so this completes.
+        second.discard(&attempt).await.expect("discard wins");
+        handle.release();
+
+        assert_eq!(
+            racing.await.expect("task"),
+            Err(mindcore_spi::knowledge::KnowledgeError::AttemptRevoked),
+            "revoked must win over expired, and the parking credential must survive"
+        );
+        assert_eq!(
+            second.head(&document).await.expect("head"),
+            None,
+            "a publish ordered after a completed discard moves no head"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stored_version_zero_is_corrupt_not_an_absent_head() {
+        // Versions start at one and zero spells "no head". A commit that stores
+        // zero must not read as a free id: the witness would otherwise answer
+        // `StaleBase { current: 0 }` for an occupied document.
+        let (_dir, store) = store().await;
+        let document = entry("zero-version");
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let candidate = stage_one(&store, &attempt, &document, None, b"# W\n").await;
+        let (address, _) = crate::store::objects::address_of(&document).expect("address");
+        let zero = crate::store::objects::write_record_document(
+            &store.repo().local(),
+            &format!(
+                "mindcore document v0\n\nDocument-Version: 0\nDocument-State: live\n\
+                 Document-Address: {address}/{}\n",
+                crate::store::refs::enc("entry id", document.entry_id.as_bytes()).expect("name")
+            ),
+        )
+        .expect("commit");
+        let name = crate::store::refs::document_head(&document).expect("ref");
+        store.repo().cas_create(&name, zero).expect("create");
+
+        assert!(matches!(
+            stale(store.repo(), &candidate, 0),
+            Err(mindcore_spi::knowledge::KnowledgeError::ProviderFailed(_))
+        ));
+        assert!(matches!(
+            store.head(&document).await,
+            Err(mindcore_spi::knowledge::KnowledgeError::ProviderFailed(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn gate_keys_are_unique_per_test() {
+        // Arming a key that is already armed is a test bug the gate refuses rather
+        // than silently displacing the other test's registration.
+        let key = format!("gate-uniqueness-{}", std::process::id());
+        let first = crate::store::stage::gate::arm(&key);
+        let second = std::panic::catch_unwind(|| crate::store::stage::gate::arm(&key));
+        assert!(second.is_err(), "double arming must be refused");
+        first.release();
+
+        // An armed key that no operation reaches fails the test quickly instead of
+        // hanging the suite: the arrival wait is bounded.
+        let unreached = crate::store::stage::gate::arm_within(
+            &format!("{key}-unreached"),
+            std::time::Duration::from_millis(20),
+        );
+        let outcome = unreached.arrived();
+        assert!(
+            outcome.is_err_and(|message| message.contains("no operation reached")),
+            "a missed key must fail fast and name itself"
+        );
+
+        // An armed key that is dropped unarms, so nothing is left parked on it.
+        let abandoned = crate::store::stage::gate::arm(&key);
+        drop(abandoned);
+        let again = crate::store::stage::gate::arm(&key);
+        again.release();
     }
 }

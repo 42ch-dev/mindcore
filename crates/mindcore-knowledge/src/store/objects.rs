@@ -92,6 +92,18 @@ pub fn single_entry_tree(
     write_tree_node(repo, name, EntryKind::Blob, oid)
 }
 
+/// Write one commit with the record identity and timestamp zero, carrying `message`
+/// verbatim over the empty tree.
+///
+/// This exists so a fixture can store a commit this store would never write — a
+/// malformed or hostile one — without going through [`write_document`]'s shape.
+pub fn write_record_document(
+    repo: &gix::Repository,
+    message: &str,
+) -> Result<ObjectId, KnowledgeError> {
+    record_commit_with_tree(repo, message, repo.empty_tree().id)
+}
+
 /// Write one commit with the record identity and timestamp zero around `tree`.
 pub fn record_commit_with_tree(
     repo: &gix::Repository,
@@ -284,6 +296,15 @@ pub fn read_trailers(repo: &gix::Repository, commit: ObjectId) -> Result<Trailer
     if !seen_version || !seen_state || trailers.address.is_none() {
         return Err(KnowledgeError::ProviderFailed(format!(
             "commit {commit} is not a document commit"
+        )));
+    }
+    // Versions start at one, and zero is this store's spelling for "no head". A
+    // stored zero would therefore read as an absent document — a corrupt commit
+    // masquerading as a free id — so it is refused here, at the one place every
+    // reader passes through.
+    if trailers.version == 0 {
+        return Err(KnowledgeError::ProviderFailed(format!(
+            "commit {commit} carries version 0, which is not a document version"
         )));
     }
     Ok(trailers)

@@ -54,54 +54,114 @@ static COUNTER: AtomicU64 = AtomicU64::new(0);
 /// parks the operation at exactly that point until the test says otherwise, so the
 /// interleaving is a fact rather than a hope. It is compiled out of every non-test
 /// build.
+///
+/// Registrations are keyed, not a single slot: two tests that run at once park on
+/// different keys and cannot consume or displace each other's. Every key names an
+/// attempt id, which is minted from a nanosecond stamp plus a counter, so the keys
+/// of two live tests never coincide.
+///
+/// The waits are bounded. A test whose operation never reaches its key fails with
+/// the key named instead of hanging the suite, and a parked operation whose test
+/// never releases it gives up the same way.
 #[cfg(test)]
 pub(crate) mod gate {
+    use std::collections::HashMap;
     use std::sync::mpsc::{Receiver, Sender};
-    use std::sync::Mutex;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Duration;
 
-    /// The operation's end of the gate: it reports arrival and then waits.
+    /// How long either side waits before calling the interleaving lost.
+    const TIMEOUT: Duration = Duration::from_secs(10);
+
+    /// The operation's end: it reports arrival and then waits for release.
     struct Parked {
         arrived: Sender<()>,
         release: Receiver<()>,
     }
 
-    /// The test's end: it waits for arrival and then lets the operation go.
+    /// The test's end: wait for the operation's arrival, then let it go.
+    ///
+    /// Dropping without releasing unarms the key, so a test that panics cannot
+    /// leave a later operation parked on it.
     pub(crate) struct Handle {
-        pub(crate) arrived: Receiver<()>,
-        pub(crate) release: Sender<()>,
+        key: String,
+        timeout: Duration,
+        arrived: Receiver<()>,
+        release: Option<Sender<()>>,
     }
 
-    static GATE: Mutex<Option<(String, Parked)>> = Mutex::new(None);
+    fn registry() -> &'static Mutex<HashMap<String, Parked>> {
+        static REGISTRY: OnceLock<Mutex<HashMap<String, Parked>>> = OnceLock::new();
+        REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    impl Handle {
+        /// Block until the parked operation arrives, failing after [`TIMEOUT`].
+        pub(crate) fn arrived(&self) -> Result<(), String> {
+            self.arrived.recv_timeout(self.timeout).map_err(|_| {
+                format!(
+                    "no operation reached gate `{}` within {:?}",
+                    self.key, self.timeout
+                )
+            })
+        }
+
+        pub(crate) fn release(mut self) {
+            if let Some(sender) = self.release.take() {
+                let _ = sender.send(());
+            }
+        }
+    }
+
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            // An armed key that no test released would park a later operation on
+            // this same key; the key is the attempt id, so that can only be this
+            // test's own operation. Remove it either way.
+            registry().lock().expect("gate").remove(&self.key);
+        }
+    }
 
     /// Park the next operation that reaches `key`, after reporting its arrival.
+    ///
+    /// Arming a key that is already armed is a test bug, not a race: it means two
+    /// tests minted the same key, which the attempt id makes impossible.
     pub(crate) fn arm(key: &str) -> Handle {
+        arm_within(key, TIMEOUT)
+    }
+
+    /// [`arm`] with a chosen bound, so a regression can prove the bound without
+    /// paying the production one.
+    pub(crate) fn arm_within(key: &str, timeout: Duration) -> Handle {
         let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
-        *GATE.lock().expect("gate") = Some((
+        let displaced = registry().lock().expect("gate").insert(
             key.to_owned(),
             Parked {
                 arrived: arrived_tx,
                 release: release_rx,
             },
-        ));
+        );
+        assert!(
+            displaced.is_none(),
+            "gate `{key}` was armed twice; keys must be unique per test"
+        );
         Handle {
+            key: key.to_owned(),
+            timeout,
             arrived: arrived_rx,
-            release: release_tx,
+            release: Some(release_tx),
         }
     }
 
     /// Wait at `key` while a test holds it armed. A no-op in every other test.
     pub(crate) fn wait(key: &str) {
-        let taken = {
-            let mut slot = GATE.lock().expect("gate");
-            match slot.as_ref() {
-                Some((armed, _)) if armed == key => slot.take().map(|(_, parked)| parked),
-                _ => None,
-            }
-        };
+        let taken = registry().lock().expect("gate").remove(key);
         if let Some(parked) = taken {
             let _ = parked.arrived.send(());
-            let _ = parked.release.recv();
+            if parked.release.recv_timeout(TIMEOUT).is_err() {
+                panic!("gate `{key}` was not released within {TIMEOUT:?}");
+            }
         }
     }
 }
@@ -861,9 +921,9 @@ mod tests {
         };
 
         // The stage is parked now, past its liveness read and short of the fence.
-        handle.arrived.recv().expect("the stage reached the gate");
+        handle.arrived().expect("the stage reached the gate");
         store.discard(&attempt).await.expect("discard wins");
-        handle.release.send(()).expect("release the stage");
+        handle.release();
 
         assert_eq!(
             racing.await.expect("task"),
