@@ -1118,15 +1118,24 @@ fn tombstone_validates_delete_against_the_parent() {
 
 #[test]
 fn tombstone_refuses_move_split_and_rename() {
-    // A tombstone may declare `Delete` only: every other entry kind requires
-    // surviving byte content and refuses with `lineage_target_not_new_only`,
-    // even when the target document's own candidate carries the target.
+    // A tombstone may declare `Delete` only. Every target below is genuinely
+    // new-only in its own document's candidate — B carries `gamma`, `zeta` and `theta`
+    // fresh — so the per-document target rule alone would accept all three
+    // entries. Only the tombstone refusal branch can reject them, which is
+    // what makes this fixture discriminate: dropping the branch flips it red.
     let parent = parent(
         1,
         &[ALPHA, BETA, ("epsilon", "Epsilon", 2, "Body of epsilon.")],
     );
     let compilation = empty_compilation();
-    let other_candidate = compiled(OTHER_PATH, &[("gamma", "Gamma", 2, "Body of alpha.")]);
+    let other_candidate = compiled(
+        OTHER_PATH,
+        &[
+            ("gamma", "Gamma", 2, "Body of alpha."),
+            ("zeta", "Zeta", 2, "Body of zeta."),
+            ("theta", "Theta", 2, "Body of theta."),
+        ],
+    );
     let manifest = manifest_of(vec![
         ManifestEntry::Move {
             from: "alpha".to_string(),
@@ -1142,12 +1151,12 @@ fn tombstone_refuses_move_split_and_rename() {
             from: "epsilon".to_string(),
             targets: vec![
                 SplitTarget {
-                    document: document(),
+                    document: other_document(),
                     section: "zeta".to_string(),
                 },
                 SplitTarget {
                     document: other_document(),
-                    section: "eta".to_string(),
+                    section: "theta".to_string(),
                 },
             ],
         },
@@ -1159,12 +1168,19 @@ fn tombstone_refuses_move_split_and_rename() {
         ..Fixture::default()
     };
     let validation = validate(&compilation, &fixture);
+    // Exactly one refusal per entry, in entry order — no rule piles on, so
+    // each entry's refusal must come from the tombstone branch alone.
+    let lineage_rules: Vec<(&str, Option<usize>)> = validation
+        .lineage
+        .iter()
+        .map(|violation| (violation.rule, violation.entry))
+        .collect();
     assert_eq!(
-        rules(&validation),
+        lineage_rules,
         vec![
-            LINEAGE_TARGET_NOT_NEW_ONLY,
-            LINEAGE_TARGET_NOT_NEW_ONLY,
-            LINEAGE_TARGET_NOT_NEW_ONLY
+            (LINEAGE_TARGET_NOT_NEW_ONLY, Some(0)),
+            (LINEAGE_TARGET_NOT_NEW_ONLY, Some(1)),
+            (LINEAGE_TARGET_NOT_NEW_ONLY, Some(2)),
         ]
     );
     assert!(validation.accepted.is_none());
