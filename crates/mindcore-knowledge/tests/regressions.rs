@@ -654,48 +654,42 @@ fn two_setext_headings_share_one_physical_line_and_stay_separate() {
     );
 }
 
-/// QC3-02 (setext attribute tokens): an H2-level setext pair with `---` underlines,
-/// separated by a bare `\r`, puts two attributed headings on one physical LF line while
-/// still reaching `section_attributes` (the `===` form is H1 and short-circuits before it).
-/// Each heading's attribute token must be scanned within its own extent, so a malformed
-/// token in one is reported at that token, not at the other's or at the shared line.
+/// QC3-02 (setext attribute tokens): a genuine setext pair — bare heading text with a
+/// `---` underline, no `## ` marker — separated by a bare `\r` so both headings sit on one
+/// physical LF line, and both reaching `section_attributes`.
 ///
-/// Measured against the pinned parser first: `## A {#Bad kind=na}\n---\r## B {#beta
-/// kind=Bad}\n---\r` yields headings at `45..71` and `71..96`, both sections.
+/// Verified against the pinned parser first: `A {#Bad kind=na}\n---\rB {#beta kind=Bad}
+/// \n---\r` yields two H2 headings at `0..21` and `21..44`. An ATX `## A` form would not
+/// exercise the setext path at all, which is why this witness uses bare text.
 #[test]
-fn a_cr_separated_setext_pair_reports_each_attribute_token_separately() {
-    let document = format!("{PRE}## A {{#Bad kind=na}}\n---\r## B {{#beta kind=Bad}}\n---\r");
+fn a_cr_separated_setext_pair_reports_each_token_and_not_atx_separately() {
+    let document = format!("{PRE}A {{#Bad kind=na}}\n---\rB {{#beta kind=Bad}}\n---\r");
     let compilation = compile(&document);
     let reported: Vec<(&str, Range<usize>)> = reported(&compilation);
     assert_eq!(
         reported,
         [
-            // The first heading's invalid id token, inside heading 45..71.
-            ("heading_id_invalid", 56..59),
-            ("document_carriage_return", 72..73),
-            // The second heading's invalid kind value token, inside the second section.
-            ("heading_kind_invalid", 90..93),
-            ("document_carriage_return", 98..99),
+            // Setext, not ATX: the underline form is refused for each heading.
+            ("heading_not_atx", 49..65),
+            // The first heading's invalid id token, inside 49..65.
+            ("heading_id_invalid", 53..56),
+            ("document_carriage_return", 69..70),
+            ("heading_not_atx", 70..88),
+            // The second heading's invalid kind value token, inside 70..88.
+            ("heading_kind_invalid", 84..87),
+            ("document_carriage_return", 92..93),
         ],
-        "each attribute token span points at its own token, not the shared line"
+        "two not-atx diagnostics and two separate token spans, all on one physical line"
     );
-    assert_eq!(&document.as_bytes()[56..59], b"Bad");
-    assert_eq!(&document.as_bytes()[90..93], b"Bad");
-    // Both headings were refused for their bad token, so neither became a section; what
-    // the test pins is that the two diagnostics come from two different headings on one
-    // physical line. The `A`/`B` text proves the offsets are in the first and second
-    // heading respectively, not both in the shared line.
+    assert_eq!(&document.as_bytes()[53..56], b"Bad");
+    assert_eq!(&document.as_bytes()[84..87], b"Bad");
     assert!(
         compilation.sections.is_empty(),
-        "both headings were refused"
+        "both setext headings are refused"
     );
-    let first_heading = document.find("## A").expect("first heading");
-    let second_heading = document.find("## B").expect("second heading");
-    assert!(reported[0].1.start > first_heading && reported[0].1.end < second_heading);
-    assert!(reported[2].1.start > second_heading);
 }
 
-/// QC3-02: many headings on one physical line must not cost a rescan of that line
+/// QC3-02: many headings on one physical line/// QC3-02: many headings on one physical line must not cost a rescan of that line
 /// per heading. A bare `\r` ends an ATX heading for the pinned parser, so `n` copies
 /// of `##\r` with no LF between them are `n` headings whose physical line start is the
 /// same offset. A per-heading backward scan would walk that prefix `n` times.
