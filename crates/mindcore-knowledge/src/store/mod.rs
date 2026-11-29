@@ -484,6 +484,31 @@ impl GitDocumentStore {
         stage::stage(&self.repo, request, attribution).await
     }
 
+    /// Publish a decided batch under a shape-carrying operation id.
+    ///
+    /// The frozen seam's operation argument is a string and therefore always bare; a
+    /// principal-qualified operation reaches the store only here, the way
+    /// [`stage_attributed`](Self::stage_attributed) carries the attribution the seam omits. The
+    /// caller composes the value from admission state (`store::operation_id`).
+    pub async fn publish_batch_typed(
+        &self,
+        operation: &OperationId,
+        attempt: &AttemptCredential,
+        candidates: &[StagedCandidate],
+        lineage: Option<&LineageRecord>,
+        require_atomic: bool,
+    ) -> Result<BatchOutcome, KnowledgeError> {
+        batch::publish_batch_typed(
+            &self.repo,
+            operation,
+            attempt,
+            candidates,
+            lineage,
+            require_atomic,
+        )
+        .await
+    }
+
     /// Settle every decided batch that has no settled record, in ascending ref order.
     /// Returns the operations this pass settled; a busy target leaves its batch decided.
     pub fn settle_pending(&self) -> Result<Vec<OperationId>, KnowledgeError> {
@@ -651,6 +676,10 @@ impl DocumentStore for GitDocumentStore {
         lineage: Option<&LineageRecord>,
         require_atomic: bool,
     ) -> Result<BatchOutcome, KnowledgeError> {
+        // The seam carries the operation as a string, and a string is always a bare id (§2.5,
+        // "Strings are bare; only typed values are qualified"). `batch::publish_batch` converts it
+        // after the attempt check; a qualified operation reaches the store through
+        // `publish_batch_typed`.
         batch::publish_batch(
             &self.repo,
             operation_id,
@@ -701,7 +730,7 @@ mod tests {
     use crate::store::objects::{read_trailers, write_document};
 
     fn op(id: &str) -> refs::OperationId {
-        refs::OperationId::parse(id).expect("operation id")
+        refs::OperationId::bare(id).expect("operation id")
     }
 
     fn keys(operations: &[refs::OperationId]) -> Vec<String> {
@@ -1173,8 +1202,8 @@ mod tests {
                 .await
                 .expect("stage");
             store
-                .publish_batch(
-                    &operation.key(),
+                .publish_batch_typed(
+                    &operation,
                     &attempt,
                     std::slice::from_ref(&candidate),
                     Some(&lineage),
@@ -1246,6 +1275,130 @@ mod tests {
             .settled_outcome(&op(operation))
             .expect("settled")
             .is_some());
+    }
+
+    /// A seam string is always a bare id (§2.5): a digest-shaped spelling addresses the
+    /// one-segment decision and lineage refs, and never the qualified operation that shares the
+    /// same text.
+    #[tokio::test]
+    async fn a_seam_operation_string_is_always_bare() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = GitDocumentStore::init(dir.path()).expect("bare repository");
+        let digest = "0123456789abcdef0123456789abcdef";
+        let field = format!("p/{digest}");
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let document = mind_contract("seam-bare");
+        let candidate = store
+            .stage(StageRequest {
+                document: &document,
+                path: "docs/a.md",
+                bytes: b"# B\n",
+                expected_base: None,
+                attempt: &attempt,
+            })
+            .await
+            .expect("stage");
+
+        let lineage = LineageRecord {
+            operation_id: field.clone(),
+            bindings: Vec::new(),
+        };
+        store
+            .write_lineage(&lineage)
+            .await
+            .expect("the bare lineage write");
+        store
+            .publish_batch(
+                &field,
+                &attempt,
+                std::slice::from_ref(&candidate),
+                Some(&lineage),
+                false,
+            )
+            .await
+            .expect("the seam batch");
+
+        let bare = refs::OperationId::Bare(field.clone());
+        let qualified = refs::OperationId::Qualified {
+            principal: "p".to_owned(),
+            request_digest: digest.to_owned(),
+        };
+        assert!(store
+            .repo()
+            .read_ref(&refs::batch_of(&bare).expect("ref"))
+            .expect("read")
+            .is_some());
+        assert!(store
+            .repo()
+            .read_ref(&refs::batch_of(&qualified).expect("ref"))
+            .expect("read")
+            .is_none());
+        assert!(store
+            .repo()
+            .read_ref(&refs::lineage_of(&bare).expect("ref"))
+            .expect("read")
+            .is_some());
+        assert!(store
+            .repo()
+            .read_ref(&refs::lineage_of(&qualified).expect("ref"))
+            .expect("read")
+            .is_none());
+        assert_eq!(
+            store.lineage(&field).await.expect("the seam read"),
+            Some(lineage)
+        );
+    }
+
+    /// A decision taken through the typed method is found by the seam's bare spelling, so a late
+    /// lineage write answers `AlreadyExists` and creates no second ref.
+    #[tokio::test]
+    async fn a_lineage_write_after_a_typed_decision_answers_already_exists() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = GitDocumentStore::init(dir.path()).expect("bare repository");
+        let digest = "0123456789abcdef0123456789abcdef";
+        let field = format!("p/{digest}");
+        let operation = refs::OperationId::Bare(field.clone());
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let document = mind_contract("typed-bare");
+        let candidate = store
+            .stage(StageRequest {
+                document: &document,
+                path: "docs/a.md",
+                bytes: b"# T\n",
+                expected_base: None,
+                attempt: &attempt,
+            })
+            .await
+            .expect("stage");
+        store
+            .publish_batch_typed(
+                &operation,
+                &attempt,
+                std::slice::from_ref(&candidate),
+                None,
+                false,
+            )
+            .await
+            .expect("the typed batch");
+
+        let late = LineageRecord {
+            operation_id: field.clone(),
+            bindings: Vec::new(),
+        };
+        assert_eq!(
+            store.write_lineage(&late).await,
+            Err(mindcore_spi::knowledge::KnowledgeError::AlreadyExists(
+                field.clone()
+            ))
+        );
+        assert!(
+            store
+                .repo()
+                .read_ref(&refs::lineage_of(&operation).expect("ref"))
+                .expect("read")
+                .is_none(),
+            "the refused write created no second ref"
+        );
     }
 
     /// The lineage seam carries bare 018 ids: a digest-shaped field is stored at its one-segment
@@ -1358,8 +1511,8 @@ mod tests {
             .await
             .expect("stage");
         store
-            .publish_batch(
-                &qualified.key(),
+            .publish_batch_typed(
+                &qualified,
                 &attempt,
                 std::slice::from_ref(&candidate),
                 None,

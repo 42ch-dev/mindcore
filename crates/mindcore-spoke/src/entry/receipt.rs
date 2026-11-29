@@ -573,13 +573,7 @@ mod tests {
         };
         fixture
             .store
-            .publish_batch(
-                &operation.key(),
-                &attempt,
-                &[a.clone(), b.clone()],
-                None,
-                false,
-            )
+            .publish_batch_typed(&operation, &attempt, &[a.clone(), b.clone()], None, false)
             .await
             .expect("the decision");
 

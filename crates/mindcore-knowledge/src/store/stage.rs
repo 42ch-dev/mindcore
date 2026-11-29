@@ -421,8 +421,8 @@ pub struct OperationFence {
 impl OperationFence {
     /// Take the fence for `operation_id`, creating its file if this is the first user.
     ///
-    /// The caller's shape-aware value is already validated (`refs::OperationId::parse` at the
-    /// boundary, or `refs::operation_of` from a listing): each segment against its own rule, never
+    /// The caller's shape-aware value is already validated (constructed from `(principal_id, request_id)` by
+    /// the gate, or `refs::operation_of` from a listing): each segment against its own rule, never
     /// the joined qualified id, whose escaped principal may be longer than any one component. The
     /// fence key is the canonical operation spelling and its lock file is a digest, so neither is
     /// bounded by a ref component. The digest

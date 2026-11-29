@@ -52,10 +52,36 @@ struct Target<'a> {
     staged: Staged,
 }
 
-/// `publish_batch`: decide once, then publish each target by its own compare-and-swap.
+/// `publish_batch` under the frozen seam's string: always a bare id, and the attempt answers
+/// before the spelling is looked at (018's refusal order).
 pub async fn publish_batch(
     repo: &Repo,
     operation_id: &str,
+    attempt: &AttemptCredential,
+    candidates: &[StagedCandidate],
+    record: Option<&LineageRecord>,
+    require_atomic: bool,
+) -> Result<BatchOutcome, KnowledgeError> {
+    stage::require_live(repo, attempt)?;
+    let operation = refs::OperationId::bare(operation_id)?;
+    publish_batch_typed(
+        repo,
+        &operation,
+        attempt,
+        candidates,
+        record,
+        require_atomic,
+    )
+    .await
+}
+
+/// `publish_batch_typed`: decide once, then publish each target by its own compare-and-swap.
+///
+/// The typed entry carries the operation's shape; the frozen seam cannot, so it delegates here
+/// after converting its string to a bare id.
+pub(crate) async fn publish_batch_typed(
+    repo: &Repo,
+    operation: &refs::OperationId,
     attempt: &AttemptCredential,
     candidates: &[StagedCandidate],
     record: Option<&LineageRecord>,
@@ -116,43 +142,39 @@ pub async fn publish_batch(
         }
     }
 
-    // The operation id is parsed immediately before the operation fence: the attempt and the
-    // candidates have already answered, so a malformed id never masks their refusals.
-    let operation = refs::OperationId::parse(operation_id)?;
-
     // The decision is keyed by an operation, not by this attempt: a lineage writer
     // for the same id, or a second batch on another attempt, must be ordered against
     // it. Taken only now — the candidate and parent checks above are reads this
     // operation owns, and a lock taken earlier would refuse a legal operation id
     // before the seam's own order reaches those checks.
-    let operation_fence = stage::OperationFence::acquire(repo, &operation)?;
+    let operation_fence = stage::OperationFence::acquire(repo, operation)?;
 
     // Step 7: a decision ref that already exists, from this call or from a settled
     // operation, refuses the id outright.
-    if lineage::decided(repo, &operation)? {
-        return Err(KnowledgeError::AlreadyExists(operation_id.to_owned()));
+    if lineage::decided(repo, operation)? {
+        return Err(KnowledgeError::AlreadyExists(operation.key()));
     }
 
     // Steps 8 and 9: the lineage record the caller names must be the one this
     // operation will decide under, and it must be stored before the decision.
     if let Some(record) = record {
-        if record.operation_id != operation_id {
+        if record.operation_id != operation.key() {
             return Err(KnowledgeError::InvalidDocument(
                 "lineage operation id".to_owned(),
             ));
         }
-        lineage::require_stored(repo, record, &operation).await?;
+        lineage::require_stored(repo, record, operation).await?;
     }
 
     // Step 10, the decision: the record commit first, then the ref. A crash between
     // them leaves an unreachable object and an undecided operation whose staging set
     // is intact, so the caller retries the same operation id.
-    let decision = decide(repo, &operation, attempt, &targets)?;
-    match repo.cas_create(&refs::batch_of(&operation)?, decision)? {
+    let decision = decide(repo, operation, attempt, &targets)?;
+    match repo.cas_create(&refs::batch_of(operation)?, decision)? {
         Cas::Applied => {}
         // A concurrent decider of the same id: its ref is the answer.
         Cas::Refused(Precondition::Exists) => {
-            return Err(KnowledgeError::AlreadyExists(operation_id.to_owned()))
+            return Err(KnowledgeError::AlreadyExists(operation.key()))
         }
         Cas::Refused(other) => return Err(stage::busy(other)),
     }
@@ -183,7 +205,7 @@ pub async fn publish_batch(
         )?);
     }
     Ok(BatchOutcome {
-        batch: BatchCredential(operation_id.to_owned()),
+        batch: BatchCredential(operation.key()),
         outcomes,
     })
 }

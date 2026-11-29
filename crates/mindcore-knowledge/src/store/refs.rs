@@ -173,23 +173,6 @@ impl OperationId {
         Ok(Self::Bare(value.to_owned()))
     }
 
-    /// The caller boundary: a string is the canonical qualified spelling when its one `/` is
-    /// followed by 32 lowercase hex digits and its principal is canonical; anything else is a bare
-    /// id. Listings never use this — they carry the shape from the ref (`operation_of`).
-    pub fn parse(value: &str) -> Result<Self, KnowledgeError> {
-        if let Some((principal, request_digest)) = value.split_once('/') {
-            if is_request_digest(request_digest)
-                && enc("principal id", &dec(principal))? == principal
-            {
-                return Ok(Self::Qualified {
-                    principal: principal.to_owned(),
-                    request_digest: request_digest.to_owned(),
-                });
-            }
-        }
-        Self::bare(value)
-    }
-
     /// The canonical spelling for logs, reports and the operation fence key.
     pub fn key(&self) -> String {
         match self {
@@ -298,21 +281,22 @@ pub fn settled_of(operation: &OperationId) -> Result<String, KnowledgeError> {
     operation_ref("settled", operation)
 }
 
-/// The caller-spelling forms of the three constructors: a string is parsed once at this boundary.
-/// A consumer of a listing must use [`operation_of`] and the `*_of` constructors instead.
+/// The caller-spelling forms of the three constructors: a string is **always** a bare id (the 018
+/// seam contract), so it is encoded as one component. A consumer of a listing must use
+/// [`operation_of`] and the `*_of` constructors instead.
 #[cfg(test)]
 pub fn batch(operation_id: &str) -> Result<String, KnowledgeError> {
-    batch_of(&OperationId::parse(operation_id)?)
+    batch_of(&OperationId::bare(operation_id)?)
 }
 
 #[cfg(test)]
 pub fn lineage(operation_id: &str) -> Result<String, KnowledgeError> {
-    lineage_of(&OperationId::parse(operation_id)?)
+    lineage_of(&OperationId::bare(operation_id)?)
 }
 
 #[cfg(test)]
 pub fn settled(operation_id: &str) -> Result<String, KnowledgeError> {
-    settled_of(&OperationId::parse(operation_id)?)
+    settled_of(&OperationId::bare(operation_id)?)
 }
 
 fn checked(name: String) -> Result<String, KnowledgeError> {

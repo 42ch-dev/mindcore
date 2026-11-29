@@ -88,11 +88,6 @@ fn operation(principal_id: &str, request_id: &str) -> mindcore_knowledge::store:
     operation_id(principal_id, request_id).expect("the operation id")
 }
 
-/// The string a caller hands the store's seam-shaped entry points.
-fn operation_key(principal_id: &str, request_id: &str) -> String {
-    operation(principal_id, request_id).key()
-}
-
 fn document(entry_id: &str) -> DocumentRef {
     DocumentRef {
         collection: COLLECTION.to_string(),
@@ -279,8 +274,8 @@ async fn a_decided_batch_answers_in_flight_until_it_settles() {
     let b = stage(&tenant.store, &attempt, "spec.b", PRINCIPAL, REQUEST, None).await;
     let decided = tenant
         .store
-        .publish_batch(
-            &operation_key(PRINCIPAL, REQUEST),
+        .publish_batch_typed(
+            &operation(PRINCIPAL, REQUEST),
             &attempt,
             &[a.clone(), b.clone()],
             None,
@@ -336,8 +331,8 @@ async fn a_re_staged_target_answers_committed_when_every_target_published() {
     // and the batch records one unpublished candidate. The batch is decided, never committed.
     let decided = tenant
         .store
-        .publish_batch(
-            &operation_key(PRINCIPAL, REQUEST),
+        .publish_batch_typed(
+            &operation(PRINCIPAL, REQUEST),
             &attempt,
             &[a.clone(), b_first.clone(), b_second],
             None,
@@ -380,13 +375,7 @@ async fn a_request_id_too_long_to_escape_reads_its_own_settled_record() {
         let op = operation(PRINCIPAL, &request);
         tenant
             .store
-            .publish_batch(
-                &op.key(),
-                &attempt,
-                std::slice::from_ref(&candidate),
-                None,
-                false,
-            )
+            .publish_batch_typed(&op, &attempt, std::slice::from_ref(&candidate), None, false)
             .await
             .expect("the decision");
         assert_eq!(tenant.store.settle_pending().expect("settlement"), vec![op]);
@@ -510,8 +499,8 @@ async fn two_principals_with_one_request_id_each_answer_from_their_own_records()
     let b = stage(&tenant.store, &attempt, "spec.b", PRINCIPAL, REQUEST, None).await;
     tenant
         .store
-        .publish_batch(
-            &operation_key(PRINCIPAL, REQUEST),
+        .publish_batch_typed(
+            &operation(PRINCIPAL, REQUEST),
             &attempt,
             &[a, b],
             None,

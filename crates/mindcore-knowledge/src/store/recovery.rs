@@ -333,7 +333,7 @@ pub fn settle(
     settle_with(
         repo,
         &mut pending,
-        &refs::OperationId::parse(operation_id)?,
+        &refs::OperationId::bare(operation_id)?,
         batch_commit,
     )
 }
@@ -696,7 +696,7 @@ fn attempt_pending(
         operations: Vec::new(),
         shared: std::collections::BTreeSet::new(),
     };
-    let operation = refs::OperationId::parse(operation_id)?;
+    let operation = refs::OperationId::bare(operation_id)?;
     for (name, commit) in repo.list_refs(&format!("{}/batch/", refs::ROOT))? {
         let Some(candidate) = refs::operation_of(&name, "batch") else {
             continue;
@@ -825,7 +825,7 @@ pub fn recover(repo: &Repo) -> Result<(), KnowledgeError> {
 /// uncached reader the tests use to assert what a fresh read of the namespace yields.
 #[cfg(test)]
 fn read_batch(repo: &Repo, operation_id: &str) -> Result<BatchRecord, KnowledgeError> {
-    let operation = refs::OperationId::parse(operation_id)?;
+    let operation = refs::OperationId::bare(operation_id)?;
     let commit = repo
         .read_ref(&refs::batch_of(&operation)?)?
         .ok_or_else(|| KnowledgeError::NotFound(format!("batch {operation_id}")))?;
@@ -935,7 +935,7 @@ mod tests {
     use super::*;
 
     fn op(id: &str) -> refs::OperationId {
-        refs::OperationId::parse(id).expect("operation id")
+        refs::OperationId::bare(id).expect("operation id")
     }
 
     fn keys(operations: &[refs::OperationId]) -> Vec<String> {
