@@ -58,6 +58,23 @@ pub async fn publish(
         &attempt.0,
     ));
 
+    // Resolve pending-decision ownership before the head moves: once the swap succeeds the
+    // version is committed either way, and a fault on the cleanup path afterwards must not turn
+    // it into an error — the retry of that error would report `StaleBase` for a version this
+    // very call saved. An unparseable credential carries no ref to consume, which is the same
+    // answer as a claimed one: nothing for this call to remove.
+    let unclaimed = match refs::parse_staging_credential(&candidate.staging.0) {
+        // QC2-03: a pending decision on this attempt may still name this candidate — a non-strict
+        // batch that returned `RefBusy` leaves its target decided with its credential in place.
+        // The credential is the decision's until it settles, so it is not this call's to remove.
+        Some((_, commit))
+            if super::batch::claimed_by_pending(repo, &attempt.0, commit)?.is_none() =>
+        {
+            Some(commit)
+        }
+        _ => None,
+    };
+
     // The head compare-and-swap is the publication. A create is `MustNotExist`; an
     // advance compares against the exact parent the staged commit recorded, not
     // against whatever head this call happened to read, so two same-version heads
@@ -77,23 +94,13 @@ pub async fn publish(
         },
     }
 
-    // The credential is consumed only after the head moved, so a crash leaves it
-    // resolvable and the caller can observe what happened.
-    let Some((_, commit)) = refs::parse_staging_credential(&candidate.staging.0) else {
-        return Ok(DocumentVersion {
-            document: candidate.document.clone(),
-            version: staged.trailers.version,
-        });
-    };
-    // QC2-03: a pending decision on this attempt may still name this candidate — a non-strict
-    // batch that returned `RefBusy` leaves its target decided with its credential in place. The
-    // publication above still stands (the head moved), but the credential is the decision's until
-    // it settles, so it is not this call's to remove.
-    if super::batch::claimed_by_pending(repo, &attempt.0, commit)?.is_none() {
-        match repo.cas_delete(&refs::staging(&attempt.0, commit)?, commit)? {
-            Cas::Applied => {}
-            Cas::Refused(Precondition::Mismatch | Precondition::Missing) => {}
-            Cas::Refused(other) => return Err(stage::busy(other)),
+    // Best-effort consumption: the head has moved, so the version is committed either way and
+    // the caller is owed the answer. A leftover credential stays resolvable, and the recovery
+    // sweep replays its removal — failing here would report an error for a publication that
+    // already succeeded and strand its retry on `StaleBase`.
+    if let Some(commit) = unclaimed {
+        if let Ok(staging_ref) = refs::staging(&attempt.0, commit) {
+            let _ = repo.cas_delete(&staging_ref, commit);
         }
     }
     Ok(DocumentVersion {
