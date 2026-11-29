@@ -549,6 +549,9 @@ fn trailers_of(commit: ObjectId, message: &[u8]) -> Result<Trailers, KnowledgeEr
 /// request id as proof. A commit carrying none is the trait-`stage` path — a valid document
 /// commit — so this reader proves *attribution* while `read_trailers` proves a document
 /// commit, and a caller that needs both asks both.
+///
+/// Each key may appear at most once: the composer emits one line per key, and two
+/// `Write-Request` lines would name two requests the §2.2 receipt check cannot choose between.
 pub fn read_attribution(
     repo: &gix::Repository,
     commit: ObjectId,
@@ -559,42 +562,50 @@ pub fn read_attribution(
     let text = std::str::from_utf8(message).map_err(|_| {
         KnowledgeError::ProviderFailed(format!("commit {commit} has a non-UTF-8 message"))
     })?;
-    let mut attribution = Attribution::none();
-    let mut seen = [false; 6];
-    let mut dependencies = None;
+    let keys = [
+        TRAILER_PRINCIPAL,
+        TRAILER_SESSION,
+        TRAILER_REQUEST,
+        TRAILER_DIGEST,
+        TRAILER_TOOL,
+        TRAILER_COMPILER,
+    ];
+    let mut values: [Option<&str>; 6] = [None; 6];
+    let mut dependencies: Option<&str> = None;
     for line in text.lines() {
-        if let Some(value) = line.strip_prefix(TRAILER_PRINCIPAL) {
-            attribution.principal = value.to_owned();
-            seen[0] = true;
-        } else if let Some(value) = line.strip_prefix(TRAILER_SESSION) {
-            attribution.session = value.to_owned();
-            seen[1] = true;
-        } else if let Some(value) = line.strip_prefix(TRAILER_REQUEST) {
-            attribution.request_id = value.to_owned();
-            seen[2] = true;
-        } else if let Some(value) = line.strip_prefix(TRAILER_DIGEST) {
-            attribution.digest = value.to_owned();
-            seen[3] = true;
-        } else if let Some(value) = line.strip_prefix(TRAILER_TOOL) {
-            attribution.tool = value.to_owned();
-            seen[4] = true;
-        } else if let Some(value) = line.strip_prefix(TRAILER_COMPILER) {
-            attribution.compiler = value.to_owned();
-            seen[5] = true;
+        if let Some((index, key)) = keys
+            .iter()
+            .enumerate()
+            .find(|(_, key)| line.starts_with(*key))
+        {
+            if values[index].replace(&line[key.len()..]).is_some() {
+                return Err(repeated_attribution(commit));
+            }
         } else if let Some(value) = line.strip_prefix(TRAILER_DEPENDENCIES) {
-            dependencies = Some(value.to_owned());
+            if dependencies.replace(value).is_some() {
+                return Err(repeated_attribution(commit));
+            }
         }
     }
-    if seen.iter().all(|seen| !seen) && dependencies.is_none() {
+    if values.iter().all(|value| value.is_none()) && dependencies.is_none() {
         return Ok(None);
     }
-    if !seen.iter().all(|seen| *seen) {
-        return Err(KnowledgeError::ProviderFailed(format!(
-            "commit {commit} carries a partial attribution"
-        )));
+    let mut attribution = Attribution::none();
+    for (field, value) in [
+        &mut attribution.principal,
+        &mut attribution.session,
+        &mut attribution.request_id,
+        &mut attribution.digest,
+        &mut attribution.tool,
+        &mut attribution.compiler,
+    ]
+    .into_iter()
+    .zip(values)
+    {
+        *field = value.ok_or_else(|| partial_attribution(commit))?.to_owned();
     }
     attribution.dependencies = dependencies
-        .map(|value| parse_dependencies(commit, &value))
+        .map(|value| parse_dependencies(commit, value))
         .transpose()?
         .unwrap_or_default();
     // The same grammar the writer enforces, so a hand-written commit cannot answer with a
@@ -606,6 +617,11 @@ pub fn read_attribution(
 }
 
 /// The dependency list a `Write-Dependencies` value spells, in its stored order.
+///
+/// The parse is strict: the triples it decodes must re-encode to exactly the stored line, so a
+/// hand-written value with a literal separator, a lowercase or malformed escape, whitespace, an
+/// empty member or a padded version is refused rather than read as a differently-spelled
+/// value. That is what keeps the trailer a byte-exact round trip.
 fn parse_dependencies(commit: ObjectId, value: &str) -> Result<Vec<Dependency>, KnowledgeError> {
     if value.is_empty() || value.len() > MAX_DEPENDENCIES_TEXT {
         return Err(malformed_dependencies(commit));
@@ -620,23 +636,23 @@ fn parse_dependencies(commit: ObjectId, value: &str) -> Result<Vec<Dependency>, 
             .ok_or_else(|| malformed_dependencies(commit))?;
         let version: u64 = version
             .parse()
-            .ok()
-            .filter(|version| *version >= 1)
-            .ok_or_else(|| malformed_dependencies(commit))?;
+            .map_err(|_| malformed_dependencies(commit))?;
         let collection = String::from_utf8(crate::store::refs::dec(collection))
             .map_err(|_| malformed_dependencies(commit))?;
         let entry_id = String::from_utf8(crate::store::refs::dec(entry_id))
             .map_err(|_| malformed_dependencies(commit))?;
-        if collection.is_empty() || entry_id.is_empty() {
-            return Err(malformed_dependencies(commit));
-        }
         dependencies.push(Dependency {
             collection,
             entry_id,
             version,
         });
     }
-    if dependencies.len() > MAX_DEPENDENCIES {
+    // The canonical comparison is the strictness: it covers the escape spelling, the
+    // separators, whitespace, empty members, the version's spelling and the count limit that
+    // `encode_dependencies` enforces.
+    let canonical =
+        encode_dependencies(&dependencies).map_err(|_| malformed_dependencies(commit))?;
+    if canonical != value {
         return Err(malformed_dependencies(commit));
     }
     Ok(dependencies)
@@ -645,6 +661,16 @@ fn parse_dependencies(commit: ObjectId, value: &str) -> Result<Vec<Dependency>, 
 fn malformed_dependencies(commit: ObjectId) -> KnowledgeError {
     KnowledgeError::ProviderFailed(format!(
         "commit {commit} has a malformed dependency trailer"
+    ))
+}
+
+fn partial_attribution(commit: ObjectId) -> KnowledgeError {
+    KnowledgeError::ProviderFailed(format!("commit {commit} carries a partial attribution"))
+}
+
+fn repeated_attribution(commit: ObjectId) -> KnowledgeError {
+    KnowledgeError::ProviderFailed(format!(
+        "commit {commit} carries a repeated attribution trailer"
     ))
 }
 
@@ -1248,5 +1274,79 @@ mod tests {
         assert!(read_attribution(&repo, commit)
             .expect("attribution")
             .is_some());
+    }
+
+    /// A complete, canonical attribution message whose dependency line is the caller's.
+    fn attributed_message(dependencies: &str) -> String {
+        format!(
+            "mindcore document v1\n\nDocument-Version: 1\nDocument-State: live\n\
+             Document-Address: mind/doc\nWrite-Principal: p_wren\n\
+             Write-Session: 1733020800000000000-4\n\
+             Write-Request: 6b0f0d1e-4a3c-4f6e-9a52-0d7f2c1b8e44\n\
+             Write-Digest: 3f9a1c07d8b2e45f60a1c3d95e7b284f0a6c1d3e9b42f7a8c05d61e2b9f04a37\n\
+             Write-Tool: knowledge-port\nWrite-Compiler: canonical-knowledge/2\n\
+             Write-Dependencies: {dependencies}\n"
+        )
+    }
+
+    #[test]
+    fn a_non_canonical_dependency_trailer_is_refused() {
+        let (_dir, repo) = repository();
+        for non_canonical in [
+            // A literal separator the composer escapes.
+            "mind_wren/spec/escalation@7",
+            // A lowercase escape, and an escape that does not decode at all.
+            "mind_wren/spec%2eescalation@7",
+            "mind_wren/spec%zzescalation@7",
+            // A padded version and trailing whitespace.
+            "mind_wren/spec%2Eescalation@07",
+            "mind_wren/spec%2Eescalation@7 ",
+            // An empty member.
+            "/spec%2Eescalation@7",
+        ] {
+            let commit =
+                write_record_document(&repo, &attributed_message(non_canonical)).expect("commit");
+            assert!(
+                matches!(
+                    read_attribution(&repo, commit),
+                    Err(KnowledgeError::ProviderFailed(_))
+                ),
+                "accepted {non_canonical:?}"
+            );
+        }
+
+        // The canonical spelling of the same triple is accepted, so the check is strictness
+        // rather than a blanket refusal.
+        let commit =
+            write_record_document(&repo, &attributed_message("mind_wren/spec%2Eescalation@7"))
+                .expect("commit");
+        assert!(read_attribution(&repo, commit)
+            .expect("canonical")
+            .is_some());
+    }
+
+    #[test]
+    fn a_repeated_attribution_key_is_refused() {
+        let (_dir, repo) = repository();
+        let repeated_request = format!(
+            "mindcore document v1\n\nDocument-Version: 1\nDocument-State: live\n\
+             Document-Address: mind/doc\nWrite-Principal: p_wren\nWrite-Session: s\n\
+             Write-Request: first\nWrite-Request: second\nWrite-Digest: {}\n\
+             Write-Tool: t\nWrite-Compiler: c\n",
+            "0".repeat(64)
+        );
+        let mut repeated_dependencies = attributed_message("mind_wren/spec%2Eescalation@7");
+        repeated_dependencies.push_str("Write-Dependencies: mind_wren/spec%2Eescalation@7\n");
+
+        for message in [repeated_request, repeated_dependencies] {
+            let commit = write_record_document(&repo, &message).expect("commit");
+            assert!(
+                matches!(
+                    read_attribution(&repo, commit),
+                    Err(KnowledgeError::ProviderFailed(_))
+                ),
+                "accepted a repeated key: {message}"
+            );
+        }
     }
 }

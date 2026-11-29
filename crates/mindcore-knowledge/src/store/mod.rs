@@ -490,16 +490,28 @@ impl GitDocumentStore {
     ///
     /// This is the decided-but-unsettled set: `settle_pending` answers what one pass
     /// finished, and this answers what is still waiting, in ascending operation order.
+    ///
+    /// The decision refs are listed first and each matching settled ref is then point-read, as
+    /// settlement itself reads them. Settlement writes its durable record before it deletes the
+    /// decision ref, so a decision seen here whose record already exists has an outcome and is
+    /// not pending; a decision whose record appears after this read was genuinely pending when
+    /// it was answered. The reverse order — snapshot the settled archive, then list decisions —
+    /// could report a batch that settled between the two listings.
     pub fn pending_batches(&self) -> Result<Vec<String>, KnowledgeError> {
         let repo = self.repo();
-        let settled: std::collections::HashSet<String> =
-            operation_ids(repo, &format!("{}/settled/", refs::ROOT))?
-                .into_iter()
-                .collect();
-        Ok(operation_ids(repo, &format!("{}/batch/", refs::ROOT))?
-            .into_iter()
-            .filter(|operation| !settled.contains(operation))
-            .collect())
+        let operations = operation_ids(repo, &format!("{}/batch/", refs::ROOT))?;
+        // A test can park here — after the listing, before the outcome reads. This is the exact
+        // window in which a settlement writes its durable record while its decision ref still
+        // exists, so a snapshot taken before the listing could report the batch as pending.
+        #[cfg(test)]
+        stage::gate::wait(&format!("pending-batches:{operations:?}"));
+        let mut pending = Vec::new();
+        for operation in operations {
+            if repo.read_ref(&refs::settled(&operation)?)?.is_none() {
+                pending.push(operation);
+            }
+        }
+        Ok(pending)
     }
 
     /// Every head in one collection: one ref listing plus one commit read per head, with no
@@ -1047,6 +1059,85 @@ mod tests {
         assert_eq!(
             store.settle_pending().expect("settle"),
             vec!["op-pending".to_owned()]
+        );
+        assert!(store.pending_batches().expect("pending").is_empty());
+    }
+
+    #[tokio::test]
+    async fn pending_batches_does_not_list_a_batch_that_settled_mid_read() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store =
+            std::sync::Arc::new(GitDocumentStore::init(dir.path()).expect("bare repository"));
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let document = mind_contract("settled-mid-read");
+        let candidate = store
+            .stage(StageRequest {
+                document: &document,
+                path: "docs/a.md",
+                bytes: b"# S\n",
+                expected_base: None,
+                attempt: &attempt,
+            })
+            .await
+            .expect("stage");
+        store
+            .publish_batch(
+                "op-settled-mid-read",
+                &attempt,
+                std::slice::from_ref(&candidate),
+                None,
+                false,
+            )
+            .await
+            .expect("batch");
+        assert_eq!(
+            store.pending_batches().expect("pending"),
+            vec!["op-settled-mid-read".to_owned()]
+        );
+
+        // Park one reader after it lists the decision, and one settlement after it writes the
+        // durable outcome: the state a concurrent pass occupies is a listed decision whose
+        // settled record already exists.
+        let probe_gate = crate::store::stage::gate::arm(&format!(
+            "pending-batches:{:?}",
+            vec!["op-settled-mid-read".to_owned()]
+        ));
+        let probe = {
+            let store = std::sync::Arc::clone(&store);
+            std::thread::spawn(move || store.pending_batches())
+        };
+        probe_gate
+            .arrived()
+            .expect("the reader listed the decision");
+
+        let settle_gate =
+            crate::store::stage::gate::arm("settle-after-outcome:op-settled-mid-read");
+        let settling = {
+            let store = std::sync::Arc::clone(&store);
+            std::thread::spawn(move || store.settle_pending())
+        };
+        settle_gate.arrived().expect("the outcome is durable");
+        assert!(
+            store
+                .repo()
+                .read_ref(&refs::batch("op-settled-mid-read").expect("ref"))
+                .expect("read")
+                .is_some(),
+            "the decision ref is still present while cleanup is parked"
+        );
+
+        // The parked reader answers from the durable outcome, not from its earlier listing.
+        probe_gate.release();
+        let answered = probe.join().expect("reader").expect("pending");
+        settle_gate.release();
+        assert!(
+            answered.is_empty(),
+            "a decision with a durable outcome is not pending: {answered:?}"
+        );
+
+        assert_eq!(
+            settling.join().expect("thread").expect("settle"),
+            vec!["op-settled-mid-read".to_owned()]
         );
         assert!(store.pending_batches().expect("pending").is_empty());
     }
