@@ -764,4 +764,55 @@ pub(super) async fn writable_publication_group(store: &dyn DocumentStore) {
         assert_published(store, &decided, &[(&candidate, b"# Atomic\n")]).await;
         // AC14 AC15
     }
+
+    // I-000192 residual (3): a diff over a tombstone target, and a heading delta that is not in
+    // lexical order. A provider that compared section *sets*, or that sorted them, would report
+    // a different delta or a different order here; one that returned an empty diff for a
+    // tombstone would fail the deleted flag and the removals.
+    let history = doc("history");
+    let v1_bytes = b"# History\n\n## Zulu\n\nz\n\n## Alpha\n\na\n";
+    let v2_bytes = b"# History\n\n## Yankee\n\ny\n\n## Alpha\n\na\n";
+    let v1 = stage(store, &attempt, &history, None, v1_bytes).await;
+    store.publish(&attempt, &v1).await.expect("publish v1");
+    let v2 = stage(store, &attempt, &history, Some(1), v2_bytes).await;
+    store.publish(&attempt, &v2).await.expect("publish v2");
+    let delta = store
+        .diff(&version(&history, 1), &version(&history, 2))
+        .await
+        .expect("diff");
+    assert_eq!(
+        delta.added_sections,
+        vec!["Yankee".to_owned()],
+        "the added heading is the one that arrived, not a set difference"
+    );
+    assert_eq!(
+        delta.removed_sections,
+        vec!["Zulu".to_owned()],
+        "the removed heading is the one that left"
+    );
+    assert!(!delta.deleted);
+
+    // The tombstone target removes every remaining section, in the source document's order,
+    // and reports the deleted flag.
+    let stone = stage(store, &attempt, &history, Some(2), b"").await;
+    store
+        .publish(&attempt, &stone)
+        .await
+        .expect("publish tombstone");
+    let gone = store
+        .diff(&version(&history, 2), &version(&history, 3))
+        .await
+        .expect("diff");
+    assert!(gone.deleted, "a tombstone target reports the deleted flag");
+    assert_eq!(
+        gone.removed_sections,
+        vec![
+            "History".to_owned(),
+            "Yankee".to_owned(),
+            "Alpha".to_owned()
+        ],
+        "every section leaves, in document order"
+    );
+    assert!(gone.added_sections.is_empty());
+    assert_eq!(store.blob(&version(&history, 3)).await, Ok(Vec::new()));
 }

@@ -389,6 +389,12 @@ impl GitDocumentStore {
         recovery::settle_pending(self.repo())
     }
 
+    /// Every head in one collection: one ref listing plus one commit read per head, with no
+    /// blob read and no chain walk.
+    pub fn heads(&self, collection: &str) -> Result<Vec<DocumentHead>, KnowledgeError> {
+        history::heads(self.repo(), collection)
+    }
+
     /// The retained settlement record for `operation_id`, or `None` while undecided.
     pub fn settled_outcome(
         &self,

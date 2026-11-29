@@ -264,6 +264,62 @@ async fn assert_published(
             candidate.version
         );
     }
+
+    // I-000192 residual (1): the *persisted* history entry for each published version must name
+    // the commit that was staged, and its deleted flag must match the candidate's emptiness. A
+    // provider that minted a fresh commit at publication, or that recorded the version without
+    // its commit, fails here — the outcome's `commit` alone cannot prove what the store keeps.
+    for (candidate, bytes) in expected {
+        let changes = store
+            .changes(&candidate.document)
+            .await
+            .unwrap_or_else(|error| panic!("changes of {}: {error}", label(&candidate.document)));
+        let entry = changes
+            .iter()
+            .find(|entry| entry.version == candidate.version)
+            .unwrap_or_else(|| {
+                panic!(
+                    "{}@{} is missing from changes(): {changes:?}",
+                    label(&candidate.document),
+                    candidate.version
+                )
+            });
+        assert_eq!(
+            entry.commit,
+            candidate.commit,
+            "the persisted ChangeEntry for {}@{} names the staged commit",
+            label(&candidate.document),
+            candidate.version
+        );
+        assert_eq!(
+            entry.deleted,
+            bytes.is_empty(),
+            "the persisted ChangeEntry for {}@{} carries the deleted flag the candidate implies",
+            label(&candidate.document),
+            candidate.version
+        );
+    }
+
+    // I-000192 residual (2): the change log is the whole chain, oldest first, one entry per
+    // version with a strictly increasing version number — so a provider that persisted no
+    // commit, or collapsed two versions, is caught even when the final head looks right.
+    let mut seen: Vec<&DocumentRef> = Vec::new();
+    for (candidate, _) in expected {
+        if seen.contains(&&candidate.document) {
+            continue;
+        }
+        seen.push(&candidate.document);
+        let changes = store.changes(&candidate.document).await.expect("changes");
+        assert_eq!(
+            changes
+                .iter()
+                .map(|entry| entry.version)
+                .collect::<Vec<_>>(),
+            (1..=candidate.version).collect::<Vec<_>>(),
+            "changes({}) is the whole chain, oldest first",
+            label(&candidate.document)
+        );
+    }
 }
 
 /// A batch that names no target is not a commit: `publish_batch` answers one

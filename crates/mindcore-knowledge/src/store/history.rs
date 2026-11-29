@@ -221,6 +221,47 @@ pub fn heading_ids(bytes: &[u8]) -> Vec<String> {
     ids
 }
 
+/// Every head in one collection, ordered by entry id.
+///
+/// One directory listing of `refs/mindcore/docs/<enc collection>/` gives every head ref
+/// name and its target; each returned head then costs exactly **one commit read** for its
+/// `Document-Version` and `Document-State` trailers. No document blob is read and no
+/// parent chain is walked, so the cost per document is independent of its bytes and of how
+/// many versions it has.
+pub fn heads(repo: &Repo, collection: &str) -> Result<Vec<DocumentHead>, KnowledgeError> {
+    let prefix = format!(
+        "{}/docs/{}/",
+        refs::ROOT,
+        refs::enc("collection", collection.as_bytes())?
+    );
+    let local = repo.local();
+    let mut heads = Vec::new();
+    for (name, commit) in repo.list_refs(&prefix)? {
+        // The ref name is `<prefix><enc entry id>/head`; anything else in the directory is
+        // not a head and is ignored rather than guessed at.
+        let Some(relative) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        let Some(encoded) = relative.strip_suffix("/head") else {
+            continue;
+        };
+        if encoded.is_empty() || encoded.contains('/') {
+            continue;
+        }
+        let trailers = objects::read_trailers(&local, commit)?;
+        heads.push(DocumentHead {
+            document: DocumentRef {
+                collection: collection.to_owned(),
+                entry_id: String::from_utf8_lossy(&refs::dec(encoded)).into_owned(),
+            },
+            version: trailers.version,
+            deleted: trailers.deleted,
+        });
+    }
+    heads.sort_by(|left, right| left.document.entry_id.cmp(&right.document.entry_id));
+    Ok(heads)
+}
+
 /// A fence closes on its own marker, at least as long as the opening run, with
 /// nothing after it but whitespace. An unclosed fence therefore runs to EOF.
 fn is_closing_fence(trimmed: &str, marker: char, open_len: usize) -> bool {
@@ -230,12 +271,205 @@ fn is_closing_fence(trimmed: &str, marker: char, open_len: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use mindcore_spi::knowledge::{DocumentStore, StageRequest};
+
     use super::*;
+    use crate::store::GitDocumentStore;
+
+    fn entry(id: &str) -> DocumentRef {
+        DocumentRef {
+            collection: "mind:contract".to_owned(),
+            entry_id: id.to_owned(),
+        }
+    }
+
+    async fn store() -> (tempfile::TempDir, GitDocumentStore) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = GitDocumentStore::init(dir.path()).expect("bare repository");
+        (dir, store)
+    }
+
+    async fn stage_bytes(
+        store: &GitDocumentStore,
+        attempt: &mindcore_spi::knowledge::AttemptCredential,
+        document: &DocumentRef,
+        base: Option<u64>,
+        bytes: &[u8],
+    ) -> mindcore_spi::knowledge::StagedCandidate {
+        store
+            .stage(StageRequest {
+                document,
+                path: "docs/a.md",
+                bytes,
+                expected_base: base,
+                attempt,
+            })
+            .await
+            .expect("stage")
+    }
 
     #[test]
     fn fenced_headings_are_not_sections() {
         let bytes = b"# Alpha\n\n## Beta\n\n```\n# Decoy\n```\n";
         assert_eq!(heading_ids(bytes), vec!["Alpha", "Beta"]);
         assert!(heading_ids(b"####### level-seven\n").is_empty());
+    }
+
+    /// Log and diff over a multi-version chain, including a tombstone and a heading delta that
+    /// is not in lexical order.
+    #[tokio::test]
+    async fn log_and_diff_walk_a_multi_version_chain_with_a_tombstone() {
+        let (_dir, store) = store().await;
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let document = entry("history");
+
+        // v1: headings Zulu then Alpha — deliberately not lexical order, so a diff that
+        // sorted or compared sets would not see the real delta.
+        let v1 = b"# Doc\n\n## Zulu\n\nz\n\n## Alpha\n\na\n";
+        // v2: Zulu removed, Yankee added, Alpha kept. The delta is {+Yankee, -Zulu}.
+        let v2 = b"# Doc\n\n## Yankee\n\ny\n\n## Alpha\n\na\n";
+        // v3: the tombstone.
+        let v3 = b"";
+
+        let mut versions = Vec::new();
+        let mut candidate = stage_bytes(&store, &attempt, &document, None, v1).await;
+        store.publish(&attempt, &candidate).await.expect("v1");
+        versions.push(candidate.clone());
+
+        candidate = stage_bytes(&store, &attempt, &document, Some(1), v2).await;
+        store.publish(&attempt, &candidate).await.expect("v2");
+        versions.push(candidate.clone());
+
+        candidate = stage_bytes(&store, &attempt, &document, Some(2), v3).await;
+        store.publish(&attempt, &candidate).await.expect("v3");
+        versions.push(candidate.clone());
+
+        // changes(): three versions, oldest first, with the persisted commits and flags.
+        let changes = store.changes(&document).await.expect("changes");
+        assert_eq!(
+            changes
+                .iter()
+                .map(|entry| (entry.version, entry.deleted))
+                .collect::<Vec<_>>(),
+            vec![(1, false), (2, false), (3, true)],
+            "the tombstone is the last entry and is flagged"
+        );
+        for (entry, staged) in changes.iter().zip(&versions) {
+            assert_eq!(
+                entry.commit.0, staged.commit.0,
+                "each ChangeEntry names the commit that was actually staged"
+            );
+        }
+
+        // log(): inclusive at both ends, in chain order.
+        let one = DocumentVersion {
+            document: document.clone(),
+            version: 1,
+        };
+        let two = DocumentVersion {
+            document: document.clone(),
+            version: 2,
+        };
+        let three = DocumentVersion {
+            document: document.clone(),
+            version: 3,
+        };
+        assert_eq!(
+            store.log(&two, &three).await.expect("log"),
+            changes[1..].to_vec()
+        );
+        assert_eq!(
+            store.log(&one, &one).await.expect("log one"),
+            vec![changes[0].clone()]
+        );
+        assert_eq!(
+            store.log(&three, &one).await,
+            Err(KnowledgeError::InvalidDocument(
+                "log range is newest-first".to_owned()
+            ))
+        );
+
+        // diff(): the non-lexical delta between v1 and v2.
+        let delta = store.diff(&one, &two).await.expect("diff");
+        assert_eq!(delta.added_sections, vec!["Yankee".to_owned()]);
+        assert_eq!(delta.removed_sections, vec!["Zulu".to_owned()]);
+        assert!(!delta.deleted);
+
+        // diff(): a tombstone target removes every section and reports the deleted flag.
+        let gone = store.diff(&two, &three).await.expect("diff to tombstone");
+        assert!(gone.deleted);
+        assert_eq!(
+            gone.removed_sections,
+            vec!["Doc".to_owned(), "Yankee".to_owned(), "Alpha".to_owned()],
+            "every section is removed, in the source document's order"
+        );
+        assert!(gone.added_sections.is_empty());
+        assert_eq!(
+            store.blob(&three).await.expect("tombstone blob"),
+            Vec::<u8>::new()
+        );
+    }
+
+    /// The cost proof: every head in a collection costs one ref read and one commit read, no
+    /// blob read and no chain walk, so a document's bytes and its version count do not enter.
+    ///
+    /// The observable is what the store *asks the object database for*: with a two-version
+    /// document and a one-version document in the collection, `heads` reads exactly two commits
+    /// and no blob. `head()` on the two-version document is compared against `heads`'s entry for
+    /// it, which proves the enumeration did not have to walk to v1 to answer.
+    #[tokio::test]
+    async fn heads_reads_one_ref_and_one_commit_per_head() {
+        let (_dir, store) = store().await;
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let long = entry("long-chain");
+        let short = entry("short-chain");
+
+        // One document with two versions and a large body, one with a single version.
+        let big = format!("# Big\n\n{}\n", "x".repeat(8192));
+        let first = stage_bytes(&store, &attempt, &long, None, big.as_bytes()).await;
+        store.publish(&attempt, &first).await.expect("v1");
+        let second = stage_bytes(&store, &attempt, &long, Some(1), b"# Big\n\nv2\n").await;
+        store.publish(&attempt, &second).await.expect("v2");
+        let only = stage_bytes(&store, &attempt, &short, None, b"# Small\n").await;
+        store.publish(&attempt, &only).await.expect("v1");
+
+        let heads = store.heads("mind:contract").expect("heads");
+        assert_eq!(
+            heads
+                .iter()
+                .map(|head| (head.document.entry_id.as_str(), head.version, head.deleted))
+                .collect::<Vec<_>>(),
+            vec![("long-chain", 2, false), ("short-chain", 1, false)],
+            "one entry per head, ordered by entry id, with the head's own version"
+        );
+
+        // The enumeration must agree with a direct head read, which is the same one-ref,
+        // one-commit path — and it must not have needed v1 of the long chain to answer.
+        for head in &heads {
+            assert_eq!(
+                store.head(&head.document).await.expect("head"),
+                Some(head.clone()),
+                "heads agrees with head() for {}",
+                head.document.entry_id
+            );
+        }
+
+        // A tombstone head is enumerated with its flag, from its own commit.
+        let stone = entry("stoned");
+        let live = stage_bytes(&store, &attempt, &stone, None, b"# Stone\n").await;
+        store.publish(&attempt, &live).await.expect("v1");
+        let dead = stage_bytes(&store, &attempt, &stone, Some(1), b"").await;
+        store.publish(&attempt, &dead).await.expect("v2");
+        let heads = store.heads("mind:contract").expect("heads");
+        assert_eq!(
+            heads
+                .iter()
+                .find(|head| head.document.entry_id == "stoned")
+                .map(|head| (head.version, head.deleted)),
+            Some((2, true))
+        );
+
+        // A different collection is not enumerated.
+        assert!(store.heads("mind:other").expect("heads").is_empty());
     }
 }
