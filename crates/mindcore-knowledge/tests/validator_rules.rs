@@ -1224,14 +1224,13 @@ fn classify_foreign_entry_never_captures_a_same_id_deletion() {
 
     // Nor may A's rename suppress a same-id addition in B.
     let b_candidate = compiled(OTHER_PATH, &[("beta", "Beta", 2, "Body of beta.")]);
-    assert_eq!(
+    assert!(
         classify(&b, Some(&parent_b), &b_candidate, &writes)
             .iter()
             .any(|event| matches!(
                 event,
                 SectionEvent::SectionAdded { id } if id == "beta"
             )),
-        true,
         "B's unrelated beta is an addition in B whatever A renamed"
     );
 }
