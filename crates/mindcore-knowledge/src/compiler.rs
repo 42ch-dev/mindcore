@@ -5,10 +5,10 @@
 //! crate's compile path performs no I/O, reads no clock, calls no model and
 //! draws no entropy, and nothing constructs an output by iterating a hash
 //! container. `pulldown-cmark` internally backs two delimiter tables with
-//! default-hashed `HashMap`s, so it does touch a per-thread randomized seed; the
-//! tables are used for lookup only, never for ordering, so they cannot change a
-//! `Compilation` field. The same bytes therefore produce byte-identical output on
-//! any host.
+//! default-hashed `HashMap`s, so it does touch a per-thread seed drawn from system
+//! entropy; the tables are used for lookup only, never for ordering, so they
+//! cannot change a `Compilation` field. The same bytes therefore produce
+//! byte-identical output on any host.
 
 use std::collections::BTreeSet;
 use std::ops::Range;
