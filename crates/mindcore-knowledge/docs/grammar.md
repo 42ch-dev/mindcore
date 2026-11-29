@@ -9,9 +9,12 @@ outline row format, and the closed list of rules a compilation refusal names. It
 states the revised `Compiler` DTO shapes the compiler produces.
 
 Out of scope: lineage and history rules (they need inputs one document cannot supply —
-see `lineage-validator.md`), storage and refs (`git-store-layout.md`), and the read
-projection. A rendered human view is a projection over these bytes; no rule here exists
-to make raw bytes pleasant to read.
+see the sibling spec `lineage-validator.md`), storage and refs (`git-store-layout.md`), and the read
+projection. Both sibling specs live in the repository's iteration control checkout
+(`.mstar/iterations/018-knowledge-write-store/specs/architecture/`), not in this crate's
+`docs/` tree, until S3/S4 promote them to durable normative locations. A rendered human
+view is a projection over these bytes; no rule here exists to make raw bytes pleasant to
+read.
 
 ## Current state
 
@@ -47,8 +50,8 @@ violates `trailing_whitespace`.
    of no section.
 
 The canonical name is the H1 text by definition of the grammar. Machine identity is
-`DocumentRef.entry_id`, which the validator ties to the declared path — see
-`lineage-validator.md`.
+`DocumentRef.entry_id`, which the validator ties to the declared path — see the sibling
+spec `lineage-validator.md` (control checkout, as above).
 
 ### Metadata block
 
