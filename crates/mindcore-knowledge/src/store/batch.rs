@@ -31,8 +31,8 @@
 use std::collections::BTreeSet;
 
 use mindcore_spi::knowledge::{
-    AttemptCredential, BatchCredential, BatchOutcome, DocumentRef, KnowledgeError, LineageRecord,
-    PublishOutcome, StagedCandidate, UnpublishedReason,
+    AttemptCredential, BatchCredential, BatchOutcome, CommitRef, DocumentRef, KnowledgeError,
+    LineageRecord, PublishOutcome, StagedCandidate, UnpublishedReason,
 };
 
 use super::objects;
@@ -164,7 +164,14 @@ pub async fn publish_batch(
     for target in &targets {
         #[cfg(test)]
         stage::gate::wait(&format!("head-cas:{}", target.candidate.document.entry_id));
-        outcomes.push(publish_target(repo, target)?);
+        outcomes.push(publish_target(
+            repo,
+            &target.candidate.document,
+            target.staged.trailers.version,
+            &target.candidate.commit.0,
+            target.staged.commit,
+            target.staged.parent,
+        )?);
     }
     Ok(BatchOutcome {
         batch: BatchCredential(operation_id.to_owned()),
@@ -173,15 +180,25 @@ pub async fn publish_batch(
 }
 
 /// Step 11 for one target, with the spec's outcome resolution after a lost swap.
-fn publish_target(repo: &Repo, target: &Target<'_>) -> Result<PublishOutcome, KnowledgeError> {
-    let document = &target.candidate.document;
-    let commit = target.staged.commit;
+///
+/// Settlement calls this too: roll-forward is the same compare-and-swap and the same
+/// resolution, so a decided-but-unsettled target reaches its terminal outcome by
+/// exactly the path a publish-time swap takes. `RefBusy` is the one answer that is not
+/// terminal, and the caller decides what to do with it.
+pub(crate) fn publish_target(
+    repo: &Repo,
+    document: &DocumentRef,
+    version: u64,
+    commit_name: &str,
+    commit: gix::hash::ObjectId,
+    parent: Option<gix::hash::ObjectId>,
+) -> Result<PublishOutcome, KnowledgeError> {
     let name = refs::document_head(document)?;
 
     #[cfg_attr(not(test), allow(unused_variables))]
     for attempt_index in 0..CAS_ATTEMPTS {
         let current = repo.read_ref(&name)?;
-        let applied = match (&current, target.staged.parent) {
+        let applied = match (&current, parent) {
             // No head, and the staged commit is a root: create it.
             (None, None) => repo.cas_create(&name, commit)?,
             // A head, and the staged commit recorded exactly this parent.
@@ -195,8 +212,8 @@ fn publish_target(repo: &Repo, target: &Target<'_>) -> Result<PublishOutcome, Kn
         if let Cas::Applied = applied {
             return Ok(PublishOutcome::Published {
                 document: document.clone(),
-                version: target.staged.trailers.version,
-                commit: target.candidate.commit.clone(),
+                version,
+                commit: CommitRef(commit_name.to_owned()),
             });
         }
         // Every refusal — a held lock included, and the last one included — is resolved
@@ -207,12 +224,12 @@ fn publish_target(repo: &Repo, target: &Target<'_>) -> Result<PublishOutcome, Kn
             #[cfg(test)]
             stage::gate::wait(&format!("cas-busy:{}:{attempt_index}", document.entry_id));
         }
-        match resolve_outcome(repo, document, commit, target.staged.parent)? {
+        match resolve_outcome(repo, document, commit, parent)? {
             Resolution::Published => {
                 return Ok(PublishOutcome::Published {
                     document: document.clone(),
-                    version: target.staged.trailers.version,
-                    commit: target.candidate.commit.clone(),
+                    version,
+                    commit: CommitRef(commit_name.to_owned()),
                 })
             }
             Resolution::Retry => continue,
@@ -302,13 +319,13 @@ fn decide(
     targets: &[Target<'_>],
 ) -> Result<gix::hash::ObjectId, KnowledgeError> {
     let record = BatchRecord {
-        operation_id,
-        attempt: &attempt.0,
+        operation_id: operation_id.to_owned(),
+        attempt: attempt.0.clone(),
         targets: targets
             .iter()
             .map(|target| BatchTarget {
-                collection: &target.candidate.document.collection,
-                entry_id: &target.candidate.document.entry_id,
+                collection: target.candidate.document.collection.clone(),
+                entry_id: target.candidate.document.entry_id.clone(),
                 version: target.staged.trailers.version,
                 commit: target.staged.commit.to_string(),
                 expected_parent: target.staged.parent.map(|parent| parent.to_string()),
@@ -330,20 +347,20 @@ fn decide(
 /// `{"operation_id", "attempt", "targets": [{"collection", "entry_id", "version",
 /// "commit", "expected_parent"}]}`, targets in input order and `expected_parent`
 /// null for a create.
-#[derive(serde::Serialize)]
-struct BatchRecord<'a> {
-    operation_id: &'a str,
-    attempt: &'a str,
-    targets: Vec<BatchTarget<'a>>,
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct BatchRecord {
+    pub(crate) operation_id: String,
+    pub(crate) attempt: String,
+    pub(crate) targets: Vec<BatchTarget>,
 }
 
-#[derive(serde::Serialize)]
-struct BatchTarget<'a> {
-    collection: &'a str,
-    entry_id: &'a str,
-    version: u64,
-    commit: String,
-    expected_parent: Option<String>,
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct BatchTarget {
+    pub(crate) collection: String,
+    pub(crate) entry_id: String,
+    pub(crate) version: u64,
+    pub(crate) commit: String,
+    pub(crate) expected_parent: Option<String>,
 }
 
 /// Whether `attempt` decided any batch, and if so which operation.

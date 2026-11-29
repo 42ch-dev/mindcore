@@ -35,6 +35,7 @@ pub mod history;
 pub mod lineage;
 pub mod objects;
 pub mod publish;
+pub mod recovery;
 pub mod refs;
 pub mod stage;
 
@@ -361,9 +362,34 @@ impl GitDocumentStore {
         })
     }
 
+    /// Open and run recovery: complete every interrupted settlement, roll forward every
+    /// decided batch, and sweep the staging set of every released attempt.
+    ///
+    /// Idempotent, and cheap when nothing is pending. [`GitDocumentStore::open`] does not
+    /// recover, so a caller that wants the replay names it.
+    pub async fn open_recovered(path: impl AsRef<Path>) -> Result<Self, KnowledgeError> {
+        let store = Self::open(path)?;
+        recovery::recover(store.repo()).await?;
+        Ok(store)
+    }
+
     /// The repository handle this store owns.
     pub fn repo(&self) -> &Repo {
         &self.repo
+    }
+
+    /// Settle every decided batch that has no settled record, in ascending ref order.
+    /// Returns the operations this pass settled; a busy target leaves its batch decided.
+    pub async fn settle_pending(&self) -> Result<Vec<String>, KnowledgeError> {
+        recovery::settle_pending(self.repo()).await
+    }
+
+    /// The retained settlement record for `operation_id`, or `None` while undecided.
+    pub fn settled_outcome(
+        &self,
+        operation_id: &str,
+    ) -> Result<Option<recovery::SettledRecord>, KnowledgeError> {
+        recovery::settled_outcome(self.repo(), operation_id)
     }
 }
 
