@@ -12,7 +12,9 @@ use mindcore_spi::knowledge::{Compilation, DocumentRef, DocumentVersion};
 pub struct WriteCandidate<'a> {
     /// The document being written.
     pub document: &'a DocumentRef,
-    /// The full tree path the caller intends to store, when the caller composes one.
+    /// The caller-composed path relative to the admitted root: the validator
+    /// compares tenant-relative paths on both sides, never absolute tree
+    /// paths — root composition belongs to S4.
     pub expected_path: Option<&'a str>,
     /// The candidate's compilation at the compiler version in use.
     pub compilation: &'a Compilation,

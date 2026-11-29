@@ -351,24 +351,28 @@ fn lineage_target_not_new_only_checks_the_targets_own_document() {
     // pair: `gamma` absent from the target's candidate refuses, `gamma`
     // present in the target's parent refuses, and a fresh target passes.
     let parent = parent(1, &[ALPHA]);
+    let regression_candidate = compiled(PATH, &[BETA, ("gamma", "Gamma", 2, "Body of alpha.")]);
     let source_candidate = compiled(PATH, &[BETA]);
     let from_fingerprint = fingerprint(&parent.compilation, "alpha");
 
-    // Target document B's candidate does not carry `gamma`.
-    let other_candidate = compiled(OTHER_PATH, &[BETA]);
+    // Target document B's candidate does not carry `gamma` — while the
+    // source document itself carries it with a body equal to alpha's, so an
+    // implementation that fell back to the source's pair would see a
+    // new-only target and wrongly accept.
     let manifest = manifest_of(vec![ManifestEntry::Move {
         from: "alpha".to_string(),
         target_document: other_document(),
         to: "gamma".to_string(),
         to_fingerprint: from_fingerprint.clone(),
     }]);
+    let other_candidate = compiled(OTHER_PATH, &[BETA]);
     let fixture = Fixture {
         parent: Some(&parent),
         manifest: Some(&manifest),
         others: vec![(other_document(), None, other_candidate)],
         ..Fixture::default()
     };
-    let validation = validate(&source_candidate, &fixture);
+    let validation = validate(&regression_candidate, &fixture);
     assert_eq!(rules(&validation), vec![LINEAGE_TARGET_NOT_NEW_ONLY]);
 
     // Target document B's parent already carried `gamma`.
@@ -543,7 +547,9 @@ fn lineage_move_fingerprint_proves_source_target_equality() {
     assert_eq!(rules(&validation), vec![LINEAGE_MOVE_FINGERPRINT]);
     assert!(validation.accepted.is_none());
 
-    // A declaration that matches neither compilation is equally refused.
+    // Declaration lies while the bodies agree: only the declaration
+    // comparison can refuse this, so dropping it would silently accept.
+    let compilation = compiled(PATH, &[("gamma", "Gamma", 2, "Body of alpha.")]);
     let manifest = manifest_of(vec![ManifestEntry::Move {
         from: "alpha".to_string(),
         target_document: document(),
@@ -556,7 +562,8 @@ fn lineage_move_fingerprint_proves_source_target_equality() {
         ..Fixture::default()
     };
     let validation = validate(&compilation, &fixture);
-    assert!(rules(&validation).contains(&LINEAGE_MOVE_FINGERPRINT));
+    assert_eq!(rules(&validation), vec![LINEAGE_MOVE_FINGERPRINT]);
+    assert!(validation.accepted.is_none());
 
     // Bodies equal and declaration honest: accepted.
     let compilation = compiled(PATH, &[("gamma", "Gamma", 2, "Body of alpha.")]);
