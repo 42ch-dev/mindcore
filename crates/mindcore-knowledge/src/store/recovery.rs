@@ -137,8 +137,13 @@ pub fn settled_outcome(
     Ok(Some(record))
 }
 
-/// Settle one decided operation. `Ok(None)` means this pass aborted on a busy target
-/// and wrote nothing; the batch stays decided for the next pass.
+/// Settle one decided operation.
+///
+/// `Ok(None)` means this pass aborted on a busy target. **That is not "wrote nothing"**:
+/// targets before the busy one may already have advanced their heads, and those advances
+/// stand — the CAS has applied and cannot be rolled back. What the abort guarantees is that
+/// **no settled record and no revocation were written and no credential was swept**, so the
+/// pass is retryable and the batch stays decided for the next one.
 pub fn settle(
     repo: &Repo,
     operation_id: &str,
@@ -691,7 +696,7 @@ impl BatchTarget {
 #[cfg(test)]
 mod tests {
     use mindcore_spi::knowledge::{
-        AttemptCredential, BatchOutcome, DocumentRef, DocumentStore, LineageBinding, LineageRecord,
+        AttemptCredential, DocumentRef, DocumentStore, LineageBinding, LineageRecord,
         PublishOutcome, StageRequest, StagedCandidate,
     };
 
@@ -860,70 +865,84 @@ mod tests {
     async fn ac14_a_decided_batch_rolls_forward_to_the_same_state_after_restart() {
         let (dir, store) = store().await;
         let attempt = store.begin_attempt().await.expect("attempt");
-        let document = entry("ac14");
-        let candidate = stage_one(&store, &attempt, &document, None, b"# A14\n").await;
+        let first = entry("ac14-a");
+        let second = entry("ac14-b");
+        let a = stage_one(&store, &attempt, &first, None, b"# A14\n").await;
+        let b = stage_one(&store, &attempt, &second, None, b"# B14\n").await;
         store
-            .publish_batch(
-                "op-ac14",
-                &attempt,
-                std::slice::from_ref(&candidate),
-                None,
-                false,
-            )
+            .publish_batch("op-ac14", &attempt, &[a.clone(), b.clone()], None, false)
             .await
             .expect("decide");
 
-        // The pending decision's payload is readable after the decision, before any replay: the
-        // attempt it names and its ordered targets, decoded from the record commit.
-        let pending = super::read_batch(store.repo(), "op-ac14").expect("pending record");
-        assert_eq!(pending.attempt, attempt.0);
-        assert_eq!(pending.targets.len(), 1);
-        assert_eq!(pending.targets[0].collection, document.collection);
-        assert_eq!(pending.targets[0].entry_id, document.entry_id);
-        assert_eq!(pending.targets[0].version, 1);
-        assert_eq!(pending.targets[0].commit, candidate.commit.0);
-        assert_eq!(pending.targets[0].expected_parent, None);
-
-        // Simulate the crash: restore the pre-decision head so the target is unpublished
-        // and every credential is still present. This is the state a crash between the
-        // decision ref and step 11 leaves.
-        let name = crate::store::refs::document_head(&document).expect("ref");
-        let head = store.repo().read_ref(&name).expect("read").expect("head");
-        store.repo().cas_delete(&name, head).expect("unpublish");
+        // Simulate the crash window between the decision ref and step 11: both heads rolled back
+        // so the replay has real work, every credential intact.
+        for document in [&first, &second] {
+            let name = crate::store::refs::document_head(document).expect("ref");
+            if let Some(head) = store.repo().read_ref(&name).expect("read") {
+                store.repo().cas_delete(&name, head).expect("unpublish");
+            }
+        }
         assert_eq!(store.settled_outcome("op-ac14").expect("read"), None);
-
         drop(store);
-        let reopened = GitDocumentStore::open(dir.path()).expect("reopen");
 
+        // A fresh **raw** handle decodes the pending payload before any replay — the record is
+        // readable through a new process, not only through the handle that wrote it. `open_raw`
+        // is the constructor that does not replay, so the payload is still pending here.
+        let pending_handle = GitDocumentStore::open_raw(dir.path()).expect("fresh handle");
+        let pending = super::read_batch(pending_handle.repo(), "op-ac14").expect("pending record");
+        assert_eq!(pending.attempt, attempt.0);
+        assert_eq!(
+            pending.targets.len(),
+            2,
+            "a multi-target decision keeps every target, in input order"
+        );
+        assert_eq!(pending.targets[0].collection, first.collection);
+        assert_eq!(pending.targets[0].entry_id, first.entry_id);
+        assert_eq!(pending.targets[0].commit, a.commit.0);
+        assert_eq!(pending.targets[0].expected_parent, None);
+        assert_eq!(pending.targets[1].entry_id, second.entry_id);
+        assert_eq!(pending.targets[1].commit, b.commit.0);
+        drop(pending_handle);
+
+        // `open` then replays it to completion.
+        let reopened = GitDocumentStore::open(dir.path()).expect("reopen");
         let record = reopened
             .settled_outcome("op-ac14")
             .expect("read")
             .expect("settled after replay");
         assert_eq!(record.state, SettledState::Committed);
-        assert_eq!(
-            reopened
-                .head(&document)
-                .await
-                .expect("head")
-                .map(|head| head.version),
-            Some(1),
-            "recovery rolled the head forward"
-        );
+        for document in [&first, &second] {
+            assert_eq!(
+                reopened
+                    .head(document)
+                    .await
+                    .expect("head")
+                    .map(|head| head.version),
+                Some(1),
+                "recovery rolled every head forward"
+            );
+        }
         assert!(reopened
             .repo()
             .read_ref(&crate::store::refs::batch("op-ac14").expect("ref"))
             .expect("read")
             .is_none());
-        let outcome = record.outcome("op-ac14");
         assert_eq!(
-            outcome.outcomes,
-            vec![PublishOutcome::Published {
-                document,
-                version: 1,
-                commit: candidate.commit.clone(),
-            }]
+            record.outcome("op-ac14").outcomes,
+            vec![
+                PublishOutcome::Published {
+                    document: first,
+                    version: 1,
+                    commit: a.commit.clone(),
+                },
+                PublishOutcome::Published {
+                    document: second,
+                    version: 1,
+                    commit: b.commit.clone(),
+                },
+            ],
+            "one outcome per target, in input order"
         );
-        let _: BatchOutcome = outcome;
     }
 
     /// AC14: a second recovery pass writes nothing and reports the same record.
@@ -1227,16 +1246,20 @@ mod tests {
             .expect("read")
             .is_some());
 
-        gate.release();
-        producing.join().expect("thread").expect("settle");
-
-        // The retained object is the same one after a restart: identity, not just content.
-        let settled_commit = store
+        // The durable record's identity at the interruption point, before any cleanup ran.
+        let interrupted_commit = store
             .repo()
             .read_ref(&crate::store::refs::settled(operation_id).expect("ref"))
             .expect("read")
             .expect("settled ref");
+
+        // Abandon the pass where it is parked: the producer never completes, which is the crash.
+        // Its gate is dropped without release, so the parked wait fails and the thread ends.
+        drop(gate);
+        drop(producing);
         drop(store);
+
+        // A fresh handle replays the interrupted state to completion.
         let reopened = GitDocumentStore::open(dir.path()).expect("reopen");
 
         assert_eq!(
@@ -1248,8 +1271,8 @@ mod tests {
                 .repo()
                 .read_ref(&crate::store::refs::settled(operation_id).expect("ref"))
                 .expect("read"),
-            Some(settled_commit),
-            "the settled record's object identity is unchanged across the restart"
+            Some(interrupted_commit),
+            "recovery adopted the durable record written before the interruption"
         );
         assert_eq!(
             stage::state(reopened.repo(), &attempt).expect("state"),
@@ -1571,11 +1594,19 @@ mod tests {
             .await
             .expect("decide");
 
-        // Roll the second document back so its roll-forward has work to do, then hold its
-        // ref lock past the retry budget.
+        // Both targets are unpublished before the pass: settlement itself must advance the
+        // first head, which is the contract being demonstrated. Roll both documents back, then
+        // hold the second one's ref lock past the retry budget.
+        for document in [&first, &second] {
+            let name = crate::store::refs::document_head(document).expect("ref");
+            if let Some(head) = store.repo().read_ref(&name).expect("read") {
+                store.repo().cas_delete(&name, head).expect("unpublish");
+            }
+        }
+        assert_eq!(store.head(&first).await.expect("head"), None);
+        assert_eq!(store.head(&second).await.expect("head"), None);
+
         let name = crate::store::refs::document_head(&second).expect("ref");
-        let head = store.repo().read_ref(&name).expect("read").expect("head");
-        store.repo().cas_delete(&name, head).expect("unpublish");
         let lock = dir.path().join(format!("{name}.lock"));
         std::fs::create_dir_all(lock.parent().expect("parent")).expect("dirs");
         std::fs::write(&lock, b"held").expect("lock");
@@ -1592,7 +1623,7 @@ mod tests {
                 .expect("head")
                 .map(|head| head.version),
             Some(1),
-            "the earlier target's advance stands"
+            "settlement itself advanced the earlier target, and that advance stands"
         );
         assert_eq!(
             store.settled_outcome("op-busy-boundary").expect("read"),
@@ -2163,6 +2194,46 @@ mod tests {
         assert_eq!(
             stage::state(store.repo(), &attempt).expect("state"),
             Some(stage::AttemptState::Revoked)
+        );
+    }
+
+    /// Recovery's fourth step: a live attempt is another process's operation in flight, so the
+    /// replay must not revoke it or sweep its candidates.
+    #[tokio::test]
+    async fn recovery_leaves_a_live_attempt_alone() {
+        let (_dir, store) = store().await;
+        let live = store.begin_attempt().await.expect("attempt");
+        let document = entry("live");
+        let candidate = stage_one(&store, &live, &document, None, b"# Live\n").await;
+
+        super::recover(store.repo()).expect("recover");
+
+        assert_eq!(
+            stage::state(store.repo(), &live).expect("state"),
+            Some(stage::AttemptState::Live),
+            "a live attempt belongs to whoever is running it"
+        );
+        assert!(
+            store
+                .repo()
+                .read_ref(
+                    &crate::store::refs::staging(
+                        &live.0,
+                        candidate.commit.0.parse().expect("object id")
+                    )
+                    .expect("ref")
+                )
+                .expect("read")
+                .is_some(),
+            "its candidate must survive the replay"
+        );
+        // And the credential still publishes, which is what "live" is for.
+        assert_eq!(
+            store.publish(&live, &candidate).await.expect("publish"),
+            mindcore_spi::knowledge::DocumentVersion {
+                document,
+                version: 1
+            }
         );
     }
 }
