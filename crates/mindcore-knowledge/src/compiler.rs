@@ -1,0 +1,499 @@
+//! `CanonicalCompiler`: one pure function from submitted bytes to a
+//! [`Compilation`]. No I/O, no clock, no model and no entropy source; the same
+//! bytes produce byte-identical output on any host.
+
+use std::ops::Range;
+
+use mindcore_spi::knowledge::{Compilation, Compiler, KnowledgeError, Section, Violation};
+use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+
+use crate::digest;
+use crate::grammar::{self, violation};
+use crate::metadata;
+
+/// Pinned into every view compiled by this implementation.
+pub const VERSION: &str = "canonical-knowledge/1";
+
+/// The deterministic compiler over the canonical dialect.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CanonicalCompiler;
+
+impl Compiler for CanonicalCompiler {
+    fn version(&self) -> &str {
+        VERSION
+    }
+
+    fn compile(&self, bytes: &[u8]) -> Result<Compilation, KnowledgeError> {
+        Ok(compile(bytes))
+    }
+}
+
+/// Compile `bytes` at [`VERSION`]. Never repairs and never fails.
+pub fn compile(bytes: &[u8]) -> Compilation {
+    let document_digest = digest::digest(&digest::normalise(bytes));
+    let mut violations = Vec::new();
+    // `\r` is refused anywhere, inside a fence included, so the byte scan runs
+    // before the text rules and before a non-UTF-8 document short-circuits them.
+    for (index, byte) in bytes.iter().enumerate() {
+        if *byte == b'\r' {
+            violations.push(violation(
+                grammar::DOCUMENT_CARRIAGE_RETURN,
+                index..index + 1,
+            ));
+        }
+    }
+    // Bytes that are not UTF-8 are not a document at all: every remaining rule
+    // reads text, so nothing else can be classified.
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        violations.push(violation(grammar::DOCUMENT_NOT_UTF8, 0..bytes.len()));
+        return Compilation {
+            metadata: None,
+            sections: Vec::new(),
+            outline: Vec::new(),
+            digest: document_digest,
+            violations,
+        };
+    };
+
+    let parsed = parse(text);
+
+    let first_line = line_range(bytes, 0);
+    let metadata_block = parsed.metadata.clone();
+    let metadata_card = match &metadata_block {
+        Some(block) => {
+            let (card, metadata_violations) = metadata::parse(text, block.clone());
+            violations.extend(metadata_violations);
+            card
+        }
+        None if bytes[first_line.clone()] == *b"---" => {
+            violations.push(violation(grammar::METADATA_UNTERMINATED, first_line));
+            None
+        }
+        None => {
+            violations.push(violation(grammar::METADATA_MISSING, 0..text.len()));
+            None
+        }
+    };
+
+    if let Some(first_h1) = parsed.first_h1 {
+        let h1_start = parsed.headings[first_h1].range.start;
+        for block in &parsed.top {
+            if block.start < h1_start && Some(block) != metadata_block.as_ref() {
+                violations.push(violation(grammar::CONTENT_BEFORE_H1, block.clone()));
+            }
+        }
+    }
+    for span in &parsed.html {
+        violations.push(violation(grammar::HTML_NOT_ALLOWED, span.clone()));
+    }
+    check_trailing_whitespace(bytes, &mut violations);
+    if parsed.first_h1.is_none() {
+        violations.push(violation(grammar::HEADING_H1_MISSING, 0..text.len()));
+    }
+
+    let mut sections = Vec::new();
+    let mut outline = Vec::new();
+    let mut seen_ids: Vec<&str> = Vec::new();
+    for (index, heading) in parsed.headings.iter().enumerate() {
+        let line = line_range(bytes, heading.range.start);
+        if !is_atx(&bytes[line.clone()]) {
+            violations.push(violation(grammar::HEADING_NOT_ATX, line.clone()));
+        }
+        check_heading_text(text, heading, &line, &mut violations);
+        if heading.level == 1 {
+            if heading.has_attributes {
+                violations.push(violation(grammar::HEADING_H1_ATTRIBUTE, line.clone()));
+            }
+            if parsed.first_h1 != Some(index) {
+                violations.push(violation(grammar::HEADING_H1_MULTIPLE, line));
+            }
+            continue;
+        }
+        let Some((id, kind)) =
+            section_attributes(text, heading, &line, &mut seen_ids, &mut violations)
+        else {
+            continue;
+        };
+        let end = parsed
+            .headings
+            .get(index + 1)
+            .map_or(text.len(), |next| next.range.start);
+        let span = heading.range.start..end;
+        let heading_text = heading_text(text, heading);
+        outline.push(format!("{}\t{id}\t{kind}\t{heading_text}", heading.level));
+        sections.push(Section {
+            id: id.to_string(),
+            heading: heading_text.to_string(),
+            level: heading.level,
+            kind: kind.to_string(),
+            span_digest: digest::digest(&bytes[span.clone()]),
+            // The heading line and a blank line after it are outside a body's
+            // meaning, so the fingerprint starts at the body's first byte.
+            fingerprint: digest::digest(&digest::normalise(&bytes[line.end..span.end])),
+            span,
+        });
+    }
+
+    violations
+        .sort_by(|left, right| (left.span.start, left.rule).cmp(&(right.span.start, right.rule)));
+    Compilation {
+        metadata: metadata_card,
+        sections,
+        outline,
+        digest: document_digest,
+        violations,
+    }
+}
+
+/// The id and `kind` of one level 2 to 6 heading, or `None` when a rule already
+/// refused one of them.
+fn section_attributes<'a>(
+    text: &'a str,
+    heading: &Heading,
+    line: &Range<usize>,
+    seen_ids: &mut Vec<&'a str>,
+    violations: &mut Vec<Violation>,
+) -> Option<(&'a str, &'a str)> {
+    if !heading.has_attributes {
+        violations.push(violation(grammar::HEADING_ID_MISSING, line.clone()));
+        violations.push(violation(grammar::HEADING_KIND_MISSING, line.clone()));
+        return None;
+    }
+    let attributes = attributes(&text[line.clone()], line.start);
+
+    let ids: Vec<&Attribute> = attributes.iter().filter(|attribute| attribute.id).collect();
+    let id = match ids.split_last() {
+        None => {
+            violations.push(violation(grammar::HEADING_ID_MISSING, line.clone()));
+            None
+        }
+        Some((chosen, extras)) => {
+            for extra in extras {
+                violations.push(violation(
+                    grammar::HEADING_ATTR_UNEXPECTED,
+                    extra.token.clone(),
+                ));
+            }
+            let value = &text[chosen.name.clone()];
+            if !is_id(value) {
+                violations.push(violation(grammar::HEADING_ID_INVALID, chosen.name.clone()));
+                None
+            } else {
+                if seen_ids.contains(&value) {
+                    violations.push(violation(
+                        grammar::HEADING_ID_DUPLICATE,
+                        chosen.name.clone(),
+                    ));
+                }
+                seen_ids.push(value);
+                Some(value)
+            }
+        }
+    };
+
+    // The parser keeps the last `#id` it sees, so the grammar's "exactly one"
+    // rule reports every earlier one as the unexpected attribute.
+    let kinds: Vec<&Attribute> = attributes
+        .iter()
+        .filter(|attribute| attribute.is_named("kind", text))
+        .collect();
+    let kind = match kinds.split_last() {
+        None => {
+            violations.push(violation(grammar::HEADING_KIND_MISSING, line.clone()));
+            None
+        }
+        Some((chosen, extras)) => {
+            for extra in extras {
+                violations.push(violation(
+                    grammar::HEADING_ATTR_UNEXPECTED,
+                    extra.token.clone(),
+                ));
+            }
+            let value = chosen.value.clone().map(|span| &text[span]);
+            match value {
+                Some(value) if metadata::is_kind(value) => Some(value),
+                _ => {
+                    violations.push(violation(
+                        grammar::HEADING_KIND_INVALID,
+                        chosen.value.clone().unwrap_or_else(|| chosen.name.clone()),
+                    ));
+                    None
+                }
+            }
+        }
+    };
+
+    for attribute in &attributes {
+        if attribute.class || (!attribute.id && !attribute.is_named("kind", text)) {
+            violations.push(violation(
+                grammar::HEADING_ATTR_UNEXPECTED,
+                attribute.token.clone(),
+            ));
+        }
+    }
+
+    Some((id?, kind?))
+}
+
+fn check_heading_text(
+    text: &str,
+    heading: &Heading,
+    line: &Range<usize>,
+    violations: &mut Vec<Violation>,
+) {
+    let invalid = heading_text(text, heading)
+        .as_bytes()
+        .iter()
+        .any(|byte| *byte < 0x20 || *byte == 0x7f)
+        || heading.text.is_none();
+    if invalid {
+        violations.push(violation(
+            grammar::HEADING_TEXT_INVALID,
+            heading.text.clone().unwrap_or_else(|| line.clone()),
+        ));
+    }
+}
+
+fn check_trailing_whitespace(bytes: &[u8], violations: &mut Vec<Violation>) {
+    for (range, line, fenced) in digest::lines_and_fences(bytes) {
+        if fenced {
+            continue;
+        }
+        let run = line
+            .iter()
+            .rev()
+            .take_while(|byte| **byte == b' ' || **byte == b'\t')
+            .count();
+        if run > 0 {
+            violations.push(violation(
+                grammar::TRAILING_WHITESPACE,
+                range.end - run..range.end,
+            ));
+        }
+    }
+}
+
+/// An ATX heading line: one to six `#` bytes after at most three spaces, then a
+/// space or the line's end. A setext heading's first line fails this test.
+fn is_atx(line: &[u8]) -> bool {
+    let indent = line.iter().take_while(|byte| **byte == b' ').count();
+    if indent > 3 {
+        return false;
+    }
+    let body = &line[indent..];
+    let hashes = body.iter().take_while(|byte| **byte == b'#').count();
+    (1..=6).contains(&hashes)
+        && body
+            .get(hashes)
+            .is_none_or(|byte| *byte == b' ' || *byte == b'\t')
+}
+
+/// `[a-z0-9][a-z0-9._-]*`, at most 64 bytes.
+fn is_id(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() <= 64
+        && bytes
+            .first()
+            .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        && bytes[1..].iter().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'_' | b'-')
+        })
+}
+
+/// The heading's text, taken verbatim from the source.
+fn heading_text<'a>(text: &'a str, heading: &Heading) -> &'a str {
+    heading
+        .text
+        .clone()
+        .and_then(|range| text.get(range))
+        .unwrap_or_default()
+}
+
+/// The line's byte range, its terminator excluded.
+fn line_range(bytes: &[u8], start: usize) -> Range<usize> {
+    let end = bytes[start.min(bytes.len())..]
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .map_or(bytes.len(), |offset| start + offset);
+    start..end
+}
+
+/// One heading's parse facts. The parser's own values only decide whether an
+/// attribute block exists; spans come from the source so a violation points at
+/// the token the author wrote.
+struct Heading {
+    level: u8,
+    range: Range<usize>,
+    /// The heading text's own byte range: the source slice without the
+    /// attribute braces, or `None` when the heading has no text at all.
+    text: Option<Range<usize>>,
+    has_attributes: bool,
+}
+
+struct Parsed {
+    metadata: Option<Range<usize>>,
+    /// Every top-level block range, in document order.
+    top: Vec<Range<usize>>,
+    /// Index into [`Self::headings`] of the first H1, when one exists.
+    first_h1: Option<usize>,
+    headings: Vec<Heading>,
+    html: Vec<Range<usize>>,
+}
+
+fn parse(text: &str) -> Parsed {
+    let options = Options::ENABLE_YAML_STYLE_METADATA_BLOCKS | Options::ENABLE_HEADING_ATTRIBUTES;
+    let mut parsed = Parsed {
+        metadata: None,
+        top: Vec::new(),
+        first_h1: None,
+        headings: Vec::new(),
+        html: Vec::new(),
+    };
+    let mut depth = 0usize;
+    let mut open: Option<usize> = None;
+    let mut html_block = false;
+    for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
+        if depth == 0 {
+            parsed.top.push(range.clone());
+        }
+        match event {
+            Event::Start(tag) => {
+                if let Tag::MetadataBlock(_) = tag {
+                    parsed.metadata = Some(range.clone());
+                }
+                if let Tag::HtmlBlock = tag {
+                    // One refusal per HTML block, not one per line event inside it.
+                    parsed.html.push(range.clone());
+                    html_block = true;
+                }
+                if let Tag::Heading {
+                    level,
+                    id,
+                    classes,
+                    attrs,
+                } = tag
+                {
+                    if level == HeadingLevel::H1 {
+                        parsed.first_h1.get_or_insert(parsed.headings.len());
+                    }
+                    parsed.headings.push(Heading {
+                        level: level as u8,
+                        range,
+                        text: None,
+                        has_attributes: id.is_some() || !classes.is_empty() || !attrs.is_empty(),
+                    });
+                    open = Some(parsed.headings.len() - 1);
+                }
+                depth += 1;
+            }
+            Event::End(end) => {
+                depth = depth.saturating_sub(1);
+                if matches!(end, TagEnd::Heading(_)) {
+                    open = None;
+                }
+                if matches!(end, TagEnd::HtmlBlock) {
+                    html_block = false;
+                }
+            }
+            // Every text node widens the heading's text range; the value is the
+            // source slice, never the decoded event text.
+            Event::Text(_) | Event::Code(_) => {
+                if let Some(index) = open {
+                    let heading = &mut parsed.headings[index];
+                    heading.text = Some(match heading.text.take() {
+                        None => range,
+                        Some(span) => span.start..range.end,
+                    });
+                }
+            }
+            Event::InlineHtml(_) => parsed.html.push(range),
+            Event::Html(_) if !html_block => parsed.html.push(range),
+            _ => {}
+        }
+    }
+    parsed
+}
+
+/// One attribute token inside a heading's trailing `{...}` block.
+struct Attribute {
+    id: bool,
+    class: bool,
+    /// The whole token, `#`/`.` prefix and value included.
+    token: Range<usize>,
+    /// The key text, or the id/class value, without its `#` or `.`.
+    name: Range<usize>,
+    /// The value run after `=`, when the token has one.
+    value: Option<Range<usize>>,
+}
+
+impl Attribute {
+    fn is_named(&self, name: &str, text: &str) -> bool {
+        !self.id && !self.class && text.get(self.name.clone()) == Some(name)
+    }
+}
+
+/// Tokenise the heading line's trailing attribute block. A heading whose text
+/// merely holds braces is not a block: the parser saw no attributes, and this is
+/// only called when it did.
+fn attributes(line: &str, base: usize) -> Vec<Attribute> {
+    let trimmed = line.trim_end_matches(' ');
+    if !trimmed.ends_with('}') {
+        return Vec::new();
+    }
+    let Some(brace) = trimmed.rfind('{') else {
+        return Vec::new();
+    };
+    let inner = &trimmed[brace + 1..trimmed.len() - 1];
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+    while cursor < inner.len() {
+        if inner.as_bytes()[cursor].is_ascii_whitespace() {
+            cursor += 1;
+            continue;
+        }
+        let start = cursor;
+        while cursor < inner.len() && !inner.as_bytes()[cursor].is_ascii_whitespace() {
+            cursor += 1;
+        }
+        let token_start = base + brace + 1 + start;
+        out.push(token(&inner[start..cursor], token_start));
+    }
+    out
+}
+
+fn token(text: &str, start: usize) -> Attribute {
+    let end = start + text.len();
+    let token = start..end;
+    match text.as_bytes().first() {
+        Some(b'#') => Attribute {
+            id: true,
+            class: false,
+            token,
+            name: start + 1..end,
+            value: None,
+        },
+        Some(b'.') => Attribute {
+            id: false,
+            class: true,
+            token,
+            name: start + 1..end,
+            value: None,
+        },
+        _ => match text.find('=') {
+            Some(equal) => Attribute {
+                id: false,
+                class: false,
+                token,
+                name: start..start + equal,
+                value: (start + equal + 1 < end).then_some(start + equal + 1..end),
+            },
+            None => Attribute {
+                id: false,
+                class: false,
+                token,
+                name: start..end,
+                value: None,
+            },
+        },
+    }
+}

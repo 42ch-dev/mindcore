@@ -8,3 +8,6 @@ repository.workspace = true
 description = "MIND knowledge layer: canonical document grammar, compilation and store"
 
 [dependencies]
+mindcore-spi = { path = "../mindcore-spi", version = "0.1.0" }
+pulldown-cmark = { version = "0.13", default-features = false }
+blake3 = "1"
