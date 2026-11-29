@@ -63,7 +63,7 @@ binding 在自己的进程内调用 facade，而不是去连另一个进程；�
 | `mindcore-base` | SemVer 2.0；1.0 之前 minor 位就是破坏性发布位（[策略](docs/semver.md)） | crates.io `0.1.0`：`mindcore-base = "0.1"` |
 | `mindcore-spi` | SemVer 2.0，同一条 1.0 前规则 | crates.io `0.1.0`：`mindcore-spi = "0.1"` |
 | `mindcore-sqlite` | SemVer 2.0，同一条 1.0 前规则；已发布的 migration 集合不可变 | crates.io `0.1.0`：`mindcore-sqlite = "0.1"` |
-| `mindcore-knowledge` | 自首次上传起适用同一 SemVer 策略；registry 上还没有版本 | git——可发布，尚未发布；需搭配同 revision 的 git `mindcore-spi`（registry 的 SPI `0.1.0` 早于 knowledge 模块，registry SPI 与 git knowledge 混用不会得到同一批 DTO 类型）；其首次 registry 上传以搭载 knowledge 模块的 SPI minor 已发布为前提 |
+| `mindcore-knowledge` | 自首次上传起适用同一 SemVer 策略；registry 上还没有版本 | 目前仅 git（manifest 仍依赖 SPI `0.1.0`——早于 knowledge 模块——且发布范围尚未列入本 crate；首次 registry 上传按下述前提把关）；需搭配同 revision 的 git `mindcore-spi`（registry 的 SPI `0.1.0` 早于 knowledge 模块，registry SPI 与 git knowledge 混用不会得到同一批 DTO 类型）；其首次 registry 上传以搭载 knowledge 模块的 SPI minor 已发布为前提 |
 | `mindcore-spoke` | 本 workspace 之外无承诺：内部 crate，随 workspace 一起移动 | git，`publish = false` |
 | `mindcore-runtime` | 本 workspace 之外无承诺：内部 crate | git，`publish = false` |
 | `mindcore-daemon` | 本 workspace 之外无承诺：内部 crate | git，`publish = false`；产出 `mindcore-daemon` 可执行文件 |

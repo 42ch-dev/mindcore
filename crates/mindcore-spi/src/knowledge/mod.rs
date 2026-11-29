@@ -236,10 +236,11 @@ pub struct Section {
     /// BLAKE3-128 of the span bytes, so a hydration can prove it returned
     /// the bytes the handle names.
     pub span_digest: String,
-    /// BLAKE3-128 of the normalised body after the heading line, so a heading
-    /// edit, a level change, a position change, a child edit or a change that only
-    /// lengthens or shortens existing blank-line runs never drifts a section
-    /// (the presence of a blank line is significant).
+    /// BLAKE3-128 of the normalised body after the heading line. An edit never
+    /// drifts a section iff it leaves the normalised body bytes unchanged: a
+    /// heading, level, position or child edit, or a blank-line edit that only
+    /// changes the length of an existing interior run or touches only the body's
+    /// leading/trailing boundary runs (interior 0↔1 transitions are significant).
     ///
     /// This is the canonical compiler's promise, not a requirement on every
     /// `Compiler`. It holds for edits that leave the body's **effective fence
@@ -273,7 +274,7 @@ pub struct Compilation {
     pub metadata: Option<MetadataCard>,
     pub sections: Vec<Section>,
     pub outline: Vec<String>,
-    /// Whole-document digest, stable across changes that only lengthen or shorten existing blank-line runs outside fences.
+    /// Whole-document digest, stable across blank-line edits that only change the length of existing interior runs or touch only boundary runs, outside fences.
     pub digest: String,
     /// Non-empty when the document violates a rule; the compiler never repairs.
     pub violations: Vec<Violation>,

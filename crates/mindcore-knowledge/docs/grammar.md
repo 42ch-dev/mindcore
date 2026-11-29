@@ -164,8 +164,8 @@ bytes of the BLAKE3 output, hex-encoded.
 | Digest | Input | Job |
 |--------|-------|-----|
 | `Section.span_digest` | the section's span bytes, verbatim | prove a hydration returned the bytes the handle names |
-| `Section.fingerprint` | `normalise(span bytes after the heading line, document fence map)` — the body bytes plus the full-document fence map projected onto them; a fingerprint is a function of the **document** bytes, since container context outside the span decides where a fence inside it ends | decide drift, so a heading edit, a level change, a position change, a child edit or a blank-line-only change never drifts a section as long as the edit preserves the projected fence classification of the body's lines (see Invariants) |
-| `Compilation.digest` | `normalise(whole document bytes)` | the document's stable identity across changes that only lengthen or shorten existing blank-line runs (the presence of a blank line is significant — see step 3) |
+| `Section.fingerprint` | `normalise(span bytes after the heading line, document fence map)` — the body bytes plus the full-document fence map projected onto them; a fingerprint is a function of the **document** bytes, since container context outside the span decides where a fence inside it ends | decide drift: an edit never drifts a section iff it leaves the normalised body bytes unchanged — i.e. it is a heading/level/position/child edit or a blank-line edit insignificant under step 3's exact rule, AND it preserves the projected fence classification of the body's lines (see Invariants) |
+| `Compilation.digest` | `normalise(whole document bytes)` | the document's stable identity across blank-line edits insignificant under step 3's exact rule |
 
 `normalise(bytes, fence_map)` is a pure function of the bytes plus the document's fence
 map. The fence map is authoritative and comes from exactly one place: **the single
@@ -179,11 +179,12 @@ not exist outside the full document.
 2. A line whose start falls inside the fence map is emitted verbatim — fence recognition
    per the fence rule above is exactly the parser's, by construction.
 3. Outside a fence, a blank line is emitted only when the previously emitted line is not
-   blank, and a run of blank lines that reaches the end of the input is dropped entirely. The
-   equivalence is therefore precise: **the length of a blank-line run never matters, but its
-   presence does** — changing a run of 1..n lines to a different length changes nothing, while
-   inserting a blank line where there were zero (or removing the only blank line of a run)
-   changes the digest input.
+   blank. A run of blank lines at the very start of the normalised input or reaching its end
+   (a boundary run) is dropped entirely. The equivalence is therefore exact: changing the
+   **length** of an interior run of 1..n lines changes nothing; inserting a blank line where
+   there were zero interior blanks — or removing the only blank line of an interior run —
+   changes the digest input; and boundary runs are insignificant in both presence and
+   length.
 4. Reassemble the emitted lines with `\n` between them, append one `\n` when the input ended
    with one, and yield the empty string when no line is emitted.
 
@@ -332,14 +333,14 @@ span starts at the `## Decision` line and ends at the `## Cost` line.
   for `fingerprint` and `Compilation.digest`.
 - A section's span never overlaps a child section's span.
 - `span_digest` changes whenever the section's span bytes change, including a heading text
-  or attribute edit. `fingerprint` changes only when the normalised body bytes change —
-  that is, when the direct body bytes change outside the normaliser's equivalence **or**
-  when the projected full-document fence context reclassifies the same body bytes. In
-  practice: a heading edit, a level change, a position change or a child edit never drifts
-  a section **provided the edit does not alter which body lines the parser counts as
-  fenced**; an edit that does (for example de-indenting a list-item heading so its
-  five-space body stops being a fence) changes the fingerprint even though the body bytes
-  are identical, because drift truthfully reflects the canonical content.
+  or attribute edit. `fingerprint` changes exactly when the normalised body bytes change:
+  that is, when the direct body bytes change outside the normaliser's equivalence (step 3's
+  exact rule) **or** when the projected full-document fence context reclassifies the same
+  body bytes. In practice: a heading edit, a level change, a position change or a child edit
+  never drifts a section **provided the edit does not alter which body lines the parser
+  counts as fenced**; an edit that does (for example de-indenting a list-item heading so
+  its five-space body stops being a fence) changes the fingerprint even though the body
+  bytes are identical, because drift truthfully reflects the canonical content.
 - Rule names are stable strings: a fixture asserts each one verbatim.
 
 ## Where it lives
