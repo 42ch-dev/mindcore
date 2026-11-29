@@ -1,14 +1,16 @@
 //! The head-enumeration cost proof.
-//!
 //! This lives in its own test binary on purpose: the read counters in
 //! `mindcore_knowledge::store::objects::reads` are process-global, so a measurement only
-//! discriminates where nothing else shares them. Any other case in the same binary — even one
-//! that does not call `heads` — would pollute the tally between `reset` and `tally`.
+//! discriminates where nothing else shares them.
 //!
 //! The claim under test is the store's cost contract: enumerating a collection reads one ref
-//! name and one commit per head, and never reads a document blob or walks a parent chain. With
-//! the counters in place, an implementation that read each head's blob, or walked its chain
-//! before returning the same trailers, fails here — an outcome-only comparison could not see it.
+//! name and one commit per head, and never reads a document blob or walks a parent chain; and one
+//! `head()` read costs one commit whatever the chain length. With the counters in place, an
+//! implementation that read each head's blob, or walked its chain before returning the same
+//! trailers, fails here — an outcome-only comparison could not see it.
+//!
+//! Both measurements share the counters, so they are one test: a second function in this binary
+//! could run in parallel and reset the tally between `reset` and `tally`.
 
 use mindcore_knowledge::store::objects::reads;
 use mindcore_knowledge::store::GitDocumentStore;
@@ -115,40 +117,41 @@ async fn heads_costs_one_commit_read_per_head_and_nothing_else() {
         tally.0,
         tally.2
     );
-}
 
-#[tokio::test]
-async fn a_single_head_read_costs_one_commit_and_no_chain() {
-    let dir = tempfile::tempdir().expect("temp dir");
-    let store = GitDocumentStore::init(dir.path()).expect("bare repository");
-    let attempt = store.begin_attempt().await.expect("attempt");
-    let document = entry("solo");
-    for (base, bytes) in [
-        (None, b"# Solo\n".as_slice()),
-        (Some(1), b"# Solo\n\nv2\n"),
-        (Some(2), b"# Solo\n\nv3\n"),
-    ] {
-        let candidate = store
-            .stage(StageRequest {
-                document: &document,
-                path: "docs/solo.md",
-                bytes,
-                expected_base: base,
-                attempt: &attempt,
-            })
-            .await
-            .expect("stage");
-        store.publish(&attempt, &candidate).await.expect("publish");
+    // The second measurement, in the same function: the counters are process-global, so a second
+    // test in this binary could run in parallel and reset this tally between `reset` and `tally`.
+    {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = GitDocumentStore::init(dir.path()).expect("bare repository");
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let document = entry("solo");
+        for (base, bytes) in [
+            (None, b"# Solo\n".as_slice()),
+            (Some(1), b"# Solo\n\nv2\n"),
+            (Some(2), b"# Solo\n\nv3\n"),
+        ] {
+            let candidate = store
+                .stage(StageRequest {
+                    document: &document,
+                    path: "docs/solo.md",
+                    bytes,
+                    expected_base: base,
+                    attempt: &attempt,
+                })
+                .await
+                .expect("stage");
+            store.publish(&attempt, &candidate).await.expect("publish");
+        }
+
+        // `head()` is the one-ref/one-commit path by contract; a three-version chain must not
+        // make it read more than the head commit.
+        reads::reset();
+        let head = store.head(&document).await.expect("head").expect("head");
+        assert_eq!(head.version, 3);
+        assert_eq!(
+            reads::tally(),
+            (0, 1, 0),
+            "head() reads one commit whatever the chain length"
+        );
     }
-
-    // `head()` is the one-ref/one-commit path by contract; a three-version chain must not make
-    // it read more than the head commit.
-    reads::reset();
-    let head = store.head(&document).await.expect("head").expect("head");
-    assert_eq!(head.version, 3);
-    assert_eq!(
-        reads::tally(),
-        (0, 1, 0),
-        "head() reads one commit whatever the chain length"
-    );
 }
