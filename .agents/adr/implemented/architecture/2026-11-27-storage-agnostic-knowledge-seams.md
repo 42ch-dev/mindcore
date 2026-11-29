@@ -77,3 +77,16 @@ The provider semantics that S1 fixes, left open by the design:
 - `crates/mindcore-spi/src/knowledge/mod.rs` — the three traits, `KnowledgeError`, the DTOs
 - `crates/mindcore-spi/src/knowledge/memory.rs`, `readonly.rs` — the reference providers
 - `crates/mindcore-spi/tests/knowledge_contract/` — the three groups, `ExternalStore`, `LineCompiler`
+
+## Revisions
+
+- **2026-11-29 — `Section.id_span` and `MetadataCard.canonical_path_span`.** `Section` gains
+  the id token's byte range and `MetadataCard` the `canonical_path` value's. The lineage
+  validator cannot produce honest spans without them: three of its candidate rules refuse a
+  named document or a path, and before this revision the compiler computed both ranges and
+  discarded them, so a refusal could point only at a whole heading line or a whole block.
+  Both are deterministic outputs of the same input bytes and participate in `PartialEq` —
+  same bytes, same spans; a differing span means the inputs differed. Adding a field changes
+  the output shape for the same bytes, so `CanonicalCompiler::version()` moves to
+  `canonical-knowledge/2`. The grammar page and both of its copies record the same fields, and
+  every construction site in this crate and `mindcore-knowledge` fills them.

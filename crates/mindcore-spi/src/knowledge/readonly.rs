@@ -250,6 +250,7 @@ mod tests {
                     metadata: None,
                     sections: vec![Section {
                         id: "Alpha".to_owned(),
+                        id_span: 0..len,
                         heading: "Alpha".to_owned(),
                         level: 1,
                         kind: "section".to_owned(),

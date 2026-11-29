@@ -16,14 +16,14 @@ use std::ops::Range;
 use mindcore_spi::knowledge::{
     Compilation, Compiler, KnowledgeError, MetadataCard, Section, Violation,
 };
-use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Parser, Tag, TagEnd};
 
 use crate::digest;
 use crate::grammar::{self, violation};
 use crate::metadata;
 
 /// Pinned into every view compiled by this implementation.
-pub const VERSION: &str = "canonical-knowledge/1";
+pub const VERSION: &str = "canonical-knowledge/2";
 
 /// The deterministic compiler over the canonical dialect.
 #[derive(Clone, Copy, Debug, Default)]
@@ -41,7 +41,6 @@ impl Compiler for CanonicalCompiler {
 
 /// Compile `bytes` at [`VERSION`]. Never repairs and never fails.
 pub fn compile(bytes: &[u8]) -> Compilation {
-    let document_digest = digest::digest(&digest::normalise(bytes));
     let mut violations = Vec::new();
 
     // `\r` is refused anywhere, inside a fence included, so the byte scan runs
@@ -58,11 +57,18 @@ pub fn compile(bytes: &[u8]) -> Compilation {
     // Bytes that are not UTF-8 are not a document at all: every remaining rule
     // reads text, so nothing else can be classified. Both detections survive,
     // and the single sort below orders them like any other pair.
-    let (metadata_card, sections, outline) = match std::str::from_utf8(bytes) {
+    let (metadata_card, sections, outline, document_digest) = match std::str::from_utf8(bytes) {
         Ok(text) => classify(text, bytes, &mut violations),
         Err(_) => {
             violations.push(violation(grammar::DOCUMENT_NOT_UTF8, 0..bytes.len()));
-            (None, Vec::new(), Vec::new())
+            // No fence can be recognised in bytes that are not a document, so the
+            // map is empty and normalisation only collapses blank lines.
+            let digest = digest::digest(&digest::normalise(
+                bytes,
+                &digest::FenceMap::new(bytes, &[]),
+                0..bytes.len(),
+            ));
+            (None, Vec::new(), Vec::new(), digest)
         }
     };
 
@@ -77,13 +83,19 @@ pub fn compile(bytes: &[u8]) -> Compilation {
     }
 }
 
-/// Every rule that reads text, for a document that is valid UTF-8.
+/// Every rule that reads text, for a document that is valid UTF-8. Returns the
+/// card, the sections, the outline and the document digest, which needs the same
+/// whole-document parse as everything else.
 fn classify(
     text: &str,
     bytes: &[u8],
     violations: &mut Vec<Violation>,
-) -> (Option<MetadataCard>, Vec<Section>, Vec<String>) {
+) -> (Option<MetadataCard>, Vec<Section>, Vec<String>, String) {
     let parsed = parse(text);
+    // One fence map for the whole compilation: a section slice cannot be re-parsed
+    // in isolation because its container context is what decides where a fence ends.
+    let fences = digest::FenceMap::new(bytes, &parsed.fences);
+    let document_digest = digest::digest(&digest::normalise(bytes, &fences, 0..bytes.len()));
 
     // The canonical block needs both halves of the opening condition: a first line
     // that is exactly `---`, and the parser's event starting at byte zero. Either
@@ -124,7 +136,7 @@ fn classify(
     for span in &parsed.html {
         violations.push(violation(grammar::HTML_NOT_ALLOWED, span.clone()));
     }
-    check_trailing_whitespace(bytes, violations);
+    check_trailing_whitespace(bytes, &fences, violations);
     if parsed.first_h1.is_none() {
         violations.push(violation(grammar::HEADING_H1_MISSING, 0..text.len()));
     }
@@ -152,7 +164,8 @@ fn classify(
             }
             continue;
         }
-        let Some((id, kind)) = section_attributes(text, heading, &line, &mut seen_ids, violations)
+        let Some((id, id_span, kind)) =
+            section_attributes(text, heading, &line, &mut seen_ids, violations)
         else {
             continue;
         };
@@ -164,29 +177,38 @@ fn classify(
         outline.push(format!("{}\t{id}\t{kind}\t{heading_text}", heading.level));
         sections.push(Section {
             id: id.to_string(),
+            id_span,
             heading: heading_text.to_string(),
             level: heading.level,
             kind: kind.to_string(),
             span_digest: digest::digest(&bytes[span.clone()]),
             // The heading line and a blank line after it are outside a body's
-            // meaning, so the fingerprint starts at the body's first byte.
-            fingerprint: digest::digest(&digest::normalise(&bytes[line.end..span.end])),
+            // meaning, so the fingerprint starts at the body's first byte: the
+            // heading line's terminator is skipped, not the line's last content byte.
+            fingerprint: digest::digest(&digest::normalise(
+                bytes,
+                &fences,
+                // A blank line after the heading is outside the body's meaning, so
+                // the slice starts at the body's first byte.
+                (line.end + usize::from(bytes.get(line.end) == Some(&b'\n')))..span.end,
+            )),
             span,
         });
     }
 
-    (metadata_card, sections, outline)
+    (metadata_card, sections, outline, document_digest)
 }
 
-/// The id and `kind` of one level 2 to 6 heading, or `None` when a rule already
-/// refused one of them.
+/// The id, the id's byte range and the `kind` of one level 2 to 6 heading, or
+/// `None` when a rule already refused one of them. The range is the value token
+/// without its `#`, which is what the id rules point at.
 fn section_attributes<'a>(
     text: &'a str,
     heading: &Heading,
     line: &Range<usize>,
     seen_ids: &mut BTreeSet<&'a str>,
     violations: &mut Vec<Violation>,
-) -> Option<(&'a str, &'a str)> {
+) -> Option<(&'a str, Range<usize>, &'a str)> {
     if !heading.has_attributes {
         violations.push(violation(grammar::HEADING_ID_MISSING, line.clone()));
         violations.push(violation(grammar::HEADING_KIND_MISSING, line.clone()));
@@ -195,6 +217,7 @@ fn section_attributes<'a>(
     let attributes = attributes(&text[line.clone()], line.start);
 
     let ids: Vec<&Attribute> = attributes.iter().filter(|attribute| attribute.id).collect();
+    let mut id_span = None;
     let id = match ids.split_last() {
         None => {
             violations.push(violation(grammar::HEADING_ID_MISSING, line.clone()));
@@ -208,6 +231,7 @@ fn section_attributes<'a>(
                 ));
             }
             let value = &text[chosen.name.clone()];
+            id_span = Some(chosen.name.clone());
             if !is_id(value) {
                 violations.push(violation(grammar::HEADING_ID_INVALID, chosen.name.clone()));
                 None
@@ -264,7 +288,7 @@ fn section_attributes<'a>(
         }
     }
 
-    Some((id?, kind?))
+    Some((id?, id_span?, kind?))
 }
 
 fn check_heading_text(
@@ -286,11 +310,16 @@ fn check_heading_text(
     }
 }
 
-fn check_trailing_whitespace(bytes: &[u8], violations: &mut Vec<Violation>) {
-    for (range, line, fenced) in digest::lines_and_fences(bytes) {
+fn check_trailing_whitespace(
+    bytes: &[u8],
+    fences: &digest::FenceMap,
+    violations: &mut Vec<Violation>,
+) {
+    for (range, fenced) in fences.within(0..bytes.len()) {
         if fenced {
             continue;
         }
+        let line = &bytes[range.clone()];
         let run = line
             .iter()
             .rev()
@@ -375,6 +404,8 @@ struct Heading {
 struct Parsed {
     /// The first metadata block the parser emitted, wherever it started.
     metadata: Option<Range<usize>>,
+    /// Every fenced code block's range, in source order.
+    fences: Vec<Range<usize>>,
     /// Every top-level block range, in document order.
     top: Vec<Range<usize>>,
     /// Index into [`Self::headings`] of the first H1, when one exists.
@@ -384,9 +415,9 @@ struct Parsed {
 }
 
 fn parse(text: &str) -> Parsed {
-    let options = Options::ENABLE_YAML_STYLE_METADATA_BLOCKS | Options::ENABLE_HEADING_ATTRIBUTES;
     let mut parsed = Parsed {
         metadata: None,
+        fences: Vec::new(),
         top: Vec::new(),
         first_h1: None,
         headings: Vec::new(),
@@ -395,7 +426,7 @@ fn parse(text: &str) -> Parsed {
     let mut depth = 0usize;
     let mut open: Option<usize> = None;
     let mut html_block = false;
-    for (event, range) in Parser::new_ext(text, options).into_offset_iter() {
+    for (event, range) in Parser::new_ext(text, digest::options()).into_offset_iter() {
         if depth == 0 {
             parsed.top.push(range.clone());
         }
@@ -406,6 +437,9 @@ fn parse(text: &str) -> Parsed {
                     // block, and replacing the first would let it hide the
                     // canonical one at byte zero.
                     parsed.metadata.get_or_insert_with(|| range.clone());
+                }
+                if let Tag::CodeBlock(CodeBlockKind::Fenced(_)) = tag {
+                    parsed.fences.push(range.clone());
                 }
                 if let Tag::HtmlBlock = tag {
                     // One refusal per HTML block, not one per line event inside it.

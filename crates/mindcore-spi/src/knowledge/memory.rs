@@ -777,20 +777,22 @@ mod tests {
 
         fn compile(&self, bytes: &[u8]) -> Result<Compilation, KnowledgeError> {
             let text = String::from_utf8_lossy(bytes).into_owned();
-            // (span start, level, absolute end of the heading line, heading text).
-            // The line end is absolute, so an indented heading cannot make the
-            // body slice run past the span.
-            let mut headings: Vec<(usize, u8, usize, String)> = Vec::new();
+            // (span start, level, absolute end of the heading line, heading text,
+            // absolute start of the heading text). The line end is absolute, so an
+            // indented heading cannot make the body slice run past the span.
+            let mut headings: Vec<(usize, u8, usize, String, usize)> = Vec::new();
             let mut offset = 0usize;
             for line in text.split_inclusive('\n') {
                 let trimmed = line.trim_start();
                 let hashes = trimmed.len() - trimmed.trim_start_matches('#').len();
                 if hashes > 0 && trimmed[hashes..].starts_with(' ') {
+                    let indent = line.len() - trimmed.len();
                     headings.push((
                         offset,
                         u8::try_from(hashes).unwrap_or(6),
                         offset + line.len(),
                         trimmed[hashes..].trim().to_owned(),
+                        offset + indent + hashes + 1,
                     ));
                 }
                 offset += line.len();
@@ -798,27 +800,32 @@ mod tests {
             let sections = headings
                 .iter()
                 .enumerate()
-                .map(|(index, (start, level, line_end, heading))| {
-                    let end = headings
-                        .get(index + 1)
-                        .map_or(text.len(), |(next, ..)| *next);
-                    Section {
-                        id: heading.clone(),
-                        heading: heading.clone(),
-                        level: *level,
-                        kind: "section".to_owned(),
-                        span: *start..end,
-                        span_digest: digest(&text[*start..end]),
-                        fingerprint: digest(&text[*line_end..end]),
-                    }
-                })
+                .map(
+                    |(index, (start, level, line_end, heading, heading_start))| {
+                        let end = headings
+                            .get(index + 1)
+                            .map_or(text.len(), |(next, ..)| *next);
+                        Section {
+                            id: heading.clone(),
+                            // This fixture's id is its heading text, so the id token is
+                            // the heading text's own slice on the heading line.
+                            id_span: *heading_start..*heading_start + heading.len(),
+                            heading: heading.clone(),
+                            level: *level,
+                            kind: "section".to_owned(),
+                            span: *start..end,
+                            span_digest: digest(&text[*start..end]),
+                            fingerprint: digest(&text[*line_end..end]),
+                        }
+                    },
+                )
                 .collect();
             Ok(Compilation {
                 metadata: None,
                 sections,
                 outline: headings
                     .iter()
-                    .map(|(_, _, _, heading)| heading.clone())
+                    .map(|(.., heading, _)| heading.clone())
                     .collect(),
                 digest: digest(&text),
                 violations: Vec::new(),

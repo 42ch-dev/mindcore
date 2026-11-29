@@ -301,6 +301,7 @@ impl Compiler for LineCompiler {
                 let body = line.find('\n').map_or(end, |newline| start + newline + 1);
                 Section {
                     id: heading.clone(),
+                    id_span: *start..*start + heading.len(),
                     heading: heading.clone(),
                     level: u8::try_from(level).unwrap_or(6),
                     kind: "section".to_owned(),

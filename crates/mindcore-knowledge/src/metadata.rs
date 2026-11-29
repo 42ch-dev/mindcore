@@ -10,7 +10,7 @@ use std::ops::Range;
 
 use mindcore_spi::knowledge::{MetadataCard, Violation};
 
-use crate::digest::lines;
+use crate::digest::line_ranges;
 use crate::grammar::{self, violation};
 
 /// The closed key list; `canonical_path` and `summary` are required.
@@ -71,8 +71,16 @@ pub(crate) fn parse(text: &str, block: Range<usize>) -> (Option<MetadataCard>, V
             .and_then(|field| field.value)
             .unwrap_or_default()
     };
+    // The value range is already the run past the colon and the single space; on
+    // any violation path above the card is `None`, so a span only exists for an
+    // accepted block.
+    let canonical_path_span = fields
+        .iter()
+        .find(|field| field.key == "canonical_path")
+        .map_or(0..0, |field| field.value_range.clone());
     let card = MetadataCard {
         canonical_path: value("canonical_path").to_string(),
+        canonical_path_span,
         summary: value("summary").to_string(),
         kind: fields
             .iter()
@@ -89,12 +97,13 @@ fn content_lines(text: &str, block: &Range<usize>) -> Vec<Range<usize>> {
     let Some(source) = text.get(block.clone()) else {
         return Vec::new();
     };
+    let source = source.as_bytes();
     let mut out = Vec::new();
-    for (index, (range, line)) in lines(source.as_bytes()).into_iter().enumerate() {
+    for (index, range) in line_ranges(source).into_iter().enumerate() {
         if index == 0 {
             continue;
         }
-        if is_closing(line) {
+        if is_closing(&source[range.clone()]) {
             break;
         }
         out.push(block.start + range.start..block.start + range.end);

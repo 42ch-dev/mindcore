@@ -109,7 +109,7 @@ fn sorted(mut set: Vec<(&'static str, Range<usize>)>) -> Vec<(&'static str, Rang
 
 #[test]
 fn version_is_pinned() {
-    assert_eq!(CanonicalCompiler.version(), "canonical-knowledge/1");
+    assert_eq!(CanonicalCompiler.version(), "canonical-knowledge/2");
     assert_eq!(VERSION, CanonicalCompiler.version());
 }
 
@@ -208,6 +208,52 @@ fn positive_document_digests() {
                 "302cf9e1f91fd742ce5082d15ca3ef4b",
             ),
         ]
+    );
+}
+
+/// Each `id_span` names the id token itself: no `#`, no attribute braces, and the
+/// exact bytes that equal the section's id.
+#[test]
+fn positive_document_id_spans_name_the_id_tokens() {
+    let (body, _) = load("positive-valid.md");
+    let compilation = compile("positive-valid.md");
+    let id_spans: Vec<Range<usize>> = compilation
+        .sections
+        .iter()
+        .map(|section| section.id_span.clone())
+        .collect();
+    assert_eq!(id_spans, [218..227, 397..401, 458..469]);
+    for section in &compilation.sections {
+        assert_eq!(
+            &body[section.id_span.clone()],
+            section.id.as_bytes(),
+            "`{}`'s id_span is its own token",
+            section.id
+        );
+        assert_ne!(
+            &body[section.id_span.start - 1..section.id_span.start],
+            b" ",
+            "the span excludes the `#` but not the token"
+        );
+    }
+}
+
+/// The card's `canonical_path_span` names the path value, not the key, the colon
+/// or the separating space.
+#[test]
+fn positive_document_canonical_path_span_names_the_value() {
+    let (body, _) = load("positive-valid.md");
+    let compilation = compile("positive-valid.md");
+    let card = compilation.metadata.expect("the block parses");
+    assert_eq!(
+        &body[card.canonical_path_span.clone()],
+        card.canonical_path.as_bytes()
+    );
+    assert_eq!(card.canonical_path_span, 20..40);
+    assert_eq!(
+        &body[card.canonical_path_span.start - 2..card.canonical_path_span.start],
+        b": ",
+        "the span starts right after the colon and its one space"
     );
 }
 

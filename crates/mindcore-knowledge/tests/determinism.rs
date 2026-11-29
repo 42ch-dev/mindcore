@@ -71,7 +71,7 @@ fn rendered(compilation: &Compilation) -> String {
 
 #[test]
 fn compilation_is_pinned_to_the_grammar_version() {
-    assert_eq!(VERSION, "canonical-knowledge/1");
+    assert_eq!(VERSION, "canonical-knowledge/2");
     assert_eq!(CanonicalCompiler.version(), VERSION);
 }
 

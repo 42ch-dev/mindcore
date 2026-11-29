@@ -221,6 +221,10 @@ pub struct DocumentDiff {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Section {
     pub id: String,
+    /// Byte range of the identifier token in the source document, half-open and
+    /// without the `#` prefix. Carried so a rule that refuses a named document can
+    /// point at the id the author wrote rather than at the whole heading line.
+    pub id_span: std::ops::Range<usize>,
     pub heading: String,
     /// ATX heading level. The H1 names the document, so every compiled
     /// section is level 2 to 6.
@@ -243,6 +247,10 @@ pub struct Section {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MetadataCard {
     pub canonical_path: String,
+    /// Byte range of the `canonical_path` value in the source document, half-open
+    /// and excluding the key, colon and separating space. Carried so a path rule
+    /// can point at the value the author wrote.
+    pub canonical_path_span: std::ops::Range<usize>,
     pub summary: String,
     pub kind: Option<String>,
     pub tags: Vec<String>,

@@ -100,6 +100,12 @@ fn a_parents_body_slice_excludes_the_following_line_indent() {
     );
 }
 
+/// A whole-document normalisation through the parser-derived fence map.
+fn normalise(bytes: &[u8]) -> Vec<u8> {
+    let map = digest::fence_map(bytes);
+    digest::normalise(bytes, &map, 0..bytes.len())
+}
+
 /// F2: an input ending in `\n` ends with a terminator, not with a blank line.
 /// `normalise` must be the identity on a fenced body for every count of terminal
 /// newlines; an extra synthetic one would be hashed into two digests.
@@ -114,7 +120,7 @@ fn normalise_is_identity_on_an_unclosed_fence_for_every_terminal_newline() {
         let document = format!("{PRE}## Sec {{#s kind=n}}\n\n{tail}");
         let compilation = compile(&document);
         assert_eq!(
-            digest::normalise(tail.as_bytes()),
+            normalise(tail.as_bytes()),
             tail.as_bytes(),
             "an unclosed fence's bytes are verbatim for {tail:?}"
         );
@@ -132,7 +138,7 @@ fn normalise_is_identity_on_an_unclosed_fence_for_every_terminal_newline() {
 fn the_document_digest_input_does_not_grow_a_terminal_newline() {
     let document = format!("{PRE}## Sec {{#s kind=n}}\n\n~~~\ncode\n\n");
     assert_eq!(
-        digest::normalise(document.as_bytes()),
+        normalise(document.as_bytes()),
         document.as_bytes(),
         "the normalised document is the submitted document here"
     );
@@ -294,7 +300,7 @@ fn a_two_space_opener_and_closer_close_the_fence() {
         "the span is `after`'s trailing run"
     );
     assert_eq!(
-        digest::normalise(document.as_bytes()),
+        normalise(document.as_bytes()),
         // The terminal blank run is dropped, so the normalised bytes end after
         // `after  `'s own line terminator.
         document.as_bytes()[..document.len() - 2].to_vec(),
@@ -327,7 +333,7 @@ fn a_tab_suffixed_closing_delimiter_does_not_close_the_fence() {
         "the tab and `after  ` are content, not trailing whitespace"
     );
     assert_eq!(
-        digest::normalise(document.as_bytes()),
+        normalise(document.as_bytes()),
         document.as_bytes(),
         "the fence runs to end of input, bytes verbatim"
     );
@@ -349,7 +355,7 @@ fn a_quoted_fenced_block_is_fence_content() {
         "the quoted fence's trailing spaces are content"
     );
     assert_eq!(
-        digest::normalise(document.as_bytes()),
+        normalise(document.as_bytes()),
         document.as_bytes()[..document.len() - 2].to_vec(),
         "only the unfenced terminal run is dropped"
     );
@@ -375,13 +381,91 @@ fn a_backtick_info_string_holding_a_backtick_opens_no_fence() {
         "the paragraph's lines and the fence's lines are all verbatim"
     );
     assert_eq!(
-        digest::normalise(document.as_bytes()),
+        normalise(document.as_bytes()),
         document.as_bytes(),
         "the unclosed fence runs to end of input"
     );
 }
 
-/// F8: duplicate detection tracks membership instead of rescanning, and the
+/// F6: an indented fence's opener line is fence content, info-string trailing
+/// spaces included. The parser's block start is the marker offset, past the indent,
+/// so a line-start containment test would miss the opener and refuse those spaces.
+#[test]
+fn an_indented_openers_info_string_trailing_whitespace_is_fence_content() {
+    // The opener's line-end spaces are the refusal case: with the marker-offset
+    // projection they look like an unfenced line's trailing run.
+    let document = format!("{PRE}  ~~~txt  \n  ~~~\n");
+    let compilation = compile(&document);
+    assert_eq!(
+        rules(&compilation),
+        Vec::<&str>::new(),
+        "the opener line's trailing spaces are inside the fence"
+    );
+    assert_eq!(
+        normalise(document.as_bytes()),
+        document.as_bytes(),
+        "the whole fence, opener included, is verbatim"
+    );
+}
+
+/// F6: the fence map comes from the whole-document parse, so a section body is
+/// normalised inside the container that decides where its fence ends. Here the list
+/// ends at `outside`, so the trailing blank run is outside any fence and both
+/// documents share one document digest.
+///
+/// Re-parsing the section slice in isolation would see no list marker, treat the
+/// two-space opener as a top-level unclosed fence, keep the blank run, and let the
+/// fingerprint drift on a blank-line-only change.
+#[test]
+fn a_list_context_fence_end_is_the_documents_not_the_slices() {
+    let short = format!("{PRE}- ## Child {{#c kind=note}}\n  ~~~\n  code\noutside\n");
+    let longer = format!("{PRE}- ## Child {{#c kind=note}}\n  ~~~\n  code\noutside\n\n\n");
+    let before = compile(&short);
+    let after = compile(&longer);
+
+    assert_eq!(
+        rules(&before),
+        Vec::<&str>::new(),
+        "nothing in the list or the fence is refused"
+    );
+    assert_eq!(
+        before.digest, after.digest,
+        "the trailing blank run sits outside the fence in both documents"
+    );
+    assert_eq!(
+        section(&before, "c").fingerprint,
+        section(&after, "c").fingerprint,
+        "a blank-line-only change never drifts a section, whatever its container"
+    );
+    assert_ne!(
+        section(&before, "c").span,
+        section(&after, "c").span,
+        "the spans still differ, so the assertion above is not vacuous"
+    );
+}
+
+/// F6 (reverse direction): five spaces continue a list, so genuinely empty lines
+/// stay inside its fenced body. Standalone the same bytes would be indented code,
+/// and a slice-local normaliser would collapse those blank lines.
+#[test]
+fn an_ordered_list_continuation_keeps_its_fenced_blank_lines() {
+    let document =
+        format!("{PRE}123. ## Child {{#c kind=note}}\n     ~~~\n     code\n\n\n     ~~~\n");
+    let compilation = compile(&document);
+    assert_eq!(rules(&compilation), Vec::<&str>::new());
+    assert_eq!(
+        normalise(document.as_bytes()),
+        document.as_bytes(),
+        "the list's five-space fence holds its blank lines verbatim"
+    );
+    assert_eq!(
+        &document.as_bytes()[section(&compilation, "c").span.clone()],
+        b"123. ## Child {#c kind=note}\n     ~~~\n     code\n\n\n     ~~~\n",
+        "the span starts at the physical line, list marker included, and runs to EOF"
+    );
+}
+
+/// F6: duplicate detection tracks membership instead of rescanning, and the
 /// emitted order is still source order for a document with many distinct ids.
 #[test]
 fn many_distinct_section_ids_keep_source_order() {
