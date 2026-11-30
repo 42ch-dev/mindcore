@@ -37,8 +37,9 @@ use serde_json::Value;
 use mindcore_base::ids::SpaceId;
 use mindcore_spi::{EmbeddingIdentity, MindWorkflows, SpiError, SpiMindWorkflows};
 use mindcore_spoke::{
-    admitted_mind, authorize_knowledge, is_mind_admission_refusal, MemoryWorkflowBinding,
-    MindHistoryPort, MindKnowledgePort, ServedMemory, TRANSFER_OPERATIONS,
+    admitted_mind, authorize_knowledge, entry::split::SplitKnowledgePort,
+    is_mind_admission_refusal, MemoryWorkflowBinding, MindHistoryPort, MindKnowledgePort,
+    ServedMemory, TRANSFER_OPERATIONS,
 };
 use mindcore_sqlite::{
     bind_caller, principal_tenant, validate_admission_scope, vectors, MindStore,
@@ -278,8 +279,10 @@ fn scoped_knowledge(
     session: &str,
 ) -> Arc<RemoteScopedKnowledgeFace> {
     let routed_store: Arc<dyn ScopedKnowledgePort + Send + Sync> = routed.clone();
-    let store: Arc<dyn ScopedKnowledgePort + Send + Sync> =
-        Arc::new(MindKnowledgePort::new(Arc::clone(tenants), routed_store));
+    let store: Arc<dyn ScopedKnowledgePort + Send + Sync> = Arc::new(MindKnowledgePort::new(
+        Arc::clone(tenants),
+        Arc::new(SplitKnowledgePort::new(Arc::clone(tenants), routed_store)),
+    ));
     let tenant_cache = Arc::clone(tenants);
     let session = session.to_string();
     let admission: ScopedKnowledgeAdmission = Arc::new(move |peer_id, selector| {

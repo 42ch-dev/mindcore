@@ -9,6 +9,7 @@ pub mod gate;
 pub mod intent;
 pub mod receipt;
 pub mod routing;
+pub mod split;
 pub mod sweep;
 
 pub use authority::TenantRepos;
