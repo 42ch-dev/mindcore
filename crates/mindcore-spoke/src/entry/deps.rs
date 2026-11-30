@@ -47,10 +47,11 @@ const MAX_DEPENDENCIES: usize = 64;
 /// `declaration` is `entry.extensions.mindcore.dependencies` as it arrived; `None` is an absent
 /// member and declares nothing. A member that is not an object with a non-empty `collection` and
 /// `entry_id` and an integer `version` of at least 1 is `INVALID_INPUT`; so is an array over 64
-/// entries. The accepted set is sorted by `(collection, entry_id, version)` — `version` is the
-/// tie-breaker because one document may legitimately be declared at two versions and only a
-/// repeated *triple* is refused — so the stored value, the trailer order and the check's order are
-/// all one canonical spelling.
+/// entries, and so is a document declared twice: §4.2 compares each declaration against the
+/// document's single head, so two versions of one document could never both match and the write
+/// would be refused as moved. The accepted set is sorted by `(collection, entry_id, version)` — the
+/// version tie-breaker only orders distinct documents — so the stored value, the trailer order and
+/// the check's order are all one canonical spelling.
 pub fn declare(
     declaration: Option<&Value>,
     targets: &[IntentTarget],
@@ -97,12 +98,12 @@ pub fn declare(
         ))
     });
     for pair in dependencies.windows(2) {
-        if pair[0] == pair[1] {
+        if pair[0].collection == pair[1].collection && pair[0].entry_id == pair[1].entry_id {
             return invalid_reason(
                 DEPENDENCY_DUPLICATE,
                 format!(
-                    "dependency {}/{}@{} is declared more than once",
-                    pair[0].collection, pair[0].entry_id, pair[0].version
+                    "dependency {}/{} is declared more than once",
+                    pair[0].collection, pair[0].entry_id
                 ),
             );
         }
@@ -449,7 +450,7 @@ mod tests {
     #[test]
     fn the_declaration_is_parsed_canonically() {
         let declaration = json!([
-            {"collection": COLLECTION, "entry_id": "spec.b", "version": 2},
+            {"collection": COLLECTION, "entry_id": "spec.c", "version": 2},
             {"collection": COLLECTION, "entry_id": "spec.a", "version": 1},
             {"collection": COLLECTION, "entry_id": "spec.b", "version": 1},
         ]);
@@ -459,7 +460,7 @@ mod tests {
         );
         assert_eq!(
             parsed,
-            dependencies(&[("spec.a", 1), ("spec.b", 1), ("spec.b", 2)])
+            dependencies(&[("spec.a", 1), ("spec.b", 1), ("spec.c", 2)])
         );
 
         assert!(
@@ -483,6 +484,18 @@ mod tests {
         assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
         assert_eq!(reason(&reject), Some(DEPENDENCY_DUPLICATE));
 
+        let two_versions = json!([
+            {"collection": COLLECTION, "entry_id": "spec.a", "version": 1},
+            {"collection": COLLECTION, "entry_id": "spec.a", "version": 2},
+        ]);
+        let reject = expect_reject(declare(Some(&two_versions), &targets), "the two versions");
+        assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
+        assert_eq!(
+            reason(&reject),
+            Some(DEPENDENCY_DUPLICATE),
+            "one document has one head, so two declared versions could never both match"
+        );
+
         let self_named = json!([
             {"collection": COLLECTION, "entry_id": "spec.ours", "version": 1},
         ]);
@@ -490,10 +503,10 @@ mod tests {
         assert_eq!(reason(&reject), Some(DEPENDENCY_SELF));
 
         let malformed = [
-            json!({"collection": COLLECTION, "entry_id": "spec.a"}),
-            json!({"collection": COLLECTION, "entry_id": "spec.a", "version": 0}),
-            json!({"collection": "", "entry_id": "spec.a", "version": 1}),
-            json!({"collection": COLLECTION, "entry_id": "spec.a", "version": 1}),
+            json!([{"collection": COLLECTION, "entry_id": "spec.a"}]),
+            json!([{"collection": COLLECTION, "entry_id": "spec.a", "version": 0}]),
+            json!([{"collection": "", "entry_id": "spec.a", "version": 1}]),
+            json!([{"collection": COLLECTION, "entry_id": "", "version": 1}]),
         ];
         for value in malformed {
             let reject = expect_reject(declare(Some(&value), &targets), "the malformed member");
