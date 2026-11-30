@@ -43,6 +43,28 @@ mod recovery;
 mod refs;
 mod stage;
 
+/// The repository must not link an alternate object store.
+///
+/// An `objects/info/alternates` file — relative entries and absolute entries alike — lets a local
+/// ref name a commit that is only present in a foreign store, so a read that must refuse would
+/// return foreign content. The file's presence is the refusal: it is never parsed or followed.
+/// Called at the open and again at every object read, so a file planted while a view is open is
+/// caught by that view's next read rather than never.
+fn refuse_alternates(repo: &gix::ThreadSafeRepository, leaf: &Path) -> Result<(), KnowledgeError> {
+    let alternates = repo.objects_dir().join("info").join("alternates");
+    match std::fs::metadata(&alternates) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err(KnowledgeError::ProviderFailed(format!(
+            "{} links an alternate object store, which this store never reads",
+            leaf.display()
+        ))),
+        Err(error) => Err(KnowledgeError::ProviderFailed(format!(
+            "{} has an alternates file that cannot be examined: {error}",
+            leaf.display()
+        ))),
+    }
+}
+
 /// The object-read tally the cost proof uses.
 ///
 /// Public because the measurement lives in an integration test binary, which links this crate as
@@ -881,29 +903,11 @@ impl ReadOnlyStore {
                 common.display()
             )));
         }
-        // The object database must be this leaf's own. gix resolves the object
-        // directory from the opened repository, and an `objects/info/alternates`
-        // file — whatever it names, relative or absolute — would let a local ref
-        // name a commit that is only present in a foreign store: a read that must
-        // refuse would instead return foreign content. gix reads the file without
-        // being asked, so its presence is refused rather than examined.
-        let objects = repo.objects_dir().to_path_buf();
-        let alternates = objects.join("info").join("alternates");
-        match std::fs::metadata(&alternates) {
-            Ok(_) => {
-                return Err(KnowledgeError::ProviderFailed(format!(
-                    "{} links an alternate object store, which this store never reads",
-                    path.display()
-                )))
-            }
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                return Err(KnowledgeError::ProviderFailed(format!(
-                    "{} has an alternates file that cannot be examined: {error}",
-                    path.display()
-                )))
-            }
-            Err(_) => {}
-        }
+        // The object database must be this leaf's own: an alternate link would let
+        // a local ref name a commit that is only present in a foreign store. The
+        // open refuses one it starts with; `Self::head` refuses again at every read
+        // that depends on it, for a file planted while the view is open.
+        refuse_alternates(&repo, &path)?;
         Ok(Self {
             repo,
             path,
@@ -936,6 +940,10 @@ impl ReadOnlyStore {
     /// Opening runs no recovery and writes no sentinel (`Self::open_read_only`), so a reader of an
     /// id the store may never have written pays only these two reads.
     pub fn head(&self, document: &DocumentRef) -> Result<Option<ExportedVersion>, KnowledgeError> {
+        // The alternates file is re-examined at this read, because this is the read that depends
+        // on it: a file planted while the view was open is caught here, not served through the
+        // view's earlier verdict.
+        refuse_alternates(&self.repo, &self.path)?;
         let local = self.repo.to_thread_local();
         let Some(commit) = read_ref(&local, &refs::document_head(document)?)? else {
             return Ok(None);
@@ -2081,6 +2089,57 @@ mod tests {
         assert!(
             store.repo.read_ref(&marker).expect("the marker").is_some(),
             "the attempt marker the store issued is still there"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_head_read_reexamines_alternates_planted_after_the_view_opened() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = GitDocumentStore::init(dir.path()).expect("bare repository");
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let document = mind_contract("read-only");
+        let candidate = store
+            .stage_attributed(
+                StageRequest {
+                    document: &document,
+                    path: "docs/a.md",
+                    bytes: b"# A\n",
+                    expected_base: None,
+                    attempt: &attempt,
+                },
+                &Attribution {
+                    principal: "p_wren".to_owned(),
+                    session: "session-4".to_owned(),
+                    request_id: "request-4".to_owned(),
+                    digest: "0".repeat(64),
+                    tool: "knowledge-port".to_owned(),
+                    compiler: crate::VERSION.to_owned(),
+                    dependencies: Vec::new(),
+                },
+            )
+            .await
+            .expect("stage");
+        store.publish(&attempt, &candidate).await.expect("publish");
+
+        let view = ReadOnlyStore::open_read_only(dir.path()).expect("read-only");
+        let head = view
+            .head(&document)
+            .expect("the head read")
+            .expect("a head exists");
+        assert_eq!(head.commit, candidate.commit.0);
+
+        // The file is planted while the view is open, so only a re-examination at
+        // the read can catch it: the view's open-time verdict is already stale.
+        let alternates = dir.path().join("objects/info/alternates");
+        std::fs::create_dir_all(alternates.parent().expect("the info directory"))
+            .expect("create the info directory");
+        std::fs::write(&alternates, "/definitely/not/an/object/store\n")
+            .expect("plant the alternates file");
+
+        let refused = view.head(&document).expect_err("the planted file");
+        assert!(
+            matches!(refused, KnowledgeError::ProviderFailed(_)),
+            "a file planted after the open is caught at the read: {refused:?}"
         );
     }
 
