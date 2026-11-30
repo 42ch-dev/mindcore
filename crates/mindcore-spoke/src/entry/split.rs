@@ -91,8 +91,10 @@ fn caller_key() -> ExtensionKey {
 ///
 /// The legacy store is the storage port this face would serve without the split
 /// (`RoutedKnowledgeStore` today); a write the label does not claim reaches it unchanged. The
-/// document stores are composed from the same tenant cache, so the gate writes into the tenant the
-/// binding selected and no caller value can name another.
+/// document stores come from the process's one [`TenantRepos`], which the host warms at startup and
+/// the sweeper reuses (`tenant-authority.md` §1.5): a first labelled write on a connection therefore
+/// finds the tenant's recovered store already open instead of reopening and recovering the
+/// repository under a bound socket.
 pub struct SplitKnowledgePort {
     authorities: Arc<TenantAuthorities>,
     legacy: Arc<dyn ScopedKnowledgePort + Send + Sync>,
@@ -103,8 +105,8 @@ impl SplitKnowledgePort {
     pub fn new(
         authorities: Arc<TenantAuthorities>,
         legacy: Arc<dyn ScopedKnowledgePort + Send + Sync>,
+        repos: Arc<TenantRepos>,
     ) -> Self {
-        let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
         Self {
             authorities,
             legacy,

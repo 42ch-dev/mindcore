@@ -14,6 +14,7 @@ use mindcore_base::knowledge::KnowledgeScope;
 use mindcore_runtime::minds::{self, CreateMind};
 use mindcore_runtime::tools::{ABSORB, DELIBERATE, READ_COGNITION, RECALL_CONTEXT};
 use mindcore_runtime::{AdoptionRoute, MindProviders, MindcoreServe, ServeFaces, ToolRegistration};
+use mindcore_spoke::entry::TenantRepos;
 use mindcore_spoke::{ServedMemory, TRANSFER_OPERATIONS};
 use mindcore_sqlite::{MindStore, TenantAuthorities};
 use spoke_connect::core::CAPABILITY_SPOKE_JUDGMENT;
@@ -63,13 +64,20 @@ impl Fixture {
     fn serve(self) -> MindcoreServe {
         let published = Arc::new(Mutex::new(Vec::new()));
         let tenants = self.tenants();
-        MindcoreServe::new(self.store, tenants, false, move |targets: &[Value]| {
-            published
-                .lock()
-                .expect("publish lock")
-                .push(targets.to_vec());
-            Ok(())
-        })
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
+        MindcoreServe::new(
+            self.store,
+            tenants,
+            repos,
+            false,
+            move |targets: &[Value]| {
+                published
+                    .lock()
+                    .expect("publish lock")
+                    .push(targets.to_vec());
+                Ok(())
+            },
+        )
     }
 }
 

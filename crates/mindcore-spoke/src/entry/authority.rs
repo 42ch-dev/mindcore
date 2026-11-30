@@ -24,9 +24,12 @@ pub(crate) mod probe {
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
 
-    static INIT: Mutex<Option<BTreeMap<PathBuf, bool>>> = Mutex::new(None);
+    /// Per leaf: whether the last `init` found the identity claimed, and how many ran.
+    type Observed = BTreeMap<PathBuf, (bool, usize)>;
 
-    fn with<T>(observe: impl FnOnce(&mut BTreeMap<PathBuf, bool>) -> T) -> T {
+    static INIT: Mutex<Option<Observed>> = Mutex::new(None);
+
+    fn with<T>(observe: impl FnOnce(&mut Observed) -> T) -> T {
         let mut init = match INIT.lock() {
             Ok(init) => init,
             Err(poisoned) => poisoned.into_inner(),
@@ -36,13 +39,20 @@ pub(crate) mod probe {
 
     pub(crate) fn record(leaf: &Path, claimed: bool) {
         with(|init| {
-            init.insert(leaf.to_path_buf(), claimed);
+            let entry = init.entry(leaf.to_path_buf()).or_insert((claimed, 0));
+            entry.0 = claimed;
+            entry.1 += 1;
         });
     }
 
     /// Whether `init` ran on `leaf`, and whether the leaf was already claimed when it did.
     pub(crate) fn observed(leaf: &Path) -> Option<bool> {
-        with(|init| init.get(leaf).copied())
+        with(|init| init.get(leaf).map(|(claimed, _)| *claimed))
+    }
+
+    /// How many times `init` ran on `leaf`: one open per process is the promise a shared cache keeps.
+    pub(crate) fn opens(leaf: &Path) -> usize {
+        with(|init| init.get(leaf).map_or(0, |(_, opens)| *opens))
     }
 }
 
@@ -210,6 +220,62 @@ mod tests {
                 panic!("an unrelated tenant after the failure: {reject:?}")
             }
         }
+    }
+
+    /// QC1-05: two sessions share the one warmed cache, so a first labelled write opens the
+    /// repository exactly once — the second handle is the same `Arc`, not a second `init`.
+    ///
+    /// The probe is the oracle: it records the registry's state at every `init`, keyed by leaf, so a
+    /// cache that reopened the repository would record the leaf again. Warming runs first, exactly
+    /// as the daemon's startup phase does, and both "sessions" then ask the shared cache for the
+    /// same tenant.
+    #[tokio::test]
+    async fn a_warmed_cache_is_the_one_every_session_opens() {
+        let temp = tempfile::TempDir::new().expect("temporary root");
+        let authorities = Arc::new(
+            match TenantAuthorities::open(temp.path().join("root")).await {
+                SpokeResult::Ok(authorities) => authorities,
+                SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
+            },
+        );
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
+        let acme = match authorities.for_tenant("acme").await {
+            SpokeResult::Ok(db) => db,
+            SpokeResult::Reject(reject) => panic!("acme: {reject:?}"),
+        };
+        let warmed = match repos.for_tenant("acme").await {
+            SpokeResult::Ok(store) => store,
+            SpokeResult::Reject(reject) => panic!("the startup warm: {reject:?}"),
+        };
+        assert_eq!(
+            probe::observed(&acme.repo_path),
+            Some(true),
+            "the warm opened and recovered the repository once"
+        );
+
+        // Two "connection" handles: the same process cache, cloned the way a session's split clones
+        // it — no second `TenantRepos`, so no second open.
+        for _ in 0..2 {
+            let session = Arc::clone(&repos);
+            let store = match session.for_tenant("acme").await {
+                SpokeResult::Ok(store) => store,
+                SpokeResult::Reject(reject) => panic!("a session's first write: {reject:?}"),
+            };
+            assert!(
+                Arc::ptr_eq(&warmed, &store),
+                "a session opened the warmed handle rather than recovering a second one"
+            );
+        }
+        assert_eq!(
+            probe::opens(&acme.repo_path),
+            1,
+            "the leaf was initialized once, and only by the startup warm"
+        );
+        assert_eq!(
+            probe::observed(&acme.repo_path),
+            Some(true),
+            "that one open found the directory already claimed"
+        );
     }
 
     /// The repository leaf must be a directory: a file at that path is refused by its type before

@@ -32,6 +32,7 @@ use mindcore_spi::{
     CognitiveTaskKind, Embedder, EmbeddingIdentity, PolicyDecision, PolicyHook, Reasoner,
     SettlementDraft, SpiError, StructuredReasonRequest,
 };
+use mindcore_spoke::entry::TenantRepos;
 use mindcore_spoke::{MemoryAdapter, MemoryStage, ServedMemory, TransferService};
 use mindcore_sqlite::{MindStore, ScopedKnowledgeStore, SqliteMemoryRepository, TenantAuthorities};
 use spoke_connect::core::derive_peer_id_from_ed25519_pubkey;
@@ -345,9 +346,10 @@ impl Fixture {
             store,
             tenants,
         } = self;
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
         (
             dir,
-            MindcoreServe::new(store, tenants, false, |_targets| Ok(())),
+            MindcoreServe::new(store, tenants, repos, false, |_targets| Ok(())),
         )
     }
 
@@ -4278,7 +4280,8 @@ mod tenant_boundary {
         faces.principals = principals;
         faces.principal_tenants = principal_tenants;
         with(&mut faces);
-        let serve = MindcoreServe::new(store, tenants, false, |_targets: &[Value]| Ok(()));
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
+        let serve = MindcoreServe::new(store, tenants, repos, false, |_targets: &[Value]| Ok(()));
         let surface = expect_ok(serve.surface(faces).await, "assemble the surface");
         let host = TempDir::new().expect("host database");
         (surface, host)
@@ -4406,7 +4409,8 @@ mod tenant_boundary {
         );
         faces.knowledge = true;
         faces.principals = principals;
-        let serve = MindcoreServe::new(store, tenants, false, |_targets: &[Value]| Ok(()));
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
+        let serve = MindcoreServe::new(store, tenants, repos, false, |_targets: &[Value]| Ok(()));
         let surface = expect_ok(serve.surface(faces).await, "assemble the surface");
         let session = connect(&surface, &KNOWLEDGE_CAPABILITIES).await;
 
@@ -7092,7 +7096,8 @@ async fn a_prune_replays_its_recorded_outcome_after_the_store_is_reopened() {
         [2, 3],
         "the append wrote checkpoint 3 above the first prune's floor"
     );
-    let serve = MindcoreServe::new(reopened, tenants, false, |_targets| Ok(()));
+    let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
+    let serve = MindcoreServe::new(reopened, tenants, repos, false, |_targets| Ok(()));
     let surface = history_surface(&serve, principal_admission()).await;
     let session = connect(&surface, &HISTORY_CAPABILITIES).await;
     let dialer = &*session.adapter;

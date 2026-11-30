@@ -19,8 +19,6 @@ pub enum Route {
     Reserved,
     /// SQLite owns the id — the row, or not-found.
     Sqlite,
-    /// The id's owner has no published document behind it, so the read answers absent.
-    Absent,
 }
 
 /// The decision, after [`Route::Reserved`] has been settled against the head.
@@ -53,7 +51,7 @@ pub fn resolve(route: Route, head_exists: bool) -> Reading {
     match route {
         Route::File => Reading::File,
         Route::Reserved if head_exists => Reading::File,
-        Route::Reserved | Route::Absent => Reading::Absent,
+        Route::Reserved => Reading::Absent,
         Route::Sqlite => Reading::Sqlite,
     }
 }
@@ -88,6 +86,5 @@ mod tests {
         assert_eq!(resolve(Route::Reserved, true), Reading::File);
         assert_eq!(resolve(Route::Reserved, false), Reading::Absent);
         assert_eq!(resolve(Route::Sqlite, true), Reading::Sqlite);
-        assert_eq!(resolve(Route::Absent, true), Reading::Absent);
     }
 }

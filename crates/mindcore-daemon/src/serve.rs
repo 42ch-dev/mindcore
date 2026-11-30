@@ -313,6 +313,7 @@ pub async fn run(
     let surface = match MindcoreServe::new(
         store,
         Arc::clone(&tenants),
+        Arc::clone(&repos),
         false,
         journal_dir(config.journal.dir.clone()),
     )
@@ -1573,7 +1574,8 @@ mod tests {
         /// answers as many assemblies as a test needs.
         fn serve(self) -> MindcoreServe {
             let tenants = self.tenants();
-            MindcoreServe::new(self.store, tenants, false, |_| Ok(()))
+            let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
+            MindcoreServe::new(self.store, tenants, repos, false, |_| Ok(()))
         }
     }
 
@@ -2740,8 +2742,9 @@ mod tests {
                 SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
             },
         );
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
         let surface = expect_ok(
-            MindcoreServe::new(store, tenants, false, |_| Ok(()))
+            MindcoreServe::new(store, tenants, repos, false, |_| Ok(()))
                 .surface(faces(&config))
                 .await,
             "assemble the surface the start serves",
@@ -2940,8 +2943,9 @@ mod tests {
             store,
             tenants,
         } = Fixture::open().await;
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
         let surface = expect_ok(
-            MindcoreServe::new(store, tenants, false, |_| Ok(()))
+            MindcoreServe::new(store, tenants, repos, false, |_| Ok(()))
                 .surface(faces(&config))
                 .await,
             "assemble the surface the connection serves",
@@ -2989,8 +2993,9 @@ mod tests {
             store,
             tenants,
         } = Fixture::open().await;
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
         let surface = expect_ok(
-            MindcoreServe::new(store, tenants, false, |_| Ok(()))
+            MindcoreServe::new(store, tenants, repos, false, |_| Ok(()))
                 .surface(faces(&config))
                 .await,
             "assemble the surface the connection serves",

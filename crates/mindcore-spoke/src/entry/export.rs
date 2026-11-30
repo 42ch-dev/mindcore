@@ -12,7 +12,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use mindcore_knowledge::store::{ExportedVersion, ReadOnlyStore};
+use mindcore_knowledge::store::{open_contained, ExportedVersion, ReadOnlyStore};
 use mindcore_knowledge::{CanonicalCompiler, VERSION};
 use mindcore_spi::knowledge::{Compiler, DocumentRef};
 use mindcore_sqlite::is_tenant_token;
@@ -177,10 +177,11 @@ fn write_and_link(
 ///
 /// A name outside the token grammar never reaches a path: it cannot be a directory under
 /// `<root>/tenants`, so both an invalid token and an absent directory answer the same
-/// "unknown tenant". The directory is judged on its resolved form, the way the serving open
-/// is: a tenant directory that is itself a link, or a repository that is a link or not a
-/// directory, is refused naming the path instead of silently followed — an export must not
-/// read another tenant's store through an alias the daemon itself refuses.
+/// "unknown tenant". The directory is judged on its resolved form: a tenant directory that is
+/// itself a link is refused naming the path instead of silently followed. The repository itself is
+/// judged by [`open_contained`], the policy the served read shares, so a layout that is served is
+/// exported and one that is refused is refused by both — and an export never reads another
+/// tenant's store through an alias.
 fn open_tenant(root: &Path, tenant: &str) -> Result<ReadOnlyStore, String> {
     if !is_tenant_token(tenant) {
         return Err(format!("unknown tenant {tenant}"));
@@ -209,16 +210,15 @@ fn open_tenant(root: &Path, tenant: &str) -> Result<ReadOnlyStore, String> {
         return Err(format!("unknown tenant {tenant}"));
     }
     let repository = canonical.join(REPOSITORY);
-    match std::fs::symlink_metadata(&repository) {
-        Ok(metadata) if metadata.file_type().is_symlink() => Err(format!(
-            "{} is a link, which an export never follows",
+    match open_contained(&repository, &canonical) {
+        Ok(Some(store)) => Ok(store),
+        // The containment policy's own absence answer is a leaf that was never created; an export
+        // names it as a repository it cannot read rather than inventing one.
+        Ok(None) => Err(format!(
+            "{} is not usable as a store: no such repository",
             repository.display()
         )),
-        Ok(metadata) if !metadata.is_dir() => {
-            Err(format!("{} is not a directory", repository.display()))
-        }
-        _ => ReadOnlyStore::open_read_only(&repository)
-            .map_err(|error| format!("{}: {error}", repository.display())),
+        Err(error) => Err(format!("{}: {error}", repository.display())),
     }
 }
 
@@ -714,15 +714,16 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_linked_repository_is_refused_not_followed() {
+    async fn a_repository_link_out_of_the_tenant_is_refused_not_followed() {
         use std::os::unix::fs::symlink;
 
         let dir = tempfile::tempdir().expect("temp dir");
         fixture(dir.path()).await;
         let out = dir.path().join("export");
 
-        // Tenant `ally`'s repository is a link to `acme`'s store: an alias the serving open
-        // refuses, so the export refuses it too instead of reading through it.
+        // Tenant `ally`'s repository is a link to `acme`'s store: the target is outside `ally`'s
+        // own directory, so the shared containment policy refuses it instead of reading another
+        // tenant's store through the alias.
         let ally = dir.path().join(TENANTS).join("ally");
         std::fs::create_dir_all(&ally).expect("the aliased tenant directory");
         symlink(
@@ -731,10 +732,10 @@ mod tests {
         )
         .expect("the repository link");
         let refused = export(dir.path(), "ally", COLLECTION, ENTRY, 1, &out)
-            .expect_err("the linked repository");
+            .expect_err("the cross-tenant repository link");
         assert!(
-            refused.contains("ally/knowledge.git is a link"),
-            "{refused} names the path"
+            refused.contains("ally/knowledge.git") && refused.contains("outside the tenant"),
+            "{refused} names the path and the containment rule"
         );
 
         // The same alias one level up: a tenant directory that is itself a link.
@@ -755,5 +756,75 @@ mod tests {
         // The real tenant still exports: nothing was followed.
         let (_, manifest) = run(dir.path(), 1, &out).expect("the real tenant's export");
         assert_eq!(manifest["version"], 1);
+    }
+
+    /// `knowledge.git` may be a link into the tenant's own directory — the layout startup and the
+    /// served read accept — so export must accept it too (QC1-06): the same bytes, through the
+    /// same read-only view.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_repository_link_inside_the_tenant_is_served_and_exported() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let tenant = dir.path().join(TENANTS).join(TENANT);
+        std::fs::create_dir_all(&tenant).expect("the tenant directory");
+        // The store lives at `store/` and the configured leaf points at it from inside the tenant.
+        let store = GitDocumentStore::init(tenant.join("store")).expect("bare repository");
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let document = DocumentRef {
+            collection: COLLECTION.to_owned(),
+            entry_id: ENTRY.to_owned(),
+        };
+        let candidate = store
+            .stage(StageRequest {
+                document: &document,
+                path: "spec/policy",
+                bytes: BODY.as_bytes(),
+                expected_base: None,
+                attempt: &attempt,
+            })
+            .await
+            .expect("stage");
+        store.publish(&attempt, &candidate).await.expect("publish");
+        symlink("store", tenant.join(REPOSITORY)).expect("the contained repository link");
+
+        let out = dir.path().join("export");
+        let (bytes, manifest) = run(dir.path(), 1, &out).expect("the contained layout exports");
+
+        assert_eq!(bytes, BODY.as_bytes(), "the blob's exact bytes");
+        assert_eq!(manifest["version"], 1);
+    }
+
+    /// A dangling link is refused rather than answered as an unknown tenant or an absent
+    /// repository: the leaf exists as configuration, and its target decides nothing about absence.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dangling_repository_link_is_refused() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let tenant = dir.path().join(TENANTS).join(TENANT);
+        std::fs::create_dir_all(&tenant).expect("the tenant directory");
+        symlink("nowhere", tenant.join(REPOSITORY)).expect("the dangling repository link");
+
+        let refused = export(
+            dir.path(),
+            TENANT,
+            COLLECTION,
+            ENTRY,
+            1,
+            &dir.path().join("export"),
+        )
+        .expect_err("the dangling repository link");
+
+        assert!(
+            refused.contains("knowledge.git"),
+            "{refused} names the repository path"
+        );
+        assert!(
+            !refused.contains("unknown tenant"),
+            "{refused} is not the absent-tenant answer"
+        );
     }
 }

@@ -258,9 +258,12 @@ impl Harness {
     }
 
     async fn read_as(&self, principal: &str) -> SpokeResult<KnowledgeEntry> {
-        self.port
-            .get_scoped_knowledge_entry(&bound_scope(principal), ENTRY)
-            .await
+        self.read_in(bound_scope(principal)).await
+    }
+
+    /// One by-id read through a scope of the caller's choosing.
+    async fn read_in(&self, scope: Scope) -> SpokeResult<KnowledgeEntry> {
+        self.port.get_scoped_knowledge_entry(&scope, ENTRY).await
     }
 
     /// One by-id read by a caller whose grant does not carry `knowledge_read`.
@@ -1239,4 +1242,59 @@ async fn a_dangling_alternates_symlink_refuses_instead_of_serving() {
         Some(ClaimState::Published),
         "the claim the link hides is untouched"
     );
+}
+/// QC1-02: a claim routes the read to the file store, and the request's effective scope still
+/// filters what that read returns — the predicate the SQLite branch already applies to its row.
+///
+/// The two reads differ only by `entry_types`, and they run while the head already exists under a
+/// still-`reserved` claim, so the case also pins that a refused read mutated nothing: a scope
+/// excluding the document's type must not repair the claim it refused to serve.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_served_document_is_filtered_by_the_effective_scope_before_it_is_returned_or_repaired() {
+    let harness = Harness::open().await;
+    harness.reserve(WRITER, REQUEST).await;
+    harness.publish_head().await;
+    assert_eq!(
+        harness.claim().await.map(|claim| claim.state),
+        Some(ClaimState::Reserved),
+        "the head landed before the claim update, so the reads below judge a live reservation"
+    );
+
+    // A scope that excludes this document's type answers the same not-found a filtered row gets,
+    // and the claim it refused to serve is left exactly as it was.
+    let excluding = scope_with_entry_types(&["character"]);
+    let refused = expect_refused(
+        harness.read_in(excluding).await,
+        "the excluding scope's read",
+    );
+    assert_eq!(
+        refused.code,
+        SpokeRejectCode::KnowledgeEntryNotFound,
+        "the document's type is outside the scope, so the answer is the row's not-found"
+    );
+    assert_eq!(
+        harness.claim().await.map(|claim| claim.state),
+        Some(ClaimState::Reserved),
+        "the refused read repaired nothing: a filtering read is not a publication witness"
+    );
+
+    // The same document under a scope that names its type is served, and repairs the claim.
+    let admitting = scope_with_entry_types(&["spec"]);
+    let served = expect_ok(
+        harness.read_in(admitting).await,
+        "the admitting scope's read",
+    );
+    assert_eq!(served.entry_id, ENTRY);
+    assert_eq!(
+        harness.claim().await.map(|claim| claim.state),
+        Some(ClaimState::Published),
+        "the served read repaired the claim"
+    );
+}
+
+/// The bound scope with an explicit `entry_types` filter.
+fn scope_with_entry_types(entry_types: &[&str]) -> Scope {
+    let mut scope = bound_scope(WRITER);
+    scope.entry_types = Some(entry_types.iter().map(|value| value.to_string()).collect());
+    scope
 }

@@ -50,14 +50,17 @@ struct Fixture {
     split: SplitKnowledgePort,
     pool: SqlitePool,
     repo_path: std::path::PathBuf,
-    checks: TenantRepos,
+    /// The process's one cache, handed to the split exactly as the runtime hands it to a session's
+    /// face. The fixture's own pre-read opens the same handle, so a case can pin that a refused
+    /// write never created a repository.
+    repos: Arc<TenantRepos>,
 }
 
 impl Fixture {
     /// A read-side store view, opened on demand: `head` is only consulted after a write that was
     /// expected to open the repository, so a refusal fixture can pin that nothing was created.
     async fn store(&self) -> Arc<GitDocumentStore> {
-        expect_ok(self.checks.for_tenant(TENANT).await, "the check store")
+        expect_ok(self.repos.for_tenant(TENANT).await, "the check store")
     }
 }
 
@@ -101,13 +104,13 @@ impl Fixture {
         }
         let legacy: Arc<dyn ScopedKnowledgePort + Send + Sync> =
             Arc::new(RoutedKnowledgeStore::new(Arc::clone(&authorities)));
-        let checks = TenantRepos::new(Arc::clone(&authorities));
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
         Self {
             _dir: dir,
-            split: SplitKnowledgePort::new(Arc::clone(&authorities), legacy),
+            split: SplitKnowledgePort::new(Arc::clone(&authorities), legacy, Arc::clone(&repos)),
             pool: mind_store.pool().clone(),
             repo_path: db.repo_path.clone(),
-            checks,
+            repos,
         }
     }
 

@@ -801,6 +801,55 @@ impl DocumentStore for GitDocumentStore {
 // the read-only view
 // ---------------------------------------------------------------------------
 
+/// A tenant's document repository, opened for reading under the one containment policy the two
+/// read-only callers — the served by-id read (`mindcore-spoke`) and the operator's export — share.
+///
+/// `repository` is the configured leaf and `directory` the tenant directory that leaf belongs to.
+/// The leaf's own existence is judged without following a link: an absent leaf has never held a
+/// head, which is a real answer and not a refusal. Everything else is a refusal, and nothing here
+/// creates, recovers or writes: a dangling link, a link loop, a permission, a repository that
+/// resolves outside the tenant directory (another tenant's store), and a leaf that is not a
+/// directory (a gitfile, which gix would follow) are all refused. A contained leaf is opened by
+/// [`ReadOnlyStore::open_read_only`], whose own checks (`common_dir` inside the leaf, no
+/// alternates) then decide whether it is a standalone bare repository.
+pub fn open_contained(
+    repository: &Path,
+    directory: &Path,
+) -> Result<Option<ReadOnlyStore>, KnowledgeError> {
+    match std::fs::symlink_metadata(repository) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(KnowledgeError::ProviderFailed(format!(
+                "{} cannot be judged: {error}",
+                repository.display()
+            )))
+        }
+    }
+    std::fs::metadata(repository).map_err(|error| {
+        KnowledgeError::ProviderFailed(format!("{} is not usable: {error}", repository.display()))
+    })?;
+    let resolved = std::fs::canonicalize(repository).map_err(|error| {
+        KnowledgeError::ProviderFailed(format!(
+            "{} cannot be resolved: {error}",
+            repository.display()
+        ))
+    })?;
+    if !resolved.starts_with(directory) {
+        return Err(KnowledgeError::ProviderFailed(format!(
+            "{} resolves outside the tenant directory",
+            repository.display()
+        )));
+    }
+    if !resolved.is_dir() {
+        return Err(KnowledgeError::ProviderFailed(format!(
+            "{} is not a directory",
+            repository.display()
+        )));
+    }
+    ReadOnlyStore::open_read_only(&resolved).map(Some)
+}
+
 /// A read-only view of a bare repository: refs and immutable objects, nothing written.
 ///
 /// The export's open (tenant-authority.md §5.1). It is deliberately **not** a
