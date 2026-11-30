@@ -572,6 +572,22 @@ impl GitDocumentStore {
         history::version_of(self.repo(), hex_commit(commit)?)
     }
 
+    /// The ancestry queries this store has run, so an in-flight poll can be proved cheap without
+    /// measuring wall time.
+    ///
+    /// `#[doc(hidden)]`: the tally is diagnostic state for integration tests (which compile this
+    /// crate without `cfg(test)`), not a consumer-facing operation.
+    #[doc(hidden)]
+    pub fn ancestry_queries(&self) -> usize {
+        history::ancestry_queries(self.repo())
+    }
+
+    /// Reset the tally (diagnostic, `#[doc(hidden)]` for the same reason).
+    #[doc(hidden)]
+    pub fn reset_ancestry_queries(&self) {
+        history::reset_ancestry_queries(self.repo());
+    }
+
     /// Every head in one collection: one ref listing plus one commit read per head, with no
     /// blob read and no chain walk.
     pub fn heads(&self, collection: &str) -> Result<Vec<DocumentHead>, KnowledgeError> {

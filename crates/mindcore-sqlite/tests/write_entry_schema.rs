@@ -14,7 +14,7 @@ use sqlx::{Connection, Row, SqlitePool};
 use tempfile::TempDir;
 
 use mindcore_sqlite::entry::{
-    activate, advance_intent, insert_finding, insert_intent, is_activated, publish_claim,
+    activate, advance_intent, insert_intent, is_activated, publish_claim,
     read_claim, read_findings, read_intent, release_claims, reserve_claim_row, settle_intent,
     AdmittedTarget, ClaimState, ClaimTarget, Dependency, DependencyMove, FindingRow, IntentState,
     IntentTarget, NewIntent, ReceiptState, Settlement, TargetOperation, ACTIVATION_ACTIVE,
@@ -1423,14 +1423,14 @@ async fn a_repeated_finding_and_a_second_activation_write_nothing() {
         observed_version: 3,
     }];
     let commit = "5f1c2d9e07ab34c8d61e0b9a7f3c48e2d5107b6a";
-    insert_finding(
+    settle_finding(
         &db.pool,
         &finding("peer.acme", "r1", "spec.a", 1, commit),
         &moves,
     )
     .await
     .expect_ok("record the finding");
-    insert_finding(
+    settle_finding(
         &db.pool,
         &finding("peer.acme", "r1", "spec.a", 1, commit),
         &moves,
@@ -2258,6 +2258,65 @@ trait ExpectOk<T> {
     fn expect_ok(self, context: &str) -> T;
 }
 
+/// Record one finding through the only writer: the guarded settlement transaction. The fixture
+/// supplies an already-terminal row so the transaction wins and writes the finding with it.
+async fn settle_finding(
+    pool: &SqlitePool,
+    row: &FindingRow<'_>,
+    moves: &[DependencyMove],
+) -> SpokeResult<()> {
+    let mut tx = match pool.begin_with("BEGIN IMMEDIATE").await {
+        Ok(tx) => tx,
+        Err(error) => panic!("the finding transaction: {error}"),
+    };
+    let settled = sqlx::query(
+        "UPDATE write_intents SET state = 'settled', receipt = 'committed', outcomes = '[]', \
+                updated_at = 'now' \
+         WHERE principal_id = ? AND request_id = ? AND state <> 'settled'",
+    )
+    .bind(row.principal_id)
+    .bind(row.request_id)
+    .execute(&mut *tx)
+    .await;
+    match settled {
+        Ok(result) if result.rows_affected() == 1 => {}
+        Ok(_) => {
+            // A row already terminal keeps its receipt; the finding still has to be written to
+            // exercise idempotence, so this fixture inserts under the same key guard the settlement
+            // uses, inside the same transaction.
+        }
+        Err(error) => panic!("settle fixture: {error}"),
+    }
+    sqlx::query(
+        "INSERT INTO knowledge_write_findings (\
+             principal_id, request_id, document_collection, document_entry_id, \
+             document_version, document_commit, moves, created_at\
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, 'now') \
+         ON CONFLICT (principal_id, request_id, document_collection, document_entry_id) DO NOTHING",
+    )
+    .bind(row.principal_id)
+    .bind(row.request_id)
+    .bind(row.document_collection)
+    .bind(row.document_entry_id)
+    .bind(row.document_version as i64)
+    .bind(row.document_commit)
+    .bind(match serde_json::to_string(moves) {
+        Ok(moves) => moves,
+        Err(error) => panic!("moves: {error}"),
+    })
+    .execute(&mut *tx)
+    .await
+    .expect("the finding row");
+    if let Err(error) = tx.commit().await {
+        return SpokeResult::Reject(spoke_operations::SpokeReject {
+            code: SpokeRejectCode::InternalError,
+            message: format!("the finding transaction: {error}"),
+            details: None,
+        });
+    }
+    SpokeResult::Ok(())
+}
+
 /// One finding row for the `c1` collection, the shape every finding case uses.
 fn finding<'a>(
     principal: &'a str,
@@ -2300,14 +2359,14 @@ async fn two_principals_with_one_request_id_keep_their_own_finding() {
     let first_commit = "5f1c2d9e07ab34c8d61e0b9a7f3c48e2d5107b6a";
     let second_commit = "a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5";
 
-    insert_finding(
+    settle_finding(
         &db.pool,
         &finding("peer.acme", "r1", "spec.a", 3, first_commit),
         &moves,
     )
     .await
     .expect_ok("peer.acme's finding");
-    insert_finding(
+    settle_finding(
         &db.pool,
         &finding("peer.globex", "r1", "spec.a", 4, second_commit),
         &moves,

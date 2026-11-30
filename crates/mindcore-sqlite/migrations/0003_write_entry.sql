@@ -25,8 +25,9 @@ CREATE TABLE write_intents (
     targets          TEXT NOT NULL
                      CHECK (json_valid(targets) AND json_type(targets) = 'array'
                             AND json_array_length(targets) > 0),
-    -- The candidate commits this request staged, one entry per target, written at step 4b; the
-    -- receipt's publication witness. [{"collection","entry_id","commit"}], '[]' until 4b.
+    -- The witness this request staged, one entry per target, written at step 4b: the base commit it
+    -- staged against and the candidate it staged. [{"collection","entry_id","base","commit"}],
+    -- '[]' until 4b; `base` makes an in-flight poll one ref read with no ancestry query.
     staged_commits   TEXT NOT NULL DEFAULT '[]'
                      CHECK (json_valid(staged_commits) AND json_type(staged_commits) = 'array'),
     -- The declared dependencies, (collection, entry_id, version) ascending; '[]' for none.

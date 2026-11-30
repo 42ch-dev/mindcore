@@ -76,16 +76,19 @@ pub struct Dependency {
     pub version: u64,
 }
 
-/// One target's candidate commit, recorded at step 4b: the receipt's publication witness
-/// (`write-entry-orchestration.md` §2.2 row 5).
+/// One target's witness, recorded at step 4b: the commit the attempt staged against (`base`) and
+/// the candidate it staged (`commit`). `write-entry-orchestration.md` §2.2, "The publication
+/// witness is staged, then proved by reachability".
 ///
 /// Stored in `write_intents.staged_commits` in the intent's target input order, one object per
-/// document, so a decider can prove this request's publication by reachability without a bounded
-/// history walk.
+/// document. `base` is what keeps an in-flight poll cheap: `head == base` proves the attempt has
+/// not published yet with one ref read and no ancestry query.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StagedCommit {
     pub collection: String,
     pub entry_id: String,
+    /// The head the attempt staged against; `None` for a create, which has no base.
+    pub base: Option<String>,
     pub commit: String,
 }
 
@@ -1106,24 +1109,15 @@ pub async fn settle_intent_row(
     }
 }
 
-/// Record one post-publication dependency finding as its own transaction.
-pub async fn insert_finding(
-    pool: &SqlitePool,
-    finding: &FindingRow<'_>,
-    moves: &[DependencyMove],
-) -> SpokeResult<()> {
-    let mut tx = ok!(begin(pool, "the finding transaction").await);
-    ok!(insert_finding_row(&mut tx, finding, moves).await);
-    ok!(commit(tx, "the finding transaction").await);
-    SpokeResult::Ok(())
-}
-
 /// Record one post-publication dependency finding, inside the caller's transaction.
+///
+/// `pub(crate)`: the only writer is [`settle_intent`], which wins the receipt transition before it
+/// writes anything, so no caller can persist a finding outside the guarded I2 (QC1-r3 item 3).
 ///
 /// The primary key — principal, request, document — makes the write idempotent: a repeated
 /// post-check of one write inserts nothing, while another principal's same request id on the same
 /// document keeps its own row.
-pub async fn insert_finding_row(
+pub(crate) async fn insert_finding_row(
     conn: &mut SqliteConnection,
     finding: &FindingRow<'_>,
     moves: &[DependencyMove],

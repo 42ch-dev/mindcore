@@ -206,11 +206,13 @@ async fn witness(
     request_id: &str,
     attempt_seq: i64,
     entry_id: &str,
+    base: Option<&str>,
     commit: &str,
 ) {
     let commits = [StagedCommit {
         collection: COLLECTION.to_string(),
         entry_id: entry_id.to_string(),
+        base: base.map(str::to_string),
         commit: commit.to_string(),
     }];
     assert!(
@@ -246,6 +248,7 @@ async fn a_stale_attempt_cannot_overwrite_a_newer_witness() {
         REQUEST,
         0,
         "spec.policy",
+        None,
         &old.commit.0,
     )
     .await;
@@ -279,6 +282,7 @@ async fn a_stale_attempt_cannot_overwrite_a_newer_witness() {
         REQUEST,
         1,
         "spec.policy",
+        None,
         &fresh.commit.0,
     )
     .await;
@@ -287,6 +291,7 @@ async fn a_stale_attempt_cannot_overwrite_a_newer_witness() {
     let stale = [StagedCommit {
         collection: COLLECTION.to_string(),
         entry_id: "spec.policy".to_string(),
+        base: None,
         commit: old.commit.0.clone(),
     }];
     assert!(
@@ -299,6 +304,82 @@ async fn a_stale_attempt_cannot_overwrite_a_newer_witness() {
     let stored = row(&tenant.db.pool, PRINCIPAL, REQUEST).await;
     assert_eq!(stored.staged_commits.len(), 1);
     assert_eq!(stored.staged_commits[0].commit, fresh.commit.0);
+}
+
+/// D37: an in-flight update whose head is still the staging base proves non-publication with one
+/// ref read — no ancestry query, so a poll that repeats while the attempt is live stays cheap.
+#[tokio::test]
+async fn an_in_flight_update_runs_no_ancestry_query() {
+    let tenant = tenant().await;
+    // Publish v1 by another request, so the update stages against a real base.
+    let base_attempt = tenant.store.begin_attempt().await.expect("attempt");
+    let v1 = stage(
+        &tenant.store,
+        &base_attempt,
+        "spec.policy",
+        "peer.globex",
+        "req-base",
+        None,
+    )
+    .await;
+    tenant
+        .store
+        .publish(&base_attempt, &v1)
+        .await
+        .expect("publish v1");
+
+    admit_as(
+        &tenant.db.pool,
+        PRINCIPAL,
+        REQUEST,
+        &["spec.policy"],
+        TargetOperation::Update,
+    )
+    .await;
+    let observed = row(&tenant.db.pool, PRINCIPAL, REQUEST).await;
+    let attempt = tenant.store.begin_attempt().await.expect("attempt");
+    let advertised = [AdmittedTarget {
+        collection: COLLECTION,
+        entry_id: "spec.policy",
+        operation: TargetOperation::Update,
+    }];
+    let advanced = expect_ok(
+        intent::retry(&tenant.db.pool, &observed, &attempt.0, LEASE, &advertised).await,
+        "the retry",
+    );
+    assert_eq!(advanced, Some(1));
+    let candidate = stage(
+        &tenant.store,
+        &attempt,
+        "spec.policy",
+        PRINCIPAL,
+        REQUEST,
+        Some(1),
+    )
+    .await;
+    witness(
+        &tenant.db.pool,
+        PRINCIPAL,
+        REQUEST,
+        1,
+        "spec.policy",
+        Some(&v1.commit.0),
+        &candidate.commit.0,
+    )
+    .await;
+
+    tenant.store.reset_ancestry_queries();
+    // The attempt is live and has not published: the head is the witness's base.
+    assert_eq!(
+        decide(&tenant, PRINCIPAL, REQUEST).await,
+        Receipt::InFlight,
+        "the attempt is live and the head has not moved"
+    );
+    assert_eq!(
+        tenant.store.ancestry_queries(),
+        0,
+        "head == base answers not-published without an ancestry query"
+    );
 }
 
 /// QC1-r3 P2 / precedence 3: a live attempt is not evidence of non-publication. A published
@@ -335,6 +416,7 @@ async fn a_live_marker_does_not_hide_a_published_superseded_write() {
         REQUEST,
         1,
         "spec.policy",
+        None,
         &candidate.commit.0,
     )
     .await;
@@ -472,6 +554,16 @@ async fn a_dropped_single_answer_is_committed_and_repaired() {
         None,
     )
     .await;
+    witness(
+        &tenant.db.pool,
+        PRINCIPAL,
+        REQUEST,
+        0,
+        "spec.policy",
+        None,
+        &candidate.commit.0,
+    )
+    .await;
     tenant
         .store
         .publish(&attempt, &candidate)
@@ -509,6 +601,25 @@ async fn a_decided_batch_with_published_heads_answers_committed_at_once() {
     let attempt = tenant.store.begin_attempt().await.expect("attempt");
     let a = stage(&tenant.store, &attempt, "spec.a", PRINCIPAL, REQUEST, None).await;
     let b = stage(&tenant.store, &attempt, "spec.b", PRINCIPAL, REQUEST, None).await;
+    // Step 4b writes the whole witness set in one call: one entry per target.
+    let witnesses = [
+        StagedCommit {
+            collection: COLLECTION.to_string(),
+            entry_id: "spec.a".to_string(),
+            base: None,
+            commit: a.commit.0.clone(),
+        },
+        StagedCommit {
+            collection: COLLECTION.to_string(),
+            entry_id: "spec.b".to_string(),
+            base: None,
+            commit: b.commit.0.clone(),
+        },
+    ];
+    assert!(expect_ok(
+        record_staged_commits(&tenant.db.pool, PRINCIPAL, REQUEST, 0, &witnesses).await,
+        "the witness set",
+    ));
     let decided = tenant
         .store
         .publish_batch_typed(
@@ -646,6 +757,7 @@ async fn a_superseded_publication_is_recovered_from_the_witness() {
         REQUEST,
         0,
         "spec.policy",
+        None,
         &v1.commit.0,
     )
     .await;
@@ -858,6 +970,7 @@ async fn a_persisted_receipt_answers_the_same_state_after_a_restart() {
         REQUEST,
         0,
         "spec.policy",
+        None,
         &candidate.commit.0,
     )
     .await;
@@ -1121,6 +1234,7 @@ async fn a_published_witness_survives_sixty_five_later_versions() {
         REQUEST,
         0,
         "spec.policy",
+        None,
         &candidate.commit.0,
     )
     .await;
@@ -1198,6 +1312,16 @@ async fn a_repair_records_the_dependency_finding_with_the_receipt() {
         PRINCIPAL,
         REQUEST,
         None,
+    )
+    .await;
+    witness(
+        &tenant.db.pool,
+        PRINCIPAL,
+        REQUEST,
+        0,
+        "spec.ours",
+        None,
+        &candidate.commit.0,
     )
     .await;
     let intent = row(&tenant.db.pool, PRINCIPAL, REQUEST).await;

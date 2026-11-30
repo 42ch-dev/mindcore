@@ -171,6 +171,28 @@ pub fn range_at(
     )))
 }
 
+/// Count of ancestry queries, so a test can prove an in-flight poll runs none without measuring
+/// wall time. Scoped per repository path; diagnostic only (`#[doc(hidden)]` on the store accessor).
+static ANCESTRY_QUERIES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, usize>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::BTreeMap::new()));
+
+pub(crate) fn ancestry_queries(repo: &Repo) -> usize {
+    ANCESTRY_QUERIES
+        .lock()
+        .expect("ancestry query tally")
+        .get(repo.path())
+        .copied()
+        .unwrap_or(0)
+}
+
+pub(crate) fn reset_ancestry_queries(repo: &Repo) {
+    ANCESTRY_QUERIES
+        .lock()
+        .expect("ancestry query tally")
+        .remove(repo.path());
+}
+
 /// Whether `candidate` is `head` or one of its first-parent ancestors.
 ///
 /// Document commits form one first-parent chain, so this is a walk of the graph with **no depth
@@ -182,6 +204,10 @@ pub fn reaches(
     candidate: gix::hash::ObjectId,
     head: gix::hash::ObjectId,
 ) -> Result<bool, KnowledgeError> {
+    {
+        let mut queries = ANCESTRY_QUERIES.lock().expect("ancestry query tally");
+        *queries.entry(repo.path().to_path_buf()).or_insert(0) += 1;
+    }
     let local = repo.local();
     let mut cursor = Some(head);
     while let Some(commit) = cursor {
