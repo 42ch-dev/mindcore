@@ -289,11 +289,14 @@ impl TenantAuthorities {
             if !path.is_dir() {
                 continue;
             }
+            // A directory that is not a tenant is skipped, not fatal: one stray entry under the
+            // root (a backup, a temp dir, a name from another tool) must not hide every tenant
+            // behind it. Only an unreadable root is a whole-listing refusal.
             let Ok(name) = entry.file_name().into_string() else {
-                return unopenable(&path, "the directory name is not UTF-8");
+                continue;
             };
             if !is_tenant_token(&name) {
-                return unopenable(&path, "the directory name is not a tenant id");
+                continue;
             }
             names.push(name);
         }
@@ -601,6 +604,37 @@ mod tests {
             probe::observed(&database),
             Some(true),
             "the fresh leaf is created and claimed before the pool's first statement"
+        );
+    }
+
+    /// One directory that is not a tenant is skipped, so the listing still answers every real
+    /// tenant behind it. A stray entry under the root must not hide the rest of the pass.
+    #[tokio::test]
+    async fn the_listing_skips_a_directory_that_is_not_a_tenant() {
+        let temp = tempfile::TempDir::new().expect("temporary root");
+        let root = temp.path().join("root");
+        let authorities = match TenantAuthorities::open(root.clone()).await {
+            SpokeResult::Ok(authorities) => authorities,
+            SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
+        };
+        std::fs::create_dir_all(root.join(TENANTS).join("Not A Tenant"))
+            .expect("a stray directory");
+        std::fs::create_dir_all(root.join(TENANTS).join("lost+found")).expect("a stray directory");
+        for name in ["acme", "globex"] {
+            match authorities.for_tenant(name).await {
+                SpokeResult::Ok(_) => {}
+                SpokeResult::Reject(reject) => panic!("tenant {name}: {reject:?}"),
+            }
+        }
+
+        let listed = match authorities.tenant_names() {
+            SpokeResult::Ok(names) => names,
+            SpokeResult::Reject(reject) => panic!("the listing: {reject:?}"),
+        };
+        assert_eq!(
+            listed,
+            vec!["acme".to_string(), "globex".to_string()],
+            "the stray directories are skipped, not fatal"
         );
     }
 
