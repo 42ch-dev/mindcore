@@ -5,8 +5,15 @@ mod repository;
 mod store;
 
 pub mod cognition;
+pub mod entry;
 pub mod minds;
+pub mod tenants;
 pub mod vectors;
+
+pub use tenants::{
+    directory_leaf, is_tenant_token, regular_file_leaf, storage_identity, storage_leaf, LeafClaim,
+    StorageIdentity, TenantAuthorities, TenantDb,
+};
 
 pub use knowledge::{
     append_cognition, bind_caller, bound_caller, list_entries_in, load_retirement_entry,

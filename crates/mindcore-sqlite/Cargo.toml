@@ -22,6 +22,7 @@ include = [
 mindcore-base = { path = "../mindcore-base", version = "0.1.0" }
 spoke-schemas.workspace = true
 spoke-operations.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
 async-trait.workspace = true

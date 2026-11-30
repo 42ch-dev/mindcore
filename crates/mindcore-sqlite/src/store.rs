@@ -8,7 +8,21 @@ use sqlx::migrate::Migrator;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use sqlx::SqlitePool;
 
-static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+pub(crate) static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+
+/// The connection settings every authority database opens with.
+///
+/// One connection serializes that database's writes, which is the property the dual-store
+/// boundary relies on to keep documents out of SQLite's single write connection. A tenant
+/// authority (`crate::tenants`) and a single-file store therefore open with the same policy.
+pub(crate) fn authority_options(path: &Path) -> SqliteConnectOptions {
+    SqliteConnectOptions::new()
+        .filename(path)
+        .create_if_missing(true)
+        .journal_mode(SqliteJournalMode::Wal)
+        .foreign_keys(true)
+        .busy_timeout(Duration::from_secs(5))
+}
 
 pub struct MindStore {
     pub(crate) pool: SqlitePool,
@@ -87,12 +101,7 @@ impl MindStore {
     /// There is no upgrade, downgrade or data-movement path: a refused database is recreated, not
     /// converted.
     pub async fn open(path: &Path) -> Result<Self, sqlx::Error> {
-        let options = SqliteConnectOptions::new()
-            .filename(path)
-            .create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal)
-            .foreign_keys(true)
-            .busy_timeout(Duration::from_secs(5));
+        let options = authority_options(path);
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect_with(options)
