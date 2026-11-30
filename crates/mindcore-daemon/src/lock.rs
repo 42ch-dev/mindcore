@@ -82,8 +82,25 @@ fn create_root(root: &Path) -> Result<(), DaemonError> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(DaemonError::Store(format!("{}: {error}", root.display()))),
     }
-    std::fs::create_dir(root)
-        .map_err(|error| DaemonError::Store(format!("{}: {error}", root.display())))?;
+    // A competing first start may create the root in this window. That is not a failure: both
+    // callers must reach the advisory lock and let it pick the winner, so an `AlreadyExists` that
+    // now names a directory is success. Anything else there is the refusal below.
+    match std::fs::create_dir(root) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let now_a_directory = std::fs::symlink_metadata(root)
+                .map(|metadata| metadata.is_dir())
+                .unwrap_or(false);
+            if !now_a_directory {
+                return Err(DaemonError::Config(format!(
+                    "store_path {}: not a directory; the authority root holds the host database \
+                     and one directory per tenant",
+                    root.display()
+                )));
+            }
+        }
+        Err(error) => return Err(DaemonError::Store(format!("{}: {error}", root.display()))),
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -102,6 +119,33 @@ fn create_root(root: &Path) -> Result<(), DaemonError> {
 /// count yet; its open creates it under this one.
 fn refuse_second_name(database: &Path) -> Result<(), DaemonError> {
     use std::os::unix::fs::MetadataExt;
+
+    // A link to a single-link regular file keeps `nlink() == 1`, so the count alone would let two
+    // roots name one database and hold two different locks. The leaf is judged by its own type
+    // first: the host database is a regular file created under this root, never a symlink.
+    match std::fs::symlink_metadata(database) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            return Err(DaemonError::Config(format!(
+                "store_path {}: the host database is a symbolic link; it must be a regular file \
+                 under the authority root",
+                database.display()
+            )))
+        }
+        Ok(metadata) if !metadata.is_file() => {
+            return Err(DaemonError::Config(format!(
+                "store_path {}: the host database is not a regular file",
+                database.display()
+            )))
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(DaemonError::Store(format!(
+                "{}: {error}",
+                database.display()
+            )))
+        }
+    }
 
     let links = match std::fs::metadata(database) {
         Ok(metadata) => metadata.nlink(),
@@ -547,6 +591,45 @@ mod tests {
     /// `path` resolved, for comparisons that are about identity rather than spelling.
     fn resolved_of(path: &Path) -> PathBuf {
         std::fs::canonicalize(path).expect("canonical path")
+    }
+
+    /// A symlink at the host database leaf is refused: it keeps `nlink() == 1`, so two roots could
+    /// otherwise name one database and hold two different locks.
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_host_database_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("mind");
+        std::fs::create_dir(&root).expect("create the root");
+        let target = dir.path().join("elsewhere.sqlite3");
+        std::fs::write(&target, BYTES).expect("create the target");
+        std::os::unix::fs::symlink(&target, host_database(&root)).expect("link the leaf");
+
+        let error = acquire(&root).expect_err("a linked host database is refused");
+        assert!(
+            matches!(&error, DaemonError::Config(message)
+                if message.contains("symbolic link") || message.contains("regular file")),
+            "the refusal names the leaf's type: {error:?}"
+        );
+        assert_eq!(std::fs::read(&target).expect("read"), BYTES);
+    }
+
+    /// Two first starts racing the same root both reach the advisory lock: the creation step is
+    /// idempotent, so the loser contends instead of exiting on `AlreadyExists`.
+    #[test]
+    fn a_competing_root_creation_reaches_the_lock() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("mind");
+
+        // The winner creates the root; the loser then finds it and must contend, not fail on the
+        // existence of the directory.
+        create_root(&root).expect("the winner creates the root");
+        create_root(&root).expect("the loser finds a directory and proceeds to the lock");
+
+        let first = acquire(&root).expect("the winner takes the lock");
+        let error = acquire(&root).expect_err("the loser contends");
+        assert_held(&error, &root);
+        drop(first);
     }
 
     /// An unusable root parent is a config fault naming the path, not a lock failure.
