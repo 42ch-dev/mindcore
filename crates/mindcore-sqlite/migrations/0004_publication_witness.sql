@@ -5,12 +5,15 @@
 -- sqlx refuses a changed applied migration with `VersionMismatch`, which would stop the tenant from
 -- opening at all. `store.rs` states the same rule, so a schema change appends here.
 --
--- The findings table is rebuilt rather than altered (SQLite cannot widen a primary key in place), and
--- the rebuild does not carry rows over. That is safe by construction rather than by luck: the only
--- writer of this table is the settlement path, which ships in this same migration set, so a database
--- that has the table but not the writer cannot hold a row. A database that somehow did would lose
--- rows here, and that is the accepted cost of getting the principal into the key before the first
--- release; there is no principal to backfill from.
+-- The findings table is rebuilt rather than altered, because SQLite cannot widen a primary key in
+-- place. Its rows are not dropped: an applied database may hold rows from an older runtime, and this
+-- migration cannot invent the principal they would need. The old table is renamed aside instead, so
+-- nothing is lost and the new one starts empty.
+--
+--   knowledge_write_findings                  the current shape, empty after this migration
+--   knowledge_write_findings_pre_principal    rows written before the principal joined the key
+--
+-- A later migration may decide how those rows are attributed; doing so here would be a guess.
 
 -- ── Publication witness ──
 -- Append-only: step 4b inserts one row per (target, candidate) and nothing deletes it. A retry of one
@@ -34,9 +37,9 @@ CREATE INDEX idx_knowledge_staged_commits_target
 
 -- ── Post-publication dependency findings ──
 -- The principal joins the primary key because two principals may use one request id independently.
--- SQLite cannot widen a primary key in place, so the table is rebuilt; it holds no rows to carry
--- over, because 0003 created it in this same unshipped stack and only the settlement path writes it.
-DROP TABLE knowledge_write_findings;
+ALTER TABLE knowledge_write_findings RENAME TO knowledge_write_findings_pre_principal;
+-- The index keeps its name across the rename, and the archive table does not need it.
+DROP INDEX idx_knowledge_write_findings_document;
 
 CREATE TABLE knowledge_write_findings (
     principal_id        TEXT NOT NULL CHECK (length(principal_id) > 0),
