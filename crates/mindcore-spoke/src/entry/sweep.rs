@@ -1919,6 +1919,99 @@ mod tests {
         );
     }
 
+    /// The skip case the settle-from-proof fixture sits beside: a decision landing after the
+    /// pass's batch read with one target still unpublished. `spec.a`'s head is provably this
+    /// request's, but the whole witness stays `None` while `beta` has no head, so the decider
+    /// answers `in_flight` and the release answers `needs-decision`: the row is skipped, the
+    /// attempt stays live, and nothing Git-side moves. Settling here would write a receipt the
+    /// evidence does not hold; revoking would kill a write that can still finish.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_late_decision_with_an_unpublished_target_is_skipped() {
+        let world = world(&["acme"]).await;
+        let tenant = &world.tenants["acme"];
+        let entries = ["alpha", "beta"];
+        admit(&tenant.db, PRINCIPAL, "req-late2", &entries, EXPIRED).await;
+        let attempt = begin_attempt(
+            &tenant.db,
+            &tenant.store,
+            PRINCIPAL,
+            "req-late2",
+            &entries,
+            EXPIRED,
+        )
+        .await;
+        let alpha = stage(&tenant.store, &attempt, PRINCIPAL, "req-late2", "alpha").await;
+        let beta = stage(&tenant.store, &attempt, PRINCIPAL, "req-late2", "beta").await;
+        let operation = operation(PRINCIPAL, "req-late2");
+
+        // Park the pass after its batch read; decide with beta's head locked, so the decision
+        // publishes alpha and leaves beta unpublished; then let the pass continue.
+        let guard = lock_head(tenant, "beta");
+        let key = format!("sweep:{PRINCIPAL}:req-late2");
+        gate::arm(&key);
+        let pass = sweeper(&world, 64);
+        let running = tokio::task::spawn_blocking(move || match pass.run_once() {
+            Ok(report) => report,
+            Err(reject) => panic!("the sweep: {reject:?}"),
+        });
+        if let Err(error) = gate::wait_until_parked(&key, Duration::from_secs(10)) {
+            gate::release(&key);
+            panic!("{error}");
+        }
+        let decided = tenant
+            .store
+            .publish_batch_typed(&operation, &attempt, &[alpha, beta], None, false)
+            .await;
+        // The lock comes off **before** the pass resumes, so the beta lock cannot be what blocks
+        // the release: what blocks it is the release's own guard, an unexplained head behind a
+        // live reservation.
+        std::fs::remove_file(&guard).expect("release the head lock");
+        gate::release(&key);
+        decided.expect("the late decision");
+
+        let report = running.await.expect("the sweep task");
+        assert_eq!(
+            report.skipped,
+            vec!["req-late2".to_string()],
+            "an unpublished target is never settled and never released: {report:?}"
+        );
+        assert!(
+            report.settled.is_empty() && report.released.is_empty() && report.failures == 0,
+            "{report:?}"
+        );
+        let row = read_row(&tenant.db, PRINCIPAL, "req-late2").await;
+        assert_eq!(row.state, IntentState::Staging);
+        assert_eq!(
+            row.receipt, None,
+            "no receipt is written without full proof"
+        );
+        assert_eq!(
+            tenant.store.attempt_state(&attempt.0).expect("marker"),
+            Some(AttemptState::Live),
+            "the skip never revokes an attempt that can still publish"
+        );
+        let document = mindcore_spi::knowledge::DocumentRef {
+            collection: COLLECTION.to_string(),
+            entry_id: "beta".to_string(),
+        };
+        assert!(
+            tenant.store.head(&document).await.expect("head").is_none(),
+            "the unpublished target was never touched"
+        );
+
+        // The next pass settles the batch and the row from the record.
+        let report = sweep(&sweeper(&world, 64)).await;
+        assert_eq!(
+            report.settled,
+            vec![operation.key()],
+            "the batch settles once its target can publish: {report:?}"
+        );
+        let settled_row = read_row(&tenant.db, PRINCIPAL, "req-late2").await;
+        assert_eq!(settled_row.state, IntentState::Settled);
+        assert_eq!(settled_row.receipt, Some(ReceiptState::Committed));
+        assert_eq!(sweep(&sweeper(&world, 64)).await, SweepReport::default());
+    }
+
     /// The settled report is scoped to the tenant whose pass did the settling: the same principal
     /// and request id can be mid-write in two tenants, and deduplicating against the whole report
     /// let one tenant's entry swallow the other's.
@@ -2008,15 +2101,15 @@ mod tests {
             gate::release(&key);
             panic!("{error}");
         }
-        let answered = expect_ok(
-            receipt(&tenant.db.pool, &tenant.store, PRINCIPAL, "req-race").await,
-            "the concurrent read",
-        );
+        // Capture the read's result before releasing the pass: an assertion fired while the
+        // blocked thread still waits would hang the suite instead of failing.
+        let answered = receipt(&tenant.db.pool, &tenant.store, PRINCIPAL, "req-race").await;
+        gate::release(&key);
+        let answered = expect_ok(answered, "the concurrent read");
         assert!(
             matches!(answered, Receipt::Committed(_)),
             "the read proves the publication and writes the receipt: {answered:?}"
         );
-        gate::release(&key);
 
         let report = running.await.expect("the sweep task");
         assert!(
