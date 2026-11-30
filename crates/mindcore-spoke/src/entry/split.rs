@@ -29,7 +29,7 @@ use async_trait::async_trait;
 use chrono::{Duration, SecondsFormat, Utc};
 use serde_json::{Map, Value};
 
-use mindcore_sqlite::entry::{read_claim, ClaimState, DOCUMENT_REF_MISMATCH, REQUEST_ID_REQUIRED};
+use mindcore_sqlite::entry::{DOCUMENT_REF_MISMATCH, REQUEST_ID_REQUIRED};
 use mindcore_sqlite::minds::registered_collection;
 use mindcore_sqlite::{
     TenantAuthorities, TenantDb, CALLER_NAMESPACE, SESSION_MEMBER, TENANT_MEMBER,
@@ -39,8 +39,6 @@ use spoke_operations::{
 };
 use spoke_schemas::knowledge_entry::ExtensionKey as EntryKey;
 use spoke_schemas::{ExtensionKey, KnowledgeEntry, Scope};
-
-use mindcore_spi::knowledge::{DocumentRef, DocumentStore, KnowledgeError};
 
 use super::activation;
 use super::gate::{self, GateRequest};
@@ -198,6 +196,7 @@ impl SplitKnowledgePort {
             target.entry_id.as_str(),
             &entry,
             dependencies,
+            expected_base,
         ) {
             SpokeResult::Ok(digest) => digest,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -229,144 +228,22 @@ impl SplitKnowledgePort {
         };
         SpokeResult::Ok(answer(entry, &request_id, &digest, receipt))
     }
-    /// The claim-routed by-id read (§4), repeated at this boundary so the pre-read a serving face
-    /// performs before its own write gate decides by the same route.
-    async fn routed_get(&self, scope: &Scope, entry_id: &str) -> SpokeResult<KnowledgeEntry> {
-        if !entry_id.starts_with(DOCUMENT_PREFIX) {
-            return self
-                .legacy
-                .get_scoped_knowledge_entry(scope, entry_id)
-                .await;
-        }
-        let admitted = match self.admitted(scope).await {
-            SpokeResult::Ok(admitted) => admitted,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-        };
-        let registered =
-            match registered_collection(&admitted.authority.pool, &scope.scope_id).await {
-                SpokeResult::Ok(Some(collection)) => collection,
-                SpokeResult::Ok(None) => return not_authorized(),
-                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-            };
-        let claim = match read_claim(&admitted.authority.pool, &registered, entry_id).await {
-            SpokeResult::Ok(claim) => claim,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-        };
-        match claim.as_ref().map(|claim| claim.state) {
-            Some(ClaimState::Published) | Some(ClaimState::Reserved) => {}
-            _ => {
-                return self
-                    .legacy
-                    .get_scoped_knowledge_entry(scope, entry_id)
-                    .await
-            }
-        }
-        let store = match self.repos.for_tenant(&admitted.tenant).await {
-            SpokeResult::Ok(store) => store,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-        };
-        let document = DocumentRef {
-            collection: registered,
-            entry_id: entry_id.to_string(),
-        };
-        let head = match store.head(&document).await {
-            Ok(head) => head,
-            Err(error) => return store_unavailable(error),
-        };
-        let Some(head) = head else {
-            // §4: a reservation with no head routes no read to the file store and answers absent.
-            return not_found(entry_id);
-        };
-        // Head first, claim second: a head under a `reserved` claim is a publication its claim
-        // update never recorded, and the repair is best effort — the read is not failed for it.
-        if claim
-            .as_ref()
-            .is_some_and(|claim| claim.state == ClaimState::Reserved)
-        {
-            if let (Some(principal), Some(request)) = (
-                claim
-                    .as_ref()
-                    .and_then(|claim| claim.principal_id.as_deref()),
-                claim.as_ref().and_then(|claim| claim.request_id.as_deref()),
-            ) {
-                let claim_target = mindcore_sqlite::entry::ClaimTarget {
-                    collection: document.collection.as_str(),
-                    entry_id,
-                };
-                let _ = mindcore_sqlite::entry::publish_claim(
-                    &admitted.authority.pool,
-                    principal,
-                    request,
-                    &claim_target,
-                )
-                .await;
-            }
-        }
-        if head.deleted {
-            // A tombstone names nothing to serve; it answers absent like a missing id (§4).
-            return not_found(entry_id);
-        }
-        let version = mindcore_spi::knowledge::DocumentVersion {
-            document: document.clone(),
-            version: head.version,
-        };
-        let bytes = match store.blob(&version).await {
-            Ok(bytes) => bytes,
-            Err(error) => return store_unavailable(error),
-        };
-        let compilation = mindcore_knowledge::compiler::compile(&bytes);
-        let card = compilation.metadata;
-        let name = card
-            .as_ref()
-            .map(|card| card.canonical_path.clone())
-            .unwrap_or_else(|| entry_id.to_string());
-        let served = KnowledgeEntry {
-            adoption_anchor: None,
-            body: spoke_schemas::knowledge_entry::KnowledgeEntryBody {
-                summary: card.as_ref().map(|card| card.summary.clone()),
-                tags: card
-                    .as_ref()
-                    .map(|card| card.tags.clone())
-                    .unwrap_or_default(),
-                ..Default::default()
-            },
-            canonical_name:
-                match spoke_schemas::knowledge_entry::KnowledgeEntryCanonicalName::try_from(name) {
-                    Ok(name) => name,
-                    Err(_) => {
-                        return store_unavailable(KnowledgeError::InvalidDocument(
-                            "the compiled name is not a wire name".to_string(),
-                        ))
-                    }
-                },
-            created_at: None,
-            disclosure: None,
-            entry_id: entry_id.to_string(),
-            entry_type: DOCUMENT_TYPE.to_string(),
-            extensions: Default::default(),
-            modules: Default::default(),
-            owner: None,
-            revision: Some(head.version),
-            schema_version: std::num::NonZeroU64::new(1).expect("non-zero wire baseline"),
-            source_anchor: None,
-            status: "confirmed".to_string(),
-            updated_at: None,
-        };
-        SpokeResult::Ok(served)
-    }
 }
 
 #[async_trait]
 impl ScopedKnowledgePort for SplitKnowledgePort {
-    /// A read is claim-routed like its put: the pre-read a serving face performs before its own
-    /// write gate must decide by the same route (§4), or a document update, delete and replay
-    /// never pass it.
+    /// A read is not the split's decision: §4 assigns it to the authorized face that wraps this
+    /// port, and repeating the claim rule here would open and recover a repository and repair a
+    /// claim on a snapshot the face may judge differently. The split routes writes; it passes
+    /// reads through.
     async fn get_scoped_knowledge_entry(
         &self,
         scope: &Scope,
         entry_id: &str,
     ) -> SpokeResult<KnowledgeEntry> {
-        self.routed_get(scope, entry_id).await
+        self.legacy
+            .get_scoped_knowledge_entry(scope, entry_id)
+            .await
     }
 
     async fn put_scoped_knowledge_entry(
@@ -488,23 +365,24 @@ fn document_bytes(namespace: &Map<String, Value>) -> SpokeResult<Vec<u8>> {
 /// The typed port drops the original request envelope, so the identity is rebuilt from what the
 /// write names: the Mind (`scope_id` — two Minds in one tenant are two subjects), the resolved
 /// target (`document_ref` must never alias another address), the submitted entry — content
-/// included — and the declared dependencies. The caller's fence (`expected_base_revision`) is
-/// deliberately absent: the serving face's CAS refuses a replayed put that names an occupied id or
-/// a stale base, so the only replay that reaches this port re-reads the served document and
-/// resubmits at the served base — the same logical write, and it must hash as one. The minted
-/// session and the caller binding are excluded for the same reason: they change on reconnect.
+/// included — the declared dependencies, and the caller's own fence (`expected_base_revision`):
+/// the same request id aimed at the same document over a different baseline is a changed
+/// operation, and must conflict rather than answer the earlier receipt. The minted session and the
+/// caller binding are excluded: they change on reconnect and name no part of the write.
 pub fn request_digest(
     scope_id: &str,
     collection: &str,
     entry_id: &str,
     entry: &KnowledgeEntry,
     dependencies: Option<&Value>,
+    expected_base: Option<u64>,
 ) -> SpokeResult<String> {
     let submission = serde_json::json!({
         "scope_id": scope_id,
         "target": { "collection": collection, "entry_id": entry_id },
         "entry": entry,
         "dependencies": dependencies,
+        "expected_base_revision": expected_base,
     });
     match crate::policy::digest(&submission) {
         Ok(digest) => SpokeResult::Ok(digest),
@@ -551,23 +429,6 @@ fn answer(
     namespace.insert(RECEIPT_MEMBER.to_string(), Value::Object(member));
     entry.extensions.insert(host_key(), namespace);
     entry
-}
-
-fn not_found<T>(entry_id: &str) -> SpokeResult<T> {
-    spoke_reject(
-        SpokeRejectCode::KnowledgeEntryNotFound,
-        format!("no knowledge entry {entry_id} in the admitted scope"),
-        None,
-    )
-}
-
-fn store_unavailable<T>(error: KnowledgeError) -> SpokeResult<T> {
-    let _ = error;
-    spoke_reject(
-        SpokeRejectCode::InternalError,
-        "knowledge storage is unavailable",
-        None,
-    )
 }
 
 fn not_authorized<T>() -> SpokeResult<T> {
