@@ -218,14 +218,14 @@ export function readManifest(bucketDir, noFollow = constants.O_NOFOLLOW ?? 0) {
   let text;
   try {
     // D22: the manifest is a bucket-owned regular file. Linking would certify whatever the link
-    // points at, so the refusal cannot rest on O_NOFOLLOW existing: lstat names the link, and
-    // fstat confirms the descriptor being read is the same regular file lstat saw.
-    const before = lstatSync(file);
-    if (before.isSymbolicLink()) throw new ManifestError(`${file}: is a symbolic link, not a bucket file`);
+    // points at, so the descriptor is opened first and read from; the path is inspected only
+    // afterwards, so nothing here decides what an open will read. lstat names the link, fstat
+    // confirms the descriptor being read is that same regular file.
     fd = openSync(file, constants.O_RDONLY | noFollow);
     const opened = fstatSync(fd);
     if (!opened.isFile()) throw new ManifestError(`${file}: is not a regular file`);
-    if (opened.dev !== before.dev || opened.ino !== before.ino) {
+    const at = lstatSync(file);
+    if (at.isSymbolicLink() || opened.dev !== at.dev || opened.ino !== at.ino) {
       throw new ManifestError(`${file}: is a symbolic link, not a bucket file`);
     }
     text = readFileSync(fd, "utf8");
