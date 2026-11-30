@@ -1102,3 +1102,76 @@ async fn a_leaf_whose_commondir_redirects_to_another_tenant_refuses_instead_of_s
         "the claim the redirect hides is untouched"
     );
 }
+
+/// An `objects/info/alternates` file lets a local ref name a commit that is only present in a
+/// foreign object store: no hash collision, no refs change. acme's leaf keeps its own refs but its
+/// objects live in globex's store; the read must refuse as storage rather than return the foreign
+/// content.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_alternates_link_to_another_tenants_objects_refuses_instead_of_serving() {
+    let harness = Harness::open().await;
+    harness.reserve(WRITER, REQUEST).await;
+    harness.publish_head().await;
+    expect_ok(
+        publish_claim(
+            &harness.pool,
+            WRITER,
+            REQUEST,
+            &ClaimTarget {
+                collection: &harness.collection(),
+                entry_id: ENTRY,
+            },
+        )
+        .await,
+        "publish the claim, so the id routes to the file store",
+    );
+    // Move the published objects into globex's object store, so acme's head commit is only
+    // reachable through the alternates link this case plants.
+    let objects = harness.repository().join("objects");
+    let _globex = expect_ok(harness.repos.for_tenant("globex").await, "globex's store");
+    let globex_objects = harness
+        .dir
+        .path()
+        .join("authority/tenants/globex/knowledge.git/objects");
+    copy_dir(&objects, &globex_objects).expect("copy the objects across");
+    std::fs::remove_dir_all(&objects).expect("remove acme's own objects");
+    std::fs::create_dir_all(objects.join("info")).expect("recreate the objects dir");
+    std::fs::write(
+        objects.join("info/alternates"),
+        format!("{}\n", globex_objects.display()),
+    )
+    .expect("write the alternates link");
+
+    let refused = expect_refused(harness.read().await, "the read through an alternates link");
+    assert_eq!(
+        refused.code,
+        SpokeRejectCode::InternalError,
+        "an alternate object store is storage, never this tenant's answer"
+    );
+    assert_eq!(
+        harness.claim().await.map(|claim| claim.state),
+        Some(ClaimState::Published),
+        "the claim the alternates link hides is untouched"
+    );
+}
+
+/// Copy a directory tree recursively, for fixtures that move storage between tenants.
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir(&entry.path(), &target)?;
+        } else {
+            // Both stores write the same deterministic sentinel objects, and gix
+            // writes them read-only: an existing read-only target is removed, not
+            // overwritten.
+            if target.exists() {
+                std::fs::remove_file(&target)?;
+            }
+            std::fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}

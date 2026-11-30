@@ -881,6 +881,29 @@ impl ReadOnlyStore {
                 common.display()
             )));
         }
+        // The object database must be this leaf's own. gix resolves the object
+        // directory from the opened repository, and an `objects/info/alternates`
+        // file — whatever it names, relative or absolute — would let a local ref
+        // name a commit that is only present in a foreign store: a read that must
+        // refuse would instead return foreign content. gix reads the file without
+        // being asked, so its presence is refused rather than examined.
+        let objects = repo.objects_dir().to_path_buf();
+        let alternates = objects.join("info").join("alternates");
+        match std::fs::metadata(&alternates) {
+            Ok(_) => {
+                return Err(KnowledgeError::ProviderFailed(format!(
+                    "{} links an alternate object store, which this store never reads",
+                    path.display()
+                )))
+            }
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(KnowledgeError::ProviderFailed(format!(
+                    "{} has an alternates file that cannot be examined: {error}",
+                    path.display()
+                )))
+            }
+            Err(_) => {}
+        }
         Ok(Self {
             repo,
             path,
