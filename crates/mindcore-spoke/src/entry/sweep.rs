@@ -277,6 +277,18 @@ pub async fn release(
     // Checking first keeps that state observable and leaves the attempt live, so the write that
     // produced the head can still finish.
     if let SpokeResult::Reject(reject) = repair_published(pool, store, observed).await {
+        // R2 still runs: the staging set is garbage whether or not the claim can be repaired, and
+        // leaving it behind would hand every later pass the same refs to collect. Only the revoke
+        // and I3 are skipped, because the attempt may still be the one that is about to publish.
+        if let Some(attempt) = &observed.attempt {
+            let credential = AttemptCredential(attempt.clone());
+            if let Err(error) = store.discard_staging(&credential) {
+                return SpokeResult::Reject(internal(format!(
+                    "the staging set of {} could not be collected: {error}",
+                    observed.request_id
+                )));
+            }
+        }
         return SpokeResult::Reject(reject);
     }
     if let Some(attempt) = &observed.attempt {
