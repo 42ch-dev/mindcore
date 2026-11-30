@@ -37,11 +37,12 @@ pub async fn activate(pool: &SqlitePool) -> SpokeResult<u64> {
     entry::activate(pool).await
 }
 
-/// Refuse a document write unless this tenant's activation marker exists (`tenant-authority.md`
-/// §3.3).
+/// Refuse a document write unless this tenant's activation marker holds the active value
+/// (`tenant-authority.md` §3.3).
 ///
-/// The marker's presence is the activation fact; its value is not interpreted, so the gate and the
-/// activation transaction agree on any row a hand or a future version writes.
+/// The gate and the activation transaction agree on the same rule: only [`entry::ACTIVATION_ACTIVE`]
+/// is activation, and a row carrying anything else is one the seed never wrote — so `activate`
+/// repairs it by seeding and overwriting rather than treating it as done.
 pub async fn require_activated(pool: &SqlitePool) -> SpokeResult<()> {
     match entry::is_activated(pool).await {
         SpokeResult::Ok(true) => SpokeResult::Ok(()),
@@ -249,18 +250,25 @@ mod tests {
             Some(ACTIVATION_REQUIRED),
             "a marker with another value is not an activated tenant"
         );
+        // Activation repairs exactly that state: it seeds and overwrites the foreign value, so the
+        // gate and the transaction end up agreeing instead of locking the tenant out.
         assert_eq!(
             expect_ok(activate(pool).await, "activate"),
-            0,
-            "a present marker ends the activation transaction"
+            1,
+            "a foreign marker is replaced, not treated as done"
         );
-        assert!(
+        assert_eq!(
             expect_ok(
                 read_claim(pool, COLLECTION, "spec.a").await,
-                "read the unseeded claim"
+                "read the seeded claim"
             )
-            .is_none(),
-            "the transaction wrote no seed"
+            .map(|claim| claim.state),
+            Some(ClaimState::LegacyOccupied),
+            "the seed ran"
+        );
+        expect_ok(
+            require_activated(pool).await,
+            "the repaired tenant now admits writes",
         );
     }
 }

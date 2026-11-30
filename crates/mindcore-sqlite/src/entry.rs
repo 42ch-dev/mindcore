@@ -1260,11 +1260,11 @@ pub async fn read_findings(
     )
 }
 
-/// Whether this authority has run its activation transaction.
+/// Whether this authority's activation transaction ran to completion.
 ///
-/// The marker's presence is the activation fact (`write-entry-orchestration.md` §6.3): the
-/// transaction answers a present row before writing, so its value is never interpreted and a
-/// hand-written value cannot leave a tenant refusing every document write that no re-run clears.
+/// The active value is the fact (`write-entry-orchestration.md` §6.3), and [`activate`] reads the
+/// same one: a row carrying anything else is a marker the seed never wrote, so it neither admits a
+/// document write here nor ends the transaction there — the re-run seeds and overwrites it.
 pub async fn is_activated(pool: &SqlitePool) -> SpokeResult<bool> {
     let marker: Result<Option<String>, sqlx::Error> =
         sqlx::query_scalar("SELECT value FROM memory_provider_meta WHERE key = ?")
@@ -1295,13 +1295,17 @@ pub async fn activate(pool: &SqlitePool) -> SpokeResult<u64> {
             .fetch_optional(&mut *tx)
             .await;
     match marker {
-        Ok(Some(_)) => {
+        // Only the active value ends the transaction. A row carrying anything else is a marker the
+        // seed never wrote (hand-written, or left by another version); treating it as done would
+        // leave `legacy_occupied` unseeded while the gate — which reads the value — refuses every
+        // document write, so the tenant could never leave that state.
+        Ok(Some(value)) if value == ACTIVATION_ACTIVE => {
             if let Err(error) = tx.rollback().await {
                 return storage("the activation transaction could not be ended", &error);
             }
             return SpokeResult::Ok(0);
         }
-        Ok(None) => {}
+        Ok(_) => {}
         Err(error) => return storage("the activation marker could not be read", &error),
     }
     let now = now_stamp();
@@ -1320,13 +1324,15 @@ pub async fn activate(pool: &SqlitePool) -> SpokeResult<u64> {
         Ok(result) => result.rows_affected(),
         Err(error) => return storage("the legacy claims could not be seeded", &error),
     };
-    let marked =
-        sqlx::query("INSERT INTO memory_provider_meta (key, value, updated_at) VALUES (?, ?, ?)")
-            .bind(ACTIVATION_KEY)
-            .bind(ACTIVATION_ACTIVE)
-            .bind(&now)
-            .execute(&mut *tx)
-            .await;
+    let marked = sqlx::query(
+        "INSERT INTO memory_provider_meta (key, value, updated_at) VALUES (?, ?, ?) \
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+    )
+    .bind(ACTIVATION_KEY)
+    .bind(ACTIVATION_ACTIVE)
+    .bind(&now)
+    .execute(&mut *tx)
+    .await;
     if let Err(error) = marked {
         return storage("the activation marker could not be written", &error);
     }
