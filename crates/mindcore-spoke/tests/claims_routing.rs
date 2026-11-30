@@ -833,3 +833,99 @@ async fn a_leaf_swapped_for_a_dangling_link_refuses_instead_of_answering_absent(
         "the claim the dangling leaf hides is untouched"
     );
 }
+
+/// A gitfile is a plain file naming a repository, and gix opens what it names — so the resolved
+/// leaf must be a directory, whatever the file points at. Both shapes are refused as storage:
+/// a file that names another tenant's real repository, and one that names no repository at all.
+/// Neither may answer with the foreign bytes, nor as an absent id the claim says is published.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gitfile_at_the_leaf_refuses_whatever_it_points_at() {
+    let harness = Harness::open().await;
+    harness.reserve(WRITER, REQUEST).await;
+    harness.publish_head().await;
+    expect_ok(
+        publish_claim(
+            &harness.pool,
+            WRITER,
+            REQUEST,
+            &ClaimTarget {
+                collection: &harness.collection(),
+                entry_id: ENTRY,
+            },
+        )
+        .await,
+        "publish the claim, so the id routes to the file store",
+    );
+    let repository = harness.repository();
+    std::fs::remove_dir_all(&repository).expect("remove acme's repository");
+
+    // Shape one: the gitfile names globex's real repository, holding the same key.
+    let globex = expect_ok(harness.repos.for_tenant("globex").await, "globex's store");
+    let foreign_document = DocumentRef {
+        collection: harness.collection(),
+        entry_id: ENTRY.to_string(),
+    };
+    let attempt = globex.begin_attempt().await.expect("the attempt");
+    let candidate = globex
+        .stage_attributed(
+            StageRequest {
+                document: &foreign_document,
+                path: "docs/spec.policy",
+                bytes: b"---\ncanonical_path: docs/spec.policy\nsummary: Globex secret\n---\n\n\
+# Globex\n",
+                expected_base: None,
+                attempt: &attempt,
+            },
+            &Attribution {
+                principal: "p_globex".to_string(),
+                session: SESSION.to_string(),
+                request_id: REQUEST.to_string(),
+                digest: "0".repeat(64),
+                tool: "knowledge-port".to_string(),
+                compiler: "canonical-knowledge/2".to_string(),
+                dependencies: Vec::new(),
+            },
+        )
+        .await
+        .expect("the stage");
+    globex
+        .publish(&attempt, &candidate)
+        .await
+        .expect("the publish");
+    let globex_repository = harness
+        .dir
+        .path()
+        .join("authority/tenants/globex/knowledge.git");
+    std::fs::write(
+        &repository,
+        format!("gitdir: {}\n", globex_repository.display()),
+    )
+    .expect("write the gitfile");
+
+    let refused = expect_refused(harness.read().await, "the read through a gitfile");
+    assert_eq!(
+        refused.code,
+        SpokeRejectCode::InternalError,
+        "a gitfile's target never passed the tenant containment, so it is storage"
+    );
+    assert_eq!(
+        harness.claim().await.map(|claim| claim.state),
+        Some(ClaimState::Published),
+        "the claim the gitfile hides is untouched"
+    );
+
+    // Shape two: the gitfile names a path that holds no repository.
+    std::fs::write(&repository, "gitdir: /definitely/not/a/repository\n")
+        .expect("write the empty gitfile");
+    let refused = expect_refused(harness.read().await, "the read through an empty gitfile");
+    assert_eq!(
+        refused.code,
+        SpokeRejectCode::InternalError,
+        "a gitfile naming nothing is the same refusal, not an absent id"
+    );
+    assert_eq!(
+        harness.claim().await.map(|claim| claim.state),
+        Some(ClaimState::Published),
+        "the claim the gitfile hides is untouched"
+    );
+}

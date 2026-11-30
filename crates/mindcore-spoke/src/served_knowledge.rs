@@ -291,6 +291,13 @@ impl MindKnowledgePort {
         if !resolved.starts_with(&admitted.authority.directory) {
             return storage_unavailable();
         }
+        // A gitfile is a plain file that points at a repository, and gix opens what it names: the
+        // resolved leaf must therefore be a directory, or whatever it points at — another tenant's
+        // store, or nothing at all — would be opened without ever having passed the containment
+        // check. A file at the leaf is storage, never absence and never a foreign answer.
+        if !resolved.is_dir() {
+            return storage_unavailable();
+        }
         let view = match ReadOnlyStore::open_read_only(&resolved) {
             Ok(view) => view,
             Err(_) => return storage_unavailable(),
