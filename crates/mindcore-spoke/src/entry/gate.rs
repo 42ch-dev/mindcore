@@ -6,9 +6,9 @@
 //!
 //! Steps, each with the durable effect §2.1 assigns it:
 //!
-//! 1. admit and resolve — the request id, the attribution grammar, the activation marker, the
-//!    dependency declaration, and each target's claim: a `legacy_occupied` claim and another
-//!    request's `reserved` claim both refuse here.
+//! 1. admit and resolve — the label, the request id, the attribution grammar, the activation
+//!    marker, the dependency declaration, and each target's claim: a `legacy_occupied` claim and
+//!    another request's `reserved` claim both refuse here.
 //!
 //! 1b. I1 — the intent row and one `reserved` claim per target, by [`intent::admit`].
 //!
@@ -61,6 +61,7 @@ use mindcore_sqlite::entry::{
 use spoke_operations::{spoke_reject, SpokeReject, SpokeRejectCode, SpokeResult};
 
 use super::receipt::{Outcome, Receipt};
+use super::split::{DOCUMENT_LABEL_INVALID, DOCUMENT_PREFIX, DOCUMENT_TYPE};
 use super::{activation, deps, intent, receipt, sweep};
 
 macro_rules! ok {
@@ -83,6 +84,10 @@ pub const DOCUMENT_DELETED: &str = "DOCUMENT_DELETED";
 
 /// `details.reason` of a write whose host-attested tuple is outside §3.2's grammar.
 pub const ATTRIBUTION_UNENCODABLE: &str = "ATTRIBUTION_UNENCODABLE";
+
+/// `details.reason` of a put that published nothing and holds no receipt: `unknown` is a
+/// receipt-lookup state, never a successful write, so the answer is a retryable refusal.
+pub const WRITE_UNSETTLED: &str = "WRITE_UNSETTLED";
 
 /// A one-shot failure injected at this gate's I2 write, so the test that drives it proves the
 /// recovery and not the fault.
@@ -158,12 +163,30 @@ struct Resolved {
 }
 
 /// Run the seven steps for one write and answer its receipt.
+///
+/// `unknown` never leaves this function: it is the decider's "no durable record proves this request
+/// published" state, which is a receipt lookup, not a put result. Any path that would answer it —
+/// the lost I1′ install race, a retry whose row moved under it, a replayed batch that is not this
+/// request's — published nothing through this call, so the answer is a named retryable refusal
+/// instead of an `Ok` a caller could mistake for a write that moved a head.
 pub async fn write(
     pool: &SqlitePool,
     store: &GitDocumentStore,
     request: &GateRequest<'_>,
 ) -> SpokeResult<Receipt> {
+    match steps(pool, store, request).await {
+        SpokeResult::Ok(Receipt::Unknown) => unsettled(),
+        other => other,
+    }
+}
+
+async fn steps(
+    pool: &SqlitePool,
+    store: &GitDocumentStore,
+    request: &GateRequest<'_>,
+) -> SpokeResult<Receipt> {
     // Step 1: the members this gate owns, in the order §2.3's rows name them.
+    ok!(label_grammar(request));
     ok!(request_id_domain(request.request_id));
     ok!(attribution_grammar(request));
     ok!(activation::require_activated(pool).await);
@@ -337,10 +360,22 @@ pub async fn write(
             return SpokeResult::Reject(reject);
         }
     };
+    // A lost install race is the one interleaving no deterministic fixture can drive — the winner
+    // needs the tenant's single connection, which a parked loser holds — so a test arms it here.
+    #[cfg(test)]
+    let installed = if faults::fires(&format!(
+        "gate-lost-install:{}/{}",
+        request.principal_id, request.request_id
+    )) {
+        None
+    } else {
+        installed
+    };
     let Some(sequence) = installed else {
         let _ = store.discard(&attempt).await;
         // The row moved under this call: a concurrent retry, a release or a settlement owns it,
-        // so its receipt is the answer.
+        // so its receipt is the answer. `unknown` says no durable record proves this request
+        // published — the put boundary refuses it rather than echo the submitted entry.
         return settle_receipt(pool, store, request).await;
     };
     observed = advanced(observed, &attempt, sequence);
@@ -979,6 +1014,48 @@ fn operation_id_of(
             "the write operation id could not be formed: {error}"
         )),
     }
+}
+
+/// §3.2's label rule, checked here rather than only in the wire split.
+///
+/// The gate is the typed-port entry (authority §3.4), so it owns the rule its own callers rely on:
+/// a target that does not start with the reserved prefix is a half-labelled write, and refusing it
+/// here is what keeps the rule true for the next caller instead of only for the split above it.
+fn label_grammar(request: &GateRequest<'_>) -> SpokeResult<()> {
+    for target in &request.targets {
+        if let Some(reject) = label_refusal(&target.entry_id) {
+            return SpokeResult::Reject(reject);
+        }
+    }
+    SpokeResult::Ok(())
+}
+
+/// §3.2's label rule for one entry id, in the shape both entries answer it with.
+///
+/// One rule, two readers: the wire split answers it before it opens a tenant, and the gate answers
+/// it for every typed-port caller. A separate copy in either place would be a rule that can drift.
+pub(crate) fn label_refusal(entry_id: &str) -> Option<SpokeReject> {
+    if entry_id.starts_with(DOCUMENT_PREFIX) {
+        return None;
+    }
+    Some(refusal(
+        SpokeRejectCode::InvalidInput,
+        format!("a {DOCUMENT_TYPE} entry id must start with {DOCUMENT_PREFIX}"),
+        Some(details(DOCUMENT_LABEL_INVALID)),
+    ))
+}
+
+/// The refusal for a put that published nothing and holds no receipt.
+///
+/// `unknown` is what the decider answers when no durable record proves this request published, so
+/// echoing the submitted entry would report a write that moved no head as a success. Nothing
+/// published through this request, which is exactly what makes the same request id safe to resend.
+pub(crate) fn unsettled<T>() -> SpokeResult<T> {
+    SpokeResult::Reject(refusal(
+        SpokeRejectCode::RevisionConflict,
+        "nothing was published for this request and it holds no receipt; resend it",
+        Some(details(WRITE_UNSETTLED)),
+    ))
 }
 
 /// §2.3's mapping for one step's document-store refusal.
@@ -2856,5 +2933,132 @@ mod tests {
         let reject = expect_reject(gate(&fixture, &request).await, "the self dependency");
         assert_eq!(refusal_reason(&reject), Some(deps::DEPENDENCY_SELF));
         assert!(read_intent(&fixture, "req-self").await.is_none());
+    }
+
+    // §3.2 at the gate: the typed-port entry enforces the label itself, not only the wire split one
+    // caller above it. A half-labelled target refuses before I1, so nothing is reserved.
+    #[tokio::test]
+    async fn a_target_outside_the_reserved_prefix_refuses_at_the_gate() {
+        let fixture = fixture().await;
+        let request = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-label",
+            request_digest: &digest(26),
+            tool: "knowledge-port",
+            targets: vec![target("ke_half", None, &document(PATH_A, "part", "A."))],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        let reject = expect_reject(gate(&fixture, &request).await, "the half-labelled target");
+        assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
+        assert_eq!(refusal_reason(&reject), Some(DOCUMENT_LABEL_INVALID));
+        assert!(
+            read_intent(&fixture, "req-label").await.is_none(),
+            "no intent"
+        );
+        assert!(head(&fixture, "ke_half").await.is_none(), "no head");
+        assert!(attempt_refs(&fixture).is_empty(), "no attempt was minted");
+    }
+
+    // QC1-03: a lost I1′ install race answers a named retryable refusal, never `Ok`.
+    //
+    // Two calls of one request can both reach I1′ on the same generation. The winner installs its
+    // attempt, refuses a moved dependency and releases; the loser's guarded update then matches
+    // nothing, and the decider — no publication, no receipt — answers `unknown`. `unknown` is a
+    // receipt lookup, not a put result: answering it as `Ok` reports a write that moved no head as
+    // a success.
+    //
+    // The winner's interleaving cannot be driven concurrently with the loser: the winner needs the
+    // tenant's single connection, which a parked loser holds for the length of the park. So the
+    // winner's aftermath is built with the same production calls its own refusal leaves behind
+    // (`intent::retry`, then `sweep::release` — the gate's `unwind`), and the loser's install is
+    // the armed fault, which is exactly the state its guarded update would find.
+    #[tokio::test]
+    async fn a_lost_install_race_refuses_instead_of_reporting_a_write() {
+        let fixture = fixture().await;
+        let request = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-lost",
+            request_digest: &digest(34),
+            tool: "knowledge-port",
+            targets: vec![target("spec.a", None, &document(PATH_A, "part", "A."))],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        // I1: the intent and its reservation, exactly as this request's own admission leaves them.
+        let observed = {
+            expect_ok(
+                mindcore_sqlite::entry::insert_intent(
+                    &fixture.db.pool,
+                    &NewIntent {
+                        principal_id: PRINCIPAL,
+                        request_id: "req-lost",
+                        session_id: SESSION,
+                        request_digest: &digest(34),
+                        tool: "knowledge-port",
+                        compiler: compiler::VERSION,
+                        targets: &[AdmittedTarget {
+                            collection: COLLECTION,
+                            entry_id: "spec.a",
+                            operation: TargetOperation::Create,
+                        }],
+                        dependencies: &[],
+                        lease_expires_at: LEASE,
+                    },
+                )
+                .await,
+                "the intent row",
+            );
+            row(&fixture, "req-lost").await
+        };
+
+        // The winner: I1′ installs its attempt, then its generation is released. A release is what
+        // the gate's `unwind` calls after any refusal that follows an install.
+        let winner = fixture
+            .store
+            .begin_attempt()
+            .await
+            .expect("the winner's attempt");
+        let admitted = [AdmittedTarget {
+            collection: COLLECTION,
+            entry_id: "spec.a",
+            operation: TargetOperation::Create,
+        }];
+        let installed = expect_ok(
+            intent::retry(&fixture.db.pool, &observed, &winner.0, LEASE, &admitted).await,
+            "the winner's install",
+        );
+        assert_eq!(installed, Some(observed.attempt_seq + 1));
+        let winning = row(&fixture, "req-lost").await;
+        let release = expect_ok(
+            sweep::release(&fixture.db.pool, &fixture.store, &winning).await,
+            "the winner's release",
+        );
+        assert!(
+            matches!(release, sweep::Release::Released),
+            "the winner left its generation released: {release:?}"
+        );
+        assert_eq!(row(&fixture, "req-lost").await.state, IntentState::Released);
+
+        // The loser reaches I1′ after all of that, and its guarded update matches nothing.
+        faults::arm(&format!("gate-lost-install:{PRINCIPAL}/req-lost"));
+        let reject = expect_reject(gate(&fixture, &request).await, "the loser");
+        assert_eq!(
+            reject.code,
+            SpokeRejectCode::RevisionConflict,
+            "`unknown` is a receipt lookup, never a successful put: {reject:?}"
+        );
+        assert_eq!(refusal_reason(&reject), Some(WRITE_UNSETTLED));
+        assert!(
+            head(&fixture, "spec.a").await.is_none(),
+            "nothing published"
+        );
+        assert_eq!(
+            row(&fixture, "req-lost").await.receipt,
+            None,
+            "no receipt was written for a write that never happened"
+        );
     }
 }
