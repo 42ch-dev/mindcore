@@ -51,6 +51,8 @@ mod stage;
 /// (QC3-06).
 pub use objects::reads;
 
+#[cfg(test)]
+use objects::ReadTally;
 pub use objects::{read_attribution, Attribution, Dependency};
 pub use refs::{operation_id, OperationId};
 
@@ -809,6 +811,9 @@ impl DocumentStore for GitDocumentStore {
 pub struct ReadOnlyStore {
     repo: gix::ThreadSafeRepository,
     path: PathBuf,
+    /// The object reads this view performed, counted for the view alone.
+    #[cfg(test)]
+    tally: Arc<ReadTally>,
 }
 
 /// One version as an export reads it.
@@ -842,12 +847,26 @@ impl ReadOnlyStore {
                 path.display()
             )));
         }
-        Ok(Self { repo, path })
+        Ok(Self {
+            repo,
+            path,
+            #[cfg(test)]
+            tally: Arc::new(ReadTally::new()),
+        })
     }
 
     /// The repository directory this view reads.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// The object reads this view performed: `(documents, trailers, parents)` since it opened.
+    ///
+    /// Counted for this view alone — a second view, or the writable store, can never add to it —
+    /// so a caller (or a test) can assert what one view read without holding a lock.
+    #[cfg(test)]
+    fn tally(&self) -> (usize, usize, usize) {
+        self.tally.tally()
     }
 
     /// The document's head as one read: its commit, bytes and attribution together.
@@ -865,7 +884,11 @@ impl ReadOnlyStore {
             return Ok(None);
         };
         // One object read answers the trailers, the blob and the attribution: the three are the
-        // same commit's by construction, not by two more reads agreeing in time.
+        // same commit's by construction, not by two more reads agreeing in time. (In a production
+        // build the answer is uncounted; the per-view tally exists for the count test.)
+        #[cfg(test)]
+        let (trailers, bytes, attribution) = objects::read_head(&local, commit, &self.tally)?;
+        #[cfg(not(test))]
         let (trailers, bytes, attribution) = objects::read_head(&local, commit)?;
         Ok(Some(ExportedVersion {
             version: trailers.version,
@@ -2034,7 +2057,11 @@ mod tests {
         store.publish(&attempt, &candidate).await.expect("publish");
 
         let view = ReadOnlyStore::open_read_only(dir.path()).expect("read-only");
-        objects::reads::reset();
+        assert_eq!(
+            view.tally(),
+            (0, 0, 0),
+            "a fresh view has read nothing, so the count is this test's alone"
+        );
         let head = view
             .head(&document)
             .expect("the head read")
@@ -2045,7 +2072,7 @@ mod tests {
         // parent walk. Without the shared loader the same answer costs two trailer reads and a
         // parent walk, because the bytes, the trailers and the attribution would each load the
         // commit again.
-        assert_eq!(objects::reads::tally(), (1, 1, 0));
+        assert_eq!(view.tally(), (1, 1, 0));
     }
 
     fn mind_contract(entry_id: &str) -> mindcore_spi::knowledge::DocumentRef {

@@ -20,6 +20,8 @@ use gix::hash::ObjectId;
 use gix::objs::tree::EntryKind;
 use gix::objs::Tree;
 use mindcore_spi::knowledge::KnowledgeError;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The identity every commit this store writes carries, in both the author and
 /// the committer field.
@@ -444,28 +446,29 @@ pub mod reads {
 /// The document bytes a commit holds: the leaf blob's bytes, or empty for a
 /// tombstone's empty tree.
 pub fn read_document(repo: &gix::Repository, commit: ObjectId) -> Result<Vec<u8>, KnowledgeError> {
+    reads::document();
     let object = commit_object(repo, commit)?;
-    document_bytes(repo, object.tree().map_err(provider_failed)?)
+    document_bytes(repo, object.tree().map_err(provider_failed)?, commit)
 }
 
 /// The document bytes a decoded commit's tree holds: the leaf blob's bytes, or
-/// empty for a tombstone's empty tree. The commit is the caller's: a reader
-/// that also needs the commit's trailers or attribution loads the object once
-/// and hands the decoded tree here, instead of paying a second object read for
-/// bytes a commit id already names.
+/// empty for a tombstone's empty tree. The commit id is passed for the error
+/// messages — a corrupted store names the commit, not a bare "one of the paths
+/// was wrong" — and the read is counted by the caller, so a reader that derives
+/// several answers from one commit counts the object once.
 fn document_bytes<'repo>(
     repo: &'repo gix::Repository,
     mut tree: gix::Tree<'repo>,
+    commit: ObjectId,
 ) -> Result<Vec<u8>, KnowledgeError> {
-    reads::document();
     loop {
         let only_entry = {
             let mut entries = tree.iter();
             let first = entries.next().transpose().map_err(provider_failed)?;
             if entries.next().is_some() {
-                return Err(KnowledgeError::ProviderFailed(
-                    "a document commit holds more than one path".to_owned(),
-                ));
+                return Err(KnowledgeError::ProviderFailed(format!(
+                    "document commit {commit} holds more than one path"
+                )));
             }
             first.map(|entry| (entry.kind(), entry.oid().to_owned()))
         };
@@ -479,9 +482,9 @@ fn document_bytes<'repo>(
             }
             EntryKind::Tree => tree = repo.find_tree(oid).map_err(provider_failed)?,
             _ => {
-                return Err(KnowledgeError::ProviderFailed(
-                    "a document commit holds a non-file entry".to_owned(),
-                ))
+                return Err(KnowledgeError::ProviderFailed(format!(
+                    "document commit {commit} holds a non-file entry"
+                )))
             }
         }
     }
@@ -497,15 +500,60 @@ fn document_bytes<'repo>(
 pub(crate) fn read_head(
     repo: &gix::Repository,
     commit: ObjectId,
+    #[cfg(test)] tally: &ReadTally,
 ) -> Result<(Trailers, Vec<u8>, Option<Attribution>), KnowledgeError> {
     let object = commit_object(repo, commit)?;
     let tree = object.tree().map_err(provider_failed)?;
     let message = object.message_raw().map_err(provider_failed)?;
-    reads::trailers();
+    #[cfg(test)]
+    tally.trailers();
     let trailers = trailers_of(commit, message)?;
     let attribution = attribution_of(commit, message)?;
-    let bytes = document_bytes(repo, tree)?;
+    #[cfg(test)]
+    tally.document();
+    let bytes = document_bytes(repo, tree, commit)?;
     Ok((trailers, bytes, attribution))
+}
+
+/// The object-read tally one read-only view collects.
+///
+/// The same three counters the contract fixture reads globally, scoped to the
+/// view that did the reading: two views cannot pollute each other's answer, so a
+/// caller (or a test) can assert what one view read without holding a lock. The
+/// tally exists for that assertion alone, so a production build carries none of it.
+#[cfg(test)]
+pub struct ReadTally {
+    documents: AtomicUsize,
+    trailers: AtomicUsize,
+    parents: AtomicUsize,
+}
+
+#[cfg(test)]
+impl ReadTally {
+    pub(crate) fn new() -> Self {
+        Self {
+            documents: AtomicUsize::new(0),
+            trailers: AtomicUsize::new(0),
+            parents: AtomicUsize::new(0),
+        }
+    }
+
+    fn document(&self) {
+        self.documents.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn trailers(&self) {
+        self.trailers.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// `(document reads, trailer reads, parent-link reads)` since the view was opened.
+    pub fn tally(&self) -> (usize, usize, usize) {
+        (
+            self.documents.load(Ordering::Relaxed),
+            self.trailers.load(Ordering::Relaxed),
+            self.parents.load(Ordering::Relaxed),
+        )
+    }
 }
 
 /// The version and deleted flag of a document commit, from its trailers.

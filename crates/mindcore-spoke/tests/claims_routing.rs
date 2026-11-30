@@ -789,3 +789,47 @@ async fn a_repository_leaf_swapped_for_another_tenants_store_refuses_instead_of_
         "the boundary refusal leaves acme's claim untouched"
     );
 }
+
+/// P1: a leaf that exists but points nowhere is a tampered configuration, not an absent id.
+///
+/// The claim says `published`, so the id is file-owned; a link whose target does not exist hides
+/// that document behind a configuration fault, and the read must refuse it as storage rather than
+/// answer the not-found that a genuinely absent id would give.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leaf_swapped_for_a_dangling_link_refuses_instead_of_answering_absent() {
+    let harness = Harness::open().await;
+    harness.reserve(WRITER, REQUEST).await;
+    harness.publish_head().await;
+    expect_ok(
+        publish_claim(
+            &harness.pool,
+            WRITER,
+            REQUEST,
+            &ClaimTarget {
+                collection: &harness.collection(),
+                entry_id: ENTRY,
+            },
+        )
+        .await,
+        "publish the claim, so the id routes to the file store",
+    );
+    let repository = harness.repository();
+    std::fs::remove_dir_all(&repository).expect("remove the repository");
+    std::os::unix::fs::symlink(
+        harness.dir.path().join("authority/tenants/nowhere"),
+        &repository,
+    )
+    .expect("swap the leaf for the dangling link");
+
+    let refused = expect_refused(harness.read().await, "the read of a dangling leaf");
+    assert_eq!(
+        refused.code,
+        SpokeRejectCode::InternalError,
+        "a dangling link is storage, and must not read as an absent id"
+    );
+    assert_eq!(
+        harness.claim().await.map(|claim| claim.state),
+        Some(ClaimState::Published),
+        "the claim the dangling leaf hides is untouched"
+    );
+}

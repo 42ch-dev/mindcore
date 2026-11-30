@@ -263,14 +263,20 @@ impl MindKnowledgePort {
         entry_id: &str,
     ) -> SpokeResult<Option<ServedHead>> {
         let repository = &admitted.authority.repo_path;
-        // The leaf is probed through the link, so a repository behind a dangling link is as absent
-        // as a missing one, and every other failure — a link loop, a permission, a directory where
-        // the leaf belongs — is storage, never absence.
-        match std::fs::metadata(repository) {
+        // The leaf's own existence is judged without following a link: a leaf that is genuinely
+        // absent has never held a head, but a leaf that exists is this tenant's configuration,
+        // and its target — present or not — decides nothing about absence.
+        match std::fs::symlink_metadata(repository) {
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return SpokeResult::Ok(None);
             }
+            Err(_) => return storage_unavailable(),
+        }
+        // Through the link, every failure — a dangling target, a link loop, a permission, a
+        // directory where the leaf belongs — is storage, never absence.
+        match std::fs::metadata(repository) {
+            Ok(_) => {}
             Err(_) => return storage_unavailable(),
         }
         // The leaf that is read must be the leaf the cache resolved: the cache does not re-validate
