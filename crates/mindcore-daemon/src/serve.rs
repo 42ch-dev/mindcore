@@ -147,6 +147,8 @@ const JOURNAL_DIR_MODE: u32 = 0o700;
 
 /// The attempt lease the daemon grants writes; the sweeper compares expired rows against it
 /// (`write-entry-orchestration.md` §5.1).
+/// The attempt lease the daemon grants writes, used for **both** the sweeper's expiry check and the
+/// gate's lease: one clock, so a row the gate would call expired is one the pass releases.
 const SWEEP_TTL: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// How often a started daemon sweeps (§5.4). The first tick is immediate, so the start sweeps once

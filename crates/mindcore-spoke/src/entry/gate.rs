@@ -62,6 +62,7 @@ use spoke_operations::{spoke_reject, SpokeReject, SpokeRejectCode, SpokeResult};
 
 use super::receipt::{Outcome, Receipt};
 use super::split::{DOCUMENT_LABEL_INVALID, DOCUMENT_PREFIX, DOCUMENT_TYPE};
+use super::sweep::Release;
 use super::{activation, deps, intent, receipt, sweep};
 
 macro_rules! ok {
@@ -288,9 +289,17 @@ async fn steps(
     if !admitted_fresh {
         match ok!(decide(pool, store, request).await) {
             // §2.4: a retry makes the previous attempt unable to publish before it re-fences.
+            // The release has to have happened for that to hold: `Skipped` means a ref lock was busy,
+            // so the old attempt is still live and the claims are still reserved — advancing now
+            // would leave two live attempts for one request and orphan the first one's staging set.
             Receipt::Unknown => {
                 if observed.attempt.is_some() && observed.state == IntentState::Staging {
-                    ok!(sweep::release(pool, store, &observed).await);
+                    match ok!(sweep::release(pool, store, &observed).await) {
+                        Release::Released | Release::Settled | Release::NotReleased => {}
+                        Release::Skipped | Release::NeedsDecision => {
+                            return SpokeResult::Ok(Receipt::InFlight);
+                        }
+                    }
                 }
             }
             answer => return SpokeResult::Ok(answer),
@@ -440,8 +449,16 @@ async fn steps(
         request.principal_id, request.request_id
     ));
 
-    // Step 6: the publish-or-batch choice is the target count.
-    let operation = ok!(operation_id_of(request));
+    // Step 6: the publish-or-batch choice is the target count. The operation id is formed here, and
+    // a failure releases like every other post-I1 refusal: leaving the attempt installed would keep
+    // its claims reserved against every other writer until the lease expires.
+    let operation = match operation_id_of(request) {
+        SpokeResult::Ok(operation) => operation,
+        SpokeResult::Reject(reject) => {
+            ok!(unwind(pool, store, &observed).await);
+            return SpokeResult::Reject(reject);
+        }
+    };
     let outcomes = if let [candidate] = &candidates[..] {
         match store.publish(&attempt, candidate).await {
             Ok(version) => vec![Outcome {
