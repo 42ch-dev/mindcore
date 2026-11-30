@@ -9,8 +9,7 @@
 -- ── Write intents ──
 -- `(principal_id, request_id)` is the admitted write's one identity: one principal reuses an id
 -- only for the retries of one logical write, and two principals use the same id independently.
--- The store's batch operation id carries both members (enc(principal_id) + the request digest), so
--- the operation id needs no column of its own.
+-- `request_id` is the store's batch operation id verbatim, so the operation id needs no column.
 CREATE TABLE write_intents (
     principal_id     TEXT NOT NULL CHECK (length(principal_id) > 0),
     request_id       TEXT NOT NULL CHECK (length(request_id) BETWEEN 1 AND 128),
@@ -52,26 +51,6 @@ CREATE INDEX idx_write_intents_lease
     ON write_intents (lease_expires_at)
     WHERE state = 'staging';
 
--- ── Publication witness ──
--- Append-only: step 4b inserts one row per (target, candidate) and nothing deletes it. A retry of one
--- request reuses the request key and, for a single-document write, adds no decision ref and no
--- settled record, so an earlier attempt's candidate is the only evidence that it published; a single
--- overwritten column could lose it. `base` is the head the attempt staged against, which makes an
--- in-flight poll one ref read with no ancestry query.
-CREATE TABLE knowledge_staged_commits (
-    principal_id        TEXT NOT NULL CHECK (length(principal_id) > 0),
-    request_id          TEXT NOT NULL,
-    document_collection TEXT NOT NULL CHECK (length(document_collection) > 0),
-    document_entry_id   TEXT NOT NULL CHECK (length(document_entry_id) > 0),
-    base                TEXT CHECK (base IS NULL OR length(base) = 40),
-    candidate           TEXT NOT NULL CHECK (length(candidate) = 40),
-    created_at          TEXT NOT NULL,
-    PRIMARY KEY (principal_id, request_id, document_collection, document_entry_id, candidate)
-) WITHOUT ROWID;
-
-CREATE INDEX idx_knowledge_staged_commits_target
-    ON knowledge_staged_commits (document_collection, document_entry_id);
-
 -- ── Document id claims ──
 -- `absent` is the unclaimed state and has no row. `legacy_occupied` is written once by activation
 -- and never leaves the table: un-reserving would let a document shadow a live citation.
@@ -95,10 +74,8 @@ CREATE INDEX idx_knowledge_claims_reserved
 
 -- ── Post-publication dependency findings ──
 -- One row per published document whose declared dependency moved after it was checked. The
--- principal is part of the key because two principals may use one request id independently; the
--- primary key still makes a repeated post-check of the same write insert nothing.
+-- primary key makes the write idempotent: a repeated post-check inserts nothing.
 CREATE TABLE knowledge_write_findings (
-    principal_id        TEXT NOT NULL CHECK (length(principal_id) > 0),
     request_id          TEXT NOT NULL,
     document_collection TEXT NOT NULL CHECK (length(document_collection) > 0),
     document_entry_id   TEXT NOT NULL CHECK (length(document_entry_id) > 0),
@@ -109,7 +86,7 @@ CREATE TABLE knowledge_write_findings (
                         CHECK (json_valid(moves) AND json_type(moves) = 'array'
                                AND json_array_length(moves) > 0),
     created_at          TEXT NOT NULL,
-    PRIMARY KEY (principal_id, request_id, document_collection, document_entry_id)
+    PRIMARY KEY (request_id, document_collection, document_entry_id)
 ) WITHOUT ROWID;
 
 CREATE INDEX idx_knowledge_write_findings_document
