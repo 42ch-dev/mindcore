@@ -14,11 +14,10 @@ use sqlx::{Connection, Row, SqlitePool};
 use tempfile::TempDir;
 
 use mindcore_sqlite::entry::{
-    activate, advance_intent, insert_intent, is_activated, publish_claim,
-    read_claim, read_findings, read_intent, release_claims, reserve_claim_row, settle_intent,
-    AdmittedTarget, ClaimState, ClaimTarget, Dependency, DependencyMove, FindingRow, IntentState,
-    IntentTarget, NewIntent, ReceiptState, Settlement, TargetOperation, ACTIVATION_ACTIVE,
-    ACTIVATION_KEY,
+    activate, advance_intent, insert_intent, is_activated, publish_claim, read_claim,
+    read_findings, read_intent, release_claims, reserve_claim_row, settle_intent, AdmittedTarget,
+    ClaimState, ClaimTarget, Dependency, DependencyMove, FindingRow, IntentState, IntentTarget,
+    NewIntent, ReceiptState, Settlement, TargetOperation, ACTIVATION_ACTIVE, ACTIVATION_KEY,
 };
 use mindcore_sqlite::{is_tenant_token, TenantAuthorities};
 use spoke_operations::{SpokeRejectCode, SpokeResult};

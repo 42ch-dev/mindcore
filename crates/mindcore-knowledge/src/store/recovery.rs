@@ -508,7 +508,7 @@ fn revoke_then_clean(
     // writer creates its decision ref while holding the same fence, so any decision that will
     // exist is already visible here. The pass snapshot was taken before the fence and can miss a
     // peer that decided in between, which is the last-owner race (QC3-02-final A).
-    let (last_owner, shared) = attempt_ownership(repo, pending, &record.attempt, operation)?;
+    let last_owner = attempt_ownership(repo, pending, &record.attempt, operation)?;
 
     // Step 3: the marker, live → revoked.
     if last_owner {
@@ -528,6 +528,7 @@ fn revoke_then_clean(
     if last_owner {
         stage::sweep_staging(repo, &record.attempt)?;
     } else {
+        let shared = shared_candidates(pending, &record.attempt, operation)?;
         sweep_targets(repo, record, &shared)?;
     }
 
@@ -576,11 +577,12 @@ fn complete_settled(
     // Same rule as `revoke_then_clean`: the ownership decision re-lists under this call's fence,
     // and **one** listing answers both questions — a second refresh would add neither visibility
     // nor a decode.
-    let (last_owner, shared) = attempt_ownership(repo, pending, &record.attempt, operation)?;
+    let last_owner = attempt_ownership(repo, pending, &record.attempt, operation)?;
 
     if last_owner {
         stage::sweep_staging(repo, &record.attempt)?;
     } else {
+        let shared = shared_candidates(pending, &record.attempt, operation)?;
         sweep_targets(repo, record, &shared)?;
     }
 
@@ -743,14 +745,24 @@ fn attempt_ownership(
     pending: &mut PendingDecisions,
     attempt: &str,
     operation: &refs::OperationId,
-) -> Result<(bool, std::collections::BTreeSet<gix::hash::ObjectId>), KnowledgeError> {
+) -> Result<bool, KnowledgeError> {
     #[cfg(test)]
     note_ownership_listing(repo);
     pending.refresh(repo)?;
-    Ok((
-        pending.peers_from_listing(attempt, operation).is_empty(),
-        pending.shared_from_listing(attempt, operation)?,
-    ))
+    Ok(pending.peers_from_listing(attempt, operation).is_empty())
+}
+
+/// The candidates other operations share with this attempt, from the pending snapshot the
+/// ownership question just refreshed.
+///
+/// Only a non-last owner needs them, so the decode — and its refusal on a malformed peer
+/// record — stays out of the last-owner path, which reads no peer at all.
+fn shared_candidates(
+    pending: &PendingDecisions,
+    attempt: &str,
+    operation: &refs::OperationId,
+) -> Result<std::collections::BTreeSet<gix::hash::ObjectId>, KnowledgeError> {
+    pending.shared_from_listing(attempt, operation)
 }
 
 #[cfg(test)]
