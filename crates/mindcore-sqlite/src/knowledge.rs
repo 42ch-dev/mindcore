@@ -25,6 +25,7 @@ use crate::cognition::{
     read_records_through,
 };
 use crate::store::{MindStore, SnapshotSeam};
+use crate::tenants::{TenantAuthorities, TenantDb};
 
 /// Hard bound on one list of a stored collection.
 ///
@@ -36,29 +37,47 @@ pub const SERVED_KNOWLEDGE_LIST_LIMIT: usize = 512;
 /// The extensions namespace the host's admission callback binds the authenticated caller into.
 ///
 /// The generated `ExtensionKey` pattern `^[a-z][a-z0-9_-]*$` admits this name, and its value is a
-/// JSON object holding [`CALLER_MEMBER`]. No other namespace is served.
+/// JSON object holding the three members below. No other namespace is served.
 pub const CALLER_NAMESPACE: &str = "mindcore_caller";
 
 /// The member of [`CALLER_NAMESPACE`] that carries the caller's principal id.
 pub const CALLER_MEMBER: &str = "principal";
+
+/// The member of [`CALLER_NAMESPACE`] that names the tenant whose authority database the caller's
+/// operations run on.
+pub const TENANT_MEMBER: &str = "tenant";
+
+/// The member of [`CALLER_NAMESPACE`] that carries the host session the connection minted.
+pub const SESSION_MEMBER: &str = "session";
+
+/// The `Principal.extensions` namespace the host attaches the caller's tenant to, so the faces
+/// that receive a `Principal` from Connect (history, adoption) select the same authority the
+/// scope binding names.
+pub const PRINCIPAL_NAMESPACE: &str = "mindcore";
 
 fn caller_key() -> ExtensionKey {
     ExtensionKey::try_from(CALLER_NAMESPACE)
         .expect("the caller namespace matches the extension-key pattern")
 }
 
-/// Write the authenticated caller into the scope's [`CALLER_NAMESPACE`].
+/// Write the authenticated caller, its tenant and the connection's session into the scope's
+/// [`CALLER_NAMESPACE`].
 ///
 /// This is the admission side of the served knowledge face: the callback that resolved the peer
 /// to a `Principal` and the selector to a Mind calls this on the `Scope` it returns, so the served
-/// port can read the caller back per operation. The value is plain data and changes no visibility
-/// decision: SPOKE's knowledge predicate ignores extensions.
-pub fn bind_caller(scope: &mut Scope, principal_id: &str) {
+/// port can read the caller and select the tenant's authority back per operation. All three are
+/// written together, so no reader ever sees a document write with a principal and no tenant. The
+/// value is plain data and changes no visibility decision: SPOKE's knowledge predicate ignores
+/// extensions.
+pub fn bind_caller(scope: &mut Scope, principal_id: &str, tenant: &str, session: &str) {
     let mut namespace = Map::new();
-    namespace.insert(
-        CALLER_MEMBER.to_string(),
-        Value::String(principal_id.to_string()),
-    );
+    for (member, value) in [
+        (CALLER_MEMBER, principal_id),
+        (TENANT_MEMBER, tenant),
+        (SESSION_MEMBER, session),
+    ] {
+        namespace.insert(member.to_string(), Value::String(value.to_string()));
+    }
     let mut extensions = scope
         .extensions
         .take()
@@ -71,10 +90,43 @@ pub fn bind_caller(scope: &mut Scope, principal_id: &str) {
 ///
 /// A present but empty id is no binding: an unbound scope and a blank one refuse alike.
 pub fn bound_caller(scope: &Scope) -> Option<&str> {
+    bound_member(scope, CALLER_MEMBER)
+}
+
+/// The tenant the admission bound into `scope`: the authority the operation must run on.
+///
+/// Absent, blank and unbound answer alike, and every caller refuses before it names a pool. The
+/// value is never read from a caller-declared namespace: the shape rule below admits no other
+/// namespace, and Connect's scope merge replaces a declared [`CALLER_NAMESPACE`] with the admitted
+/// one.
+pub fn bound_tenant(scope: &Scope) -> Option<&str> {
+    bound_member(scope, TENANT_MEMBER)
+}
+
+/// One member of the bound caller namespace, read as a non-empty plain string.
+fn principal_namespace_key() -> spoke_schemas::principal::ExtensionKey {
+    spoke_schemas::principal::ExtensionKey::try_from(PRINCIPAL_NAMESPACE)
+        .expect("the principal namespace matches the extension-key pattern")
+}
+
+fn bound_member<'a>(scope: &'a Scope, member: &str) -> Option<&'a str> {
     let namespace = scope.extensions.as_ref()?.0.get(&caller_key())?;
-    match namespace.get(CALLER_MEMBER)?.as_str()? {
+    match namespace.get(member)?.as_str()? {
         "" => None,
-        principal => Some(principal),
+        value => Some(value),
+    }
+}
+
+/// The tenant the host attached to `principal`, or `None` for a principal its mapping left bare.
+///
+/// The faces that receive a `Principal` from Connect rather than a bound scope (history, adoption)
+/// select their authority from here. A principal with no tenant is `NOT_AUTHORIZED`: it names no
+/// authority, and inventing one would run the caller's statements on another tenant's database.
+pub fn principal_tenant(principal: &Principal) -> Option<&str> {
+    let namespace = principal.extensions.get(&principal_namespace_key())?;
+    match namespace.get(TENANT_MEMBER)?.as_str()? {
+        "" => None,
+        tenant => Some(tenant),
     }
 }
 
@@ -105,8 +157,9 @@ pub fn validate_admission_scope(scope: &Scope) -> SpokeResult<()> {
 }
 
 /// Whether `scope` carries no extension selection beyond the binding [`bind_caller`] writes: one
-/// namespace, one member, one non-empty plain string. Read as a shape rather than through
-/// [`bound_caller`] so an extra namespace or member cannot ride along with a readable binding.
+/// namespace, exactly the three members, each a non-empty plain string. Read as a shape rather
+/// than through [`bound_caller`] so an extra namespace or member cannot ride along with a readable
+/// binding — a smuggled `mindcore_tenant` beside the binding is refused here, before any statement.
 fn is_exact_caller_binding(scope: &Scope) -> bool {
     let Some(extensions) = scope.extensions.as_ref() else {
         return true;
@@ -118,15 +171,19 @@ fn is_exact_caller_binding(scope: &Scope) -> bool {
     let Some(namespace) = extensions.0.get(&caller_key()) else {
         return false;
     };
-    let mut members = namespace.keys();
-    if members.next().map(String::as_str) != Some(CALLER_MEMBER) || members.next().is_some() {
+    if namespace.len() != BINDING_MEMBERS.len() {
         return false;
     }
-    namespace
-        .get(CALLER_MEMBER)
-        .and_then(Value::as_str)
-        .is_some_and(|principal| !principal.is_empty())
+    BINDING_MEMBERS.iter().all(|member| {
+        namespace
+            .get(*member)
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.is_empty())
+    })
 }
+
+/// The members [`bind_caller`] writes and [`is_exact_caller_binding`] requires, all of them.
+const BINDING_MEMBERS: [&str; 3] = [CALLER_MEMBER, TENANT_MEMBER, SESSION_MEMBER];
 
 /// One stored entry together with the liveness marker its row carries: `superseded_by` names the
 /// same-collection entry that replaced it, and stays absent while the entry is current.
@@ -537,26 +594,10 @@ impl MindStore {
             seam: Arc::clone(&self.seam),
         }
     }
-
-    /// The storage half of the served knowledge face, over this store's pool, with no route held:
-    /// every call resolves the registered collection of the `scope_id` it is given.
-    ///
-    /// **Storage only.** This constructor performs no grant evaluation: it resolves a route and
-    /// reads or writes the collection it names, but it never asks whether the caller may do so.
-    /// A Connect host must not install the value it returns as a face directly — wrap it in
-    /// `MindKnowledgePort` (in `mindcore-spoke`), which reads the admission binding back into the
-    /// scope and authorizes each operation on the caller's own live grant, or compose the face
-    /// through the runtime's `MindcoreServe::surface` with `ServeFaces.knowledge`, which does that
-    /// wrapping. Grant evaluation lives in the adapter layer, not here
-    /// (`2026-11-20-storage-ir-layering.md`).
-    pub fn served_knowledge(&self) -> RoutedKnowledgeStore {
-        RoutedKnowledgeStore {
-            pool: self.pool.clone(),
-        }
-    }
 }
 
-/// The routed **storage** adapter behind the served knowledge face, over the store's shared pool.
+/// The routed **storage** adapter behind the served knowledge face, over per-tenant authority
+/// databases.
 ///
 /// **Storage only — not a Connect face.** The type resolves routes, reads and writes entries, and
 /// evaluates SPOKE's disclosure predicate; it does **not** evaluate grants. `ScopedKnowledgePort`
@@ -570,6 +611,12 @@ impl MindStore {
 /// the caller's `Principal` from Connect but do not evaluate it, so a history face composed over
 /// this adapter directly would serve any peer the route admits.
 ///
+/// **Every op selects before it reads.** No op holds a pool: it holds the tenant cache, and the
+/// binding's tenant names the authority whose pool the op then runs on. The scope's shape is
+/// validated and its tenant read before a pool is even named, so no statement of any face — route,
+/// grant, claim, receipt, projection or history — can run before selection. A scope that names no
+/// tenant, and a tenant the cache cannot open, never reach an entry statement.
+///
 /// What it does do, per call: the admitted `Scope`'s `scope_id` names a Mind, and that Mind's
 /// registered collection is the one the op reads and writes. A `scope_id` with no registry row is
 /// `NotAuthorized` before any entry statement — no peer, payload or fallback names a collection —
@@ -581,17 +628,46 @@ impl MindStore {
 /// in the same `BEGIN IMMEDIATE` transaction, before the common store can reveal a revision; a
 /// hidden existing row is `NotAuthorized` and never overwritten.
 pub struct RoutedKnowledgeStore {
-    pool: SqlitePool,
+    authorities: Arc<TenantAuthorities>,
 }
 
 impl RoutedKnowledgeStore {
-    /// The admission every op starts with, on the transaction the op's statement runs on: a
-    /// selection this face does not serve is refused, and a Mind the registry does not name is the
-    /// same target-free refusal an unknown one gives.
-    async fn admit(&self, tx: &mut Transaction<'_, Sqlite>, scope: &Scope) -> SpokeResult<String> {
+    /// The adapter over a tenant cache: every op selects its tenant's pool from the bound scope.
+    pub fn new(authorities: Arc<TenantAuthorities>) -> Self {
+        Self { authorities }
+    }
+
+    /// The authority the binding selected, on the tenant's own pool.
+    ///
+    /// This is the one place a served op names a pool, and every op calls it first: a scope whose
+    /// shape this face does not serve, a scope with no bound tenant, and a tenant that cannot be
+    /// opened all refuse here, before the caller's first statement.
+    async fn selected(&self, scope: &Scope) -> SpokeResult<Arc<TenantDb>> {
         if let SpokeResult::Reject(reject) = validate_admission_scope(scope) {
             return SpokeResult::Reject(reject);
         }
+        let Some(tenant) = bound_tenant(scope) else {
+            return not_authorized();
+        };
+        self.selected_tenant(tenant).await
+    }
+
+    /// The authority `tenant` names, opened on its own pool.
+    ///
+    /// The history face's scope carries no binding — Connect compares a request scope with the
+    /// admitted one byte for byte — so those ops name their tenant from the `Principal` the
+    /// caller's admission attached it to, and this is the same selection either way.
+    async fn selected_tenant(&self, tenant: &str) -> SpokeResult<Arc<TenantDb>> {
+        match self.authorities.for_tenant(tenant).await {
+            SpokeResult::Ok(db) => SpokeResult::Ok(db),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
+    }
+
+    /// The admission every op starts with, on the transaction the op's statement runs on: the
+    /// tenant's authority (already selected), a selection this face does not serve is refused, and
+    /// a Mind the registry does not name is the same target-free refusal an unknown one gives.
+    async fn admit(&self, tx: &mut Transaction<'_, Sqlite>, scope: &Scope) -> SpokeResult<String> {
         match crate::minds::registered_collection(&mut **tx, &scope.scope_id).await {
             SpokeResult::Ok(Some(collection)) => SpokeResult::Ok(collection),
             SpokeResult::Ok(None) => not_authorized(),
@@ -603,7 +679,11 @@ impl RoutedKnowledgeStore {
     /// predicate all apply before the entry leaves the store. The route is read on the read's own
     /// snapshot, so the collection statement and the entry statement cannot disagree.
     async fn served_get(&self, scope: &Scope, entry_id: &str) -> SpokeResult<KnowledgeEntry> {
-        let mut tx = match self.pool.begin().await {
+        let selected = match self.selected(scope).await {
+            SpokeResult::Ok(selected) => selected,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let mut tx = match selected.pool.begin().await {
             Ok(tx) => tx,
             Err(_) => return storage_unavailable(),
         };
@@ -638,7 +718,11 @@ impl RoutedKnowledgeStore {
         entry: KnowledgeEntry,
         expected_base_revision: Option<u64>,
     ) -> SpokeResult<KnowledgeEntry> {
-        let mut transaction = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+        let selected = match self.selected(scope).await {
+            SpokeResult::Ok(selected) => selected,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let mut transaction = match selected.pool.begin_with("BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
             Err(_) => return storage_unavailable(),
         };
@@ -693,7 +777,11 @@ impl RoutedKnowledgeStore {
     /// projection and the route run inside one read transaction, so the carrier payloads and the
     /// record rows project from one whole committed state.
     async fn served_list(&self, scope: &Scope) -> SpokeResult<Vec<KnowledgeEntry>> {
-        let mut tx = match self.pool.begin().await {
+        let selected = match self.selected(scope).await {
+            SpokeResult::Ok(selected) => selected,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let mut tx = match selected.pool.begin().await {
             Ok(tx) => tx,
             Err(_) => return storage_unavailable(),
         };
@@ -754,28 +842,34 @@ impl ScopedKnowledgePort for RoutedKnowledgeStore {
 impl HistoryPort for RoutedKnowledgeStore {
     async fn get_history_snapshot(
         &self,
-        _principal: &Principal,
+        principal: &Principal,
         scope: &Scope,
         entity_kind: &str,
         entity_id: &str,
         revision: u64,
     ) -> SpokeResult<RevisionSnapshot> {
+        let Some(tenant) = principal_tenant(principal) else {
+            return not_authorized();
+        };
         served(
-            self.served_history_get(scope, entity_kind, entity_id, revision)
+            self.served_history_get(tenant, scope, entity_kind, entity_id, revision)
                 .await,
         )
     }
 
     async fn prune_history(
         &self,
-        _principal: &Principal,
+        principal: &Principal,
         scope: &Scope,
         entity_kind: &str,
         entity_id: &str,
         keep: u64,
     ) -> SpokeResult<HistoryPruneResult> {
+        let Some(tenant) = principal_tenant(principal) else {
+            return not_authorized();
+        };
         served(
-            self.served_history_prune(scope, entity_kind, entity_id, keep)
+            self.served_history_prune(tenant, scope, entity_kind, entity_id, keep)
                 .await,
         )
     }
@@ -787,12 +881,17 @@ impl RoutedKnowledgeStore {
     /// resolved on the read's own snapshot.
     async fn served_history_get(
         &self,
+        tenant: &str,
         scope: &Scope,
         entity_kind: &str,
         entity_id: &str,
         revision: u64,
     ) -> SpokeResult<RevisionSnapshot> {
-        let mut tx = match self.pool.begin().await {
+        let selected = match self.selected_tenant(tenant).await {
+            SpokeResult::Ok(selected) => selected,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let mut tx = match selected.pool.begin().await {
             Ok(tx) => tx,
             Err(_) => return storage_unavailable(),
         };
@@ -853,12 +952,17 @@ impl RoutedKnowledgeStore {
     /// route, the row read and the cut share one `BEGIN IMMEDIATE`.
     async fn served_history_prune(
         &self,
+        tenant: &str,
         scope: &Scope,
         entity_kind: &str,
         entity_id: &str,
         keep: u64,
     ) -> SpokeResult<HistoryPruneResult> {
-        let mut transaction = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+        let selected = match self.selected_tenant(tenant).await {
+            SpokeResult::Ok(selected) => selected,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let mut transaction = match selected.pool.begin_with("BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
             Err(_) => return storage_unavailable(),
         };
@@ -2115,19 +2219,26 @@ mod tests {
         }
     }
 
-    /// The binding owns its shape: one namespace, one member, plain data, and a read that answers
-    /// exactly what was written.
+    /// A binding as `bind_caller` writes it, as raw JSON so a test can add or drop a member.
+    fn binding(principal: &str, tenant: &str, session: &str) -> Value {
+        json!({ "principal": principal, "tenant": tenant, "session": session })
+    }
+
+    /// The binding owns its shape: one namespace, three members, plain data, and a read that
+    /// answers exactly what was written.
     #[test]
     fn the_caller_binding_round_trips_and_validate_admission_scope_admits_it() {
         let mut scope = scope_of("spc_wren");
         assert_eq!(bound_caller(&scope), None, "an unbound scope has no caller");
+        assert_eq!(bound_tenant(&scope), None, "an unbound scope has no tenant");
         assert!(
             matches!(validate_admission_scope(&scope), SpokeResult::Ok(())),
             "an absent extensions map is admitted"
         );
 
-        bind_caller(&mut scope, "p_wren");
+        bind_caller(&mut scope, "p_wren", "acme", "1733020800000000000-4");
         assert_eq!(bound_caller(&scope), Some("p_wren"));
+        assert_eq!(bound_tenant(&scope), Some("acme"));
         let extensions = scope
             .extensions
             .as_ref()
@@ -2140,18 +2251,24 @@ mod tests {
             vec![CALLER_NAMESPACE],
             "the binding writes exactly one namespace"
         );
+        assert_eq!(
+            extensions.0[&caller_key()].len(),
+            3,
+            "the binding writes all three members together"
+        );
         assert!(
             matches!(validate_admission_scope(&scope), SpokeResult::Ok(())),
             "the caller namespace is the one extension namespace the face admits"
         );
 
         let mut blank = scope_of("spc_wren");
-        bind_caller(&mut blank, "");
+        bind_caller(&mut blank, "", "acme", "1-0");
         assert_eq!(bound_caller(&blank), None, "an empty id is no binding");
     }
 
     /// The accepted extension surface is the binding's exact shape: an empty map, a second
-    /// namespace, a second member and a principal that is not a non-empty string are all refused.
+    /// namespace, a missing or extra member, and any member that is not a non-empty string are all
+    /// refused — including a tenant smuggled in another namespace beside the binding.
     #[test]
     fn validate_admission_scope_admits_only_the_exact_caller_binding() {
         for (label, extensions) in [
@@ -2159,25 +2276,60 @@ mod tests {
             ("a foreign namespace", json!({ "toy_world": {} })),
             (
                 "a foreign namespace beside the binding",
-                json!({ "mindcore_caller": { "principal": "p_wren" }, "toy_world": {} }),
+                json!({
+                    "mindcore_caller": binding("p_wren", "acme", "1-0"),
+                    "toy_world": {}
+                }),
             ),
             (
-                "the caller namespace without its member",
+                "a smuggled tenant namespace beside the binding",
+                json!({
+                    "mindcore_caller": binding("p_wren", "acme", "1-0"),
+                    "mindcore_tenant": { "tenant": "globex" }
+                }),
+            ),
+            (
+                "the caller namespace without its members",
                 json!({ "mindcore_caller": {} }),
+            ),
+            (
+                "the binding with no tenant",
+                json!({ "mindcore_caller": { "principal": "p_wren", "session": "1-0" } }),
+            ),
+            (
+                "the binding with no session",
+                json!({ "mindcore_caller": { "principal": "p_wren", "tenant": "acme" } }),
+            ),
+            (
+                "the binding with no principal",
+                json!({ "mindcore_caller": { "tenant": "acme", "session": "1-0" } }),
             ),
             (
                 "an extra member inside the caller namespace",
                 json!({
-                    "mindcore_caller": { "principal": "p_wren", "unsupported_selection": true }
+                    "mindcore_caller": {
+                        "principal": "p_wren",
+                        "tenant": "acme",
+                        "session": "1-0",
+                        "unsupported_selection": true
+                    }
                 }),
             ),
             (
                 "a non-string principal",
-                json!({ "mindcore_caller": { "principal": 7 } }),
+                json!({ "mindcore_caller": { "principal": 7, "tenant": "acme", "session": "1-0" } }),
             ),
             (
                 "an empty principal",
-                json!({ "mindcore_caller": { "principal": "" } }),
+                json!({ "mindcore_caller": binding("", "acme", "1-0") }),
+            ),
+            (
+                "an empty tenant",
+                json!({ "mindcore_caller": binding("p_wren", "", "1-0") }),
+            ),
+            (
+                "an empty session",
+                json!({ "mindcore_caller": binding("p_wren", "acme", "") }),
             ),
         ] {
             assert_refused(&scope_with_extensions(extensions), label);
@@ -2186,12 +2338,38 @@ mod tests {
         assert!(
             matches!(
                 validate_admission_scope(&scope_with_extensions(
-                    json!({ "mindcore_caller": { "principal": "p_wren" } })
+                    json!({ "mindcore_caller": binding("p_wren", "acme", "1-0") })
                 )),
                 SpokeResult::Ok(())
             ),
             "the binding's own shape is admitted"
         );
+    }
+
+    /// The principal carries the tenant its face selects: the host's own namespace is the only
+    /// place a tenant comes from, and a bare principal names none.
+    #[test]
+    fn a_principal_carries_the_tenant_its_faces_select() {
+        let bare: Principal = serde_json::from_value(json!({
+            "principal_id": "p_wren",
+            "extensions": {}
+        }))
+        .expect("principal JSON matches schema");
+        assert_eq!(principal_tenant(&bare), None);
+
+        let carried: Principal = serde_json::from_value(json!({
+            "principal_id": "p_wren",
+            "extensions": { "mindcore": { "tenant": "acme" } }
+        }))
+        .expect("principal JSON matches schema");
+        assert_eq!(principal_tenant(&carried), Some("acme"));
+
+        let blank: Principal = serde_json::from_value(json!({
+            "principal_id": "p_wren",
+            "extensions": { "mindcore": { "tenant": "" } }
+        }))
+        .expect("principal JSON matches schema");
+        assert_eq!(principal_tenant(&blank), None, "a blank tenant names none");
     }
 
     /// The cognition, timeline and fork selections stay refused even though one extension
@@ -2205,7 +2383,7 @@ mod tests {
             json!({ "fork_id": "fork_one" }),
         ] {
             let mut scope = scope_of("spc_wren");
-            bind_caller(&mut scope, "p_wren");
+            bind_caller(&mut scope, "p_wren", "acme", "1-0");
             let mut value = serde_json::to_value(&scope).expect("scope serializes");
             value
                 .as_object_mut()
