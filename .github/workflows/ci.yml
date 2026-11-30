@@ -138,7 +138,7 @@ jobs:
           # The install line below is the only thing that decides the CLI version.
           package-manager-cache: false
       - name: Install corpus CLI
-        run: npm install --global @mstar-harness/cli@4.8.3
+        run: npm install --global @mstar-harness/cli@5.0.1
       - name: Lint specs corpus
         run: mstar-harness lint .agents/specs --type specs
       - name: Lint ADR corpus
