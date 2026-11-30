@@ -301,6 +301,85 @@ async fn a_stale_attempt_cannot_overwrite_a_newer_witness() {
     assert_eq!(stored.staged_commits[0].commit, fresh.commit.0);
 }
 
+/// QC1-r3 P2 / precedence 3: a live attempt is not evidence of non-publication. A published
+/// single-document write whose I2 never landed, with the marker still live and the head superseded,
+/// answers `committed` at the candidate's version — never `in_flight`.
+#[tokio::test]
+async fn a_live_marker_does_not_hide_a_published_superseded_write() {
+    let tenant = tenant().await;
+    admit(&tenant.db.pool, PRINCIPAL, REQUEST, &["spec.policy"]).await;
+    let attempt = tenant.store.begin_attempt().await.expect("attempt");
+    let observed = row(&tenant.db.pool, PRINCIPAL, REQUEST).await;
+    let advertised = [AdmittedTarget {
+        collection: COLLECTION,
+        entry_id: "spec.policy",
+        operation: TargetOperation::Create,
+    }];
+    let advanced = expect_ok(
+        intent::retry(&tenant.db.pool, &observed, &attempt.0, LEASE, &advertised).await,
+        "the retry",
+    );
+    assert_eq!(advanced, Some(1));
+    let candidate = stage(
+        &tenant.store,
+        &attempt,
+        "spec.policy",
+        PRINCIPAL,
+        REQUEST,
+        None,
+    )
+    .await;
+    witness(
+        &tenant.db.pool,
+        PRINCIPAL,
+        REQUEST,
+        1,
+        "spec.policy",
+        &candidate.commit.0,
+    )
+    .await;
+    tenant
+        .store
+        .publish(&attempt, &candidate)
+        .await
+        .expect("the publish");
+
+    // A later legitimate write supersedes the head; I2 never ran and the attempt stays live.
+    let later = tenant.store.begin_attempt().await.expect("attempt");
+    let next = stage(
+        &tenant.store,
+        &later,
+        "spec.policy",
+        PRINCIPAL,
+        "req-later",
+        Some(1),
+    )
+    .await;
+    tenant
+        .store
+        .publish(&later, &next)
+        .await
+        .expect("publish v2");
+    assert_eq!(
+        tenant.store.attempt_state(&attempt.0).expect("marker"),
+        Some(mindcore_knowledge::store::AttemptState::Live)
+    );
+
+    assert_eq!(
+        decide(&tenant, PRINCIPAL, REQUEST).await,
+        Receipt::Committed(vec![published(
+            "spec.policy",
+            1,
+            candidate.commit.0.clone()
+        )]),
+        "the published candidate outranks the live marker"
+    );
+    assert_eq!(
+        row(&tenant.db.pool, PRINCIPAL, REQUEST).await.receipt,
+        Some(ReceiptState::Committed)
+    );
+}
+
 /// Publish `count` later versions of one document through their own attempts.
 async fn advance_versions(store: &GitDocumentStore, entry_id: &str, from: u64, count: usize) {
     for version in from..from + count as u64 {
@@ -420,10 +499,11 @@ async fn a_dropped_single_answer_is_committed_and_repaired() {
     assert_eq!(claim.state, ClaimState::Published);
 }
 
-/// Row 4 before row 5: every head here already carries this request's attribution, and the batch
-/// has not settled, so a committed answer would report a decision that still owes its settlement.
+/// Precedence 3 before precedence 4: the heads already carry this request's attribution, so the
+/// publication is the stronger fact even though the batch is still decided and unsettled. The
+/// decision's later settlement changes nothing about the answer.
 #[tokio::test]
-async fn a_decided_batch_answers_in_flight_until_it_settles() {
+async fn a_decided_batch_with_published_heads_answers_committed_at_once() {
     let tenant = tenant().await;
     admit(&tenant.db.pool, PRINCIPAL, REQUEST, &["spec.a", "spec.b"]).await;
     let attempt = tenant.store.begin_attempt().await.expect("attempt");
@@ -442,30 +522,30 @@ async fn a_decided_batch_answers_in_flight_until_it_settles() {
         .expect("the decision");
     assert!(decided.is_committed(), "both targets published");
 
-    assert_eq!(decide(&tenant, PRINCIPAL, REQUEST).await, Receipt::InFlight);
-    assert_eq!(
-        row(&tenant.db.pool, PRINCIPAL, REQUEST).await.receipt,
-        None,
-        "in_flight is never stored"
-    );
-    assert_eq!(
-        tenant.store.pending_batches().expect("pending batches"),
-        vec![operation(PRINCIPAL, REQUEST)],
-        "the decided set names the principal-qualified operation"
-    );
-
-    assert_eq!(
-        tenant.store.settle_pending().expect("settlement"),
-        vec![operation(PRINCIPAL, REQUEST)]
-    );
     let answer = decide(&tenant, PRINCIPAL, REQUEST).await;
     assert_eq!(
         answer,
         Receipt::Committed(vec![
             published("spec.a", 1, a.commit.0.clone()),
             published("spec.b", 1, b.commit.0.clone()),
-        ])
+        ]),
+        "a published head outranks a decided-but-unsettled batch"
     );
+    assert_eq!(
+        row(&tenant.db.pool, PRINCIPAL, REQUEST).await.receipt,
+        Some(ReceiptState::Committed)
+    );
+    assert_eq!(
+        tenant.store.pending_batches().expect("pending batches"),
+        vec![operation(PRINCIPAL, REQUEST)],
+        "the decision ref survives until settlement"
+    );
+
+    assert_eq!(
+        tenant.store.settle_pending().expect("settlement"),
+        vec![operation(PRINCIPAL, REQUEST)]
+    );
+    assert_eq!(decide(&tenant, PRINCIPAL, REQUEST).await, answer);
     assert_eq!(
         row(&tenant.db.pool, PRINCIPAL, REQUEST).await.receipt,
         Some(ReceiptState::Committed)

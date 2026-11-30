@@ -4,11 +4,10 @@
 //! intent stores, in the canonical order `(collection, entry_id, version)`; the value is rebuilt
 //! from the parsed members, never copied from the request bytes. [`check_dependencies`] is §4.2:
 //! one read of every named head after the last stage and before the decision point, `discard` on a
-//! mismatch, and a refusal naming every mismatch in declaration order.
-//! [`observe_dependency_moves`] and [`persist_dependency_moves`] are §4.3 split at the I2
-//! boundary: the heads are re-read before the transaction opens, and the prepared rows are written
-//! with the receipt, the claims and nothing else. The write stands, and the finding's primary key
-//! makes a repeated post-check write nothing.
+//! mismatch, and a refusal naming every mismatch in declaration order. [`observe_dependency_moves`]
+//! is §4.3's Git half: the heads are re-read **before** I2 opens, and its answer is plain data.
+//! Findings are written only by the settlement path (`Settlement` → `insert_finding_row`), inside
+//! the guarded I2 that makes the receipt terminal, so no other caller can persist a finding.
 //!
 //! The set never enters `StageRequest` (§4.4): enforcement is orchestrator-side, and the triples
 //! reach the commit through the `Write-Dependencies` trailer instead.
@@ -22,12 +21,15 @@
 //! The absence is visible here rather than silent, and the plan that closes it is named.
 
 use mindcore_knowledge::store::GitDocumentStore;
-use mindcore_spi::knowledge::{AttemptCredential, DocumentRef, DocumentStore, PublishOutcome};
-use mindcore_sqlite::entry::{
-    insert_finding_row, Dependency, DependencyMove, FindingRow, IntentTarget, WriteIntent,
-};
+#[cfg(test)]
+use mindcore_spi::knowledge::PublishOutcome;
+use mindcore_spi::knowledge::{AttemptCredential, DocumentRef, DocumentStore};
+#[cfg(test)]
+use mindcore_sqlite::entry::{insert_finding_row, FindingRow};
+use mindcore_sqlite::entry::{Dependency, DependencyMove, IntentTarget, WriteIntent};
 use serde_json::{Map, Value};
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
+#[cfg(test)]
 use sqlx::SqliteConnection;
 
 macro_rules! ok {
@@ -160,8 +162,7 @@ pub async fn check_dependencies(store: &GitDocumentStore, intent: &WriteIntent) 
 ///
 /// This is the **Git half**, and it must run before the caller opens I2
 /// (`tenant-authority.md` §2.1: no Git operation runs inside a SQLite transaction, and a read
-/// counts). The moved set it answers is plain data that [`persist_dependency_moves`] writes inside
-/// I2.
+/// counts). The moved set it answers is plain data; the settlement path writes it with the receipt.
 ///
 /// An unmoved set, or an intent that declared nothing, answers an empty vector: nothing is
 /// recorded and the write stands.
@@ -173,51 +174,6 @@ pub async fn observe_dependency_moves(
         return SpokeResult::Ok(Vec::new());
     }
     moved_dependencies(store, &intent.dependencies).await
-}
-
-/// The post-publication finding (§4.3), persisted: one SQL row per published outcome, on the
-/// caller's I2 connection.
-///
-/// The findings commit with the claim updates and the terminal receipt, and a failure part-way
-/// through the set rolls back every row written so far. The function performs no Git call and
-/// acquires no pool connection: the tenant pool has exactly one, which the caller's I2 already
-/// holds. `insert_finding_row` is idempotent by its primary key — principal, request, document —
-/// so a repeated post-check writes nothing while another principal's same request id keeps its own
-/// row.
-pub async fn persist_dependency_moves(
-    conn: &mut SqliteConnection,
-    principal_id: &str,
-    request_id: &str,
-    outcomes: &[PublishOutcome],
-    moves: &[DependencyMove],
-) -> SpokeResult<()> {
-    if moves.is_empty() {
-        return SpokeResult::Ok(());
-    }
-    for outcome in outcomes {
-        let PublishOutcome::Published {
-            document,
-            version,
-            commit,
-        } = outcome
-        else {
-            continue;
-        };
-        ok!(insert_finding_row(
-            &mut *conn,
-            &FindingRow {
-                principal_id,
-                request_id,
-                document_collection: &document.collection,
-                document_entry_id: &document.entry_id,
-                document_version: *version,
-                document_commit: &commit.0,
-            },
-            moves,
-        )
-        .await);
-    }
-    SpokeResult::Ok(())
 }
 
 /// Every declared dependency whose head version differs from the declared one, in declaration
@@ -647,6 +603,44 @@ mod tests {
         );
     }
 
+    /// Test-only shape of the settlement path's finding write: the same rows `Settlement` records,
+    /// on the caller's connection. No production entry point exists for it (QC1-r3 item 3).
+    async fn persist_findings(
+        conn: &mut SqliteConnection,
+        principal_id: &str,
+        request_id: &str,
+        outcomes: &[PublishOutcome],
+        moves: &[DependencyMove],
+    ) -> SpokeResult<()> {
+        if moves.is_empty() {
+            return SpokeResult::Ok(());
+        }
+        for outcome in outcomes {
+            let PublishOutcome::Published {
+                document,
+                version,
+                commit,
+            } = outcome
+            else {
+                continue;
+            };
+            ok!(insert_finding_row(
+                &mut *conn,
+                &FindingRow {
+                    principal_id,
+                    request_id,
+                    document_collection: &document.collection,
+                    document_entry_id: &document.entry_id,
+                    document_version: *version,
+                    document_commit: &commit.0,
+                },
+                moves,
+            )
+            .await);
+        }
+        SpokeResult::Ok(())
+    }
+
     #[tokio::test]
     async fn a_dependency_that_moves_after_the_check_publishes_and_records_one_finding_once() {
         let fixture = fixture().await;
@@ -687,7 +681,7 @@ mod tests {
         );
         let mut tx = fixture.db.pool.begin().await.expect("the I2 transaction");
         expect_ok(
-            persist_dependency_moves(
+            persist_findings(
                 &mut tx,
                 PRINCIPAL,
                 REQUEST,
@@ -729,7 +723,7 @@ mod tests {
             .await
             .expect("the replay transaction");
         expect_ok(
-            persist_dependency_moves(&mut tx, PRINCIPAL, REQUEST, &[published], &moves).await,
+            persist_findings(&mut tx, PRINCIPAL, REQUEST, &[published], &moves).await,
             "the repeated post-publication check",
         );
         tx.commit().await.expect("the replay commit");
@@ -768,7 +762,7 @@ mod tests {
         );
         let mut tx = fixture.db.pool.begin().await.expect("the I2 transaction");
         expect_ok(
-            persist_dependency_moves(
+            persist_findings(
                 &mut tx,
                 PRINCIPAL,
                 REQUEST,
@@ -805,7 +799,7 @@ mod tests {
             .await
             .expect("the replay transaction");
         expect_ok(
-            persist_dependency_moves(
+            persist_findings(
                 &mut tx,
                 PRINCIPAL,
                 REQUEST,
@@ -871,7 +865,7 @@ mod tests {
         );
         let mut tx = fixture.db.pool.begin().await.expect("the I2 transaction");
         let reject = expect_reject(
-            persist_dependency_moves(&mut tx, PRINCIPAL, REQUEST, &[good, bad], &moves).await,
+            persist_findings(&mut tx, PRINCIPAL, REQUEST, &[good, bad], &moves).await,
             "the failed post-publication check",
         );
         assert_eq!(reject.code, SpokeRejectCode::InternalError);

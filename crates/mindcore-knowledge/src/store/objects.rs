@@ -562,27 +562,6 @@ pub fn read_attribution(
     attribution_of(commit, message)
 }
 
-/// The attribution a commit message carries and the commit's committer time, from one object read.
-///
-/// The receipt decider's history walk needs both per commit: the time bounds how far back the walk
-/// may go, the attribution is the proof it is looking for.
-pub fn attribution_and_time(
-    repo: &gix::Repository,
-    commit: ObjectId,
-) -> Result<(Option<Attribution>, i64), KnowledgeError> {
-    reads::trailers();
-    let object = commit_object(repo, commit)?;
-    let seconds = object
-        .committer()
-        .map_err(|error| KnowledgeError::ProviderFailed(error.to_string()))?
-        .time()
-        .map_err(|error| KnowledgeError::ProviderFailed(error.to_string()))?
-        .seconds;
-    let message = object.message_raw().map_err(provider_failed)?;
-    let attribution = attribution_of(commit, message)?;
-    Ok((attribution, seconds))
-}
-
 /// The `Write-*` trailers of one commit message, or `None` when it carries none.
 fn attribution_of(commit: ObjectId, message: &[u8]) -> Result<Option<Attribution>, KnowledgeError> {
     let text = std::str::from_utf8(message).map_err(|_| {

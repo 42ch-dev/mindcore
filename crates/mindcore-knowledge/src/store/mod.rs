@@ -556,26 +556,6 @@ impl GitDocumentStore {
         Ok(self.repo.read_ref(&refs::batch_of(operation)?)?.is_some())
     }
 
-    /// The newest commit below `document`'s head carrying this request's and principal's
-    /// attribution, at or after `since_seconds`, within `depth` commits of the head.
-    pub fn attributed_ancestor(
-        &self,
-        document: &DocumentRef,
-        request_id: &str,
-        principal_id: &str,
-        since_seconds: i64,
-        depth: usize,
-    ) -> Result<Option<(u64, String)>, KnowledgeError> {
-        history::attributed_ancestor(
-            self.repo(),
-            document,
-            request_id,
-            principal_id,
-            since_seconds,
-            depth,
-        )
-    }
-
     /// Whether `candidate` is `head` or an ancestor of it: the publication witness's proof (§2.2
     /// row 5).
     ///
