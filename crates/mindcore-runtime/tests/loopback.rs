@@ -4138,6 +4138,380 @@ async fn knowledge_surface(serve: &MindcoreServe, principals: MemoryAdmission) -
     surface(serve, faces).await
 }
 
+/// The three peer-boundary clauses of the tenant-selection acceptance, driven the way a caller
+/// reaches the face: a real signed hello, the connection's `ports_for_session`, and the wire ops.
+mod tenant_boundary {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use mindcore_base::boundary::CallerId;
+    use mindcore_base::ids::MindId;
+    use mindcore_sqlite::minds::CreateMind;
+    use mindcore_sqlite::TenantAuthorities;
+
+    /// The peer table the admission and the dedup selection share: peer → (principal, tenant).
+    fn peer_rows(rows: &[(&str, &str, &str)]) -> (MemoryAdmission, Arc<BTreeMap<String, String>>) {
+        let mut by_peer = BTreeMap::new();
+        let mut by_principal = BTreeMap::new();
+        for (peer, principal, tenant) in rows {
+            by_peer.insert(
+                peer.to_string(),
+                (principal.to_string(), tenant.to_string()),
+            );
+            by_principal.insert(principal.to_string(), tenant.to_string());
+        }
+        let admission: MemoryAdmission = Arc::new(move |peer: &str| match by_peer.get(peer) {
+            Some((principal_id, tenant)) => spoke_ok(
+                serde_json::from_value(json!({
+                    "principal_id": principal_id,
+                    "extensions": { "mindcore": { "tenant": tenant } },
+                }))
+                .expect("principal JSON matches the schema"),
+            ),
+            None => spoke_reject(
+                SpokeRejectCode::NotAuthorized,
+                format!("peer {peer} holds no admission"),
+                None,
+            ),
+        });
+        (admission, Arc::new(by_principal))
+    }
+
+    /// An authority root with `tenants` created, and `acme`'s database opened through the production
+    /// path so its schema exists.
+    async fn root_with(tenants: &[&str]) -> TempDir {
+        let dir = TempDir::new().expect("authority root");
+        for tenant in tenants {
+            std::fs::create_dir_all(dir.path().join("tenants").join(tenant))
+                .expect("create the tenant directory");
+            MindStore::open(
+                &dir.path()
+                    .join("tenants")
+                    .join(tenant)
+                    .join("authority.sqlite3"),
+            )
+            .await
+            .expect("open the tenant's authority")
+            .close()
+            .await;
+        }
+        dir
+    }
+
+    /// One Mind id, one collection and one entry id in `tenant`, with `owner`'s Mind and an
+    /// optional extra grant for `reader`.
+    async fn seed_tenant(
+        root: &std::path::Path,
+        tenant: &str,
+        owner: &str,
+        reader: Option<&str>,
+        entry: Option<(&str, &str)>,
+    ) -> MindStore {
+        let store = MindStore::open(&root.join("tenants").join(tenant).join("authority.sqlite3"))
+            .await
+            .expect("open the tenant's authority");
+        let mut tx = store.pool().begin().await.expect("begin");
+        expect_ok(
+            mindcore_sqlite::minds::create(
+                &mut tx,
+                &CreateMind {
+                    mind_id: Some(MindId::new(SPACE)),
+                    display_name: None,
+                    owner: CallerId::new(owner),
+                },
+            )
+            .await,
+            "create the Mind in the tenant",
+        );
+        tx.commit().await.expect("commit the Mind");
+        if let Some(reader) = reader {
+            sqlx::query(
+                "INSERT INTO memory_grants \
+                 (grant_id, space_id, subject_id, principal_id, capabilities_json, \
+                  context_ids_json, shared_access, expires_at, revoked_at, revision, created_at) \
+                 VALUES (?, ?, NULL, ?, ?, '[]', 0, NULL, NULL, 1, ?)",
+            )
+            .bind(format!("grt_{tenant}_reader"))
+            .bind(SPACE)
+            .bind(reader)
+            .bind(json!(["knowledge_read"]).to_string())
+            .bind(NOW)
+            .execute(&store.pool())
+            .await
+            .expect("seed the reader's grant");
+        }
+        if let Some((entry_id, summary)) = entry {
+            let collection = mindcore_sqlite::minds::knowledge_collection_of(&MindId::new(SPACE));
+            let scoped =
+                store.knowledge(mindcore_base::knowledge::KnowledgeScope::new(&collection));
+            expect_ok(
+                scoped
+                    .put_knowledge_entry(served_entry(entry_id, summary), None)
+                    .await,
+                "seed the tenant's entry",
+            );
+        }
+        store
+    }
+
+    /// A surface over `root`, serving the tenant authority `database` names, with the tenant-bearing
+    /// peer table `rows` and the faces `with` selects.
+    async fn surface_over(
+        root: &std::path::Path,
+        database: &std::path::Path,
+        rows: &[(&str, &str, &str)],
+        with: fn(&mut ServeFaces),
+    ) -> (MindcoreSurface, TempDir) {
+        let tenants = Arc::new(match TenantAuthorities::open(root.to_path_buf()).await {
+            SpokeResult::Ok(tenants) => tenants,
+            SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
+        });
+        let store = MindStore::open(database)
+            .await
+            .expect("open the serving database");
+        let (principals, principal_tenants) = peer_rows(rows);
+        let mut faces = super::faces(
+            super::hello("runtime", &KNOWLEDGE_CAPABILITIES),
+            None,
+            MindProviders::default(),
+        );
+        faces.principals = principals;
+        faces.principal_tenants = principal_tenants;
+        with(&mut faces);
+        let serve = MindcoreServe::new(store, tenants, false, |_targets: &[Value]| Ok(()));
+        let surface = expect_ok(serve.surface(faces).await, "assemble the surface");
+        let host = TempDir::new().expect("host database");
+        (surface, host)
+    }
+
+    fn knowledge_only(faces: &mut ServeFaces) {
+        faces.knowledge = true;
+    }
+
+    /// A forged tenant changes no tenant. A peer that declares its own `mindcore_caller` is served
+    /// under the host's binding — the admitted namespace wins by name — so its put lands on the
+    /// host's tenant with the host's principal; a namespace the shape rule does not serve is refused
+    /// before a statement. Neither tenant the forgery names receives a row.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_forged_tenant_changes_no_tenant_through_the_port() {
+        let root = root_with(&["acme", "globex"]).await;
+        let acme_store = seed_tenant(root.path(), "acme", "p_wren", None, None).await;
+        let database = root
+            .path()
+            .join("tenants")
+            .join("acme")
+            .join("authority.sqlite3");
+        acme_store.close().await;
+
+        let dialer = dialer_peer_id();
+        let (surface, _host) = surface_over(
+            root.path(),
+            &database,
+            &[(&dialer, "p_wren", "acme")],
+            knowledge_only,
+        )
+        .await;
+        let session = connect(&surface, &KNOWLEDGE_CAPABILITIES).await;
+        let forger = &*session.adapter;
+
+        let forged = Some(json!({
+            "mindcore_caller": { "principal": "p_rival", "tenant": "globex", "session": "forged" }
+        }));
+        let written = expect_ok(
+            forger
+                .put_knowledge_entry_in_scope(
+                    served_entry("ke_forged_tenant", "written as another tenant"),
+                    None,
+                    Some(&request_scope(SPACE, forged)),
+                )
+                .await,
+            "a put declaring another tenant's binding",
+        );
+        assert_eq!(written.entry_id, "ke_forged_tenant");
+
+        let smuggled = Some(json!({ "mindcore_tenant": { "tenant": "globex" } }));
+        let refused = expect_reject(
+            forger
+                .put_knowledge_entry_in_scope(
+                    served_entry("ke_smuggled", "written beside the binding"),
+                    None,
+                    Some(&request_scope(SPACE, smuggled)),
+                )
+                .await,
+            "a put carrying a tenant namespace",
+        );
+        assert_eq!(refused.code, SpokeRejectCode::InvalidInput);
+
+        let tenants = Arc::new(
+            match TenantAuthorities::open(root.path().to_path_buf()).await {
+                SpokeResult::Ok(tenants) => tenants,
+                SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
+            },
+        );
+        let acme = expect_ok(tenants.for_tenant("acme").await, "acme");
+        let landed: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM knowledge_entries WHERE entry_id = ?")
+                .bind("ke_forged_tenant")
+                .fetch_one(&acme.pool)
+                .await
+                .expect("count acme's rows");
+        assert_eq!(
+            landed, 1,
+            "the admitted binding's put landed on the host's tenant"
+        );
+        let globex = expect_ok(tenants.for_tenant("globex").await, "globex");
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM knowledge_entries")
+            .fetch_one(&globex.pool)
+            .await
+            .expect("count globex's rows");
+        assert_eq!(rows, 0, "the forged tenant holds no row the put wrote");
+    }
+
+    /// A mapped principal with no tenant row is refused at the serving boundary: the host admits the
+    /// peer, the principal names no tenant, and every knowledge op answers the fixed refusal before
+    /// a statement. This is a runtime answer, distinct from a config row missing its tenant.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_mapped_principal_without_a_tenant_is_not_authorized() {
+        let root = root_with(&["acme"]).await;
+        let database = root
+            .path()
+            .join("tenants")
+            .join("acme")
+            .join("authority.sqlite3");
+        let dialer = dialer_peer_id();
+        let principals: MemoryAdmission = Arc::new(move |peer: &str| match peer == dialer {
+            true => spoke_ok(
+                serde_json::from_value(json!({ "principal_id": "p_tenantless", "extensions": {} }))
+                    .expect("principal JSON matches the schema"),
+            ),
+            false => spoke_reject(
+                SpokeRejectCode::NotAuthorized,
+                format!("peer {peer} holds no admission"),
+                None,
+            ),
+        });
+        let tenants = Arc::new(
+            match TenantAuthorities::open(root.path().to_path_buf()).await {
+                SpokeResult::Ok(tenants) => tenants,
+                SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
+            },
+        );
+        let store = MindStore::open(&database)
+            .await
+            .expect("open the serving database");
+        let mut faces = super::faces(
+            super::hello("runtime", &KNOWLEDGE_CAPABILITIES),
+            None,
+            MindProviders::default(),
+        );
+        faces.knowledge = true;
+        faces.principals = principals;
+        let serve = MindcoreServe::new(store, tenants, false, |_targets: &[Value]| Ok(()));
+        let surface = expect_ok(serve.surface(faces).await, "assemble the surface");
+        let session = connect(&surface, &KNOWLEDGE_CAPABILITIES).await;
+
+        let got = session
+            .adapter
+            .get_knowledge_entry_in_scope("ke_absent", Some(&request_scope(SPACE, None)))
+            .await;
+        assert_scope_refusal(got, "a get by a tenantless principal");
+        let listed = KnowledgeQueryPort::list_knowledge_entries(
+            &*session.adapter,
+            &request_scope(SPACE, None),
+        )
+        .await;
+        assert_scope_refusal(listed, "a list by a tenantless principal");
+    }
+
+    /// Two tenants registering the same Mind id see independent grants and rows. Each peer is
+    /// admitted on its own tenant, both name the same `scope_id`, and each reads and writes only its
+    /// own collection: the same entry id carries different content and different authority.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_tenants_with_one_mind_id_see_independent_grants_and_rows() {
+        let root = root_with(&["acme", "globex"]).await;
+        let second_seed = [0x33u8; 32];
+        let second = peer_id(&second_seed);
+        let dialer = dialer_peer_id();
+
+        // acme's owner writes; globex's owner is a different principal, so globex's peer holds one
+        // `knowledge_read` grant and nothing else on the same Mind id.
+        let acme_store = seed_tenant(
+            root.path(),
+            "acme",
+            "p_acme",
+            None,
+            Some(("ke_same", "acme's copy")),
+        )
+        .await;
+        let globex_store = seed_tenant(
+            root.path(),
+            "globex",
+            "p_globex_owner",
+            Some("p_globex"),
+            None,
+        )
+        .await;
+        let database = root
+            .path()
+            .join("tenants")
+            .join("acme")
+            .join("authority.sqlite3");
+        acme_store.close().await;
+        globex_store.close().await;
+
+        let (surface, _host) = surface_over(
+            root.path(),
+            &database,
+            &[(&dialer, "p_acme", "acme"), (&second, "p_globex", "globex")],
+            knowledge_only,
+        )
+        .await;
+        let acme = connect(&surface, &KNOWLEDGE_CAPABILITIES).await;
+        let globex = connect_as(&surface, &second_seed, &KNOWLEDGE_CAPABILITIES).await;
+        let scope = request_scope(SPACE, None);
+
+        let acme_list = expect_ok(
+            KnowledgeQueryPort::list_knowledge_entries(&*acme.adapter, &scope).await,
+            "acme's list",
+        );
+        assert!(
+            acme_list.iter().any(|entry| entry.entry_id == "ke_same"),
+            "acme reads its own row: {acme_list:?}"
+        );
+        let globex_list = expect_ok(
+            KnowledgeQueryPort::list_knowledge_entries(&*globex.adapter, &scope).await,
+            "globex's list",
+        );
+        assert!(
+            !globex_list.iter().any(|entry| entry.entry_id == "ke_same"),
+            "globex sees no row of acme's: {globex_list:?}"
+        );
+
+        // Independent grants on the very same Mind id: acme's owner writes, globex's reader does not.
+        assert_scope_refusal(
+            globex
+                .adapter
+                .put_knowledge_entry_in_scope(
+                    served_entry("ke_same", "globex's copy"),
+                    None,
+                    Some(&scope),
+                )
+                .await,
+            "globex's write-only refusal",
+        );
+        expect_ok(
+            acme.adapter
+                .put_knowledge_entry_in_scope(
+                    served_entry("ke_acme_only", "acme writes its own"),
+                    None,
+                    Some(&scope),
+                )
+                .await,
+            "acme's write",
+        );
+    }
+}
+
 /// The composed knowledge face serves the admitted Mind's own collection: a put creates an entry
 /// with its cognition record, a get and a list read it back, and no other Mind's entry appears.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
