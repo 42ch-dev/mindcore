@@ -147,17 +147,26 @@ function listRealDocuments({ repo, dir, commit }, collections) {
   return documents;
 }
 
-// §2: when two repositories would produce one `(collection, entry_id)`, both carry `<repo>/`.
+// §2: the corpus index file of specs/knowledge/adr is carried by more than one pinned repository,
+// so it always carries its repo prefix. That keeps a document's ref identical in every bucket,
+// and covers any further collision the same way.
 function disambiguate(documents) {
-  const seen = new Map();
+  const counts = new Map();
   for (const doc of documents) {
     const key = `${doc.collection}/${doc.entry_id}`;
-    seen.set(key, (seen.get(key) ?? 0) + 1);
+    counts.set(key, (counts.get(key) ?? 0) + 1);
   }
   for (const doc of documents) {
-    if (seen.get(`${doc.collection}/${doc.entry_id}`) > 1) {
+    const isIndex = doc.entry_id === "README" && AGENT_CORPUS.includes(doc.collection);
+    if (isIndex || counts.get(`${doc.collection}/${doc.entry_id}`) > 1) {
       doc.entry_id = `${doc.repo}/${doc.entry_id}`;
     }
+  }
+  const seen = new Set();
+  for (const doc of documents) {
+    const key = `${doc.collection}/${doc.entry_id}`;
+    if (seen.has(key)) throw new Exit(2, `${doc.repo}: ${key} collides with another document`);
+    seen.add(key);
   }
 }
 
