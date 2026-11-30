@@ -72,6 +72,26 @@ pub enum Release {
     /// The row cannot be released by any pass: a target has a head no durable evidence explains.
     /// Everything was left untouched — the attempt may still publish — and the row needs a person.
     NeedsDecision,
+    /// This request published a target and its I2 write never landed: the claim is repaired to
+    /// `published` and the row stays `staging`, because a released row for a durable publication
+    /// would deny its own document. The **next receipt read** finishes the row from the settled
+    /// record or the head's attribution (`write-entry-orchestration.md` §2.2 rows 3 and 5), which
+    /// is the only writer of a terminal receipt.
+    AwaitingReceipt,
+}
+
+/// What this request's targets prove, before anything is revoked or released.
+///
+/// Three answers, because the release has three different obligations: nothing published is free
+/// to release, a proven publication must not be released at all, and an unproven head is neither —
+/// it needs a person.
+enum Evidence {
+    /// No target of this request has a head: nothing is published, so I3 may run.
+    Nothing,
+    /// At least one target's head is this request's publication (settled record or attribution).
+    Published,
+    /// A head exists that no durable evidence names as this request's.
+    Unexplained,
 }
 
 /// The daemon's sweeper: one pass over every tenant's authority and document store.
@@ -231,7 +251,9 @@ impl Sweeper {
                         report.skipped.push(request_id);
                     }
                     SpokeResult::Ok(Release::NotReleased) => handled += 1,
-                    SpokeResult::Ok(Release::NeedsDecision) => {
+                    SpokeResult::Ok(Release::NeedsDecision | Release::AwaitingReceipt) => {
+                        // A row awaiting its receipt is finished by the next read, not by a pass;
+                        // it consumes no budget, so the rows behind it stay reachable.
                         report.skipped.push(request_id);
                         continue;
                     }
@@ -294,16 +316,27 @@ pub async fn release(
     // and re-refused on every pass: the document id would be blocked forever with no automatic exit.
     // Checking first keeps that state observable and leaves the attempt live, so the write that
     // produced the head can still finish.
-    if let SpokeResult::Reject(reject) = repair_published(pool, store, observed).await {
+    match repair_published(pool, store, observed).await {
+        SpokeResult::Ok(Evidence::Nothing) => {}
+        // A durable publication this request owns is never released. The claim is already repaired,
+        // so the read routes to the file store; releasing would mark the row `released` while its
+        // document stands, and no later pass could tell the two apart. The attempt is left live:
+        // the next receipt read is what finishes the row.
+        SpokeResult::Ok(Evidence::Published) => {
+            return SpokeResult::Ok(Release::AwaitingReceipt);
+        }
         // Nothing is touched: the attempt may still be the one about to publish, so its staging set
         // must survive, and the claim must not move. The row is reported as skipped rather than
         // counted as a failure on every pass — it needs a person, not a retry — and the message
         // names what could not be explained.
-        eprintln!(
-            "mindcore sweeper: {} needs a decision: {reject:?}",
-            observed.request_id
-        );
-        return SpokeResult::Ok(Release::NeedsDecision);
+        SpokeResult::Ok(Evidence::Unexplained) => {
+            eprintln!(
+                "mindcore sweeper: {} needs a decision: a target's head names no live request",
+                observed.request_id
+            );
+            return SpokeResult::Ok(Release::NeedsDecision);
+        }
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     }
     if let Some(attempt) = &observed.attempt {
         let credential = AttemptCredential(attempt.clone());
@@ -361,7 +394,7 @@ async fn repair_published(
     pool: &SqlitePool,
     store: &GitDocumentStore,
     observed: &WriteIntent,
-) -> SpokeResult<()> {
+) -> SpokeResult<Evidence> {
     let operation = match operation_id(&observed.principal_id, &observed.request_id) {
         Ok(operation) => operation,
         Err(error) => {
@@ -380,22 +413,20 @@ async fn repair_published(
             )))
         }
     };
+    let mut published = false;
     for target in &observed.targets {
-        // R3 touches only this request's own reservations. An update or delete legitimately
-        // targets a document another request already published, so its claim is `published` (or
-        // another request's) and there is nothing here to repair or delete; I3's owner- and
-        // state-guarded delete leaves it alone.
-        let claim = match read_claim(pool, &target.collection, &target.entry_id).await {
-            SpokeResult::Ok(Some(claim)) => claim,
-            SpokeResult::Ok(None) => continue,
+        // This request holds a live reservation only while its write can still land; a claim
+        // another pass promoted, or one an update legitimately found `published`, is not its own.
+        // The reservation is what makes an unexplained head this request's problem.
+        let reserved = match read_claim(pool, &target.collection, &target.entry_id).await {
+            SpokeResult::Ok(Some(claim)) => {
+                claim.state == ClaimState::Reserved
+                    && claim.principal_id.as_deref() == Some(observed.principal_id.as_str())
+                    && claim.request_id.as_deref() == Some(observed.request_id.as_str())
+            }
+            SpokeResult::Ok(None) => false,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        if claim.state != ClaimState::Reserved
-            || claim.principal_id.as_deref() != Some(observed.principal_id.as_str())
-            || claim.request_id.as_deref() != Some(observed.request_id.as_str())
-        {
-            continue;
-        }
         let document = DocumentRef {
             collection: target.collection.clone(),
             entry_id: target.entry_id.clone(),
@@ -412,6 +443,9 @@ async fn repair_published(
         if head.is_none() {
             continue;
         }
+        // Two independent proofs of *this* request's publication: the settled record of its batch,
+        // and the head commit's own attribution. Either one means the write landed even though its
+        // I2 did not, so the row must not be released.
         let settled = record.as_ref().is_some_and(|record| {
             record.outcomes.iter().any(|outcome| {
                 outcome.collection == target.collection
@@ -434,10 +468,19 @@ async fn repair_published(
                 }
             };
         if !proven {
-            return SpokeResult::Reject(internal(format!(
-                "the target {}/{} has a head but no durable evidence names request {}",
-                target.collection, target.entry_id, observed.request_id
-            )));
+            // A head this request never reserved is somebody else's document — an update against a
+            // published target is exactly that — so nothing of this request's is out there and the
+            // release may proceed. A head behind this request's own reservation is the crash
+            // window where the write may have landed without leaving proof.
+            if reserved {
+                return SpokeResult::Ok(Evidence::Unexplained);
+            }
+            continue;
+        }
+        published = true;
+        if !reserved {
+            // Already repaired by an earlier pass, or by the read that answered the publication.
+            continue;
         }
         let claim = ClaimTarget {
             collection: &target.collection,
@@ -448,7 +491,11 @@ async fn repair_published(
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         }
     }
-    SpokeResult::Ok(())
+    SpokeResult::Ok(if published {
+        Evidence::Published
+    } else {
+        Evidence::Nothing
+    })
 }
 
 fn internal(message: impl Into<String>) -> SpokeReject {
@@ -1056,8 +1103,13 @@ mod tests {
         std::fs::remove_file(&guard).expect("release the head lock");
         let report = sweep(&sweeper(&world, 64)).await;
         assert_eq!(report.settled, vec![operation.key()]);
-        assert_eq!(report.released, vec!["req-batch".to_string()]);
-        assert!(report.skipped.is_empty());
+        // Settlement published the busy target, so the row now has durable publication evidence:
+        // the pass repairs the claim and leaves the row for its receipt read, never releases it.
+        assert!(
+            report.released.is_empty(),
+            "a released row for a durable publication denies its document"
+        );
+        assert_eq!(report.skipped, vec!["req-batch".to_string()]);
         assert!(tenant.store.pending_batches().expect("pending").is_empty());
         assert!(
             tenant
@@ -1067,17 +1119,37 @@ mod tests {
                 .is_some(),
             "the batch settled"
         );
-        let released = read_row(&tenant.db, PRINCIPAL, "req-batch").await;
-        assert_eq!(released.state, IntentState::Released);
+        let awaiting = read_row(&tenant.db, PRINCIPAL, "req-batch").await;
+        assert_eq!(awaiting.state, IntentState::Staging);
+        assert_eq!(awaiting.receipt, None, "a pass writes no terminal receipt");
 
-        // The settled record is durable and is not settled a second time.
+        // The first pass settled the decision, so a second one settles nothing; the row is still
+        // awaiting its receipt, and no pass releases it.
+        let again = sweep(&sweeper(&world, 64)).await;
+        assert_eq!(again.settled, Vec::<String>::new());
+        assert!(
+            again.released.is_empty(),
+            "the row is never released while its publication stands: {again:?}"
+        );
+        assert_eq!(again.skipped, vec!["req-batch".to_string()]);
+
+        // The read repair finishes the row.
+        assert!(matches!(
+            expect_ok(
+                receipt(&tenant.db.pool, &tenant.store, PRINCIPAL, "req-batch").await,
+                "the receipt"
+            ),
+            Receipt::Committed(_)
+        ));
+        let settled = read_row(&tenant.db, PRINCIPAL, "req-batch").await;
+        assert_eq!(settled.state, IntentState::Settled);
         assert_eq!(sweep(&sweeper(&world, 64)).await, SweepReport::default());
         assert!(tenant
             .store
             .settled_outcome(&operation)
             .expect("settled")
             .is_some());
-        assert_eq!(read_row(&tenant.db, PRINCIPAL, "req-batch").await, released);
+        assert_eq!(read_row(&tenant.db, PRINCIPAL, "req-batch").await, settled);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1245,7 +1317,11 @@ mod tests {
 
         let report = sweep(&sweeper(&world, 64)).await;
         assert_eq!(report.settled, vec![operation.key()]);
-        assert_eq!(report.released, vec!["req-crash".to_string()]);
+        assert!(
+            report.released.is_empty(),
+            "the publication is durable, so the row is never released: {report:?}"
+        );
+        assert_eq!(report.skipped, vec!["req-crash".to_string()]);
         for entry_id in entries {
             let claim = expect_ok(
                 read_claim(&tenant.db.pool, COLLECTION, entry_id).await,
@@ -1255,6 +1331,11 @@ mod tests {
             assert_eq!(claim.state, ClaimState::Published, "{entry_id}");
             assert!(claim.principal_id.is_none() && claim.request_id.is_none());
         }
+        assert_eq!(
+            read_row(&tenant.db, PRINCIPAL, "req-crash").await.state,
+            IntentState::Staging,
+            "the row awaits its receipt, it is not released"
+        );
         assert!(matches!(
             expect_ok(
                 receipt(&tenant.db.pool, &tenant.store, PRINCIPAL, "req-crash").await,
@@ -1514,6 +1595,127 @@ mod tests {
                 .expect("head")
                 .is_some(),
             "the document is never disturbed"
+        );
+    }
+    /// A published batch whose I2 never landed is never released.
+    ///
+    /// This is the row a failed step-7 write leaves: the batch is decided and settlement wrote its
+    /// record, but `write_intents` is still `staging` and the claim still `reserved`. A pass that
+    /// repaired the claim and then ran I3 would mark the row `released` while its publication is
+    /// durable — a row that denies its own document. The pass must instead leave the row `staging`
+    /// for the next receipt read to finish.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_published_batch_without_its_i2_is_not_released() {
+        let world = world(&["acme"]).await;
+        let tenant = &world.tenants["acme"];
+        let entries = ["spec.a", "spec.b"];
+        admit(&tenant.db, PRINCIPAL, "req-orphan", &entries, EXPIRED).await;
+        let attempt = begin_attempt(
+            &tenant.db,
+            &tenant.store,
+            PRINCIPAL,
+            "req-orphan",
+            &entries,
+            EXPIRED,
+        )
+        .await;
+        let alpha = stage(&tenant.store, &attempt, PRINCIPAL, "req-orphan", "spec.a").await;
+        let beta = stage(&tenant.store, &attempt, PRINCIPAL, "req-orphan", "spec.b").await;
+        let operation = operation(PRINCIPAL, "req-orphan");
+        let decided = tenant
+            .store
+            .publish_batch_typed(&operation, &attempt, &[alpha, beta], None, false)
+            .await
+            .expect("the decision");
+        assert!(
+            decided.is_committed(),
+            "both targets published: {decided:?}"
+        );
+
+        // The state a failed I2 leaves: decision and record durable, the row still `staging`, and
+        // the claims still `reserved` — settlement ran, so the record exists.
+        tenant.store.settle_pending().expect("the settlement");
+        assert!(
+            tenant
+                .store
+                .settled_outcome(&operation)
+                .expect("settled")
+                .is_some(),
+            "the settled record is durable"
+        );
+        let before = read_row(&tenant.db, PRINCIPAL, "req-orphan").await;
+        assert_eq!(before.state, IntentState::Staging);
+        assert_eq!(before.receipt, None, "no receipt was written");
+        for entry_id in entries {
+            let claim = expect_ok(
+                read_claim(&tenant.db.pool, COLLECTION, entry_id).await,
+                "the claim",
+            );
+            assert_eq!(
+                claim.as_ref().map(|claim| claim.state),
+                Some(ClaimState::Reserved),
+                "the reservation the failed I2 left: {claim:?}"
+            );
+        }
+
+        // One pass. The proof sees published targets, so nothing is released and nothing is revoked.
+        let report = sweep(&sweeper(&world, 64)).await;
+        assert!(
+            report.released.is_empty(),
+            "a durable publication is never released: {report:?}"
+        );
+        assert_eq!(report.skipped, vec!["req-orphan".to_string()]);
+
+        // The claim is repaired, the head stands, and the row is *not* `released`.
+        for entry_id in entries {
+            let claim = expect_ok(
+                read_claim(&tenant.db.pool, COLLECTION, entry_id).await,
+                "the claim",
+            );
+            assert_eq!(
+                claim.as_ref().map(|claim| claim.state),
+                Some(ClaimState::Published),
+                "the pass repaired the claim: {claim:?}"
+            );
+        }
+        let document = mindcore_spi::knowledge::DocumentRef {
+            collection: COLLECTION.to_string(),
+            entry_id: "spec.a".to_string(),
+        };
+        assert_eq!(
+            tenant
+                .store
+                .head(&document)
+                .await
+                .expect("head")
+                .map(|head| head.version),
+            Some(1),
+            "the publication stands"
+        );
+        let after = read_row(&tenant.db, PRINCIPAL, "req-orphan").await;
+        assert_ne!(
+            after.state,
+            IntentState::Released,
+            "a released row for a durable publication denies its own document"
+        );
+        assert_eq!(after.state, IntentState::Staging);
+        assert_eq!(after.receipt, None, "the pass writes no terminal receipt");
+
+        // The next read finishes the row from the settled record.
+        let answered = expect_ok(
+            receipt(&tenant.db.pool, &tenant.store, PRINCIPAL, "req-orphan").await,
+            "the receipt read",
+        );
+        let outcomes = match answered {
+            Receipt::Committed(outcomes) => outcomes,
+            other => panic!("the receipt answers committed, not {other:?}"),
+        };
+        assert!(outcomes.iter().all(|outcome| outcome.published));
+        let settled = read_row(&tenant.db, PRINCIPAL, "req-orphan").await;
+        assert_eq!(settled.state, IntentState::Settled);
+        assert_eq!(
+            settled.receipt,
+            Some(mindcore_sqlite::entry::ReceiptState::Committed)
         );
     }
 }
