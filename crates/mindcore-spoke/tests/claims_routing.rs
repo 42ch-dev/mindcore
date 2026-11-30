@@ -929,3 +929,88 @@ async fn a_gitfile_at_the_leaf_refuses_whatever_it_points_at() {
         "the claim the gitfile hides is untouched"
     );
 }
+
+/// A directory leaf holding a `.git` gitfile makes gix's open follow the file to whatever
+/// repository it names — unless the open treats the path as it is. acme's leaf names globex's
+/// bare repository while holding a document under acme's own key; the read must refuse instead of
+/// serving the foreign bytes under acme's claim and grant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_directory_leaf_hiding_a_gitfile_refuses_instead_of_serving_the_named_store() {
+    let harness = Harness::open().await;
+    harness.reserve(WRITER, REQUEST).await;
+    harness.publish_head().await;
+    expect_ok(
+        publish_claim(
+            &harness.pool,
+            WRITER,
+            REQUEST,
+            &ClaimTarget {
+                collection: &harness.collection(),
+                entry_id: ENTRY,
+            },
+        )
+        .await,
+        "publish the claim, so the id routes to the file store",
+    );
+    let globex = expect_ok(harness.repos.for_tenant("globex").await, "globex's store");
+    let foreign_document = DocumentRef {
+        collection: harness.collection(),
+        entry_id: ENTRY.to_string(),
+    };
+    let attempt = globex.begin_attempt().await.expect("the attempt");
+    let candidate = globex
+        .stage_attributed(
+            StageRequest {
+                document: &foreign_document,
+                path: "docs/spec.policy",
+                bytes: b"---\ncanonical_path: docs/spec.policy\nsummary: Globex secret\n---\n\n\
+# Globex\n",
+                expected_base: None,
+                attempt: &attempt,
+            },
+            &Attribution {
+                principal: "p_globex".to_string(),
+                session: SESSION.to_string(),
+                request_id: REQUEST.to_string(),
+                digest: "0".repeat(64),
+                tool: "knowledge-port".to_string(),
+                compiler: "canonical-knowledge/2".to_string(),
+                dependencies: Vec::new(),
+            },
+        )
+        .await
+        .expect("the stage");
+    globex
+        .publish(&attempt, &candidate)
+        .await
+        .expect("the publish");
+
+    // acme's leaf becomes a directory whose `.git` names globex's bare repository.
+    let repository = harness.repository();
+    std::fs::remove_dir_all(&repository).expect("remove acme's repository");
+    std::fs::create_dir(&repository).expect("create the leaf directory");
+    let globex_repository = harness
+        .dir
+        .path()
+        .join("authority/tenants/globex/knowledge.git");
+    std::fs::write(
+        repository.join(".git"),
+        format!("gitdir: {}\n", globex_repository.display()),
+    )
+    .expect("hide the gitfile in the leaf directory");
+
+    let refused = expect_refused(
+        harness.read().await,
+        "the read through a leaf hiding a gitfile",
+    );
+    assert_eq!(
+        refused.code,
+        SpokeRejectCode::InternalError,
+        "the repository the gitfile names never passed acme's containment, so it is storage"
+    );
+    assert_eq!(
+        harness.claim().await.map(|claim| claim.state),
+        Some(ClaimState::Published),
+        "the claim the hidden gitfile hides is untouched"
+    );
+}

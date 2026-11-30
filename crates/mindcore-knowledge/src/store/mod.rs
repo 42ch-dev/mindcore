@@ -834,13 +834,21 @@ pub struct ExportedVersion {
 impl ReadOnlyStore {
     /// Open the bare repository at `path` for reading and refuse anything else.
     ///
-    /// The same open [`Repo::open`] performs minus the sentinel write: a working tree is refused,
-    /// the bounded ref-lock timeouts stay, and no object or ref is touched.
+    /// The path is opened **as it is**: no `.git` probing and no upward discovery. A caller has
+    /// already judged the directory it names, so the repository that opens must be exactly that
+    /// directory — a `gitfile` hidden inside it, or a link, cannot redirect the open to a
+    /// repository that never passed the caller's checks. A working tree is refused, the bounded
+    /// ref-lock timeouts stay, and no object or ref is touched.
     pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, KnowledgeError> {
         let path = path.as_ref().to_path_buf();
-        let repo = open_with_bounded_ref_locks(&path)
-            .map_err(provider_failed)?
-            .into_sync();
+        let repo = gix::open_opts(
+            &path,
+            gix::open::Options::default()
+                .open_path_as_is(true)
+                .config_overrides(["core.filesRefLockTimeout=250", "core.packedRefsTimeout=250"]),
+        )
+        .map_err(provider_failed)?
+        .into_sync();
         if repo.work_dir().is_some() {
             return Err(KnowledgeError::ProviderFailed(format!(
                 "{} is not usable as a store: a bare repository is required",
