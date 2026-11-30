@@ -197,13 +197,19 @@ export function splitBlocks(text) {
   return blocks;
 }
 
-/** §3: one derived document, a pure function of the bucket's sorted real documents and `n`. */
-export function deriveDocument(bucket, n, real) {
+/**
+ * §3 step 2: `R`, the real documents that carry at least one block. A zero-block document stays a
+ * real document of the bucket but can never contribute, so it is not a candidate. The pool is a
+ * property of the bucket, so a build computes it once and hands it to every derived document.
+ */
+export function derivationPool(real) {
+  return real.filter((doc) => /\S/.test(doc.text));
+}
+
+/** §3: one derived document, a pure function of the bucket's eligible pool and `n`. */
+export function deriveDocument(bucket, n, pool) {
   const entryId = `d-${String(n).padStart(4, "0")}`;
   const h = createHash("sha256").update(`derive/v1|${bucket}|${n}`).digest();
-  // §3 step 2: `R` is the real documents that carry at least one block. A zero-block document
-  // stays a real document of the bucket but can never contribute, so it is not a candidate.
-  const pool = real.filter((doc) => splitBlocks(doc.text).length > 0);
   const m = pool.length;
   if (m < 2) throw new Exit(2, `${bucket}: derivation needs at least two real documents with a block, found ${m}`);
   const i = h.readUInt32BE(0) % m;
@@ -259,8 +265,9 @@ function buildDocuments(bucket, sources) {
     derived_from: [],
     bytes: doc.bytes,
   }));
+  const pool = derivationPool(real);
   for (let n = 1; n <= BUCKET_COUNTS[bucket].derived; n += 1) {
-    documents.push(deriveDocument(bucket, n, real));
+    documents.push(deriveDocument(bucket, n, pool));
   }
   return documents;
 }

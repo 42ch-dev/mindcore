@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 
-import { deriveDocument, splitBlocks } from './build-corpus.mjs';
+import { derivationPool, deriveDocument, splitBlocks } from './build-corpus.mjs';
 import {
   ManifestError,
   parseManifest,
@@ -152,6 +152,26 @@ test('splitBlocks separates on blank lines and keeps heading blocks intact', () 
   assert.deepEqual(splitBlocks('only\n'), ['only']);
 });
 
+// QC2 F-009: the eligible pool is a property of the bucket, so a build computes it once and every
+// derived document selects from it. `deriveDocument` therefore takes the pool, never the raw real
+// list, and cannot re-split the corpus per document.
+test('derivationPool keeps block-carrying documents and is computed once per build', () => {
+  const real = [
+    { collection: 'specs', entry_id: 'empty', text: '' },
+    { collection: 'specs', entry_id: 'blank', text: ' \n\t\n' },
+    { collection: 'specs', entry_id: 'a', text: 'a one\n\na two' },
+  ];
+  const pool = derivationPool(real);
+  assert.deepEqual(
+    pool.map((doc) => doc.entry_id),
+    ['a'],
+  );
+  // A document with text but no blank line still carries one block and stays eligible.
+  assert.equal(derivationPool([{ collection: 'specs', entry_id: 'single', text: 'only' }]).length, 1);
+  // The pool is what `deriveDocument` consumes; a one-candidate pool is the m < 2 refusal.
+  assert.throws(() => deriveDocument('bucket-100', 1, pool), /needs at least two real documents/);
+});
+
 // §3 step 2 / N5, focused: `R` excludes zero-block documents, so a selection that would land on
 // one under the unfiltered pool must land on a real contributor instead. With five documents the
 // old arithmetic picks `empty` at n=2 and n=4, which is why those two numbers are pinned here.
@@ -164,7 +184,7 @@ test('deriveDocument never selects a zero-block document as R[i] or R[j]', () =>
     { collection: 'specs', entry_id: 'c', text: 'c one\n\nc two' },
   ];
   for (let n = 1; n <= 8; n += 1) {
-    const derived = deriveDocument('bucket-100', n, real);
+    const derived = deriveDocument('bucket-100', n, derivationPool(real));
     const from = derived.derived_from.map((ref) => ref.entry_id);
     assert.equal(from.length, 2, `d-${n} did not name two sources`);
     for (const id of ['empty', 'blank']) {
@@ -184,8 +204,8 @@ test('deriveDocument is deterministic and takes at most half of each source', ()
     entry_id: id,
     text: ['first', 'second', 'third', 'fourth'].map((line) => `${id} ${line}`).join('\n\n'),
   }));
-  const once = deriveDocument('bucket-100', 1, real);
-  const twice = deriveDocument('bucket-100', 1, real);
+  const once = deriveDocument('bucket-100', 1, derivationPool(real));
+  const twice = deriveDocument('bucket-100', 1, derivationPool(real));
 
   assert.deepEqual(once.document_ref, { collection: 'derived', entry_id: 'd-0001' });
   assert.equal(once.kind, 'derived');
@@ -193,7 +213,7 @@ test('deriveDocument is deterministic and takes at most half of each source', ()
   assert.equal(once.path, 'derived/d-0001.md');
   assert.deepEqual(once.bytes, twice.bytes);
   assert.equal(once.digest, twice.digest);
-  assert.notEqual(once.digest, deriveDocument('bucket-1k', 1, real).digest);
+  assert.notEqual(once.digest, deriveDocument('bucket-1k', 1, derivationPool(real)).digest);
 
   const [i, j] = once.derived_from;
   assert.notEqual(refKey(i), refKey(j));
