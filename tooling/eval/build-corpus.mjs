@@ -10,7 +10,7 @@ import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
   BUCKET_COUNTS,
@@ -36,7 +36,10 @@ const BUCKETS = {
   "bucket-1k": { repos: ["mindcore", "nexus", "spoke"], collections: [...AGENT_CORPUS, "docs"] },
 };
 
-const DEFAULT_OUT = ".mstar/iterations/020-eval-corpus/corpus";
+// Output and sources are resolved against the checkout, not the caller's directory, so the
+// guide's commands run the same from anywhere in the tree, worktrees included.
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
+const DEFAULT_OUT = join(REPO_ROOT, ".mstar", "iterations", "020-eval-corpus", "corpus");
 const MAX_BLOB = 1 << 28;
 
 const USAGE = `usage:
@@ -47,8 +50,8 @@ buckets:
   bucket-100  mindcore agent corpus (specs, knowledge, adr)      81 real +  19 derived
   bucket-1k   mindcore, nexus, spoke, agent corpus plus docs/   591 real + 409 derived
 
---source defaults to ../<repo> beside the working directory.
---out defaults to ${DEFAULT_OUT}.
+--source defaults to <repo> beside the main checkout.
+--out defaults to .mstar/iterations/020-eval-corpus/corpus in the checkout.
 --check exits 0 when the bucket matches its manifest, 1 on drift, and 2 on a usage error, a
 missing source, or a source whose HEAD is not the commit the manifest records.`;
 
@@ -96,8 +99,23 @@ function parseArgs(argv) {
   return args;
 }
 
+// Sibling checkouts of the main checkout: `--source` wins, and a worktree resolves the same
+// parent as the main checkout it was carved from.
+function defaultSourceParent() {
+  try {
+    const common = execFileSync("git", ["rev-parse", "--git-common-dir"], {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    return resolve(dirname(resolve(REPO_ROOT, common)), "..");
+  } catch {
+    return resolve(REPO_ROOT, "..");
+  }
+}
+
 function sourceDir(dirs, repo) {
-  const dir = resolve(dirs.get(repo) ?? join("..", repo));
+  const dir = resolve(dirs.get(repo) ?? join(defaultSourceParent(), repo));
   if (!existsSync(join(dir, ".git"))) {
     throw new Exit(2, `source ${repo} is not a git checkout at ${dir}; pass --source ${repo}=<path>`);
   }
