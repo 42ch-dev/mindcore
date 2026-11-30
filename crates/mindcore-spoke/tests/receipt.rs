@@ -15,8 +15,9 @@ use mindcore_spoke::entry::intent::{self, Admission};
 use mindcore_spoke::entry::receipt::{receipt, Outcome, Receipt};
 use mindcore_spoke::entry::TenantRepos;
 use mindcore_sqlite::entry::{
-    read_claim, read_intent, settle_intent, AdmittedTarget, ClaimState, ClaimTarget, IntentState,
-    NewIntent, ReceiptState, TargetOperation,
+    read_claim, read_findings, read_intent, read_staged_commits, record_staged_commits,
+    settle_intent, AdmittedTarget, ClaimState, ClaimTarget, Dependency, DependencyMove, FindingRow,
+    IntentState, NewIntent, ReceiptState, Settlement, StagedCommit, TargetOperation,
 };
 use mindcore_sqlite::{TenantAuthorities, TenantDb};
 use spoke_operations::SpokeResult;
@@ -164,6 +165,336 @@ async fn admit_as(
     );
 }
 
+/// Admit a request that declares dependencies, the way the gate's step 1b does.
+async fn admit_declaring(
+    pool: &SqlitePool,
+    principal_id: &str,
+    request_id: &str,
+    entry_ids: &[&str],
+    dependencies: &[Dependency],
+) {
+    let digest = "0".repeat(64);
+    let admitted: Vec<AdmittedTarget<'_>> = entry_ids
+        .iter()
+        .map(|entry_id| AdmittedTarget {
+            collection: COLLECTION,
+            entry_id,
+            operation: TargetOperation::Create,
+        })
+        .collect();
+    let intent = NewIntent {
+        principal_id,
+        request_id,
+        session_id: "session-7",
+        request_digest: &digest,
+        tool: "knowledge-port",
+        compiler: "canonical-knowledge/2",
+        targets: &admitted,
+        dependencies,
+        lease_expires_at: LEASE,
+    };
+    assert_eq!(
+        expect_ok(intent::admit(pool, &intent).await, "the admission"),
+        Admission::Fresh
+    );
+}
+
+/// Record step 4b's witness for one target, as the gate does before publishing.
+async fn witness(
+    pool: &SqlitePool,
+    principal_id: &str,
+    request_id: &str,
+    attempt_seq: i64,
+    entry_id: &str,
+    base: Option<&str>,
+    commit: &str,
+) {
+    let commits = [StagedCommit {
+        collection: COLLECTION.to_string(),
+        entry_id: entry_id.to_string(),
+        base: base.map(str::to_string),
+        commit: commit.to_string(),
+    }];
+    assert!(
+        expect_ok(
+            record_staged_commits(pool, principal_id, request_id, attempt_seq, &commits).await,
+            "the witness",
+        ),
+        "the intent still belongs to the attempt that staged it"
+    );
+}
+
+/// QC2 finding 2 / D35: the witness belongs to the attempt that staged the candidates. An older
+/// attempt that resumes after a release and a retry is refused, and the newer attempt's witness
+/// stands even when the older one writes afterwards.
+#[tokio::test]
+async fn a_stale_attempt_cannot_overwrite_a_newer_witness() {
+    let tenant = tenant().await;
+    admit(&tenant.db.pool, PRINCIPAL, REQUEST, &["spec.policy"]).await;
+    let first = tenant.store.begin_attempt().await.expect("attempt");
+    let old = stage(
+        &tenant.store,
+        &first,
+        "spec.policy",
+        PRINCIPAL,
+        REQUEST,
+        None,
+    )
+    .await;
+    // Attempt A records its witness at sequence 0.
+    witness(
+        &tenant.db.pool,
+        PRINCIPAL,
+        REQUEST,
+        0,
+        "spec.policy",
+        None,
+        &old.commit.0,
+    )
+    .await;
+
+    // A is revoked and the row advances to attempt B (sequence 1), which records its own candidate.
+    tenant.store.discard(&first).await.expect("revocation");
+    let observed = row(&tenant.db.pool, PRINCIPAL, REQUEST).await;
+    let second = tenant.store.begin_attempt().await.expect("attempt");
+    let advertised = [AdmittedTarget {
+        collection: COLLECTION,
+        entry_id: "spec.policy",
+        operation: TargetOperation::Create,
+    }];
+    let advanced = expect_ok(
+        intent::retry(&tenant.db.pool, &observed, &second.0, LEASE, &advertised).await,
+        "the retry",
+    );
+    assert_eq!(advanced, Some(1));
+    let fresh = stage(
+        &tenant.store,
+        &second,
+        "spec.policy",
+        PRINCIPAL,
+        REQUEST,
+        None,
+    )
+    .await;
+    witness(
+        &tenant.db.pool,
+        PRINCIPAL,
+        REQUEST,
+        1,
+        "spec.policy",
+        None,
+        &fresh.commit.0,
+    )
+    .await;
+
+    // A's late write at the old sequence is refused and changes nothing.
+    let stale = [StagedCommit {
+        collection: COLLECTION.to_string(),
+        entry_id: "spec.policy".to_string(),
+        base: None,
+        commit: old.commit.0.clone(),
+    }];
+    assert!(
+        !expect_ok(
+            record_staged_commits(&tenant.db.pool, PRINCIPAL, REQUEST, 0, &stale).await,
+            "the stale witness",
+        ),
+        "a stale attempt cannot overwrite a newer witness"
+    );
+    // The witness is append-only: the earlier attempt's candidate stays, the newer one joins it,
+    // and the stale write adds nothing. What a stale attempt cannot do is erase evidence.
+    let stored = expect_ok(
+        read_staged_commits(
+            &tenant.db.pool,
+            PRINCIPAL,
+            REQUEST,
+            COLLECTION,
+            "spec.policy",
+        )
+        .await,
+        "the stored witness",
+    );
+    assert_eq!(stored.len(), 2, "both attempts' candidates survive");
+    assert_eq!(stored[0].commit, old.commit.0);
+    assert_eq!(stored[1].commit, fresh.commit.0);
+}
+
+/// D37: an in-flight update whose head is still the staging base proves non-publication with one
+/// ref read — no ancestry query, so a poll that repeats while the attempt is live stays cheap.
+#[tokio::test]
+async fn an_in_flight_update_runs_no_ancestry_query() {
+    let tenant = tenant().await;
+    // Publish v1 by another request, so the update stages against a real base.
+    let base_attempt = tenant.store.begin_attempt().await.expect("attempt");
+    let v1 = stage(
+        &tenant.store,
+        &base_attempt,
+        "spec.policy",
+        "peer.globex",
+        "req-base",
+        None,
+    )
+    .await;
+    tenant
+        .store
+        .publish(&base_attempt, &v1)
+        .await
+        .expect("publish v1");
+
+    admit_as(
+        &tenant.db.pool,
+        PRINCIPAL,
+        REQUEST,
+        &["spec.policy"],
+        TargetOperation::Update,
+    )
+    .await;
+    let observed = row(&tenant.db.pool, PRINCIPAL, REQUEST).await;
+    let attempt = tenant.store.begin_attempt().await.expect("attempt");
+    let advertised = [AdmittedTarget {
+        collection: COLLECTION,
+        entry_id: "spec.policy",
+        operation: TargetOperation::Update,
+    }];
+    let advanced = expect_ok(
+        intent::retry(&tenant.db.pool, &observed, &attempt.0, LEASE, &advertised).await,
+        "the retry",
+    );
+    assert_eq!(advanced, Some(1));
+    let candidate = stage(
+        &tenant.store,
+        &attempt,
+        "spec.policy",
+        PRINCIPAL,
+        REQUEST,
+        Some(1),
+    )
+    .await;
+    witness(
+        &tenant.db.pool,
+        PRINCIPAL,
+        REQUEST,
+        1,
+        "spec.policy",
+        Some(&v1.commit.0),
+        &candidate.commit.0,
+    )
+    .await;
+
+    tenant.store.reset_ancestry_queries();
+    // The attempt is live and has not published: the head is the witness's base.
+    assert_eq!(
+        decide(&tenant, PRINCIPAL, REQUEST).await,
+        Receipt::InFlight,
+        "the attempt is live and the head has not moved"
+    );
+    assert_eq!(
+        tenant.store.ancestry_queries(),
+        0,
+        "head == base answers not-published without an ancestry query"
+    );
+}
+
+/// QC1-r3 P2 / precedence 3: a live attempt is not evidence of non-publication. A published
+/// single-document write whose I2 never landed, with the marker still live and the head superseded,
+/// answers `committed` at the candidate's version — never `in_flight`.
+#[tokio::test]
+async fn a_live_marker_does_not_hide_a_published_superseded_write() {
+    let tenant = tenant().await;
+    admit(&tenant.db.pool, PRINCIPAL, REQUEST, &["spec.policy"]).await;
+    let attempt = tenant.store.begin_attempt().await.expect("attempt");
+    let observed = row(&tenant.db.pool, PRINCIPAL, REQUEST).await;
+    let advertised = [AdmittedTarget {
+        collection: COLLECTION,
+        entry_id: "spec.policy",
+        operation: TargetOperation::Create,
+    }];
+    let advanced = expect_ok(
+        intent::retry(&tenant.db.pool, &observed, &attempt.0, LEASE, &advertised).await,
+        "the retry",
+    );
+    assert_eq!(advanced, Some(1));
+    let candidate = stage(
+        &tenant.store,
+        &attempt,
+        "spec.policy",
+        PRINCIPAL,
+        REQUEST,
+        None,
+    )
+    .await;
+    witness(
+        &tenant.db.pool,
+        PRINCIPAL,
+        REQUEST,
+        1,
+        "spec.policy",
+        None,
+        &candidate.commit.0,
+    )
+    .await;
+    tenant
+        .store
+        .publish(&attempt, &candidate)
+        .await
+        .expect("the publish");
+
+    // A later legitimate write supersedes the head; I2 never ran and the attempt stays live.
+    let later = tenant.store.begin_attempt().await.expect("attempt");
+    let next = stage(
+        &tenant.store,
+        &later,
+        "spec.policy",
+        PRINCIPAL,
+        "req-later",
+        Some(1),
+    )
+    .await;
+    tenant
+        .store
+        .publish(&later, &next)
+        .await
+        .expect("publish v2");
+    assert_eq!(
+        tenant.store.attempt_state(&attempt.0).expect("marker"),
+        Some(mindcore_knowledge::store::AttemptState::Live)
+    );
+
+    assert_eq!(
+        decide(&tenant, PRINCIPAL, REQUEST).await,
+        Receipt::Committed(vec![published(
+            "spec.policy",
+            1,
+            candidate.commit.0.clone()
+        )]),
+        "the published candidate outranks the live marker"
+    );
+    assert_eq!(
+        row(&tenant.db.pool, PRINCIPAL, REQUEST).await.receipt,
+        Some(ReceiptState::Committed)
+    );
+}
+
+/// Publish `count` later versions of one document through their own attempts.
+async fn advance_versions(store: &GitDocumentStore, entry_id: &str, from: u64, count: usize) {
+    for version in from..from + count as u64 {
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let candidate = stage(
+            store,
+            &attempt,
+            entry_id,
+            "peer.globex",
+            "req-later",
+            Some(version),
+        )
+        .await;
+        store
+            .publish(&attempt, &candidate)
+            .await
+            .expect("a later publish");
+    }
+}
+
 async fn stage(
     store: &GitDocumentStore,
     attempt: &mindcore_spi::knowledge::AttemptCredential,
@@ -236,6 +567,16 @@ async fn a_dropped_single_answer_is_committed_and_repaired() {
         None,
     )
     .await;
+    witness(
+        &tenant.db.pool,
+        PRINCIPAL,
+        REQUEST,
+        0,
+        "spec.policy",
+        None,
+        &candidate.commit.0,
+    )
+    .await;
     tenant
         .store
         .publish(&attempt, &candidate)
@@ -263,15 +604,35 @@ async fn a_dropped_single_answer_is_committed_and_repaired() {
     assert_eq!(claim.state, ClaimState::Published);
 }
 
-/// Row 4 before row 5: every head here already carries this request's attribution, and the batch
-/// has not settled, so a committed answer would report a decision that still owes its settlement.
+/// Precedence 3 before precedence 4: the heads already carry this request's attribution, so the
+/// publication is the stronger fact even though the batch is still decided and unsettled. The
+/// decision's later settlement changes nothing about the answer.
 #[tokio::test]
-async fn a_decided_batch_answers_in_flight_until_it_settles() {
+async fn a_decided_batch_with_published_heads_answers_committed_at_once() {
     let tenant = tenant().await;
     admit(&tenant.db.pool, PRINCIPAL, REQUEST, &["spec.a", "spec.b"]).await;
     let attempt = tenant.store.begin_attempt().await.expect("attempt");
     let a = stage(&tenant.store, &attempt, "spec.a", PRINCIPAL, REQUEST, None).await;
     let b = stage(&tenant.store, &attempt, "spec.b", PRINCIPAL, REQUEST, None).await;
+    // Step 4b writes the whole witness set in one call: one entry per target.
+    let witnesses = [
+        StagedCommit {
+            collection: COLLECTION.to_string(),
+            entry_id: "spec.a".to_string(),
+            base: None,
+            commit: a.commit.0.clone(),
+        },
+        StagedCommit {
+            collection: COLLECTION.to_string(),
+            entry_id: "spec.b".to_string(),
+            base: None,
+            commit: b.commit.0.clone(),
+        },
+    ];
+    assert!(expect_ok(
+        record_staged_commits(&tenant.db.pool, PRINCIPAL, REQUEST, 0, &witnesses).await,
+        "the witness set",
+    ));
     let decided = tenant
         .store
         .publish_batch_typed(
@@ -285,30 +646,30 @@ async fn a_decided_batch_answers_in_flight_until_it_settles() {
         .expect("the decision");
     assert!(decided.is_committed(), "both targets published");
 
-    assert_eq!(decide(&tenant, PRINCIPAL, REQUEST).await, Receipt::InFlight);
-    assert_eq!(
-        row(&tenant.db.pool, PRINCIPAL, REQUEST).await.receipt,
-        None,
-        "in_flight is never stored"
-    );
-    assert_eq!(
-        tenant.store.pending_batches().expect("pending batches"),
-        vec![operation(PRINCIPAL, REQUEST)],
-        "the decided set names the principal-qualified operation"
-    );
-
-    assert_eq!(
-        tenant.store.settle_pending().expect("settlement"),
-        vec![operation(PRINCIPAL, REQUEST)]
-    );
     let answer = decide(&tenant, PRINCIPAL, REQUEST).await;
     assert_eq!(
         answer,
         Receipt::Committed(vec![
             published("spec.a", 1, a.commit.0.clone()),
             published("spec.b", 1, b.commit.0.clone()),
-        ])
+        ]),
+        "a published head outranks a decided-but-unsettled batch"
     );
+    assert_eq!(
+        row(&tenant.db.pool, PRINCIPAL, REQUEST).await.receipt,
+        Some(ReceiptState::Committed)
+    );
+    assert_eq!(
+        tenant.store.pending_batches().expect("pending batches"),
+        vec![operation(PRINCIPAL, REQUEST)],
+        "the decision ref survives until settlement"
+    );
+
+    assert_eq!(
+        tenant.store.settle_pending().expect("settlement"),
+        vec![operation(PRINCIPAL, REQUEST)]
+    );
+    assert_eq!(decide(&tenant, PRINCIPAL, REQUEST).await, answer);
     assert_eq!(
         row(&tenant.db.pool, PRINCIPAL, REQUEST).await.receipt,
         Some(ReceiptState::Committed)
@@ -386,10 +747,11 @@ async fn a_request_id_too_long_to_escape_reads_its_own_settled_record() {
     }
 }
 
-/// Row 5 accepts a superseded publication: a later legitimate write moved the head, so the head no
-/// longer names this request, and the bounded history walk finds the commit this request made.
+/// Row 5 accepts a superseded publication through the recorded witness: a later legitimate write
+/// moved the head, so the head no longer names this request, and the candidate recorded at step 4b
+/// is still an ancestor of it.
 #[tokio::test]
-async fn a_superseded_publication_is_recovered_from_history() {
+async fn a_superseded_publication_is_recovered_from_the_witness() {
     let tenant = tenant().await;
     admit(&tenant.db.pool, PRINCIPAL, REQUEST, &["spec.policy"]).await;
     let first = tenant.store.begin_attempt().await.expect("attempt");
@@ -400,6 +762,16 @@ async fn a_superseded_publication_is_recovered_from_history() {
         PRINCIPAL,
         REQUEST,
         None,
+    )
+    .await;
+    witness(
+        &tenant.db.pool,
+        PRINCIPAL,
+        REQUEST,
+        0,
+        "spec.policy",
+        None,
+        &v1.commit.0,
     )
     .await;
     tenant.store.publish(&first, &v1).await.expect("publish v1");
@@ -440,11 +812,12 @@ async fn a_superseded_publication_is_recovered_from_history() {
     );
 }
 
-/// The history walk never crosses the intent's `created_at`: a commit older than the intent cannot
-/// be its publication. The test forges a future `created_at` (the only durable bound the walk reads)
-/// so the bound, not the attribution, decides the answer.
+/// D43: with no recorded witness the decider falls back to the attribution walk, which is positive
+/// evidence only. This request's v1 sits below a head another request superseded, so the walk finds
+/// the publication without the witness and the answer is `committed` — not the resend
+/// authorization `unknown`, which a witness-only path would have given for a write that landed.
 #[tokio::test]
-async fn a_publication_older_than_the_intent_is_not_proof() {
+async fn a_request_without_a_witness_is_proved_by_the_attribution_walk() {
     let tenant = tenant().await;
     admit(&tenant.db.pool, PRINCIPAL, REQUEST, &["spec.policy"]).await;
     let first = tenant.store.begin_attempt().await.expect("attempt");
@@ -470,21 +843,149 @@ async fn a_publication_older_than_the_intent_is_not_proof() {
     )
     .await;
     tenant.store.publish(&later, &v2).await.expect("publish v2");
+    tenant.store.discard(&first).await.expect("the revocation");
 
-    sqlx::query(
-        "UPDATE write_intents SET created_at = ? WHERE principal_id = ? AND request_id = ?",
+    // No witness row was ever recorded for this request, so the answer rests on the walk alone.
+    assert_eq!(
+        decide(&tenant, PRINCIPAL, REQUEST).await,
+        Receipt::Committed(vec![published("spec.policy", 1, v1.commit.0.clone())]),
+        "the attribution walk proves the publication the witness does not record"
+    );
+    assert_eq!(
+        tenant.store.ancestry_queries(),
+        0,
+        "the fallback walks attribution, not reachability"
+    );
+}
+
+/// A retry installs its attempt before step 4b, so a row that names the old attempt can be followed
+/// by a candidate this call never sees. While the newer attempt has staged nothing the answer is
+/// `in_flight`; once it records 4b and publishes, the candidate answers `committed`.
+#[tokio::test]
+async fn a_newer_generation_answers_in_flight_until_its_candidate_is_visible() {
+    let tenant = tenant().await;
+    admit(&tenant.db.pool, PRINCIPAL, REQUEST, &["spec.policy"]).await;
+    let first = tenant.store.begin_attempt().await.expect("attempt");
+    let observed = row(&tenant.db.pool, PRINCIPAL, REQUEST).await;
+    let advertised = [AdmittedTarget {
+        collection: COLLECTION,
+        entry_id: "spec.policy",
+        operation: TargetOperation::Create,
+    }];
+    let advanced = expect_ok(
+        intent::retry(&tenant.db.pool, &observed, &first.0, LEASE, &advertised).await,
+        "the retry",
+    );
+    assert_eq!(advanced, Some(1));
+    assert_eq!(
+        decide(&tenant, PRINCIPAL, REQUEST).await,
+        Receipt::InFlight,
+        "the newer attempt is live and has staged nothing yet"
+    );
+
+    let staged = stage(
+        &tenant.store,
+        &first,
+        "spec.policy",
+        PRINCIPAL,
+        REQUEST,
+        None,
     )
-    .bind("2099-01-01T00:00:00.000000000Z")
-    .bind(PRINCIPAL)
-    .bind(REQUEST)
-    .execute(&tenant.db.pool)
-    .await
-    .expect("the forged bound");
+    .await;
+    witness(
+        &tenant.db.pool,
+        PRINCIPAL,
+        REQUEST,
+        1,
+        "spec.policy",
+        None,
+        &staged.commit.0,
+    )
+    .await;
+    tenant
+        .store
+        .publish(&first, &staged)
+        .await
+        .expect("publish");
+    assert_eq!(
+        decide(&tenant, PRINCIPAL, REQUEST).await,
+        Receipt::Committed(vec![published("spec.policy", 1, staged.commit.0.clone())]),
+        "the newer generation's candidate answers from the witness"
+    );
+}
+
+/// D40: the witness is append-only. A retry of one request reuses the request key, so a second
+/// attempt's step 4b must not overwrite the candidate that the first attempt published — for a
+/// single-document write that row is the only record of the publication.
+#[tokio::test]
+async fn a_retry_cannot_erase_the_candidate_the_earlier_attempt_published() {
+    let tenant = tenant().await;
+    admit(&tenant.db.pool, PRINCIPAL, REQUEST, &["spec.policy"]).await;
+    let first = tenant.store.begin_attempt().await.expect("attempt");
+    let observed = row(&tenant.db.pool, PRINCIPAL, REQUEST).await;
+    let advertised = [AdmittedTarget {
+        collection: COLLECTION,
+        entry_id: "spec.policy",
+        operation: TargetOperation::Create,
+    }];
+    let advanced = expect_ok(
+        intent::retry(&tenant.db.pool, &observed, &first.0, LEASE, &advertised).await,
+        "the retry",
+    );
+    assert_eq!(advanced, Some(1));
+    let a = stage(
+        &tenant.store,
+        &first,
+        "spec.policy",
+        PRINCIPAL,
+        REQUEST,
+        None,
+    )
+    .await;
+    witness(
+        &tenant.db.pool,
+        PRINCIPAL,
+        REQUEST,
+        1,
+        "spec.policy",
+        None,
+        &a.commit.0,
+    )
+    .await;
+    tenant.store.publish(&first, &a).await.expect("publish a");
+
+    // The same request retries again; I2 never ran, so its witness is the only evidence.
+    let again = row(&tenant.db.pool, PRINCIPAL, REQUEST).await;
+    let second = tenant.store.begin_attempt().await.expect("attempt");
+    let advanced = expect_ok(
+        intent::retry(&tenant.db.pool, &again, &second.0, LEASE, &advertised).await,
+        "the retry",
+    );
+    assert_eq!(advanced, Some(2));
+    let b = stage(
+        &tenant.store,
+        &second,
+        "spec.policy",
+        PRINCIPAL,
+        REQUEST,
+        Some(1),
+    )
+    .await;
+    witness(
+        &tenant.db.pool,
+        PRINCIPAL,
+        REQUEST,
+        2,
+        "spec.policy",
+        Some(&a.commit.0),
+        &b.commit.0,
+    )
+    .await;
 
     assert_eq!(
         decide(&tenant, PRINCIPAL, REQUEST).await,
-        Receipt::Unknown,
-        "the walk stopped before the commit the intent predates"
+        Receipt::Committed(vec![published("spec.policy", 1, a.commit.0.clone())]),
+        "the earlier attempt's candidate survives the retry's witness"
     );
 }
 
@@ -615,6 +1116,16 @@ async fn a_persisted_receipt_answers_the_same_state_after_a_restart() {
         None,
     )
     .await;
+    witness(
+        &tenant.db.pool,
+        PRINCIPAL,
+        REQUEST,
+        0,
+        "spec.policy",
+        None,
+        &candidate.commit.0,
+    )
+    .await;
     tenant
         .store
         .publish(&attempt, &candidate)
@@ -622,28 +1133,43 @@ async fn a_persisted_receipt_answers_the_same_state_after_a_restart() {
         .expect("the publish");
 
     let answer = decide(&tenant, PRINCIPAL, REQUEST).await;
-    let repaired = row(&tenant.db.pool, PRINCIPAL, REQUEST).await;
+    assert_eq!(
+        answer,
+        Receipt::Committed(vec![published(
+            "spec.policy",
+            1,
+            candidate.commit.0.clone()
+        )])
+    );
 
-    // A later legitimate write moves the head, so row 5 can no longer answer this request; the
-    // persisted receipt must still be the answer.
-    let later = tenant.store.begin_attempt().await.expect("attempt");
-    let next = stage(
-        &tenant.store,
-        &later,
-        "spec.policy",
-        PRINCIPAL,
-        "req-later",
-        Some(1),
+    // Git evidence is gone: 65 later versions hide the witness behind the fallback's depth, the
+    // witness column is cleared, and the attempt is revoked — so nothing but row 2 can answer.
+    advance_versions(&tenant.store, "spec.policy", 1, 65).await;
+    let cleared = sqlx::query(
+        "DELETE FROM knowledge_staged_commits WHERE principal_id = ? AND request_id = ?",
     )
-    .await;
-    tenant.store.publish(&later, &next).await.expect("publish");
+    .bind(PRINCIPAL)
+    .bind(REQUEST)
+    .execute(&tenant.db.pool)
+    .await
+    .expect("clear the witness");
+    assert_eq!(cleared.rows_affected(), 1);
+    tenant
+        .store
+        .discard(&attempt)
+        .await
+        .expect("the revocation");
+    let repaired = row(&tenant.db.pool, PRINCIPAL, REQUEST).await;
 
     let reopened = open(&tenant.root).await;
     let restarted = expect_ok(
         receipt(&reopened.db.pool, &reopened.store, PRINCIPAL, REQUEST).await,
         "the receipt after a restart",
     );
-    assert_eq!(restarted, answer, "row 2 answers the persisted state");
+    assert_eq!(
+        restarted, answer,
+        "row 2 answers the persisted state with no Git evidence left"
+    );
     assert_eq!(
         row(&reopened.db.pool, PRINCIPAL, REQUEST).await,
         repaired,
@@ -664,12 +1190,16 @@ async fn the_receipt_is_written_once_and_a_later_settle_changes_nothing() {
     let first = expect_ok(
         settle_intent(
             &tenant.db.pool,
-            PRINCIPAL,
-            "req-once",
-            ReceiptState::Committed,
-            "[]",
-            &claim,
-            &[],
+            &Settlement {
+                principal_id: PRINCIPAL,
+                request_id: "req-once",
+                receipt: ReceiptState::Committed,
+                outcomes: "[]",
+                published: &claim,
+                unpublished: &[],
+                findings: &[],
+                moves: &[],
+            },
         )
         .await,
         "the first settle",
@@ -681,12 +1211,16 @@ async fn the_receipt_is_written_once_and_a_later_settle_changes_nothing() {
     let second = expect_ok(
         settle_intent(
             &tenant.db.pool,
-            PRINCIPAL,
-            "req-once",
-            ReceiptState::Committed,
-            "[]",
-            &claim,
-            &[],
+            &Settlement {
+                principal_id: PRINCIPAL,
+                request_id: "req-once",
+                receipt: ReceiptState::Committed,
+                outcomes: "[]",
+                published: &claim,
+                unpublished: &[],
+                findings: &[],
+                moves: &[],
+            },
         )
         .await,
         "the second settle",
@@ -696,6 +1230,81 @@ async fn the_receipt_is_written_once_and_a_later_settle_changes_nothing() {
         row(&tenant.db.pool, PRINCIPAL, "req-once").await,
         settled,
         "the second repair rewrites no column"
+    );
+}
+
+/// QC2 finding 3: the receipt transition gates the finding write. A loser of the exactly-once guard
+/// commits no finding, and the winner's empty set is what the request keeps.
+#[tokio::test]
+async fn a_losing_repair_writes_no_finding() {
+    let tenant = tenant().await;
+    admit(&tenant.db.pool, PRINCIPAL, "req-loser", &["spec.loser"]).await;
+    let claim = [ClaimTarget {
+        collection: COLLECTION,
+        entry_id: "spec.loser",
+    }];
+    let moves = [DependencyMove {
+        collection: COLLECTION.to_string(),
+        entry_id: "spec.dep".to_string(),
+        declared_version: 1,
+        observed_version: 2,
+    }];
+    let finding = FindingRow {
+        principal_id: PRINCIPAL,
+        request_id: "req-loser",
+        document_collection: COLLECTION,
+        document_entry_id: "spec.loser",
+        document_version: 1,
+        document_commit: "5f1c2d9e07ab34c8d61e0b9a7f3c48e2d5107b6a",
+    };
+
+    // The winner: no dependency move, so its terminal set carries no finding.
+    let winner = expect_ok(
+        settle_intent(
+            &tenant.db.pool,
+            &Settlement {
+                principal_id: PRINCIPAL,
+                request_id: "req-loser",
+                receipt: ReceiptState::Committed,
+                outcomes: "[]",
+                published: &claim,
+                unpublished: &[],
+                findings: &[],
+                moves: &[],
+            },
+        )
+        .await,
+        "the winning settle",
+    );
+    assert!(winner);
+
+    // The loser still holds an unsettled snapshot whose observation saw a move. Its guarded update
+    // matches nothing, so its finding must not land after the receipt became terminal.
+    let loser = expect_ok(
+        settle_intent(
+            &tenant.db.pool,
+            &Settlement {
+                principal_id: PRINCIPAL,
+                request_id: "req-loser",
+                receipt: ReceiptState::Committed,
+                outcomes: "[]",
+                published: &claim,
+                unpublished: &[],
+                findings: std::slice::from_ref(&finding),
+                moves: &moves,
+            },
+        )
+        .await,
+        "the losing settle",
+    );
+    assert!(!loser, "the settled row matches nothing");
+    assert!(
+        expect_ok(
+            read_findings(&tenant.db.pool, PRINCIPAL, "req-loser").await,
+            "the findings",
+        )
+        .is_empty(),
+        "a losing repair writes no finding"
     );
 }
 
@@ -721,12 +1330,16 @@ async fn an_incomplete_repair_releases_the_unpublished_targets_reservation() {
     let written = expect_ok(
         settle_intent(
             &tenant.db.pool,
-            PRINCIPAL,
-            "req-half",
-            ReceiptState::Incomplete,
-            &serde_json::to_string(&outcomes).expect("outcomes"),
-            &[],
-            &claim,
+            &Settlement {
+                principal_id: PRINCIPAL,
+                request_id: "req-half",
+                receipt: ReceiptState::Incomplete,
+                outcomes: &serde_json::to_string(&outcomes).expect("outcomes"),
+                published: &[],
+                unpublished: &claim,
+                findings: &[],
+                moves: &[],
+            },
         )
         .await,
         "the incomplete repair",
@@ -744,5 +1357,183 @@ async fn an_incomplete_repair_releases_the_unpublished_targets_reservation() {
     assert_eq!(
         decide(&tenant, PRINCIPAL, "req-half").await,
         Receipt::Incomplete(outcomes.to_vec())
+    );
+}
+
+/// QC3-1/QC2-2: the witness recorded at step 4b proves a publication the head has left far behind.
+///
+/// The intent is published, I2 never runs, and 65 later versions supersede it. The attempt is then
+/// revoked, so no batch record, no live marker and no bounded walk (64) can answer — only the
+/// staged candidate's reachability can. A depth cap treated as absence would answer `unknown` here
+/// and invite a resend of a write that landed.
+#[tokio::test]
+async fn a_published_witness_survives_sixty_five_later_versions() {
+    let tenant = tenant().await;
+    admit(&tenant.db.pool, PRINCIPAL, REQUEST, &["spec.policy"]).await;
+    let attempt = tenant.store.begin_attempt().await.expect("attempt");
+    let candidate = stage(
+        &tenant.store,
+        &attempt,
+        "spec.policy",
+        PRINCIPAL,
+        REQUEST,
+        None,
+    )
+    .await;
+    witness(
+        &tenant.db.pool,
+        PRINCIPAL,
+        REQUEST,
+        0,
+        "spec.policy",
+        None,
+        &candidate.commit.0,
+    )
+    .await;
+    tenant
+        .store
+        .publish(&attempt, &candidate)
+        .await
+        .expect("the publish");
+
+    advance_versions(&tenant.store, "spec.policy", 1, 65).await;
+    tenant
+        .store
+        .discard(&attempt)
+        .await
+        .expect("the revocation");
+
+    let answer = decide(&tenant, PRINCIPAL, REQUEST).await;
+    assert_eq!(
+        answer,
+        Receipt::Committed(vec![published(
+            "spec.policy",
+            1,
+            candidate.commit.0.clone()
+        )]),
+        "the witness is proved by reachability, however deep the supersession"
+    );
+    assert_eq!(
+        row(&tenant.db.pool, PRINCIPAL, REQUEST).await.receipt,
+        Some(ReceiptState::Committed)
+    );
+}
+
+/// QC1-2/QC2-4: a repair that runs before I2 records the post-publication finding with the receipt.
+///
+/// The dependency moves after the check; the write publishes; the process stops before I2. The
+/// next read repairs the receipt **and** the finding in one I2, and a repeated read writes neither
+/// again.
+#[tokio::test]
+async fn a_repair_records_the_dependency_finding_with_the_receipt() {
+    let tenant = tenant().await;
+    let dep_attempt = tenant.store.begin_attempt().await.expect("attempt");
+    let dep = stage(
+        &tenant.store,
+        &dep_attempt,
+        "spec.dep",
+        "peer.globex",
+        "req-dep",
+        None,
+    )
+    .await;
+    tenant
+        .store
+        .publish(&dep_attempt, &dep)
+        .await
+        .expect("the dependency");
+
+    let dependencies = [Dependency {
+        collection: COLLECTION.to_string(),
+        entry_id: "spec.dep".to_string(),
+        version: 1,
+    }];
+    admit_declaring(
+        &tenant.db.pool,
+        PRINCIPAL,
+        REQUEST,
+        &["spec.ours"],
+        &dependencies,
+    )
+    .await;
+    let attempt = tenant.store.begin_attempt().await.expect("attempt");
+    let candidate = stage(
+        &tenant.store,
+        &attempt,
+        "spec.ours",
+        PRINCIPAL,
+        REQUEST,
+        None,
+    )
+    .await;
+    witness(
+        &tenant.db.pool,
+        PRINCIPAL,
+        REQUEST,
+        0,
+        "spec.ours",
+        None,
+        &candidate.commit.0,
+    )
+    .await;
+    let intent = row(&tenant.db.pool, PRINCIPAL, REQUEST).await;
+    expect_ok(
+        mindcore_spoke::entry::deps::check_dependencies(&tenant.store, &intent).await,
+        "the passing check",
+    );
+
+    // The move lands after the check; the write publishes; I2 never runs.
+    let mover = tenant.store.begin_attempt().await.expect("attempt");
+    let moved = stage(
+        &tenant.store,
+        &mover,
+        "spec.dep",
+        "peer.globex",
+        "req-dep2",
+        Some(1),
+    )
+    .await;
+    tenant
+        .store
+        .publish(&mover, &moved)
+        .await
+        .expect("the moved dependency");
+    tenant
+        .store
+        .publish(&attempt, &candidate)
+        .await
+        .expect("the publication");
+
+    let answer = decide(&tenant, PRINCIPAL, REQUEST).await;
+    assert_eq!(
+        answer,
+        Receipt::Committed(vec![published("spec.ours", 1, candidate.commit.0.clone())])
+    );
+    let findings = expect_ok(
+        read_findings(&tenant.db.pool, PRINCIPAL, REQUEST).await,
+        "the findings",
+    );
+    assert_eq!(findings.len(), 1, "the repair records the finding once");
+    assert_eq!(findings[0].document_entry_id, "spec.ours");
+    assert_eq!(findings[0].document_version, 1);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&findings[0].moves).expect("the moves"),
+        serde_json::json!([{
+            "collection": COLLECTION,
+            "entry_id": "spec.dep",
+            "declared_version": 1,
+            "observed_version": 2
+        }])
+    );
+
+    // Row 2 answers now; the repair runs no second time and writes no second finding.
+    assert_eq!(decide(&tenant, PRINCIPAL, REQUEST).await, answer);
+    assert_eq!(
+        expect_ok(
+            read_findings(&tenant.db.pool, PRINCIPAL, REQUEST).await,
+            "the findings after a repeat",
+        )
+        .len(),
+        1
     );
 }

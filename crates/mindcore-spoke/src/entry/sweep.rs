@@ -29,7 +29,7 @@ use std::time::Duration;
 
 use chrono::{SecondsFormat, Utc};
 use mindcore_knowledge::store::{operation_id, AttemptState, GitDocumentStore};
-use mindcore_spi::knowledge::{AttemptCredential, DocumentRef, DocumentStore};
+use mindcore_spi::knowledge::{AttemptCredential, DocumentRef, DocumentStore, KnowledgeError};
 use mindcore_sqlite::entry::{
     expired_intents_after, publish_claim, read_claim, read_intent, ClaimState, ClaimTarget,
     IntentState, WriteIntent,
@@ -61,6 +61,12 @@ pub struct SweepReport {
 pub enum Release {
     /// R1/R2 revoked the attempt (or none existed) and transaction I3 released the intent.
     Released,
+    /// A ref R1/R2 must edit is locked. The stable invariant is that **I3 did not run**: the row
+    /// stays `staging` and its claims stay `reserved`. R1 may already have revoked the marker and R2
+    /// may have removed earlier staging refs, so Git-side revocation or collection can have
+    /// progressed partially; a later pass retries the row. A busy row does not consume the pass
+    /// budget (§5.3).
+    Skipped,
     /// The row moved before I3 (a retry or another release won), so this pass changed nothing.
     NotReleased,
     /// The row cannot be released by any pass: a target has a head no durable evidence explains.
@@ -219,6 +225,11 @@ impl Sweeper {
                         report.released.push(request_id);
                         handled += 1;
                     }
+                    SpokeResult::Ok(Release::Skipped) => {
+                        // A held ref lock is local to this intent: its claims stay reserved and a
+                        // later pass retries it, while this pass reaches the rows behind it.
+                        report.skipped.push(request_id);
+                    }
                     SpokeResult::Ok(Release::NotReleased) => handled += 1,
                     SpokeResult::Ok(Release::NeedsDecision) => {
                         report.skipped.push(request_id);
@@ -307,6 +318,12 @@ pub async fn release(
         };
         if marker == Some(AttemptState::Live) {
             if let Err(error) = store.discard(&credential).await {
+                // A held ref lock is not this tenant's failure: I3 did not run, the claims stay
+                // reserved, and a later pass retries (§5.3, "A pass must not be starved or aborted").
+                // The revocation marker may already be advanced, so the row is not "untouched".
+                if matches!(error, KnowledgeError::RefBusy) {
+                    return SpokeResult::Ok(Release::Skipped);
+                }
                 return SpokeResult::Reject(internal(format!(
                     "the attempt of {} could not be revoked: {error}",
                     observed.request_id
@@ -316,6 +333,9 @@ pub async fn release(
         // R2 on every pass. A concurrent releaser may have revoked the marker between the read
         // above and `discard`, which leaves the staging set of that interrupted sweep to this pass.
         if let Err(error) = store.discard_staging(&credential) {
+            if matches!(error, KnowledgeError::RefBusy) {
+                return SpokeResult::Ok(Release::Skipped);
+            }
             return SpokeResult::Reject(internal(format!(
                 "the staging set of {} could not be collected: {error}",
                 observed.request_id
@@ -855,8 +875,12 @@ mod tests {
         let guard = lock(&staging[0]);
 
         let report = sweep(&sweeper(&world, 64)).await;
-        assert_eq!(report.failures, 1, "the tenant's pass is refused");
+        assert_eq!(
+            report.failures, 0,
+            "a busy ref is a skip, not a tenant failure"
+        );
         assert!(report.released.is_empty());
+        assert_eq!(report.skipped, vec!["req-one".to_string()]);
         assert_eq!(
             read_row(&tenant.db, PRINCIPAL, "req-one").await.state,
             IntentState::Staging,
@@ -891,6 +915,76 @@ mod tests {
             sweep(&sweeper(&world, 64)).await,
             SweepReport::default(),
             "a pass after the release is a no-op"
+        );
+    }
+
+    /// QC3-2: a held staging lock is local to its intent. The pass skips that row — no tenant
+    /// failure, no budget consumed — and still releases the rows behind it in the same pass.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_busy_staging_ref_skips_its_row_and_a_later_row_releases_in_the_same_pass() {
+        let world = world(&["acme"]).await;
+        let tenant = &world.tenants["acme"];
+        for (request, entry) in [("req-one", "alpha"), ("req-two", "beta")] {
+            admit(&tenant.db, PRINCIPAL, request, &[entry], EXPIRED).await;
+            let attempt = begin_attempt(
+                &tenant.db,
+                &tenant.store,
+                PRINCIPAL,
+                request,
+                &[entry],
+                EXPIRED,
+            )
+            .await;
+            stage(&tenant.store, &attempt, PRINCIPAL, request, entry).await;
+        }
+
+        // Hold the first row's staging ref: R1 succeeds, R2 answers busy for that row alone.
+        let first_attempt = read_row(&tenant.db, PRINCIPAL, "req-one")
+            .await
+            .attempt
+            .expect("the first attempt");
+        let locked = staging_refs(tenant)
+            .into_iter()
+            .find(|path| {
+                path.to_string_lossy()
+                    .contains(&format!("/{first_attempt}/"))
+            })
+            .expect("the first row's candidate");
+        let guard = lock(&locked);
+
+        let report = sweep(&sweeper(&world, 64)).await;
+        assert_eq!(
+            report,
+            SweepReport {
+                settled: Vec::new(),
+                released: vec!["req-two".to_string()],
+                skipped: vec!["req-one".to_string()],
+                failures: 0,
+            },
+            "the busy row is skipped and the later row releases in the same pass"
+        );
+        assert_eq!(
+            read_row(&tenant.db, PRINCIPAL, "req-one").await.state,
+            IntentState::Staging,
+            "the busy row keeps its reservation for a later pass"
+        );
+        assert_eq!(
+            read_row(&tenant.db, PRINCIPAL, "req-two").await.state,
+            IntentState::Released
+        );
+        assert!(
+            expect_ok(
+                read_claim(&tenant.db.pool, COLLECTION, "alpha").await,
+                "the busy row's claim"
+            )
+            .is_some(),
+            "nothing released a claim the busy row still owns"
+        );
+        std::fs::remove_file(&guard).expect("release the staging lock");
+        assert_eq!(
+            sweep(&sweeper(&world, 64)).await.released,
+            vec!["req-one".to_string()],
+            "the next pass releases the row the lock blocked"
         );
     }
 

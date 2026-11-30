@@ -171,31 +171,16 @@ pub fn range_at(
     )))
 }
 
-/// `head`: the version and deleted flag of the head commit, from one ref read
-/// and one commit read.
-pub async fn head(
-    repo: &Repo,
-    document: &DocumentRef,
-) -> Result<Option<DocumentHead>, KnowledgeError> {
-    let name = refs::document_head(document)?;
-    let Some(commit) = repo.read_ref(&name)? else {
-        return Ok(None);
-    };
-    let trailers = objects::read_trailers(&repo.local(), commit)?;
-    Ok(Some(DocumentHead {
-        document: document.clone(),
-        version: trailers.version,
-        deleted: trailers.deleted,
-    }))
-}
-
 /// The newest commit below `document`'s head carrying this request's and principal's attribution.
 ///
-/// The head itself is the caller's first read (the receipt decider checks it before walking), so the
-/// walk starts at its first parent. It stops at `depth` commits or at the first commit older than
-/// `since_seconds`, whichever comes first, and answers the commit's document version with its id.
-/// A commit written before the intent existed cannot be this request's publication, and the depth
-/// cap bounds the walk over a long history.
+/// The head itself is the caller's first read, so the walk starts at its first parent. It stops at
+/// `depth` commits or at the first commit older than `since_seconds`, whichever comes first.
+///
+/// **Positive evidence only.** This is the receipt's fallback for a write that published before the
+/// witness existed or could be recorded: a match proves publication, so the answer is `committed`.
+/// A miss proves nothing — a depth cap or a skewed clock could have stopped the walk early — and the
+/// caller must not turn it into `unknown`; that is why the witness, not this walk, is what the
+/// decider reads first and what `unknown` rests on.
 pub fn attributed_ancestor(
     repo: &Repo,
     document: &DocumentRef,
@@ -215,10 +200,6 @@ pub fn attributed_ancestor(
         };
         let (trailers, parent) = objects::version_and_parent(&local, commit)?;
         let (attribution, seconds) = objects::attribution_and_time(&local, commit)?;
-        // The cutoff runs first by design (`write-entry-orchestration.md` §2.2, D20): a commit
-        // written before the intent existed cannot be this request's publication, whatever
-        // attribution it carries, so a replay of an older write never reads as a fresh one. The
-        // cost is a skewed clock hiding a publication, which answers `in_flight`, never a resend.
         if seconds < since_seconds {
             break;
         }
@@ -230,6 +211,51 @@ pub fn attributed_ancestor(
         cursor = parent;
     }
     Ok(None)
+}
+
+/// Whether `candidate` is `head` or one of its first-parent ancestors.
+///
+/// Document commits form one first-parent chain, so this is a walk of the graph with **no depth
+/// cap**: a published commit that 65 later versions superseded is still this head's ancestor, and a
+/// cap cannot stand in for absent evidence (`write-entry-orchestration.md` §2.2, "The publication
+/// witness is staged, then proved by reachability").
+pub fn reaches(
+    repo: &Repo,
+    candidate: gix::hash::ObjectId,
+    head: gix::hash::ObjectId,
+) -> Result<bool, KnowledgeError> {
+    let local = repo.local();
+    let mut cursor = Some(head);
+    while let Some(commit) = cursor {
+        if commit == candidate {
+            return Ok(true);
+        }
+        cursor = objects::first_parent(&local, commit)?;
+    }
+    Ok(false)
+}
+
+/// The document version a commit's trailers name.
+pub fn version_of(repo: &Repo, commit: gix::hash::ObjectId) -> Result<u64, KnowledgeError> {
+    Ok(objects::read_trailers(&repo.local(), commit)?.version)
+}
+
+/// `head`: the version and deleted flag of the head commit, from one ref read
+/// and one commit read.
+pub async fn head(
+    repo: &Repo,
+    document: &DocumentRef,
+) -> Result<Option<DocumentHead>, KnowledgeError> {
+    let name = refs::document_head(document)?;
+    let Some(commit) = repo.read_ref(&name)? else {
+        return Ok(None);
+    };
+    let trailers = objects::read_trailers(&repo.local(), commit)?;
+    Ok(Some(DocumentHead {
+        document: document.clone(),
+        version: trailers.version,
+        deleted: trailers.deleted,
+    }))
 }
 
 /// One version's document bytes, the tombstone version included.

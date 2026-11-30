@@ -817,11 +817,12 @@ pub fn label(document: &DocumentRef) -> String {
     format!("{}/{}", document.collection, document.entry_id)
 }
 
-/// Map a lost precondition onto the seam's answer. Outside a batch a busy ref lock
-/// is a provider failure; task 3 adds the batch-side `RefBusy` outcome.
+/// Map a lost precondition onto the seam's answer: a busy ref lock is `RefBusy` for every caller,
+/// batch or not — a retryable condition the step skips and the next pass retries. Every other lost
+/// precondition is a provider failure.
 pub fn busy(precondition: Precondition) -> KnowledgeError {
     match precondition {
-        Precondition::Busy => KnowledgeError::ProviderFailed("ref lock is busy".to_owned()),
+        Precondition::Busy => KnowledgeError::RefBusy,
         other => KnowledgeError::ProviderFailed(format!("ref edit refused: {other:?}")),
     }
 }

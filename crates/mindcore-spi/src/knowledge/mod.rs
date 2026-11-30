@@ -53,6 +53,10 @@ pub enum KnowledgeError {
     /// The provider or its underlying medium failed.
     #[error("provider failed: {0}")]
     ProviderFailed(String),
+    /// A ref edit lost to a concurrent writer's lock. Retryable: the caller skips and tries
+    /// again on a later pass, and no durable state was changed by the refused step.
+    #[error("ref lock is busy")]
+    RefBusy,
 }
 
 /// A document's address. Collection-scoped: the same id may exist in a Mind

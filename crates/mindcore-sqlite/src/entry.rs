@@ -76,6 +76,22 @@ pub struct Dependency {
     pub version: u64,
 }
 
+/// One target's witness, recorded at step 4b: the commit the attempt staged against (`base`) and
+/// the candidate it staged (`commit`). `write-entry-orchestration.md` §2.2, "The publication
+/// witness is staged, then proved by reachability".
+///
+/// Stored in `knowledge_staged_commits`, append-only, in the intent's target input order: one row
+/// per `(target, candidate)` that step 4b staged. `base` is what keeps an in-flight poll cheap:
+/// `head == base` proves the attempt has not published yet with one ref read and no ancestry query.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StagedCommit {
+    pub collection: String,
+    pub entry_id: String,
+    /// The head the attempt staged against; `None` for a create, which has no base.
+    pub base: Option<String>,
+    pub commit: String,
+}
+
 /// The lifecycle state of one write intent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IntentState {
@@ -231,6 +247,7 @@ pub struct Claim {
 /// One recorded dependency move, as the projection stage reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WriteFinding {
+    pub principal_id: String,
     pub request_id: String,
     pub document_collection: String,
     pub document_entry_id: String,
@@ -528,6 +545,108 @@ pub async fn read_intent(
     }
 }
 
+/// Record the candidates this attempt staged, at step 4b (`write-entry-orchestration.md` §2.2,
+/// "The publication witness is staged, then proved by reachability").
+///
+/// **Append-only.** Each call inserts one row per `(target, candidate)`; nothing deletes a witness.
+/// A retry of one request reuses the request key and, for a single-document write, adds no decision
+/// ref and no settled record, so an earlier attempt's candidate is the only evidence that it
+/// published — a single overwritten column would lose it. `attempt_seq` is the caller's own fence:
+/// the write is accepted only while the intent is still `staging` at that sequence, so a caller that
+/// resumed after a release and a retry cannot add a candidate to the newer attempt's generation.
+/// A row that moved answers `false`, and the caller must treat that as "this attempt no longer owns
+/// step 4b", not retry the insert.
+pub async fn record_staged_commits(
+    pool: &SqlitePool,
+    principal_id: &str,
+    request_id: &str,
+    attempt_seq: i64,
+    commits: &[StagedCommit],
+) -> SpokeResult<bool> {
+    let mut tx = ok!(begin(pool, "the witness transaction").await);
+    let current: Result<Option<i64>, sqlx::Error> = sqlx::query_scalar(
+        "SELECT attempt_seq FROM write_intents WHERE principal_id = ? AND request_id = ? \
+         AND state = 'staging'",
+    )
+    .bind(principal_id)
+    .bind(request_id)
+    .fetch_optional(&mut *tx)
+    .await;
+    match current {
+        Ok(Some(sequence)) if sequence == attempt_seq => {}
+        Ok(_) => {
+            ok!(commit(tx, "the witness transaction").await);
+            return SpokeResult::Ok(false);
+        }
+        Err(error) => return storage("the write intent could not be read", &error),
+    }
+    let now = now_stamp();
+    for commit in commits {
+        let inserted = sqlx::query(
+            "INSERT INTO knowledge_staged_commits (\
+                 principal_id, request_id, document_collection, document_entry_id, base, candidate, \
+                 created_at\
+             ) VALUES (?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT (principal_id, request_id, document_collection, document_entry_id, \
+                          candidate) DO NOTHING",
+        )
+        .bind(principal_id)
+        .bind(request_id)
+        .bind(&commit.collection)
+        .bind(&commit.entry_id)
+        .bind(&commit.base)
+        .bind(&commit.commit)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await;
+        if let Err(error) = inserted {
+            return storage("the staged commit could not be recorded", &error);
+        }
+    }
+    ok!(commit(tx, "the witness transaction").await);
+    SpokeResult::Ok(true)
+}
+
+/// Every witness this principal's request records for one target, in insertion order.
+///
+/// The read is per `(request, collection, entry)` because the witness is append-only: a retry adds
+/// candidates beside the earlier attempt's, and the decider must see all of them.
+pub async fn read_staged_commits(
+    pool: &SqlitePool,
+    principal_id: &str,
+    request_id: &str,
+    collection: &str,
+    entry_id: &str,
+) -> SpokeResult<Vec<StagedCommit>> {
+    let rows = sqlx::query(
+        "SELECT document_collection, document_entry_id, base, candidate \
+         FROM knowledge_staged_commits \
+         WHERE principal_id = ? AND request_id = ? \
+           AND document_collection = ? AND document_entry_id = ? \
+         ORDER BY created_at, candidate",
+    )
+    .bind(principal_id)
+    .bind(request_id)
+    .bind(collection)
+    .bind(entry_id)
+    .fetch_all(pool)
+    .await;
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(error) => return storage("the staged commits could not be read", &error),
+    };
+    SpokeResult::Ok(
+        rows.iter()
+            .map(|row| StagedCommit {
+                collection: row.get(0),
+                entry_id: row.get(1),
+                base: row.get(2),
+                commit: row.get(3),
+            })
+            .collect(),
+    )
+}
+
 /// Every `staging` intent whose lease expired, oldest lease first, bounded by `limit`.
 ///
 /// The order is total, so every sweeper pass makes progress and no row starves.
@@ -685,7 +804,8 @@ pub async fn read_claim_row(
     entry_id: &str,
 ) -> SpokeResult<Option<Claim>> {
     let row = sqlx::query(
-        "SELECT collection, entry_id, state, principal_id, request_id, created_at, updated_at \
+        "SELECT collection, entry_id, state, principal_id, request_id, \
+                created_at, updated_at \
          FROM knowledge_claims WHERE collection = ? AND entry_id = ?",
     )
     .bind(collection)
@@ -897,8 +1017,37 @@ pub async fn publish_claim(
     SpokeResult::Ok(())
 }
 
-/// Transaction I2 as the receipt decider's read repair: repair the claims the caller proves
-/// published, release the unpublished targets' reservations, and write the terminal receipt once.
+/// One finding row to write: the principal-qualified identity of the write, the document it
+/// published, and the commit and version that publication reached.
+///
+/// The principal belongs in the key because two principals may use one request id independently.
+pub struct FindingRow<'a> {
+    pub principal_id: &'a str,
+    pub request_id: &'a str,
+    pub document_collection: &'a str,
+    pub document_entry_id: &'a str,
+    pub document_version: u64,
+    pub document_commit: &'a str,
+}
+
+/// Everything transaction I2 writes for one request.
+///
+/// `findings` and `moves` are the post-publication evidence the caller observed before the
+/// transaction opened (`tenant-authority.md` §2.1): I2 receives data and performs no Git call. An
+/// empty `moves` writes no finding.
+pub struct Settlement<'a> {
+    pub principal_id: &'a str,
+    pub request_id: &'a str,
+    pub receipt: ReceiptState,
+    pub outcomes: &'a str,
+    pub published: &'a [ClaimTarget<'a>],
+    pub unpublished: &'a [ClaimTarget<'a>],
+    pub findings: &'a [FindingRow<'a>],
+    pub moves: &'a [DependencyMove],
+}
+
+/// Transaction I2: the claim transitions, the prepared dependency findings and the terminal
+/// receipt, in one `BEGIN IMMEDIATE`.
 ///
 /// **Precondition:** the caller holds durable publication evidence for *this* request — the
 /// settled record of the request's batch, or every target's head commit carrying this request id
@@ -907,35 +1056,57 @@ pub async fn publish_claim(
 /// cannot see the Git refs. `published` names the targets that proof covers and `unpublished` the
 /// settled record's failures, whose reservations this request still holds.
 ///
-/// The claim updates come first and the guarded intent update last: a crash between them leaves
-/// every claim idempotently repairable and the row unsettled, which the next read repairs again.
-/// The answer is whether this call wrote the receipt; a row already `settled` keeps its state and
-/// its `updated_at`.
+/// The guarded intent update comes **first**, and the claims and findings follow only when it won:
+/// the findings are part of the same transition that writes the terminal receipt, so a loser of the
+/// exactly-once guard writes nothing at all and leaves the winner's rows untouched (QC2 finding 3).
+/// A crash after the row settles but before this transaction commits rolls the whole set back, and
+/// the next read repairs both the receipt and the findings together.
 ///
 /// A published target's reservation that no longer exists is not a failure: the write landed, so the
 /// claim moved on — released by a lease expiry, or taken by a later request — and rewriting it would
 /// be wrong either way. Refusing instead would turn the one repair path into a permanent rejection
 /// of a write whose evidence is already durable.
-pub async fn settle_intent(
-    pool: &SqlitePool,
-    principal_id: &str,
-    request_id: &str,
-    receipt: ReceiptState,
-    outcomes: &str,
-    published: &[ClaimTarget<'_>],
-    unpublished: &[ClaimTarget<'_>],
-) -> SpokeResult<bool> {
+pub async fn settle_intent(pool: &SqlitePool, settlement: &Settlement<'_>) -> SpokeResult<bool> {
     let mut tx = ok!(begin(pool, "the receipt transaction").await);
-    for target in published {
-        ok!(repair_claim_row(&mut tx, principal_id, request_id, target).await);
+    let settled = ok!(settle_intent_row(
+        &mut tx,
+        settlement.principal_id,
+        settlement.request_id,
+        settlement.receipt,
+        settlement.outcomes,
+    )
+    .await);
+    if !settled {
+        // A concurrent repair already made the row terminal: its receipt, claims and findings are
+        // the answer, so this one commits nothing.
+        ok!(commit(tx, "the receipt transaction").await);
+        return SpokeResult::Ok(false);
     }
-    if !unpublished.is_empty() {
-        ok!(release_claim_rows(&mut tx, principal_id, request_id, unpublished).await);
+    for target in settlement.published {
+        ok!(repair_claim_row(
+            &mut tx,
+            settlement.principal_id,
+            settlement.request_id,
+            target,
+        )
+        .await);
     }
-    let settled =
-        ok!(settle_intent_row(&mut tx, principal_id, request_id, receipt, outcomes).await);
+    if !settlement.unpublished.is_empty() {
+        ok!(release_claim_rows(
+            &mut tx,
+            settlement.principal_id,
+            settlement.request_id,
+            settlement.unpublished,
+        )
+        .await);
+    }
+    if !settlement.moves.is_empty() {
+        for finding in settlement.findings {
+            ok!(insert_finding_row(&mut tx, finding, settlement.moves).await);
+        }
+    }
     ok!(commit(tx, "the receipt transaction").await);
-    SpokeResult::Ok(settled)
+    SpokeResult::Ok(true)
 }
 
 /// Mark a reservation this request published, tolerating a reservation that no longer exists.
@@ -1000,42 +1171,17 @@ pub async fn settle_intent_row(
     }
 }
 
-/// Record one post-publication dependency finding as its own transaction.
-pub async fn insert_finding(
-    pool: &SqlitePool,
-    request_id: &str,
-    document_collection: &str,
-    document_entry_id: &str,
-    document_version: u64,
-    document_commit: &str,
-    moves: &[DependencyMove],
-) -> SpokeResult<()> {
-    let mut tx = ok!(begin(pool, "the finding transaction").await);
-    ok!(insert_finding_row(
-        &mut tx,
-        request_id,
-        document_collection,
-        document_entry_id,
-        document_version,
-        document_commit,
-        moves,
-    )
-    .await);
-    ok!(commit(tx, "the finding transaction").await);
-    SpokeResult::Ok(())
-}
-
 /// Record one post-publication dependency finding, inside the caller's transaction.
 ///
-/// The primary key makes the write idempotent: a repeated post-check inserts nothing, and the
-/// write stands.
-pub async fn insert_finding_row(
+/// `pub(crate)`: the only writer is [`settle_intent`], which wins the receipt transition before it
+/// writes anything, so no caller can persist a finding outside the guarded I2 (QC1-r3 item 3).
+///
+/// The primary key — principal, request, document — makes the write idempotent: a repeated
+/// post-check of one write inserts nothing, while another principal's same request id on the same
+/// document keeps its own row.
+pub(crate) async fn insert_finding_row(
     conn: &mut SqliteConnection,
-    request_id: &str,
-    document_collection: &str,
-    document_entry_id: &str,
-    document_version: u64,
-    document_commit: &str,
+    finding: &FindingRow<'_>,
     moves: &[DependencyMove],
 ) -> SpokeResult<()> {
     let moves = match serde_json::to_string(moves) {
@@ -1047,7 +1193,7 @@ pub async fn insert_finding_row(
             )
         }
     };
-    let Ok(document_version) = i64::try_from(document_version) else {
+    let Ok(document_version) = i64::try_from(finding.document_version) else {
         return spoke_reject(
             SpokeRejectCode::InvalidInput,
             "a published document version has no integer column",
@@ -1056,16 +1202,18 @@ pub async fn insert_finding_row(
     };
     let inserted = sqlx::query(
         "INSERT INTO knowledge_write_findings (\
-             request_id, document_collection, document_entry_id, document_version, \
-             document_commit, moves, created_at\
-         ) VALUES (?, ?, ?, ?, ?, ?, ?) \
-         ON CONFLICT (request_id, document_collection, document_entry_id) DO NOTHING",
+             principal_id, request_id, document_collection, document_entry_id, \
+             document_version, document_commit, moves, created_at\
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
+         ON CONFLICT (principal_id, request_id, document_collection, document_entry_id) \
+         DO NOTHING",
     )
-    .bind(request_id)
-    .bind(document_collection)
-    .bind(document_entry_id)
+    .bind(finding.principal_id)
+    .bind(finding.request_id)
+    .bind(finding.document_collection)
+    .bind(finding.document_entry_id)
     .bind(document_version)
-    .bind(document_commit)
+    .bind(finding.document_commit)
     .bind(moves)
     .bind(now_stamp())
     .execute(&mut *conn)
@@ -1076,14 +1224,19 @@ pub async fn insert_finding_row(
     }
 }
 
-/// Every finding recorded for `request_id`, in document order.
-pub async fn read_findings(pool: &SqlitePool, request_id: &str) -> SpokeResult<Vec<WriteFinding>> {
+/// Every finding recorded for one principal's `request_id`, in document order.
+pub async fn read_findings(
+    pool: &SqlitePool,
+    principal_id: &str,
+    request_id: &str,
+) -> SpokeResult<Vec<WriteFinding>> {
     let rows = sqlx::query(
-        "SELECT request_id, document_collection, document_entry_id, document_version, \
-                document_commit, moves, created_at \
-         FROM knowledge_write_findings WHERE request_id = ? \
+        "SELECT principal_id, request_id, document_collection, document_entry_id, \
+                document_version, document_commit, moves, created_at \
+         FROM knowledge_write_findings WHERE principal_id = ? AND request_id = ? \
          ORDER BY document_collection, document_entry_id",
     )
+    .bind(principal_id)
     .bind(request_id)
     .fetch_all(pool)
     .await;
@@ -1094,19 +1247,24 @@ pub async fn read_findings(pool: &SqlitePool, request_id: &str) -> SpokeResult<V
     SpokeResult::Ok(
         rows.iter()
             .map(|row| WriteFinding {
-                request_id: row.get(0),
-                document_collection: row.get(1),
-                document_entry_id: row.get(2),
-                document_version: row.get(3),
-                document_commit: row.get(4),
-                moves: row.get(5),
-                created_at: row.get(6),
+                principal_id: row.get(0),
+                request_id: row.get(1),
+                document_collection: row.get(2),
+                document_entry_id: row.get(3),
+                document_version: row.get(4),
+                document_commit: row.get(5),
+                moves: row.get(6),
+                created_at: row.get(7),
             })
             .collect(),
     )
 }
 
-/// Whether this authority has run its activation transaction.
+/// Whether this authority's activation transaction ran to completion.
+///
+/// The active value is the fact (`write-entry-orchestration.md` §6.3), and [`activate`] reads the
+/// same one: a row carrying anything else is a marker the seed never wrote, so it neither admits a
+/// document write here nor ends the transaction there — the re-run seeds and overwrites it.
 pub async fn is_activated(pool: &SqlitePool) -> SpokeResult<bool> {
     let marker: Result<Option<String>, sqlx::Error> =
         sqlx::query_scalar("SELECT value FROM memory_provider_meta WHERE key = ?")
@@ -1114,6 +1272,10 @@ pub async fn is_activated(pool: &SqlitePool) -> SpokeResult<bool> {
             .fetch_optional(pool)
             .await;
     match marker {
+        // Presence alone is not activation. A marker carrying any other value — hand-written, or
+        // left by a version whose seed never ran — must not admit document writes while the
+        // `legacy_occupied` rows it should have produced are missing: that is how a document would
+        // shadow a live SQLite citation.
         Ok(Some(value)) => SpokeResult::Ok(value == ACTIVATION_ACTIVE),
         Ok(None) => SpokeResult::Ok(false),
         Err(error) => storage("the activation marker could not be read", &error),
@@ -1133,13 +1295,17 @@ pub async fn activate(pool: &SqlitePool) -> SpokeResult<u64> {
             .fetch_optional(&mut *tx)
             .await;
     match marker {
-        Ok(Some(_)) => {
+        // Only the active value ends the transaction. A row carrying anything else is a marker the
+        // seed never wrote (hand-written, or left by another version); treating it as done would
+        // leave `legacy_occupied` unseeded while the gate — which reads the value — refuses every
+        // document write, so the tenant could never leave that state.
+        Ok(Some(value)) if value == ACTIVATION_ACTIVE => {
             if let Err(error) = tx.rollback().await {
                 return storage("the activation transaction could not be ended", &error);
             }
             return SpokeResult::Ok(0);
         }
-        Ok(None) => {}
+        Ok(_) => {}
         Err(error) => return storage("the activation marker could not be read", &error),
     }
     let now = now_stamp();
@@ -1158,13 +1324,15 @@ pub async fn activate(pool: &SqlitePool) -> SpokeResult<u64> {
         Ok(result) => result.rows_affected(),
         Err(error) => return storage("the legacy claims could not be seeded", &error),
     };
-    let marked =
-        sqlx::query("INSERT INTO memory_provider_meta (key, value, updated_at) VALUES (?, ?, ?)")
-            .bind(ACTIVATION_KEY)
-            .bind(ACTIVATION_ACTIVE)
-            .bind(&now)
-            .execute(&mut *tx)
-            .await;
+    let marked = sqlx::query(
+        "INSERT INTO memory_provider_meta (key, value, updated_at) VALUES (?, ?, ?) \
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+    )
+    .bind(ACTIVATION_KEY)
+    .bind(ACTIVATION_ACTIVE)
+    .bind(&now)
+    .execute(&mut *tx)
+    .await;
     if let Err(error) = marked {
         return storage("the activation marker could not be written", &error);
     }
