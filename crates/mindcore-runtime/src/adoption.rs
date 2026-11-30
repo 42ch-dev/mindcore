@@ -8,11 +8,12 @@
 //! the registry and chain reads the transaction needs and the refusal hygiene.
 
 use std::io::Write;
+use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 
 use async_trait::async_trait;
 use serde_json::json;
-use sqlx::{Sqlite, SqlitePool, Transaction};
+use sqlx::{Sqlite, Transaction};
 use tokio::sync::Mutex;
 
 use mindcore_base::ids::SpaceId;
@@ -22,7 +23,9 @@ use mindcore_base::knowledge::{
 use mindcore_spi::{adopt_knowledge_entry_typed, AdoptionOutcome};
 use mindcore_spoke::authorize_knowledge;
 use mindcore_sqlite::minds::registered_collection;
-use mindcore_sqlite::{load_retirement_entry, read_entry, retirement_successors_of, write_entry};
+use mindcore_sqlite::{
+    load_retirement_entry, read_entry, retirement_successors_of, write_entry, TenantAuthorities,
+};
 use spoke_operations::{
     filter_knowledge_entries_by_scope, resolve_retirement_chain, spoke_reject, AdoptionPort,
     KnowledgeEntryPort, RetirementChainEntry, RetirementTerminal, SpokeReject, SpokeRejectCode,
@@ -47,6 +50,7 @@ pub(crate) const ADOPTION_CAPABILITIES: [&str; 2] = ["knowledge_write", "knowled
 /// It describes the source only. The destination of every call is the collection the admitted
 /// Mind registered, resolved inside the call's transaction, so nothing here names a per-caller or
 /// per-surface destination and no route map returns.
+#[derive(Clone)]
 pub struct AdoptionRoute {
     /// The host-owned id naming this source on the wire, recorded in every adopted copy's anchor
     /// triple. Callers cannot supply it: this baseline forwards only the configured value.
@@ -54,19 +58,21 @@ pub struct AdoptionRoute {
     pub source: KnowledgeScope,
 }
 
-/// The adoption port over one host store.
+/// The adoption port over the per-tenant authority cache.
 ///
 /// The destination is not held: each call reads the registry row of the Mind it was admitted to,
 /// so a Mind created after the surface was assembled adopts from its first call and no
-/// collection is fixed for a principal or for the surface.
+/// collection is fixed for a principal or for the surface. The authority is selected on every
+/// call from the tenant the `Principal` names, before the grant read: a principal with no tenant
+/// answers the fixed refusal and touches no database.
 pub(crate) struct AdoptionService {
-    pool: SqlitePool,
+    tenants: Arc<TenantAuthorities>,
     source: AdoptionRoute,
 }
 
 impl AdoptionService {
-    pub(crate) fn new(pool: SqlitePool, source: AdoptionRoute) -> Self {
-        Self { pool, source }
+    pub(crate) fn new(tenants: Arc<TenantAuthorities>, source: AdoptionRoute) -> Self {
+        Self { tenants, source }
     }
 }
 
@@ -94,7 +100,14 @@ impl AdoptionPort for AdoptionService {
                 None,
             );
         }
-        let mut transaction = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+        let Some(tenant) = mindcore_sqlite::principal_tenant(principal) else {
+            return not_authorized();
+        };
+        let selected = match self.tenants.for_tenant(tenant).await {
+            SpokeResult::Ok(db) => db,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let mut transaction = match selected.pool.begin_with("BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
             Err(error) => return SpokeResult::Reject(adoption_fault("begin", error)),
         };
@@ -606,9 +619,33 @@ mod tests {
         }
     }
 
+    /// The tenant every fixture principal names, and the authority root the service selects from.
+    const TENANT: &str = "acme";
+
     fn principal(principal_id: &str) -> Principal {
-        serde_json::from_value(json!({ "principal_id": principal_id, "extensions": {} }))
-            .expect("principal JSON matches the schema")
+        serde_json::from_value(json!({
+            "principal_id": principal_id,
+            "extensions": { "mindcore": { "tenant": TENANT } },
+        }))
+        .expect("principal JSON matches the schema")
+    }
+
+    /// The tenant cache over `dir`, opened beside the fixture's store.
+    async fn tenants(dir: &TempDir) -> Arc<TenantAuthorities> {
+        match TenantAuthorities::open(dir.path().join("authority")).await {
+            SpokeResult::Ok(tenants) => Arc::new(tenants),
+            SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
+        }
+    }
+
+    /// `TENANT`'s authority database path: the fixture's writer handle and the port's authority are
+    /// one database, so a Mind the fixture creates is one the served face admits.
+    async fn tenant_database(dir: &TempDir) -> std::path::PathBuf {
+        let db = match tenants(dir).await.for_tenant(TENANT).await {
+            SpokeResult::Ok(db) => db,
+            SpokeResult::Reject(reject) => panic!("tenant {TENANT}: {reject:?}"),
+        };
+        db.directory.join("authority.sqlite3")
     }
 
     fn scope(scope_id: &str) -> Scope {
@@ -632,9 +669,10 @@ mod tests {
     /// has — and the port over it. The service holds no destination: each call reads the row.
     async fn service() -> (TempDir, MindStore, AdoptionService) {
         let dir = TempDir::new().expect("temporary directory");
-        let store = MindStore::open(&dir.path().join("adoption.db"))
+        let tenants = tenants(&dir).await;
+        let store = MindStore::open(&tenant_database(&dir).await)
             .await
-            .expect("open store");
+            .expect("open the tenant's authority");
         let created = store
             .create_mind(&CreateMind {
                 mind_id: Some(MindId::new(DESTINATION_MIND)),
@@ -646,7 +684,7 @@ mod tests {
         assert_eq!(mind.knowledge.collection, DESTINATION_COLLECTION);
         seed_source(&store).await;
         let service = AdoptionService::new(
-            store.pool(),
+            tenants,
             AdoptionRoute {
                 scope_id: SHARED_SCOPE.to_string(),
                 source: KnowledgeScope::new(SOURCE_COLLECTION),
@@ -998,9 +1036,9 @@ mod tests {
     /// learns nothing about which collection is configured.
     #[tokio::test]
     async fn a_destination_collection_equal_to_the_source_is_not_found() {
-        let (_dir, store, _service) = service().await;
+        let (dir, _store, _service) = service().await;
         let colliding = AdoptionService::new(
-            store.pool(),
+            tenants(&dir).await,
             AdoptionRoute {
                 scope_id: SHARED_SCOPE.to_string(),
                 source: KnowledgeScope::new(DESTINATION_COLLECTION),
@@ -1040,9 +1078,9 @@ mod tests {
     /// same shape for the Minds it can see; this is the call-time half for a Mind created after.
     #[tokio::test]
     async fn a_source_scope_naming_the_admitted_mind_is_not_found() {
-        let (_dir, store, _service) = service().await;
+        let (dir, _store, _service) = service().await;
         let colliding = AdoptionService::new(
-            store.pool(),
+            tenants(&dir).await,
             AdoptionRoute {
                 scope_id: DESTINATION_MIND.to_string(),
                 source: KnowledgeScope::new(SOURCE_COLLECTION),
@@ -1074,7 +1112,7 @@ mod tests {
     /// unauthorized assertion cannot pass by being unreachable.
     #[tokio::test]
     async fn the_grant_check_precedes_the_registry_lookup_whose_row_names_the_source() {
-        let (_dir, store, _service) = service().await;
+        let (dir, store, _service) = service().await;
         let resolved = ok(
             mindcore_sqlite::minds::registered_collection(&store.pool(), DESTINATION_MIND).await,
             "read the registry row the wrong order would reach",
@@ -1085,7 +1123,7 @@ mod tests {
             "the row is there to be read, so the control is not vacuous"
         );
         let colliding = AdoptionService::new(
-            store.pool(),
+            tenants(&dir).await,
             AdoptionRoute {
                 scope_id: SHARED_SCOPE.to_string(),
                 source: KnowledgeScope::new(DESTINATION_COLLECTION),
@@ -1474,9 +1512,9 @@ mod tests {
     /// touches the store, and the row keeps the revision it was seeded at.
     #[tokio::test]
     async fn the_adoption_source_handle_refuses_a_write() {
-        let (_dir, _store, service) = service().await;
-        let mut transaction = service
-            .pool
+        let (_dir, store, _service) = service().await;
+        let mut transaction = store
+            .pool()
             .begin()
             .await
             .expect("begin the call's transaction");
@@ -1686,13 +1724,13 @@ mod tests {
     #[tokio::test]
     async fn a_later_minds_collection_never_becomes_the_shared_source() {
         let dir = TempDir::new().expect("temporary directory");
-        let store = MindStore::open(&dir.path().join("adoption.db"))
+        let store = MindStore::open(&tenant_database(&dir).await)
             .await
-            .expect("open store");
+            .expect("open the tenant's authority");
         registered_mind(&store, DESTINATION_MIND, OWNER).await;
         seed_source(&store).await;
         let service = AdoptionService::new(
-            store.pool(),
+            tenants(&dir).await,
             AdoptionRoute {
                 scope_id: SHARED_SCOPE.to_string(),
                 source: KnowledgeScope::new("mind:spc_future"),
@@ -1724,7 +1762,7 @@ mod tests {
         assert_eq!(refused_answer.code, SpokeRejectCode::NotFound);
         assert!(refused_answer.details.is_none(), "{refused_answer:?}");
         let generic = AdoptionService::new(
-            store.pool(),
+            tenants(&dir).await,
             AdoptionRoute {
                 scope_id: SHARED_SCOPE.to_string(),
                 source: KnowledgeScope::new(SOURCE_COLLECTION),
@@ -1758,14 +1796,14 @@ mod tests {
     #[tokio::test]
     async fn a_later_minds_id_never_names_the_shared_source() {
         let dir = TempDir::new().expect("temporary directory");
-        let store = MindStore::open(&dir.path().join("adoption.db"))
+        let store = MindStore::open(&tenant_database(&dir).await)
             .await
-            .expect("open store");
+            .expect("open the tenant's authority");
         registered_mind(&store, DESTINATION_MIND, OWNER).await;
         seed_source(&store).await;
         const LATER: &str = "spc_later";
         let service = AdoptionService::new(
-            store.pool(),
+            tenants(&dir).await,
             AdoptionRoute {
                 scope_id: LATER.to_string(),
                 source: KnowledgeScope::new(SOURCE_COLLECTION),

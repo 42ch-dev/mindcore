@@ -1,0 +1,668 @@
+//! The wire write split: every put is a gate write, a legacy write, or a named refusal
+//! (`tenant-authority.md` §3).
+//!
+//! The label decides, and it is total. A put whose `entry_type` is [`DOCUMENT_TYPE`] is a document
+//! write and runs on the gate; every other put keeps the SQLite path unchanged. There is no third
+//! outcome between them: a labelled write whose id breaks the prefix rule is refused with a named
+//! reason rather than silently demoted to the other path, and the SQLite path itself refuses an
+//! unlabelled create under the reserved prefix (the guard in `RoutedKnowledgeStore::served_put`,
+//! which owns that transaction).
+//!
+//! Caller intent travels in the entry's own `extensions` bag under [`HOST_NAMESPACE`], the channel
+//! the dual-store ADR sanctions for `document_ref`: `document_ref` (a qualified collection and
+//! entry id), `request_id` (the intent key), `dependencies` (the declared version fence) and
+//! `document` (the bytes to store; absent is a tombstone). None of them is persisted as an entry
+//! extension — the response drops the whole namespace and writes back only the receipt.
+//!
+//! **The receipt answers a replay.** A document write whose `(principal, request_id)` already has
+//! an intent row does not stage; the gate's decider answers it, and the answer travels as
+//! `entry.extensions.mindcore.write_receipt` on the put response (§3.4). `unknown` produces no
+//! receipt member at all, because `unknown` is what *not* finding an intent row means.
+//!
+//! **Reads are not split here.** The §4 read decision belongs to `MindKnowledgePort` alone (D45):
+//! this port only writes, and its `get` delegates to the wrapped face. An earlier revision repeated
+//! the claim routing here, which made the same document reachable through two different readers.
+//!
+//! **A put never answers `unknown`.** `unknown` is the receipt-lookup state that says no durable
+//! record proves this request published; it is not a put result, and the gate refuses it before
+//! answering. A put that reaches this port either published, is in flight, or is refused.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use chrono::{Duration, SecondsFormat, Utc};
+use serde_json::{Map, Value};
+
+use mindcore_sqlite::entry::{DOCUMENT_REF_MISMATCH, REQUEST_ID_REQUIRED};
+use mindcore_sqlite::minds::registered_collection;
+use mindcore_sqlite::{
+    TenantAuthorities, TenantDb, CALLER_NAMESPACE, SESSION_MEMBER, TENANT_MEMBER,
+};
+use spoke_operations::{
+    spoke_reject, ScopedKnowledgePort, SpokeReject, SpokeRejectCode, SpokeResult,
+};
+use spoke_schemas::knowledge_entry::ExtensionKey as EntryKey;
+use spoke_schemas::{ExtensionKey, KnowledgeEntry, Scope};
+
+use super::activation;
+use super::gate::{self, GateRequest};
+use super::receipt::{Outcome, Receipt};
+use super::TenantRepos;
+
+/// The wire label that makes a write a document write (§3.2).
+pub const DOCUMENT_TYPE: &str = "spec";
+
+/// The id prefix the reserved type travels with (§3.2).
+pub const DOCUMENT_PREFIX: &str = "spec.";
+
+/// `details.reason` of a labelled write whose id does not start with [`DOCUMENT_PREFIX`].
+pub const DOCUMENT_LABEL_INVALID: &str = "DOCUMENT_LABEL_INVALID";
+
+/// The host namespace the caller's write intent rides in.
+const HOST_NAMESPACE: &str = "mindcore";
+
+/// The member carrying the document's bytes. Absent is a tombstone, which is a delete (§3.1).
+const DOCUMENT_MEMBER: &str = "document";
+
+/// The member carrying the qualified target, when the write names one.
+const DOCUMENT_REF_MEMBER: &str = "document_ref";
+
+/// The member carrying the caller's request id, the intent key (§3.1).
+const REQUEST_ID_MEMBER: &str = "request_id";
+
+/// The member carrying the declared dependency fence (§3.1).
+const DEPENDENCIES_MEMBER: &str = "dependencies";
+
+/// The response member the receipt travels in (§3.4).
+const RECEIPT_MEMBER: &str = "write_receipt";
+
+/// The calling surface's own name; not caller-supplied (§2.1 step 1).
+const TOOL: &str = "knowledge-port";
+
+/// The attempt lease a served write reserves: the sweeper's TTL, so a served write and a swept one
+/// expire on the same clock.
+const LEASE_SECONDS: i64 = 600;
+
+fn host_key() -> EntryKey {
+    EntryKey::try_from(HOST_NAMESPACE).expect("the host namespace matches the key pattern")
+}
+
+fn caller_key() -> ExtensionKey {
+    ExtensionKey::try_from(CALLER_NAMESPACE).expect("the caller namespace matches the key pattern")
+}
+
+/// The write split: the label decides, and a labelled write runs on the gate.
+///
+/// The legacy store is the storage port this face would serve without the split
+/// (`RoutedKnowledgeStore` today); a write the label does not claim reaches it unchanged. The
+/// document stores come from the process's one [`TenantRepos`], which the host warms at startup and
+/// the sweeper reuses (`tenant-authority.md` §1.5): a first labelled write on a connection therefore
+/// finds the tenant's recovered store already open instead of reopening and recovering the
+/// repository under a bound socket.
+pub struct SplitKnowledgePort {
+    authorities: Arc<TenantAuthorities>,
+    legacy: Arc<dyn ScopedKnowledgePort + Send + Sync>,
+    /// The process's one document-store cache, or `None` when it was built over another authority
+    /// set — a port whose two halves name different roots refuses every document write (QC1-R2-01).
+    repos: Option<Arc<TenantRepos>>,
+}
+
+impl SplitKnowledgePort {
+    pub fn new(
+        authorities: Arc<TenantAuthorities>,
+        legacy: Arc<dyn ScopedKnowledgePort + Send + Sync>,
+        repos: Arc<TenantRepos>,
+    ) -> Self {
+        // One root selects both halves of a write: the cache carries its own authority set, so a
+        // caller handing a different one would authorize a claim in one tenant database and
+        // publish its head in another tenant's repository. The pair is judged once, here; a
+        // mismatch leaves no store to write through rather than two roots to write across.
+        let repos = Arc::ptr_eq(&authorities, repos.authorities()).then_some(repos);
+        Self {
+            authorities,
+            legacy,
+            repos,
+        }
+    }
+
+    /// The admitted caller, its tenant and that tenant's authority.
+    ///
+    /// The composed face has already applied the shape rule and the grant; the split re-derives
+    /// the binding because a document write must name its principal, its session and its tenant,
+    /// and a port installed without the face must refuse rather than invent one.
+    async fn admitted(&self, scope: &Scope) -> SpokeResult<Admitted> {
+        let Some(namespace) = scope
+            .extensions
+            .as_ref()
+            .and_then(|extensions| extensions.0.get(&caller_key()))
+        else {
+            return not_authorized();
+        };
+        let member = |name: &str| match namespace.get(name).and_then(Value::as_str) {
+            Some(value) if !value.is_empty() => Some(value.to_string()),
+            _ => None,
+        };
+        let (Some(principal), Some(tenant), Some(session)) = (
+            member("principal"),
+            member(TENANT_MEMBER),
+            member(SESSION_MEMBER),
+        ) else {
+            return not_authorized();
+        };
+        match self.authorities.for_tenant(&tenant).await {
+            SpokeResult::Ok(authority) => SpokeResult::Ok(Admitted {
+                principal,
+                tenant,
+                session,
+                authority,
+            }),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
+    }
+
+    /// One document write: §3.1's addressing, then the gate's seven steps, then its receipt.
+    async fn gated(
+        &self,
+        scope: &Scope,
+        entry: KnowledgeEntry,
+        expected_base: Option<u64>,
+        namespace: &Map<String, Value>,
+    ) -> SpokeResult<KnowledgeEntry> {
+        // §3.1 before any state-changing call this face can control. `admitted` below *creates* the
+        // tenant directory and opens its authority, so a mismatched ref answered after it would have
+        // mutated the tenant for a request that can never be written. The ref's shape and its
+        // `entry_id` comparison need nothing from the tenant, so they run first; the collection
+        // comparison follows `registered`, which is a read it needs.
+        let referenced = match reference(namespace, &entry.entry_id) {
+            SpokeResult::Ok(referenced) => referenced,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        // The two halves of this write must name one root: a composition fault refuses before the
+        // tenant is opened, so a request this call can never settle mutates nothing.
+        let Some(repos) = self.repos.as_ref() else {
+            return unpaired();
+        };
+        let admitted = match self.admitted(scope).await {
+            SpokeResult::Ok(admitted) => admitted,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        // §3.3 row 1 before any statement that opens a store: a cold tenant refuses without its
+        // repository ever being created, and an initialization failure cannot mask the refusal.
+        if let SpokeResult::Reject(reject) =
+            activation::require_activated(&admitted.authority.pool).await
+        {
+            return SpokeResult::Reject(reject);
+        }
+        let registered =
+            match registered_collection(&admitted.authority.pool, &scope.scope_id).await {
+                SpokeResult::Ok(Some(collection)) => collection,
+                SpokeResult::Ok(None) => return not_authorized(),
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            };
+        let request_id = match namespace.get(REQUEST_ID_MEMBER).and_then(Value::as_str) {
+            Some(id) if !id.is_empty() && id.len() <= 128 => id.to_string(),
+            _ => {
+                return reason(
+                    REQUEST_ID_REQUIRED,
+                    "the write names no request id in 1 to 128 bytes",
+                )
+            }
+        };
+        let target = match addressed(referenced, &registered, &entry.entry_id) {
+            SpokeResult::Ok(target) => target,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let bytes = match document_bytes(namespace) {
+            SpokeResult::Ok(bytes) => bytes,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let dependencies = namespace.get(DEPENDENCIES_MEMBER);
+        let digest = match request_digest(
+            scope.scope_id.as_str(),
+            target.collection.as_str(),
+            target.entry_id.as_str(),
+            &entry,
+            dependencies,
+            expected_base,
+        ) {
+            SpokeResult::Ok(digest) => digest,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let store = match repos.for_tenant(&admitted.tenant).await {
+            SpokeResult::Ok(store) => store,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let lease = (Utc::now() + Duration::seconds(LEASE_SECONDS))
+            .to_rfc3339_opts(SecondsFormat::Nanos, true);
+        let request = GateRequest {
+            principal_id: &admitted.principal,
+            session_id: &admitted.session,
+            request_id: &request_id,
+            request_digest: &digest,
+            tool: TOOL,
+            targets: vec![gate::Target {
+                collection: target.collection,
+                entry_id: target.entry_id,
+                base: expected_base,
+                bytes,
+            }],
+            dependencies,
+            lease_expires_at: &lease,
+        };
+        // §2.3 step 1b and §3.4: `unknown` is a receipt-lookup state, not a put result, and the gate
+        // refuses it before answering — a put that published nothing never leaves here as `Ok`.
+        let receipt = match gate::write(&admitted.authority.pool, &store, &request).await {
+            SpokeResult::Ok(receipt) => receipt,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        answer(entry, &request_id, &digest, receipt)
+    }
+}
+
+#[async_trait]
+impl ScopedKnowledgePort for SplitKnowledgePort {
+    /// A read is not the split's decision: §4 assigns it to the authorized face that wraps this
+    /// port, and repeating the claim rule here would open and recover a repository and repair a
+    /// claim on a snapshot the face may judge differently. The split routes writes; it passes
+    /// reads through.
+    async fn get_scoped_knowledge_entry(
+        &self,
+        scope: &Scope,
+        entry_id: &str,
+    ) -> SpokeResult<KnowledgeEntry> {
+        self.legacy
+            .get_scoped_knowledge_entry(scope, entry_id)
+            .await
+    }
+
+    async fn put_scoped_knowledge_entry(
+        &self,
+        scope: &Scope,
+        entry: KnowledgeEntry,
+        expected_base_revision: Option<u64>,
+    ) -> SpokeResult<KnowledgeEntry> {
+        if entry.entry_type != DOCUMENT_TYPE {
+            return self
+                .legacy
+                .put_scoped_knowledge_entry(scope, entry, expected_base_revision)
+                .await;
+        }
+        // §3.2: the reserved type and the reserved prefix travel together. A half-labelled write is
+        // a caller mistake, never a silent demotion to the SQLite path. The rule is the gate's;
+        // answering it here is what keeps the refusal from opening a tenant first.
+        if let Some(reject) = gate::label_refusal(&entry.entry_id) {
+            return SpokeResult::Reject(reject);
+        }
+        let namespace = entry
+            .extensions
+            .get(&host_key())
+            .cloned()
+            .unwrap_or_default();
+        self.gated(scope, entry, expected_base_revision, &namespace)
+            .await
+    }
+
+    async fn list_scoped_knowledge_entries(
+        &self,
+        scope: &Scope,
+    ) -> SpokeResult<Vec<KnowledgeEntry>> {
+        self.legacy.list_scoped_knowledge_entries(scope).await
+    }
+}
+
+/// What an admitted split call carries forward.
+struct Admitted {
+    principal: String,
+    tenant: String,
+    session: String,
+    authority: Arc<TenantDb>,
+}
+
+/// The resolved write target: the qualified ref when the caller named one, the Mind's own
+/// collection otherwise (§3.1).
+#[derive(Debug)]
+struct Addressed {
+    collection: String,
+    entry_id: String,
+}
+
+/// §3.1's addressing, first half: the ref's shape and its `entry_id`, which need no tenant read.
+///
+/// Split from [`addressed`] so this half can run before the tenant is opened: a request whose ref
+/// names another entry is refused before `admitted` creates a directory for a write that can never
+/// happen.
+fn reference(
+    namespace: &Map<String, Value>,
+    entry_id: &str,
+) -> SpokeResult<Option<(String, String)>> {
+    let Some(reference) = namespace.get(DOCUMENT_REF_MEMBER) else {
+        return SpokeResult::Ok(None);
+    };
+    let field = |name: &str| {
+        reference
+            .get(name)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    let (Some(collection), Some(referenced)) = (field("collection"), field("entry_id")) else {
+        return mismatch("the document ref names no collection and entry id");
+    };
+    if referenced != entry_id {
+        return mismatch(format!(
+            "the document ref names {referenced} but the entry is {entry_id}"
+        ));
+    }
+    SpokeResult::Ok(Some((collection, referenced)))
+}
+
+/// §3.1's addressing, second half: an unqualified request resolves inside `registered`, and a
+/// qualified one must name it. A collection this face holds no grant for is not authorized, because
+/// grants are keyed by the Mind's space.
+fn addressed(
+    referenced: Option<(String, String)>,
+    registered: &str,
+    entry_id: &str,
+) -> SpokeResult<Addressed> {
+    let Some((collection, entry_id)) = referenced else {
+        return SpokeResult::Ok(Addressed {
+            collection: registered.to_string(),
+            entry_id: entry_id.to_string(),
+        });
+    };
+    if collection != registered {
+        return not_authorized();
+    }
+    SpokeResult::Ok(Addressed {
+        collection,
+        entry_id,
+    })
+}
+
+/// Omission is the only delete signal: the gate turns the empty candidate into the canonical empty
+/// compilation and a delete of the named base version.
+fn document_bytes(namespace: &Map<String, Value>) -> SpokeResult<Vec<u8>> {
+    match namespace.get(DOCUMENT_MEMBER) {
+        None => SpokeResult::Ok(Vec::new()),
+        // A present empty string is a submission with no content; it must not be mistaken for the
+        // tombstone and silently delete the document.
+        Some(Value::String(bytes)) if bytes.is_empty() => spoke_reject(
+            SpokeRejectCode::InvalidInput,
+            "the document member carries no bytes; omit it to delete the document",
+            None,
+        ),
+        Some(Value::String(bytes)) => SpokeResult::Ok(bytes.clone().into_bytes()),
+        Some(_) => spoke_reject(
+            SpokeRejectCode::InvalidInput,
+            "the document member must be the document's bytes as a string",
+            None,
+        ),
+    }
+}
+
+/// The request digest (§1.3): the canonical identity of one logical document write.
+///
+/// The typed port drops the original request envelope, so the identity is rebuilt from what the
+/// write names: the Mind (`scope_id` — two Minds in one tenant are two subjects), the resolved
+/// target (`document_ref` must never alias another address), the submitted entry — content
+/// included — the declared dependencies, and the caller's own fence (`expected_base_revision`):
+/// the same request id aimed at the same document over a different baseline is a changed
+/// operation, and must conflict rather than answer the earlier receipt. The minted session and the
+/// caller binding are excluded: they change on reconnect and name no part of the write.
+pub fn request_digest(
+    scope_id: &str,
+    collection: &str,
+    entry_id: &str,
+    entry: &KnowledgeEntry,
+    dependencies: Option<&Value>,
+    expected_base: Option<u64>,
+) -> SpokeResult<String> {
+    let submission = serde_json::json!({
+        "scope_id": scope_id,
+        "target": { "collection": collection, "entry_id": entry_id },
+        "entry": entry,
+        "dependencies": dependencies,
+        "expected_base_revision": expected_base,
+    });
+    match crate::policy::digest(&submission) {
+        Ok(digest) => SpokeResult::Ok(digest),
+        Err(reject) => SpokeResult::Reject(reject.into_spoke()),
+    }
+}
+
+/// The put response: the published version when there is one, and the receipt (§3.4).
+///
+/// `unknown` is refused rather than answered: it names a write that published nothing, not a put
+/// result. The gate already refuses it, so this arm is the boundary's own guarantee restated where
+/// the response is built rather than a panic nobody can reach.
+///
+/// The caller's intent members never travel back — they are request data, not entry extensions —
+/// so the whole host namespace is dropped and the receipt is the only thing written into it.
+fn answer(
+    mut entry: KnowledgeEntry,
+    request_id: &str,
+    digest: &str,
+    receipt: Receipt,
+) -> SpokeResult<KnowledgeEntry> {
+    entry.extensions.remove(&host_key());
+    let (state, outcomes) = match receipt {
+        Receipt::Committed(outcomes) => ("committed", outcomes),
+        Receipt::Incomplete(outcomes) => ("incomplete", outcomes),
+        Receipt::InFlight => ("in_flight", Vec::new()),
+        Receipt::Unknown => return gate::unsettled(),
+    };
+    let published: Option<&Outcome> = outcomes
+        .iter()
+        .find(|outcome| outcome.published && outcome.entry_id == entry.entry_id);
+    if let Some(version) = published.and_then(|outcome| outcome.version) {
+        entry.revision = Some(version);
+    }
+    let mut member = Map::new();
+    member.insert(
+        REQUEST_ID_MEMBER.to_string(),
+        Value::String(request_id.to_string()),
+    );
+    member.insert("digest".to_string(), Value::String(digest.to_string()));
+    member.insert("state".to_string(), Value::String(state.to_string()));
+    member.insert(
+        "outcomes".to_string(),
+        serde_json::to_value(&outcomes).unwrap_or(Value::Array(Vec::new())),
+    );
+    let mut namespace = Map::new();
+    namespace.insert(RECEIPT_MEMBER.to_string(), Value::Object(member));
+    entry.extensions.insert(host_key(), namespace);
+    SpokeResult::Ok(entry)
+}
+
+fn not_authorized<T>() -> SpokeResult<T> {
+    spoke_reject(
+        SpokeRejectCode::NotAuthorized,
+        "knowledge scope not authorized",
+        None,
+    )
+}
+
+/// A composition fault: this port's authority set and its document-store cache name two roots.
+///
+/// No wire member selects a tenant authority or a repository, so reaching this guard is a host
+/// wiring mistake, not caller input: the refusal is `INTERNAL_ERROR` and names no path.
+fn unpaired<T>() -> SpokeResult<T> {
+    spoke_reject(
+        SpokeRejectCode::InternalError,
+        "the write split was built over a document-store cache of another authority root",
+        None,
+    )
+}
+
+fn mismatch<T>(message: impl Into<String>) -> SpokeResult<T> {
+    reason(DOCUMENT_REF_MISMATCH, message)
+}
+
+fn reason<T>(reason: &str, message: impl Into<String>) -> SpokeResult<T> {
+    let mut details = Map::new();
+    details.insert("reason".to_string(), Value::String(reason.to_string()));
+    SpokeResult::Reject(SpokeReject {
+        code: SpokeRejectCode::InvalidInput,
+        message: message.into(),
+        details: Some(details),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ENTRY: &str = "spec.policy";
+
+    fn expect_reject<T: std::fmt::Debug>(result: SpokeResult<T>, context: &str) -> SpokeReject {
+        match result {
+            SpokeResult::Reject(reject) => reject,
+            SpokeResult::Ok(value) => panic!("{context}: expected a refusal, got {value:?}"),
+        }
+    }
+
+    fn reason(reject: &SpokeReject) -> Option<&str> {
+        reject.details.as_ref()?.get("reason")?.as_str()
+    }
+
+    // QC1-04: the ref's shape and its `entry_id` comparison are the half that needs no tenant, and
+    // `gated` calls it before `admitted` — which creates the tenant directory and opens its
+    // authority. So a mismatched ref mutates nothing this face can control; what still mutates is
+    // the serving face's own pre-read, above this port.
+    #[test]
+    fn a_mismatched_ref_is_refused_without_any_tenant_read() {
+        let mut namespace = Map::new();
+        namespace.insert(
+            DOCUMENT_REF_MEMBER.to_string(),
+            serde_json::json!({"collection": "mind_wren", "entry_id": "spec.other"}),
+        );
+        let reject = expect_reject(reference(&namespace, ENTRY), "a ref naming another entry");
+        assert_eq!(reason(&reject), Some(DOCUMENT_REF_MISMATCH));
+
+        // The same half answers the two admissible shapes, and neither touches a tenant.
+        let _ = namespace.insert(
+            DOCUMENT_REF_MEMBER.to_string(),
+            serde_json::json!({"collection": "mind_wren", "entry_id": ENTRY}),
+        );
+        let matched = match reference(&namespace, ENTRY) {
+            SpokeResult::Ok(referenced) => referenced,
+            SpokeResult::Reject(reject) => panic!("a matching ref was refused: {reject:?}"),
+        };
+        assert_eq!(
+            matched,
+            Some(("mind_wren".to_string(), ENTRY.to_string())),
+            "a matching ref names its collection and entry"
+        );
+        let absent = match reference(&Map::new(), ENTRY) {
+            SpokeResult::Ok(referenced) => referenced,
+            SpokeResult::Reject(reject) => panic!("an absent ref was refused: {reject:?}"),
+        };
+        assert!(absent.is_none(), "an absent ref names nothing");
+    }
+
+    // A ref whose collection is not the Mind's registered one is not authorized: grants are keyed
+    // by the Mind's space, so this face holds none for another collection.
+    #[test]
+    fn a_ref_into_another_collection_is_not_authorized() {
+        let reject = expect_reject(
+            addressed(
+                Some(("mind_other".to_string(), ENTRY.to_string())),
+                "mind_wren",
+                ENTRY,
+            ),
+            "a ref into a foreign collection",
+        );
+        assert_eq!(reject.code, SpokeRejectCode::NotAuthorized);
+    }
+
+    /// QC1-R2-01: the split authorizes and selects claims in its authority set, so the document
+    /// stores it publishes into must be that same set's. Two independently opened roots both serve
+    /// tenant `acme`, so a matching tenant name proves nothing: the pair is judged by identity, and
+    /// a port built across two roots refuses every labelled write before it opens a tenant.
+    ///
+    /// The refusal is the assertion, but so is the state it leaves: no tenant directory is created,
+    /// because the guard runs before `admitted` and a mismatched composition must not mutate either
+    /// root for a write that can never settle.
+    #[tokio::test]
+    async fn a_port_over_two_roots_refuses_before_it_opens_a_tenant() {
+        struct Unused;
+        #[async_trait]
+        impl ScopedKnowledgePort for Unused {
+            async fn get_scoped_knowledge_entry(
+                &self,
+                _scope: &spoke_schemas::Scope,
+                _entry_id: &str,
+            ) -> SpokeResult<KnowledgeEntry> {
+                not_authorized()
+            }
+            async fn put_scoped_knowledge_entry(
+                &self,
+                _scope: &spoke_schemas::Scope,
+                _entry: KnowledgeEntry,
+                _expected_base: Option<u64>,
+            ) -> SpokeResult<KnowledgeEntry> {
+                not_authorized()
+            }
+            async fn list_scoped_knowledge_entries(
+                &self,
+                _scope: &spoke_schemas::Scope,
+            ) -> SpokeResult<Vec<KnowledgeEntry>> {
+                not_authorized()
+            }
+        }
+
+        let left = tempfile::TempDir::new().expect("the first root's parent");
+        let right = tempfile::TempDir::new().expect("the second root's parent");
+        let authorities = match TenantAuthorities::open(left.path().join("root")).await {
+            SpokeResult::Ok(authorities) => Arc::new(authorities),
+            SpokeResult::Reject(reject) => panic!("the first authority root: {reject:?}"),
+        };
+        let foreign = match TenantAuthorities::open(right.path().join("root")).await {
+            SpokeResult::Ok(authorities) => Arc::new(authorities),
+            SpokeResult::Reject(reject) => panic!("the second authority root: {reject:?}"),
+        };
+        // The cache is warmed over the second root: its tenant `acme` is a real store, so only the
+        // pairing check stands between this port and a head written across the two roots.
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&foreign)));
+        let split = SplitKnowledgePort::new(
+            Arc::clone(&authorities),
+            Arc::new(Unused),
+            Arc::clone(&repos),
+        );
+
+        let mut scope: spoke_schemas::Scope =
+            serde_json::from_value(serde_json::json!({"scope_id": "spc_wren"}))
+                .expect("scope JSON matches the schema");
+        mindcore_sqlite::bind_caller(&mut scope, "p_writer", "acme", "1733020800000000000-1");
+        let mut namespace = Map::new();
+        namespace.insert(
+            REQUEST_ID_MEMBER.to_string(),
+            Value::String("req-cross-root".to_string()),
+        );
+        let entry = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "entry_id": ENTRY,
+            "entry_type": DOCUMENT_TYPE,
+            "canonical_name": "policy",
+            "status": "confirmed",
+            "body": {},
+            "extensions": {},
+        }))
+        .expect("entry JSON matches the schema");
+
+        let reject = expect_reject(
+            split.gated(&scope, entry, None, &namespace).await,
+            "a write split over two authority roots",
+        );
+        assert_eq!(
+            reject.code,
+            SpokeRejectCode::InternalError,
+            "a mismatched composition is this host's fault: {reject:?}"
+        );
+        assert!(
+            !left.path().join("root/tenants/acme").exists()
+                && !right.path().join("root/tenants/acme").exists(),
+            "neither root was opened for a write that could never settle"
+        );
+    }
+}

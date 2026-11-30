@@ -29,6 +29,7 @@ pub mod mind;
 pub mod minds;
 pub mod tools;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -36,10 +37,14 @@ use serde_json::Value;
 use mindcore_base::ids::SpaceId;
 use mindcore_spi::{EmbeddingIdentity, MindWorkflows, SpiError, SpiMindWorkflows};
 use mindcore_spoke::{
-    admitted_mind, authorize_knowledge, is_mind_admission_refusal, MemoryWorkflowBinding,
-    MindHistoryPort, MindKnowledgePort, ServedMemory, TRANSFER_OPERATIONS,
+    admitted_mind, authorize_knowledge, entry::split::SplitKnowledgePort, entry::TenantRepos,
+    is_mind_admission_refusal, MemoryWorkflowBinding, MindHistoryPort, MindKnowledgePort,
+    ServedMemory, TRANSFER_OPERATIONS,
 };
-use mindcore_sqlite::{bind_caller, validate_admission_scope, vectors, MindStore};
+use mindcore_sqlite::{
+    bind_caller, principal_tenant, validate_admission_scope, vectors, MindStore,
+    RoutedKnowledgeStore, TenantAuthorities, TenantDb,
+};
 use spoke_connect::core::{
     CAPABILITY_SPOKE_HISTORY, CAPABILITY_SPOKE_JUDGMENT, CAPABILITY_SPOKE_KNOWLEDGE,
     CAPABILITY_SPOKE_KNOWLEDGE_ADOPTION, CAPABILITY_SPOKE_KNOWLEDGE_SCOPED,
@@ -89,13 +94,21 @@ fn reserved_tools() -> Vec<&'static str> {
     reserved
 }
 
-/// The Mindcore serving side over one host store.
+/// The Mindcore serving side over one host store and the per-tenant authority cache.
 ///
 /// The workflow engine runs on the same pool the host's store serves, so a tool call and a
 /// registry read see one snapshot boundary. The engine never opens a transaction across provider
 /// work; each workflow keeps its own `SpiError` classification.
+///
+/// The knowledge face does not: its every statement runs on the authority database of the tenant
+/// the authenticated peer names, selected before the Mind admission. The host passes the cache once
+/// and the runtime never invents a tenant.
 pub struct MindcoreServe {
     store: MindStore,
+    tenants: Arc<TenantAuthorities>,
+    /// The process's one document-store cache, warmed by the host at startup and reused by the
+    /// sweeper and by every connection's write split (`tenant-authority.md` §1.5).
+    repos: Arc<TenantRepos>,
     reflections: bool,
     publish: Arc<JournalPublisher>,
 }
@@ -105,18 +118,26 @@ pub struct MindcoreServe {
 type JournalPublisher = dyn Fn(&[Value]) -> Result<(), SpiError> + Send + Sync;
 
 impl MindcoreServe {
-    /// Build over the host's store.
+    /// Build over the host's store, its tenant authority cache and its document-store cache.
+    ///
+    /// `repos` is the cache the host already warmed at startup: the sweeper and every served write
+    /// split share it, so no connection pays a first labelled write for a repository open and
+    /// recovery (`tenant-authority.md` §1.5).
     ///
     /// `reflections` matches the memory adapter instance the host serves. `publish` is the
     /// host's journal publisher: a settlement leg without one is refused by the binding, and the
     /// runtime never invents a publisher.
     pub fn new(
         store: MindStore,
+        tenants: Arc<TenantAuthorities>,
+        repos: Arc<TenantRepos>,
         reflections: bool,
         publish: impl Fn(&[Value]) -> Result<(), SpiError> + Send + Sync + 'static,
     ) -> Self {
         Self {
             store,
+            tenants,
+            repos,
             reflections,
             publish: Arc::new(publish),
         }
@@ -167,22 +188,7 @@ impl MindcoreServe {
                 .into_iter()
                 .filter(|tool| !reserved.contains(&tool.descriptor.capability_id.as_str())),
         );
-        let routed = faces
-            .knowledge
-            .then(|| Arc::new(self.store.served_knowledge()));
-        let knowledge = routed
-            .as_ref()
-            .map(|routed| self.scoped_knowledge(Arc::clone(&principals), Arc::clone(routed)));
-        let history = match (&routed, faces.history) {
-            (Some(routed), true) => {
-                Some(self.served_history(Arc::clone(&principals), Arc::clone(routed)))
-            }
-            _ => None,
-        };
         let adoption_configured = faces.adoption.is_some();
-        let adoption = faces
-            .adoption
-            .map(|route| self.served_adoption(Arc::clone(&principals), route));
         let manifest = match derive_manifest(
             faces.manifest,
             faces.memory.as_deref(),
@@ -194,17 +200,29 @@ impl MindcoreServe {
             SpokeResult::Ok(manifest) => manifest,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
+        let memory = faces.memory;
+        let knowledge = faces.knowledge.then(|| KnowledgeFaces {
+            routed: Arc::new(RoutedKnowledgeStore::new(Arc::clone(&self.tenants))),
+            tenants: Arc::clone(&self.tenants),
+            repos: Arc::clone(&self.repos),
+            principals: Arc::clone(&principals),
+            principal_tenants: Arc::clone(&faces.principal_tenants),
+            history: faces.history,
+            adoption: faces.adoption,
+        });
         SpokeResult::Ok(MindcoreSurface {
-            ports: Arc::new(MindPorts {
-                memory: faces.memory,
-                knowledge,
-                history,
-                adoption,
+            memory_ports: Arc::new(MindPorts {
+                memory: memory.clone(),
+                knowledge: None,
+                history: None,
+                adoption: None,
             }),
             manifest,
             tools,
             workflows,
             pool: self.store.pool(),
+            memory,
+            knowledge,
         })
     }
 
@@ -252,105 +270,197 @@ impl MindcoreServe {
         }
         SpokeResult::Ok(())
     }
+}
 
-    /// The per-Mind scoped knowledge face: one store and one admission for every Mind.
-    ///
-    /// The store is layer 1's served port over the per-call routed store, so every call resolves
-    /// the collection from the admitted `scope_id`. The admission is the callback Connect runs on
-    /// its blocking pool: the steps [`admit_peer`] shares with the history face, then the caller
-    /// binding ([`mindcore_sqlite::bind_caller`]) — the last step runs on every successful return,
-    /// so no scope leaves this face unbound.
-    fn scoped_knowledge(
-        &self,
-        principals: MemoryAdmission,
-        routed: Arc<mindcore_sqlite::RoutedKnowledgeStore>,
-    ) -> Arc<RemoteScopedKnowledgeFace> {
-        let store: Arc<dyn ScopedKnowledgePort + Send + Sync> =
-            Arc::new(MindKnowledgePort::new(self.store.pool(), routed));
-        let pool = self.store.pool();
-        let admission: ScopedKnowledgeAdmission = Arc::new(move |peer_id, selector| {
-            let (principal, mut scope) = match admit_peer(&pool, &principals, peer_id, selector) {
-                SpokeResult::Ok(admitted) => admitted,
-                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-            };
-            bind_caller(&mut scope, &principal.principal_id);
-            match validate_admission_scope(&scope) {
-                SpokeResult::Ok(()) => SpokeResult::Ok(scope),
-                SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
-            }
+/// The per-Mind scoped knowledge face: one store and one admission for every Mind.
+///
+/// The store is layer 1's served port over the per-call routed store, so every call resolves the
+/// collection from the admitted `scope_id` and its authority from the bound tenant. The admission
+/// is the callback Connect runs on its blocking pool, and it runs the tenant selection *before* the
+/// Mind admission: a peer whose principal names no tenant, or names one whose authority cannot
+/// open, never reaches a registry statement.
+///
+/// `session` is the connection's minted id, bound into every request of that connection so a
+/// commit's attribution can name the connection rather than a process-wide value.
+fn scoped_knowledge(
+    tenants: &Arc<TenantAuthorities>,
+    repos: &Arc<TenantRepos>,
+    principals: MemoryAdmission,
+    routed: &Arc<RoutedKnowledgeStore>,
+    session: &str,
+) -> Arc<RemoteScopedKnowledgeFace> {
+    let routed_store: Arc<dyn ScopedKnowledgePort + Send + Sync> = routed.clone();
+    let store: Arc<dyn ScopedKnowledgePort + Send + Sync> = Arc::new(MindKnowledgePort::new(
+        Arc::clone(tenants),
+        Arc::new(SplitKnowledgePort::new(
+            Arc::clone(tenants),
+            routed_store,
+            Arc::clone(repos),
+        )),
+    ));
+    let tenant_cache = Arc::clone(tenants);
+    let session = session.to_string();
+    let admission: ScopedKnowledgeAdmission = Arc::new(move |peer_id, selector| {
+        let (principal, scope_id) = match admitted_peer(&principals, peer_id, selector) {
+            SpokeResult::Ok(admitted) => admitted,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let tenant = match selected_tenant(&tenant_cache, &principal) {
+            SpokeResult::Ok(tenant) => tenant,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        if let SpokeResult::Reject(reject) =
+            admitted_mind_in(&tenant.pool, &principal.principal_id, &scope_id)
+        {
+            return SpokeResult::Reject(reject);
+        }
+        let mut scope = base_scope(scope_id);
+        bind_caller(
+            &mut scope,
+            &principal.principal_id,
+            &tenant.tenant,
+            &session,
+        );
+        match validate_admission_scope(&scope) {
+            SpokeResult::Ok(()) => SpokeResult::Ok(scope),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
+    });
+    Arc::new(RemoteScopedKnowledgeFace { store, admission })
+}
+
+/// The per-Mind scoped history face: the grant-checking port over the same routed store the
+/// knowledge face wraps, with one admission for every Mind and Connect's durable dedup store.
+///
+/// The admission is the knowledge face's tenant selection, then the Mind admission, and then stops:
+/// history compares a request scope with the admitted one byte for byte, so the returned scope
+/// carries the Mind and nothing else — a caller binding here would refuse every scoped request. The
+/// port reads the tenant from the `Principal`, which the host attached it to.
+async fn served_history(
+    tenants: &Arc<TenantAuthorities>,
+    principals: MemoryAdmission,
+    principal_tenants: Arc<BTreeMap<String, String>>,
+    routed: &Arc<RoutedKnowledgeStore>,
+) -> Arc<dyn RemoteHistoryService> {
+    let routed_port: Arc<dyn spoke_operations::HistoryPort + Send + Sync> = routed.clone();
+    let port: Arc<dyn spoke_operations::HistoryPort + Send + Sync> =
+        Arc::new(MindHistoryPort::new(Arc::clone(tenants), routed_port));
+    let tenant_cache = Arc::clone(tenants);
+    let admission: ScopedHistoryAdmission = Arc::new(move |peer_id, selector| {
+        let (principal, scope_id) = match admitted_peer(&principals, peer_id, selector) {
+            SpokeResult::Ok(admitted) => admitted,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let tenant = match selected_tenant(&tenant_cache, &principal) {
+            SpokeResult::Ok(tenant) => tenant,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        if let SpokeResult::Reject(reject) =
+            admitted_mind_in(&tenant.pool, &principal.principal_id, &scope_id)
+        {
+            return SpokeResult::Reject(reject);
+        }
+        SpokeResult::Ok((principal, base_scope(scope_id)))
+    });
+
+    let peer_only: HistoryAdmission = Arc::new(no_peer_only_admission);
+    // The dedup selection: the same principal→tenant table admission reads, with each tenant's
+    // authority opened lazily on the connection's first prune for it. No tenant is opened for a
+    // connection that never prunes, and one tenant's open failure answers only for its own
+    // principals.
+    let tenants_index = Arc::new(history_dedup::TenantIndex::new(
+        Arc::clone(&principal_tenants),
+        Arc::clone(tenants),
+    ));
+    Arc::new(
+        HistoryPortService::new(port, peer_only)
+            .with_scoped_admission(admission)
+            .with_dedup_store(Arc::new(history_dedup::SqliteHistoryDedupStore::new(
+                tenants_index,
+            ))),
+    )
+}
+
+/// The per-Mind adoption face: layer 4's one-transaction copy over the configured source, admitted
+/// through the knowledge face's callbacks and answered with the admitted scope as it is — the
+/// caller binding belongs to the face that binds it, and Connect's destination check compares the
+/// request's destination with this scope.
+///
+/// The admission runs the tenant selection, the Mind admission, and then the operation's own grant,
+/// through the same [`authorize_knowledge`] call the port makes: Connect answers a recorded adoption
+/// replay after admission alone, so a peer whose knowledge grant was revoked would otherwise
+/// receive the recorded entry while any other Mind grant still admits it. Requiring the grant here
+/// refuses that peer on every path, replayed outcomes included.
+///
+/// The peer-only admission `AdoptionPortService::new` requires never answers:
+/// `with_scoped_admission` replaces it in place. The dedup default is Connect's bounded in-memory
+/// store, because an adoption's recorded outcome need not outlive the session.
+fn served_adoption(
+    tenants: &Arc<TenantAuthorities>,
+    principals: MemoryAdmission,
+    route: AdoptionRoute,
+) -> Arc<dyn RemoteAdoptionService> {
+    let port: Arc<dyn AdoptionPort + Send + Sync> = Arc::new(
+        crate::adoption::AdoptionService::new(Arc::clone(tenants), route),
+    );
+    let tenant_cache = Arc::clone(tenants);
+    let admission: ScopedAdoptionAdmission = Arc::new(move |peer_id, selector| {
+        let (principal, scope_id) = match admitted_peer(&principals, peer_id, selector) {
+            SpokeResult::Ok(admitted) => admitted,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let tenant = match selected_tenant(&tenant_cache, &principal) {
+            SpokeResult::Ok(tenant) => tenant,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        if let SpokeResult::Reject(reject) =
+            admitted_mind_in(&tenant.pool, &principal.principal_id, &scope_id)
+        {
+            return SpokeResult::Reject(reject);
+        }
+        let granted = admit_adoption_grant(&tenant.pool, &principal.principal_id, &scope_id);
+        if let SpokeResult::Reject(reject) = granted {
+            return SpokeResult::Reject(reject);
+        }
+        SpokeResult::Ok((principal, base_scope(scope_id)))
+    });
+    let peer_only: AdoptionAdmission = Arc::new(no_peer_only_admission);
+    Arc::new(AdoptionPortService::new(port, peer_only).with_scoped_admission(admission))
+}
+
+/// The tenant the authenticated peer's `Principal` names, opened on its authority database.
+///
+/// This is the first step of every served face's admission, and it runs before the Mind admission:
+/// no registry or grant statement of the knowledge, history or adoption face executes on a database
+/// the caller did not select. A principal its mapping left bare answers the same fixed refusal an
+/// unmapped peer gets — the tenant is never invented, and a peer with no tenant row never reaches a
+/// statement.
+fn selected_tenant(
+    tenants: &TenantAuthorities,
+    principal: &Principal,
+) -> SpokeResult<Arc<TenantDb>> {
+    let Some(tenant) = principal_tenant(principal) else {
+        return SpokeResult::Reject(SpokeReject {
+            code: SpokeRejectCode::NotAuthorized,
+            message: "knowledge scope not authorized".to_string(),
+            details: None,
         });
-        Arc::new(RemoteScopedKnowledgeFace { store, admission })
+    };
+    match Handle::current().block_on(tenants.for_tenant(tenant)) {
+        SpokeResult::Ok(db) => SpokeResult::Ok(db),
+        SpokeResult::Reject(reject) => fault_out_of_admission(&reject),
     }
+}
 
-    /// The per-Mind scoped history face: the grant-checking port over the same routed store the
-    /// knowledge face wraps, with one admission for every Mind and Connect's durable dedup store.
-    ///
-    /// The admission is the knowledge face's steps one to three and then stops: history compares a
-    /// request scope with the admitted one byte for byte, so the returned scope carries the Mind
-    /// and nothing else — a caller binding here would refuse every scoped request.
-    fn served_history(
-        &self,
-        principals: MemoryAdmission,
-        routed: Arc<mindcore_sqlite::RoutedKnowledgeStore>,
-    ) -> Arc<dyn RemoteHistoryService> {
-        let pool = self.store.pool();
-        let port: Arc<dyn spoke_operations::HistoryPort + Send + Sync> =
-            Arc::new(MindHistoryPort::new(pool.clone(), routed));
-        let admission_pool = pool.clone();
-        let admission: ScopedHistoryAdmission = Arc::new(move |peer_id, selector| {
-            let (principal, scope) =
-                match admit_peer(&admission_pool, &principals, peer_id, selector) {
-                    SpokeResult::Ok(admitted) => admitted,
-                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-                };
-            SpokeResult::Ok((principal, scope))
-        });
-        let peer_only: HistoryAdmission = Arc::new(no_peer_only_admission);
-        Arc::new(
-            HistoryPortService::new(port, peer_only)
-                .with_scoped_admission(admission)
-                .with_dedup_store(Arc::new(history_dedup::SqliteHistoryDedupStore::new(pool))),
-        )
-    }
-
-    /// The per-Mind adoption face: layer 4's one-transaction copy over the configured source,
-    /// admitted through the knowledge face's callbacks and answered with the admitted scope as it
-    /// is — the caller binding belongs to the face that binds it, and Connect's destination check
-    /// compares the request's destination with this scope.
-    ///
-    /// The admission runs Mind admission and then the operation's own grant, through the same
-    /// [`authorize_knowledge`] call the port makes: Connect answers a recorded adoption replay
-    /// after admission alone, so a peer whose knowledge grant was revoked would otherwise receive
-    /// the recorded entry while any other Mind grant still admits it. Requiring the grant here
-    /// refuses that peer on every path, replayed outcomes included.
-    ///
-    /// The peer-only admission `AdoptionPortService::new` requires never answers:
-    /// `with_scoped_admission` replaces it in place. The dedup default is Connect's bounded
-    /// in-memory store, because an adoption's recorded outcome need not outlive the session.
-    fn served_adoption(
-        &self,
-        principals: MemoryAdmission,
-        route: AdoptionRoute,
-    ) -> Arc<dyn RemoteAdoptionService> {
-        let pool = self.store.pool();
-        let port: Arc<dyn AdoptionPort + Send + Sync> =
-            Arc::new(crate::adoption::AdoptionService::new(pool.clone(), route));
-        let admission_pool = pool.clone();
-        let admission: ScopedAdoptionAdmission = Arc::new(move |peer_id, selector| {
-            let (principal, scope) =
-                match admit_peer(&admission_pool, &principals, peer_id, selector) {
-                    SpokeResult::Ok(admitted) => admitted,
-                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-                };
-            let granted =
-                admit_adoption_grant(&admission_pool, &principal.principal_id, &scope.scope_id);
-            if let SpokeResult::Reject(reject) = granted {
-                return SpokeResult::Reject(reject);
-            }
-            SpokeResult::Ok((principal, scope))
-        });
-        let peer_only: AdoptionAdmission = Arc::new(no_peer_only_admission);
-        Arc::new(AdoptionPortService::new(port, peer_only).with_scoped_admission(admission))
+/// The Mind admission, on the authority the tenant selection returned.
+///
+/// A refusal the Mind admission owns travels untouched; any other fault is the store's, and takes
+/// the internal-error channel rather than the fixed admission refusal.
+fn admitted_mind_in(pool: &SqlitePool, principal: &str, scope_id: &str) -> SpokeResult<()> {
+    match Handle::current().block_on(admitted_mind(pool, principal, scope_id)) {
+        Ok(_) => SpokeResult::Ok(()),
+        Err(reject) if is_mind_admission_refusal(&reject) => SpokeResult::Reject(reject),
+        Err(reject) => fault_out_of_admission(&reject),
     }
 }
 
@@ -425,30 +535,23 @@ fn invalid_input(message: impl Into<String>) -> SpokeResult<()> {
 }
 
 /// Steps one to three of the served-face admission, shared by the knowledge, history and adoption
-/// callbacks: the host's own peer mapping, then the Mind the request's selector names through
-/// [`admitted_mind`]. Answers the principal and the admitted base scope (`base_scope`).
+/// callbacks: the host's own peer mapping, then the Mind the request's selector names.
 ///
-/// The caller binding and its validation belong to the face that installs it: the knowledge face
-/// binds the caller, while history and adoption return the scope unbound — history because Connect
-/// compares a request scope with the admitted one byte for byte, adoption because its destination
-/// check compares the admitted scope with the request's destination.
-fn admit_peer(
-    pool: &SqlitePool,
+/// It answers the principal and the selector's scope id and stops there: the tenant selection and
+/// the Mind admission run per face, on the tenant the principal names (§1.3 of the normative spec).
+/// The caller binding and its validation belong to the face that installs it — the knowledge face
+/// binds the caller, while history and adoption return the scope unbound, because both compare a
+/// request scope with the admitted one byte for byte.
+fn admitted_peer(
     principals: &MemoryAdmission,
     peer_id: &str,
     selector: Option<&str>,
-) -> SpokeResult<(Principal, Scope)> {
-    let principal = match principals(peer_id) {
-        SpokeResult::Ok(principal) => principal,
-        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-    };
-    let scope_id = selector.unwrap_or_default();
-    let admitted =
-        Handle::current().block_on(admitted_mind(pool, &principal.principal_id, scope_id));
-    match admitted {
-        Ok(_) => SpokeResult::Ok((principal, base_scope(scope_id.to_string()))),
-        Err(reject) if is_mind_admission_refusal(&reject) => SpokeResult::Reject(reject),
-        Err(reject) => fault_out_of_admission(&reject),
+) -> SpokeResult<(Principal, String)> {
+    match principals(peer_id) {
+        SpokeResult::Ok(principal) => {
+            SpokeResult::Ok((principal, selector.unwrap_or_default().to_string()))
+        }
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
     }
 }
 
@@ -576,6 +679,13 @@ pub struct ServeFaces {
     /// Maps the authenticated peer to the `Principal` the workflows admit. The same host mapping
     /// the memory face uses; never read from the wire.
     pub principals: MemoryAdmission,
+    /// The tenant each authenticated principal's authority belongs to, keyed by principal id.
+    ///
+    /// The knowledge faces read the tenant from the `Principal` the host builds. The history
+    /// prune's dedup store receives only Connect's retry key, which names the principal and no
+    /// session, so it selects from this table. Both are derived from one peer table, so they cannot
+    /// name different tenants for one principal.
+    pub principal_tenants: Arc<BTreeMap<String, String>>,
     /// Providers and the domain lens injected into each workflow call.
     pub providers: MindProviders,
     /// Additional host tools: every descriptor is advertised and its handler installed, except
@@ -614,9 +724,15 @@ impl ToolRegistration {
 /// The assembled surface: what `ConnectResponderOptions` takes, and the handler installation that
 /// must run before inbound hello traffic reaches the responder.
 pub struct MindcoreSurface {
-    /// Serve these ports: the host's memory face when it attached one, and genuine absence for
-    /// every other family. No baseline provider is composed.
-    pub ports: Arc<dyn RemoteServePorts + Send + Sync>,
+    /// The memory face's ports, and genuine absence for every other family. No baseline provider
+    /// is composed.
+    ///
+    /// The knowledge faces are deliberately absent here: their admission binds a session, and a
+    /// process-wide value would answer the wrong question for two live connections of one peer. A
+    /// host serves them through [`ports_for_session`](Self::ports_for_session), which requires the
+    /// connection's own id — there is no session-free knowledge handle a host can install by
+    /// mistake and watch refuse every valid request.
+    pub memory_ports: Arc<dyn RemoteServePorts + Send + Sync>,
     /// Advertise this manifest: it lists exactly the capabilities `ports` and the registrations
     /// serve.
     pub manifest: HostCapabilityManifest,
@@ -625,9 +741,74 @@ pub struct MindcoreSurface {
     workflows: Arc<SpiMindWorkflows>,
     /// The pool the vectors live on: the disk half of identity retirement.
     pool: SqlitePool,
+    /// The host's memory face, shared unchanged into every session's ports.
+    memory: Option<Arc<dyn ServedMemory>>,
+    /// The knowledge face's ingredients, so a connection's ports can be composed from them.
+    knowledge: Option<KnowledgeFaces>,
+}
+
+/// What the knowledge, history and adoption faces are built from: the routed store over the tenant
+/// cache, the cache itself, the host's principal mapping and the host's adoption route.
+struct KnowledgeFaces {
+    routed: Arc<RoutedKnowledgeStore>,
+    tenants: Arc<TenantAuthorities>,
+    /// The process's one document-store cache, shared with the host's startup warm and its sweeper:
+    /// a session adds only its binding, never a second cache that would reopen and recover the
+    /// tenant's repository on its first labelled write.
+    repos: Arc<TenantRepos>,
+    principals: MemoryAdmission,
+    principal_tenants: Arc<BTreeMap<String, String>>,
+    /// Whether the history face is composed beside the knowledge face.
+    history: bool,
+    adoption: Option<AdoptionRoute>,
 }
 
 impl MindcoreSurface {
+    /// The ports for one connection, with `session` bound into every knowledge request.
+    ///
+    /// This is the only handle that serves knowledge: the admission requires a session, so a host
+    /// cannot install a face whose binding would refuse every request. The daemon mints one session
+    /// per accepted connection and calls this once per connection, so two live connections of one
+    /// peer carry distinct attribution. Composing is one `Arc` clone for the memory face and one
+    /// closure per composed knowledge face, so no per-request work is added.
+    pub async fn ports_for_session(
+        &self,
+        session: &str,
+    ) -> Arc<dyn RemoteServePorts + Send + Sync> {
+        let Some(faces) = &self.knowledge else {
+            return Arc::clone(&self.memory_ports);
+        };
+        let knowledge = scoped_knowledge(
+            &faces.tenants,
+            &faces.repos,
+            Arc::clone(&faces.principals),
+            &faces.routed,
+            session,
+        );
+        let history = match faces.history {
+            true => Some(
+                served_history(
+                    &faces.tenants,
+                    Arc::clone(&faces.principals),
+                    Arc::clone(&faces.principal_tenants),
+                    &faces.routed,
+                )
+                .await,
+            ),
+            false => None,
+        };
+        let adoption = faces
+            .adoption
+            .clone()
+            .map(|route| served_adoption(&faces.tenants, Arc::clone(&faces.principals), route));
+        Arc::new(MindPorts {
+            memory: self.memory.clone(),
+            knowledge: Some(knowledge),
+            history,
+            adoption,
+        })
+    }
+
     /// Retire one serving identity: clear its in-memory query slot, then delete its stored
     /// partition.
     ///

@@ -51,6 +51,8 @@ mod stage;
 /// (QC3-06).
 pub use objects::reads;
 
+#[cfg(test)]
+use objects::ReadTally;
 pub use objects::{read_attribution, Attribution, Dependency};
 pub use refs::{operation_id, OperationId};
 
@@ -200,19 +202,7 @@ impl Repo {
     /// A symbolic ref is a value this store never writes, so it is reported as a
     /// provider failure rather than followed.
     pub fn read_ref(&self, name: &str) -> Result<Option<ObjectId>, KnowledgeError> {
-        let local = self.local();
-        let Some(reference) = local.try_find_reference(name).map_err(provider_failed)? else {
-            return Ok(None);
-        };
-        reference
-            .target()
-            .try_id()
-            .map(|id| Some(id.to_owned()))
-            .ok_or_else(|| {
-                KnowledgeError::ProviderFailed(format!(
-                    "{name} is symbolic, which this store never writes"
-                ))
-            })
+        read_ref(&self.local(), name)
     }
 
     /// Every ref below `prefix`, in ascending ref-name order.
@@ -365,6 +355,25 @@ fn open_with_bounded_ref_locks(path: &Path) -> Result<gix::Repository, gix::Erro
 
 fn provider_failed(error: gix::Error) -> KnowledgeError {
     KnowledgeError::ProviderFailed(error.to_string())
+}
+
+/// The object id `name` holds in `repo`, or `None` when no ref holds it.
+///
+/// A symbolic ref is a value this store never writes, so it is reported as a provider failure
+/// rather than followed. Both [`Repo`] and [`ReadOnlyStore`] read through this one body.
+fn read_ref(repo: &gix::Repository, name: &str) -> Result<Option<ObjectId>, KnowledgeError> {
+    let Some(reference) = repo.try_find_reference(name).map_err(provider_failed)? else {
+        return Ok(None);
+    };
+    reference
+        .target()
+        .try_id()
+        .map(|id| Some(id.to_owned()))
+        .ok_or_else(|| {
+            KnowledgeError::ProviderFailed(format!(
+                "{name} is symbolic, which this store never writes"
+            ))
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -785,6 +794,253 @@ impl DocumentStore for GitDocumentStore {
         to: &DocumentVersion,
     ) -> Result<DocumentDiff, KnowledgeError> {
         history::diff(&self.repo, from, to).await
+    }
+}
+
+// ---------------------------------------------------------------------------
+// the read-only view
+// ---------------------------------------------------------------------------
+
+/// A tenant's document repository, opened for reading under the one containment policy the two
+/// read-only callers — the served by-id read (`mindcore-spoke`) and the operator's export — share.
+///
+/// `repository` is the configured leaf and `directory` the tenant directory that leaf belongs to.
+/// The leaf's own existence is judged without following a link: an absent leaf has never held a
+/// head, which is a real answer and not a refusal. Everything else is a refusal, and nothing here
+/// creates, recovers or writes: a link of any kind, a dangling link, a link loop, a permission, a
+/// repository that resolves outside the tenant directory (another tenant's store), and a leaf that
+/// is not a directory (a gitfile, which gix would follow) are all refused. A contained leaf is
+/// opened by [`ReadOnlyStore::open_read_only`], whose own checks (`common_dir` inside the leaf, no
+/// alternates) then decide whether it is a standalone bare repository.
+///
+/// **A repository leaf is never a link.** The writing side resolves the leaf once, at startup, and
+/// keeps that repository for the process's life; a leaf that is a link can be re-pointed under a
+/// running server, and each boundary that re-resolves it would then name a different repository
+/// (QC1-R2-02). One lifecycle closes that: the configured leaf is a directory in the tenant, all
+/// three boundaries refuse a link with the same words, and a re-point is refused by both reads
+/// rather than read from two stores.
+pub fn open_contained(
+    repository: &Path,
+    directory: &Path,
+) -> Result<Option<ReadOnlyStore>, KnowledgeError> {
+    match std::fs::symlink_metadata(repository) {
+        Ok(existing) if existing.is_symlink() => {
+            return Err(KnowledgeError::ProviderFailed(format!(
+                "{} is a link; a repository leaf is never followed",
+                repository.display()
+            )))
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(KnowledgeError::ProviderFailed(format!(
+                "{} cannot be judged: {error}",
+                repository.display()
+            )))
+        }
+    }
+    std::fs::metadata(repository).map_err(|error| {
+        KnowledgeError::ProviderFailed(format!("{} is not usable: {error}", repository.display()))
+    })?;
+    let resolved = std::fs::canonicalize(repository).map_err(|error| {
+        KnowledgeError::ProviderFailed(format!(
+            "{} cannot be resolved: {error}",
+            repository.display()
+        ))
+    })?;
+    if !resolved.starts_with(directory) {
+        return Err(KnowledgeError::ProviderFailed(format!(
+            "{} resolves outside the tenant directory",
+            repository.display()
+        )));
+    }
+    if !resolved.is_dir() {
+        return Err(KnowledgeError::ProviderFailed(format!(
+            "{} is not a directory",
+            repository.display()
+        )));
+    }
+    ReadOnlyStore::open_read_only(&resolved).map(Some)
+}
+
+/// A read-only view of a bare repository: refs and immutable objects, nothing written.
+///
+/// The export's open (tenant-authority.md §5.1). It is deliberately **not** a
+/// [`GitDocumentStore`]: the old `open_read_only` handed a writable handle a read-only name, and
+/// this type closes that door for good — it has no `DocumentStore` impl and no mutating method,
+/// so it cannot stage, publish or settle. Its open takes no store lock, runs no recovery and
+/// writes no sentinel, so an export is safe beside a serving daemon.
+pub struct ReadOnlyStore {
+    repo: gix::ThreadSafeRepository,
+    path: PathBuf,
+    /// The object reads this view performed, counted for the view alone.
+    #[cfg(test)]
+    tally: Arc<ReadTally>,
+}
+
+/// One version as an export reads it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ExportedVersion {
+    pub version: u64,
+    /// The version commit's id, which is the content address: a manifest names no separate blob
+    /// digest.
+    pub commit: String,
+    pub deleted: bool,
+    /// The blob's exact bytes.
+    pub bytes: Vec<u8>,
+    /// The `Write-*` trailers of the version commit; `None` for the trait-`stage` path, which
+    /// composes none.
+    pub attribution: Option<Attribution>,
+}
+
+impl ReadOnlyStore {
+    /// Open the bare repository at `path` for reading and refuse anything else.
+    ///
+    /// The path is opened **as it is**: no `.git` probing and no upward discovery. A caller has
+    /// already judged the directory it names, so the repository that opens must be exactly that
+    /// directory — a `gitfile` hidden inside it, or a link, cannot redirect the open to a
+    /// repository that never passed the caller's checks. A working tree is refused, the bounded
+    /// ref-lock timeouts stay, and no object or ref is touched.
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, KnowledgeError> {
+        // The view keeps the leaf's resolved form, so every comparison it makes — and
+        // `path()`, which names what was opened — is on the same real directory.
+        let path = std::fs::canonicalize(path.as_ref()).map_err(|_| {
+            KnowledgeError::ProviderFailed(format!(
+                "{} is not usable as a store: the path cannot be resolved",
+                path.as_ref().display()
+            ))
+        })?;
+        let repo = gix::open_opts(
+            &path,
+            gix::open::Options::default()
+                .open_path_as_is(true)
+                .config_overrides(["core.filesRefLockTimeout=250", "core.packedRefsTimeout=250"]),
+        )
+        .map_err(provider_failed)?
+        .into_sync();
+        if repo.work_dir().is_some() {
+            return Err(KnowledgeError::ProviderFailed(format!(
+                "{} is not usable as a store: a bare repository is required",
+                path.display()
+            )));
+        }
+        // The common directory is where this repository's shared state — refs,
+        // objects, config — was actually resolved. A `commondir` file inside the
+        // leaf redirects that resolution to another repository, and the redirected
+        // repository has no working tree, so the work-tree refusal above cannot catch
+        // it. The common directory must be exactly the leaf that was opened: the
+        // repository read is the directory judged, not whatever a file inside it names.
+        let common = std::fs::canonicalize(repo.to_thread_local().common_dir()).map_err(|_| {
+            KnowledgeError::ProviderFailed(format!(
+                "{} names a common directory that cannot be resolved",
+                path.display()
+            ))
+        })?;
+        if common != path {
+            return Err(KnowledgeError::ProviderFailed(format!(
+                "{} redirects to the common directory {}",
+                path.display(),
+                common.display()
+            )));
+        }
+        // The object database must be this leaf's own: an alternate link would let
+        // a local ref name a commit that is only present in a foreign store. The
+        // open refuses one it starts with; `Self::head` refuses again at every read
+        // that depends on it, for a file planted while the view is open.
+        objects::refuse_alternates(&repo.to_thread_local())?;
+        Ok(Self {
+            repo,
+            path,
+            #[cfg(test)]
+            tally: Arc::new(ReadTally::new()),
+        })
+    }
+
+    /// The repository directory this view reads.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The object reads this view performed: `(documents, trailers, parents)` since it opened.
+    ///
+    /// Counted for this view alone — a second view, or the writable store, can never add to it —
+    /// so a caller (or a test) can assert what one view read without holding a lock.
+    #[cfg(test)]
+    fn tally(&self) -> (usize, usize, usize) {
+        self.tally.tally()
+    }
+
+    /// The document's head as one read: its commit, bytes and attribution together.
+    ///
+    /// One ref read and one commit read, and `None` when no head exists. The three answers are
+    /// deliberately not separable: a caller that serves these bytes while proving a different
+    /// commit's attribution would be serving a document it cannot explain, so the version, the
+    /// blob and the `Write-*` trailers come from the same commit id here. The read
+    /// also passes the alternates check, because its commit load carries it: a file
+    /// planted while the view was open is caught by this read's own load.
+    ///
+    /// Opening runs no recovery and writes no sentinel (`Self::open_read_only`), so a reader of an
+    /// id the store may never have written pays only these two reads.
+    pub fn head(&self, document: &DocumentRef) -> Result<Option<ExportedVersion>, KnowledgeError> {
+        // The alternates file is re-examined at this read, because this is the read that depends
+        // on it: a file planted while the view was open is caught here, not served through the
+        // view's earlier verdict.
+        let local = self.repo.to_thread_local();
+        let Some(commit) = read_ref(&local, &refs::document_head(document)?)? else {
+            return Ok(None);
+        };
+        // One object read answers the trailers, the blob and the attribution: the three are the
+        // same commit's by construction, not by two more reads agreeing in time. (In a production
+        // build the answer is uncounted; the per-view tally exists for the count test.)
+        #[cfg(test)]
+        let (trailers, bytes, attribution) = objects::read_head(&local, commit, &self.tally)?;
+        #[cfg(not(test))]
+        let (trailers, bytes, attribution) = objects::read_head(&local, commit)?;
+        Ok(Some(ExportedVersion {
+            version: trailers.version,
+            commit: commit.to_string(),
+            deleted: trailers.deleted,
+            bytes,
+            attribution,
+        }))
+    }
+
+    /// One version of `document`, resolved against one head snapshot.
+    ///
+    /// The first-parent walk [`history::version_at`] serves, minus its `NotFound`: a head that
+    /// does not exist and a version outside the chain both answer `None`, and an export names
+    /// both "no version".
+    pub fn version(
+        &self,
+        document: &DocumentRef,
+        version: u64,
+    ) -> Result<Option<ExportedVersion>, KnowledgeError> {
+        let head = read_ref(
+            &self.repo.to_thread_local(),
+            &refs::document_head(document)?,
+        )?;
+        let local = self.repo.to_thread_local();
+        let mut cursor = head;
+        while let Some(commit) = cursor {
+            let (trailers, parent) = objects::version_and_parent(&local, commit)?;
+            if trailers.version == version {
+                let bytes = objects::read_document(&local, commit)?;
+                let attribution = objects::read_attribution(&local, commit)?;
+                return Ok(Some(ExportedVersion {
+                    version,
+                    commit: commit.to_string(),
+                    deleted: trailers.deleted,
+                    bytes,
+                    attribution,
+                }));
+            }
+            // Versions are contiguous from 1, so the chain does not contain a higher one.
+            if trailers.version < version {
+                return Ok(None);
+            }
+            cursor = parent;
+        }
+        Ok(None)
     }
 }
 
@@ -1743,6 +1999,246 @@ mod tests {
         // The same store opened for writing settles the decision, which is the difference.
         let writing = GitDocumentStore::open(dir.path()).expect("recovering");
         assert!(writing.pending_batches().expect("pending").is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_read_only_view_answers_a_version_and_moves_nothing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = GitDocumentStore::init(dir.path()).expect("bare repository");
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let document = mind_contract("read-only");
+        let candidate = store
+            .stage_attributed(
+                StageRequest {
+                    document: &document,
+                    path: "docs/a.md",
+                    bytes: b"# A\n",
+                    expected_base: None,
+                    attempt: &attempt,
+                },
+                &Attribution {
+                    principal: "p_wren".to_owned(),
+                    session: "session-4".to_owned(),
+                    request_id: "request-4".to_owned(),
+                    digest: "0".repeat(64),
+                    tool: "knowledge-port".to_owned(),
+                    compiler: crate::VERSION.to_owned(),
+                    dependencies: Vec::new(),
+                },
+            )
+            .await
+            .expect("stage");
+        store.publish(&attempt, &candidate).await.expect("publish");
+        let before = store.repo.list_refs("refs/mindcore/").expect("refs");
+
+        let view = ReadOnlyStore::open_read_only(dir.path()).expect("read-only");
+        let exported = view
+            .version(&document, 1)
+            .expect("the version read")
+            .expect("version 1 exists");
+        assert_eq!(exported.bytes, b"# A\n", "the blob's exact bytes");
+        assert_eq!(exported.commit, candidate.commit.0);
+        assert!(!exported.deleted);
+        assert_eq!(
+            exported.attribution.expect("attribution").principal,
+            "p_wren"
+        );
+
+        assert_eq!(
+            view.version(&document, 2).expect("the version read"),
+            None,
+            "a version above the chain does not exist"
+        );
+        assert_eq!(
+            view.version(&document, 0).expect("the version read"),
+            None,
+            "version 0 is not a chain version"
+        );
+        assert_eq!(
+            store.repo.list_refs("refs/mindcore/").expect("refs"),
+            before,
+            "the view moved no ref"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_head_read_answers_the_commit_bytes_and_attribution_from_one_commit() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = GitDocumentStore::init(dir.path()).expect("bare repository");
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let document = mind_contract("read-only");
+        let candidate = store
+            .stage_attributed(
+                StageRequest {
+                    document: &document,
+                    path: "docs/a.md",
+                    bytes: b"# A\n",
+                    expected_base: None,
+                    attempt: &attempt,
+                },
+                &Attribution {
+                    principal: "p_wren".to_owned(),
+                    session: "session-4".to_owned(),
+                    request_id: "request-4".to_owned(),
+                    digest: "0".repeat(64),
+                    tool: "knowledge-port".to_owned(),
+                    compiler: crate::VERSION.to_owned(),
+                    dependencies: Vec::new(),
+                },
+            )
+            .await
+            .expect("stage");
+        store.publish(&attempt, &candidate).await.expect("publish");
+        let before = store.repo.list_refs("refs/mindcore/").expect("refs");
+
+        let view = ReadOnlyStore::open_read_only(dir.path()).expect("read-only");
+        let head = view
+            .head(&document)
+            .expect("the head read")
+            .expect("a head exists");
+        assert_eq!(head.commit, candidate.commit.0, "the commit the ref holds");
+        assert_eq!(head.bytes, b"# A\n", "the blob's exact bytes");
+        assert_eq!(head.version, 1);
+        assert!(!head.deleted);
+        assert_eq!(
+            head.attribution.expect("attribution"),
+            Attribution {
+                principal: "p_wren".to_owned(),
+                session: "session-4".to_owned(),
+                request_id: "request-4".to_owned(),
+                digest: "0".repeat(64),
+                tool: "knowledge-port".to_owned(),
+                compiler: crate::VERSION.to_owned(),
+                dependencies: Vec::new(),
+            },
+            "the attribution is the published commit's own, not a later head's"
+        );
+
+        assert_eq!(
+            view.head(&mind_contract("absent")).expect("the head read"),
+            None,
+            "an absent document answers no head"
+        );
+        // The read is a read: no ref moved, so the attempt marker the store issued and the head
+        // are exactly as the publish left them — this view writes none of them.
+        assert_eq!(
+            store.repo.list_refs("refs/mindcore/").expect("refs"),
+            before,
+            "the head read moved no ref"
+        );
+        let marker = refs::attempt(&attempt.0).expect("the attempt ref");
+        assert!(
+            store.repo.read_ref(&marker).expect("the marker").is_some(),
+            "the attempt marker the store issued is still there"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_head_read_reexamines_alternates_planted_after_the_view_opened() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = GitDocumentStore::init(dir.path()).expect("bare repository");
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let document = mind_contract("read-only");
+        let candidate = store
+            .stage_attributed(
+                StageRequest {
+                    document: &document,
+                    path: "docs/a.md",
+                    bytes: b"# A\n",
+                    expected_base: None,
+                    attempt: &attempt,
+                },
+                &Attribution {
+                    principal: "p_wren".to_owned(),
+                    session: "session-4".to_owned(),
+                    request_id: "request-4".to_owned(),
+                    digest: "0".repeat(64),
+                    tool: "knowledge-port".to_owned(),
+                    compiler: crate::VERSION.to_owned(),
+                    dependencies: Vec::new(),
+                },
+            )
+            .await
+            .expect("stage");
+        store.publish(&attempt, &candidate).await.expect("publish");
+
+        let view = ReadOnlyStore::open_read_only(dir.path()).expect("read-only");
+        let head = view
+            .head(&document)
+            .expect("the head read")
+            .expect("a head exists");
+        assert_eq!(head.commit, candidate.commit.0);
+
+        // The file is planted while the view is open, so only a re-examination at
+        // the read can catch it: the view's open-time verdict is already stale.
+        let alternates = dir.path().join("objects/info/alternates");
+        std::fs::create_dir_all(alternates.parent().expect("the info directory"))
+            .expect("create the info directory");
+        std::fs::write(&alternates, "/definitely/not/an/object/store\n")
+            .expect("plant the alternates file");
+
+        let refused = view.head(&document).expect_err("the planted file");
+        assert!(
+            matches!(refused, KnowledgeError::ProviderFailed(_)),
+            "a file planted after the open is caught at the read: {refused:?}"
+        );
+        // The other object-read entry goes through the same commit load, so it
+        // refuses too: neither face can serve through the planted link.
+        let refused = view
+            .version(&document, 1)
+            .expect_err("the planted file, historical read");
+        assert!(
+            matches!(refused, KnowledgeError::ProviderFailed(_)),
+            "a historical read through the planted link refuses: {refused:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_head_read_loads_the_commit_object_once() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = GitDocumentStore::init(dir.path()).expect("bare repository");
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let document = mind_contract("read-only");
+        let candidate = store
+            .stage_attributed(
+                StageRequest {
+                    document: &document,
+                    path: "docs/a.md",
+                    bytes: b"# A\n",
+                    expected_base: None,
+                    attempt: &attempt,
+                },
+                &Attribution {
+                    principal: "p_wren".to_owned(),
+                    session: "session-4".to_owned(),
+                    request_id: "request-4".to_owned(),
+                    digest: "0".repeat(64),
+                    tool: "knowledge-port".to_owned(),
+                    compiler: crate::VERSION.to_owned(),
+                    dependencies: Vec::new(),
+                },
+            )
+            .await
+            .expect("stage");
+        store.publish(&attempt, &candidate).await.expect("publish");
+
+        let view = ReadOnlyStore::open_read_only(dir.path()).expect("read-only");
+        assert_eq!(
+            view.tally(),
+            (0, 0, 0),
+            "a fresh view has read nothing, so the count is this test's alone"
+        );
+        let head = view
+            .head(&document)
+            .expect("the head read")
+            .expect("a head exists");
+        assert_eq!(head.commit, candidate.commit.0);
+
+        // One object read answers everything: one document read, one trailer read, and no
+        // parent walk. Without the shared loader the same answer costs two trailer reads and a
+        // parent walk, because the bytes, the trailers and the attribution would each load the
+        // commit again.
+        assert_eq!(view.tally(), (1, 1, 0));
     }
 
     fn mind_contract(entry_id: &str) -> mindcore_spi::knowledge::DocumentRef {

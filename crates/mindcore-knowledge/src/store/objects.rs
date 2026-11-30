@@ -20,6 +20,8 @@ use gix::hash::ObjectId;
 use gix::objs::tree::EntryKind;
 use gix::objs::Tree;
 use mindcore_spi::knowledge::KnowledgeError;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// The identity every commit this store writes carries, in both the author and
 /// the committer field.
@@ -445,9 +447,20 @@ pub mod reads {
 /// tombstone's empty tree.
 pub fn read_document(repo: &gix::Repository, commit: ObjectId) -> Result<Vec<u8>, KnowledgeError> {
     reads::document();
-    let mut tree = commit_object(repo, commit)?
-        .tree()
-        .map_err(provider_failed)?;
+    let object = commit_object(repo, commit)?;
+    document_bytes(repo, object.tree().map_err(provider_failed)?, commit)
+}
+
+/// The document bytes a decoded commit's tree holds: the leaf blob's bytes, or
+/// empty for a tombstone's empty tree. The commit id is passed for the error
+/// messages — a corrupted store names the commit, not a bare "one of the paths
+/// was wrong" — and the read is counted by the caller, so a reader that derives
+/// several answers from one commit counts the object once.
+fn document_bytes<'repo>(
+    repo: &'repo gix::Repository,
+    mut tree: gix::Tree<'repo>,
+    commit: ObjectId,
+) -> Result<Vec<u8>, KnowledgeError> {
     loop {
         let only_entry = {
             let mut entries = tree.iter();
@@ -474,6 +487,72 @@ pub fn read_document(repo: &gix::Repository, commit: ObjectId) -> Result<Vec<u8>
                 )))
             }
         }
+    }
+}
+
+/// The trailers, the document bytes and the attribution of one commit, from one
+/// object read.
+///
+/// A reader that serves a document while proving *which* commit it served needs
+/// the three answers to be the same commit's, so the commit is loaded here once
+/// and every answer is derived from that load: pairing one commit's bytes with
+/// another's attribution would serve a document no reader can explain.
+pub(crate) fn read_head(
+    repo: &gix::Repository,
+    commit: ObjectId,
+    #[cfg(test)] tally: &ReadTally,
+) -> Result<(Trailers, Vec<u8>, Option<Attribution>), KnowledgeError> {
+    let object = commit_object(repo, commit)?;
+    let tree = object.tree().map_err(provider_failed)?;
+    let message = object.message_raw().map_err(provider_failed)?;
+    #[cfg(test)]
+    tally.trailers();
+    let trailers = trailers_of(commit, message)?;
+    let attribution = attribution_of(commit, message)?;
+    #[cfg(test)]
+    tally.document();
+    let bytes = document_bytes(repo, tree, commit)?;
+    Ok((trailers, bytes, attribution))
+}
+
+/// The object-read tally one read-only view collects.
+///
+/// The same three counters the contract fixture reads globally, scoped to the
+/// view that did the reading: two views cannot pollute each other's answer, so a
+/// caller (or a test) can assert what one view read without holding a lock. The
+/// tally exists for that assertion alone, so a production build carries none of it.
+#[cfg(test)]
+pub struct ReadTally {
+    documents: AtomicUsize,
+    trailers: AtomicUsize,
+    parents: AtomicUsize,
+}
+
+#[cfg(test)]
+impl ReadTally {
+    pub(crate) fn new() -> Self {
+        Self {
+            documents: AtomicUsize::new(0),
+            trailers: AtomicUsize::new(0),
+            parents: AtomicUsize::new(0),
+        }
+    }
+
+    fn document(&self) {
+        self.documents.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn trailers(&self) {
+        self.trailers.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// `(document reads, trailer reads, parent-link reads)` since the view was opened.
+    pub fn tally(&self) -> (usize, usize, usize) {
+        (
+            self.documents.load(Ordering::Relaxed),
+            self.trailers.load(Ordering::Relaxed),
+            self.parents.load(Ordering::Relaxed),
+        )
     }
 }
 
@@ -811,10 +890,36 @@ pub fn first_parent(
 /// `ProviderFailed`, so no caller reads a broken store as an absent version.
 ///
 /// A stored object of another kind is corruption too, and keeps `ProviderFailed`.
+/// The repository must not link an alternate object store.
+///
+/// An `objects/info/alternates` file — relative entries and absolute entries alike — lets a local
+/// ref name a commit that is only present in a foreign store, so a read that must refuse would
+/// return foreign content. The check sits on the commit load that every object read goes through,
+/// so no entry can forget it, and it judges the entry without following a link: anything present
+/// at the path — regular file, symlink, dangling link, directory — refuses; only a genuinely
+/// absent entry passes. A file planted while a view is open is caught by that view's next load.
+pub(crate) fn refuse_alternates(repo: &gix::Repository) -> Result<(), KnowledgeError> {
+    // The object directory gix resolved for this repository — not a literal
+    // `objects` path guessed from the leaf, so a redirected location is caught too.
+    let objects = repo.objects.store_ref().path();
+    let alternates = objects.join("info").join("alternates");
+    match std::fs::symlink_metadata(&alternates) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err(KnowledgeError::ProviderFailed(
+            "this repository links an alternate object store, which this store never reads"
+                .to_owned(),
+        )),
+        Err(error) => Err(KnowledgeError::ProviderFailed(format!(
+            "this repository has an alternates file that cannot be examined: {error}"
+        ))),
+    }
+}
+
 fn commit_object(
     repo: &gix::Repository,
     commit: ObjectId,
 ) -> Result<gix::Commit<'_>, KnowledgeError> {
+    refuse_alternates(repo)?;
     lookup_object(commit, repo.try_find_object(commit))?
         .try_into_commit()
         .map_err(|error| KnowledgeError::ProviderFailed(error.to_string()))

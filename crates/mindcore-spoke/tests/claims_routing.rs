@@ -1,0 +1,1300 @@
+//! Claims read routing at the serving boundary: `tenant-authority.md` §4, AC6 and AC7.
+//!
+//! Every case drives the real `MindKnowledgePort` over a real tenant authority and a real bare
+//! repository, because the clause is about the get path, not about the decision table — the
+//! table itself is unit-tested in `entry::routing`. The three clauses are:
+//!
+//! - a head published before its claim update is served, and the claim repairs to `published`;
+//! - no release happens while a head exists (a `reserved` id with a head is not freed);
+//! - a `reserved` id with no head reads absent and refuses a second create as retryable.
+
+use std::collections::HashMap;
+use std::num::NonZeroU64;
+use std::sync::Arc;
+
+use serde_json::json;
+use tempfile::TempDir;
+
+use mindcore_base::boundary::CallerId;
+use mindcore_base::ids::MindId;
+use mindcore_knowledge::store::{Attribution, GitDocumentStore};
+use mindcore_spi::knowledge::{DocumentRef, DocumentStore, StageRequest};
+use mindcore_spoke::entry::intent::{self, Admission};
+use mindcore_spoke::entry::sweep::{self, Release};
+use mindcore_spoke::entry::TenantRepos;
+use mindcore_spoke::MindKnowledgePort;
+use mindcore_sqlite::entry::{
+    publish_claim, read_claim, read_intent, AdmittedTarget, ClaimState, ClaimTarget, IntentState,
+    NewIntent, ReceiptState, TargetOperation, CLAIM_RESERVED,
+};
+use mindcore_sqlite::minds::{knowledge_collection_of, CreateMind};
+use mindcore_sqlite::{bind_caller, MindStore, RoutedKnowledgeStore, TenantAuthorities};
+use spoke_operations::{ScopedKnowledgePort, SpokeReject, SpokeRejectCode, SpokeResult};
+use spoke_schemas::knowledge_entry::{KnowledgeEntryBody, KnowledgeEntryCanonicalName};
+use spoke_schemas::{KnowledgeEntry, Scope};
+
+const MIND: &str = "spc_wren";
+const OWNER: &str = "p_wren";
+const WRITER: &str = "p_writer";
+/// A live caller whose grant carries no knowledge capability.
+const STRANGER: &str = "p_stranger";
+const TENANT: &str = "acme";
+const SESSION: &str = "1733020800000000000-1";
+const REQUEST: &str = "req-routing-1";
+const LEASE: &str = "2030-01-01T00:00:00.000000000Z";
+const ENTRY: &str = "spec.policy";
+
+/// The stored bytes of a valid canonical document whose `canonical_path` ends in `spec.policy`.
+const BYTES: &str = "---\ncanonical_path: docs/spec.policy\nsummary: Retention policy\n---\n\n\
+# Retention\n\n## rule {#rule kind=policy}\n\nKeep thirty days.\n";
+
+/// A second version's bytes, so the head commit's card differs from its ancestor's.
+const SECOND_BYTES: &str =
+    "---\ncanonical_path: docs/spec.policy\nsummary: Amended retention\n---\n\n\
+# Retention\n\n## rule {#rule kind=policy}\n\nKeep thirty days.\n";
+
+struct Harness {
+    dir: TempDir,
+    repos: Arc<TenantRepos>,
+    pool: SqlitePool,
+    port: MindKnowledgePort,
+}
+
+use sqlx::SqlitePool;
+
+impl Harness {
+    /// The tenant, its Mind and the writer's grants — and **no repository**.
+    ///
+    /// The repository is opened only by a case that publishes, so a case can prove the read path
+    /// leaves an absent one absent (`AC6`'s reserved-with-no-head clause).
+    async fn open() -> Self {
+        let dir = TempDir::new().expect("temporary directory");
+        let authorities = Arc::new(
+            match TenantAuthorities::open(dir.path().join("authority")).await {
+                SpokeResult::Ok(tenants) => tenants,
+                SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
+            },
+        );
+        let db = match authorities.for_tenant(TENANT).await {
+            SpokeResult::Ok(db) => db,
+            SpokeResult::Reject(reject) => panic!("tenant {TENANT}: {reject:?}"),
+        };
+        let database = db.directory.join("authority.sqlite3");
+        let mind_store = MindStore::open(&database).await.expect("open store");
+        let mut tx = mind_store.pool().begin().await.expect("begin");
+        let created = mindcore_sqlite::minds::create(
+            &mut tx,
+            &CreateMind {
+                mind_id: Some(MindId::new(MIND)),
+                display_name: None,
+                owner: CallerId::new(OWNER),
+            },
+        )
+        .await;
+        match created {
+            SpokeResult::Ok(_) => {}
+            SpokeResult::Reject(reject) => panic!("seed the mind: {reject:?}"),
+        }
+        tx.commit().await.expect("commit mind");
+        seed_grant(
+            &mind_store.pool(),
+            WRITER,
+            &["knowledge_read", "knowledge_write"],
+        )
+        .await;
+        seed_grant(&mind_store.pool(), STRANGER, &["memory_recall"]).await;
+        let routed = Arc::new(RoutedKnowledgeStore::new(Arc::clone(&authorities)));
+        let port = MindKnowledgePort::new(Arc::clone(&authorities), routed);
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
+        Self {
+            dir,
+            repos,
+            pool: mind_store.pool().clone(),
+            port,
+        }
+    }
+
+    /// Where this tenant's repository would be, whether or not it exists.
+    fn repository(&self) -> std::path::PathBuf {
+        self.dir.path().join("authority/tenants/acme/knowledge.git")
+    }
+
+    /// The tenant's document store, opened on first use.
+    async fn store(&self) -> Arc<GitDocumentStore> {
+        expect_ok(self.repos.for_tenant(TENANT).await, "the tenant's store")
+    }
+
+    fn collection(&self) -> String {
+        knowledge_collection_of(&MindId::new(MIND))
+    }
+
+    /// Admit one create of [`ENTRY`] and leave the intent `staging` with one `reserved` claim.
+    async fn reserve(&self, principal: &str, request: &str) {
+        let targets = [AdmittedTarget {
+            collection: &self.collection(),
+            entry_id: ENTRY,
+            operation: TargetOperation::Create,
+        }];
+        let digest = "0".repeat(64);
+        let admitted = intent::admit(
+            &self.pool,
+            &NewIntent {
+                principal_id: principal,
+                request_id: request,
+                session_id: SESSION,
+                request_digest: &digest,
+                tool: "knowledge-port",
+                compiler: "canonical-knowledge/2",
+                targets: &targets,
+                dependencies: &[],
+                lease_expires_at: LEASE,
+            },
+        )
+        .await;
+        assert!(
+            matches!(admitted, SpokeResult::Ok(Admission::Fresh)),
+            "the reservation: {admitted:?}"
+        );
+    }
+
+    /// Publish [`ENTRY`] straight through the seam: the head moves, no claim is touched.
+    ///
+    /// This is the crash window §4 repairs — a compare-and-swap that landed while its I2 never
+    /// ran — so it is built by the primitive itself, not by the gate that would also write it.
+    async fn publish_head(&self) {
+        self.publish_head_attributed(WRITER, REQUEST).await;
+    }
+
+    /// Publish [`ENTRY`] with an attribution naming exactly `principal` and `request`.
+    ///
+    /// The attribution is the repair's proof, so a case that wants an external head names another
+    /// request here and gets a head this tenant's reservation did not publish.
+    async fn publish_head_attributed(&self, principal: &str, request: &str) {
+        let document = DocumentRef {
+            collection: self.collection(),
+            entry_id: ENTRY.to_string(),
+        };
+        let store = self.store().await;
+        let attempt = store.begin_attempt().await.expect("the attempt");
+        let candidate = store
+            .stage_attributed(
+                StageRequest {
+                    document: &document,
+                    path: "docs/spec.policy",
+                    bytes: BYTES.as_bytes(),
+                    expected_base: None,
+                    attempt: &attempt,
+                },
+                &Attribution {
+                    principal: principal.to_string(),
+                    session: SESSION.to_string(),
+                    request_id: request.to_string(),
+                    digest: "0".repeat(64),
+                    tool: "knowledge-port".to_string(),
+                    compiler: "canonical-knowledge/2".to_string(),
+                    dependencies: Vec::new(),
+                },
+            )
+            .await
+            .expect("the stage");
+        store
+            .publish(&attempt, &candidate)
+            .await
+            .expect("the publish");
+    }
+
+    /// Publish [`ENTRY`] again as an update, so the head is a later version whose bytes differ
+    /// from every earlier commit's — the property that binds the served bytes to the attested
+    /// commit rather than to any commit in the chain.
+    async fn publish_update(&self, principal: &str, request: &str, bytes: &str) {
+        let document = DocumentRef {
+            collection: self.collection(),
+            entry_id: ENTRY.to_string(),
+        };
+        let store = self.store().await;
+        let attempt = store.begin_attempt().await.expect("the attempt");
+        let base = store
+            .head(&document)
+            .await
+            .expect("the head")
+            .map(|head| head.version);
+        let candidate = store
+            .stage_attributed(
+                StageRequest {
+                    document: &document,
+                    path: "docs/spec.policy",
+                    bytes: bytes.as_bytes(),
+                    expected_base: base,
+                    attempt: &attempt,
+                },
+                &Attribution {
+                    principal: principal.to_string(),
+                    session: SESSION.to_string(),
+                    request_id: request.to_string(),
+                    digest: "0".repeat(64),
+                    tool: "knowledge-port".to_string(),
+                    compiler: "canonical-knowledge/2".to_string(),
+                    dependencies: Vec::new(),
+                },
+            )
+            .await
+            .expect("the stage");
+        store
+            .publish(&attempt, &candidate)
+            .await
+            .expect("the publish");
+    }
+
+    async fn claim(&self) -> Option<mindcore_sqlite::entry::Claim> {
+        expect_ok(
+            read_claim(&self.pool, &self.collection(), ENTRY).await,
+            "the claim",
+        )
+    }
+
+    /// One by-id read of [`ENTRY`] as `WRITER`, through the served face.
+    async fn read(&self) -> SpokeResult<KnowledgeEntry> {
+        self.read_as(WRITER).await
+    }
+
+    async fn read_as(&self, principal: &str) -> SpokeResult<KnowledgeEntry> {
+        self.read_in(bound_scope(principal)).await
+    }
+
+    /// One by-id read through a scope of the caller's choosing.
+    async fn read_in(&self, scope: Scope) -> SpokeResult<KnowledgeEntry> {
+        self.port.get_scoped_knowledge_entry(&scope, ENTRY).await
+    }
+
+    /// One by-id read by a caller whose grant does not carry `knowledge_read`.
+    async fn read_without_the_capability(&self) -> SpokeReject {
+        expect_refused(
+            self.read_as(STRANGER).await,
+            "the read without the capability",
+        )
+    }
+
+    async fn observed_intent(&self) -> mindcore_sqlite::entry::WriteIntent {
+        expect_ok(read_intent(&self.pool, WRITER, REQUEST).await, "the intent")
+            .expect("the intent the caller observes")
+    }
+
+    /// A second create of [`ENTRY`] by the writer, which is the refused retry AC6 names.
+    async fn second_create(&self, request: &str) -> SpokeReject {
+        let targets = [AdmittedTarget {
+            collection: &self.collection(),
+            entry_id: ENTRY,
+            operation: TargetOperation::Create,
+        }];
+        let digest = "1".repeat(64);
+        let admitted = intent::admit(
+            &self.pool,
+            &NewIntent {
+                principal_id: WRITER,
+                request_id: request,
+                session_id: SESSION,
+                request_digest: &digest,
+                tool: "knowledge-port",
+                compiler: "canonical-knowledge/2",
+                targets: &targets,
+                dependencies: &[],
+                lease_expires_at: LEASE,
+            },
+        )
+        .await;
+        expect_refused(admitted, "the second create")
+    }
+}
+
+async fn seed_grant(pool: &SqlitePool, principal: &str, capabilities: &[&str]) {
+    sqlx::query(
+        "INSERT INTO memory_grants \
+         (grant_id, space_id, subject_id, principal_id, capabilities_json, context_ids_json, \
+          shared_access, expires_at, revoked_at, revision, created_at) \
+         VALUES (?, ?, NULL, ?, ?, '[]', 0, NULL, NULL, 1, ?)",
+    )
+    .bind(format!("grt_{principal}"))
+    .bind(MIND)
+    .bind(principal)
+    .bind(serde_json::to_string(capabilities).expect("capabilities"))
+    .bind("2026-11-26T09:00:00.000Z")
+    .execute(pool)
+    .await
+    .expect("seed grant");
+}
+
+fn bound_scope(principal: &str) -> Scope {
+    let mut scope: Scope =
+        serde_json::from_value(json!({ "scope_id": MIND })).expect("scope JSON matches the schema");
+    bind_caller(&mut scope, principal, TENANT, SESSION);
+    scope
+}
+
+fn expect_ok<T>(result: SpokeResult<T>, context: &str) -> T {
+    match result {
+        SpokeResult::Ok(value) => value,
+        SpokeResult::Reject(reject) => panic!("{context}: unexpectedly rejected with {reject:?}"),
+    }
+}
+
+fn expect_refused<T: std::fmt::Debug>(result: SpokeResult<T>, context: &str) -> SpokeReject {
+    match result {
+        SpokeResult::Reject(reject) => reject,
+        SpokeResult::Ok(value) => panic!("{context}: unexpectedly accepted with {value:?}"),
+    }
+}
+
+fn reason(reject: &SpokeReject) -> Option<&str> {
+    reject.details.as_ref()?.get("reason")?.as_str()
+}
+
+/// AC7: a head that exists while its claim still reads `reserved` is served by the by-id read,
+/// and the read repairs the claim to `published`.
+///
+/// The head is a second version, so the bytes the read serves are distinguishable from every
+/// other commit in the chain: a read that paired one commit's bytes with another's attribution
+/// cannot pass it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_head_published_before_its_claim_update_is_served_and_the_claim_repairs() {
+    let harness = Harness::open().await;
+    harness.reserve(WRITER, REQUEST).await;
+    assert_eq!(
+        harness.claim().await.map(|claim| claim.state),
+        Some(ClaimState::Reserved),
+        "the reservation is the state this case repairs"
+    );
+    harness.publish_head().await;
+    harness.publish_update(WRITER, REQUEST, SECOND_BYTES).await;
+    assert_eq!(
+        harness.claim().await.map(|claim| claim.state),
+        Some(ClaimState::Reserved),
+        "a publish that never reached I2 leaves the claim behind the head"
+    );
+
+    let entry = expect_ok(harness.read().await, "the by-id read");
+    assert_eq!(entry.entry_id, ENTRY);
+    assert_eq!(entry.entry_type, "spec");
+    assert_eq!(
+        entry.revision,
+        Some(2),
+        "the served entry names the document version the head holds"
+    );
+    assert_eq!(
+        entry.body.summary.as_deref(),
+        Some("Amended retention"),
+        "the bytes are the head commit's own, not an ancestor's"
+    );
+
+    assert_eq!(
+        harness.claim().await.map(|claim| claim.state),
+        Some(ClaimState::Published),
+        "the read repaired the claim"
+    );
+    assert_eq!(
+        harness.claim().await.and_then(|claim| claim.principal_id),
+        None,
+        "a published claim belongs to the document, not to the request that repaired it"
+    );
+}
+
+/// AC7's second clause, proved at the release rule: a target with a head is never freed.
+///
+/// The release runs the sweeper's own code, and the intent is expired, so every condition that
+/// would free the reservation holds except the one under test. The release path is I3-free
+/// whenever the head is provable: the pass settles the row instead of freeing it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_release_happens_while_a_head_exists() {
+    let harness = Harness::open().await;
+    harness.reserve(WRITER, REQUEST).await;
+    harness.publish_head().await;
+    harness.publish_update(WRITER, REQUEST, SECOND_BYTES).await;
+
+    let observed = expect_ok(
+        read_intent(&harness.pool, WRITER, REQUEST).await,
+        "the intent",
+    )
+    .expect("the intent the release is driven from");
+    assert_eq!(observed.state, IntentState::Staging);
+
+    let store = harness.store().await;
+    let release = expect_ok(
+        sweep::release(&harness.pool, &store, &observed).await,
+        "the release",
+    );
+    assert_eq!(
+        release,
+        Release::Settled,
+        "with a provable head the pass settles the row itself and I3 never runs"
+    );
+    let claim = harness.claim().await.expect("the claim survives");
+    assert_eq!(
+        claim.state,
+        ClaimState::Published,
+        "a head forces the repair, and a repaired claim is never deleted"
+    );
+    let settled = expect_ok(
+        read_intent(&harness.pool, WRITER, REQUEST).await,
+        "the intent after the release",
+    )
+    .expect("the intent row the release settled");
+    assert_eq!(
+        settled.state,
+        IntentState::Settled,
+        "the row leaves the expiry queue by settling, not by being freed"
+    );
+    assert_eq!(
+        settled.receipt,
+        Some(ReceiptState::Committed),
+        "the settled row carries the committed receipt"
+    );
+    assert_eq!(
+        expect_ok(harness.read().await, "the read after the release").revision,
+        Some(2),
+        "the document is still served"
+    );
+}
+
+/// AC6: a `reserved` id with no head reads absent through the get path, and a second create is
+/// refused as a retryable conflict — not as an existing entry, which would be a permanent answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_reserved_id_with_no_head_reads_absent_and_refuses_a_second_create_as_retryable() {
+    let harness = Harness::open().await;
+    harness.reserve(WRITER, REQUEST).await;
+
+    let refused = expect_refused(harness.read().await, "the read of a live reservation");
+    assert_eq!(
+        refused.code,
+        SpokeRejectCode::KnowledgeEntryNotFound,
+        "a reservation routes no read to any store, so the id reads absent"
+    );
+
+    let second = harness.second_create("req-routing-2").await;
+    assert_eq!(second.code, SpokeRejectCode::RevisionConflict);
+    assert_eq!(reason(&second), Some(CLAIM_RESERVED));
+    assert_eq!(
+        harness.claim().await.map(|claim| claim.state),
+        Some(ClaimState::Reserved),
+        "the loser's attempt rewrote nothing"
+    );
+}
+
+/// §4's first row at the serving boundary: a `legacy_occupied` id is served from SQLite, even
+/// though the same id would route to the file store if its claim said `published`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_legacy_occupied_claim_routes_the_read_to_sqlite() {
+    let harness = Harness::open().await;
+    let collection = harness.collection();
+    sqlx::query(
+        "INSERT INTO knowledge_claims \
+         (collection, entry_id, state, principal_id, request_id, created_at, updated_at) \
+         VALUES (?, ?, 'legacy_occupied', NULL, NULL, ?, ?)",
+    )
+    .bind(&collection)
+    .bind(ENTRY)
+    .bind("2026-11-26T09:00:00.000Z")
+    .bind("2026-11-26T09:00:00.000Z")
+    .execute(&harness.pool)
+    .await
+    .expect("seed the legacy claim");
+    let mut entry = entry_of(ENTRY);
+    entry.revision = Some(1);
+    sqlx::query(
+        "INSERT INTO knowledge_entries \
+         (collection, entry_id, revision, payload, created_at, updated_at) \
+         VALUES (?, ?, 1, ?, ?, ?)",
+    )
+    .bind(&collection)
+    .bind(ENTRY)
+    .bind(serde_json::to_string(&entry).expect("payload"))
+    .bind("2026-11-26T09:00:00.000Z")
+    .bind("2026-11-26T09:00:00.000Z")
+    .execute(&harness.pool)
+    .await
+    .expect("seed the legacy row");
+
+    let served = expect_ok(harness.read().await, "the legacy read");
+    assert_eq!(
+        served.body.summary.as_deref(),
+        Some("legacy entry"),
+        "the SQLite row is what the read answered"
+    );
+    assert_eq!(served.revision, Some(1), "the row's integer revision");
+    assert_eq!(
+        harness.claim().await.map(|claim| claim.state),
+        Some(ClaimState::LegacyOccupied),
+        "a legacy read never repairs its claim"
+    );
+}
+
+fn entry_of(entry_id: &str) -> KnowledgeEntry {
+    KnowledgeEntry {
+        adoption_anchor: None,
+        body: KnowledgeEntryBody {
+            summary: Some("legacy entry".to_string()),
+            ..KnowledgeEntryBody::default()
+        },
+        canonical_name: KnowledgeEntryCanonicalName::try_from(format!("{entry_id} name"))
+            .expect("non-empty canonical name"),
+        created_at: None,
+        disclosure: None,
+        entry_id: entry_id.to_string(),
+        entry_type: "spec".to_string(),
+        extensions: HashMap::new(),
+        modules: HashMap::new(),
+        owner: None,
+        revision: None,
+        schema_version: NonZeroU64::new(1).expect("non-zero wire baseline"),
+        source_anchor: None,
+        status: "confirmed".to_string(),
+        updated_at: None,
+    }
+}
+
+/// P2-1: a head is evidence of *where* to read, not of who published it.
+///
+/// An external head on a reserved id is served — routing is not ownership — and the claim is left
+/// alone, so the sweeper still owes that reservation its `NeedsDecision` instead of releasing a
+/// document whose publisher it cannot name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_external_head_is_served_but_its_claim_stays_reserved_and_the_sweeper_still_refuses() {
+    let harness = Harness::open().await;
+    harness.reserve(WRITER, REQUEST).await;
+    harness
+        .publish_head_attributed("p_another_writer", "req-external")
+        .await;
+
+    let served = expect_ok(harness.read().await, "the read of the external head");
+    assert_eq!(
+        served.revision,
+        Some(1),
+        "the head is served: routing answers where the document lives, not who wrote it"
+    );
+    assert_eq!(
+        harness.claim().await.map(|claim| claim.state),
+        Some(ClaimState::Reserved),
+        "a head another request published is no evidence for this reservation"
+    );
+
+    let observed = harness.observed_intent().await;
+    let store = harness.store().await;
+    let release = expect_ok(
+        sweep::release(&harness.pool, &store, &observed).await,
+        "the release",
+    );
+    assert_eq!(
+        release,
+        Release::NeedsDecision,
+        "the sweeper still refuses the row the read declined to explain"
+    );
+    assert_eq!(
+        harness.claim().await.map(|claim| claim.state),
+        Some(ClaimState::Reserved),
+        "the refused release left the reservation in place"
+    );
+}
+
+/// P2-2: a read of an id no head names must not create or recover a repository.
+///
+/// The reservation exists before its attempt and its repository do, so the absent repository is
+/// the ordinary state of this case — and the answer must be absent, not a store open's refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_headless_read_answers_absent_without_creating_the_repository() {
+    let harness = Harness::open().await;
+    harness.reserve(WRITER, REQUEST).await;
+    assert!(
+        !harness.repository().exists(),
+        "the fixture starts with no repository, which is the state under test"
+    );
+
+    let refused = expect_refused(harness.read().await, "the headless read");
+    assert_eq!(refused.code, SpokeRejectCode::KnowledgeEntryNotFound);
+    assert!(
+        !harness.repository().exists(),
+        "a read no head names must not initialize or recover the repository"
+    );
+}
+
+/// P2-3: the claim is read first, but its failure must not answer a caller without the grant.
+///
+/// An unauthorized caller gets the one fixed refusal whether the claim query succeeds or fails, so
+/// the error cannot tell it whether a row exists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_claim_query_failure_is_answered_as_the_fixed_refusal_not_as_storage() {
+    let harness = Harness::open().await;
+    harness.reserve(WRITER, REQUEST).await;
+    // The claim table is gone, so the claim read fails for every caller from here on.
+    sqlx::query("DROP TABLE knowledge_claims")
+        .execute(&harness.pool)
+        .await
+        .expect("drop the claim table");
+
+    let refused = harness.read_without_the_capability().await;
+    assert_eq!(
+        refused.code,
+        SpokeRejectCode::NotAuthorized,
+        "the claim's failure must not reach a caller without the capability"
+    );
+    assert_eq!(
+        refused.details, None,
+        "the refusal is the fixed one, carrying no driver text and no existence hint"
+    );
+}
+
+/// P2-3: a leaf that exists but cannot be read is a storage refusal, not absence.
+///
+/// A `published` claim whose repository leaf was replaced by a plain file names a document no view
+/// can open; answering that as absent would hide the document behind a routing decision.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unopenable_repository_refuses_instead_of_answering_absent() {
+    let harness = Harness::open().await;
+    harness.reserve(WRITER, REQUEST).await;
+    harness.publish_head().await;
+    expect_ok(
+        publish_claim(
+            &harness.pool,
+            WRITER,
+            REQUEST,
+            &ClaimTarget {
+                collection: &harness.collection(),
+                entry_id: ENTRY,
+            },
+        )
+        .await,
+        "publish the claim, so the id routes to the file store",
+    );
+    let repository = harness.repository();
+    std::fs::remove_dir_all(&repository).expect("remove the repository");
+    std::fs::write(&repository, b"a plain file, not a bare repository")
+        .expect("replace the repository leaf");
+
+    let refused = expect_refused(harness.read().await, "the read of a broken repository leaf");
+    assert_eq!(
+        refused.code,
+        SpokeRejectCode::InternalError,
+        "a real probe failure surfaces; only a missing leaf may answer absent"
+    );
+    assert_eq!(
+        harness.claim().await.map(|claim| claim.state),
+        Some(ClaimState::Published),
+        "the claim the broken leaf hides is untouched"
+    );
+}
+
+/// P2-3's other half: the probe's own failure is not absence either.
+///
+/// A repository leaf that is a symlink pointing at itself cannot be resolved at all; a read that
+/// treated that as "no repository" would answer absent for a document the claim says exists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unresolvable_repository_leaf_refuses_instead_of_answering_absent() {
+    let harness = Harness::open().await;
+    harness.reserve(WRITER, REQUEST).await;
+    harness.publish_head().await;
+    expect_ok(
+        publish_claim(
+            &harness.pool,
+            WRITER,
+            REQUEST,
+            &ClaimTarget {
+                collection: &harness.collection(),
+                entry_id: ENTRY,
+            },
+        )
+        .await,
+        "publish the claim, so the id routes to the file store",
+    );
+    let repository = harness.repository();
+    std::fs::remove_dir_all(&repository).expect("remove the repository");
+    std::os::unix::fs::symlink(&repository, &repository).expect("create the link loop");
+
+    let refused = expect_refused(harness.read().await, "the read of an unresolvable leaf");
+    assert_eq!(
+        refused.code,
+        SpokeRejectCode::InternalError,
+        "a link loop is storage, not absence"
+    );
+    assert_eq!(
+        harness.claim().await.map(|claim| claim.state),
+        Some(ClaimState::Published),
+        "the claim the unresolvable leaf hides is untouched"
+    );
+}
+
+/// P1: the repository a read opens must be the tenant's own leaf, not wherever a swapped link
+/// points.
+///
+/// A second tenant holds a document under the same key with a different card; acme's claim says
+/// `published` and acme's caller is granted, but acme's repository leaf is a link to the other
+/// tenant's store. The read must refuse on the boundary, and must not answer with the foreign
+/// bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repository_leaf_swapped_for_another_tenants_store_refuses_instead_of_serving() {
+    let harness = Harness::open().await;
+    harness.reserve(WRITER, REQUEST).await;
+    harness.publish_head().await;
+    expect_ok(
+        publish_claim(
+            &harness.pool,
+            WRITER,
+            REQUEST,
+            &ClaimTarget {
+                collection: &harness.collection(),
+                entry_id: ENTRY,
+            },
+        )
+        .await,
+        "publish the claim, so the id routes to the file store",
+    );
+    // The neighbour tenant holds a document under the same entry id, so a boundary violation would
+    // be visible as a successful read of the foreign bytes.
+    let foreign = expect_ok(
+        harness.repos.for_tenant("globex").await,
+        "the neighbour tenant's store",
+    );
+    // The same document key acme's claim and grant resolve: the boundary, not the key, is what
+    // must refuse.
+    let foreign_document = DocumentRef {
+        collection: harness.collection(),
+        entry_id: ENTRY.to_string(),
+    };
+    let attempt = foreign.begin_attempt().await.expect("the attempt");
+    let candidate = foreign
+        .stage_attributed(
+            StageRequest {
+                document: &foreign_document,
+                path: "docs/spec.policy",
+                bytes: b"---\ncanonical_path: docs/spec.policy\nsummary: Globex secret\n---\n\n\
+# Globex\n",
+                expected_base: None,
+                attempt: &attempt,
+            },
+            &Attribution {
+                principal: "p_globex".to_string(),
+                session: SESSION.to_string(),
+                request_id: REQUEST.to_string(),
+                digest: "0".repeat(64),
+                tool: "knowledge-port".to_string(),
+                compiler: "canonical-knowledge/2".to_string(),
+                dependencies: Vec::new(),
+            },
+        )
+        .await
+        .expect("the stage");
+    foreign
+        .publish(&attempt, &candidate)
+        .await
+        .expect("the publish");
+
+    // Swap acme's leaf for a link to globex's repository, after the cache resolved the original.
+    let acme_leaf = harness.repository();
+    std::fs::remove_dir_all(&acme_leaf).expect("remove acme's repository");
+    std::os::unix::fs::symlink(
+        harness
+            .dir
+            .path()
+            .join("authority/tenants/globex/knowledge.git"),
+        &acme_leaf,
+    )
+    .expect("swap the leaf for the link");
+
+    let refused = expect_refused(harness.read().await, "the read across the boundary");
+    assert_eq!(
+        refused.code,
+        SpokeRejectCode::InternalError,
+        "a foreign repository is storage, and it is never this tenant's answer"
+    );
+    assert_eq!(
+        harness.claim().await.map(|claim| claim.state),
+        Some(ClaimState::Published),
+        "the boundary refusal leaves acme's claim untouched"
+    );
+}
+
+/// P1: a leaf that exists but points nowhere is a tampered configuration, not an absent id.
+///
+/// The claim says `published`, so the id is file-owned; a link whose target does not exist hides
+/// that document behind a configuration fault, and the read must refuse it as storage rather than
+/// answer the not-found that a genuinely absent id would give.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leaf_swapped_for_a_dangling_link_refuses_instead_of_answering_absent() {
+    let harness = Harness::open().await;
+    harness.reserve(WRITER, REQUEST).await;
+    harness.publish_head().await;
+    expect_ok(
+        publish_claim(
+            &harness.pool,
+            WRITER,
+            REQUEST,
+            &ClaimTarget {
+                collection: &harness.collection(),
+                entry_id: ENTRY,
+            },
+        )
+        .await,
+        "publish the claim, so the id routes to the file store",
+    );
+    let repository = harness.repository();
+    std::fs::remove_dir_all(&repository).expect("remove the repository");
+    std::os::unix::fs::symlink(
+        harness.dir.path().join("authority/tenants/nowhere"),
+        &repository,
+    )
+    .expect("swap the leaf for the dangling link");
+
+    let refused = expect_refused(harness.read().await, "the read of a dangling leaf");
+    assert_eq!(
+        refused.code,
+        SpokeRejectCode::InternalError,
+        "a dangling link is storage, and must not read as an absent id"
+    );
+    assert_eq!(
+        harness.claim().await.map(|claim| claim.state),
+        Some(ClaimState::Published),
+        "the claim the dangling leaf hides is untouched"
+    );
+}
+
+/// A gitfile is a plain file naming a repository, and gix opens what it names — so the resolved
+/// leaf must be a directory, whatever the file points at. Both shapes are refused as storage:
+/// a file that names another tenant's real repository, and one that names no repository at all.
+/// Neither may answer with the foreign bytes, nor as an absent id the claim says is published.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gitfile_at_the_leaf_refuses_whatever_it_points_at() {
+    let harness = Harness::open().await;
+    harness.reserve(WRITER, REQUEST).await;
+    harness.publish_head().await;
+    expect_ok(
+        publish_claim(
+            &harness.pool,
+            WRITER,
+            REQUEST,
+            &ClaimTarget {
+                collection: &harness.collection(),
+                entry_id: ENTRY,
+            },
+        )
+        .await,
+        "publish the claim, so the id routes to the file store",
+    );
+    let repository = harness.repository();
+    std::fs::remove_dir_all(&repository).expect("remove acme's repository");
+
+    // Shape one: the gitfile names globex's real repository, holding the same key.
+    let globex = expect_ok(harness.repos.for_tenant("globex").await, "globex's store");
+    let foreign_document = DocumentRef {
+        collection: harness.collection(),
+        entry_id: ENTRY.to_string(),
+    };
+    let attempt = globex.begin_attempt().await.expect("the attempt");
+    let candidate = globex
+        .stage_attributed(
+            StageRequest {
+                document: &foreign_document,
+                path: "docs/spec.policy",
+                bytes: b"---\ncanonical_path: docs/spec.policy\nsummary: Globex secret\n---\n\n\
+# Globex\n",
+                expected_base: None,
+                attempt: &attempt,
+            },
+            &Attribution {
+                principal: "p_globex".to_string(),
+                session: SESSION.to_string(),
+                request_id: REQUEST.to_string(),
+                digest: "0".repeat(64),
+                tool: "knowledge-port".to_string(),
+                compiler: "canonical-knowledge/2".to_string(),
+                dependencies: Vec::new(),
+            },
+        )
+        .await
+        .expect("the stage");
+    globex
+        .publish(&attempt, &candidate)
+        .await
+        .expect("the publish");
+    let globex_repository = harness
+        .dir
+        .path()
+        .join("authority/tenants/globex/knowledge.git");
+    std::fs::write(
+        &repository,
+        format!("gitdir: {}\n", globex_repository.display()),
+    )
+    .expect("write the gitfile");
+
+    let refused = expect_refused(harness.read().await, "the read through a gitfile");
+    assert_eq!(
+        refused.code,
+        SpokeRejectCode::InternalError,
+        "a gitfile's target never passed the tenant containment, so it is storage"
+    );
+    assert_eq!(
+        harness.claim().await.map(|claim| claim.state),
+        Some(ClaimState::Published),
+        "the claim the gitfile hides is untouched"
+    );
+
+    // Shape two: the gitfile names a path that holds no repository.
+    std::fs::write(&repository, "gitdir: /definitely/not/a/repository\n")
+        .expect("write the empty gitfile");
+    let refused = expect_refused(harness.read().await, "the read through an empty gitfile");
+    assert_eq!(
+        refused.code,
+        SpokeRejectCode::InternalError,
+        "a gitfile naming nothing is the same refusal, not an absent id"
+    );
+    assert_eq!(
+        harness.claim().await.map(|claim| claim.state),
+        Some(ClaimState::Published),
+        "the claim the gitfile hides is untouched"
+    );
+}
+
+/// A directory leaf holding a `.git` gitfile makes gix's open follow the file to whatever
+/// repository it names — unless the open treats the path as it is. acme's leaf names globex's
+/// bare repository while holding a document under acme's own key; the read must refuse instead of
+/// serving the foreign bytes under acme's claim and grant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_directory_leaf_hiding_a_gitfile_refuses_instead_of_serving_the_named_store() {
+    let harness = Harness::open().await;
+    harness.reserve(WRITER, REQUEST).await;
+    harness.publish_head().await;
+    expect_ok(
+        publish_claim(
+            &harness.pool,
+            WRITER,
+            REQUEST,
+            &ClaimTarget {
+                collection: &harness.collection(),
+                entry_id: ENTRY,
+            },
+        )
+        .await,
+        "publish the claim, so the id routes to the file store",
+    );
+    let globex = expect_ok(harness.repos.for_tenant("globex").await, "globex's store");
+    let foreign_document = DocumentRef {
+        collection: harness.collection(),
+        entry_id: ENTRY.to_string(),
+    };
+    let attempt = globex.begin_attempt().await.expect("the attempt");
+    let candidate = globex
+        .stage_attributed(
+            StageRequest {
+                document: &foreign_document,
+                path: "docs/spec.policy",
+                bytes: b"---\ncanonical_path: docs/spec.policy\nsummary: Globex secret\n---\n\n\
+# Globex\n",
+                expected_base: None,
+                attempt: &attempt,
+            },
+            &Attribution {
+                principal: "p_globex".to_string(),
+                session: SESSION.to_string(),
+                request_id: REQUEST.to_string(),
+                digest: "0".repeat(64),
+                tool: "knowledge-port".to_string(),
+                compiler: "canonical-knowledge/2".to_string(),
+                dependencies: Vec::new(),
+            },
+        )
+        .await
+        .expect("the stage");
+    globex
+        .publish(&attempt, &candidate)
+        .await
+        .expect("the publish");
+
+    // acme's leaf becomes a directory whose `.git` names globex's bare repository.
+    let repository = harness.repository();
+    std::fs::remove_dir_all(&repository).expect("remove acme's repository");
+    std::fs::create_dir(&repository).expect("create the leaf directory");
+    let globex_repository = harness
+        .dir
+        .path()
+        .join("authority/tenants/globex/knowledge.git");
+    std::fs::write(
+        repository.join(".git"),
+        format!("gitdir: {}\n", globex_repository.display()),
+    )
+    .expect("hide the gitfile in the leaf directory");
+
+    let refused = expect_refused(
+        harness.read().await,
+        "the read through a leaf hiding a gitfile",
+    );
+    assert_eq!(
+        refused.code,
+        SpokeRejectCode::InternalError,
+        "the repository the gitfile names never passed acme's containment, so it is storage"
+    );
+    assert_eq!(
+        harness.claim().await.map(|claim| claim.state),
+        Some(ClaimState::Published),
+        "the claim the hidden gitfile hides is untouched"
+    );
+}
+
+/// A `commondir` file redirects gix to another repository's refs, objects and config — and the
+/// redirected repository has no working tree, so no earlier refusal catches it. The leaf here is
+/// a valid bare skeleton whose commondir names globex's repository, which holds a document under
+/// acme's own key; the read must refuse instead of serving the foreign bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leaf_whose_commondir_redirects_to_another_tenant_refuses_instead_of_serving() {
+    let harness = Harness::open().await;
+    harness.reserve(WRITER, REQUEST).await;
+    harness.publish_head().await;
+    expect_ok(
+        publish_claim(
+            &harness.pool,
+            WRITER,
+            REQUEST,
+            &ClaimTarget {
+                collection: &harness.collection(),
+                entry_id: ENTRY,
+            },
+        )
+        .await,
+        "publish the claim, so the id routes to the file store",
+    );
+    let globex = expect_ok(harness.repos.for_tenant("globex").await, "globex's store");
+    let foreign_document = DocumentRef {
+        collection: harness.collection(),
+        entry_id: ENTRY.to_string(),
+    };
+    let attempt = globex.begin_attempt().await.expect("the attempt");
+    let candidate = globex
+        .stage_attributed(
+            StageRequest {
+                document: &foreign_document,
+                path: "docs/spec.policy",
+                bytes: b"---\ncanonical_path: docs/spec.policy\nsummary: Globex secret\n---\n\n\
+# Globex\n",
+                expected_base: None,
+                attempt: &attempt,
+            },
+            &Attribution {
+                principal: "p_globex".to_string(),
+                session: SESSION.to_string(),
+                request_id: REQUEST.to_string(),
+                digest: "0".repeat(64),
+                tool: "knowledge-port".to_string(),
+                compiler: "canonical-knowledge/2".to_string(),
+                dependencies: Vec::new(),
+            },
+        )
+        .await
+        .expect("the stage");
+    globex
+        .publish(&attempt, &candidate)
+        .await
+        .expect("the publish");
+
+    // acme's leaf becomes a valid bare skeleton whose `commondir` names globex.
+    let repository = harness.repository();
+    std::fs::remove_dir_all(&repository).expect("remove acme's repository");
+    std::fs::create_dir_all(repository.join("objects")).expect("skeleton objects");
+    std::fs::create_dir_all(repository.join("refs/heads")).expect("skeleton refs");
+    std::fs::write(repository.join("HEAD"), "ref: refs/heads/main\n").expect("skeleton HEAD");
+    std::fs::write(repository.join("config"), "[core]\n\tbare = true\n").expect("skeleton config");
+    let globex_repository = harness
+        .dir
+        .path()
+        .join("authority/tenants/globex/knowledge.git");
+    std::fs::write(
+        repository.join("commondir"),
+        format!("{}\n", globex_repository.display()),
+    )
+    .expect("redirect the common directory");
+
+    let refused = expect_refused(
+        harness.read().await,
+        "the read through a commondir redirect",
+    );
+    assert_eq!(
+        refused.code,
+        SpokeRejectCode::InternalError,
+        "a redirected common directory is storage, and never this tenant's answer"
+    );
+    assert_eq!(
+        harness.claim().await.map(|claim| claim.state),
+        Some(ClaimState::Published),
+        "the claim the redirect hides is untouched"
+    );
+}
+
+/// An `objects/info/alternates` file lets a local ref name a commit that is only present in a
+/// foreign object store: no hash collision, no refs change. acme's leaf keeps its own refs but its
+/// objects live in globex's store; the read must refuse as storage rather than return the foreign
+/// content.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_alternates_link_to_another_tenants_objects_refuses_instead_of_serving() {
+    let harness = Harness::open().await;
+    harness.reserve(WRITER, REQUEST).await;
+    harness.publish_head().await;
+    expect_ok(
+        publish_claim(
+            &harness.pool,
+            WRITER,
+            REQUEST,
+            &ClaimTarget {
+                collection: &harness.collection(),
+                entry_id: ENTRY,
+            },
+        )
+        .await,
+        "publish the claim, so the id routes to the file store",
+    );
+    // Move the published objects into globex's object store, so acme's head commit is only
+    // reachable through the alternates link this case plants.
+    let objects = harness.repository().join("objects");
+    let _globex = expect_ok(harness.repos.for_tenant("globex").await, "globex's store");
+    let globex_objects = harness
+        .dir
+        .path()
+        .join("authority/tenants/globex/knowledge.git/objects");
+    copy_dir(&objects, &globex_objects).expect("copy the objects across");
+    std::fs::remove_dir_all(&objects).expect("remove acme's own objects");
+    std::fs::create_dir_all(objects.join("info")).expect("recreate the objects dir");
+    std::fs::write(
+        objects.join("info/alternates"),
+        format!("{}\n", globex_objects.display()),
+    )
+    .expect("write the alternates link");
+
+    let refused = expect_refused(harness.read().await, "the read through an alternates link");
+    assert_eq!(
+        refused.code,
+        SpokeRejectCode::InternalError,
+        "an alternate object store is storage, never this tenant's answer"
+    );
+    assert_eq!(
+        harness.claim().await.map(|claim| claim.state),
+        Some(ClaimState::Published),
+        "the claim the alternates link hides is untouched"
+    );
+}
+
+/// Copy a directory tree recursively, for fixtures that move storage between tenants.
+fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for entry in std::fs::read_dir(from)? {
+        let entry = entry?;
+        let target = to.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir(&entry.path(), &target)?;
+        } else {
+            // Both stores write the same deterministic sentinel objects, and gix
+            // writes them read-only: an existing read-only target is removed, not
+            // overwritten.
+            if target.exists() {
+                std::fs::remove_file(&target)?;
+            }
+            std::fs::copy(entry.path(), target)?;
+        }
+    }
+    Ok(())
+}
+
+/// A dangling `objects/info/alternates` symlink is the shape that separates presence from
+/// reachability: gix itself would ignore the link it cannot read, but the boundary refuses
+/// anything present at the path, so an entry an actor plants — reachable or not — cannot widen
+/// what a read resolves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dangling_alternates_symlink_refuses_instead_of_serving() {
+    let harness = Harness::open().await;
+    harness.reserve(WRITER, REQUEST).await;
+    harness.publish_head().await;
+    expect_ok(
+        publish_claim(
+            &harness.pool,
+            WRITER,
+            REQUEST,
+            &ClaimTarget {
+                collection: &harness.collection(),
+                entry_id: ENTRY,
+            },
+        )
+        .await,
+        "publish the claim, so the id routes to the file store",
+    );
+    let alternates = harness
+        .repository()
+        .join("objects")
+        .join("info")
+        .join("alternates");
+    std::os::unix::fs::symlink(
+        harness.dir.path().join("authority/tenants/nowhere"),
+        &alternates,
+    )
+    .expect("plant the dangling alternates link");
+
+    let refused = expect_refused(
+        harness.read().await,
+        "the read with a dangling alternates link",
+    );
+    assert_eq!(
+        refused.code,
+        SpokeRejectCode::InternalError,
+        "a link present at the path refuses even though gix could not read it"
+    );
+    assert_eq!(
+        harness.claim().await.map(|claim| claim.state),
+        Some(ClaimState::Published),
+        "the claim the link hides is untouched"
+    );
+}
+/// QC1-02: a claim routes the read to the file store, and the request's effective scope still
+/// filters what that read returns — the predicate the SQLite branch already applies to its row.
+///
+/// The two reads differ only by `entry_types`, and they run while the head already exists under a
+/// still-`reserved` claim, so the case also pins that a refused read mutated nothing: a scope
+/// excluding the document's type must not repair the claim it refused to serve.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_served_document_is_filtered_by_the_effective_scope_before_it_is_returned_or_repaired() {
+    let harness = Harness::open().await;
+    harness.reserve(WRITER, REQUEST).await;
+    harness.publish_head().await;
+    assert_eq!(
+        harness.claim().await.map(|claim| claim.state),
+        Some(ClaimState::Reserved),
+        "the head landed before the claim update, so the reads below judge a live reservation"
+    );
+
+    // A scope that excludes this document's type answers the same not-found a filtered row gets,
+    // and the claim it refused to serve is left exactly as it was.
+    let excluding = scope_with_entry_types(&["character"]);
+    let refused = expect_refused(
+        harness.read_in(excluding).await,
+        "the excluding scope's read",
+    );
+    assert_eq!(
+        refused.code,
+        SpokeRejectCode::KnowledgeEntryNotFound,
+        "the document's type is outside the scope, so the answer is the row's not-found"
+    );
+    assert_eq!(
+        harness.claim().await.map(|claim| claim.state),
+        Some(ClaimState::Reserved),
+        "the refused read repaired nothing: a filtering read is not a publication witness"
+    );
+
+    // The same document under a scope that names its type is served, and repairs the claim.
+    let admitting = scope_with_entry_types(&["spec"]);
+    let served = expect_ok(
+        harness.read_in(admitting).await,
+        "the admitting scope's read",
+    );
+    assert_eq!(served.entry_id, ENTRY);
+    assert_eq!(
+        harness.claim().await.map(|claim| claim.state),
+        Some(ClaimState::Published),
+        "the served read repaired the claim"
+    );
+}
+
+/// The bound scope with an explicit `entry_types` filter.
+fn scope_with_entry_types(entry_types: &[&str]) -> Scope {
+    let mut scope = bound_scope(WRITER);
+    scope.entry_types = Some(entry_types.iter().map(|value| value.to_string()).collect());
+    scope
+}

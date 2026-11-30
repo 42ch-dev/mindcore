@@ -14,8 +14,9 @@ use mindcore_base::knowledge::KnowledgeScope;
 use mindcore_runtime::minds::{self, CreateMind};
 use mindcore_runtime::tools::{ABSORB, DELIBERATE, READ_COGNITION, RECALL_CONTEXT};
 use mindcore_runtime::{AdoptionRoute, MindProviders, MindcoreServe, ServeFaces, ToolRegistration};
+use mindcore_spoke::entry::TenantRepos;
 use mindcore_spoke::{ServedMemory, TRANSFER_OPERATIONS};
-use mindcore_sqlite::MindStore;
+use mindcore_sqlite::{MindStore, TenantAuthorities};
 use spoke_connect::core::CAPABILITY_SPOKE_JUDGMENT;
 use spoke_connect::remote::{
     connect_responder, loopback_transport_pair, ConnectResponderOptions, MemoryAdmission,
@@ -34,6 +35,7 @@ const RETIRED_ADOPT: &str = "tools.mindcore.adopt";
 struct Fixture {
     _dir: TempDir,
     store: MindStore,
+    tenants: Arc<TenantAuthorities>,
 }
 
 impl Fixture {
@@ -42,18 +44,40 @@ impl Fixture {
         let store = MindStore::open(&dir.path().join("runtime_serve.db"))
             .await
             .expect("open store");
-        Self { _dir: dir, store }
+        let tenants = Arc::new(
+            match TenantAuthorities::open(dir.path().join("authority")).await {
+                SpokeResult::Ok(tenants) => tenants,
+                SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
+            },
+        );
+        Self {
+            _dir: dir,
+            store,
+            tenants,
+        }
+    }
+
+    fn tenants(&self) -> Arc<TenantAuthorities> {
+        Arc::clone(&self.tenants)
     }
 
     fn serve(self) -> MindcoreServe {
         let published = Arc::new(Mutex::new(Vec::new()));
-        MindcoreServe::new(self.store, false, move |targets| {
-            published
-                .lock()
-                .expect("publish lock")
-                .push(targets.to_vec());
-            Ok(())
-        })
+        let tenants = self.tenants();
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
+        MindcoreServe::new(
+            self.store,
+            tenants,
+            repos,
+            false,
+            move |targets: &[Value]| {
+                published
+                    .lock()
+                    .expect("publish lock")
+                    .push(targets.to_vec());
+                Ok(())
+            },
+        )
     }
 }
 
@@ -134,6 +158,7 @@ fn faces(manifest: HostCapabilityManifest) -> ServeFaces {
         history: false,
         adoption: None,
         principals: principals(),
+        principal_tenants: Arc::new(std::collections::BTreeMap::new()),
         providers: MindProviders::default(),
         tools: Vec::new(),
     }
@@ -208,27 +233,51 @@ async fn manifest_follows_the_composed_faces() {
     );
 
     assert!(
-        surface.ports.as_baseline().is_none(),
+        surface
+            .ports_for_session("1733020800000000000-1")
+            .await
+            .as_baseline()
+            .is_none(),
         "no baseline provider is composed"
     );
     assert!(
-        surface.ports.as_knowledge().is_none(),
+        surface
+            .ports_for_session("1733020800000000000-1")
+            .await
+            .as_knowledge()
+            .is_none(),
         "no peer-only knowledge face is composed"
     );
     assert!(
-        surface.ports.as_scoped_knowledge().is_none(),
+        surface
+            .ports_for_session("1733020800000000000-1")
+            .await
+            .as_scoped_knowledge()
+            .is_none(),
         "no scoped knowledge face is composed: the responder answers its ops as a missing port"
     );
     assert!(
-        surface.ports.as_history().is_none(),
+        surface
+            .ports_for_session("1733020800000000000-1")
+            .await
+            .as_history()
+            .is_none(),
         "no history face is composed"
     );
     assert!(
-        surface.ports.as_adoption().is_none(),
+        surface
+            .ports_for_session("1733020800000000000-1")
+            .await
+            .as_adoption()
+            .is_none(),
         "no adoption face is composed"
     );
     assert!(
-        surface.ports.as_memory().is_none(),
+        surface
+            .ports_for_session("1733020800000000000-1")
+            .await
+            .as_memory()
+            .is_none(),
         "no memory service was attached"
     );
 }
@@ -319,11 +368,23 @@ async fn attached_memory_service_is_advertised_and_served() {
         ]
     );
     assert!(
-        surface.ports.as_memory().is_some(),
+        surface
+            .ports_for_session("1733020800000000000-1")
+            .await
+            .as_memory()
+            .is_some(),
         "the host's memory service is served"
     );
-    assert!(surface.ports.as_knowledge().is_none());
-    assert!(surface.ports.as_baseline().is_none());
+    assert!(surface
+        .ports_for_session("1733020800000000000-1")
+        .await
+        .as_knowledge()
+        .is_none());
+    assert!(surface
+        .ports_for_session("1733020800000000000-1")
+        .await
+        .as_baseline()
+        .is_none());
 }
 
 /// A bare `RemoteMemoryService` takes the trait's default and reports no operation, so it earns
@@ -430,7 +491,7 @@ async fn tool_registrations_drive_advertisement_and_installation() {
         manifest: surface.manifest.clone(),
         allowlist: Vec::new(),
         peer_keys: HashMap::new(),
-        ports: Some(Arc::clone(&surface.ports)),
+        ports: Some(surface.ports_for_session("1733020800000000000-1").await),
         invoke_timeout_ms: Some(10_000),
     })
     .await;
@@ -471,11 +532,19 @@ async fn the_knowledge_face_is_advertised_exactly_when_it_is_composed() {
         capabilities(&composed)
     );
     assert!(
-        composed.ports.as_scoped_knowledge().is_some(),
+        composed
+            .ports_for_session("1733020800000000000-1")
+            .await
+            .as_scoped_knowledge()
+            .is_some(),
         "the composed face answers the scoped probe"
     );
     assert!(
-        composed.ports.as_knowledge().is_none(),
+        composed
+            .ports_for_session("1733020800000000000-1")
+            .await
+            .as_knowledge()
+            .is_none(),
         "the request-scoped face is the one composed, never the peer-only fallback beside it"
     );
     expect_ok(
@@ -495,7 +564,11 @@ async fn the_knowledge_face_is_advertised_exactly_when_it_is_composed() {
         );
     }
     assert!(
-        absent.ports.as_scoped_knowledge().is_none(),
+        absent
+            .ports_for_session("1733020800000000000-1")
+            .await
+            .as_scoped_knowledge()
+            .is_none(),
         "the absent face answers no scoped probe"
     );
 }
@@ -522,7 +595,11 @@ async fn the_history_face_is_advertised_exactly_when_it_is_composed() {
         capabilities(&composed)
     );
     assert!(
-        composed.ports.as_history().is_some(),
+        composed
+            .ports_for_session("1733020800000000000-1")
+            .await
+            .as_history()
+            .is_some(),
         "the composed face answers the history probe"
     );
     expect_ok(
@@ -546,7 +623,11 @@ async fn the_history_face_is_advertised_exactly_when_it_is_composed() {
         capabilities(&absent)
     );
     assert!(
-        absent.ports.as_history().is_none(),
+        absent
+            .ports_for_session("1733020800000000000-1")
+            .await
+            .as_history()
+            .is_none(),
         "the absent face answers no history probe"
     );
 
@@ -659,7 +740,11 @@ async fn the_adoption_face_is_advertised_exactly_when_a_source_is_configured() {
         capabilities(&composed)
     );
     assert!(
-        composed.ports.as_adoption().is_some(),
+        composed
+            .ports_for_session("1733020800000000000-1")
+            .await
+            .as_adoption()
+            .is_some(),
         "the configured face answers the adoption probe"
     );
     expect_ok(
@@ -682,7 +767,11 @@ async fn the_adoption_face_is_advertised_exactly_when_a_source_is_configured() {
         capabilities(&absent)
     );
     assert!(
-        absent.ports.as_adoption().is_none(),
+        absent
+            .ports_for_session("1733020800000000000-1")
+            .await
+            .as_adoption()
+            .is_none(),
         "the absent face answers no adoption probe"
     );
 }

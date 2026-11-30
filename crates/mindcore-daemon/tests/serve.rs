@@ -41,6 +41,8 @@ const SEED_FILE: &str = "daemon.seed";
 const JOURNAL_DIR: &str = "journal";
 
 const PRINCIPAL: &str = "prn_serve";
+/// The tenant the configured peer serves, and whose authority the fixture seeds.
+const TENANT: &str = "acme";
 const ENTRY_ID: &str = "ke_north_gate";
 const SUMMARY: &str = "the north gate is shut after dusk";
 
@@ -145,9 +147,16 @@ fn entry() -> KnowledgeEntry {
 /// The store the daemon serves: one Mind owned by the peer's principal with one entry put through
 /// the `Mind` handle, closed before the daemon opens the same file.
 async fn seed(dir: &Path) -> MindId {
-    let store = MindStore::open(&dir.join(STORE_FILE))
+    // `store_path` is the authority root, and the daemon serves the tenant's authority under it.
+    // The fixture seeds that same file, so the Mind and entry it writes are the ones the served
+    // face reads.
+    let root = dir.join(STORE_FILE);
+    std::fs::create_dir_all(&root).expect("create the authority root");
+    let tenant_dir = root.join("tenants").join(TENANT);
+    std::fs::create_dir_all(&tenant_dir).expect("create the tenant directory");
+    let store = MindStore::open(&tenant_dir.join("authority.sqlite3"))
         .await
-        .expect("open the store");
+        .expect("open the tenant's authority");
     let owner = CallerId::new(PRINCIPAL);
     let mind = ok(
         minds::create(
@@ -186,6 +195,7 @@ dir = "{}"
 [peers."{dialer}"]
 public_key = "{}"
 principal = "{PRINCIPAL}"
+tenant = "{TENANT}"
 "#,
         dir.join(STORE_FILE).display(),
         socket.display(),
@@ -266,20 +276,17 @@ fn scope_of(scope_id: &str) -> Scope {
     serde_json::from_value(json!({ "scope_id": scope_id })).expect("scope JSON matches the schema")
 }
 
-/// The lock file beside the store's canonical name: the daemon leaves it in place, and nothing else
-/// in this directory is named `<store>.lock`.
+/// The lock file inside the authority root: the daemon leaves it in place, and the root holds
+/// exactly one file named `lock`.
 fn lock_file(dir: &Path) -> PathBuf {
-    let mut locks: Vec<PathBuf> = std::fs::read_dir(dir)
-        .expect("read the directory")
+    let root = dir.join(STORE_FILE);
+    let locks: Vec<PathBuf> = std::fs::read_dir(&root)
+        .expect("read the authority root")
         .map(|entry| entry.expect("a directory entry").path())
-        .filter(|path| {
-            path.file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.ends_with(".lock"))
-        })
+        .filter(|path| path.file_name().and_then(|name| name.to_str()) == Some("lock"))
         .collect();
-    assert_eq!(locks.len(), 1, "one lock file beside the store: {locks:?}");
-    locks.remove(0)
+    assert_eq!(locks.len(), 1, "one lock file inside the root: {locks:?}");
+    locks.into_iter().next().expect("one lock file")
 }
 
 /// The first thing a dialer does after its hello is invoke a tool the daemon advertises. The
