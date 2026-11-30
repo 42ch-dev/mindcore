@@ -636,9 +636,15 @@ fn attribution_of(commit: ObjectId, message: &[u8]) -> Result<Option<Attribution
         .unwrap_or_default();
     // The same grammar the writer enforces, so a hand-written commit cannot answer with a
     // value the store would refuse to compose.
-    attribution
+    let lines = attribution
         .trailer_lines()
         .map_err(|error| KnowledgeError::ProviderFailed(format!("commit {commit}: {error}")))?;
+    // An empty set of `Write-*` trailers (every value empty) assembles to `none()` and would
+    // otherwise read as a complete attribution: a forged empty set would answer as proof-bearing.
+    // A commit with no attribution answers `None`, which is what the writer's own contract says.
+    if lines.is_empty() {
+        return Ok(None);
+    }
     Ok(Some(attribution))
 }
 
@@ -1189,6 +1195,27 @@ mod tests {
         assert_eq!(
             read_attribution(&repo, commit).expect("attribution"),
             Some(attribution)
+        );
+    }
+
+    #[test]
+    fn an_all_empty_trailer_set_is_no_attribution() {
+        let (_dir, repo) = repository();
+        // Six `Write-*` trailers whose values are empty assemble to `Attribution::none()`. The
+        // reader must not answer that as a complete attribution: a hand-written commit would then
+        // read as proof-bearing.
+        let commit = write_record_document(
+            &repo,
+            "mindcore document v1\n\nDocument-Version: 1\nDocument-State: live\n\
+             Document-Address: mind/doc\nWrite-Principal: \nWrite-Session: \n\
+             Write-Request: \nWrite-Digest: \nWrite-Tool: \nWrite-Compiler: \n",
+        )
+        .expect("fixture commit");
+
+        assert_eq!(
+            read_attribution(&repo, commit).expect("attribution"),
+            None,
+            "an empty trailer set is no attribution, not a complete one"
         );
     }
 

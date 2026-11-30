@@ -5,5 +5,6 @@ pub mod authority;
 pub mod deps;
 pub mod intent;
 pub mod receipt;
+pub mod sweep;
 
 pub use authority::TenantRepos;
