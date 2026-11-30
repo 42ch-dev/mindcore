@@ -741,27 +741,6 @@ impl RoutedKnowledgeStore {
             SpokeResult::Ok(false) => return not_authorized(),
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         }
-        // The reserved prefix is the claim inventory's, so an activated tenant admits no new
-        // dynamic row under it: a create there would put an id outside the inventory, and a later
-        // document could shadow it. A row that already owns its id keeps being written: its own
-        // `legacy_occupied` claim is what says so (`tenant-authority.md` §3.3).
-        if entry.entry_id.starts_with(DOCUMENT_PREFIX) {
-            let activated = match activation_marker(&mut transaction).await {
-                SpokeResult::Ok(activated) => activated,
-                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-            };
-            if activated {
-                let claim =
-                    crate::entry::read_claim_row(&mut transaction, &collection, &entry.entry_id)
-                        .await;
-                match claim {
-                    SpokeResult::Ok(Some(claim))
-                        if claim.state == crate::entry::ClaimState::LegacyOccupied => {}
-                    SpokeResult::Ok(_) => return reserved(&entry.entry_id),
-                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-                }
-            }
-        }
         let existing = read_stored_row(&mut transaction, &collection, &entry.entry_id, false).await;
         let existing = match existing {
             SpokeResult::Ok(existing) => Some(existing),
@@ -1189,11 +1168,14 @@ fn reserved<T>(entry_id: &str) -> SpokeResult<T> {
 /// The tenant's pool holds one connection and this call already owns it, so the marker is read on
 /// the transaction rather than on the pool: a pool read here would wait for a connection that
 /// cannot be returned until this transaction ends.
-async fn activation_marker(transaction: &mut Transaction<'_, Sqlite>) -> SpokeResult<bool> {
+async fn activation_marker<'e, E>(executor: E) -> SpokeResult<bool>
+where
+    E: Executor<'e, Database = Sqlite>,
+{
     let marker: Result<Option<String>, sqlx::Error> =
         sqlx::query_scalar("SELECT value FROM memory_provider_meta WHERE key = ?")
             .bind(crate::entry::ACTIVATION_KEY)
-            .fetch_optional(&mut **transaction)
+            .fetch_optional(executor)
             .await;
     match marker {
         Ok(Some(value)) => SpokeResult::Ok(value == crate::entry::ACTIVATION_ACTIVE),
@@ -1882,6 +1864,26 @@ pub async fn write_entry(
         }
     }
 
+    // The reserved prefix is the claim inventory's, so an activated tenant admits no new dynamic
+    // row under it — from this writer, which every row creator shares (the served put, the local
+    // port, the Mind carrier and the adoption destination): a create there would put an id outside
+    // the inventory, and a later document could shadow it. A row that already owns its id keeps
+    // being written: its own `legacy_occupied` claim is what says so (`tenant-authority.md` §3.3).
+    if entry.entry_id.starts_with(DOCUMENT_PREFIX) {
+        let activated = match activation_marker(&mut **tx).await {
+            SpokeResult::Ok(activated) => activated,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        if activated {
+            let claim = crate::entry::read_claim_row(&mut **tx, collection, &entry.entry_id).await;
+            match claim {
+                SpokeResult::Ok(Some(claim))
+                    if claim.state == crate::entry::ClaimState::LegacyOccupied => {}
+                SpokeResult::Ok(_) => return reserved(&entry.entry_id),
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            }
+        }
+    }
     let stored: Result<Option<StoredEntryRow>, sqlx::Error> = sqlx::query_as(
         "SELECT revision, created_at, superseded_by, payload FROM knowledge_entries \
          WHERE collection = ? AND entry_id = ?",
