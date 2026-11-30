@@ -19,9 +19,9 @@
 //! `entry.extensions.mindcore.write_receipt` on the put response (§3.4). `unknown` produces no
 //! receipt member at all, because `unknown` is what *not* finding an intent row means.
 //!
-//! Reads are split by the same rule (§4): a `spec.` id is routed by its claim — head first, claim
-//! second — so the pre-read a serving face performs before its own write gate decides by the route
-//! this port decides, and a document's update, delete and replay pass it.
+//! **Reads are not split here.** The §4 read decision belongs to `MindKnowledgePort` alone (D45):
+//! this port only writes, and its `get` delegates to the wrapped face. An earlier revision repeated
+//! the claim routing here, which made the same document reachable through two different readers.
 
 use std::sync::Arc;
 
