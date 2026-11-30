@@ -615,14 +615,17 @@ async fn sweep_until_stopped(
         }
         // The store's settlement path is blocking, so one pass owns a blocking thread and the task
         // awaits it: two passes never overlap (§5.4). A stop that lands during a pass is honoured
-        // after it — a pass in flight is awaited, not abandoned.
+        // after it — a pass in flight is awaited, not abandoned, and the pass itself observes the
+        // watch between rows and tenants, so a backlog of unreleasable intents cannot hold this
+        // join open past the signal (QC3-P2-3).
         let passing = Arc::clone(&sweeper);
+        let stop_probe = stopping.clone();
         #[cfg(test)]
         let (park_root, park_watch) = (root.clone(), stopping.clone());
         match tokio::task::spawn_blocking(move || {
             #[cfg(test)]
             park_before_pass(&park_root, &park_watch);
-            passing.run_once()
+            passing.run_once_until(&|| *stop_probe.borrow())
         })
         .await
         {
