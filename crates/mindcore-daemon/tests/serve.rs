@@ -41,6 +41,8 @@ const SEED_FILE: &str = "daemon.seed";
 const JOURNAL_DIR: &str = "journal";
 
 const PRINCIPAL: &str = "prn_serve";
+/// The tenant the configured peer serves, and whose authority the fixture seeds.
+const TENANT: &str = "acme";
 const ENTRY_ID: &str = "ke_north_gate";
 const SUMMARY: &str = "the north gate is shut after dusk";
 
@@ -145,9 +147,14 @@ fn entry() -> KnowledgeEntry {
 /// The store the daemon serves: one Mind owned by the peer's principal with one entry put through
 /// the `Mind` handle, closed before the daemon opens the same file.
 async fn seed(dir: &Path) -> MindId {
-    let store = MindStore::open(&dir.join(STORE_FILE))
+    // The daemon serves the tenant's authority, derived from `store_path`, so the fixture seeds
+    // that same file: the Mind and entry it writes are the ones the served face reads.
+    let authority = dir.join(format!("{STORE_FILE}.authority"));
+    let tenant_dir = authority.join("tenants").join(TENANT);
+    std::fs::create_dir_all(&tenant_dir).expect("create the tenant directory");
+    let store = MindStore::open(&tenant_dir.join("authority.sqlite3"))
         .await
-        .expect("open the store");
+        .expect("open the tenant's authority");
     let owner = CallerId::new(PRINCIPAL);
     let mind = ok(
         minds::create(
@@ -186,6 +193,7 @@ dir = "{}"
 [peers."{dialer}"]
 public_key = "{}"
 principal = "{PRINCIPAL}"
+tenant = "{TENANT}"
 "#,
         dir.join(STORE_FILE).display(),
         socket.display(),

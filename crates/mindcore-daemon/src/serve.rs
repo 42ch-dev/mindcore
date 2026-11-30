@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 
 use mindcore_base::knowledge::KnowledgeScope;
 use mindcore_runtime::{journal_dir, AdoptionRoute, MindcoreServe, MindcoreSurface, ServeFaces};
-use mindcore_sqlite::MindStore;
+use mindcore_sqlite::{MindStore, TenantAuthorities};
 use serde_json::json;
 use spoke_connect::remote::{
     connect_responder, ConnectResponder, ConnectResponderOptions, MemoryAdmission, RemoteIdentity,
@@ -270,13 +270,28 @@ pub async fn run(
         .await
         .map_err(|error| DaemonError::Store(format!("{}: {error}", store_path.display())))?;
     let pool = store.pool();
+    let tenants = match TenantAuthorities::open(authority_root(&store_path)).await {
+        SpokeResult::Ok(tenants) => Arc::new(tenants),
+        SpokeResult::Reject(reject) => {
+            pool.close().await;
+            return Err(DaemonError::Store(format!(
+                "{}: {}",
+                reject.code, reject.message
+            )));
+        }
+    };
     if let Err(error) = journal_root(&config.journal.dir).await {
         pool.close().await;
         return Err(error);
     }
-    let surface = match MindcoreServe::new(store, false, journal_dir(config.journal.dir.clone()))
-        .surface(faces(&config))
-        .await
+    let surface = match MindcoreServe::new(
+        store,
+        tenants,
+        false,
+        journal_dir(config.journal.dir.clone()),
+    )
+    .surface(faces(&config))
+    .await
     {
         SpokeResult::Ok(surface) => Arc::new(surface),
         SpokeResult::Reject(reject) => {
@@ -329,6 +344,34 @@ pub async fn run(
     pool.close().await;
     drop(lock);
     settle(serving, removed, &config.socket_path)
+}
+
+/// The tenant authority root: `<store>.authority` beside the store file.
+///
+/// The root holds one directory per tenant under `tenants/`, which is the layout
+/// `tenant-authority.md` §1.5 fixes one level down (`<root>/tenants/<tenant>/authority.sqlite3`).
+/// It is derived from the store path so two daemons in one directory never share a tenant tree,
+/// and the host's memory database stays a file of its own — no store file is migrated (compass D4).
+///
+/// shortcut: the root is a sibling of the store file rather than the store path itself; task 6
+/// ("startup activation and wiring proof") adopts the store path as the directory root, which is
+/// also where the lock and the startup warm move.
+fn authority_root(store_path: &Path) -> PathBuf {
+    let mut root = store_path.as_os_str().to_os_string();
+    root.push(".authority");
+    PathBuf::from(root)
+}
+
+/// One connection's session id: `<unix nanos>-<connection ordinal>`.
+///
+/// The shape `begin_attempt` already mints, so no dependency is added. The id dies with the
+/// process: a session does not survive a restart, which is what "session" means for attribution.
+fn mint_session(ordinal: usize) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    format!("{nanos}-{ordinal}")
 }
 
 /// The drain's last word: both faults travel.
@@ -704,13 +747,16 @@ async fn serve_connection(stream: UnixStream, id: usize, host: Arc<Host>) {
     let gated = Arc::new(GatedTransport::new(
         Arc::clone(&transport) as Arc<dyn Transport>
     ));
+    // One session per accepted connection: every knowledge request of this connection carries it,
+    // and it dies with the process, which is what "session" means for attribution.
+    let session = mint_session(id);
     let options = ConnectResponderOptions {
         transport: Arc::clone(&gated) as Arc<dyn Transport>,
         identity: RemoteIdentity { seed: host.seed },
         manifest: host.surface.manifest.clone(),
         allowlist: host.allowlist.clone(),
         peer_keys: host.peer_keys.clone(),
-        ports: Some(Arc::clone(&host.surface.ports)),
+        ports: Some(host.surface.ports_for_session(&session)),
         invoke_timeout_ms: host.invoke_timeout_ms,
     };
     let responder = connect_responder(options).await;
@@ -948,11 +994,11 @@ fn file_type_name(file_type: &std::fs::FileType) -> &'static str {
     }
 }
 
-/// The host's peer-to-principal mapping: a peer with an entry answers its principal, any other
-/// answers `NotAuthorized`. The copy is the whole rule — nothing is read from the wire.
-fn principals(peers: BTreeMap<String, String>) -> MemoryAdmission {
+/// The host's peer-to-principal mapping: a peer with an entry answers its principal and tenant,
+/// any other answers `NotAuthorized`. The copy is the whole rule — nothing is read from the wire.
+fn principals(peers: BTreeMap<String, PeerRow>) -> MemoryAdmission {
     Arc::new(move |peer_id: &str| match peers.get(peer_id) {
-        Some(principal) => spoke_ok(principal_of(principal)),
+        Some(row) => spoke_ok(principal_of(&row.principal, &row.tenant)),
         None => spoke_reject(
             SpokeRejectCode::NotAuthorized,
             format!("peer {peer_id} is not mapped to a principal"),
@@ -961,11 +1007,19 @@ fn principals(peers: BTreeMap<String, String>) -> MemoryAdmission {
     })
 }
 
-/// The `Principal` a configured principal id answers as.
-fn principal_of(principal_id: &str) -> Principal {
+/// One configured peer row as the mapping reads it: who the peer is and which tenant it serves.
+struct PeerRow {
+    principal: String,
+    tenant: String,
+}
+
+/// The `Principal` a configured peer answers as: its principal id, and the tenant in the host's
+/// own `mindcore` extension namespace — the one place a tenant can come from, since no wire member
+/// names one.
+fn principal_of(principal_id: &str, tenant: &str) -> Principal {
     serde_json::from_value(json!({
         "principal_id": principal_id,
-        "extensions": {},
+        "extensions": { "mindcore": { "tenant": tenant } },
     }))
     .expect("the configured principal matches the schema")
 }
@@ -985,7 +1039,15 @@ fn faces(config: &DaemonConfig) -> ServeFaces {
     let peers = config
         .peers
         .iter()
-        .map(|(peer_id, peer)| (peer_id.clone(), peer.principal.clone()))
+        .map(|(peer_id, peer)| {
+            (
+                peer_id.clone(),
+                PeerRow {
+                    principal: peer.principal.clone(),
+                    tenant: peer.tenant.clone(),
+                },
+            )
+        })
         .collect();
     ServeFaces {
         manifest,
@@ -1059,6 +1121,7 @@ mod tests {
                 PeerConfig {
                     public_key: PEER_KEY.to_string(),
                     principal: "prn_a".to_string(),
+                    tenant: "acme".to_string(),
                 },
             )]),
             journal: JournalConfig {
@@ -1072,6 +1135,7 @@ mod tests {
         _dir: TempDir,
         config: DaemonConfig,
         store: MindStore,
+        tenants: Arc<TenantAuthorities>,
     }
 
     impl Fixture {
@@ -1081,17 +1145,29 @@ mod tests {
             let store = MindStore::open(&config.store_path)
                 .await
                 .expect("open store");
+            let tenants = Arc::new(
+                match TenantAuthorities::open(authority_root(&config.store_path)).await {
+                    SpokeResult::Ok(tenants) => tenants,
+                    SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
+                },
+            );
             Self {
                 _dir: dir,
                 config,
                 store,
+                tenants,
             }
+        }
+
+        fn tenants(&self) -> Arc<TenantAuthorities> {
+            Arc::clone(&self.tenants)
         }
 
         /// The serving side over this fixture's store. `surface` reads the store, so one fixture
         /// answers as many assemblies as a test needs.
         fn serve(self) -> MindcoreServe {
-            MindcoreServe::new(self.store, false, |_| Ok(()))
+            let tenants = self.tenants();
+            MindcoreServe::new(self.store, tenants, false, |_| Ok(()))
         }
     }
 
@@ -1267,7 +1343,15 @@ mod tests {
             config
                 .peers
                 .iter()
-                .map(|(peer_id, peer)| (peer_id.clone(), peer.principal.clone()))
+                .map(|(peer_id, peer)| {
+                    (
+                        peer_id.clone(),
+                        PeerRow {
+                            principal: peer.principal.clone(),
+                            tenant: peer.tenant.clone(),
+                        },
+                    )
+                })
                 .collect(),
         );
         match admission("peer-a") {
@@ -2220,6 +2304,7 @@ mod tests {
                 PeerConfig {
                     public_key: "nonsense".to_string(),
                     principal: "prn_a".to_string(),
+                    tenant: "acme".to_string(),
                 },
             )]),
             ..config(dir.path())
@@ -2227,8 +2312,14 @@ mod tests {
         let store = MindStore::open(&config.store_path)
             .await
             .expect("open the store");
+        let tenants = Arc::new(
+            match TenantAuthorities::open(authority_root(&config.store_path)).await {
+                SpokeResult::Ok(tenants) => tenants,
+                SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
+            },
+        );
         let surface = expect_ok(
-            MindcoreServe::new(store, false, |_| Ok(()))
+            MindcoreServe::new(store, tenants, false, |_| Ok(()))
                 .surface(faces(&config))
                 .await,
             "assemble the surface the start serves",
@@ -2271,6 +2362,7 @@ mod tests {
                 PeerConfig {
                     public_key: "nonsense".to_string(),
                     principal: "prn_a".to_string(),
+                    tenant: "acme".to_string(),
                 },
             )]),
             ..config(dir.path())
@@ -2424,9 +2516,10 @@ mod tests {
             _dir,
             config,
             store,
+            tenants,
         } = Fixture::open().await;
         let surface = expect_ok(
-            MindcoreServe::new(store, false, |_| Ok(()))
+            MindcoreServe::new(store, tenants, false, |_| Ok(()))
                 .surface(faces(&config))
                 .await,
             "assemble the surface the connection serves",
@@ -2472,9 +2565,10 @@ mod tests {
             _dir,
             config,
             store,
+            tenants,
         } = Fixture::open().await;
         let surface = expect_ok(
-            MindcoreServe::new(store, false, |_| Ok(()))
+            MindcoreServe::new(store, tenants, false, |_| Ok(()))
                 .surface(faces(&config))
                 .await,
             "assemble the surface the connection serves",

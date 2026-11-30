@@ -4,8 +4,8 @@
 //! `[peers.<peer_id>]`; `invoke.timeout_ms`, `identity.seed_file`, `journal.dir` and
 //! `adoption.{scope_id, source.collection}` sit in the tables the contract names. Every table
 //! denies unknown keys, so a typo is a start failure rather than a silently ignored setting, and
-//! `peers` is one table of `{public_key, principal}` rows so the allowlist, the peer keys and the
-//! principal mapping cannot disagree.
+//! `peers` is one table of `{public_key, principal, tenant}` rows so the allowlist, the peer keys,
+//! the principal mapping and the tenant a peer's knowledge runs on cannot disagree.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -38,7 +38,8 @@ pub struct JournalConfig {
     pub dir: PathBuf,
 }
 
-/// One admitted peer: the Ed25519 public key its hello must prove, and the principal it maps to.
+/// One admitted peer: the Ed25519 public key its hello must prove, the principal it maps to, and
+/// the tenant whose authority database every knowledge operation of that peer runs on.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PeerConfig {
@@ -46,6 +47,9 @@ pub struct PeerConfig {
     pub public_key: String,
     /// The `Principal.principal_id` an authenticated peer with this key answers as.
     pub principal: String,
+    /// The tenant whose authority database and document repository this peer's knowledge runs on.
+    /// A tenant id is one directory component, so it is validated at load.
+    pub tenant: String,
 }
 
 /// `[adoption]`: the route an admitted Mind adopts from. Present as a whole or not at all.
@@ -136,6 +140,15 @@ impl DaemonConfig {
                 return Err(named(
                     &format!("peers.{peer_id}.principal"),
                     "must not be empty".into(),
+                ));
+            }
+            if !mindcore_sqlite::is_tenant_token(&peer.tenant) {
+                return Err(named(
+                    &format!("peers.{peer_id}.tenant"),
+                    format!(
+                        "{:?} is not a tenant id: `^[a-z0-9][a-z0-9_-]{{0,62}}$`",
+                        peer.tenant
+                    ),
                 ));
             }
             hex32(&peer.public_key)
@@ -253,6 +266,7 @@ dir = "{}"
 [peers.peer-a]
 public_key = "{PEER_KEY}"
 principal = "principal-a"
+tenant = "acme"
 "#,
             dir.join("mind.db").display(),
             dir.join("mind.sock").display(),
