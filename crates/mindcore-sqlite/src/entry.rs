@@ -208,8 +208,6 @@ pub struct AdmittedTarget<'a> {
     pub collection: &'a str,
     pub entry_id: &'a str,
     pub operation: TargetOperation,
-    /// The head version the fence observed; `None` for a create (the id was absent).
-    pub claimed_version: Option<u64>,
 }
 
 /// The claim inventory states.

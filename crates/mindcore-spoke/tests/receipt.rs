@@ -115,7 +115,6 @@ fn targets<'a>(entry_ids: &[&'a str]) -> Vec<AdmittedTarget<'a>> {
             collection: COLLECTION,
             entry_id,
             operation: TargetOperation::Create,
-            claimed_version: None,
         })
         .collect()
 }
@@ -147,7 +146,6 @@ async fn admit_as(
             collection: COLLECTION,
             entry_id,
             operation,
-            claimed_version: None,
         })
         .collect();
     let intent = NewIntent {
@@ -182,7 +180,6 @@ async fn admit_declaring(
             collection: COLLECTION,
             entry_id,
             operation: TargetOperation::Create,
-            claimed_version: None,
         })
         .collect();
     let intent = NewIntent {
@@ -264,7 +261,6 @@ async fn a_stale_attempt_cannot_overwrite_a_newer_witness() {
         collection: COLLECTION,
         entry_id: "spec.policy",
         operation: TargetOperation::Create,
-        claimed_version: None,
     }];
     let advanced = expect_ok(
         intent::retry(&tenant.db.pool, &observed, &second.0, LEASE, &advertised).await,
@@ -359,7 +355,6 @@ async fn an_in_flight_update_runs_no_ancestry_query() {
         collection: COLLECTION,
         entry_id: "spec.policy",
         operation: TargetOperation::Update,
-        claimed_version: Some(1),
     }];
     let advanced = expect_ok(
         intent::retry(&tenant.db.pool, &observed, &attempt.0, LEASE, &advertised).await,
@@ -413,7 +408,6 @@ async fn a_live_marker_does_not_hide_a_published_superseded_write() {
         collection: COLLECTION,
         entry_id: "spec.policy",
         operation: TargetOperation::Create,
-        claimed_version: None,
     }];
     let advanced = expect_ok(
         intent::retry(&tenant.db.pool, &observed, &attempt.0, LEASE, &advertised).await,
@@ -863,6 +857,62 @@ async fn a_request_without_a_witness_has_no_secondary_search() {
     );
 }
 
+/// A retry installs its attempt before step 4b, so a row that names the old attempt can be followed
+/// by a candidate this call never sees. While the newer attempt has staged nothing the answer is
+/// `in_flight`; once it records 4b and publishes, the candidate answers `committed`.
+#[tokio::test]
+async fn a_newer_generation_answers_in_flight_until_its_candidate_is_visible() {
+    let tenant = tenant().await;
+    admit(&tenant.db.pool, PRINCIPAL, REQUEST, &["spec.policy"]).await;
+    let first = tenant.store.begin_attempt().await.expect("attempt");
+    let observed = row(&tenant.db.pool, PRINCIPAL, REQUEST).await;
+    let advertised = [AdmittedTarget {
+        collection: COLLECTION,
+        entry_id: "spec.policy",
+        operation: TargetOperation::Create,
+    }];
+    let advanced = expect_ok(
+        intent::retry(&tenant.db.pool, &observed, &first.0, LEASE, &advertised).await,
+        "the retry",
+    );
+    assert_eq!(advanced, Some(1));
+    assert_eq!(
+        decide(&tenant, PRINCIPAL, REQUEST).await,
+        Receipt::InFlight,
+        "the newer attempt is live and has staged nothing yet"
+    );
+
+    let staged = stage(
+        &tenant.store,
+        &first,
+        "spec.policy",
+        PRINCIPAL,
+        REQUEST,
+        None,
+    )
+    .await;
+    witness(
+        &tenant.db.pool,
+        PRINCIPAL,
+        REQUEST,
+        1,
+        "spec.policy",
+        None,
+        &staged.commit.0,
+    )
+    .await;
+    tenant
+        .store
+        .publish(&first, &staged)
+        .await
+        .expect("publish");
+    assert_eq!(
+        decide(&tenant, PRINCIPAL, REQUEST).await,
+        Receipt::Committed(vec![published("spec.policy", 1, staged.commit.0.clone())]),
+        "the newer generation's candidate answers from the witness"
+    );
+}
+
 /// D40: the witness is append-only. A retry of one request reuses the request key, so a second
 /// attempt's step 4b must not overwrite the candidate that the first attempt published — for a
 /// single-document write that row is the only record of the publication.
@@ -876,7 +926,6 @@ async fn a_retry_cannot_erase_the_candidate_the_earlier_attempt_published() {
         collection: COLLECTION,
         entry_id: "spec.policy",
         operation: TargetOperation::Create,
-        claimed_version: None,
     }];
     let advanced = expect_ok(
         intent::retry(&tenant.db.pool, &observed, &first.0, LEASE, &advertised).await,

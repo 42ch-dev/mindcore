@@ -150,11 +150,20 @@ pub async fn receipt(
         return SpokeResult::Ok(Receipt::InFlight);
     }
 
-    // 5. No settled record, no reachable candidate, no decision ref, no live attempt: nothing
-    //    published through this gate and nothing can publish. The witness is read *after* the
-    //    marker, so the only interleaving that could add a candidate — a step 4b that precedes a
-    //    publish that precedes a revocation — is already visible here; an empty answer came from an
-    //    attempt that had not reached 4b when the marker was read, and that attempt is not live.
+    // 5. A generation that moved under this call can still be about to publish: a retry installs its
+    //    attempt before step 4b, so a `staged_commits` read taken while the row still named the old
+    //    attempt can be empty for a request whose newest attempt is between the install and the
+    //    insert. The closing row read is the guard: the same `attempt_seq` proves that no newer
+    //    attempt existed at any read this call made, so no candidate could be inserted unseen.
+    let closing = ok!(read_intent(pool, principal_id, request_id).await);
+    if closing.map(|row| row.attempt_seq) != Some(intent.attempt_seq) {
+        return SpokeResult::Ok(Receipt::InFlight);
+    }
+
+    // 6. No settled record, no reachable candidate, no decision ref, no live attempt, and no newer
+    //    attempt: nothing published through this gate and nothing can publish. The witness is read
+    //    *after* the marker, so the only interleaving that could add a candidate — a step 4b that
+    //    precedes a publish that precedes a revocation — is already visible here.
     SpokeResult::Ok(Receipt::Unknown)
 }
 
@@ -570,7 +579,6 @@ mod tests {
                 collection: COLLECTION,
                 entry_id,
                 operation: TargetOperation::Create,
-                claimed_version: None,
             })
             .collect();
         let intent = mindcore_sqlite::entry::NewIntent {
@@ -676,7 +684,6 @@ mod tests {
                 collection: COLLECTION,
                 entry_id,
                 operation: TargetOperation::Create,
-                claimed_version: None,
             })
             .collect::<Vec<_>>();
         let advanced = match mindcore_sqlite::entry::advance_intent(

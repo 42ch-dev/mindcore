@@ -659,7 +659,6 @@ mod tests {
                 collection: COLLECTION,
                 entry_id,
                 operation,
-                claimed_version: None,
             })
             .collect();
         let intent = NewIntent {
@@ -696,7 +695,6 @@ mod tests {
                 collection: COLLECTION,
                 entry_id,
                 operation: TargetOperation::Create,
-                claimed_version: None,
             })
             .collect();
         let advanced = expect_ok(
@@ -1162,7 +1160,6 @@ mod tests {
             collection: COLLECTION,
             entry_id: "alpha",
             operation: TargetOperation::Create,
-            claimed_version: None,
         }];
         assert_eq!(
             expect_ok(

@@ -1080,7 +1080,6 @@ fn admitted<'a>(
             collection: &target.collection,
             entry_id: &target.entry_id,
             operation,
-            claimed_version: None,
         })
         .collect()
 }
@@ -1930,7 +1929,6 @@ async fn a_retry_must_name_exactly_the_persisted_targets() {
         collection: "c1",
         entry_id: "spec.c",
         operation: TargetOperation::Create,
-        claimed_version: None,
     });
     assert_refused(
         advance_intent(&db.pool, "p1", "r1", 0, "a1", LEASE, &extra).await,
