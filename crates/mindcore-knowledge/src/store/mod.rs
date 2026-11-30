@@ -200,19 +200,7 @@ impl Repo {
     /// A symbolic ref is a value this store never writes, so it is reported as a
     /// provider failure rather than followed.
     pub fn read_ref(&self, name: &str) -> Result<Option<ObjectId>, KnowledgeError> {
-        let local = self.local();
-        let Some(reference) = local.try_find_reference(name).map_err(provider_failed)? else {
-            return Ok(None);
-        };
-        reference
-            .target()
-            .try_id()
-            .map(|id| Some(id.to_owned()))
-            .ok_or_else(|| {
-                KnowledgeError::ProviderFailed(format!(
-                    "{name} is symbolic, which this store never writes"
-                ))
-            })
+        read_ref(&self.local(), name)
     }
 
     /// Every ref below `prefix`, in ascending ref-name order.
@@ -365,6 +353,25 @@ fn open_with_bounded_ref_locks(path: &Path) -> Result<gix::Repository, gix::Erro
 
 fn provider_failed(error: gix::Error) -> KnowledgeError {
     KnowledgeError::ProviderFailed(error.to_string())
+}
+
+/// The object id `name` holds in `repo`, or `None` when no ref holds it.
+///
+/// A symbolic ref is a value this store never writes, so it is reported as a provider failure
+/// rather than followed. Both [`Repo`] and [`ReadOnlyStore`] read through this one body.
+fn read_ref(repo: &gix::Repository, name: &str) -> Result<Option<ObjectId>, KnowledgeError> {
+    let Some(reference) = repo.try_find_reference(name).map_err(provider_failed)? else {
+        return Ok(None);
+    };
+    reference
+        .target()
+        .try_id()
+        .map(|id| Some(id.to_owned()))
+        .ok_or_else(|| {
+            KnowledgeError::ProviderFailed(format!(
+                "{name} is symbolic, which this store never writes"
+            ))
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -785,6 +792,100 @@ impl DocumentStore for GitDocumentStore {
         to: &DocumentVersion,
     ) -> Result<DocumentDiff, KnowledgeError> {
         history::diff(&self.repo, from, to).await
+    }
+}
+
+// ---------------------------------------------------------------------------
+// the read-only view
+// ---------------------------------------------------------------------------
+
+/// A read-only view of a bare repository: refs and immutable objects, nothing written.
+///
+/// The export's open (tenant-authority.md §5.1). It is deliberately **not** a
+/// [`GitDocumentStore`]: the old `open_read_only` handed a writable handle a read-only name, and
+/// this type closes that door for good — it has no `DocumentStore` impl and no mutating method,
+/// so it cannot stage, publish or settle. Its open takes no store lock, runs no recovery and
+/// writes no sentinel, so an export is safe beside a serving daemon.
+pub struct ReadOnlyStore {
+    repo: gix::ThreadSafeRepository,
+    path: PathBuf,
+}
+
+/// One version as an export reads it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ExportedVersion {
+    pub version: u64,
+    /// The version commit's id, which is the content address: a manifest names no separate blob
+    /// digest.
+    pub commit: String,
+    pub deleted: bool,
+    /// The blob's exact bytes.
+    pub bytes: Vec<u8>,
+    /// The `Write-*` trailers of the version commit; `None` for the trait-`stage` path, which
+    /// composes none.
+    pub attribution: Option<Attribution>,
+}
+
+impl ReadOnlyStore {
+    /// Open the bare repository at `path` for reading and refuse anything else.
+    ///
+    /// The same open [`Repo::open`] performs minus the sentinel write: a working tree is refused,
+    /// the bounded ref-lock timeouts stay, and no object or ref is touched.
+    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, KnowledgeError> {
+        let path = path.as_ref().to_path_buf();
+        let repo = open_with_bounded_ref_locks(&path)
+            .map_err(provider_failed)?
+            .into_sync();
+        if repo.work_dir().is_some() {
+            return Err(KnowledgeError::ProviderFailed(format!(
+                "{} is not usable as a store: a bare repository is required",
+                path.display()
+            )));
+        }
+        Ok(Self { repo, path })
+    }
+
+    /// The repository directory this view reads.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// One version of `document`, resolved against one head snapshot.
+    ///
+    /// The first-parent walk [`history::version_at`] serves, minus its `NotFound`: a head that
+    /// does not exist and a version outside the chain both answer `None`, and an export names
+    /// both "no version".
+    pub fn version(
+        &self,
+        document: &DocumentRef,
+        version: u64,
+    ) -> Result<Option<ExportedVersion>, KnowledgeError> {
+        let head = read_ref(
+            &self.repo.to_thread_local(),
+            &refs::document_head(document)?,
+        )?;
+        let local = self.repo.to_thread_local();
+        let mut cursor = head;
+        while let Some(commit) = cursor {
+            let (trailers, parent) = objects::version_and_parent(&local, commit)?;
+            if trailers.version == version {
+                let bytes = objects::read_document(&local, commit)?;
+                let attribution = objects::read_attribution(&local, commit)?;
+                return Ok(Some(ExportedVersion {
+                    version,
+                    commit: commit.to_string(),
+                    deleted: trailers.deleted,
+                    bytes,
+                    attribution,
+                }));
+            }
+            // Versions are contiguous from 1, so the chain does not contain a higher one.
+            if trailers.version < version {
+                return Ok(None);
+            }
+            cursor = parent;
+        }
+        Ok(None)
     }
 }
 
@@ -1743,6 +1844,66 @@ mod tests {
         // The same store opened for writing settles the decision, which is the difference.
         let writing = GitDocumentStore::open(dir.path()).expect("recovering");
         assert!(writing.pending_batches().expect("pending").is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_read_only_view_answers_a_version_and_moves_nothing() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = GitDocumentStore::init(dir.path()).expect("bare repository");
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let document = mind_contract("read-only");
+        let candidate = store
+            .stage_attributed(
+                StageRequest {
+                    document: &document,
+                    path: "docs/a.md",
+                    bytes: b"# A\n",
+                    expected_base: None,
+                    attempt: &attempt,
+                },
+                &Attribution {
+                    principal: "p_wren".to_owned(),
+                    session: "session-4".to_owned(),
+                    request_id: "request-4".to_owned(),
+                    digest: "0".repeat(64),
+                    tool: "knowledge-port".to_owned(),
+                    compiler: crate::VERSION.to_owned(),
+                    dependencies: Vec::new(),
+                },
+            )
+            .await
+            .expect("stage");
+        store.publish(&attempt, &candidate).await.expect("publish");
+        let before = store.repo.list_refs("refs/mindcore/").expect("refs");
+
+        let view = ReadOnlyStore::open_read_only(dir.path()).expect("read-only");
+        let exported = view
+            .version(&document, 1)
+            .expect("the version read")
+            .expect("version 1 exists");
+        assert_eq!(exported.bytes, b"# A\n", "the blob's exact bytes");
+        assert_eq!(exported.commit, candidate.commit.0);
+        assert!(!exported.deleted);
+        assert_eq!(
+            exported.attribution.expect("attribution").principal,
+            "p_wren"
+        );
+
+        assert_eq!(
+            view.version(&document, 2).expect("the version read"),
+            None,
+            "a version above the chain does not exist"
+        );
+        assert_eq!(
+            view.version(&document, 0).expect("the version read"),
+            None,
+            "version 0 is not a chain version"
+        );
+        assert_eq!(
+            store.repo.list_refs("refs/mindcore/").expect("refs"),
+            before,
+            "the view moved no ref"
+        );
     }
 
     fn mind_contract(entry_id: &str) -> mindcore_spi::knowledge::DocumentRef {
