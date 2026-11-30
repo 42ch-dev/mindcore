@@ -15,7 +15,7 @@ use mindcore_base::boundary::CallerId;
 use mindcore_base::ids::MindId;
 use mindcore_spoke::MindHistoryPort;
 use mindcore_sqlite::minds::CreateMind;
-use mindcore_sqlite::MindStore;
+use mindcore_sqlite::{MindStore, TenantAuthorities};
 use spoke_operations::{
     spoke_reject, HistoryPort, HistoryPruneResult, SpokeReject, SpokeRejectCode, SpokeResult,
 };
@@ -29,6 +29,8 @@ const WRITER: &str = "p_writer";
 /// One caller that holds `knowledge_read` and `knowledge_write` on two separate live grants.
 const SPLIT: &str = "p_split";
 const NOW: &str = "2026-11-26T09:00:00.000Z";
+/// The tenant every fixture principal names, and the authority root the fixture serves from.
+const TENANT: &str = "acme";
 
 /// The wrapped port's own answer, distinct from any refusal the guard gives, so reaching it is
 /// observable on the result as well as in the recording.
@@ -46,9 +48,19 @@ struct Harness {
 impl Harness {
     async fn open() -> Self {
         let dir = TempDir::new().expect("temporary directory");
-        let store = MindStore::open(&dir.path().join("served_history.db"))
-            .await
-            .expect("open store");
+        let tenants = Arc::new(
+            match TenantAuthorities::open(dir.path().join("authority")).await {
+                SpokeResult::Ok(tenants) => tenants,
+                SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
+            },
+        );
+        // The Mind registry lives inside its tenant's authority, so the fixture's writer and the
+        // port's authority are one database: the Mind it creates is one the served face admits.
+        let database = match tenants.for_tenant(TENANT).await {
+            SpokeResult::Ok(db) => db.directory.join("authority.sqlite3"),
+            SpokeResult::Reject(reject) => panic!("tenant {TENANT}: {reject:?}"),
+        };
+        let store = MindStore::open(&database).await.expect("open store");
         let mut tx = store.pool().begin().await.expect("begin");
         let created = mindcore_sqlite::minds::create(
             &mut tx,
@@ -67,7 +79,7 @@ impl Harness {
 
         let reached = Arc::new(Mutex::new(Vec::new()));
         let port = MindHistoryPort::new(
-            store.pool(),
+            tenants,
             Arc::new(RecordingPort {
                 calls: reached.clone(),
             }),
@@ -185,8 +197,11 @@ fn scope() -> Scope {
 }
 
 fn principal_of(principal_id: &str) -> Principal {
-    serde_json::from_value(json!({ "principal_id": principal_id, "extensions": {} }))
-        .expect("principal JSON matches the schema")
+    serde_json::from_value(json!({
+        "principal_id": principal_id,
+        "extensions": { "mindcore": { "tenant": TENANT } },
+    }))
+    .expect("principal JSON matches the schema")
 }
 
 fn expect_refused<T: std::fmt::Debug>(result: SpokeResult<T>, context: &str) -> SpokeReject {

@@ -15,7 +15,7 @@ use mindcore_runtime::minds::{self, CreateMind};
 use mindcore_runtime::tools::{ABSORB, DELIBERATE, READ_COGNITION, RECALL_CONTEXT};
 use mindcore_runtime::{AdoptionRoute, MindProviders, MindcoreServe, ServeFaces, ToolRegistration};
 use mindcore_spoke::{ServedMemory, TRANSFER_OPERATIONS};
-use mindcore_sqlite::MindStore;
+use mindcore_sqlite::{MindStore, TenantAuthorities};
 use spoke_connect::core::CAPABILITY_SPOKE_JUDGMENT;
 use spoke_connect::remote::{
     connect_responder, loopback_transport_pair, ConnectResponderOptions, MemoryAdmission,
@@ -34,6 +34,7 @@ const RETIRED_ADOPT: &str = "tools.mindcore.adopt";
 struct Fixture {
     _dir: TempDir,
     store: MindStore,
+    tenants: Arc<TenantAuthorities>,
 }
 
 impl Fixture {
@@ -42,12 +43,27 @@ impl Fixture {
         let store = MindStore::open(&dir.path().join("runtime_serve.db"))
             .await
             .expect("open store");
-        Self { _dir: dir, store }
+        let tenants = Arc::new(
+            match TenantAuthorities::open(dir.path().join("authority")).await {
+                SpokeResult::Ok(tenants) => tenants,
+                SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
+            },
+        );
+        Self {
+            _dir: dir,
+            store,
+            tenants,
+        }
+    }
+
+    fn tenants(&self) -> Arc<TenantAuthorities> {
+        Arc::clone(&self.tenants)
     }
 
     fn serve(self) -> MindcoreServe {
         let published = Arc::new(Mutex::new(Vec::new()));
-        MindcoreServe::new(self.store, false, move |targets| {
+        let tenants = self.tenants();
+        MindcoreServe::new(self.store, tenants, false, move |targets: &[Value]| {
             published
                 .lock()
                 .expect("publish lock")
@@ -430,7 +446,7 @@ async fn tool_registrations_drive_advertisement_and_installation() {
         manifest: surface.manifest.clone(),
         allowlist: Vec::new(),
         peer_keys: HashMap::new(),
-        ports: Some(Arc::clone(&surface.ports)),
+        ports: Some(surface.ports_for_session("1733020800000000000-1")),
         invoke_timeout_ms: Some(10_000),
     })
     .await;

@@ -33,7 +33,7 @@ use mindcore_spi::{
     SettlementDraft, SpiError, StructuredReasonRequest,
 };
 use mindcore_spoke::{MemoryAdapter, MemoryStage, ServedMemory, TransferService};
-use mindcore_sqlite::{MindStore, ScopedKnowledgeStore, SqliteMemoryRepository};
+use mindcore_sqlite::{MindStore, ScopedKnowledgeStore, SqliteMemoryRepository, TenantAuthorities};
 use spoke_connect::core::derive_peer_id_from_ed25519_pubkey;
 use spoke_connect::remote::{
     connect_remote_adapter, connect_responder, loopback_transport_pair, ConnectResponder,
@@ -92,14 +92,17 @@ const PEER_TWO_PRINCIPAL: &str = "prn_peer_two";
 const PEER_THREE_SEED: [u8; 32] = [0x6Du8; 32];
 const PEER_THREE_PRINCIPAL: &str = "prn_peer_three";
 
-/// The database file the fixture opens; a test may reopen the same path.
-const DB_FILE: &str = "loopback.db";
+/// The tenant every fixture principal names. The authority root holds this tenant's directory, and
+/// the fixture's writer opens that directory's database, so the served faces and the fixture's own
+/// rows are one database.
+const TENANT: &str = "acme";
 
 /// One store the runtime serves: the protocol memory shape with two retained records, the
 /// grants the workflows read, and the knowledge collection the face serves.
 struct Fixture {
     dir: TempDir,
     store: MindStore,
+    tenants: Arc<TenantAuthorities>,
 }
 
 impl Fixture {
@@ -107,9 +110,15 @@ impl Fixture {
     /// migration installs the protocol schema), then seed the rows the faces read.
     async fn open() -> Self {
         let dir = TempDir::new().expect("temporary directory");
-        let store = MindStore::open(&dir.path().join(DB_FILE))
+        let tenants = Arc::new(
+            match TenantAuthorities::open(tenant_root(dir.path())).await {
+                SpokeResult::Ok(tenants) => tenants,
+                SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
+            },
+        );
+        let store = MindStore::open(&tenant_database(dir.path()))
             .await
-            .expect("open store");
+            .expect("open the tenant's authority");
         let pool = store.pool();
         let mut tx = pool.begin().await.expect("begin");
         let space = MemorySpaceRow {
@@ -198,7 +207,11 @@ impl Fixture {
 
         seed_record(&pool, "rec_north_gate", "the north gate is closed").await;
         seed_record(&pool, "rec_market", "the market opens at dawn").await;
-        Self { dir, store }
+        Self {
+            dir,
+            store,
+            tenants,
+        }
     }
 
     /// The second Mind: its own space, subject, records, carrier entry and registry row, ready
@@ -321,14 +334,27 @@ impl Fixture {
 
     /// The database file this fixture opened: a test may reopen the same path.
     fn db_path(&self) -> std::path::PathBuf {
-        self.dir.path().join(DB_FILE)
+        tenant_database(self.dir.path())
     }
 
-    /// The store and its directory part company: the engine takes the store, the caller keeps the
-    /// directory alive for the session's lifetime.
+    /// The store and its directory part company: the engine takes the store and the tenant cache,
+    /// the caller keeps the directory alive for the session's lifetime.
     fn serve(self) -> (TempDir, MindcoreServe) {
-        let Self { dir, store } = self;
-        (dir, MindcoreServe::new(store, false, |_targets| Ok(())))
+        let Self {
+            dir,
+            store,
+            tenants,
+        } = self;
+        (
+            dir,
+            MindcoreServe::new(store, tenants, false, |_targets| Ok(())),
+        )
+    }
+
+    /// The tenant cache this fixture serves from, so a test that reopens the database composes a
+    /// second surface over the same authority.
+    fn tenants(&self) -> Arc<TenantAuthorities> {
+        Arc::clone(&self.tenants)
     }
 }
 
@@ -404,8 +430,11 @@ fn scope_of(scope_id: &str) -> Scope {
 }
 
 fn principal_for(principal_id: &str) -> Principal {
-    serde_json::from_value(json!({ "principal_id": principal_id, "extensions": {} }))
-        .expect("principal JSON matches the schema")
+    serde_json::from_value(json!({
+        "principal_id": principal_id,
+        "extensions": { "mindcore": { "tenant": TENANT } },
+    }))
+    .expect("principal JSON matches the schema")
 }
 
 fn principal() -> Principal {
@@ -418,6 +447,19 @@ fn peer_id(seed: &[u8; 32]) -> String {
 
 fn dialer_peer_id() -> String {
     peer_id(&DIALER_SEED)
+}
+
+/// The authority root the fixture's tenant cache serves from.
+fn tenant_root(dir: &std::path::Path) -> std::path::PathBuf {
+    dir.join("authority")
+}
+
+/// The tenant directory the fixture's writer opens: `<root>/tenants/<tenant>/authority.sqlite3`.
+/// The directory is created here, so the writer and the served faces name one file.
+fn tenant_database(dir: &std::path::Path) -> std::path::PathBuf {
+    let directory = tenant_root(dir).join("tenants").join(TENANT);
+    std::fs::create_dir_all(&directory).expect("create the tenant directory");
+    directory.join("authority.sqlite3")
 }
 
 /// A host admission mapping two authenticated peers to their own principals: the carrier route's
@@ -966,7 +1008,7 @@ async fn connect_as(
             dialer.clone(),
             SigningKey::from_bytes(seed).verifying_key().to_bytes(),
         )]),
-        ports: Some(Arc::clone(&surface.ports)),
+        ports: Some(surface.ports_for_session("1733020800000000000-1")),
         invoke_timeout_ms: Some(10_000),
     })
     .await;
@@ -4987,7 +5029,7 @@ mod raw_wire {
                     .verifying_key()
                     .to_bytes(),
             )]),
-            ports: Some(Arc::clone(&surface.ports)),
+            ports: Some(surface.ports_for_session("1733020800000000000-1")),
             invoke_timeout_ms: Some(10_000),
         })
         .await;
@@ -6014,6 +6056,7 @@ async fn a_prune_replays_its_recorded_outcome_after_the_store_is_reopened() {
         )
         .await;
     let path = fixture.db_path();
+    let tenants = fixture.tenants();
     seed_history(
         &fixture.store,
         COLLECTION,
@@ -6088,7 +6131,7 @@ async fn a_prune_replays_its_recorded_outcome_after_the_store_is_reopened() {
         [2, 3],
         "the append wrote checkpoint 3 above the first prune's floor"
     );
-    let serve = MindcoreServe::new(reopened, false, |_targets| Ok(()));
+    let serve = MindcoreServe::new(reopened, tenants, false, |_targets| Ok(()));
     let surface = history_surface(&serve, principal_admission()).await;
     let session = connect(&surface, &HISTORY_CAPABILITIES).await;
     let dialer = &*session.adapter;

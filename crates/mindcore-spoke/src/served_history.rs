@@ -19,44 +19,55 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use sqlx::SqlitePool;
 
 use mindcore_base::ids::SpaceId;
+use mindcore_sqlite::TenantAuthorities;
 use spoke_operations::{HistoryPort, HistoryPruneResult, SpokeResult};
 use spoke_schemas::{Principal, RevisionSnapshot, Scope};
 
-use crate::served_knowledge::{authorize_knowledge, storage_unavailable};
+use crate::served_knowledge::{authorize_knowledge, refuse, storage_unavailable};
 use crate::{KNOWLEDGE_READ, KNOWLEDGE_WRITE};
 
 /// The served history face's port: the caller's own live grant, then the wrapped port.
 ///
 /// The wrapped port is the history port the face serves (`RoutedKnowledgeStore` today); it keeps
 /// no grant rule of its own, so a face that installs it directly skips this guard, and no face
-/// does. The grant is read on a read transaction of the port's own, and the wrapped call runs on
-/// the store's next one — the recorded window of `I-000154`, as on the knowledge face.
+/// does. The grant is read on the tenant's pool — the tenant the caller's `Principal` names — and
+/// the wrapped call runs on the store's next one: the recorded window of `I-000154`, as on the
+/// knowledge face.
 ///
 /// The Mind id is the space id, so the request scope's `scope_id` names the space whose grants
 /// decide the call.
 pub struct MindHistoryPort {
-    pool: SqlitePool,
+    authorities: Arc<TenantAuthorities>,
     port: Arc<dyn HistoryPort + Send + Sync>,
 }
 
 impl MindHistoryPort {
-    pub fn new(pool: SqlitePool, port: Arc<dyn HistoryPort + Send + Sync>) -> Self {
-        Self { pool, port }
+    pub fn new(
+        authorities: Arc<TenantAuthorities>,
+        port: Arc<dyn HistoryPort + Send + Sync>,
+    ) -> Self {
+        Self { authorities, port }
     }
 
-    /// Everything before the wrapped port: the caller's own live grant covering every named
-    /// capability, in the space the request scope names.
+    /// Everything before the wrapped port: the tenant the principal names, then the caller's own
+    /// live grant covering every named capability in the space the request scope names.
     async fn authorize(
         &self,
         principal: &Principal,
         scope: &Scope,
         capabilities: &[&str],
     ) -> SpokeResult<()> {
+        let Some(tenant) = mindcore_sqlite::principal_tenant(principal) else {
+            return refuse();
+        };
+        let selected = match self.authorities.for_tenant(tenant).await {
+            SpokeResult::Ok(db) => db,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
         let space = SpaceId::new(scope.scope_id.as_str());
-        let mut tx = match self.pool.begin().await {
+        let mut tx = match selected.pool.begin().await {
             Ok(tx) => tx,
             Err(_) => return storage_unavailable(),
         };

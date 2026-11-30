@@ -15,10 +15,11 @@
 
 use async_trait::async_trait;
 use chrono::Utc;
-use sqlx::{Sqlite, SqlitePool, Transaction};
+use sqlx::{Sqlite, Transaction};
+use std::sync::Arc;
 
 use mindcore_base::ids::SpaceId;
-use mindcore_sqlite::{bound_caller, validate_admission_scope};
+use mindcore_sqlite::{bound_caller, bound_tenant, validate_admission_scope, TenantAuthorities};
 use spoke_operations::{
     spoke_reject, GrantRequirement, ScopedKnowledgePort, SpokeRejectCode, SpokeResult,
 };
@@ -30,7 +31,7 @@ use crate::{KNOWLEDGE_READ, KNOWLEDGE_WRITE};
 /// The one answer every authorization failure of the served faces gives: Connect's own
 /// admission-deny message, so a refusal for want of a capability is the same bytes as a refusal
 /// for want of admission. It names no caller, capability or space, and carries no `details`.
-fn refuse<T>() -> SpokeResult<T> {
+pub(crate) fn refuse<T>() -> SpokeResult<T> {
     spoke_reject(
         SpokeRejectCode::NotAuthorized,
         "knowledge scope not authorized",
@@ -85,41 +86,46 @@ pub async fn authorize_knowledge(
     }
 }
 
-/// The served knowledge face's port: the scope's shape, then the caller's live grant, then the
-/// wrapped store.
+/// The served knowledge face's port: the scope's shape, the tenant its binding selected, then the
+/// caller's live grant, then the wrapped store.
 ///
 /// The wrapped store is the storage port this face serves (`RoutedKnowledgeStore` today), and it
 /// keeps no grant rule of its own; a face that installs it directly skips this guard, so no face
-/// does. The port takes the pool for the grant read, which is its own transaction and never
-/// shares a snapshot with the store call.
+/// does. The grant read runs on the tenant's pool, so no statement of this port — the grant
+/// read included — can run before the authority is selected.
 pub struct MindKnowledgePort {
-    pool: SqlitePool,
-    store: std::sync::Arc<dyn ScopedKnowledgePort + Send + Sync>,
+    authorities: Arc<TenantAuthorities>,
+    store: Arc<dyn ScopedKnowledgePort + Send + Sync>,
 }
 
 impl MindKnowledgePort {
     pub fn new(
-        pool: SqlitePool,
-        store: std::sync::Arc<dyn ScopedKnowledgePort + Send + Sync>,
+        authorities: Arc<TenantAuthorities>,
+        store: Arc<dyn ScopedKnowledgePort + Send + Sync>,
     ) -> Self {
-        Self { pool, store }
+        Self { authorities, store }
     }
 
-    /// Everything before the wrapped store: the admitted shape, the bound caller, and the
-    /// caller's own live grant covering every named capability.
+    /// Everything before the wrapped store: the admitted shape, the bound caller and tenant, and
+    /// the caller's own live grant covering every named capability.
     ///
     /// The Mind id is the space id, so the scope's `scope_id` names the space whose grants decide
-    /// the call.
+    /// the call. A scope that names no tenant is the one fixed refusal: it selects no authority,
+    /// and inventing one would read another tenant's grants.
     async fn authorize(&self, scope: &Scope, capabilities: &[&str]) -> SpokeResult<()> {
         match validate_admission_scope(scope) {
             SpokeResult::Ok(()) => {}
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         }
-        let Some(principal) = bound_caller(scope) else {
+        let (Some(principal), Some(tenant)) = (bound_caller(scope), bound_tenant(scope)) else {
             return refuse();
         };
+        let selected = match self.authorities.for_tenant(tenant).await {
+            SpokeResult::Ok(db) => db,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
         let space = SpaceId::new(scope.scope_id.as_str());
-        let mut tx = match self.pool.begin().await {
+        let mut tx = match selected.pool.begin().await {
             Ok(tx) => tx,
             Err(_) => return storage_unavailable(),
         };
