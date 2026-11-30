@@ -2,10 +2,17 @@
 //! (`write-entry-orchestration.md` §5).
 //!
 //! One pass (§5.2), per tenant in path order: [`GitDocumentStore::settle_pending`] rolls every
-//! decided batch forward; then at most `pass_budget` expired `staging` intents are read in lease
-//! order and each is released ([`release`]) unless a decided batch owns its request. The decision is
-//! read from the store's own `has_batch` ref before release, so the row is reported as skipped and a
-//! later pass settles it; a decided batch is never abandoned.
+//! decided batch forward; then the tenant's expired `staging` intents are read in lease order and
+//! each is released ([`release`]) unless a decided batch owns its request. `pass_budget` bounds the
+//! releases one pass performs, not the rows it reads: a skipped, failed or not-yet-due row leaves the
+//! scan without consuming budget, so a tenant whose first rows are wedged still reaches the ones
+//! behind them. The decision is read from the store's own `has_batch` ref before release, so the row
+//! is reported as skipped and a later pass settles it; a decided batch is never abandoned.
+//!
+//! **Wiring is deferred, deliberately.** Nothing constructs a [`Sweeper`] yet: the daemon's periodic
+//! task is `knowledge-write-admission` task 6, the plan that follows this one, which owns the
+//! per-tenant selection the task needs. This module is the pass that task drives; until it lands, no
+//! process runs one, and the gap is stated here rather than implied.
 //!
 //! [`release`] is the ADR's R1/R2/R3 order and is the same code the retry path calls: revoke the
 //! attempt marker, delete the staging set, then transaction I3. R2 runs on every pass, including
@@ -43,7 +50,8 @@ pub struct SweepReport {
     pub released: Vec<String>,
     /// Request ids whose attempt a decided batch owns, in selection order per tenant.
     pub skipped: Vec<String>,
-    /// Per-tenant refusals this pass; each is logged with its tenant.
+    /// Refusals this pass: a tenant's whole pass, or one intent the pass could not release.
+    /// Each is logged with its tenant, and a per-intent one names the request id and cause.
     pub failures: usize,
 }
 
@@ -208,7 +216,7 @@ impl Sweeper {
                         handled += 1;
                     }
                     SpokeResult::Ok(Release::NotReleased) => handled += 1,
-                    SpokeResult::Reject(_reject) => {
+                    SpokeResult::Reject(reject) => {
                         // A decision can land between the read above and `discard`; the retried
                         // ref read decides, so a late decision is a skip, and an unexplainable
                         // head is one intent's failure, never a stalled tenant pass.
@@ -221,6 +229,10 @@ impl Sweeper {
                             // the tenant's: counting it and moving on keeps every later expired
                             // intent reachable, where aborting the pass would starve them all.
                             Ok(false) => {
+                                eprintln!(
+                                    "mindcore sweeper: tenant {tenant}: {request_id} cannot be \
+                                     released: {reject:?}"
+                                );
                                 report.failures += 1;
                                 continue;
                             }
