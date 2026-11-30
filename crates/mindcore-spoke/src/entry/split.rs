@@ -22,6 +22,10 @@
 //! **Reads are not split here.** The §4 read decision belongs to `MindKnowledgePort` alone (D45):
 //! this port only writes, and its `get` delegates to the wrapped face. An earlier revision repeated
 //! the claim routing here, which made the same document reachable through two different readers.
+//!
+//! **A put never answers `unknown`.** `unknown` is the receipt-lookup state that says no durable
+//! record proves this request published; it is not a put result, and the gate refuses it before
+//! answering. A put that reaches this port either published, is in flight, or is refused.
 
 use std::sync::Arc;
 
@@ -157,6 +161,15 @@ impl SplitKnowledgePort {
         expected_base: Option<u64>,
         namespace: &Map<String, Value>,
     ) -> SpokeResult<KnowledgeEntry> {
+        // §3.1 before any state-changing call this face can control. `admitted` below *creates* the
+        // tenant directory and opens its authority, so a mismatched ref answered after it would have
+        // mutated the tenant for a request that can never be written. The ref's shape and its
+        // `entry_id` comparison need nothing from the tenant, so they run first; the collection
+        // comparison follows `registered`, which is a read it needs.
+        let referenced = match reference(namespace, &entry.entry_id) {
+            SpokeResult::Ok(referenced) => referenced,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
         let admitted = match self.admitted(scope).await {
             SpokeResult::Ok(admitted) => admitted,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -183,7 +196,7 @@ impl SplitKnowledgePort {
                 )
             }
         };
-        let target = match target(namespace, &registered, &entry.entry_id) {
+        let target = match addressed(referenced, &registered, &entry.entry_id) {
             SpokeResult::Ok(target) => target,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
@@ -224,11 +237,13 @@ impl SplitKnowledgePort {
             dependencies,
             lease_expires_at: &lease,
         };
+        // §2.3 step 1b and §3.4: `unknown` is a receipt-lookup state, not a put result, and the gate
+        // refuses it before answering — a put that published nothing never leaves here as `Ok`.
         let receipt = match gate::write(&admitted.authority.pool, &store, &request).await {
             SpokeResult::Ok(receipt) => receipt,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        SpokeResult::Ok(answer(entry, &request_id, &digest, receipt))
+        answer(entry, &request_id, &digest, receipt)
     }
 }
 
@@ -261,12 +276,10 @@ impl ScopedKnowledgePort for SplitKnowledgePort {
                 .await;
         }
         // §3.2: the reserved type and the reserved prefix travel together. A half-labelled write is
-        // a caller mistake, never a silent demotion to the SQLite path.
-        if !entry.entry_id.starts_with(DOCUMENT_PREFIX) {
-            return reason(
-                DOCUMENT_LABEL_INVALID,
-                format!("a {DOCUMENT_TYPE} entry id must start with {DOCUMENT_PREFIX}"),
-            );
+        // a caller mistake, never a silent demotion to the SQLite path. The rule is the gate's;
+        // answering it here is what keeps the refusal from opening a tenant first.
+        if let Some(reject) = gate::label_refusal(&entry.entry_id) {
+            return SpokeResult::Reject(reject);
         }
         let namespace = entry
             .extensions
@@ -295,27 +308,23 @@ struct Admitted {
 
 /// The resolved write target: the qualified ref when the caller named one, the Mind's own
 /// collection otherwise (§3.1).
+#[derive(Debug)]
 struct Addressed {
     collection: String,
     entry_id: String,
 }
 
-/// §3.1's addressing: `document_ref` is authoritative when present, and its `entry_id` must be the
-/// submitted entry's own id before any statement.
+/// §3.1's addressing, first half: the ref's shape and its `entry_id`, which need no tenant read.
 ///
-/// A ref naming a collection that is not the Mind's registered one is refused: grants are keyed by
-/// the Mind's space, so this face holds no grant for another collection, and accepting the name
-/// would let a caller write a collection it was never admitted to.
-fn target(
+/// Split from [`addressed`] so this half can run before the tenant is opened: a request whose ref
+/// names another entry is refused before `admitted` creates a directory for a write that can never
+/// happen.
+fn reference(
     namespace: &Map<String, Value>,
-    registered: &str,
     entry_id: &str,
-) -> SpokeResult<Addressed> {
+) -> SpokeResult<Option<(String, String)>> {
     let Some(reference) = namespace.get(DOCUMENT_REF_MEMBER) else {
-        return SpokeResult::Ok(Addressed {
-            collection: registered.to_string(),
-            entry_id: entry_id.to_string(),
-        });
+        return SpokeResult::Ok(None);
     };
     let field = |name: &str| {
         reference
@@ -332,12 +341,29 @@ fn target(
             "the document ref names {referenced} but the entry is {entry_id}"
         ));
     }
+    SpokeResult::Ok(Some((collection, referenced)))
+}
+
+/// §3.1's addressing, second half: an unqualified request resolves inside `registered`, and a
+/// qualified one must name it. A collection this face holds no grant for is not authorized, because
+/// grants are keyed by the Mind's space.
+fn addressed(
+    referenced: Option<(String, String)>,
+    registered: &str,
+    entry_id: &str,
+) -> SpokeResult<Addressed> {
+    let Some((collection, entry_id)) = referenced else {
+        return SpokeResult::Ok(Addressed {
+            collection: registered.to_string(),
+            entry_id: entry_id.to_string(),
+        });
+    };
     if collection != registered {
         return not_authorized();
     }
     SpokeResult::Ok(Addressed {
         collection,
-        entry_id: referenced,
+        entry_id,
     })
 }
 
@@ -392,8 +418,11 @@ pub fn request_digest(
     }
 }
 
-/// The put response: the published version when there is one, and the receipt unless the state is
-/// `unknown` (§3.4).
+/// The put response: the published version when there is one, and the receipt (§3.4).
+///
+/// `unknown` is refused rather than answered: it names a write that published nothing, not a put
+/// result. The gate already refuses it, so this arm is the boundary's own guarantee restated where
+/// the response is built rather than a panic nobody can reach.
 ///
 /// The caller's intent members never travel back — they are request data, not entry extensions —
 /// so the whole host namespace is dropped and the receipt is the only thing written into it.
@@ -402,13 +431,13 @@ fn answer(
     request_id: &str,
     digest: &str,
     receipt: Receipt,
-) -> KnowledgeEntry {
+) -> SpokeResult<KnowledgeEntry> {
     entry.extensions.remove(&host_key());
     let (state, outcomes) = match receipt {
         Receipt::Committed(outcomes) => ("committed", outcomes),
         Receipt::Incomplete(outcomes) => ("incomplete", outcomes),
         Receipt::InFlight => ("in_flight", Vec::new()),
-        Receipt::Unknown => return entry,
+        Receipt::Unknown => return gate::unsettled(),
     };
     let published: Option<&Outcome> = outcomes
         .iter()
@@ -430,7 +459,7 @@ fn answer(
     let mut namespace = Map::new();
     namespace.insert(RECEIPT_MEMBER.to_string(), Value::Object(member));
     entry.extensions.insert(host_key(), namespace);
-    entry
+    SpokeResult::Ok(entry)
 }
 
 fn not_authorized<T>() -> SpokeResult<T> {
@@ -453,4 +482,72 @@ fn reason<T>(reason: &str, message: impl Into<String>) -> SpokeResult<T> {
         message: message.into(),
         details: Some(details),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ENTRY: &str = "spec.policy";
+
+    fn expect_reject<T: std::fmt::Debug>(result: SpokeResult<T>, context: &str) -> SpokeReject {
+        match result {
+            SpokeResult::Reject(reject) => reject,
+            SpokeResult::Ok(value) => panic!("{context}: expected a refusal, got {value:?}"),
+        }
+    }
+
+    fn reason(reject: &SpokeReject) -> Option<&str> {
+        reject.details.as_ref()?.get("reason")?.as_str()
+    }
+
+    // QC1-04: the ref's shape and its `entry_id` comparison are the half that needs no tenant, and
+    // `gated` calls it before `admitted` — which creates the tenant directory and opens its
+    // authority. So a mismatched ref mutates nothing this face can control; what still mutates is
+    // the serving face's own pre-read, above this port.
+    #[test]
+    fn a_mismatched_ref_is_refused_without_any_tenant_read() {
+        let mut namespace = Map::new();
+        namespace.insert(
+            DOCUMENT_REF_MEMBER.to_string(),
+            serde_json::json!({"collection": "mind_wren", "entry_id": "spec.other"}),
+        );
+        let reject = expect_reject(reference(&namespace, ENTRY), "a ref naming another entry");
+        assert_eq!(reason(&reject), Some(DOCUMENT_REF_MISMATCH));
+
+        // The same half answers the two admissible shapes, and neither touches a tenant.
+        let _ = namespace.insert(
+            DOCUMENT_REF_MEMBER.to_string(),
+            serde_json::json!({"collection": "mind_wren", "entry_id": ENTRY}),
+        );
+        let matched = match reference(&namespace, ENTRY) {
+            SpokeResult::Ok(referenced) => referenced,
+            SpokeResult::Reject(reject) => panic!("a matching ref was refused: {reject:?}"),
+        };
+        assert_eq!(
+            matched,
+            Some(("mind_wren".to_string(), ENTRY.to_string())),
+            "a matching ref names its collection and entry"
+        );
+        let absent = match reference(&Map::new(), ENTRY) {
+            SpokeResult::Ok(referenced) => referenced,
+            SpokeResult::Reject(reject) => panic!("an absent ref was refused: {reject:?}"),
+        };
+        assert!(absent.is_none(), "an absent ref names nothing");
+    }
+
+    // A ref whose collection is not the Mind's registered one is not authorized: grants are keyed
+    // by the Mind's space, so this face holds none for another collection.
+    #[test]
+    fn a_ref_into_another_collection_is_not_authorized() {
+        let reject = expect_reject(
+            addressed(
+                Some(("mind_other".to_string(), ENTRY.to_string())),
+                "mind_wren",
+                ENTRY,
+            ),
+            "a ref into a foreign collection",
+        );
+        assert_eq!(reject.code, SpokeRejectCode::NotAuthorized);
+    }
 }
