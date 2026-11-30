@@ -84,6 +84,36 @@ pub const DOCUMENT_DELETED: &str = "DOCUMENT_DELETED";
 /// `details.reason` of a write whose host-attested tuple is outside §3.2's grammar.
 pub const ATTRIBUTION_UNENCODABLE: &str = "ATTRIBUTION_UNENCODABLE";
 
+/// A one-shot failure injected at this gate's I2 write, so the test that drives it proves the
+/// recovery and not the fault.
+///
+/// The same shape `receipt::gate` and `sweep::gate` use for their interleavings: armed by a test,
+/// consumed on first read, and compiled out of every non-test build. The key is the request's,
+/// so two tests cannot disarm each other.
+#[cfg(test)]
+pub(crate) mod faults {
+    use std::sync::{LazyLock, Mutex};
+
+    static ARMED: LazyLock<Mutex<Vec<String>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+
+    /// Arm one failure at `key`; the next [`fires`] for it answers `true` and no later one does.
+    pub(crate) fn arm(key: &str) {
+        ARMED.lock().expect("gate faults").push(key.to_string());
+    }
+
+    /// Whether `key` is armed, consuming the arm.
+    pub(crate) fn fires(key: &str) -> bool {
+        let mut armed = ARMED.lock().expect("gate faults");
+        match armed.iter().position(|armed| armed == key) {
+            Some(index) => {
+                armed.remove(index);
+                true
+            }
+            None => false,
+        }
+    }
+}
+
 /// One document a write names, with the version the writer read and the bytes it submits.
 pub struct Target {
     pub collection: String,
@@ -398,6 +428,11 @@ pub async fn write(
             .await
         {
             Ok(batch) => {
+                #[cfg(test)]
+                receipt::gate::park_armed(&format!(
+                    "gate-settle:{}/{}",
+                    request.principal_id, request.request_id
+                ));
                 // Step 6b. A busy target leaves the batch decided, so the decision ref read is
                 // what separates `settled` from `in_flight`. A decision that is now settled is
                 // read back as the **authoritative** outcome: settlement can publish a target this
@@ -437,7 +472,18 @@ pub async fn write(
     } else {
         ReceiptState::Incomplete
     };
-    ok!(terminal(pool, request, state, &outcomes, &moves).await);
+    // Step 7's write. A failure here leaves the commit and the settlement standing (§2.3), so
+    // the answer is the one the next read would give: the decider repairs the row from durable
+    // evidence and this call answers that projection, never a fault dressed as success.
+    if let SpokeResult::Reject(reject) = terminal(pool, request, state, &outcomes, &moves).await {
+        let repaired =
+            ok!(receipt::receipt(pool, store, request.principal_id, request.request_id).await);
+        return match repaired {
+            // The repair read could not write either: the fault is real and the caller must know.
+            Receipt::Unknown => SpokeResult::Reject(reject),
+            answer => SpokeResult::Ok(answer),
+        };
+    }
     SpokeResult::Ok(outcome_receipt(state, outcomes))
 }
 
@@ -667,6 +713,13 @@ async fn terminal(
         Ok(encoded) => encoded,
         Err(_) => return internal("the write outcomes could not be encoded"),
     };
+    #[cfg(test)]
+    if faults::fires(&format!(
+        "gate-i2:{}/{}",
+        request.principal_id, request.request_id
+    )) {
+        return internal("the receipt transaction failed");
+    }
     ok!(settle_intent(
         pool,
         &Settlement {
@@ -703,23 +756,24 @@ async fn unwind(
 ///
 /// The decider never mutates: the settlement is the store's, and the receipt write it enables is
 /// I2. A caller's own replay therefore completes its batch instead of waiting for a sweeper pass.
+///
+/// `InFlight` is answered for two different facts — a live attempt, and a decided batch — so the
+/// answer alone does not say whether this request owns a decision. Every in-flight answer
+/// therefore takes [`settle_receipt`], which asks that question before any settlement runs; there
+/// is no path from this function to an unscoped pass.
 async fn decide(
     pool: &SqlitePool,
     store: &GitDocumentStore,
     request: &GateRequest<'_>,
 ) -> SpokeResult<Receipt> {
     let answer = ok!(receipt::receipt(pool, store, request.principal_id, request.request_id).await);
-    if answer != Receipt::InFlight {
-        return SpokeResult::Ok(answer);
+    match answer {
+        Receipt::InFlight => settle_receipt(pool, store, request).await,
+        settled => SpokeResult::Ok(settled),
     }
-    let _ = store.settle_pending();
-    let settled =
-        ok!(receipt::receipt(pool, store, request.principal_id, request.request_id).await);
-    // Still in flight: the batch is decided and a target stays busy, so a later pass completes it.
-    SpokeResult::Ok(settled)
 }
 
-/// Complete a decided batch and answer the receipt its records now name (§2.4).
+/// Complete a decided batch, when this operation owns one, and answer the receipt (§2.4).
 async fn settle_receipt(
     pool: &SqlitePool,
     store: &GitDocumentStore,
@@ -731,11 +785,16 @@ async fn settle_receipt(
     receipt::receipt(pool, store, request.principal_id, request.request_id).await
 }
 
-/// Settle this operation's decided batch, and no other's (§2.4).
+/// Run the tenant's settlement pass, but only once this operation is known to hold a decision.
 ///
-/// §2.4 permits a replay to roll forward **its own** decided batch. `settle_pending` scans every
-/// decision in the tenant, so a replay of one request would advance an unrelated batch's heads;
-/// the decision ref is read first, and the tenant-wide pass runs only when this operation owns one.
+/// `settle_pending` walks every decision in the tenant, so calling it for a request that owns none
+/// would let an unrelated decided batch advance its heads on this caller's replay. The point read
+/// of this operation's decision ref is what makes the pass this request's business; a request
+/// without one gets no pass at all, and its in-flight answer stands.
+///
+/// shortcut: the pass itself still covers every decision, because §2.4 calls for one
+/// `settle_pending()` once the replayed request owns a pending decision; upgrade when a
+/// per-operation settlement entry point exists on the store.
 fn settle_own_batch(store: &GitDocumentStore, operation: &OperationId) {
     if matches!(store.has_batch(operation), Ok(true)) {
         let _ = store.settle_pending();
@@ -2187,15 +2246,17 @@ mod tests {
         assert!(head(&fixture, "spec.a").await.is_none());
     }
 
-    // F1: when the batch's own settlement publishes a target the pass reported busy, the settled
-    // record is what I2 writes — never the stale candidate outcome.
+    // F1 + R2-1: a busy target that the batch's own settlement publishes before step 6b reads it
+    // is answered from the settled record, and I2 records that — never the stale candidate.
     //
-    // This is the recovery window §2.2's 6 → 6b boundary names: a busy target is released before
-    // step 6b reads the decision, so settlement (run from the gate's own 6b) publishes it.
-    #[tokio::test]
+    // Deterministic: the gate parks between the decision and step 6b, so the test observes the
+    // exact window §2.2's 6 → 6b boundary names. No sleep is involved.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_settlement_that_wins_the_busy_target_is_what_i2_records() {
         let fixture = fixture().await;
         let guard = lock_head(&fixture, "spec.b");
+        let key = "gate-settle:peer.acme/req-settle";
+        receipt::gate::arm(key);
         let request = GateRequest {
             principal_id: PRINCIPAL,
             session_id: SESSION,
@@ -2209,54 +2270,283 @@ mod tests {
             dependencies: None,
             lease_expires_at: LEASE,
         };
-        // Release the lock between the decision and the settlement the gate runs, so the pass
-        // that decides sees `RefBusy` and the pass that settles publishes.
-        let holder = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(150));
-            let _ = std::fs::remove_file(&guard);
+        let gate = tokio::spawn({
+            let pool = fixture.db.pool.clone();
+            let store = Arc::clone(&fixture.store);
+            let targets = vec![
+                target("spec.a", None, &document(PATH_A, "part", "A.")),
+                target("spec.b", None, &document("docs/spec.b", "part", "B.")),
+            ];
+            let request_digest = digest(41);
+            async move {
+                let request = GateRequest {
+                    principal_id: PRINCIPAL,
+                    session_id: SESSION,
+                    request_id: "req-settle",
+                    request_digest: &request_digest,
+                    tool: "knowledge-port",
+                    targets,
+                    dependencies: None,
+                    lease_expires_at: LEASE,
+                };
+                super::write(&pool, &store, &request).await
+            }
         });
-        let answer = expect_ok(gate(&fixture, &request).await, "the settling batch");
-        holder.join().expect("the holder");
+        receipt::gate::wait_until_parked(key);
 
-        // Whatever the call answered, both documents have a head and the receipt agrees with them.
+        // The window is real: the decision exists, A published, and B is still busy with no head.
+        let operation = operation_id(PRINCIPAL, "req-settle").expect("the operation id");
+        assert!(
+            fixture.store.has_batch(&operation).expect("decision"),
+            "the decision landed before step 6b"
+        );
+        assert_eq!(head(&fixture, "spec.a").await.expect("a").version, 1);
+        assert!(
+            head(&fixture, "spec.b").await.is_none(),
+            "the busy target has no head at this instant"
+        );
+
+        // Let the head go, so the settlement step 6b runs publishes B.
+        std::fs::remove_file(&guard).expect("release the head");
+        receipt::gate::release(key);
+        let answer = expect_ok(gate.await.expect("the gate"), "the settling batch");
+
+        // The settlement won the busy target, so the record is the answer and I2 records it.
+        let outcomes = match answer {
+            Receipt::Committed(outcomes) => outcomes,
+            other => panic!("the settled record answers committed, not {other:?}"),
+        };
+        assert!(
+            outcomes.iter().all(|outcome| outcome.published),
+            "{outcomes:?}"
+        );
         assert_eq!(head(&fixture, "spec.a").await.expect("a").version, 1);
         assert_eq!(head(&fixture, "spec.b").await.expect("b").version, 1);
+
         let observed = row(&fixture, "req-settle").await;
-        match answer {
-            // The settlement landed before step 6b read the decision: the record is the answer,
-            // and I2 must record both targets published.
-            Receipt::Committed(outcomes) => {
-                assert!(
-                    outcomes.iter().all(|outcome| outcome.published),
-                    "{outcomes:?}"
-                );
-                assert_eq!(observed.receipt, Some(ReceiptState::Committed));
-                let stored: Vec<Outcome> =
-                    serde_json::from_str(observed.outcomes.as_deref().expect("outcomes"))
-                        .expect("outcomes decode");
-                assert!(
-                    stored.iter().all(|outcome| outcome.published),
-                    "I2 never records a published document as unpublished: {stored:?}"
-                );
-            }
-            // The settlement had not landed when step 6b read: the batch stays in flight and its
-            // claims stay reserved — never a terminal `incomplete` for a document with a head.
-            Receipt::InFlight => {
-                assert_eq!(observed.state, IntentState::Staging);
-                assert_eq!(observed.receipt, None, "nothing terminal was written");
-            }
-            other => panic!("the batch answered {other:?}"),
+        assert_eq!(observed.receipt, Some(ReceiptState::Committed));
+        let stored: Vec<Outcome> =
+            serde_json::from_str(observed.outcomes.as_deref().expect("outcomes"))
+                .expect("outcomes decode");
+        let b = stored
+            .iter()
+            .find(|outcome| outcome.entry_id == "spec.b")
+            .expect("B's outcome");
+        assert!(
+            b.published,
+            "I2 records the settled publication, never the stale busy result: {stored:?}"
+        );
+        assert_eq!(
+            b.commit,
+            head_commit(&fixture, "spec.b").await,
+            "the outcome names the commit the record published"
+        );
+
+        // Both claims are published — no reservation was deleted for a document that has a head.
+        for entry_id in ["spec.a", "spec.b"] {
+            let claim = expect_ok(
+                mindcore_sqlite::entry::read_claim(&fixture.db.pool, COLLECTION, entry_id).await,
+                "the claim",
+            );
+            assert_eq!(
+                claim.as_ref().map(|claim| claim.state),
+                Some(ClaimState::Published),
+                "{entry_id} keeps a published claim: {claim:?}"
+            );
         }
-        // The claim of a document that has a head is never deleted.
+        let _ = request;
+    }
+
+    // F6 (I2 half): the gate's step-7 write fails, the commit stands, and the answer is the
+    // projection the next read repairs from durable evidence — never a fault dressed as success.
+    #[tokio::test]
+    async fn a_failed_i2_answers_the_repaired_receipt() {
+        let fixture = fixture().await;
+        faults::arm("gate-i2:peer.acme/req-i2");
+        let request = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-i2",
+            request_digest: &digest(42),
+            tool: "knowledge-port",
+            targets: vec![target("spec.a", None, &document(PATH_A, "part", "A."))],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        let answer = expect_ok(gate(&fixture, &request).await, "the failed I2");
+
+        // The commit stands, and the answer is the publication it proved.
+        assert_eq!(head(&fixture, "spec.a").await.expect("head").version, 1);
+        let outcomes = match answer {
+            Receipt::Committed(outcomes) => outcomes,
+            other => panic!("the repair answers committed, not {other:?}"),
+        };
+        assert_eq!(outcomes.len(), 1);
+        assert!(outcomes[0].published);
+        assert_eq!(outcomes[0].version, Some(1));
+        assert_eq!(
+            outcomes[0].commit,
+            head_commit(&fixture, "spec.a").await,
+            "the repaired outcome names the published commit"
+        );
+
+        // No claim was deleted: the repair promoted the reservation to `published`.
         let claim = expect_ok(
-            mindcore_sqlite::entry::read_claim(&fixture.db.pool, COLLECTION, "spec.b").await,
+            mindcore_sqlite::entry::read_claim(&fixture.db.pool, COLLECTION, "spec.a").await,
             "the claim",
         );
-        let state = claim.as_ref().map(|claim| claim.state);
-        assert!(
-            matches!(state, Some(ClaimState::Published | ClaimState::Reserved)),
-            "a published document keeps a claim: {claim:?}"
+        assert_eq!(
+            claim.as_ref().map(|claim| claim.state),
+            Some(ClaimState::Published),
+            "the reservation became a published claim: {claim:?}"
         );
+
+        // The row is repaired, and a second read answers the same terminal state without the fault.
+        let observed = row(&fixture, "req-i2").await;
+        assert_eq!(observed.state, IntentState::Settled);
+        assert_eq!(observed.receipt, Some(ReceiptState::Committed));
+        assert_eq!(
+            expect_ok(gate(&fixture, &request).await, "the repaired replay"),
+            Receipt::Committed(outcomes),
+            "the persisted answer is stable"
+        );
+    }
+
+    // F7: a replay of a live single write leaves an unrelated settleable decision untouched.
+    //
+    // `settle_pending` walks every decision in the tenant, so a request that owns none must not
+    // run the pass at all. The unrelated batch is decided with a *free* head, so any pass would
+    // settle it — which is what makes the absence observable.
+    #[tokio::test]
+    async fn a_live_replay_never_settles_an_unrelated_batch() {
+        let fixture = fixture().await;
+        // An unrelated request decides a batch and leaves it unsettled: no settlement runs on it.
+        let other = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-other",
+            request_digest: &digest(43),
+            tool: "knowledge-port",
+            targets: vec![
+                target("spec.c", None, &document("docs/spec.c", "part", "C.")),
+                target("spec.d", None, &document("docs/spec.d", "part", "D.")),
+            ],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        let other_operation = operation_id(PRINCIPAL, "req-other").expect("the operation id");
+        // The second target's head is held, so the batch is decided and no head moves. Releasing
+        // the lock is what any settlement pass would act on, which is the observable this test
+        // needs: if the replay runs a tenant-wide pass, these heads appear.
+        let guard = lock_head(&fixture, "spec.d");
+        let attempt = fixture.store.begin_attempt().await.expect("the attempt");
+        let mut admitted = Vec::new();
+        for (entry_id, path) in [("spec.c", "docs/spec.c"), ("spec.d", "docs/spec.d")] {
+            let candidate_document = DocumentRef {
+                collection: COLLECTION.to_string(),
+                entry_id: entry_id.to_string(),
+            };
+            let bytes = document(path, "part", entry_id);
+            admitted.push(
+                fixture
+                    .store
+                    .stage(StageRequest {
+                        document: &candidate_document,
+                        path,
+                        bytes: &bytes,
+                        expected_base: None,
+                        attempt: &attempt,
+                    })
+                    .await
+                    .expect("the candidate"),
+            );
+        }
+        fixture
+            .store
+            .publish_batch_typed(&other_operation, &attempt, &admitted, None, false)
+            .await
+            .expect("the unrelated decision");
+        assert!(
+            fixture.store.has_batch(&other_operation).expect("decision"),
+            "the unrelated batch is decided and unsettled"
+        );
+        assert!(
+            head(&fixture, "spec.d").await.is_none(),
+            "the busy target was not published by the deciding pass"
+        );
+        std::fs::remove_file(&guard).expect("release the unrelated head");
+
+        // This request replays with a live attempt and no decision of its own: its answer is
+        // in-flight, and it must not run the tenant-wide pass that would settle the batch above.
+        let live = "2099-01-01T00:00:00.000000000Z";
+        let mine = [AdmittedTarget {
+            collection: COLLECTION,
+            entry_id: "spec.e",
+            operation: TargetOperation::Create,
+        }];
+        expect_ok(
+            mindcore_sqlite::entry::insert_intent(
+                &fixture.db.pool,
+                &NewIntent {
+                    principal_id: PRINCIPAL,
+                    request_id: "req-mine",
+                    session_id: SESSION,
+                    request_digest: &digest(44),
+                    tool: "knowledge-port",
+                    compiler: compiler::VERSION,
+                    targets: &mine,
+                    dependencies: &[],
+                    lease_expires_at: live,
+                },
+            )
+            .await,
+            "the replay's own row",
+        );
+        let my_attempt = fixture.store.begin_attempt().await.expect("my attempt");
+        let observed = row(&fixture, "req-mine").await;
+        expect_ok(
+            intent::retry(&fixture.db.pool, &observed, &my_attempt.0, live, &mine).await,
+            "my install",
+        );
+
+        let replay = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-mine",
+            request_digest: &digest(44),
+            tool: "knowledge-port",
+            targets: vec![target(
+                "spec.e",
+                None,
+                &document("docs/spec.e", "part", "E."),
+            )],
+            dependencies: None,
+            lease_expires_at: live,
+        };
+        assert_eq!(
+            expect_ok(gate(&fixture, &replay).await, "the live replay"),
+            Receipt::InFlight,
+            "a live attempt with no decision answers in flight"
+        );
+
+        // The unrelated decision is exactly where it was: the tenant-wide pass never ran.
+        assert!(
+            fixture.store.has_batch(&other_operation).expect("decision"),
+            "the unrelated batch was never settled by this replay"
+        );
+        assert!(
+            fixture
+                .store
+                .settled_outcome(&other_operation)
+                .expect("settled")
+                .is_none(),
+            "no settled record was written for the unrelated batch"
+        );
+        assert!(
+            head(&fixture, "spec.d").await.is_none(),
+            "the unrelated batch's busy head did not move: a tenant-wide pass would have settled it"
+        );
+        let _ = other;
     }
 
     // F3: a reused request id is judged before any target's claim conflict.
