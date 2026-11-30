@@ -226,7 +226,7 @@ test('JSONL framing violations are rejected', (t) => {
 test('CRLF line ends are rejected', (t) => {
   const { root, bucket } = sandbox(t);
   const file = join(root, 'questions.jsonl');
-  writeFileSync(file, jsonl(question()).replace('\n', '\r\n'));
+  writeFileSync(file, jsonl(question()).replaceAll('\n', '\r\n'));
 
   const checked = run(['--questions', file, '--bucket', bucket]);
   assert.equal(checked.code, 1, checked.out);
