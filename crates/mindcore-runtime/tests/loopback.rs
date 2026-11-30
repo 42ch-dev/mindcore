@@ -4815,6 +4815,46 @@ mod tenant_boundary {
             "no document claimed the id"
         );
 
+        // Mis-fenced over a served row: the same request id as the committed document write,
+        // aimed at the legacy row the pre-read does serve, fenced at a version the row does not
+        // carry — the responder's mismatch branch refuses, names both revisions, and the write
+        // leaves nothing staged and the claim unchanged.
+        let misfenced = expect_reject(
+            dialer
+                .put_knowledge_entry_in_scope(
+                    document("spec.occupied", "req-w1", Some(DOCUMENT)),
+                    Some(2),
+                    Some(&scope),
+                )
+                .await,
+            "a labelled put fenced at a version the served row does not carry",
+        );
+        assert_eq!(misfenced.code, SpokeRejectCode::StoredRevisionStale);
+        assert_eq!(
+            misfenced
+                .details
+                .as_ref()
+                .and_then(|details| details.get("storeRevision"))
+                .and_then(Value::as_i64),
+            Some(1),
+            "the refusal names the served revision: {misfenced:?}"
+        );
+        assert_eq!(
+            misfenced
+                .details
+                .as_ref()
+                .and_then(|details| details.get("expectedBaseRevision"))
+                .and_then(Value::as_i64),
+            Some(2),
+            "the refusal names the caller's fence: {misfenced:?}"
+        );
+        assert_eq!(staging_refs(), staged, "nothing staged");
+        assert_eq!(
+            claimed_state(&tenant.pool(), "spec.occupied").await,
+            "LegacyOccupied",
+            "the claim is unchanged"
+        );
+
         // Stale/absent base: a versioned labelled put the pre-read cannot serve answers the
         // responder's stale shape on this branch (§4 read routing is task 4's face; after it
         // lands, the same versioned put answers the same code as a stale-base retry). Recovery is
