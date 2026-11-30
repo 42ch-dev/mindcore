@@ -3007,6 +3007,7 @@ dependencies = [
  "libc",
  "mindcore-base",
  "mindcore-runtime",
+ "mindcore-spoke",
  "mindcore-sqlite",
  "serde",
  "serde_json",

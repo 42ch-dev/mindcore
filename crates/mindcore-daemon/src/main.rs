@@ -15,34 +15,160 @@ use mindcore_daemon::DaemonError;
 
 const USAGE: &str = "\
 usage: mindcore-daemon --config <path>
+       mindcore-daemon export --config <path> --tenant <id> --collection <collection> \
+--entry <id> --version <n> --out <dir>
 
   --config <path>  the TOML config to read; it is read once, at start
+  export           write one version's document.md and manifest.json into --out and exit
   --help           print this message
 ";
+
+/// What the arguments name: serve a store, or export one version and exit.
+#[derive(Debug, PartialEq, Eq)]
+enum Command {
+    Serve { config: PathBuf },
+    Export(ExportArgs),
+}
+
+/// One `export` invocation's operands (tenant-authority.md §5.1).
+#[derive(Debug, PartialEq, Eq)]
+struct ExportArgs {
+    config: PathBuf,
+    tenant: String,
+    collection: String,
+    entry: String,
+    version: u64,
+    out: PathBuf,
+}
 
 /// Multi-thread on purpose: the runtime's scoped-knowledge and history admissions are synchronous
 /// callbacks Connect runs on its blocking pool through `Handle::block_on`.
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> ExitCode {
-    let config_path = match config_path(std::env::args_os().skip(1)) {
-        Ok(Some(path)) => path,
+    match command(std::env::args_os().skip(1)) {
         Ok(None) => {
             print!("{USAGE}");
-            return ExitCode::SUCCESS;
+            ExitCode::SUCCESS
         }
         Err(message) => {
             eprint!("mindcore-daemon: {message}\n\n{USAGE}");
-            return ExitCode::from(1);
+            ExitCode::from(1)
         }
-    };
+        Ok(Some(Command::Serve { config })) => match start(&config).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("mindcore-daemon: {error}");
+                ExitCode::from(error.exit_code())
+            }
+        },
+        Ok(Some(Command::Export(args))) => match export(&args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(message) => {
+                eprintln!("mindcore-daemon: {message}");
+                ExitCode::from(1)
+            }
+        },
+    }
+}
 
-    match start(&config_path).await {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("mindcore-daemon: {error}");
-            ExitCode::from(error.exit_code())
+/// Parse the arguments: a leading `export` names the export subcommand, anything else the
+/// serving form.
+fn command(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Option<Command>, String> {
+    let mut args = args.peekable();
+    if args
+        .peek()
+        .is_some_and(|first| first.to_str() == Some("export"))
+    {
+        args.next();
+        return Ok(export_args(args)?.map(Command::Export));
+    }
+    Ok(config_path(args)?.map(|config| Command::Serve { config }))
+}
+
+/// The export subcommand's work: the config names the authority root, and nothing else of it is
+/// read. No store lock is taken and no recovery runs — the export opens the tenant's repository
+/// read-only (tenant-authority.md §5.1).
+fn export(args: &ExportArgs) -> Result<(), String> {
+    let config = config::load(&args.config).map_err(|error| error.to_string())?;
+    mindcore_spoke::entry::export::export(
+        &config.store_path,
+        &args.tenant,
+        &args.collection,
+        &args.entry,
+        args.version,
+        &args.out,
+    )
+}
+
+/// The `export` operands, each required exactly once.
+fn export_args(
+    args: impl Iterator<Item = std::ffi::OsString>,
+) -> Result<Option<ExportArgs>, String> {
+    let mut config = None;
+    let mut tenant = None;
+    let mut collection = None;
+    let mut entry = None;
+    let mut version = None;
+    let mut out = None;
+    let mut args = args;
+    while let Some(argument) = args.next() {
+        match argument.to_str() {
+            Some("--config") => set(&mut config, "--config", value("--config", &mut args)?)?,
+            Some("--tenant") => set(&mut tenant, "--tenant", value("--tenant", &mut args)?)?,
+            Some("--collection") => set(
+                &mut collection,
+                "--collection",
+                value("--collection", &mut args)?,
+            )?,
+            Some("--entry") => set(&mut entry, "--entry", value("--entry", &mut args)?)?,
+            Some("--version") => set(&mut version, "--version", value("--version", &mut args)?)?,
+            Some("--out") => set(&mut out, "--out", value("--out", &mut args)?)?,
+            Some("--help" | "-h") => return Ok(None),
+            Some(other) => return Err(format!("unknown argument {other:?}")),
+            None => return Err(format!("unknown argument {:?}", argument.to_string_lossy())),
         }
     }
+    let text = |slot: Option<std::ffi::OsString>, flag: &str| -> Result<String, String> {
+        slot.ok_or_else(|| format!("{flag} is required"))?
+            .into_string()
+            .map_err(|_| format!("{flag} needs a UTF-8 value"))
+    };
+    let path = |slot: Option<std::ffi::OsString>, flag: &str| -> Result<PathBuf, String> {
+        Ok(PathBuf::from(
+            slot.ok_or_else(|| format!("{flag} is required"))?,
+        ))
+    };
+    Ok(Some(ExportArgs {
+        config: path(config, "--config")?,
+        tenant: text(tenant, "--tenant")?,
+        collection: text(collection, "--collection")?,
+        entry: text(entry, "--entry")?,
+        version: text(version, "--version")?
+            .parse()
+            .map_err(|_| "--version needs a number".to_string())?,
+        out: path(out, "--out")?,
+    }))
+}
+
+/// Store `value` in `slot`, refusing a flag given twice.
+fn set(
+    slot: &mut Option<std::ffi::OsString>,
+    flag: &str,
+    value: std::ffi::OsString,
+) -> Result<(), String> {
+    if slot.replace(value).is_some() {
+        Err(format!("{flag} was given twice"))
+    } else {
+        Ok(())
+    }
+}
+
+/// The value that must follow `flag`.
+fn value(
+    flag: &str,
+    args: &mut impl Iterator<Item = std::ffi::OsString>,
+) -> Result<std::ffi::OsString, String> {
+    args.next().ok_or_else(|| format!("{flag} needs a value"))
 }
 
 /// The start sequence: config, lock, then the serving phase, which owns the store, the journal
@@ -83,11 +209,16 @@ fn config_path(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Option<
 
 #[cfg(test)]
 mod tests {
-    use super::config_path;
+    use super::{command, config_path, Command, ExportArgs};
 
     /// `config_path` over `arguments`, as `main` calls it.
     fn parse(arguments: &[&str]) -> Result<Option<std::path::PathBuf>, String> {
         config_path(arguments.iter().map(std::ffi::OsString::from))
+    }
+
+    /// `command` over `arguments`, as `main` calls it.
+    fn parse_command(arguments: &[&str]) -> Result<Option<Command>, String> {
+        command(arguments.iter().map(std::ffi::OsString::from))
     }
 
     /// The argument contract the exit-code table names: `--help` answers `None` (exit 0), and
@@ -156,5 +287,111 @@ mod tests {
             assert!(parse(arguments).is_err(), "{case} is refused");
         }
         assert!(parse(&["--config", "a.toml"]).is_ok(), "the valid form");
+    }
+
+    /// The export subcommand's operands reach the run intact, and a leading `export` never
+    /// reaches the serving parser.
+    #[test]
+    fn the_export_operands_answer_their_values() {
+        let expected = ExportArgs {
+            config: "/tmp/daemon.toml".into(),
+            tenant: "acme".to_string(),
+            collection: "mind_wren".to_string(),
+            entry: "spec.policy".to_string(),
+            version: 3,
+            out: "/tmp/out".into(),
+        };
+        assert_eq!(
+            parse_command(&[
+                "export",
+                "--config",
+                "/tmp/daemon.toml",
+                "--tenant",
+                "acme",
+                "--collection",
+                "mind_wren",
+                "--entry",
+                "spec.policy",
+                "--version",
+                "3",
+                "--out",
+                "/tmp/out",
+            ])
+            .expect("the export form"),
+            Some(Command::Export(expected)),
+        );
+        assert_eq!(
+            parse_command(&["export", "--help"]).expect("--help"),
+            None,
+            "--help exits 0 under export too"
+        );
+    }
+
+    /// Every unusable export argument list is refused, which `main` maps to exit 1.
+    #[test]
+    fn every_unusable_export_argument_list_is_refused() {
+        let complete: Vec<&str> = vec![
+            "export",
+            "--config",
+            "a.toml",
+            "--tenant",
+            "acme",
+            "--collection",
+            "c",
+            "--entry",
+            "e",
+            "--version",
+            "1",
+            "--out",
+            "o",
+        ];
+        assert!(parse_command(&complete).is_ok(), "the valid form");
+        let cases: [(&str, Vec<&str>); 5] = [
+            ("a flag missing its value", complete[..2].to_vec()),
+            (
+                "an unknown flag",
+                [complete.as_slice(), &["--socket", "s"]].concat(),
+            ),
+            (
+                "a repeated flag",
+                [complete.as_slice(), &["--tenant", "b"]].concat(),
+            ),
+            ("a non-numeric version", {
+                let mut arguments = complete.clone();
+                let version = arguments.iter().position(|a| *a == "1").expect("version");
+                arguments[version] = "three";
+                arguments
+            }),
+            ("a missing required flag", {
+                let mut arguments = complete.clone();
+                let entry = arguments
+                    .iter()
+                    .position(|a| *a == "--entry")
+                    .expect("entry");
+                arguments.drain(entry..entry + 2);
+                arguments
+            }),
+        ];
+        for (case, arguments) in cases {
+            assert!(
+                parse_command(&arguments).is_err(),
+                "{case} is refused: {arguments:?}",
+            );
+        }
+    }
+
+    /// Arguments that are not a leading `export` still reach the serving parser unchanged.
+    #[test]
+    fn the_serving_form_reaches_its_parser() {
+        assert_eq!(
+            parse_command(&["--config", "a.toml"]).expect("the serving form"),
+            Some(Command::Serve {
+                config: "a.toml".into(),
+            }),
+        );
+        assert!(
+            parse_command(&["--socket", "a.sock"]).is_err(),
+            "the serving parser still refuses its own unknown arguments"
+        );
     }
 }

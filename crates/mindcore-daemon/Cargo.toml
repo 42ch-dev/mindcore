@@ -23,6 +23,9 @@ libc = "0.2"
 mindcore-base = { path = "../mindcore-base", version = "0.1.0" }
 mindcore-runtime = { path = "../mindcore-runtime", version = "0.1.0" }
 mindcore-sqlite = { path = "../mindcore-sqlite", version = "0.1.0" }
+# The `export` subcommand runs `mindcore_spoke::entry::export`; the runtime holds the same edge
+# for its served faces, so this adds no third-party crate.
+mindcore-spoke = { path = "../mindcore-spoke", version = "0.1.0" }
 serde.workspace = true
 serde_json.workspace = true
 spoke-connect = { workspace = true, features = ["remote-adapter"] }
