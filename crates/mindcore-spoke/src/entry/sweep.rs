@@ -271,6 +271,14 @@ pub async fn release(
     if observed.state != IntentState::Staging {
         return SpokeResult::Ok(Release::NotReleased);
     }
+    // The proof check runs **before** the revocation. A head this request cannot explain refuses the
+    // release, and revoking first would leave the row `staging` with its claim reserved, re-selected
+    // and re-refused on every pass: the document id would be blocked forever with no automatic exit.
+    // Checking first keeps that state observable and leaves the attempt live, so the write that
+    // produced the head can still finish.
+    if let SpokeResult::Reject(reject) = repair_published(pool, store, observed).await {
+        return SpokeResult::Reject(reject);
+    }
     if let Some(attempt) = &observed.attempt {
         let credential = AttemptCredential(attempt.clone());
         let marker = match store.attempt_state(attempt) {
@@ -298,9 +306,6 @@ pub async fn release(
                 observed.request_id
             )));
         }
-    }
-    if let SpokeResult::Reject(reject) = repair_published(pool, store, observed).await {
-        return SpokeResult::Reject(reject);
     }
     match intent::release(pool, observed).await {
         SpokeResult::Ok(true) => SpokeResult::Ok(Release::Released),
