@@ -21,11 +21,9 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use mindcore_base::ids::SpaceId;
-use mindcore_knowledge::store::GitDocumentStore;
+use mindcore_knowledge::store::Attribution;
 use mindcore_knowledge::CanonicalCompiler;
-use mindcore_spi::knowledge::{
-    Compiler, DocumentHead, DocumentRef, DocumentStore, DocumentVersion,
-};
+use mindcore_spi::knowledge::{Compiler, DocumentRef, DocumentStore, DocumentVersion};
 use mindcore_sqlite::entry::{read_claim, Claim, ClaimTarget};
 use mindcore_sqlite::{
     bound_caller, bound_tenant, validate_admission_scope, TenantAuthorities, TenantDb,
@@ -195,12 +193,12 @@ impl MindKnowledgePort {
     ///
     /// Selection is not a statement — it names the database — and the Mind route is the one lookup
     /// §3.3 puts beside it, because a claim is keyed by `(collection, entry_id)` and an unqualified
-    /// read resolves only the primary Mind collection. Everything after it is the claim's: no
-    /// grant statement and no store call runs before the row is read.
+    /// read resolves only the primary Mind collection. The row is then read before the grant, and
+    /// its failure is held rather than returned: a caller without the capability must not learn
+    /// from an error whether the row exists.
     ///
     /// The recovery direction is head first, claim second: a head that exists under a `reserved`
-    /// claim is served and the claim repaired to `published`, so no read hides a published document
-    /// and no release ever frees its id.
+    /// claim is served and, when that head names this request, the claim repaired to `published`.
     async fn read(&self, scope: &Scope, entry_id: &str) -> SpokeResult<KnowledgeEntry> {
         let admitted = match self.admit(scope).await {
             SpokeResult::Ok(admitted) => admitted,
@@ -210,41 +208,45 @@ impl MindKnowledgePort {
             SpokeResult::Ok(collection) => collection,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let claim = match read_claim(&admitted.authority.pool, &collection, entry_id).await {
-            SpokeResult::Ok(claim) => claim,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-        };
+        let claim = read_claim(&admitted.authority.pool, &collection, entry_id).await;
         if let SpokeResult::Reject(reject) =
             Self::granted(&admitted, scope, &[KNOWLEDGE_READ]).await
         {
             return SpokeResult::Reject(reject);
         }
+        // Past the grant, a claim that could not be read is this face's storage text: the driver's
+        // message names local tables and never reaches a peer.
+        let claim = match claim {
+            SpokeResult::Ok(claim) => claim,
+            SpokeResult::Reject(_) => return storage_unavailable(),
+        };
         let route = routing::route(claim.as_ref());
         let head = match route {
             routing::Route::Reserved | routing::Route::File => {
-                let store = match self.repos.for_tenant(&admitted.tenant).await {
-                    SpokeResult::Ok(store) => store,
+                match self.served_head(&admitted, &collection, entry_id).await {
+                    SpokeResult::Ok(head) => head,
                     SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-                };
-                match store.head(&document(&collection, entry_id)).await {
-                    Ok(head) => (Some(store), head),
-                    Err(_) => return storage_unavailable(),
                 }
             }
-            routing::Route::Sqlite | routing::Route::Absent => (None, None),
+            routing::Route::Sqlite | routing::Route::Absent => None,
         };
-        match routing::resolve(route, head.1.is_some()) {
+        match routing::resolve(route, head.is_some()) {
             Reading::File => {
-                let store = match head.0 {
-                    Some(store) => store,
-                    None => return storage_unavailable(),
+                let head = match head {
+                    Some(head) => head,
+                    // A `published` claim with no head is a state no rule writes; the id owns
+                    // nothing to serve, and answering that is better than a storage refusal.
+                    None => return absent(entry_id),
                 };
-                let document = match served_document(&store, &collection, entry_id, &head.1).await {
+                let document = match served_document(&head, entry_id).await {
                     SpokeResult::Ok(document) => document,
                     SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
                 };
-                if route == routing::Route::Reserved {
-                    if let Some(claim) = claim.as_ref() {
+                // Routing is not ownership: only a head this reservation's own request published
+                // is evidence for repairing the claim, so an external head is served and left
+                // alone — the sweeper still owes that reservation its `NeedsDecision`.
+                if let (routing::Route::Reserved, Some(claim)) = (route, claim.as_ref()) {
+                    if head.by_this_request(claim) {
                         self.repair(&admitted, claim, &collection, entry_id).await;
                     }
                 }
@@ -253,6 +255,53 @@ impl MindKnowledgePort {
             Reading::Sqlite => self.store.get_scoped_knowledge_entry(scope, entry_id).await,
             Reading::Absent => absent(entry_id),
         }
+    }
+
+    /// The head a claimed id's read needs, without creating or recovering a repository.
+    ///
+    /// A reservation exists before its attempt and its repository do (§2.2, I1 → fence), so this
+    /// probe must not initialize one: an id no head names answers absent, and paying for a store
+    /// open — and worse, answering its failure instead — would turn a routing decision into a
+    /// storage one. An absent repository is therefore no head; one that exists but cannot be read
+    /// is still a real refusal.
+    async fn served_head(
+        &self,
+        admitted: &Admitted,
+        collection: &str,
+        entry_id: &str,
+    ) -> SpokeResult<Option<ServedHead>> {
+        let repository = &admitted.authority.repo_path;
+        if std::fs::symlink_metadata(repository).is_err() {
+            return SpokeResult::Ok(None);
+        }
+        let store = match self.repos.for_tenant(&admitted.tenant).await {
+            SpokeResult::Ok(store) => store,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let document = document(collection, entry_id);
+        // One commit read answers the version, the bytes and the attribution together, so the
+        // repair's proof and the served document cannot come from two different commits.
+        let head = match store.head_attribution(&document) {
+            Ok(Some(head)) => head,
+            Ok(None) => return SpokeResult::Ok(None),
+            Err(_) => return storage_unavailable(),
+        };
+        let bytes = match store
+            .blob(&DocumentVersion {
+                document,
+                version: head.head.version,
+            })
+            .await
+        {
+            Ok(bytes) => bytes,
+            Err(_) => return storage_unavailable(),
+        };
+        SpokeResult::Ok(Some(ServedHead {
+            version: head.head.version,
+            deleted: head.head.deleted,
+            bytes,
+            attribution: head.attribution,
+        }))
     }
 
     /// The I2 repair that follows a served head: `reserved → published`, in its own transaction.
@@ -305,6 +354,35 @@ fn document(collection: &str, entry_id: &str) -> DocumentRef {
     }
 }
 
+/// One served head: the version, its bytes, and the attribution its commit carries.
+///
+/// The two travel together because they are one commit read, and because §4's repair must prove
+/// the head is this reservation's own publication — serving the bytes while the proof is checked
+/// against a different read would let a moved head answer for a request that never wrote it.
+struct ServedHead {
+    version: u64,
+    deleted: bool,
+    bytes: Vec<u8>,
+    attribution: Option<Attribution>,
+}
+
+impl ServedHead {
+    /// Whether this head's commit names `claim`'s principal and request.
+    ///
+    /// A commit staged without attribution names no request, so it proves nothing and is never
+    /// evidence for a repair.
+    fn by_this_request(&self, claim: &Claim) -> bool {
+        let (Some(attribution), Some(principal), Some(request)) = (
+            self.attribution.as_ref(),
+            claim.principal_id.as_deref(),
+            claim.request_id.as_deref(),
+        ) else {
+            return false;
+        };
+        attribution.principal == principal && attribution.request_id == request
+    }
+}
+
 /// The file store's answer for one by-id read: the head version's bytes, projected onto the wire
 /// entry shape.
 ///
@@ -312,32 +390,16 @@ fn document(collection: &str, entry_id: &str) -> DocumentRef {
 /// its bytes are empty and it names nothing to serve. `revision` is the immutable document version,
 /// the fence the write side checks, and the compiled card supplies the name, the summary and the
 /// tags.
-async fn served_document(
-    store: &GitDocumentStore,
-    collection: &str,
-    entry_id: &str,
-    head: &Option<DocumentHead>,
-) -> SpokeResult<KnowledgeEntry> {
-    let Some(head) = head else {
-        return absent(entry_id);
-    };
+async fn served_document(head: &ServedHead, entry_id: &str) -> SpokeResult<KnowledgeEntry> {
     if head.deleted {
         return absent(entry_id);
     }
-    let version = DocumentVersion {
-        document: document(collection, entry_id),
-        version: head.version,
-    };
-    let bytes = match store.blob(&version).await {
-        Ok(bytes) => bytes,
-        Err(_) => return storage_unavailable(),
-    };
-    let compilation = match CanonicalCompiler.compile(&bytes) {
+    let compilation = match CanonicalCompiler.compile(&head.bytes) {
         Ok(compilation) => compilation,
         Err(_) => return storage_unavailable(),
     };
     let card = compilation.metadata;
-    let name = card
+    let canonical_name = card
         .as_ref()
         .map(|card| card.canonical_path.clone())
         .unwrap_or_else(|| entry_id.to_string());
@@ -352,7 +414,7 @@ async fn served_document(
                 .unwrap_or_default(),
             ..KnowledgeEntryBody::default()
         },
-        canonical_name: match KnowledgeEntryCanonicalName::try_from(name) {
+        canonical_name: match KnowledgeEntryCanonicalName::try_from(canonical_name) {
             Ok(name) => name,
             Err(_) => return storage_unavailable(),
         },

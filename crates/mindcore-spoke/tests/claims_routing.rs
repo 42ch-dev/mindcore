@@ -36,6 +36,8 @@ use spoke_schemas::{KnowledgeEntry, Scope};
 const MIND: &str = "spc_wren";
 const OWNER: &str = "p_wren";
 const WRITER: &str = "p_writer";
+/// A live caller whose grant carries no knowledge capability.
+const STRANGER: &str = "p_stranger";
 const TENANT: &str = "acme";
 const SESSION: &str = "1733020800000000000-1";
 const REQUEST: &str = "req-routing-1";
@@ -47,8 +49,8 @@ const BYTES: &str = "---\ncanonical_path: docs/spec.policy\nsummary: Retention p
 # Retention\n\n## rule {#rule kind=policy}\n\nKeep thirty days.\n";
 
 struct Harness {
-    _dir: TempDir,
-    store: Arc<GitDocumentStore>,
+    dir: TempDir,
+    repos: Arc<TenantRepos>,
     pool: SqlitePool,
     port: MindKnowledgePort,
 }
@@ -56,6 +58,10 @@ struct Harness {
 use sqlx::SqlitePool;
 
 impl Harness {
+    /// The tenant, its Mind and the writer's grants — and **no repository**.
+    ///
+    /// The repository is opened only by a case that publishes, so a case can prove the read path
+    /// leaves an absent one absent (`AC6`'s reserved-with-no-head clause).
     async fn open() -> Self {
         let dir = TempDir::new().expect("temporary directory");
         let authorities = Arc::new(
@@ -64,14 +70,9 @@ impl Harness {
                 SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
             },
         );
-        let repos = TenantRepos::new(Arc::clone(&authorities));
         let db = match authorities.for_tenant(TENANT).await {
             SpokeResult::Ok(db) => db,
             SpokeResult::Reject(reject) => panic!("tenant {TENANT}: {reject:?}"),
-        };
-        let store = match repos.for_tenant(TENANT).await {
-            SpokeResult::Ok(store) => store,
-            SpokeResult::Reject(reject) => panic!("store: {reject:?}"),
         };
         let database = db.directory.join("authority.sqlite3");
         let mind_store = MindStore::open(&database).await.expect("open store");
@@ -96,14 +97,26 @@ impl Harness {
             &["knowledge_read", "knowledge_write"],
         )
         .await;
+        seed_grant(&mind_store.pool(), STRANGER, &["memory_recall"]).await;
         let routed = Arc::new(RoutedKnowledgeStore::new(Arc::clone(&authorities)));
         let port = MindKnowledgePort::new(Arc::clone(&authorities), routed);
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
         Self {
-            _dir: dir,
-            store,
+            dir,
+            repos,
             pool: mind_store.pool().clone(),
             port,
         }
+    }
+
+    /// Where this tenant's repository would be, whether or not it exists.
+    fn repository(&self) -> std::path::PathBuf {
+        self.dir.path().join("authority/tenants/acme/knowledge.git")
+    }
+
+    /// The tenant's document store, opened on first use.
+    async fn store(&self) -> Arc<GitDocumentStore> {
+        expect_ok(self.repos.for_tenant(TENANT).await, "the tenant's store")
     }
 
     fn collection(&self) -> String {
@@ -144,13 +157,21 @@ impl Harness {
     /// This is the crash window §4 repairs — a compare-and-swap that landed while its I2 never
     /// ran — so it is built by the primitive itself, not by the gate that would also write it.
     async fn publish_head(&self) {
+        self.publish_head_attributed(WRITER, REQUEST).await;
+    }
+
+    /// Publish [`ENTRY`] with an attribution naming exactly `principal` and `request`.
+    ///
+    /// The attribution is the repair's proof, so a case that wants an external head names another
+    /// request here and gets a head this tenant's reservation did not publish.
+    async fn publish_head_attributed(&self, principal: &str, request: &str) {
         let document = DocumentRef {
             collection: self.collection(),
             entry_id: ENTRY.to_string(),
         };
-        let attempt = self.store.begin_attempt().await.expect("the attempt");
-        let candidate = self
-            .store
+        let store = self.store().await;
+        let attempt = store.begin_attempt().await.expect("the attempt");
+        let candidate = store
             .stage_attributed(
                 StageRequest {
                     document: &document,
@@ -160,9 +181,9 @@ impl Harness {
                     attempt: &attempt,
                 },
                 &Attribution {
-                    principal: WRITER.to_string(),
+                    principal: principal.to_string(),
                     session: SESSION.to_string(),
-                    request_id: REQUEST.to_string(),
+                    request_id: request.to_string(),
                     digest: "0".repeat(64),
                     tool: "knowledge-port".to_string(),
                     compiler: "canonical-knowledge/2".to_string(),
@@ -171,7 +192,7 @@ impl Harness {
             )
             .await
             .expect("the stage");
-        self.store
+        store
             .publish(&attempt, &candidate)
             .await
             .expect("the publish");
@@ -186,9 +207,26 @@ impl Harness {
 
     /// One by-id read of [`ENTRY`] as `WRITER`, through the served face.
     async fn read(&self) -> SpokeResult<KnowledgeEntry> {
+        self.read_as(WRITER).await
+    }
+
+    async fn read_as(&self, principal: &str) -> SpokeResult<KnowledgeEntry> {
         self.port
-            .get_scoped_knowledge_entry(&bound_scope(WRITER), ENTRY)
+            .get_scoped_knowledge_entry(&bound_scope(principal), ENTRY)
             .await
+    }
+
+    /// One by-id read by a caller whose grant does not carry `knowledge_read`.
+    async fn read_without_the_capability(&self) -> SpokeReject {
+        expect_refused(
+            self.read_as(STRANGER).await,
+            "the read without the capability",
+        )
+    }
+
+    async fn observed_intent(&self) -> mindcore_sqlite::entry::WriteIntent {
+        expect_ok(read_intent(&self.pool, WRITER, REQUEST).await, "the intent")
+            .expect("the intent the caller observes")
     }
 
     /// A second create of [`ENTRY`] by the writer, which is the refused retry AC6 names.
@@ -321,8 +359,9 @@ async fn no_release_happens_while_a_head_exists() {
     .expect("the intent the release is driven from");
     assert_eq!(observed.state, IntentState::Staging);
 
+    let store = harness.store().await;
     let release = expect_ok(
-        sweep::release(&harness.pool, &harness.store, &observed).await,
+        sweep::release(&harness.pool, &store, &observed).await,
         "the release",
     );
     assert_eq!(
@@ -437,4 +476,94 @@ fn entry_of(entry_id: &str) -> KnowledgeEntry {
         status: "confirmed".to_string(),
         updated_at: None,
     }
+}
+
+/// P2-1: a head is evidence of *where* to read, not of who published it.
+///
+/// An external head on a reserved id is served — routing is not ownership — and the claim is left
+/// alone, so the sweeper still owes that reservation its `NeedsDecision` instead of releasing a
+/// document whose publisher it cannot name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_external_head_is_served_but_its_claim_stays_reserved_and_the_sweeper_still_refuses() {
+    let harness = Harness::open().await;
+    harness.reserve(WRITER, REQUEST).await;
+    harness
+        .publish_head_attributed("p_another_writer", "req-external")
+        .await;
+
+    let served = expect_ok(harness.read().await, "the read of the external head");
+    assert_eq!(
+        served.revision,
+        Some(1),
+        "the head is served: routing answers where the document lives, not who wrote it"
+    );
+    assert_eq!(
+        harness.claim().await.map(|claim| claim.state),
+        Some(ClaimState::Reserved),
+        "a head another request published is no evidence for this reservation"
+    );
+
+    let observed = harness.observed_intent().await;
+    let store = harness.store().await;
+    let release = expect_ok(
+        sweep::release(&harness.pool, &store, &observed).await,
+        "the release",
+    );
+    assert_eq!(
+        release,
+        Release::NeedsDecision,
+        "the sweeper still refuses the row the read declined to explain"
+    );
+    assert_eq!(
+        harness.claim().await.map(|claim| claim.state),
+        Some(ClaimState::Reserved),
+        "the refused release left the reservation in place"
+    );
+}
+
+/// P2-2: a read of an id no head names must not create or recover a repository.
+///
+/// The reservation exists before its attempt and its repository do, so the absent repository is
+/// the ordinary state of this case — and the answer must be absent, not a store open's refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_headless_read_answers_absent_without_creating_the_repository() {
+    let harness = Harness::open().await;
+    harness.reserve(WRITER, REQUEST).await;
+    assert!(
+        !harness.repository().exists(),
+        "the fixture starts with no repository, which is the state under test"
+    );
+
+    let refused = expect_refused(harness.read().await, "the headless read");
+    assert_eq!(refused.code, SpokeRejectCode::KnowledgeEntryNotFound);
+    assert!(
+        !harness.repository().exists(),
+        "a read no head names must not initialize or recover the repository"
+    );
+}
+
+/// P2-3: the claim is read first, but its failure must not answer a caller without the grant.
+///
+/// An unauthorized caller gets the one fixed refusal whether the claim query succeeds or fails, so
+/// the error cannot tell it whether a row exists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_claim_query_failure_is_answered_as_the_fixed_refusal_not_as_storage() {
+    let harness = Harness::open().await;
+    harness.reserve(WRITER, REQUEST).await;
+    // The claim table is gone, so the claim read fails for every caller from here on.
+    sqlx::query("DROP TABLE knowledge_claims")
+        .execute(&harness.pool)
+        .await
+        .expect("drop the claim table");
+
+    let refused = harness.read_without_the_capability().await;
+    assert_eq!(
+        refused.code,
+        SpokeRejectCode::NotAuthorized,
+        "the claim's failure must not reach a caller without the capability"
+    );
+    assert_eq!(
+        refused.details, None,
+        "the refusal is the fixed one, carrying no driver text and no existence hint"
+    );
 }
