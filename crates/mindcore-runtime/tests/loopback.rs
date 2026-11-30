@@ -4638,6 +4638,28 @@ mod tenant_boundary {
         .execute(&acme_store.pool())
         .await
         .expect("seed the writer's grant");
+        // A legacy row under the reserved prefix, seeded before activation so its
+        // `legacy_occupied` claim is what the inventory carries.
+        let seeded_collection = mindcore_sqlite::minds::knowledge_collection_of(
+            &mindcore_base::ids::MindId::new(SPACE),
+        );
+        let mut seed = acme_store.pool().begin().await.expect("begin the row seed");
+        let seeded = serde_json::from_value::<KnowledgeEntry>(json!({
+            "schema_version": 1,
+            "entry_id": "spec.occupied",
+            "entry_type": "note",
+            "canonical_name": "spec.occupied name",
+            "status": "confirmed",
+            "revision": 1,
+            "body": { "summary": "a legacy row" },
+            "extensions": {},
+        }))
+        .expect("the seeded row JSON matches");
+        match mindcore_sqlite::write_entry(&mut seed, &seeded_collection, seeded, None).await {
+            SpokeResult::Ok(_) => {}
+            other => panic!("seed the occupied row: {other:?}"),
+        }
+        seed.commit().await.expect("commit the occupied row");
         let database = root
             .path()
             .join("tenants")
@@ -4762,6 +4784,58 @@ mod tenant_boundary {
                 other => panic!("the settled intent row: {other:?}"),
             };
         assert_eq!(row.state, mindcore_sqlite::entry::IntentState::Settled);
+
+        // Occupied slot: a base-less labelled create over a legacy row is answered by the
+        // responder's own CAS — the wire shape the architecture documents for the pinned put. The
+        // contract's `LEGACY_OCCUPIED` is the typed-port answer (pinned in `write_split.rs`), and
+        // the row is untouched.
+        let occupied = expect_reject(
+            dialer
+                .put_knowledge_entry_in_scope(
+                    document("spec.occupied", "req-w5", Some(DOCUMENT)),
+                    None,
+                    Some(&scope),
+                )
+                .await,
+            "a base-less labelled create over an occupied legacy row",
+        );
+        assert_eq!(
+            occupied.code,
+            SpokeRejectCode::RevisionConflict,
+            "occupied reject: {occupied:?}"
+        );
+        assert_eq!(
+            rows_of(&tenant.pool(), "spec.occupied").await,
+            1,
+            "the row survives"
+        );
+        assert_eq!(
+            claimed_state(&tenant.pool(), "spec.occupied").await,
+            "LegacyOccupied",
+            "no document claimed the id"
+        );
+
+        // Stale/absent base: a versioned labelled put the pre-read cannot serve answers the
+        // responder's stale shape on this branch (§4 read routing is task 4's face; after it
+        // lands, the same versioned put answers the same code as a stale-base retry). Recovery is
+        // re-read, then resubmit at the served base under a new request id.
+        let stale = expect_reject(
+            dialer
+                .put_knowledge_entry_in_scope(
+                    document("spec.policy", "req-w6", Some(DOCUMENT)),
+                    Some(1),
+                    Some(&scope),
+                )
+                .await,
+            "a versioned labelled put at an unserved base",
+        );
+        assert_eq!(stale.code, SpokeRejectCode::StoredRevisionStale);
+        assert_eq!(
+            claimed_state(&tenant.pool(), "spec.policy").await,
+            "Published",
+            "the refused put changed nothing"
+        );
+        assert_eq!(staging_refs(), staged, "the refused put staged nothing");
 
         // A changed baseline under the same request id is a different operation: the digest binds
         // the caller's fence, so it conflicts instead of answering the earlier receipt. The
