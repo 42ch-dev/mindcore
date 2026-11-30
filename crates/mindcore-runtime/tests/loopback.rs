@@ -4423,6 +4423,108 @@ mod tenant_boundary {
         assert_scope_refusal(listed, "a list by a tenantless principal");
     }
 
+    /// The prune dedup selects the tenant, not the host. The surface's host database is a distinct
+    /// file from the tenant's authority — the split daemon startup actually has — and a Mind
+    /// registered only in the tenant still prunes: the registry read and the dedup row land on the
+    /// tenant's pool. A dedup store resolved against the host would answer `RECEIPT_EXPIRED` here
+    /// and the prune would never run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_prune_on_a_tenant_only_mind_settles_on_that_tenants_authority() {
+        let root = root_with(&["acme"]).await;
+        let dialer = dialer_peer_id();
+        // The Mind, its entry and the caller's grant live only in the tenant's authority.
+        let tenant_store = seed_tenant(
+            root.path(),
+            "acme",
+            "p_wren",
+            None,
+            Some(("ke_history", "the gate opens at dawn")),
+        )
+        .await;
+        for summary in ["the gate closes at dusk", "the gate opens again at dawn"] {
+            let previous: i64 = sqlx::query_scalar(
+                "SELECT MAX(revision) FROM knowledge_entries \
+                 WHERE collection = ? AND entry_id = ?",
+            )
+            .bind(mindcore_sqlite::minds::knowledge_collection_of(
+                &MindId::new(SPACE),
+            ))
+            .bind("ke_history")
+            .fetch_one(&tenant_store.pool())
+            .await
+            .expect("read the revision");
+            expect_ok(
+                tenant_store
+                    .knowledge(mindcore_base::knowledge::KnowledgeScope::new(
+                        mindcore_sqlite::minds::knowledge_collection_of(&MindId::new(SPACE)),
+                    ))
+                    .put_knowledge_entry(served_entry("ke_history", summary), Some(previous as u64))
+                    .await,
+                "append a checkpoint",
+            );
+        }
+        // A host database of its own, with no Mind of this id: the split the daemon serves.
+        let host = TempDir::new().expect("host database");
+        let host_database = host.path().join("host.sqlite3");
+        MindStore::open(&host_database)
+            .await
+            .expect("create the host database")
+            .close()
+            .await;
+        let (surface, _keep) = surface_over(
+            root.path(),
+            &host_database,
+            &[(&dialer, "p_wren", "acme")],
+            |faces| {
+                faces.knowledge = true;
+                faces.history = true;
+            },
+        )
+        .await;
+        let session = connect(&surface, &HISTORY_CAPABILITIES).await;
+
+        let pruned = expect_ok(
+            session
+                .adapter
+                .prune_history(
+                    &request_scope(SPACE, None),
+                    "knowledge_entry",
+                    "ke_history",
+                    1,
+                    Some("key-tenant"),
+                )
+                .await,
+            "a prune of a Mind the tenant alone registers",
+        );
+        assert_eq!(
+            (pruned.deleted, pruned.floor_revision),
+            (1, Some(2)),
+            "the prune ran: it cut one checkpoint"
+        );
+
+        let tenants = Arc::new(
+            match TenantAuthorities::open(root.path().to_path_buf()).await {
+                SpokeResult::Ok(tenants) => tenants,
+                SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
+            },
+        );
+        let acme = expect_ok(tenants.for_tenant("acme").await, "acme");
+        let recorded: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM history_dedup")
+            .fetch_one(&acme.pool)
+            .await
+            .expect("count the tenant's dedup rows");
+        assert_eq!(recorded, 1, "the outcome settled on the tenant's authority");
+
+        let host_store = MindStore::open(&host_database)
+            .await
+            .expect("reopen the host database");
+        let on_host: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM history_dedup")
+            .fetch_one(&host_store.pool())
+            .await
+            .expect("count the host's dedup rows");
+        assert_eq!(on_host, 0, "nothing was written on the host database");
+    }
+
     /// Two tenants registering the same Mind id see independent grants and rows. Each peer is
     /// admitted on its own tenant, both name the same `scope_id`, and each reads and writes only its
     /// own collection: the same entry id carries different content and different authority.
