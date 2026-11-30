@@ -1,6 +1,6 @@
 # ADR: Knowledge documents are written only through the controlled entry point
 
-Status: proposed — no write entry, gate or export exists; the constraint is agreed and unimplemented
+Status: implemented — machine-owned writes: the write entry, gate, wire split and export ship
 Date: 2026-11-27
 Scope: Who may write a Knowledge document, through which path, with what validation and attribution, and how a human reviews one
 Related: `2026-11-27-dual-store-knowledge-boundary.md`, `2026-11-27-canonical-knowledge-format.md`, `2026-11-27-bare-git-knowledge-store.md`, `2026-11-27-per-document-versioning.md`
@@ -13,7 +13,7 @@ The current write path shows what is missing even without a working tree. `write
 
 If the refactor adds files without deciding this, the first thing that happens is a human editing one, and the gate becomes advisory.
 
-## Proposal
+## Decision
 
 The Knowledge store will have no working tree, no index file and no checkout on any host. It will be created bare and will never be checked out; a human will have no path to write its files.
 
@@ -57,7 +57,13 @@ A rejection will be total: a document that fails one validation rule writes noth
 - **Treat a replayed put as the receipt.** No new surface. Rejected: a repeated create or update is refused before the store runs, so the replay is indistinguishable from a competing writer's win; the caller cannot learn whether its own write landed.
 - **Rename legacy `spec.` rows to free the prefix.** Rejected: the store keys writes on the submitted id, so a rename is a new row; moving live rows, preimages, relations and adoption anchors risks data that works today, and every citation would change. Claims keep them reachable and reserved instead.
 
-## Acceptance criteria
+## Consequences
+
+Every knowledge write goes through one controlled entry point, and no host has a working tree to edit. The guarantee is now a code path: `mindcore-spoke/src/entry/{gate,split,intent,receipt,sweep}.rs` with `mindcore-sqlite/migrations/0003_write_entry.sql` beside it. A rejection writes nothing, a batch takes one decision, and a receipt answers from durable records rather than from a probe.
+
+The criteria below are what the shipped code and its tests hold;
+keep them as the acceptance evidence for this decision.
+
 
 - A host will provide no writable checkout of the Knowledge store; a test will assert that opening the store never creates a working tree or index file.
 - A write that violates one format rule, one duplicate section id, one invalid lineage declaration, or names a dependency already moved at the post-staging check will each be refused with the rule name and the offending byte range, and no head ref will move; an undeclared rename will not be refused, because it is classified as a deletion and an addition.
