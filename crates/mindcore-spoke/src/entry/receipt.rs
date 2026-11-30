@@ -288,18 +288,13 @@ fn outcomes_from_record(intent: &WriteIntent, record: &SettledRecord) -> SpokeRe
 
 /// Every target's publication by this request, or `None` when any one target has none.
 ///
-/// `pub(crate)`: the sweeper's release asks the same question, and a second implementation of
-/// "did this request publish" is exactly the kind of proof that drifts. The witness-and-attribution
-/// walk below is supersession-aware, which the sweeper needs: a v1 that a later v2 replaced is
-/// still this request's publication.
-///
 /// The witness is append-only and read per target. `(base, candidate)` makes the negative answer
 /// cheap (§2.2, "The publication witness is staged, then proved by reachability"): `head == base`
 /// proves the attempt has not published yet with one ref read and no ancestry query,
 /// `head == candidate` proves publication outright, and any other head runs the ancestry query once
 /// and is persisted by the caller's repair. Every recorded candidate of the target is considered,
 /// so a later attempt cannot hide an earlier one's publication.
-pub(crate) async fn head_evidence(
+async fn head_evidence(
     pool: &SqlitePool,
     store: &GitDocumentStore,
     intent: &WriteIntent,
