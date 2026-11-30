@@ -11,9 +11,12 @@ Current-state specifications of the Mindcore repository. Each page describes the
 | [`architecture/daemon-kernel.md`](architecture/daemon-kernel.md) | The sidecar daemon: config, the store lock, framing, lifecycle, composition and shutdown |
 | [`architecture/native-binding.md`](architecture/native-binding.md) | The napi-rs binding: exported surface, the result object, declarations and addon loading |
 | [`architecture/serving-seam.md`](architecture/serving-seam.md) | Signed Connect serving: Knowledge face, workflow tools, and the store shape they require |
+| [`architecture/knowledge-write-entry.md`](architecture/knowledge-write-entry.md) | The write entry's orchestration: intent lifecycle, publication witness, receipt decider, attribution trailers, dependency findings, sweeper, startup activation |
+| [`architecture/knowledge-tenant-authority.md`](architecture/knowledge-tenant-authority.md) | The write entry's admission half: tenant selection, the gate, the wire split, claim-routed reads, export, and the startup phase |
 | [`data/cognition-record-storage.md`](data/cognition-record-storage.md) | Per-record cognition storage, the carrier head, and its CAS/projection rules |
 | [`data/embedding-vector-store.md`](data/embedding-vector-store.md) | Identity-keyed record vectors, the query slot, and the exact-scoring read/fill order |
 | [`data/store-schema.md`](data/store-schema.md) | The appended migrations `MindStore::open` applies, the tables they create, and the append-only policy for changing them |
 | [`data/knowledge-lifecycle.md`](data/knowledge-lifecycle.md) | Revision history, replay by nearest checkpoint, adoption over two ports, and retirement by marker |
 | [`data/transfer-bundle-chunking.md`](data/transfer-bundle-chunking.md) | What an export bundle carries, how it is chunked and reassembled, and what import staging and activation accept |
 | [`testing/test-invariants.md`](testing/test-invariants.md) | Non-obvious fixture premises, observed-state discipline and timing windows the crate test suites depend on |
+| [`testing/eval-contract.md`](testing/eval-contract.md) | Evaluation corpus buckets, manifest and derivation rules, question schema, validator, metric formulas and the status-quo baseline |
