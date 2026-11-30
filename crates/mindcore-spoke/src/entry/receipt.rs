@@ -19,12 +19,13 @@
 //! settled batch record, or a staged candidate commit that is the head or an ancestor of it (§2.2,
 //! "A repair writes only on durable publication evidence" and "The publication witness is staged,
 //! then proved by reachability"). Intent membership alone is never that proof. Row 5 accepts a
-//! superseded publication through the witness recorded at step 4b (`staged_commits`); there is no
-//! secondary history search, so an intent with no recorded candidate answers `unknown` (nothing
-//! published through this gate) and a candidate that is not reachable proves nothing.
+//! superseded publication through the witness recorded at step 4b, and — when no witness row was
+//! recorded — through the attribution walk, which is positive evidence only: a match proves the
+//! publication, a miss proves nothing and never supports `unknown`. A candidate that is not
+//! reachable from the head proves nothing either.
 //!
-//! The order is §2.2's: the persisted receipt column, then `batch`, `settled`, the attempt marker,
-//! the append-only witness, `settled` again, and the intent row last. The two monotone facts — the
+//! The order is §2.2's: the persisted receipt column, then `batch`, the attempt marker, the
+//! append-only witness, `settled` last among the store reads, and the intent row after it. The two monotone facts — the
 //! settled record and the witness — settle the answer, the marker is read before the witness so a
 //! revocation cannot hide a candidate, and the closing row read compares `attempt_seq` so a retry
 //! that installed itself during the call answers `in_flight`. A live attempt is not evidence of

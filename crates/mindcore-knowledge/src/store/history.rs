@@ -171,8 +171,6 @@ pub fn range_at(
     )))
 }
 
-/// Count of ancestry queries, so a test can prove an in-flight poll runs none without measuring
-/// wall time. Scoped per repository path; diagnostic only (`#[doc(hidden)]` on the store accessor).
 /// The newest commit below `document`'s head carrying this request's and principal's attribution.
 ///
 /// The head itself is the caller's first read, so the walk starts at its first parent. It stops at

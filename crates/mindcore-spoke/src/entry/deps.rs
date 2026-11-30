@@ -12,13 +12,14 @@
 //! The set never enters `StageRequest` (§4.4): enforcement is orchestrator-side, and the triples
 //! reach the commit through the `Write-Dependencies` trailer instead.
 //!
-//! **Wiring is deferred, deliberately.** Nothing in this crate calls the three entry points yet:
-//! the write gate that parses `entry.extensions.mindcore.dependencies`, calls
-//! [`check_dependencies`] after the last stage and hands [`observe_dependency_moves`] to I2 is the
-//! next plan of this iteration (`knowledge-write-admission`, tasks 2–3), which owns the per-tenant
-//! selection and the wire split the gate needs. This module is the enforcement those tasks call;
-//! until they land, a write through today's daemon declares nothing and is checked against nothing.
-//! The absence is visible here rather than silent, and the plan that closes it is named.
+//! **The caller is a later plan.** [`observe_dependency_moves`] is called from the receipt's
+//! settlement path in this crate; what no caller does yet is the write gate itself — parsing
+//! `entry.extensions.mindcore.dependencies`, calling [`declare`] when the intent is built and
+//! [`check_dependencies`] after the last stage — because that gate is
+//! `knowledge-write-admission` tasks 2–3, which owns the per-tenant selection and the wire split the
+//! gate needs. Until it lands, a write through today's daemon declares nothing and is checked
+//! against nothing. The gap is visible here rather than silent, and the plan that closes it is
+//! named.
 
 use mindcore_knowledge::store::GitDocumentStore;
 #[cfg(test)]
