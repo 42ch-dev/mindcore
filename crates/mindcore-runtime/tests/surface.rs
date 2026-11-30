@@ -150,6 +150,7 @@ fn faces(manifest: HostCapabilityManifest) -> ServeFaces {
         history: false,
         adoption: None,
         principals: principals(),
+        principal_tenants: Arc::new(std::collections::BTreeMap::new()),
         providers: MindProviders::default(),
         tools: Vec::new(),
     }
@@ -226,6 +227,7 @@ async fn manifest_follows_the_composed_faces() {
     assert!(
         surface
             .ports_for_session("1733020800000000000-1")
+            .await
             .as_baseline()
             .is_none(),
         "no baseline provider is composed"
@@ -233,6 +235,7 @@ async fn manifest_follows_the_composed_faces() {
     assert!(
         surface
             .ports_for_session("1733020800000000000-1")
+            .await
             .as_knowledge()
             .is_none(),
         "no peer-only knowledge face is composed"
@@ -240,6 +243,7 @@ async fn manifest_follows_the_composed_faces() {
     assert!(
         surface
             .ports_for_session("1733020800000000000-1")
+            .await
             .as_scoped_knowledge()
             .is_none(),
         "no scoped knowledge face is composed: the responder answers its ops as a missing port"
@@ -247,6 +251,7 @@ async fn manifest_follows_the_composed_faces() {
     assert!(
         surface
             .ports_for_session("1733020800000000000-1")
+            .await
             .as_history()
             .is_none(),
         "no history face is composed"
@@ -254,6 +259,7 @@ async fn manifest_follows_the_composed_faces() {
     assert!(
         surface
             .ports_for_session("1733020800000000000-1")
+            .await
             .as_adoption()
             .is_none(),
         "no adoption face is composed"
@@ -261,6 +267,7 @@ async fn manifest_follows_the_composed_faces() {
     assert!(
         surface
             .ports_for_session("1733020800000000000-1")
+            .await
             .as_memory()
             .is_none(),
         "no memory service was attached"
@@ -355,16 +362,19 @@ async fn attached_memory_service_is_advertised_and_served() {
     assert!(
         surface
             .ports_for_session("1733020800000000000-1")
+            .await
             .as_memory()
             .is_some(),
         "the host's memory service is served"
     );
     assert!(surface
         .ports_for_session("1733020800000000000-1")
+        .await
         .as_knowledge()
         .is_none());
     assert!(surface
         .ports_for_session("1733020800000000000-1")
+        .await
         .as_baseline()
         .is_none());
 }
@@ -473,7 +483,7 @@ async fn tool_registrations_drive_advertisement_and_installation() {
         manifest: surface.manifest.clone(),
         allowlist: Vec::new(),
         peer_keys: HashMap::new(),
-        ports: Some(surface.ports_for_session("1733020800000000000-1")),
+        ports: Some(surface.ports_for_session("1733020800000000000-1").await),
         invoke_timeout_ms: Some(10_000),
     })
     .await;
@@ -516,6 +526,7 @@ async fn the_knowledge_face_is_advertised_exactly_when_it_is_composed() {
     assert!(
         composed
             .ports_for_session("1733020800000000000-1")
+            .await
             .as_scoped_knowledge()
             .is_some(),
         "the composed face answers the scoped probe"
@@ -523,6 +534,7 @@ async fn the_knowledge_face_is_advertised_exactly_when_it_is_composed() {
     assert!(
         composed
             .ports_for_session("1733020800000000000-1")
+            .await
             .as_knowledge()
             .is_none(),
         "the request-scoped face is the one composed, never the peer-only fallback beside it"
@@ -546,6 +558,7 @@ async fn the_knowledge_face_is_advertised_exactly_when_it_is_composed() {
     assert!(
         absent
             .ports_for_session("1733020800000000000-1")
+            .await
             .as_scoped_knowledge()
             .is_none(),
         "the absent face answers no scoped probe"
@@ -576,6 +589,7 @@ async fn the_history_face_is_advertised_exactly_when_it_is_composed() {
     assert!(
         composed
             .ports_for_session("1733020800000000000-1")
+            .await
             .as_history()
             .is_some(),
         "the composed face answers the history probe"
@@ -603,6 +617,7 @@ async fn the_history_face_is_advertised_exactly_when_it_is_composed() {
     assert!(
         absent
             .ports_for_session("1733020800000000000-1")
+            .await
             .as_history()
             .is_none(),
         "the absent face answers no history probe"
@@ -719,6 +734,7 @@ async fn the_adoption_face_is_advertised_exactly_when_a_source_is_configured() {
     assert!(
         composed
             .ports_for_session("1733020800000000000-1")
+            .await
             .as_adoption()
             .is_some(),
         "the configured face answers the adoption probe"
@@ -745,6 +761,7 @@ async fn the_adoption_face_is_advertised_exactly_when_a_source_is_configured() {
     assert!(
         absent
             .ports_for_session("1733020800000000000-1")
+            .await
             .as_adoption()
             .is_none(),
         "the absent face answers no adoption probe"

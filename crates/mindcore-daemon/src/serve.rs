@@ -756,7 +756,7 @@ async fn serve_connection(stream: UnixStream, id: usize, host: Arc<Host>) {
         manifest: host.surface.manifest.clone(),
         allowlist: host.allowlist.clone(),
         peer_keys: host.peer_keys.clone(),
-        ports: Some(host.surface.ports_for_session(&session)),
+        ports: Some(host.surface.ports_for_session(&session).await),
         invoke_timeout_ms: host.invoke_timeout_ms,
     };
     let responder = connect_responder(options).await;
@@ -1036,7 +1036,7 @@ fn faces(config: &DaemonConfig) -> ServeFaces {
         "extensions": {},
     }))
     .expect("the daemon's manifest metadata matches the schema");
-    let peers = config
+    let peers: BTreeMap<String, PeerRow> = config
         .peers
         .iter()
         .map(|(peer_id, peer)| {
@@ -1049,6 +1049,10 @@ fn faces(config: &DaemonConfig) -> ServeFaces {
             )
         })
         .collect();
+    let principal_tenants: BTreeMap<String, String> = peers
+        .values()
+        .map(|row| (row.principal.clone(), row.tenant.clone()))
+        .collect();
     ServeFaces {
         manifest,
         memory: None,
@@ -1059,6 +1063,7 @@ fn faces(config: &DaemonConfig) -> ServeFaces {
             source: KnowledgeScope::new(&adoption.source.collection),
         }),
         principals: principals(peers),
+        principal_tenants: Arc::new(principal_tenants),
         providers: Default::default(),
         tools: Vec::new(),
     }
@@ -1235,6 +1240,7 @@ mod tests {
         assert!(
             composed
                 .ports_for_session("1733020800000000000-1")
+                .await
                 .as_history()
                 .is_some(),
             "the face is served"
@@ -1265,6 +1271,7 @@ mod tests {
         assert!(
             composed
                 .ports_for_session("1733020800000000000-1")
+                .await
                 .as_adoption()
                 .is_some(),
             "the face is served"

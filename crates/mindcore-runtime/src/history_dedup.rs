@@ -85,13 +85,23 @@
 //! the same exposure a crash between the commit and the record has always carried.
 
 use std::io::Write;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use sqlx::SqlitePool;
 
+use mindcore_sqlite::TenantDb;
 use spoke_connect::remote::{HistoryDedupLookup, HistoryDedupRecord, HistoryDedupStore};
 use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
+
+/// A principal's authority, resolved from the host's peer table.
+///
+/// The dedup store is Connect's `HistoryDedupStore`, which receives the retry key and nothing else,
+/// so it cannot read a session's admission. The key embeds the principal, and the peer table is the
+/// one place that principal's tenant is written — so the same selection every admission makes is
+/// reachable from here, and no dedup row is written on a host-wide database.
+pub(crate) type TenantOfPrincipal = Arc<dyn Fn(&str) -> SpokeResult<Arc<TenantDb>> + Send + Sync>;
 
 /// The most rows one principal may hold in one namespace. A claim counts, because a claim is what
 /// keeps a replay out of the port; a principal at the bound refuses unseen keys instead of inserting
@@ -202,7 +212,9 @@ fn outcome_not_settled(diagnostic: impl std::fmt::Display) -> ! {
 /// connection, so the claim, the port call and the record never hold two at once: each takes and
 /// releases its own.
 pub(crate) struct SqliteHistoryDedupStore {
-    pool: SqlitePool,
+    /// The authority the key's principal names: the registry read and every dedup row land on the
+    /// admitted tenant's database, never on a host-wide one.
+    tenant_of_principal: TenantOfPrincipal,
     /// Test-only: fail the outcome read that follows the claim insert. SQLite cannot express a
     /// fault that breaks a `SELECT` on a writable table — every construct that poisons the read
     /// also poisons the insert or the guarded delete — so the seam is explicit here rather than a
@@ -212,12 +224,30 @@ pub(crate) struct SqliteHistoryDedupStore {
 }
 
 impl SqliteHistoryDedupStore {
-    /// No namespace: the admitted Mind names it, and the registry resolves it on every call.
-    pub(crate) fn new(pool: SqlitePool) -> Self {
+    /// No namespace: the admitted Mind names it, and the registry resolves it on every call. The
+    /// pool is selected per key from the principal the key carries.
+    pub(crate) fn new(tenant_of_principal: TenantOfPrincipal) -> Self {
         Self {
-            pool,
+            tenant_of_principal,
             #[cfg(test)]
             fault_after_claim: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    /// The authority the key's principal names, or `None` when the principal names no tenant or its
+    /// authority cannot open.
+    ///
+    /// Every statement of this store passes through here first: the registry read, the claim, the
+    /// outcome read, the release and the settle all run on the returned pool, so no dedup row of any
+    /// tenant is reachable without naming its tenant.
+    fn authority(&self, key: &str) -> Option<Arc<TenantDb>> {
+        let principal = principal_of(key);
+        if principal == HISTORY_DEDUP_UNKNOWN_PRINCIPAL {
+            return None;
+        }
+        match (self.tenant_of_principal)(&principal) {
+            SpokeResult::Ok(db) => Some(db),
+            SpokeResult::Reject(_) => None,
         }
     }
 
@@ -272,7 +302,10 @@ impl SqliteHistoryDedupStore {
     /// is already being told the outcome is uncertain, and the row's removal is what a later retry
     /// depends on rather than what this answer asserts.
     async fn release_claim(&self, key: &str) {
-        let released = match self.namespace_for_release(key).await {
+        let Some(db) = self.authority(key) else {
+            return;
+        };
+        let released = match self.namespace_for_release(&db.pool, key).await {
             Some(namespace) => sqlx::query(
                 "DELETE FROM history_dedup \
                  WHERE namespace = ? AND key = ? \
@@ -280,7 +313,7 @@ impl SqliteHistoryDedupStore {
             )
             .bind(&namespace)
             .bind(key)
-            .execute(&self.pool)
+            .execute(&db.pool)
             .await
             .map(|result| result.rows_affected()),
             None => sqlx::query(
@@ -288,7 +321,7 @@ impl SqliteHistoryDedupStore {
                    AND payload_digest IS NULL AND outcome_json IS NULL",
             )
             .bind(key)
-            .execute(&self.pool)
+            .execute(&db.pool)
             .await
             .map(|result| result.rows_affected()),
         };
@@ -334,9 +367,9 @@ impl SqliteHistoryDedupStore {
     /// The namespace a release needs, resolved without the fault branch: a key naming no Mind has
     /// no row to release, and a registry fault here leaves the claim for the retry's own `lookup`
     /// to answer.
-    async fn namespace_for_release(&self, key: &str) -> Option<String> {
+    async fn namespace_for_release(&self, pool: &SqlitePool, key: &str) -> Option<String> {
         let scope_id = scope_of(key)?;
-        match mindcore_sqlite::minds::registered_collection(&self.pool, &scope_id).await {
+        match mindcore_sqlite::minds::registered_collection(pool, &scope_id).await {
             SpokeResult::Ok(collection) => collection,
             SpokeResult::Reject(_) => None,
         }
@@ -346,12 +379,15 @@ impl SqliteHistoryDedupStore {
 #[async_trait]
 impl HistoryDedupStore for SqliteHistoryDedupStore {
     async fn lookup(&self, key: &str) -> HistoryDedupLookup {
-        let namespace = match namespace_of(&self.pool, key).await {
+        let Some(db) = self.authority(key) else {
+            return HistoryDedupLookup::Evicted;
+        };
+        let namespace = match namespace_of(&db.pool, key).await {
             Ok(Some(namespace)) => namespace,
             Ok(None) => return HistoryDedupLookup::Evicted,
             Err(reject) => return fault("namespace", reject.message),
         };
-        let mut conn = match self.pool.acquire().await {
+        let mut conn = match db.pool.acquire().await {
             Ok(conn) => conn,
             Err(error) => return fault("claim", error),
         };
@@ -403,7 +439,10 @@ impl HistoryDedupStore for SqliteHistoryDedupStore {
     }
 
     async fn record(&self, key: &str, record: HistoryDedupRecord) {
-        let namespace = match namespace_of(&self.pool, key).await {
+        let Some(db) = self.authority(key) else {
+            return;
+        };
+        let namespace = match namespace_of(&db.pool, key).await {
             Ok(Some(namespace)) => namespace,
             Ok(None) => return,
             Err(reject) => {
@@ -438,7 +477,7 @@ impl HistoryDedupStore for SqliteHistoryDedupStore {
         .bind(&outcome_json)
         .bind(&namespace)
         .bind(key)
-        .execute(&self.pool)
+        .execute(&db.pool)
         .await;
         if let Err(error) = written {
             self.release_claim(key).await;
@@ -569,7 +608,16 @@ mod tests {
             .await
             .expect("open the store");
         register(&store, MIND, COLLECTION).await;
-        let dedup = SqliteHistoryDedupStore::new(store.pool());
+        // Single-tenant fixtures: every principal resolves to this store's database.
+        let pool = store.pool();
+        let dedup = SqliteHistoryDedupStore::new(Arc::new(move |_principal: &str| {
+            SpokeResult::Ok(Arc::new(TenantDb {
+                tenant: "acme".to_string(),
+                pool: pool.clone(),
+                directory: std::path::PathBuf::new(),
+                repo_path: std::path::PathBuf::new(),
+            }))
+        }));
         (store, dedup)
     }
 
@@ -1295,13 +1343,15 @@ mod tests {
         );
     }
 
-    /// A non-string third member is not a principal either, so it lands in the same bucket.
+    /// A non-string third member is not a principal either, so it names no tenant: no authority is
+    /// selected, and the prune is never executed.
     #[tokio::test]
     async fn a_non_string_principal_member_uses_the_unknown_bucket() {
         let dir = TempDir::new().expect("temporary directory");
         let (store, dedup) = open(&dir).await;
         let key = json!(["history.revisions.prune", { "scope_id": MIND }, 7, "k"]).to_string();
-        assert_eq!(dedup.lookup(&key).await, HistoryDedupLookup::Unseen);
+        assert_eq!(principal_of(&key), HISTORY_DEDUP_UNKNOWN_PRINCIPAL);
+        assert_eq!(dedup.lookup(&key).await, HistoryDedupLookup::Evicted);
         dedup
             .record(
                 &key,
@@ -1310,7 +1360,8 @@ mod tests {
             .await;
         assert_eq!(
             principal_row_count(&store, COLLECTION, HISTORY_DEDUP_UNKNOWN_PRINCIPAL).await,
-            1
+            0,
+            "a key that names no principal reaches no tenant's table"
         );
     }
 

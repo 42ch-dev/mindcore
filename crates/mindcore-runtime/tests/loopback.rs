@@ -689,6 +689,15 @@ fn faces(
         history: false,
         adoption: None,
         principals: principal_admission(),
+        principal_tenants: Arc::new(
+            [
+                (PRINCIPAL.to_string(), TENANT.to_string()),
+                (PEER_TWO_PRINCIPAL.to_string(), TENANT.to_string()),
+                (PEER_THREE_PRINCIPAL.to_string(), TENANT.to_string()),
+            ]
+            .into_iter()
+            .collect(),
+        ),
         providers,
         tools: Vec::new(),
     }
@@ -1008,7 +1017,7 @@ async fn connect_as(
             dialer.clone(),
             SigningKey::from_bytes(seed).verifying_key().to_bytes(),
         )]),
-        ports: Some(surface.ports_for_session("1733020800000000000-1")),
+        ports: Some(surface.ports_for_session("1733020800000000000-1").await),
         invoke_timeout_ms: Some(10_000),
     })
     .await;
@@ -3103,18 +3112,22 @@ async fn an_un_routed_face_answers_a_missing_port() {
     }
     assert!(surface
         .ports_for_session("1733020800000000000-1")
+        .await
         .as_knowledge()
         .is_none());
     assert!(surface
         .ports_for_session("1733020800000000000-1")
+        .await
         .as_scoped_knowledge()
         .is_none());
     assert!(surface
         .ports_for_session("1733020800000000000-1")
+        .await
         .as_history()
         .is_none());
     assert!(surface
         .ports_for_session("1733020800000000000-1")
+        .await
         .as_adoption()
         .is_none());
 
@@ -5041,7 +5054,7 @@ mod raw_wire {
                     .verifying_key()
                     .to_bytes(),
             )]),
-            ports: Some(surface.ports_for_session("1733020800000000000-1")),
+            ports: Some(surface.ports_for_session("1733020800000000000-1").await),
             invoke_timeout_ms: Some(10_000),
         })
         .await;
@@ -5137,6 +5150,7 @@ async fn the_responder_gate_order_puts_the_marker_and_shape_ahead_of_the_face() 
     assert!(
         surface
             .ports_for_session("1733020800000000000-1")
+            .await
             .as_scoped_knowledge()
             .is_some(),
         "the face is composed for this ordering test"

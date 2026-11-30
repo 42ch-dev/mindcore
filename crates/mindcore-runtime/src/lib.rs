@@ -29,6 +29,7 @@ pub mod mind;
 pub mod minds;
 pub mod tools;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -194,6 +195,7 @@ impl MindcoreServe {
             routed: Arc::new(RoutedKnowledgeStore::new(Arc::clone(&self.tenants))),
             tenants: Arc::clone(&self.tenants),
             principals: Arc::clone(&principals),
+            principal_tenants: Arc::clone(&faces.principal_tenants),
             history: faces.history,
             adoption: faces.adoption,
         });
@@ -278,14 +280,14 @@ fn scoped_knowledge(
     let routed_store: Arc<dyn ScopedKnowledgePort + Send + Sync> = routed.clone();
     let store: Arc<dyn ScopedKnowledgePort + Send + Sync> =
         Arc::new(MindKnowledgePort::new(Arc::clone(tenants), routed_store));
-    let tenants = Arc::clone(tenants);
+    let tenant_cache = Arc::clone(tenants);
     let session = session.to_string();
     let admission: ScopedKnowledgeAdmission = Arc::new(move |peer_id, selector| {
         let (principal, scope_id) = match admitted_peer(&principals, peer_id, selector) {
             SpokeResult::Ok(admitted) => admitted,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let tenant = match selected_tenant(&tenants, &principal) {
+        let tenant = match selected_tenant(&tenant_cache, &principal) {
             SpokeResult::Ok(tenant) => tenant,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
@@ -316,22 +318,22 @@ fn scoped_knowledge(
 /// history compares a request scope with the admitted one byte for byte, so the returned scope
 /// carries the Mind and nothing else — a caller binding here would refuse every scoped request. The
 /// port reads the tenant from the `Principal`, which the host attached it to.
-fn served_history(
+async fn served_history(
     tenants: &Arc<TenantAuthorities>,
     principals: MemoryAdmission,
+    principal_tenants: Arc<BTreeMap<String, String>>,
     routed: &Arc<RoutedKnowledgeStore>,
-    dedup: SqlitePool,
 ) -> Arc<dyn RemoteHistoryService> {
     let routed_port: Arc<dyn spoke_operations::HistoryPort + Send + Sync> = routed.clone();
     let port: Arc<dyn spoke_operations::HistoryPort + Send + Sync> =
         Arc::new(MindHistoryPort::new(Arc::clone(tenants), routed_port));
-    let tenants = Arc::clone(tenants);
+    let tenant_cache = Arc::clone(tenants);
     let admission: ScopedHistoryAdmission = Arc::new(move |peer_id, selector| {
         let (principal, scope_id) = match admitted_peer(&principals, peer_id, selector) {
             SpokeResult::Ok(admitted) => admitted,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let tenant = match selected_tenant(&tenants, &principal) {
+        let tenant = match selected_tenant(&tenant_cache, &principal) {
             SpokeResult::Ok(tenant) => tenant,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
@@ -343,10 +345,58 @@ fn served_history(
         SpokeResult::Ok((principal, base_scope(scope_id)))
     });
     let peer_only: HistoryAdmission = Arc::new(no_peer_only_admission);
+    // The dedup selection is synchronous by contract: Connect calls the dedup store from inside the
+    // serving task, where a nested `block_on` cannot run. Each configured tenant's authority is
+    // therefore opened here, once per connection, and the closure answers the open handle.
+    let mut open: BTreeMap<String, Arc<mindcore_sqlite::TenantDb>> = BTreeMap::new();
+    for tenant in principal_tenants.values() {
+        if open.contains_key(tenant) {
+            continue;
+        }
+        match tenants.for_tenant(tenant).await {
+            SpokeResult::Ok(db) => {
+                open.insert(tenant.clone(), db);
+            }
+            SpokeResult::Reject(reject) => {
+                let reason = reject.clone();
+                let tenant_of_principal: history_dedup::TenantOfPrincipal =
+                    Arc::new(move |_principal: &str| SpokeResult::Reject(reason.clone()));
+                return Arc::new(
+                    HistoryPortService::new(port, peer_only)
+                        .with_scoped_admission(admission)
+                        .with_dedup_store(Arc::new(history_dedup::SqliteHistoryDedupStore::new(
+                            tenant_of_principal,
+                        ))),
+                );
+            }
+        }
+    }
+    let open = Arc::new(open);
+    let principals_by_tenant = Arc::clone(&principal_tenants);
+    let tenant_of_principal: history_dedup::TenantOfPrincipal =
+        Arc::new(
+            move |principal: &str| match principals_by_tenant.get(principal) {
+                Some(tenant) => match open.get(tenant) {
+                    Some(db) => SpokeResult::Ok(Arc::clone(db)),
+                    None => SpokeResult::Reject(SpokeReject {
+                        code: SpokeRejectCode::InternalError,
+                        message: format!("the authority for tenant {tenant} is not open"),
+                        details: None,
+                    }),
+                },
+                None => SpokeResult::Reject(SpokeReject {
+                    code: SpokeRejectCode::NotAuthorized,
+                    message: "the principal names no tenant".to_string(),
+                    details: None,
+                }),
+            },
+        );
     Arc::new(
         HistoryPortService::new(port, peer_only)
             .with_scoped_admission(admission)
-            .with_dedup_store(Arc::new(history_dedup::SqliteHistoryDedupStore::new(dedup))),
+            .with_dedup_store(Arc::new(history_dedup::SqliteHistoryDedupStore::new(
+                tenant_of_principal,
+            ))),
     )
 }
 
@@ -372,13 +422,13 @@ fn served_adoption(
     let port: Arc<dyn AdoptionPort + Send + Sync> = Arc::new(
         crate::adoption::AdoptionService::new(Arc::clone(tenants), route),
     );
-    let tenants = Arc::clone(tenants);
+    let tenant_cache = Arc::clone(tenants);
     let admission: ScopedAdoptionAdmission = Arc::new(move |peer_id, selector| {
         let (principal, scope_id) = match admitted_peer(&principals, peer_id, selector) {
             SpokeResult::Ok(admitted) => admitted,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let tenant = match selected_tenant(&tenants, &principal) {
+        let tenant = match selected_tenant(&tenant_cache, &principal) {
             SpokeResult::Ok(tenant) => tenant,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
@@ -648,6 +698,13 @@ pub struct ServeFaces {
     /// Maps the authenticated peer to the `Principal` the workflows admit. The same host mapping
     /// the memory face uses; never read from the wire.
     pub principals: MemoryAdmission,
+    /// The tenant each authenticated principal's authority belongs to, keyed by principal id.
+    ///
+    /// The knowledge faces read the tenant from the `Principal` the host builds. The history
+    /// prune's dedup store receives only Connect's retry key, which names the principal and no
+    /// session, so it selects from this table. Both are derived from one peer table, so they cannot
+    /// name different tenants for one principal.
+    pub principal_tenants: Arc<BTreeMap<String, String>>,
     /// Providers and the domain lens injected into each workflow call.
     pub providers: MindProviders,
     /// Additional host tools: every descriptor is advertised and its handler installed, except
@@ -715,6 +772,7 @@ struct KnowledgeFaces {
     routed: Arc<RoutedKnowledgeStore>,
     tenants: Arc<TenantAuthorities>,
     principals: MemoryAdmission,
+    principal_tenants: Arc<BTreeMap<String, String>>,
     /// Whether the history face is composed beside the knowledge face.
     history: bool,
     adoption: Option<AdoptionRoute>,
@@ -728,7 +786,10 @@ impl MindcoreSurface {
     /// per accepted connection and calls this once per connection, so two live connections of one
     /// peer carry distinct attribution. Composing is one `Arc` clone for the memory face and one
     /// closure per composed knowledge face, so no per-request work is added.
-    pub fn ports_for_session(&self, session: &str) -> Arc<dyn RemoteServePorts + Send + Sync> {
+    pub async fn ports_for_session(
+        &self,
+        session: &str,
+    ) -> Arc<dyn RemoteServePorts + Send + Sync> {
         let Some(faces) = &self.knowledge else {
             return Arc::clone(&self.memory_ports);
         };
@@ -738,14 +799,18 @@ impl MindcoreSurface {
             &faces.routed,
             session,
         );
-        let history = faces.history.then(|| {
-            served_history(
-                &faces.tenants,
-                Arc::clone(&faces.principals),
-                &faces.routed,
-                self.pool.clone(),
-            )
-        });
+        let history = match faces.history {
+            true => Some(
+                served_history(
+                    &faces.tenants,
+                    Arc::clone(&faces.principals),
+                    Arc::clone(&faces.principal_tenants),
+                    &faces.routed,
+                )
+                .await,
+            ),
+            false => None,
+        };
         let adoption = faces
             .adoption
             .clone()
