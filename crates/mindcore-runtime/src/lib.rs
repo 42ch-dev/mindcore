@@ -344,58 +344,21 @@ async fn served_history(
         }
         SpokeResult::Ok((principal, base_scope(scope_id)))
     });
+
     let peer_only: HistoryAdmission = Arc::new(no_peer_only_admission);
-    // The dedup selection is synchronous by contract: Connect calls the dedup store from inside the
-    // serving task, where a nested `block_on` cannot run. Each configured tenant's authority is
-    // therefore opened here, once per connection, and the closure answers the open handle.
-    let mut open: BTreeMap<String, Arc<mindcore_sqlite::TenantDb>> = BTreeMap::new();
-    for tenant in principal_tenants.values() {
-        if open.contains_key(tenant) {
-            continue;
-        }
-        match tenants.for_tenant(tenant).await {
-            SpokeResult::Ok(db) => {
-                open.insert(tenant.clone(), db);
-            }
-            SpokeResult::Reject(reject) => {
-                let reason = reject.clone();
-                let tenant_of_principal: history_dedup::TenantOfPrincipal =
-                    Arc::new(move |_principal: &str| SpokeResult::Reject(reason.clone()));
-                return Arc::new(
-                    HistoryPortService::new(port, peer_only)
-                        .with_scoped_admission(admission)
-                        .with_dedup_store(Arc::new(history_dedup::SqliteHistoryDedupStore::new(
-                            tenant_of_principal,
-                        ))),
-                );
-            }
-        }
-    }
-    let open = Arc::new(open);
-    let principals_by_tenant = Arc::clone(&principal_tenants);
-    let tenant_of_principal: history_dedup::TenantOfPrincipal =
-        Arc::new(
-            move |principal: &str| match principals_by_tenant.get(principal) {
-                Some(tenant) => match open.get(tenant) {
-                    Some(db) => SpokeResult::Ok(Arc::clone(db)),
-                    None => SpokeResult::Reject(SpokeReject {
-                        code: SpokeRejectCode::InternalError,
-                        message: format!("the authority for tenant {tenant} is not open"),
-                        details: None,
-                    }),
-                },
-                None => SpokeResult::Reject(SpokeReject {
-                    code: SpokeRejectCode::NotAuthorized,
-                    message: "the principal names no tenant".to_string(),
-                    details: None,
-                }),
-            },
-        );
+    // The dedup selection: the same principal→tenant table admission reads, with each tenant's
+    // authority opened lazily on the connection's first prune for it. No tenant is opened for a
+    // connection that never prunes, and one tenant's open failure answers only for its own
+    // principals.
+    let tenants_index = Arc::new(history_dedup::TenantIndex::new(
+        (*principal_tenants).clone(),
+        Arc::clone(tenants),
+    ));
     Arc::new(
         HistoryPortService::new(port, peer_only)
             .with_scoped_admission(admission)
             .with_dedup_store(Arc::new(history_dedup::SqliteHistoryDedupStore::new(
-                tenant_of_principal,
+                tenants_index,
             ))),
     )
 }

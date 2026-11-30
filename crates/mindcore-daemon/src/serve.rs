@@ -1035,10 +1035,22 @@ fn faces(config: &DaemonConfig) -> ServeFaces {
             )
         })
         .collect();
+    // Config load refuses a principal bound to two tenants, so this collection is one entry per
+    // principal and nothing is displaced. The debug assertion states the premise the knowledge
+    // faces rely on: a collapsed map here would silently select one tenant for the other's requests.
     let principal_tenants: BTreeMap<String, String> = peers
         .values()
         .map(|row| (row.principal.clone(), row.tenant.clone()))
         .collect();
+    debug_assert_eq!(
+        principal_tenants.len(),
+        peers
+            .values()
+            .map(|row| row.principal.as_str())
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        "every principal is bound to exactly one tenant"
+    );
     ServeFaces {
         manifest,
         memory: None,

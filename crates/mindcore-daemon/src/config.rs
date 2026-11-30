@@ -135,12 +135,44 @@ impl DaemonConfig {
             return Err(named("host_id", "must not be empty".into()));
         }
         read_seed(&self.identity.seed_file)?;
+        // One principal belongs to exactly one tenant. The peer row is the only place a principal's
+        // tenant is written, and the knowledge faces read it from there; two rows naming one
+        // principal would silently select one tenant for the other's requests, so the ambiguity is
+        // refused here rather than resolved by row order.
+        let mut tenants_by_principal: BTreeMap<&str, &str> = BTreeMap::new();
         for (peer_id, peer) in &self.peers {
             if peer.principal.trim().is_empty() {
                 return Err(named(
                     &format!("peers.{peer_id}.principal"),
                     "must not be empty".into(),
                 ));
+            }
+            // The dedup bucket for a key that is not Connect's canonical identity is spelled
+            // outside the principal namespace; refusing the control character keeps that spelling
+            // unforgeable by configuration rather than merely unlikely.
+            if peer.principal.contains('\u{0}') {
+                return Err(named(
+                    &format!("peers.{peer_id}.principal"),
+                    "must not contain a control character".into(),
+                ));
+            }
+            if peer.tenant.trim().is_empty() {
+                return Err(named(
+                    &format!("peers.{peer_id}.tenant"),
+                    "must not be empty".into(),
+                ));
+            }
+            if let Some(held) = tenants_by_principal.insert(&peer.principal, &peer.tenant) {
+                if held != peer.tenant {
+                    return Err(named(
+                        &format!("peers.{peer_id}.principal"),
+                        format!(
+                            "{:?} is already bound to tenant {held:?}; one principal belongs to \
+                             exactly one tenant",
+                            peer.principal
+                        ),
+                    ));
+                }
             }
             if !mindcore_sqlite::is_tenant_token(&peer.tenant) {
                 return Err(named(
@@ -311,6 +343,41 @@ tenant = "acme"
         let adoption = config.adoption.expect("adoption");
         assert_eq!(adoption.scope_id, "scope-1");
         assert_eq!(adoption.source.collection, "collected");
+    }
+
+    /// One principal belongs to exactly one tenant: a second peer row mapping the same principal to
+    /// another tenant is refused, naming the row and the tenant already held.
+    #[test]
+    fn a_principal_bound_to_two_tenants_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let text = format!(
+            "{}\n\n[peers.peer-b]\npublic_key = \"{}\"\nprincipal = \"principal-a\"\ntenant = \"globex\"\n",
+            minimal(dir.path()),
+            "0303030303030303030303030303030303030303030303030303030303030303",
+        );
+        let error = load(&write(dir.path(), &text)).expect_err("one principal, two tenants");
+        let message = error.to_string();
+        assert!(
+            message.contains("peers.peer-b.principal"),
+            "the message names the row: {message}"
+        );
+        assert!(
+            message.contains("exactly one tenant"),
+            "the message names the rule: {message}"
+        );
+    }
+
+    /// The same principal under the same tenant is not a second binding: it is one identity with two
+    /// keys, which the mapping collapses harmlessly.
+    #[test]
+    fn a_principal_repeated_under_one_tenant_is_accepted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let text = format!(
+            "{}\n\n[peers.peer-b]\npublic_key = \"{}\"\nprincipal = \"principal-a\"\ntenant = \"acme\"\n",
+            minimal(dir.path()),
+            "0303030303030303030303030303030303030303030303030303030303030303",
+        );
+        load(&write(dir.path(), &text)).expect("one principal under one tenant");
     }
 
     #[test]
