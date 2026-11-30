@@ -14,11 +14,16 @@ use tempfile::TempDir;
 
 use mindcore_base::boundary::CallerId;
 use mindcore_base::ids::MindId;
-use mindcore_knowledge::store::GitDocumentStore;
-use mindcore_spi::knowledge::{DocumentRef, DocumentStore};
-use mindcore_spoke::entry::split::{SplitKnowledgePort, DOCUMENT_LABEL_INVALID, DOCUMENT_TYPE};
-use mindcore_spoke::entry::TenantRepos;
-use mindcore_sqlite::entry::{read_claim, read_intent, ClaimState, IntentState, LEGACY_OCCUPIED};
+use mindcore_knowledge::store::{Attribution, GitDocumentStore};
+use mindcore_spi::knowledge::{AttemptCredential, DocumentRef, DocumentStore, StageRequest};
+use mindcore_spoke::entry::split::{
+    request_digest, SplitKnowledgePort, DOCUMENT_LABEL_INVALID, DOCUMENT_TYPE,
+};
+use mindcore_spoke::entry::{intent, TenantRepos};
+use mindcore_sqlite::entry::{
+    read_claim, read_intent, AdmittedTarget, ClaimState, IntentState, NewIntent, TargetOperation,
+    LEGACY_OCCUPIED,
+};
 use mindcore_sqlite::minds::{knowledge_collection_of, CreateMind};
 use mindcore_sqlite::{
     bind_caller, write_entry, MindStore, RoutedKnowledgeStore, TenantAuthorities,
@@ -33,6 +38,8 @@ const WRITER: &str = "p_writer";
 const TENANT: &str = "acme";
 const SESSION: &str = "1733020800000000000-1";
 const NOW: &str = "2026-11-30T09:00:00.000Z";
+const LEASE: &str = "2030-01-01T00:00:00.000000000Z";
+const PATH: &str = "docs/spec.policy";
 
 /// A valid canonical document whose `canonical_path` ends in `spec.policy`.
 const BYTES: &str = "---\ncanonical_path: docs/spec.policy\nsummary: Retention policy\n---\n\n\
@@ -42,8 +49,16 @@ struct Fixture {
     _dir: TempDir,
     split: SplitKnowledgePort,
     pool: SqlitePool,
-    store: Arc<GitDocumentStore>,
     repo_path: std::path::PathBuf,
+    checks: TenantRepos,
+}
+
+impl Fixture {
+    /// A read-side store view, opened on demand: `head` is only consulted after a write that was
+    /// expected to open the repository, so a refusal fixture can pin that nothing was created.
+    async fn store(&self) -> Arc<GitDocumentStore> {
+        expect_ok(self.checks.for_tenant(TENANT).await, "the check store")
+    }
 }
 
 impl Fixture {
@@ -55,8 +70,6 @@ impl Fixture {
             "the authority root",
         ));
         let db = expect_ok(authorities.for_tenant(TENANT).await, "the tenant");
-        let repos = TenantRepos::new(Arc::clone(&authorities));
-        let store = expect_ok(repos.for_tenant(TENANT).await, "the tenant's store");
         let mind_store = MindStore::open(&db.directory.join("authority.sqlite3"))
             .await
             .expect("open the tenant's authority");
@@ -88,12 +101,13 @@ impl Fixture {
         }
         let legacy: Arc<dyn ScopedKnowledgePort + Send + Sync> =
             Arc::new(RoutedKnowledgeStore::new(Arc::clone(&authorities)));
+        let checks = TenantRepos::new(Arc::clone(&authorities));
         Self {
             _dir: dir,
-            split: SplitKnowledgePort::new(authorities, legacy),
+            split: SplitKnowledgePort::new(Arc::clone(&authorities), legacy),
             pool: mind_store.pool().clone(),
-            store,
             repo_path: db.repo_path.clone(),
+            checks,
         }
     }
 
@@ -125,11 +139,19 @@ impl Fixture {
     }
 
     async fn head(&self, entry_id: &str) -> Option<mindcore_spi::knowledge::DocumentHead> {
+        self.head_in(&self.collection(), entry_id).await
+    }
+
+    async fn head_in(
+        &self,
+        collection: &str,
+        entry_id: &str,
+    ) -> Option<mindcore_spi::knowledge::DocumentHead> {
         let document = DocumentRef {
-            collection: self.collection(),
+            collection: collection.to_string(),
             entry_id: entry_id.to_string(),
         };
-        self.store.head(&document).await.expect("the head")
+        self.store().await.head(&document).await.expect("the head")
     }
 
     /// The number of dynamic rows under `entry_id` — a refusal must leave this at zero.
@@ -177,6 +199,24 @@ impl Fixture {
             "the claim",
         )
         .map(|claim| claim.state)
+    }
+
+    /// Register a second Mind in the same tenant, so the same request id can aim at two subjects.
+    async fn seed_mind(&self, mind_id: &str) {
+        let mut tx = self.pool.begin().await.expect("begin");
+        expect_ok(
+            mindcore_sqlite::minds::create(
+                &mut tx,
+                &CreateMind {
+                    mind_id: Some(MindId::new(mind_id)),
+                    display_name: None,
+                    owner: CallerId::new(OWNER),
+                },
+            )
+            .await,
+            "seed the second Mind",
+        );
+        tx.commit().await.expect("commit the second Mind");
     }
 
     /// Seed one dynamic row through the legacy writer, so activation can occupy its id.
@@ -718,6 +758,314 @@ async fn a_document_write_without_a_request_id_is_refused() {
     assert_eq!(refused.code, SpokeRejectCode::InvalidInput);
     assert_eq!(reason(&refused), Some("REQUEST_ID_REQUIRED"));
     assert!(fixture.head("spec.policy").await.is_none(), "no head");
+}
+
+// ── P2-1: a present empty `document` string is not the tombstone ────────────
+
+#[tokio::test]
+async fn an_empty_document_member_is_refused_not_treated_as_a_delete() {
+    let fixture = Fixture::open(true).await;
+    expect_ok(
+        fixture
+            .document_write("spec.policy", intent_bag("req-14a", Some(BYTES)), None)
+            .await,
+        "the create",
+    );
+    let refused = expect_refused(
+        fixture
+            .document_write("spec.policy", intent_bag("req-14b", Some("")), Some(1))
+            .await,
+        "a delete submitted as an empty document string",
+    );
+    assert_eq!(refused.code, SpokeRejectCode::InvalidInput);
+    assert!(
+        refused.details.is_none(),
+        "the refusal names no reason this iteration defines: {refused:?}"
+    );
+    assert_eq!(
+        fixture.head("spec.policy").await.map(|head| head.version),
+        Some(1),
+        "the document was not tombstoned"
+    );
+    assert_eq!(
+        fixture.claim_state("spec.policy").await,
+        Some(ClaimState::Published)
+    );
+}
+
+// ── P2-2: the activation refusal precedes the repository open ───────────────
+
+#[tokio::test]
+async fn a_cold_refusal_creates_no_repository() {
+    let fixture = Fixture::open(false).await;
+    let refused = expect_refused(
+        fixture
+            .document_write("spec.policy", intent_bag("req-15", Some(BYTES)), None)
+            .await,
+        "a pre-activation document write",
+    );
+    assert_eq!(reason(&refused), Some("ACTIVATION_REQUIRED"));
+    assert!(
+        !fixture.repo_path.exists(),
+        "no repository was created for the refused write"
+    );
+}
+
+// ── §3.3 row 4, live: a replayed put whose reservation still holds ─────────
+
+/// Seed the intent and its reservation the way the gate's own I1 leaves them, then install a live
+/// attempt (I1′), so the replayed put under test arrives while this request's claim is `reserved`.
+async fn admit_live_reservation(
+    fixture: &Fixture,
+    request_id: &str,
+    entry: &KnowledgeEntry,
+) -> (AttemptCredential, i64) {
+    let digest = expect_ok(
+        request_digest(
+            MIND,
+            &fixture.collection(),
+            entry.entry_id.as_str(),
+            entry,
+            None,
+        ),
+        "the replay digest",
+    );
+    let targets = [AdmittedTarget {
+        collection: &fixture.collection(),
+        entry_id: entry.entry_id.as_str(),
+        operation: TargetOperation::Create,
+    }];
+    let admitted = expect_ok(
+        intent::admit(
+            &fixture.pool,
+            &NewIntent {
+                principal_id: WRITER,
+                request_id,
+                session_id: SESSION,
+                request_digest: &digest,
+                tool: "knowledge-port",
+                compiler: mindcore_knowledge::compiler::VERSION,
+                targets: &targets,
+                dependencies: &[],
+                lease_expires_at: LEASE,
+            },
+        )
+        .await,
+        "the seeded reservation",
+    );
+    assert!(
+        matches!(admitted, intent::Admission::Fresh),
+        "the seeded intent is fresh"
+    );
+    let attempt = fixture
+        .store()
+        .await
+        .begin_attempt()
+        .await
+        .expect("the attempt");
+    let row = expect_ok(
+        read_intent(&fixture.pool, WRITER, request_id).await,
+        "the seeded intent row",
+    )
+    .expect("the seeded intent row exists");
+    let advanced = expect_ok(
+        intent::retry(&fixture.pool, &row, &attempt.0, LEASE, &targets).await,
+        "the seeded attempt",
+    );
+    let sequence = advanced.expect("the attempt was installed");
+    (attempt, sequence)
+}
+
+#[tokio::test]
+async fn a_replay_of_a_live_reservation_answers_in_flight_without_staging() {
+    let fixture = Fixture::open(true).await;
+    let entry = entry(
+        "spec.policy",
+        DOCUMENT_TYPE,
+        intent_bag("req-16", Some(BYTES)),
+        true,
+    );
+    let (attempt, _sequence) = admit_live_reservation(&fixture, "req-16", &entry).await;
+    let attempts = fixture.refs("attempts");
+    let staged = fixture.refs("staging");
+
+    let answered = expect_ok(
+        fixture
+            .document_write("spec.policy", intent_bag("req-16", Some(BYTES)), None)
+            .await,
+        "the replayed put",
+    );
+    assert_eq!(
+        receipt_state(&answered),
+        Some("in_flight"),
+        "the receipt decides: a live attempt holds the reservation (§3.3 row 4)"
+    );
+    assert!(
+        fixture.head("spec.policy").await.is_none(),
+        "nothing published"
+    );
+    assert_eq!(fixture.refs("staging"), staged, "the replay staged nothing");
+    assert_eq!(
+        fixture.refs("attempts"),
+        attempts,
+        "the replay minted no attempt"
+    );
+    let _ = attempt;
+}
+
+// ── §3.3 row 4, crash window: publish landed, I2 never ran ─────────────────
+
+#[tokio::test]
+async fn a_crash_window_replay_answers_committed_and_repairs_the_claim() {
+    let fixture = Fixture::open(true).await;
+    let entry = entry(
+        "spec.policy",
+        DOCUMENT_TYPE,
+        intent_bag("req-17", Some(BYTES)),
+        true,
+    );
+    let (attempt, sequence) = admit_live_reservation(&fixture, "req-17", &entry).await;
+    let attempts = fixture.refs("attempts");
+    let staged = fixture.refs("staging");
+    // The crash window: the candidate stages and the head moves, and I2 never runs, so the claim
+    // is still this request's `reserved` when the replay arrives.
+    let document = DocumentRef {
+        collection: fixture.collection(),
+        entry_id: "spec.policy".to_string(),
+    };
+    let digest = expect_ok(
+        request_digest(MIND, &fixture.collection(), "spec.policy", &entry, None),
+        "the replay digest",
+    );
+    let staged_candidate = fixture
+        .store()
+        .await
+        .stage_attributed(
+            StageRequest {
+                document: &document,
+                path: PATH,
+                bytes: BYTES.as_bytes(),
+                expected_base: None,
+                attempt: &attempt,
+            },
+            &Attribution {
+                principal: WRITER.to_string(),
+                session: SESSION.to_string(),
+                request_id: "req-17".to_string(),
+                digest,
+                tool: "knowledge-port".to_string(),
+                compiler: mindcore_knowledge::compiler::VERSION.to_string(),
+                dependencies: Vec::new(),
+            },
+        )
+        .await
+        .expect("the staged candidate");
+    fixture
+        .store()
+        .await
+        .publish(&attempt, &staged_candidate)
+        .await
+        .expect("the head move without I2");
+    // Step 4b's witness, written before it can be needed; the replay's decider proves the commit
+    // through it (write-entry-orchestration.md §2.2, row 5).
+    expect_ok(
+        mindcore_sqlite::entry::record_staged_commits(
+            &fixture.pool,
+            WRITER,
+            "req-17",
+            sequence,
+            &[mindcore_sqlite::entry::StagedCommit {
+                collection: fixture.collection(),
+                entry_id: "spec.policy".to_string(),
+                base: None,
+                commit: staged_candidate.commit.0.clone(),
+            }],
+        )
+        .await,
+        "the publication witness",
+    );
+    assert_eq!(
+        fixture.claim_state("spec.policy").await,
+        Some(ClaimState::Reserved),
+        "I2 is still pending"
+    );
+
+    let answered = expect_ok(
+        fixture
+            .document_write("spec.policy", intent_bag("req-17", Some(BYTES)), None)
+            .await,
+        "the replayed put",
+    );
+    assert_eq!(
+        receipt_state(&answered),
+        Some("committed"),
+        "the receipt repairs from the staged candidate the head proves"
+    );
+    assert_eq!(
+        fixture.claim_state("spec.policy").await,
+        Some(ClaimState::Published),
+        "the replay repaired the claim (I2)"
+    );
+    assert_eq!(
+        fixture.refs("attempts"),
+        attempts,
+        "the replay minted no attempt"
+    );
+    assert_eq!(fixture.refs("staging"), staged, "the replay staged nothing");
+}
+
+// ── F2: the digest binds the Mind, so one id cannot alias two Minds ────────
+
+#[tokio::test]
+async fn a_request_id_reused_across_minds_is_a_conflict_not_a_receipt() {
+    let fixture = Fixture::open(true).await;
+    fixture.seed_mind("spc_second").await;
+    let created = expect_ok(
+        fixture
+            .document_write("spec.policy", intent_bag("req-18", Some(BYTES)), None)
+            .await,
+        "the create in the first Mind",
+    );
+    assert_eq!(receipt_state(&created), Some("committed"));
+
+    // The same principal, request id, entry id and bytes, submitted to a second Mind of the same
+    // tenant: only the scope differs, and the scope is what the digest must bind (F2).
+    let mut scope: Scope = serde_json::from_value(json!({ "scope_id": "spc_second" }))
+        .expect("scope JSON matches the schema");
+    bind_caller(&mut scope, WRITER, TENANT, SESSION);
+    let second = entry(
+        "spec.policy",
+        DOCUMENT_TYPE,
+        intent_bag("req-18", Some(BYTES)),
+        true,
+    );
+    let refused = expect_refused(
+        fixture
+            .split
+            .put_scoped_knowledge_entry(&scope, second, None)
+            .await,
+        "the same request id aimed at another Mind",
+    );
+    assert_eq!(refused.code, SpokeRejectCode::IdempotencyConflict);
+    assert_eq!(reason(&refused), Some("REQUEST_DIGEST_MISMATCH"));
+    let second_collection =
+        mindcore_sqlite::minds::knowledge_collection_of(&MindId::new("spc_second"));
+    assert!(
+        fixture
+            .head_in(&second_collection, "spec.policy")
+            .await
+            .is_none(),
+        "the second Mind holds no document"
+    );
+    let second_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM knowledge_entries WHERE collection = ? AND entry_id = ?",
+    )
+    .bind(&second_collection)
+    .bind("spec.policy")
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("count the second Mind's rows");
+    assert_eq!(second_rows, 0, "no row was written there");
 }
 
 // ── the rule is total: every put is gate, legacy, or a named refusal ───────

@@ -1875,7 +1875,7 @@ pub async fn write_entry(
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         if activated {
-            let claim = crate::entry::read_claim_row(&mut **tx, collection, &entry.entry_id).await;
+            let claim = crate::entry::read_claim_row(tx, collection, &entry.entry_id).await;
             match claim {
                 SpokeResult::Ok(Some(claim))
                     if claim.state == crate::entry::ClaimState::LegacyOccupied => {}
