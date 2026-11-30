@@ -1,0 +1,1980 @@
+//! The write gate: `tenant-authority.md` §2.1's seven steps over one tenant's authority.
+//!
+//! This module is the only caller of `DocumentStore::publish` and `DocumentStore::publish_batch`
+//! (AC11): every head move in this process happens here, after the fence, the validation and the
+//! dependency check have each had their chance to refuse.
+//!
+//! Steps, each with the durable effect §2.1 assigns it:
+//!
+//! 1. admit and resolve — the request id, the attribution grammar, the activation marker, the
+//!    dependency declaration, and each target's claim: a `legacy_occupied` claim and another
+//!    request's `reserved` claim both refuse here.
+//!
+//! 1b. I1 — the intent row and one `reserved` claim per target, by [`intent::admit`].
+//!
+//! 2. fence — every target's head, then the create/update/delete rules.
+//!
+//! 3. validate — the compiler, then the validator, over each candidate against its base.
+//!
+//! 4a. `begin_attempt`; 4b. `stage_attributed` per target, then the witness rows.
+//!
+//! 5. the declared dependencies, read once after the last stage.
+//!
+//! 6. one `publish` or one `publish_batch`, chosen from the target count.
+//!
+//! 6b. `settle_pending` for a related set.
+//!
+//! 7. I2 — the claims, the receipt and the dependency findings, by [`settle_intent`].
+//!
+//! Every refusal after I1 leaves through the ADR's release (R1/R2/R3), which is
+//! [`sweep::release`] — the same code the sweeper runs, so the two cannot drift. Nothing else in
+//! this module deletes a reservation.
+//!
+//! **Admission is already done.** §2.3's first row (no tenant, no grant, an unknown Mind) refuses
+//! in the served face's own guard, before a gate call exists: this function receives an admitted
+//! principal, its selected tenant's pool and that tenant's store.
+//!
+//! The answers are the receipt's: a fresh write that published answers `Committed` or `Incomplete`,
+//! a replayed request answers the receipt its durable records name, and a decided-but-unsettled
+//! batch answers `InFlight` with its claims still reserved (§2.3 step 6b).
+
+use serde_json::{Map, Value};
+use sqlx::SqlitePool;
+
+use mindcore_knowledge::compiler;
+use mindcore_knowledge::lineage::{IdHistory, NamedDocument, ParentCompilation, WriteCandidate};
+use mindcore_knowledge::store::GitDocumentStore;
+use mindcore_knowledge::store::{operation_id, Attribution, Dependency as TrailerDependency};
+use mindcore_knowledge::validator;
+use mindcore_spi::knowledge::{
+    AttemptCredential, Compilation, DocumentRef, DocumentStore, DocumentVersion, KnowledgeError,
+    PublishOutcome, StageRequest, UnpublishedReason, Violation,
+};
+use mindcore_sqlite::entry::{
+    read_claim, read_intent, record_staged_commits, settle_intent, AdmittedTarget, ClaimState,
+    ClaimTarget, Dependency, DependencyMove, FindingRow, IntentState, IntentTarget, NewIntent,
+    ReceiptState, Settlement, StagedCommit, TargetOperation, WriteIntent, CLAIM_RESERVED,
+    LEGACY_OCCUPIED, REQUEST_ID_REQUIRED,
+};
+use spoke_operations::{spoke_reject, SpokeReject, SpokeRejectCode, SpokeResult};
+
+use super::receipt::{Outcome, Receipt};
+use super::{activation, deps, intent, receipt, sweep};
+
+macro_rules! ok {
+    ($result:expr) => {
+        match $result {
+            SpokeResult::Ok(value) => value,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        }
+    };
+}
+
+/// `details.reason` of a stage refused because its attempt was released.
+pub const ATTEMPT_REVOKED: &str = "ATTEMPT_REVOKED";
+
+/// `details.reason` of a stage refused because its credential no longer resolves.
+pub const STAGING_EXPIRED: &str = "STAGING_EXPIRED";
+
+/// `details.reason` of a create or an update that named a tombstone.
+pub const DOCUMENT_DELETED: &str = "DOCUMENT_DELETED";
+
+/// `details.reason` of a write whose host-attested tuple is outside §3.2's grammar.
+pub const ATTRIBUTION_UNENCODABLE: &str = "ATTRIBUTION_UNENCODABLE";
+
+/// One document a write names, with the version the writer read and the bytes it submits.
+pub struct Target {
+    pub collection: String,
+    pub entry_id: String,
+    /// The version the writer read, or `None` for a create.
+    pub base: Option<u64>,
+    /// The submitted bytes. Empty is a tombstone, which is a delete.
+    pub bytes: Vec<u8>,
+}
+
+/// One write, as the gate admits it.
+pub struct GateRequest<'a> {
+    pub principal_id: &'a str,
+    pub session_id: &'a str,
+    pub request_id: &'a str,
+    /// The digest of the operation request object the caller submitted (§1.3).
+    pub request_digest: &'a str,
+    /// The calling surface's own name; not caller-supplied.
+    pub tool: &'a str,
+    pub targets: Vec<Target>,
+    /// `entry.extensions.mindcore.dependencies` as it arrived, or `None` for none.
+    pub dependencies: Option<&'a Value>,
+    pub lease_expires_at: &'a str,
+}
+
+/// One target resolved through the fence and the validator.
+struct Resolved {
+    document: DocumentRef,
+    base: Option<u64>,
+    /// The head commit the attempt stages against: the publication witness's `base`.
+    head: Option<String>,
+    /// The declared canonical path, which the validator proved ends in the entry id.
+    path: String,
+    /// The position in the request's target list this resolution answers.
+    index: usize,
+}
+
+/// Run the seven steps for one write and answer its receipt.
+pub async fn write(
+    pool: &SqlitePool,
+    store: &GitDocumentStore,
+    request: &GateRequest<'_>,
+) -> SpokeResult<Receipt> {
+    // Step 1: the members this gate owns, in the order §2.3's rows name them.
+    ok!(request_id_domain(request.request_id));
+    ok!(attribution_grammar(request));
+    ok!(activation::require_activated(pool).await);
+
+    let named: Vec<IntentTarget> = request.targets.iter().map(intent_target).collect();
+    let declared = ok!(deps::declare(request.dependencies, &named));
+
+    // Step 1, the claim half: what each target's claim says, and the two states that refuse
+    // before I1 can.
+    let mut operations = Vec::with_capacity(request.targets.len());
+    for target in &request.targets {
+        let claim = ok!(read_claim(pool, &target.collection, &target.entry_id).await);
+        let operation = match claim {
+            None => TargetOperation::Create,
+            Some(claim) => match claim.state {
+                ClaimState::LegacyOccupied => {
+                    return SpokeResult::Reject(refusal(
+                        SpokeRejectCode::KnowledgeEntryAlreadyExists,
+                        "an existing entry owns this document id",
+                        Some(details(LEGACY_OCCUPIED)),
+                    ))
+                }
+                ClaimState::Reserved
+                    if claim.principal_id.as_deref() != Some(request.principal_id)
+                        || claim.request_id.as_deref() != Some(request.request_id) =>
+                {
+                    return SpokeResult::Reject(refusal(
+                        SpokeRejectCode::RevisionConflict,
+                        "another write holds this document id",
+                        Some(details(CLAIM_RESERVED)),
+                    ))
+                }
+                // A `published` claim belongs to the document: an update or a delete keeps it,
+                // and a create reaching one is refused by I1 exactly as before.
+                ClaimState::Published if target.bytes.is_empty() => TargetOperation::Delete,
+                ClaimState::Published => TargetOperation::Update,
+                // This request's own reservation: re-admitting it is idempotent.
+                ClaimState::Reserved => TargetOperation::Create,
+            },
+        };
+        operations.push(operation);
+    }
+
+    let admitted: Vec<AdmittedTarget<'_>> = request
+        .targets
+        .iter()
+        .zip(&operations)
+        .map(|(target, operation)| AdmittedTarget {
+            collection: &target.collection,
+            entry_id: &target.entry_id,
+            operation: *operation,
+        })
+        .collect();
+
+    // Step 1b: I1. A taken key is answered by the row it collided with — the same bytes are a
+    // replay, different bytes are a reused id (§1.3).
+    let admitted_fresh = match ok!(intent::admit(
+        pool,
+        &NewIntent {
+            principal_id: request.principal_id,
+            request_id: request.request_id,
+            session_id: request.session_id,
+            request_digest: request.request_digest,
+            tool: request.tool,
+            compiler: compiler::VERSION,
+            targets: &admitted,
+            dependencies: &declared,
+            lease_expires_at: request.lease_expires_at,
+        },
+    )
+    .await)
+    {
+        intent::Admission::Fresh => true,
+        intent::Admission::Replay => false,
+    };
+
+    let Some(mut observed) =
+        (ok!(read_intent(pool, request.principal_id, request.request_id).await))
+    else {
+        return internal("the admitted write intent vanished inside its own transaction");
+    };
+
+    // A replay stages nothing unless its records say nothing was published: `unknown` is the one
+    // answer that authorizes a resend (§2.4).
+    if !admitted_fresh {
+        match ok!(decide(pool, store, request).await) {
+            // §2.4: a retry makes the previous attempt unable to publish before it re-fences.
+            Receipt::Unknown => {
+                if observed.attempt.is_some() && observed.state == IntentState::Staging {
+                    ok!(sweep::release(pool, store, &observed).await);
+                }
+            }
+            answer => return SpokeResult::Ok(answer),
+        }
+    }
+
+    // Steps 2 and 3, per target: fence, then compile and validate against the base. A refusal
+    // here leaves through I3, because I1 already reserved every target and no attempt exists yet
+    // (§2.3 steps 2 and 3).
+    let mut resolved = Vec::with_capacity(request.targets.len());
+    for (index, target) in request.targets.iter().enumerate() {
+        match resolve(store, index, target).await {
+            SpokeResult::Ok(resolution) => resolved.push(resolution),
+            SpokeResult::Reject(reject) => {
+                ok!(unwind(pool, store, &observed).await);
+                return SpokeResult::Reject(reject);
+            }
+        }
+    }
+
+    // Step 4a: the attempt. Every refusal from here releases through R1/R2/R3.
+    let attempt = match store.begin_attempt().await {
+        Ok(attempt) => attempt,
+        Err(error) => {
+            ok!(unwind(pool, store, &observed).await);
+            return SpokeResult::Reject(store_refusal(error, "the attempt"));
+        }
+    };
+
+    // I1′ installs the attempt on the row. A fresh write takes the same guarded update a retry
+    // does — `staging → staging` under the sequence this call read, which only this call holds.
+    let Some(sequence) = (ok!(intent::retry(
+        pool,
+        &observed,
+        &attempt.0,
+        request.lease_expires_at,
+        &admitted
+    )
+    .await)) else {
+        // The row moved under this call: a concurrent retry, a release or a settlement owns it,
+        // so its receipt is the answer.
+        return settle_receipt(pool, store, request).await;
+    };
+    observed = advanced(observed, &attempt, sequence);
+
+    #[cfg(test)]
+    receipt::gate::park_armed(&format!("gate-stage:{}", request.request_id));
+
+    // Step 4b: the candidates, then the witness that outlives a crash before I2.
+    let attribution = attribution(request, &declared);
+    let mut candidates = Vec::with_capacity(resolved.len());
+    let mut witness = Vec::with_capacity(resolved.len());
+    for target in &resolved {
+        let staged = match store
+            .stage_attributed(
+                StageRequest {
+                    document: &target.document,
+                    path: &target.path,
+                    bytes: &request.targets[target.index].bytes,
+                    expected_base: target.base,
+                    attempt: &attempt,
+                },
+                &attribution,
+            )
+            .await
+        {
+            Ok(candidate) => candidate,
+            Err(error) => {
+                ok!(unwind(pool, store, &observed).await);
+                return SpokeResult::Reject(store_refusal(error, "the stage"));
+            }
+        };
+        witness.push(StagedCommit {
+            collection: target.document.collection.clone(),
+            entry_id: target.document.entry_id.clone(),
+            base: target.head.clone(),
+            commit: staged.commit.0.clone(),
+        });
+        candidates.push(staged);
+    }
+    if !ok!(record_staged_commits(
+        pool,
+        request.principal_id,
+        request.request_id,
+        observed.attempt_seq,
+        &witness,
+    )
+    .await)
+    {
+        ok!(unwind(pool, store, &observed).await);
+        return internal("this attempt no longer owns the witness of its own staging");
+    }
+
+    // Step 5: the declared dependencies, once, after the last stage.
+    if let SpokeResult::Reject(reject) = deps::check_dependencies(store, &observed).await {
+        ok!(unwind(pool, store, &observed).await);
+        return SpokeResult::Reject(reject);
+    }
+
+    #[cfg(test)]
+    receipt::gate::park_armed(&format!(
+        "gate-publish:{}/{}",
+        request.principal_id, request.request_id
+    ));
+
+    // Step 6: the publish-or-batch choice is the target count.
+    let operation = ok!(operation_id_of(request));
+    let outcomes = if let [candidate] = &candidates[..] {
+        match store.publish(&attempt, candidate).await {
+            Ok(version) => vec![Outcome {
+                collection: candidate.document.collection.clone(),
+                entry_id: candidate.document.entry_id.clone(),
+                published: true,
+                version: Some(version.version),
+                commit: Some(candidate.commit.0.clone()),
+                reason: None,
+            }],
+            Err(error) => {
+                ok!(unwind(pool, store, &observed).await);
+                return SpokeResult::Reject(store_refusal(error, "the publication"));
+            }
+        }
+    } else {
+        match store
+            .publish_batch_typed(&operation, &attempt, &candidates, None, false)
+            .await
+        {
+            Ok(batch) => {
+                // Step 6b. A busy target leaves the batch decided, so the decision ref read is
+                // what separates `settled` from `in_flight`.
+                let _ = store.settle_pending();
+                match store.has_batch(&operation) {
+                    Ok(false) => {}
+                    Ok(true) => return SpokeResult::Ok(Receipt::InFlight),
+                    Err(error) => return SpokeResult::Reject(store_refusal(error, "the decision")),
+                }
+                batch.outcomes.iter().map(published_outcome).collect()
+            }
+            // A decision already exists for this operation id: the request is a replay of a
+            // decided write, and an unsettled batch is completed before the receipt answers.
+            Err(KnowledgeError::AlreadyExists(_)) => {
+                return settle_receipt(pool, store, request).await
+            }
+            Err(error) => {
+                ok!(unwind(pool, store, &observed).await);
+                return SpokeResult::Reject(store_refusal(error, "the publication"));
+            }
+        }
+    };
+
+    // Step 7: I2. The moved set is observed before the transaction opens, so the tenant's single
+    // connection is never held across a Git read.
+    let moves = ok!(deps::observe_dependency_moves(store, &observed).await);
+    let state = if outcomes.iter().all(|outcome| outcome.published) {
+        ReceiptState::Committed
+    } else {
+        ReceiptState::Incomplete
+    };
+    ok!(terminal(pool, request, state, &outcomes, &moves).await);
+    SpokeResult::Ok(outcome_receipt(state, outcomes))
+}
+
+/// Steps 2 and 3 for one target: the fence, then the two compilations and the validator.
+async fn resolve(store: &GitDocumentStore, index: usize, target: &Target) -> SpokeResult<Resolved> {
+    let document = DocumentRef {
+        collection: target.collection.clone(),
+        entry_id: target.entry_id.clone(),
+    };
+    let label = format!("{}/{}", document.collection, document.entry_id);
+
+    // Step 2. One read supplies the version, the deleted flag and the commit the attempt stages
+    // against, so the fence cannot pair a version from one head with a parent from another.
+    let head = match store.head_attribution(&document) {
+        Ok(head) => head,
+        Err(error) => return SpokeResult::Reject(store_refusal(error, "the head")),
+    };
+    match (target.base, &head) {
+        // A create names no version, so an existing head — a tombstone included — occupies the id.
+        (None, Some(_)) => {
+            return SpokeResult::Reject(refusal(
+                SpokeRejectCode::KnowledgeEntryAlreadyExists,
+                format!("a document already exists at {label}"),
+                None,
+            ))
+        }
+        (None, None) => {}
+        (Some(named), None) => {
+            return SpokeResult::Reject(refusal(
+                SpokeRejectCode::RevisionConflict,
+                format!("{label} has no head, so version {named} does not exist"),
+                Some(version_details(&label, named, 0)),
+            ))
+        }
+        (Some(_), Some(head)) if head.head.deleted => {
+            return SpokeResult::Reject(refusal(
+                SpokeRejectCode::InvalidInput,
+                format!("{label} is deleted at version {}", head.head.version),
+                Some(details(DOCUMENT_DELETED)),
+            ))
+        }
+        (Some(named), Some(head)) if head.head.version != named => {
+            return SpokeResult::Reject(refusal(
+                SpokeRejectCode::RevisionConflict,
+                format!("{label} is at version {}, not {named}", head.head.version),
+                Some(version_details(&label, named, head.head.version)),
+            ))
+        }
+        (Some(_), Some(_)) => {}
+    }
+
+    // Step 3. The parent's compilation, then the candidate's.
+    let parent = match target.base {
+        None => None,
+        Some(base) => {
+            let version = DocumentVersion {
+                document: document.clone(),
+                version: base,
+            };
+            let bytes = match store.blob(&version).await {
+                Ok(bytes) => bytes,
+                Err(error) => return SpokeResult::Reject(store_refusal(error, "the parent")),
+            };
+            Some(ParentCompilation {
+                version,
+                compilation: compiler::compile(&bytes),
+            })
+        }
+    };
+    // A tombstone is never byte-compiled: it is the canonical empty compilation, and only its
+    // declared lineage would be validated against the parent.
+    let candidate = if target.bytes.is_empty() {
+        Compilation {
+            metadata: None,
+            sections: Vec::new(),
+            outline: Vec::new(),
+            digest: "0".repeat(32),
+            violations: Vec::new(),
+        }
+    } else {
+        compiler::compile(&target.bytes)
+    };
+
+    // The document-local rules refuse before the validator runs: a dirty compilation never formed
+    // a document, so there is no write to judge.
+    if !candidate.violations.is_empty() {
+        return SpokeResult::Reject(violations_refusal(&document, &candidate.violations));
+    }
+
+    let carried = ok!(carried_ids(store, &document).await);
+    // `targeted` would come from every retained lineage record naming this document; the store
+    // reads records by operation id and this iteration's request declares no manifest, so no
+    // record can name a target of this write.
+    let history = IdHistory {
+        carried,
+        targeted: Vec::new(),
+    };
+    let named = [NamedDocument {
+        document: &document,
+        parent: parent.as_ref(),
+        candidate: &candidate,
+    }];
+    let validation = validator::validate_write(&WriteCandidate {
+        document: &document,
+        expected_path: None,
+        compilation: &candidate,
+        parent: parent.as_ref(),
+        manifest: None,
+        named_documents: &named,
+        id_history: &history,
+    });
+    if !validation.violations.is_empty() {
+        return SpokeResult::Reject(violations_refusal(&document, &validation.violations));
+    }
+
+    SpokeResult::Ok(Resolved {
+        path: candidate
+            .metadata
+            .as_ref()
+            .map_or_else(String::new, |metadata| metadata.canonical_path.clone()),
+        document,
+        base: target.base,
+        head: head.map(|head| head.commit),
+        index,
+    })
+}
+
+/// Every section id an ancestor version of `document` carried, oldest first, deduplicated.
+///
+/// `lineage-validator.md`'s supplier row: `changes()` oldest first, `blob()` each version, compile
+/// with the same compiler. The cost is linear in the chain, which is the input the rule needs; a
+/// cache would have to be invalidated on every head advance.
+async fn carried_ids(store: &GitDocumentStore, document: &DocumentRef) -> SpokeResult<Vec<String>> {
+    let changes = match store.changes(document).await {
+        Ok(changes) => changes,
+        // A create has no history at all.
+        Err(KnowledgeError::NotFound(_)) => return SpokeResult::Ok(Vec::new()),
+        Err(error) => return SpokeResult::Reject(store_refusal(error, "the history")),
+    };
+    let mut carried = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for change in changes {
+        let version = DocumentVersion {
+            document: document.clone(),
+            version: change.version,
+        };
+        let bytes = match store.blob(&version).await {
+            Ok(bytes) => bytes,
+            Err(error) => return SpokeResult::Reject(store_refusal(error, "the history")),
+        };
+        for section in compiler::compile(&bytes).sections {
+            if seen.insert(section.id.clone()) {
+                carried.push(section.id);
+            }
+        }
+    }
+    SpokeResult::Ok(carried)
+}
+
+/// The host-attested tuple the commit carries (§3.1).
+fn attribution(request: &GateRequest<'_>, declared: &[Dependency]) -> Attribution {
+    Attribution {
+        principal: request.principal_id.to_string(),
+        session: request.session_id.to_string(),
+        request_id: request.request_id.to_string(),
+        digest: request.request_digest.to_string(),
+        tool: request.tool.to_string(),
+        compiler: compiler::VERSION.to_string(),
+        dependencies: declared
+            .iter()
+            .map(|dependency| TrailerDependency {
+                collection: dependency.collection.clone(),
+                entry_id: dependency.entry_id.clone(),
+                version: dependency.version,
+            })
+            .collect(),
+    }
+}
+
+/// The row as it stands after I1′ installed this attempt.
+fn advanced(mut row: WriteIntent, attempt: &AttemptCredential, sequence: i64) -> WriteIntent {
+    row.attempt = Some(attempt.0.clone());
+    row.attempt_seq = sequence;
+    row.state = IntentState::Staging;
+    row
+}
+
+/// Transaction I2 for this write's outcomes (§2.1 step 7).
+async fn terminal(
+    pool: &SqlitePool,
+    request: &GateRequest<'_>,
+    state: ReceiptState,
+    outcomes: &[Outcome],
+    moves: &[DependencyMove],
+) -> SpokeResult<()> {
+    let published = claim_targets(outcomes, true);
+    let unpublished = claim_targets(outcomes, false);
+    let findings: Vec<FindingRow<'_>> = outcomes
+        .iter()
+        .filter(|outcome| outcome.published)
+        .filter_map(|outcome| {
+            Some(FindingRow {
+                principal_id: request.principal_id,
+                request_id: request.request_id,
+                document_collection: &outcome.collection,
+                document_entry_id: &outcome.entry_id,
+                document_version: outcome.version?,
+                document_commit: outcome.commit.as_deref()?,
+            })
+        })
+        .collect();
+    let encoded = match serde_json::to_string(outcomes) {
+        Ok(encoded) => encoded,
+        Err(_) => return internal("the write outcomes could not be encoded"),
+    };
+    ok!(settle_intent(
+        pool,
+        &Settlement {
+            principal_id: request.principal_id,
+            request_id: request.request_id,
+            receipt: state,
+            outcomes: &encoded,
+            published: &published,
+            unpublished: &unpublished,
+            findings: &findings,
+            moves,
+        },
+    )
+    .await);
+    SpokeResult::Ok(())
+}
+
+/// The release every refusal after I1 leaves through (R1/R2/R3, §2.3).
+///
+/// A release that itself refuses replaces the caller's refusal: the row is then in a state only a
+/// person can explain, and the sweeper's log names it.
+async fn unwind(
+    pool: &SqlitePool,
+    store: &GitDocumentStore,
+    observed: &WriteIntent,
+) -> SpokeResult<()> {
+    match sweep::release(pool, store, observed).await {
+        SpokeResult::Ok(_) => SpokeResult::Ok(()),
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
+}
+
+/// The receipt, with a decided-but-unsettled batch completed first (§2.4).
+///
+/// The decider never mutates: the settlement is the store's, and the receipt write it enables is
+/// I2. A caller's own replay therefore completes its batch instead of waiting for a sweeper pass.
+async fn decide(
+    pool: &SqlitePool,
+    store: &GitDocumentStore,
+    request: &GateRequest<'_>,
+) -> SpokeResult<Receipt> {
+    let answer = ok!(receipt::receipt(pool, store, request.principal_id, request.request_id).await);
+    if answer != Receipt::InFlight {
+        return SpokeResult::Ok(answer);
+    }
+    let _ = store.settle_pending();
+    let settled =
+        ok!(receipt::receipt(pool, store, request.principal_id, request.request_id).await);
+    // Still in flight: the batch is decided and a target stays busy, so a later pass completes it.
+    SpokeResult::Ok(settled)
+}
+
+/// Complete a decided batch and answer the receipt its records now name (§2.4).
+async fn settle_receipt(
+    pool: &SqlitePool,
+    store: &GitDocumentStore,
+    request: &GateRequest<'_>,
+) -> SpokeResult<Receipt> {
+    let _ = store.settle_pending();
+    receipt::receipt(pool, store, request.principal_id, request.request_id).await
+}
+
+fn outcome_receipt(state: ReceiptState, outcomes: Vec<Outcome>) -> Receipt {
+    match state {
+        ReceiptState::Committed => Receipt::Committed(outcomes),
+        ReceiptState::Incomplete => Receipt::Incomplete(outcomes),
+    }
+}
+
+/// One batch outcome in the receipt's shape (§2.3).
+fn published_outcome(outcome: &PublishOutcome) -> Outcome {
+    match outcome {
+        PublishOutcome::Published {
+            document,
+            version,
+            commit,
+        } => Outcome {
+            collection: document.collection.clone(),
+            entry_id: document.entry_id.clone(),
+            published: true,
+            version: Some(*version),
+            commit: Some(commit.0.clone()),
+            reason: None,
+        },
+        PublishOutcome::Unpublished { document, reason } => Outcome {
+            collection: document.collection.clone(),
+            entry_id: document.entry_id.clone(),
+            published: false,
+            version: None,
+            commit: None,
+            reason: Some(
+                match reason {
+                    UnpublishedReason::HeadMoved => "head_moved",
+                    UnpublishedReason::RefBusy => "ref_busy",
+                    UnpublishedReason::NotFound => "not_found",
+                }
+                .to_string(),
+            ),
+        },
+    }
+}
+
+fn claim_targets(outcomes: &[Outcome], published: bool) -> Vec<ClaimTarget<'_>> {
+    outcomes
+        .iter()
+        .filter(|outcome| outcome.published == published)
+        .map(|outcome| ClaimTarget {
+            collection: &outcome.collection,
+            entry_id: &outcome.entry_id,
+        })
+        .collect()
+}
+
+/// The request id's byte domain (§1.1), refused before any statement runs.
+fn request_id_domain(request_id: &str) -> SpokeResult<()> {
+    let bytes = request_id.len();
+    if (1..=128).contains(&bytes) {
+        return SpokeResult::Ok(());
+    }
+    SpokeResult::Reject(refusal(
+        SpokeRejectCode::InvalidInput,
+        format!("the request id is {bytes} bytes; the domain is 1 to 128"),
+        Some(details(REQUEST_ID_REQUIRED)),
+    ))
+}
+
+/// §3.2's grammar over the host-attested tuple, before anything is staged.
+///
+/// A host-derived value is in grammar by construction, so this names a caller fault rather than
+/// admitting a commit whose trailers could not round-trip.
+fn attribution_grammar(request: &GateRequest<'_>) -> SpokeResult<()> {
+    for value in [
+        request.principal_id,
+        request.session_id,
+        request.tool,
+        compiler::VERSION,
+    ] {
+        let bytes = value.as_bytes();
+        let bad = bytes.is_empty()
+            || bytes.len() > 256
+            || bytes.iter().any(|byte| matches!(byte, b'\r' | b'\n' | 0))
+            || bytes.first() == Some(&b' ')
+            || bytes.last() == Some(&b' ');
+        if bad {
+            return unencodable("an attribution scalar");
+        }
+    }
+    let digest = request.request_digest.as_bytes();
+    if digest.len() != 64
+        || !digest
+            .iter()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return unencodable("the request digest");
+    }
+    SpokeResult::Ok(())
+}
+
+fn unencodable<T>(what: &str) -> SpokeResult<T> {
+    SpokeResult::Reject(refusal(
+        SpokeRejectCode::InvalidInput,
+        format!("{what} is outside its trailer grammar"),
+        Some(details(ATTRIBUTION_UNENCODABLE)),
+    ))
+}
+
+fn intent_target(target: &Target) -> IntentTarget {
+    IntentTarget {
+        collection: target.collection.clone(),
+        entry_id: target.entry_id.clone(),
+    }
+}
+
+/// The principal-qualified operation id every batch lookup is addressed by (§2.5).
+fn operation_id_of(
+    request: &GateRequest<'_>,
+) -> SpokeResult<mindcore_knowledge::store::OperationId> {
+    match operation_id(request.principal_id, request.request_id) {
+        Ok(operation) => SpokeResult::Ok(operation),
+        Err(error) => internal(format!(
+            "the write operation id could not be formed: {error}"
+        )),
+    }
+}
+
+/// §2.3's mapping for one step's document-store refusal.
+fn store_refusal(error: KnowledgeError, step: &str) -> SpokeReject {
+    match error {
+        KnowledgeError::AttemptRevoked => refusal(
+            SpokeRejectCode::RevisionConflict,
+            format!("{step}: the attempt was released"),
+            Some(details(ATTEMPT_REVOKED)),
+        ),
+        KnowledgeError::StagingExpired => refusal(
+            SpokeRejectCode::InvalidInput,
+            format!("{step}: the staging credential no longer resolves"),
+            Some(details(STAGING_EXPIRED)),
+        ),
+        KnowledgeError::StaleBase {
+            document,
+            expected,
+            current,
+        } => refusal(
+            SpokeRejectCode::RevisionConflict,
+            format!("{step}: {document} moved from version {expected} to {current}"),
+            Some(version_details(&document, expected, current)),
+        ),
+        KnowledgeError::AlreadyExists(document) => refusal(
+            SpokeRejectCode::KnowledgeEntryAlreadyExists,
+            format!("{step}: a document already exists at {document}"),
+            None,
+        ),
+        // The code-only `INVALID_INPUT` §2.3 names for a malformed document: the store's text says
+        // which rule, and a `reason` member would claim a wire reason this case has none.
+        KnowledgeError::InvalidDocument(message) => refusal(
+            SpokeRejectCode::InvalidInput,
+            format!("{step}: {message}"),
+            None,
+        ),
+        other => SpokeReject {
+            code: SpokeRejectCode::InternalError,
+            message: format!("{step}: {other}"),
+            details: None,
+        },
+    }
+}
+
+/// Every violated rule with the byte range it is anchored at (AC1).
+fn violations_refusal(document: &DocumentRef, violations: &[Violation]) -> SpokeReject {
+    let mut map = Map::new();
+    map.insert(
+        "document".to_string(),
+        Value::String(format!("{}/{}", document.collection, document.entry_id)),
+    );
+    map.insert(
+        "violations".to_string(),
+        Value::Array(
+            violations
+                .iter()
+                .map(|violation| {
+                    let mut named = Map::new();
+                    named.insert(
+                        "rule".to_string(),
+                        Value::String(violation.rule.to_string()),
+                    );
+                    named.insert("start".to_string(), Value::from(violation.span.start));
+                    named.insert("end".to_string(), Value::from(violation.span.end));
+                    named.insert(
+                        "message".to_string(),
+                        Value::String(violation.message.clone()),
+                    );
+                    Value::Object(named)
+                })
+                .collect(),
+        ),
+    );
+    refusal(
+        SpokeRejectCode::InvalidInput,
+        format!(
+            "the write violates {} rule(s) of {}/{}",
+            violations.len(),
+            document.collection,
+            document.entry_id
+        ),
+        Some(map),
+    )
+}
+
+/// The two versions §2.3's fence refusal names.
+fn version_details(document: &str, declared: u64, current: u64) -> Map<String, Value> {
+    let mut map = Map::new();
+    map.insert("document".to_string(), Value::String(document.to_string()));
+    map.insert("declared_version".to_string(), Value::from(declared));
+    map.insert("current_version".to_string(), Value::from(current));
+    map
+}
+
+fn details(reason: &str) -> Map<String, Value> {
+    let mut map = Map::new();
+    map.insert("reason".to_string(), Value::String(reason.to_string()));
+    map
+}
+
+fn refusal(
+    code: SpokeRejectCode,
+    message: impl Into<String>,
+    details: Option<Map<String, Value>>,
+) -> SpokeReject {
+    SpokeReject {
+        code,
+        message: message.into(),
+        details,
+    }
+}
+
+fn internal<T>(message: impl Into<String>) -> SpokeResult<T> {
+    spoke_reject(SpokeRejectCode::InternalError, message, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mindcore_sqlite::entry::reserve_claim_row;
+    use mindcore_sqlite::{TenantAuthorities, TenantDb};
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use tempfile::TempDir;
+
+    const PRINCIPAL: &str = "peer.acme";
+    const SESSION: &str = "1733020800000000000-1";
+    const COLLECTION: &str = "mind_wren";
+    const LEASE: &str = "2030-01-01T00:00:00.000000000Z";
+    const PATH_A: &str = "docs/spec.a";
+
+    struct Fixture {
+        _temp: TempDir,
+        db: Arc<TenantDb>,
+        store: Arc<GitDocumentStore>,
+    }
+
+    async fn fixture() -> Fixture {
+        let temp = TempDir::new().expect("temporary root");
+        let authorities = Arc::new(expect_ok(
+            TenantAuthorities::open(temp.path().join("root")).await,
+            "the authority root",
+        ));
+        let db = expect_ok(authorities.for_tenant("acme").await, "acme");
+        let repos = crate::entry::TenantRepos::new(Arc::clone(&authorities));
+        let store = expect_ok(repos.for_tenant("acme").await, "acme's store");
+        expect_ok(activation::activate(&db.pool).await, "activation");
+        Fixture {
+            _temp: temp,
+            db,
+            store,
+        }
+    }
+
+    fn expect_ok<T>(result: SpokeResult<T>, context: &str) -> T {
+        match result {
+            SpokeResult::Ok(value) => value,
+            SpokeResult::Reject(reject) => panic!("{context}: {reject:?}"),
+        }
+    }
+
+    fn expect_reject<T>(result: SpokeResult<T>, context: &str) -> SpokeReject {
+        match result {
+            SpokeResult::Ok(_) => panic!("{context}: expected a refusal"),
+            SpokeResult::Reject(reject) => reject,
+        }
+    }
+
+    /// A distinct 64-hex digest per request, so two requests are two payloads.
+    fn digest(seed: u8) -> String {
+        format!("{seed:02x}").repeat(32)
+    }
+
+    fn target(entry_id: &str, base: Option<u64>, bytes: &[u8]) -> Target {
+        Target {
+            collection: COLLECTION.to_string(),
+            entry_id: entry_id.to_string(),
+            base,
+            bytes: bytes.to_vec(),
+        }
+    }
+
+    /// A canonical document with one section under `path`.
+    fn document(path: &str, section: &str, body: &str) -> Vec<u8> {
+        format!(
+            "---\ncanonical_path: {path}\nsummary: Test document\n---\n\n# Test Document\n\n\
+             ## Part {{#{section} kind=note}}\n\n{body}\n"
+        )
+        .into_bytes()
+    }
+
+    async fn gate(fixture: &Fixture, request: &GateRequest<'_>) -> SpokeResult<Receipt> {
+        super::write(&fixture.db.pool, &fixture.store, request).await
+    }
+
+    async fn head(
+        fixture: &Fixture,
+        entry_id: &str,
+    ) -> Option<mindcore_spi::knowledge::DocumentHead> {
+        let document = DocumentRef {
+            collection: COLLECTION.to_string(),
+            entry_id: entry_id.to_string(),
+        };
+        fixture.store.head(&document).await.expect("head")
+    }
+
+    fn attempt_refs(fixture: &Fixture) -> Vec<PathBuf> {
+        loose_refs(&fixture.db.repo_path, "refs/mindcore/attempts")
+    }
+
+    fn staging_refs(fixture: &Fixture) -> Vec<PathBuf> {
+        loose_refs(&fixture.db.repo_path, "refs/mindcore/staging")
+    }
+
+    fn loose_refs(repo_path: &Path, namespace: &str) -> Vec<PathBuf> {
+        fn walk(directory: &Path, found: &mut Vec<PathBuf>) {
+            let Ok(entries) = std::fs::read_dir(directory) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path, found);
+                } else if !path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.ends_with(".lock"))
+                {
+                    found.push(path);
+                }
+            }
+        }
+        let mut found = Vec::new();
+        walk(&repo_path.join(namespace), &mut found);
+        found.sort();
+        found
+    }
+
+    fn rule_named(reject: &SpokeReject, rule: &str) -> bool {
+        reject
+            .details
+            .as_ref()
+            .and_then(|details| details.get("violations"))
+            .and_then(Value::as_array)
+            .is_some_and(|violations| {
+                violations.iter().any(|violation| {
+                    violation.get("rule").and_then(Value::as_str) == Some(rule)
+                        && violation.get("start").is_some()
+                        && violation.get("end").is_some()
+                })
+            })
+    }
+
+    fn refusal_reason(reject: &SpokeReject) -> Option<&str> {
+        reject.details.as_ref()?.get("reason")?.as_str()
+    }
+
+    async fn head_commit(fixture: &Fixture, entry_id: &str) -> Option<String> {
+        let document = DocumentRef {
+            collection: COLLECTION.to_string(),
+            entry_id: entry_id.to_string(),
+        };
+        fixture
+            .store
+            .head_attribution(&document)
+            .expect("head")
+            .map(|head| head.commit)
+    }
+
+    /// Hold one document's head ref, the way a concurrent writer's lock does.
+    fn lock_head(fixture: &Fixture, entry_id: &str) -> PathBuf {
+        // The ref path spells each component the way the store's encoder does: `a-z`, `0-9`, `-`
+        // and `_` verbatim, every other byte as `%XX`.
+        let encoded: String = entry_id
+            .bytes()
+            .map(|byte| match byte {
+                b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' => char::from(byte).to_string(),
+                other => format!("%{other:02X}"),
+            })
+            .collect();
+        let name = format!("refs/mindcore/docs/{COLLECTION}/{encoded}/head");
+        let lock = PathBuf::from(format!(
+            "{}.lock",
+            fixture.db.repo_path.join(name).display()
+        ));
+        std::fs::create_dir_all(lock.parent().expect("parent")).expect("dirs");
+        std::fs::write(&lock, b"held elsewhere").expect("lock");
+        lock
+    }
+
+    async fn row(fixture: &Fixture, request_id: &str) -> WriteIntent {
+        match read_intent(fixture, request_id).await {
+            Some(row) => row,
+            None => panic!("{request_id} has no intent row"),
+        }
+    }
+
+    async fn read_intent(fixture: &Fixture, request_id: &str) -> Option<WriteIntent> {
+        expect_ok(
+            mindcore_sqlite::entry::read_intent(&fixture.db.pool, PRINCIPAL, request_id).await,
+            "the intent row",
+        )
+    }
+
+    // AC1: an unformatted write refuses with its rule and byte range, and moves no head.
+    #[tokio::test]
+    async fn a_format_violation_refuses_with_its_rule_and_byte_range() {
+        let fixture = fixture().await;
+        let request = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-format",
+            request_digest: &digest(1),
+            tool: "knowledge-port",
+            targets: vec![target("spec.a", None, b"no metadata block here\n")],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        let reject = expect_reject(gate(&fixture, &request).await, "the format");
+        assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
+        assert!(
+            rule_named(&reject, mindcore_knowledge::grammar::METADATA_MISSING),
+            "{reject:?}"
+        );
+        assert!(head(&fixture, "spec.a").await.is_none(), "no head moved");
+        assert!(staging_refs(&fixture).is_empty(), "nothing was staged");
+        assert_eq!(
+            row(&fixture, "req-format").await.state,
+            IntentState::Released,
+            "I3 released the reservation"
+        );
+    }
+
+    // AC1: a duplicate section id is a compile refusal, with the second id's own span.
+    #[tokio::test]
+    async fn a_duplicate_section_id_refuses_with_the_second_ids_range() {
+        let fixture = fixture().await;
+        let bytes = b"---\ncanonical_path: docs/spec.a\nsummary: Test document\n---\n\n\
+                      # Test Document\n\n## One {#part kind=note}\n\nA.\n\n\
+                      ## Two {#part kind=note}\n\nB.\n"
+            .to_vec();
+        let request = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-duplicate",
+            request_digest: &digest(2),
+            tool: "knowledge-port",
+            targets: vec![target("spec.a", None, &bytes)],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        let reject = expect_reject(gate(&fixture, &request).await, "the duplicate id");
+        assert!(
+            rule_named(&reject, mindcore_knowledge::grammar::HEADING_ID_DUPLICATE),
+            "{reject:?}"
+        );
+        let violations = reject
+            .details
+            .as_ref()
+            .and_then(|details| details.get("violations"))
+            .and_then(Value::as_array)
+            .expect("violations");
+        let duplicate = violations
+            .iter()
+            .find(|violation| {
+                violation.get("rule").and_then(Value::as_str)
+                    == Some(mindcore_knowledge::grammar::HEADING_ID_DUPLICATE)
+            })
+            .expect("the duplicate rule");
+        let start = duplicate
+            .get("start")
+            .and_then(Value::as_u64)
+            .expect("start") as usize;
+        let end = duplicate.get("end").and_then(Value::as_u64).expect("end") as usize;
+        assert_eq!(
+            &bytes[start..end],
+            b"part",
+            "the span names the token the author wrote"
+        );
+        assert!(head(&fixture, "spec.a").await.is_none());
+    }
+
+    // AC1: an illegal lineage declaration — a reused id — refuses with the id's own range.
+    #[tokio::test]
+    async fn an_illegal_lineage_write_refuses_and_moves_no_head() {
+        let fixture = fixture().await;
+        // Version 1 carries `part`.
+        let first = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-v1",
+            request_digest: &digest(3),
+            tool: "knowledge-port",
+            targets: vec![target("spec.a", None, &document(PATH_A, "part", "A."))],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        expect_ok(gate(&fixture, &first).await, "version 1");
+
+        // Version 2 drops `part` and adds a *different* id, then a third write reuses `part`:
+        // the id is absent from the parent, so it is a reuse and refuses.
+        let second = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-v2",
+            request_digest: &digest(4),
+            tool: "knowledge-port",
+            targets: vec![target("spec.a", Some(1), &document(PATH_A, "other", "B."))],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        expect_ok(gate(&fixture, &second).await, "version 2");
+        let advanced = head(&fixture, "spec.a").await.expect("head");
+        assert_eq!(advanced.version, 2);
+
+        let third = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-v3",
+            request_digest: &digest(5),
+            tool: "knowledge-port",
+            targets: vec![target("spec.a", Some(2), &document(PATH_A, "part", "C."))],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        let reject = expect_reject(gate(&fixture, &third).await, "the reused id");
+        assert!(
+            rule_named(&reject, validator::LINEAGE_ID_REUSED),
+            "{reject:?}"
+        );
+        assert_eq!(
+            head(&fixture, "spec.a").await.expect("head"),
+            advanced,
+            "the head did not move"
+        );
+        assert!(
+            staging_refs(&fixture).is_empty(),
+            "the candidates were swept"
+        );
+        assert_eq!(row(&fixture, "req-v3").await.state, IntentState::Released);
+    }
+
+    // AC1's other half: a create, an update and a delete complete end to end.
+    #[tokio::test]
+    async fn a_create_an_update_and_a_delete_complete_end_to_end() {
+        let fixture = fixture().await;
+
+        let create = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-create",
+            request_digest: &digest(6),
+            tool: "knowledge-port",
+            targets: vec![target("spec.a", None, &document(PATH_A, "part", "A."))],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        match expect_ok(gate(&fixture, &create).await, "the create") {
+            Receipt::Committed(outcomes) => {
+                assert_eq!(outcomes.len(), 1);
+                assert!(outcomes[0].published);
+                assert_eq!(outcomes[0].version, Some(1));
+                assert!(outcomes[0].commit.is_some(), "the outcome names its commit");
+            }
+            other => panic!("the create answered {other:?}"),
+        }
+        assert_eq!(head(&fixture, "spec.a").await.expect("head").version, 1);
+        assert_eq!(
+            row(&fixture, "req-create").await.state,
+            IntentState::Settled
+        );
+        assert!(
+            staging_refs(&fixture).is_empty(),
+            "the credential was consumed"
+        );
+
+        let update = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-update",
+            request_digest: &digest(7),
+            tool: "knowledge-port",
+            targets: vec![target(
+                "spec.a",
+                Some(1),
+                &document(PATH_A, "part", "A, revised."),
+            )],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        match expect_ok(gate(&fixture, &update).await, "the update") {
+            Receipt::Committed(outcomes) => assert_eq!(outcomes[0].version, Some(2)),
+            other => panic!("the update answered {other:?}"),
+        }
+        let live = head(&fixture, "spec.a").await.expect("head");
+        assert_eq!(live.version, 2);
+        assert!(!live.deleted);
+
+        let delete = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-delete",
+            request_digest: &digest(8),
+            tool: "knowledge-port",
+            targets: vec![target("spec.a", Some(2), b"")],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        match expect_ok(gate(&fixture, &delete).await, "the delete") {
+            Receipt::Committed(outcomes) => assert_eq!(outcomes[0].version, Some(3)),
+            other => panic!("the delete answered {other:?}"),
+        }
+        let dead = head(&fixture, "spec.a").await.expect("head");
+        assert!(dead.deleted, "the deletion appended a tombstone");
+        assert_eq!(
+            row(&fixture, "req-delete").await.state,
+            IntentState::Settled
+        );
+    }
+
+    // AC: a two-target batch takes exactly one decision, and one head-moving call site does both.
+    #[tokio::test]
+    async fn a_two_target_batch_takes_one_decision() {
+        let fixture = fixture().await;
+        let request = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-batch",
+            request_digest: &digest(9),
+            tool: "knowledge-port",
+            targets: vec![
+                target("spec.a", None, &document(PATH_A, "part", "A.")),
+                target("spec.b", None, &document("docs/spec.b", "part", "B.")),
+            ],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        match expect_ok(gate(&fixture, &request).await, "the batch") {
+            Receipt::Committed(outcomes) => {
+                assert_eq!(outcomes.len(), 2);
+                assert!(outcomes.iter().all(|outcome| outcome.published));
+            }
+            other => panic!("the batch answered {other:?}"),
+        }
+        assert_eq!(head(&fixture, "spec.a").await.expect("a").version, 1);
+        assert_eq!(head(&fixture, "spec.b").await.expect("b").version, 1);
+        let operation = match operation_id(PRINCIPAL, "req-batch") {
+            Ok(operation) => operation,
+            Err(error) => panic!("operation id: {error}"),
+        };
+        assert!(
+            !fixture.store.has_batch(&operation).expect("decision"),
+            "settlement removed the decision ref"
+        );
+        assert!(
+            fixture
+                .store
+                .settled_outcome(&operation)
+                .expect("settled")
+                .is_some(),
+            "one decision, one settled record"
+        );
+        assert!(staging_refs(&fixture).is_empty());
+    }
+
+    // §2.3 step 2: a create over an existing head, tombstone included.
+    #[tokio::test]
+    async fn a_create_over_an_existing_head_refuses() {
+        let fixture = fixture().await;
+        let create = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-1",
+            request_digest: &digest(10),
+            tool: "knowledge-port",
+            targets: vec![target("spec.a", None, &document(PATH_A, "part", "A."))],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        expect_ok(gate(&fixture, &create).await, "the create");
+
+        let again = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-2",
+            request_digest: &digest(11),
+            tool: "knowledge-port",
+            targets: vec![target("spec.a", None, &document(PATH_A, "part", "A."))],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        let reject = expect_reject(gate(&fixture, &again).await, "the second create");
+        assert_eq!(reject.code, SpokeRejectCode::KnowledgeEntryAlreadyExists);
+        assert_eq!(head(&fixture, "spec.a").await.expect("head").version, 1);
+        assert_eq!(row(&fixture, "req-2").await.state, IntentState::Released);
+    }
+
+    // §2.3 step 2: a head at another version names both versions.
+    #[tokio::test]
+    async fn an_update_at_the_wrong_version_names_declared_and_current() {
+        let fixture = fixture().await;
+        let create = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-1",
+            request_digest: &digest(12),
+            tool: "knowledge-port",
+            targets: vec![target("spec.a", None, &document(PATH_A, "part", "A."))],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        expect_ok(gate(&fixture, &create).await, "the create");
+
+        let stale = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-2",
+            request_digest: &digest(13),
+            tool: "knowledge-port",
+            targets: vec![target("spec.a", Some(7), &document(PATH_A, "part", "A."))],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        let reject = expect_reject(gate(&fixture, &stale).await, "the stale fence");
+        assert_eq!(reject.code, SpokeRejectCode::RevisionConflict);
+        let details = reject.details.as_ref().expect("details");
+        assert_eq!(
+            details.get("declared_version").and_then(Value::as_u64),
+            Some(7)
+        );
+        assert_eq!(
+            details.get("current_version").and_then(Value::as_u64),
+            Some(1)
+        );
+        assert_eq!(head(&fixture, "spec.a").await.expect("head").version, 1);
+    }
+
+    // §2.3 step 2: a create or an update naming a tombstone.
+    #[tokio::test]
+    async fn an_update_naming_a_tombstone_refuses_as_deleted() {
+        let fixture = fixture().await;
+        let create = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-1",
+            request_digest: &digest(14),
+            tool: "knowledge-port",
+            targets: vec![target("spec.a", None, &document(PATH_A, "part", "A."))],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        expect_ok(gate(&fixture, &create).await, "the create");
+        let delete = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-2",
+            request_digest: &digest(15),
+            tool: "knowledge-port",
+            targets: vec![target("spec.a", Some(1), b"")],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        expect_ok(gate(&fixture, &delete).await, "the delete");
+
+        let revive = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-3",
+            request_digest: &digest(16),
+            tool: "knowledge-port",
+            targets: vec![target("spec.a", Some(2), &document(PATH_A, "part", "A."))],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        let reject = expect_reject(gate(&fixture, &revive).await, "the revival");
+        assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
+        assert_eq!(refusal_reason(&reject), Some(DOCUMENT_DELETED));
+        let dead = head(&fixture, "spec.a").await.expect("head");
+        assert!(dead.deleted);
+        assert_eq!(dead.version, 2);
+    }
+
+    // §2.3 step 5: a dependency that moved during staging.
+    #[tokio::test]
+    async fn a_moved_dependency_refuses_with_the_moved_set() {
+        let fixture = fixture().await;
+        let dependency = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-dep",
+            request_digest: &digest(17),
+            tool: "knowledge-port",
+            targets: vec![target(
+                "spec.b",
+                None,
+                &document("docs/spec.b", "part", "B."),
+            )],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        expect_ok(gate(&fixture, &dependency).await, "the dependency");
+
+        let declared = serde_json::json!([
+            {"collection": COLLECTION, "entry_id": "spec.b", "version": 9}
+        ]);
+        let request = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-writer",
+            request_digest: &digest(18),
+            tool: "knowledge-port",
+            targets: vec![target("spec.a", None, &document(PATH_A, "part", "A."))],
+            dependencies: Some(&declared),
+            lease_expires_at: LEASE,
+        };
+        let reject = expect_reject(gate(&fixture, &request).await, "the moved dependency");
+        assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
+        assert_eq!(refusal_reason(&reject), Some(deps::DEPENDENCY_MOVED));
+        assert_eq!(
+            reject
+                .details
+                .as_ref()
+                .and_then(|details| details.get("moved"))
+                .and_then(Value::as_array)
+                .map(Vec::len),
+            Some(1)
+        );
+        assert!(head(&fixture, "spec.a").await.is_none());
+        assert!(
+            staging_refs(&fixture).is_empty(),
+            "discard swept the candidates"
+        );
+        assert_eq!(
+            row(&fixture, "req-writer").await.state,
+            IntentState::Released
+        );
+    }
+
+    // §2.3 step 1: a malformed caller member, before any statement.
+    #[tokio::test]
+    async fn a_digest_outside_its_grammar_refuses_before_any_statement() {
+        let fixture = fixture().await;
+        let request = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-digest",
+            request_digest: "not-a-digest",
+            tool: "knowledge-port",
+            targets: vec![target("spec.a", None, &document(PATH_A, "part", "A."))],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        let reject = expect_reject(gate(&fixture, &request).await, "the digest");
+        assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
+        assert_eq!(refusal_reason(&reject), Some(ATTRIBUTION_UNENCODABLE));
+        assert!(head(&fixture, "spec.a").await.is_none());
+        assert!(
+            read_intent(&fixture, "req-digest").await.is_none(),
+            "no intent was reserved"
+        );
+    }
+
+    // §2.3 step 1: a request id outside its domain.
+    #[tokio::test]
+    async fn an_empty_request_id_refuses() {
+        let fixture = fixture().await;
+        let request = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "",
+            request_digest: &digest(19),
+            tool: "knowledge-port",
+            targets: vec![target("spec.a", None, &document(PATH_A, "part", "A."))],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        let reject = expect_reject(gate(&fixture, &request).await, "the request id");
+        assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
+        assert_eq!(refusal_reason(&reject), Some(REQUEST_ID_REQUIRED));
+    }
+
+    // §2.3 step 1: the activation marker is absent.
+    #[tokio::test]
+    async fn a_tenant_that_has_not_activated_refuses_every_write() {
+        let fixture = fixture().await;
+        sqlx::query("DELETE FROM memory_provider_meta WHERE key = ?")
+            .bind(mindcore_sqlite::entry::ACTIVATION_KEY)
+            .execute(&fixture.db.pool)
+            .await
+            .expect("clear the marker");
+        let request = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-inactive",
+            request_digest: &digest(20),
+            tool: "knowledge-port",
+            targets: vec![target("spec.a", None, &document(PATH_A, "part", "A."))],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        let reject = expect_reject(gate(&fixture, &request).await, "activation");
+        assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
+        assert_eq!(
+            refusal_reason(&reject),
+            Some(activation::ACTIVATION_REQUIRED)
+        );
+        assert!(head(&fixture, "spec.a").await.is_none());
+    }
+
+    // §2.3 step 1: `legacy_occupied` on a document write.
+    #[tokio::test]
+    async fn a_legacy_occupied_claim_refuses_the_write() {
+        let fixture = fixture().await;
+        let mut conn = fixture.db.pool.acquire().await.expect("connection");
+        expect_ok(
+            reserve_claim_row(
+                &mut conn,
+                PRINCIPAL,
+                "another-request",
+                &ClaimTarget {
+                    collection: COLLECTION,
+                    entry_id: "spec.a",
+                },
+            )
+            .await,
+            "the reservation",
+        );
+        drop(conn);
+        sqlx::query(
+            "UPDATE knowledge_claims SET state = 'legacy_occupied', principal_id = NULL, \
+             request_id = NULL WHERE collection = ? AND entry_id = ?",
+        )
+        .bind(COLLECTION)
+        .bind("spec.a")
+        .execute(&fixture.db.pool)
+        .await
+        .expect("the legacy claim");
+
+        let request = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-legacy",
+            request_digest: &digest(21),
+            tool: "knowledge-port",
+            targets: vec![target("spec.a", None, &document(PATH_A, "part", "A."))],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        let reject = expect_reject(gate(&fixture, &request).await, "the legacy claim");
+        assert_eq!(reject.code, SpokeRejectCode::KnowledgeEntryAlreadyExists);
+        assert_eq!(refusal_reason(&reject), Some(LEGACY_OCCUPIED));
+        assert!(head(&fixture, "spec.a").await.is_none());
+    }
+
+    // §2.3 step 1b: a racing duplicate's key is taken by the winner.
+    #[tokio::test]
+    async fn a_replayed_request_id_with_different_bytes_refuses_as_a_conflict() {
+        let fixture = fixture().await;
+        let first = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-1",
+            request_digest: &digest(22),
+            tool: "knowledge-port",
+            targets: vec![target("spec.a", None, &document(PATH_A, "part", "A."))],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        expect_ok(gate(&fixture, &first).await, "the first write");
+
+        let second = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-1",
+            request_digest: &digest(23),
+            tool: "knowledge-port",
+            targets: vec![target("spec.a", None, &document(PATH_A, "part", "B."))],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        let reject = expect_reject(gate(&fixture, &second).await, "the reused id");
+        assert_eq!(reject.code, SpokeRejectCode::IdempotencyConflict);
+        assert_eq!(
+            refusal_reason(&reject),
+            Some(intent::REQUEST_DIGEST_MISMATCH)
+        );
+        assert_eq!(head(&fixture, "spec.a").await.expect("head").version, 1);
+    }
+
+    // §2.3 step 1: a request id resolved to a receipt stages nothing.
+    #[tokio::test]
+    async fn a_replayed_request_id_answers_its_receipt_without_staging() {
+        let fixture = fixture().await;
+        let first = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-1",
+            request_digest: &digest(24),
+            tool: "knowledge-port",
+            targets: vec![target("spec.a", None, &document(PATH_A, "part", "A."))],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        let answered = expect_ok(gate(&fixture, &first).await, "the first write");
+        let replay = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-1",
+            request_digest: &digest(24),
+            tool: "knowledge-port",
+            targets: vec![target("spec.a", None, &document(PATH_A, "part", "A."))],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        assert_eq!(
+            expect_ok(gate(&fixture, &replay).await, "the replay"),
+            answered,
+            "the receipt answers, not a second publication"
+        );
+        assert_eq!(head(&fixture, "spec.a").await.expect("head").version, 1);
+        assert!(staging_refs(&fixture).is_empty());
+    }
+
+    // §2.3 step 1: a well-shaped dependency declaration that repeats one document.
+    #[tokio::test]
+    async fn a_duplicate_dependency_refuses() {
+        let fixture = fixture().await;
+        let declared = serde_json::json!([
+            {"collection": COLLECTION, "entry_id": "spec.b", "version": 1},
+            {"collection": COLLECTION, "entry_id": "spec.b", "version": 2}
+        ]);
+        let request = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-duplicate-dep",
+            request_digest: &digest(26),
+            tool: "knowledge-port",
+            targets: vec![target("spec.a", None, &document(PATH_A, "part", "A."))],
+            dependencies: Some(&declared),
+            lease_expires_at: LEASE,
+        };
+        let reject = expect_reject(gate(&fixture, &request).await, "the duplicate dependency");
+        assert_eq!(refusal_reason(&reject), Some(deps::DEPENDENCY_DUPLICATE));
+        assert!(read_intent(&fixture, "req-duplicate-dep").await.is_none());
+    }
+
+    // §2.3 step 1: a malformed dependency member answers the code alone, with no reason.
+    #[tokio::test]
+    async fn a_malformed_dependency_member_refuses_without_a_reason() {
+        let fixture = fixture().await;
+        let declared = serde_json::json!([
+            {"collection": COLLECTION, "entry_id": "spec.b", "version": 0}
+        ]);
+        let request = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-bad-dep",
+            request_digest: &digest(27),
+            tool: "knowledge-port",
+            targets: vec![target("spec.a", None, &document(PATH_A, "part", "A."))],
+            dependencies: Some(&declared),
+            lease_expires_at: LEASE,
+        };
+        let reject = expect_reject(gate(&fixture, &request).await, "the malformed dependency");
+        assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
+        assert_eq!(refusal_reason(&reject), None, "a code-only refusal");
+        assert!(read_intent(&fixture, "req-bad-dep").await.is_none());
+    }
+
+    // §2.3 step 1: a claim another request reserved refuses as retryable.
+    #[tokio::test]
+    async fn a_claim_another_request_reserved_refuses_as_retryable() {
+        let fixture = fixture().await;
+        let mut conn = fixture.db.pool.acquire().await.expect("connection");
+        expect_ok(
+            reserve_claim_row(
+                &mut conn,
+                PRINCIPAL,
+                "another-request",
+                &ClaimTarget {
+                    collection: COLLECTION,
+                    entry_id: "spec.a",
+                },
+            )
+            .await,
+            "the reservation",
+        );
+        drop(conn);
+
+        let request = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-mine",
+            request_digest: &digest(28),
+            tool: "knowledge-port",
+            targets: vec![target("spec.a", None, &document(PATH_A, "part", "A."))],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        let reject = expect_reject(gate(&fixture, &request).await, "the held claim");
+        assert_eq!(reject.code, SpokeRejectCode::RevisionConflict);
+        assert_eq!(refusal_reason(&reject), Some(CLAIM_RESERVED));
+        assert!(read_intent(&fixture, "req-mine").await.is_none());
+        assert!(head(&fixture, "spec.a").await.is_none());
+    }
+
+    // §2.3 step 4b: a revoked attempt refuses the stage and releases the reservation.
+    //
+    // The gate's own attempt is revoked by a concurrent release between `begin_attempt` and the
+    // stage, which is exactly the window §2.2's 4a → 4b boundary names.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_revoked_attempt_refuses_the_stage() {
+        let fixture = fixture().await;
+        // The gate parks right after I1′ installed the attempt, so this call's own attempt is the
+        // one to revoke — and it is read from the attempt refs, because the parked call holds the
+        // tenant's only SQLite connection for the length of the park.
+        receipt::gate::arm("gate-stage:req-revoked");
+        let gate = tokio::spawn({
+            let pool = fixture.db.pool.clone();
+            let store = Arc::clone(&fixture.store);
+            let targets = vec![target("spec.a", None, &document(PATH_A, "part", "A."))];
+            let request_digest = digest(30);
+            async move {
+                let request = GateRequest {
+                    principal_id: PRINCIPAL,
+                    session_id: SESSION,
+                    request_id: "req-revoked",
+                    request_digest: &request_digest,
+                    tool: "knowledge-port",
+                    targets,
+                    dependencies: None,
+                    lease_expires_at: LEASE,
+                };
+                super::write(&pool, &store, &request).await
+            }
+        });
+        receipt::gate::wait_until_parked("gate-stage:req-revoked");
+
+        let attempt = attempt_refs(&fixture)
+            .into_iter()
+            .next()
+            .and_then(|path| path.file_name()?.to_str().map(str::to_owned))
+            .expect("the gate created its attempt marker");
+        fixture
+            .store
+            .discard(&AttemptCredential(attempt))
+            .await
+            .expect("the revocation");
+        receipt::gate::release("gate-stage:req-revoked");
+        let answer = gate.await.expect("the gate");
+
+        let reject = expect_reject(answer, "the stage");
+        assert_eq!(reject.code, SpokeRejectCode::RevisionConflict);
+        assert_eq!(refusal_reason(&reject), Some(ATTEMPT_REVOKED));
+        assert!(head(&fixture, "spec.a").await.is_none(), "no head moved");
+        assert_eq!(
+            row(&fixture, "req-revoked").await.state,
+            IntentState::Released
+        );
+    }
+
+    // §2.3 steps 4b, 6 and 7: the mapping every store refusal takes.
+    //
+    // Those three rows cannot be driven through this gate by a fixture — a consumed staging
+    // credential never reaches a second stage, and a lost compare-and-swap is the decision itself
+    // — so the mapping is checked directly, which is the whole of the gate's behavior for them.
+    #[test]
+    fn the_store_refusal_mapping_names_every_reason() {
+        let revoked = store_refusal(KnowledgeError::AttemptRevoked, "the stage");
+        assert_eq!(revoked.code, SpokeRejectCode::RevisionConflict);
+        assert_eq!(refusal_reason(&revoked), Some(ATTEMPT_REVOKED));
+
+        let expired = store_refusal(KnowledgeError::StagingExpired, "the stage");
+        assert_eq!(expired.code, SpokeRejectCode::InvalidInput);
+        assert_eq!(refusal_reason(&expired), Some(STAGING_EXPIRED));
+
+        let moved = store_refusal(
+            KnowledgeError::StaleBase {
+                document: "mind_wren/spec.a".to_string(),
+                expected: 2,
+                current: 5,
+            },
+            "the publication",
+        );
+        assert_eq!(moved.code, SpokeRejectCode::RevisionConflict);
+        let details = moved.details.as_ref().expect("details");
+        assert_eq!(
+            details.get("declared_version").and_then(Value::as_u64),
+            Some(2)
+        );
+        assert_eq!(
+            details.get("current_version").and_then(Value::as_u64),
+            Some(5)
+        );
+
+        let exists = store_refusal(
+            KnowledgeError::AlreadyExists("spec.a".to_string()),
+            "the stage",
+        );
+        assert_eq!(exists.code, SpokeRejectCode::KnowledgeEntryAlreadyExists);
+
+        let malformed = store_refusal(
+            KnowledgeError::InvalidDocument("create with empty bytes".to_string()),
+            "the stage",
+        );
+        assert_eq!(malformed.code, SpokeRejectCode::InvalidInput);
+        assert_eq!(
+            refusal_reason(&malformed),
+            None,
+            "the code-only `INVALID_INPUT` §2.3 names for a malformed document"
+        );
+
+        let fault = store_refusal(
+            KnowledgeError::ProviderFailed("a torn object".to_string()),
+            "the stage",
+        );
+        assert_eq!(fault.code, SpokeRejectCode::InternalError);
+        assert_eq!(
+            fault.details, None,
+            "a fault carries no caller-facing detail"
+        );
+    }
+
+    // §2.3 step 6b: a target that stays busy leaves the batch decided, and the answer is
+    // `in_flight` with the claims still reserved.
+    #[tokio::test]
+    async fn a_busy_batch_target_answers_in_flight_and_keeps_its_decision() {
+        let fixture = fixture().await;
+        let guard = lock_head(&fixture, "spec.b");
+        let request = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-busy",
+            request_digest: &digest(29),
+            tool: "knowledge-port",
+            targets: vec![
+                target("spec.a", None, &document(PATH_A, "part", "A.")),
+                target("spec.b", None, &document("docs/spec.b", "part", "B.")),
+            ],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        let answer = expect_ok(gate(&fixture, &request).await, "the busy batch");
+        assert_eq!(answer, Receipt::InFlight, "a decided batch has not settled");
+
+        let operation = match operation_id(PRINCIPAL, "req-busy") {
+            Ok(operation) => operation,
+            Err(error) => panic!("operation id: {error}"),
+        };
+        assert!(
+            fixture.store.has_batch(&operation).expect("decision"),
+            "the decision ref is retained, never abandoned"
+        );
+        let observed = row(&fixture, "req-busy").await;
+        assert_eq!(observed.state, IntentState::Staging);
+        assert_eq!(observed.receipt, None, "nothing terminal was written");
+
+        std::fs::remove_file(&guard).expect("release the head");
+        assert_eq!(
+            expect_ok(gate(&fixture, &request).await, "the replay"),
+            Receipt::Committed(vec![
+                Outcome {
+                    collection: COLLECTION.to_string(),
+                    entry_id: "spec.a".to_string(),
+                    published: true,
+                    version: Some(1),
+                    commit: head_commit(&fixture, "spec.a").await,
+                    reason: None,
+                },
+                Outcome {
+                    collection: COLLECTION.to_string(),
+                    entry_id: "spec.b".to_string(),
+                    published: true,
+                    version: Some(1),
+                    commit: head_commit(&fixture, "spec.b").await,
+                    reason: None,
+                },
+            ]),
+            "the replay settles the batch and answers its receipt"
+        );
+        assert_eq!(row(&fixture, "req-busy").await.state, IntentState::Settled);
+    }
+
+    // §2.3 step 1, semantic: a dependency naming one of the write's own targets.
+    #[tokio::test]
+    async fn a_self_dependency_refuses_before_any_reservation() {
+        let fixture = fixture().await;
+        let declared = serde_json::json!([
+            {"collection": COLLECTION, "entry_id": "spec.a", "version": 1}
+        ]);
+        let request = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-self",
+            request_digest: &digest(25),
+            tool: "knowledge-port",
+            targets: vec![target("spec.a", None, &document(PATH_A, "part", "A."))],
+            dependencies: Some(&declared),
+            lease_expires_at: LEASE,
+        };
+        let reject = expect_reject(gate(&fixture, &request).await, "the self dependency");
+        assert_eq!(refusal_reason(&reject), Some(deps::DEPENDENCY_SELF));
+        assert!(read_intent(&fixture, "req-self").await.is_none());
+    }
+}
