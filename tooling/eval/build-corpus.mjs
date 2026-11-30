@@ -352,6 +352,10 @@ function listMarkdown(dir) {
   return entries.filter((entry) => !entry.isDirectory() && entry.name.endsWith(".md"));
 }
 
+// Manifest paths are POSIX, and `join` output follows `sep`; every split or comparison below
+// reads a path in the manifest form, so the conversion happens once, here.
+export const toPosix = (path) => path.split(sep).join("/");
+
 /** D22: the first path component of `file` below `bucketDir` that is a symbolic link, if any. */
 function linkedComponent(bucketDir, file) {
   let at = bucketDir;
@@ -394,7 +398,7 @@ function checkBucket(bucketDir, dirs) {
   const inventory = listMarkdown(bucketDir);
   const onDisk = { real: 0, derived: 0 };
   for (const entry of inventory) {
-    const rel = join(entry.parentPath, entry.name).slice(bucketDir.length + 1);
+    const rel = toPosix(join(entry.parentPath, entry.name).slice(bucketDir.length + 1));
     if (rel.split("/")[0] === "derived") onDisk.derived += 1;
     else onDisk.real += 1;
   }
@@ -459,7 +463,7 @@ function checkBucket(bucketDir, dirs) {
     drift.push(`${refLabel(doc.document_ref)}: produced at the recorded commit but not in the manifest`);
   }
   for (const entry of inventory) {
-    const rel = join(entry.parentPath, entry.name).slice(bucketDir.length + 1);
+    const rel = toPosix(join(entry.parentPath, entry.name).slice(bucketDir.length + 1));
     const ref = { collection: rel.split("/")[0], entry_id: rel.slice(rel.indexOf("/") + 1, -3) };
     // A link the manifest lists is already named by the loop above; only an unlisted one is new.
     if (entry.isSymbolicLink()) {

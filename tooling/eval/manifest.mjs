@@ -3,7 +3,7 @@
 // home. Serialization fixes key order, array order and the trailing newline; that is what
 // makes two builds of one bucket byte-identical (AC1).
 
-import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 export const MANIFEST_FILE = "manifest.json";
@@ -208,16 +208,26 @@ export function parseManifest(text, where = MANIFEST_FILE) {
   };
 }
 
-/** Read and validate `<bucketDir>/manifest.json`. */
-export function readManifest(bucketDir) {
+/**
+ * Read and validate `<bucketDir>/manifest.json`. `noFollow` is the O_NOFOLLOW bit the open uses;
+ * a host without the constant passes 0 and the lstat/fstat pair still refuses a link.
+ */
+export function readManifest(bucketDir, noFollow = constants.O_NOFOLLOW ?? 0) {
   const file = join(bucketDir, MANIFEST_FILE);
   let fd;
   let text;
   try {
     // D22: the manifest is a bucket-owned regular file. Linking would certify whatever the link
-    // points at, so O_NOFOLLOW refuses it at open and fstat checks the descriptor that read uses.
-    fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW);
-    if (!fstatSync(fd).isFile()) throw new ManifestError(`${file}: is not a regular file`);
+    // points at, so the refusal cannot rest on O_NOFOLLOW existing: lstat names the link, and
+    // fstat confirms the descriptor being read is the same regular file lstat saw.
+    const before = lstatSync(file);
+    if (before.isSymbolicLink()) throw new ManifestError(`${file}: is a symbolic link, not a bucket file`);
+    fd = openSync(file, constants.O_RDONLY | noFollow);
+    const opened = fstatSync(fd);
+    if (!opened.isFile()) throw new ManifestError(`${file}: is not a regular file`);
+    if (opened.dev !== before.dev || opened.ino !== before.ino) {
+      throw new ManifestError(`${file}: is a symbolic link, not a bucket file`);
+    }
     text = readFileSync(fd, "utf8");
   } catch (error) {
     if (error instanceof ManifestError) throw error;

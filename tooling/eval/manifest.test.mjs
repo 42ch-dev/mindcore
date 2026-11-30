@@ -2,7 +2,7 @@
 // (spec §2 manifest shape, §3 derivation). Fixtures are inline so the tests need no source
 // checkout and no network.
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -142,6 +142,34 @@ test('readManifest names a missing manifest instead of throwing a raw fs error',
   const dir = mkdtempSync(join(tmpdir(), 'eval-manifest-'));
   try {
     assert.throws(() => readManifest(dir), /not found/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// PR-88 thread: where `O_NOFOLLOW` is absent (Windows), `O_RDONLY | undefined` is plain
+// `O_RDONLY`, so the open follows the link and fstat only ever sees the target. The refusal must
+// therefore also run through lstat, which is why passing 0 as the flag still refuses. The
+// constants object is frozen, so the unavailable case is the explicit 0 a host without it passes.
+test('readManifest refuses a linked manifest even when O_NOFOLLOW is 0', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'eval-manifest-'));
+  try {
+    const target = join(dir, 'away.json');
+    const text = serializeManifest(manifestOf([realDoc('specs', 'a')]));
+    writeFileSync(target, text);
+    symlinkSync(target, join(dir, 'manifest.json'));
+
+    assert.throws(
+      () => readManifest(dir, 0),
+      (error) =>
+        error instanceof ManifestError && /is a symbolic link, not a bucket file/.test(error.message),
+    );
+    // The same refusal with the host's own flag: the guard is the lstat, not the constant.
+    assert.throws(() => readManifest(dir), /is a symbolic link, not a bucket file/);
+    // A regular manifest in the same shape still reads.
+    unlinkSync(join(dir, 'manifest.json'));
+    writeFileSync(join(dir, 'manifest.json'), text);
+    assert.equal(readManifest(dir, 0).documents.length, 1);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
