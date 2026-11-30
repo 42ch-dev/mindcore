@@ -110,7 +110,7 @@ jobs:
       - name: Migration compatibility check
         run: node tooling/migrations/check.mjs
       - name: Test the release checkers
-        run: node --test tooling/semver/check.test.mjs tooling/migrations/check.test.mjs
+        run: node --test tooling/semver/check.test.mjs tooling/migrations/check.test.mjs tooling/eval/manifest.test.mjs tooling/eval/build-corpus.test.mjs tooling/eval/validate-questions.test.mjs tooling/eval/pilot-40.test.mjs
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
         env:
           SQLX_OFFLINE: "true"
