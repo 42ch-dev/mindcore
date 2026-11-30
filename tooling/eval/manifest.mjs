@@ -3,7 +3,7 @@
 // home. Serialization fixes key order, array order and the trailing newline; that is what
 // makes two builds of one bucket byte-identical (AC1).
 
-import { lstatSync, readFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 export const MANIFEST_FILE = "manifest.json";
@@ -211,17 +211,20 @@ export function parseManifest(text, where = MANIFEST_FILE) {
 /** Read and validate `<bucketDir>/manifest.json`. */
 export function readManifest(bucketDir) {
   const file = join(bucketDir, MANIFEST_FILE);
+  let fd;
   let text;
   try {
-    // D22: the manifest is a bucket-owned regular file. Following a link would certify whatever
-    // it points at, so a linked manifest is refused exactly like a linked document.
-    if (lstatSync(file).isSymbolicLink()) {
-      throw new ManifestError(`${file}: is a symbolic link, not a bucket file`);
-    }
-    text = readFileSync(file, "utf8");
+    // D22: the manifest is a bucket-owned regular file. Linking would certify whatever the link
+    // points at, so O_NOFOLLOW refuses it at open and fstat checks the descriptor that read uses.
+    fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW);
+    if (!fstatSync(fd).isFile()) throw new ManifestError(`${file}: is not a regular file`);
+    text = readFileSync(fd, "utf8");
   } catch (error) {
     if (error instanceof ManifestError) throw error;
+    if (error.code === "ELOOP") throw new ManifestError(`${file}: is a symbolic link, not a bucket file`);
     throw new ManifestError(`${file}: ${error.code === "ENOENT" ? "not found" : error.message}`);
+  } finally {
+    if (fd !== undefined) closeSync(fd);
   }
   return parseManifest(text, file);
 }
