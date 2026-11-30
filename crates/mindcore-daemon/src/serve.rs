@@ -3115,7 +3115,12 @@ mod tests {
     /// labelled write refuses `ACTIVATION_REQUIRED` before that point and passes the same check
     /// after it, and the sweeper task starts, ticks (releasing the seeded intent) and is joined
     /// before the pools close.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    ///
+    /// Single-threaded on purpose: the stop write, the join record and the pool close are all on one
+    /// task's poll sequence, so removing the join cannot be hidden by a worker thread that resumed
+    /// the test in the window between them. The sweeper's own pass still runs on `spawn_blocking`'s
+    /// pool, which is thread-independent.
+    #[tokio::test(flavor = "current_thread")]
     async fn a_start_activates_every_tenant_before_it_binds_and_sweeps_inside_the_pools() {
         let dir = TempDir::new().expect("temporary directory");
         let config = three_tenant_config(dir.path());
@@ -3392,14 +3397,23 @@ mod tests {
             "each arm publishes to its own slot"
         );
 
+        // A root that never armed anything takes nothing. This is the expectation an unkeyed
+        // `pop()` cannot satisfy, so the seam cannot pass by stack order.
+        let initech = dir.path().join("initech-root");
+        assert!(
+            take_pass_park(&initech).is_none(),
+            "an unregistered root takes no arm"
+        );
+
         let taken = take_pass_park(&globex).expect("globex's arm is the one its root takes");
         assert!(
             Arc::ptr_eq(&taken.watch, &second.watch),
             "the arm taken is the one armed for that root"
         );
+        let taken = take_pass_park(&acme).expect("acme's arm is still its own");
         assert!(
-            take_pass_park(&acme).is_some(),
-            "acme's arm survives globex's take"
+            Arc::ptr_eq(&taken.watch, &first.watch),
+            "the arm taken is the one armed for that root"
         );
         assert!(take_pass_park(&acme).is_none(), "an arm is taken once");
         drop(first);
