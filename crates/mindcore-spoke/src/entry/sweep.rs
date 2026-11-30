@@ -1964,10 +1964,12 @@ mod tests {
             .await;
         // The lock comes off **before** the pass resumes, so the beta lock cannot be what blocks
         // the release: what blocks it is the release's own guard, an unexplained head behind a
-        // live reservation.
-        std::fs::remove_file(&guard).expect("release the head lock");
+        // live reservation. The unlock result is captured, not asserted: waking the parked task
+        // comes first, so a failed unlock fails the test instead of hanging it on a parked pass.
+        let unlock = std::fs::remove_file(&guard);
         gate::release(&key);
         decided.expect("the late decision");
+        unlock.expect("release the head lock");
 
         let report = running.await.expect("the sweep task");
         assert_eq!(
