@@ -546,14 +546,15 @@ pub async fn read_intent(
 /// Record the candidate commit of every target, at step 4b (`write-entry-orchestration.md` §2.2,
 /// the publication witness).
 ///
-/// One `UPDATE` under a `staging` guard: a row that settled or released while the caller staged
-/// answers `false` and keeps its evidence, so a repaired row cannot be rewritten with candidates
-/// from a later attempt. A retry (I1′) advances the attempt and the gate overwrites the column with
-/// the new attempt's candidates.
+/// The write is guarded by `attempt_seq`: the witness belongs to the attempt that staged the
+/// candidates, so an older caller that resumes after a release and a retry cannot overwrite a newer
+/// attempt's list. A row that moved (retry, release, settlement) answers `false`, and the caller must
+/// treat that as "this attempt no longer owns the witness" rather than retrying the write.
 pub async fn record_staged_commits(
     pool: &SqlitePool,
     principal_id: &str,
     request_id: &str,
+    attempt_seq: i64,
     commits: &[StagedCommit],
 ) -> SpokeResult<bool> {
     let commits = match serde_json::to_string(commits) {
@@ -567,12 +568,13 @@ pub async fn record_staged_commits(
     };
     let updated = sqlx::query(
         "UPDATE write_intents SET staged_commits = ?, updated_at = ? \
-         WHERE principal_id = ? AND request_id = ? AND state = 'staging'",
+         WHERE principal_id = ? AND request_id = ? AND state = 'staging' AND attempt_seq = ?",
     )
     .bind(commits)
     .bind(now_stamp())
     .bind(principal_id)
     .bind(request_id)
+    .bind(attempt_seq)
     .execute(pool)
     .await;
     match updated {
@@ -989,10 +991,11 @@ pub struct Settlement<'a> {
 /// cannot see the Git refs. `published` names the targets that proof covers and `unpublished` the
 /// settled record's failures, whose reservations this request still holds.
 ///
-/// The claim updates and findings come first and the guarded intent update last: a crash between
-/// them leaves every claim and finding idempotently repairable and the row unsettled, which the
-/// next read repairs again. The answer is whether this call wrote the receipt; a row already
-/// `settled` keeps its state and its `updated_at`.
+/// The guarded intent update comes **first**, and the claims and findings follow only when it won:
+/// the findings are part of the same transition that writes the terminal receipt, so a loser of the
+/// exactly-once guard writes nothing at all and leaves the winner's rows untouched (QC2 finding 3).
+/// A crash after the row settles but before this transaction commits rolls the whole set back, and
+/// the next read repairs both the receipt and the findings together.
 ///
 /// A published target's reservation that no longer exists is not a failure: the write landed, so the
 /// claim moved on — released by a lease expiry, or taken by a later request — and rewriting it would
@@ -1000,6 +1003,20 @@ pub struct Settlement<'a> {
 /// of a write whose evidence is already durable.
 pub async fn settle_intent(pool: &SqlitePool, settlement: &Settlement<'_>) -> SpokeResult<bool> {
     let mut tx = ok!(begin(pool, "the receipt transaction").await);
+    let settled = ok!(settle_intent_row(
+        &mut tx,
+        settlement.principal_id,
+        settlement.request_id,
+        settlement.receipt,
+        settlement.outcomes,
+    )
+    .await);
+    if !settled {
+        // A concurrent repair already made the row terminal: its receipt, claims and findings are
+        // the answer, so this one commits nothing.
+        ok!(commit(tx, "the receipt transaction").await);
+        return SpokeResult::Ok(false);
+    }
     for target in settlement.published {
         ok!(repair_claim_row(
             &mut tx,
@@ -1023,16 +1040,8 @@ pub async fn settle_intent(pool: &SqlitePool, settlement: &Settlement<'_>) -> Sp
             ok!(insert_finding_row(&mut tx, finding, settlement.moves).await);
         }
     }
-    let settled = ok!(settle_intent_row(
-        &mut tx,
-        settlement.principal_id,
-        settlement.request_id,
-        settlement.receipt,
-        settlement.outcomes,
-    )
-    .await);
     ok!(commit(tx, "the receipt transaction").await);
-    SpokeResult::Ok(settled)
+    SpokeResult::Ok(true)
 }
 
 /// Mark a reservation this request published, tolerating a reservation that no longer exists.

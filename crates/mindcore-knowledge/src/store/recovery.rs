@@ -47,7 +47,7 @@ use super::batch::{self, BatchRecord, BatchTarget};
 use super::objects;
 use super::refs;
 use super::stage::{self, AttemptState};
-use super::{decisions, Cas, Precondition, Repo};
+use super::{Cas, Precondition, Repo};
 
 /// What a settled operation ended as.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -164,15 +164,18 @@ pub(crate) fn settle_pending_with(
 
 /// Every pending decision, decoded at most once per settlement pass.
 ///
-/// The pass snapshot drives the **sweep targets**. The **last-owner determination** is answered by
-/// the attempt's own decision index (`decisions`), point-read under the attempt fence, so a
-/// settlement's work is bounded by this attempt's decisions rather than by the tenant's undecided
-/// backlog (QC3-3). The namespace listing below survives for pass discovery and as the fallback for
-/// an attempt with no index (a repository written before it existed, or a decision created outside
-/// `publish_batch`), because that is the only view that can see such a decision.
+/// Two different questions need different views of the namespace, and conflating them was the
+/// last-owner race (QC3-02-final A):
 ///
-/// Decoding is deduplicated: `records` caches the decode per commit, so a fallback listing costs
-/// one `read_ref` per ref and no second decode for anything already seen.
+/// - The **sweep targets** a settled operation owns come from the pass snapshot. A peer that
+///   decides during the pass has no credential this settlement may remove, so missing it there is
+///   correct.
+/// - The **last-owner determination** re-lists under the attempt fence (`attempt_ownership`): a
+///   batch writer creates its decision ref while holding the same fence, so any decision that will
+///   exist is already visible there. The listing's cost is accepted (§5.2, D34).
+///
+/// Decoding is deduplicated: `records` caches the decode per commit, so re-listing costs one
+/// `read_ref` per ref and no second decode for anything already seen.
 pub(crate) struct PendingDecisions {
     entries: Vec<(refs::OperationId, gix::hash::ObjectId)>,
     records: std::collections::HashMap<gix::hash::ObjectId, BatchRecord>,
@@ -501,11 +504,10 @@ fn revoke_then_clean(
     // With no sibling, the whole attempt is this settlement's, and the caller holds the
     // attempt fence — so sweeping everything is safe, and necessary: a credential staged
     // by this attempt for an operation that never decided must not survive the revoke.
-    // Ownership is decided from the attempt's own decision index, under the fence: a batch writer
-    // records its decision in the index under the same fence before creating the ref, so a decision
-    // that will exist is already listed here. The pass snapshot was taken before the fence and can
-    // miss a peer that decided in between, which is why the index (not the snapshot) is read; an
-    // absent index falls back to one namespace listing inside `attempt_ownership`.
+    // Ownership is decided from the namespace as it is **now**, under the attempt fence: a batch
+    // writer creates its decision ref while holding the same fence, so any decision that will
+    // exist is already visible here. The pass snapshot was taken before the fence and can miss a
+    // peer that decided in between, which is the last-owner race (QC3-02-final A).
     let (last_owner, shared) = attempt_ownership(repo, pending, &record.attempt, operation)?;
 
     // Step 3: the marker, live → revoked.
@@ -533,13 +535,10 @@ fn revoke_then_clean(
     // absent ref is already the end state, so it is not an error and not an edit.
     let name = refs::batch_of(operation)?;
     if repo.read_ref(&name)?.is_none() {
-        decisions::forget(repo, &record.attempt, operation)?;
         return Ok(());
     }
     match repo.cas_delete(&name, batch_commit)? {
-        Cas::Applied | Cas::Refused(Precondition::Mismatch | Precondition::Missing) => {
-            decisions::forget(repo, &record.attempt, operation)
-        }
+        Cas::Applied | Cas::Refused(Precondition::Mismatch | Precondition::Missing) => Ok(()),
         Cas::Refused(other) => Err(stage::busy(other)),
     }
 }
@@ -574,8 +573,9 @@ fn complete_settled(
     //
     // Sweeping the *whole* attempt for the last owner is what makes the phase-3 sweep afterwards
     // a no-op instead of the only sweep.
-    // Same rule as `revoke_then_clean`: the ownership decision reads the attempt's own decision
-    // index under this call's fence, and the index's entries are the only view it needs.
+    // Same rule as `revoke_then_clean`: the ownership decision re-lists under this call's fence,
+    // and **one** listing answers both questions — a second refresh would add neither visibility
+    // nor a decode.
     let (last_owner, shared) = attempt_ownership(repo, pending, &record.attempt, operation)?;
 
     if last_owner {
@@ -610,7 +610,6 @@ fn complete_settled(
             Cas::Refused(other) => return Err(stage::busy(other)),
         }
     }
-    decisions::forget(repo, &record.attempt, operation)?;
     Ok(())
 }
 
@@ -713,17 +712,31 @@ fn attempt_pending(
     Ok(pending)
 }
 
-/// The attempt's other decisions and the candidate commits they name, from the attempt's own
-/// decision index.
+/// The attempt's other decisions and the candidate commits they name, from one listing of the
+/// tenant's live `batch/` namespace taken under the caller's attempt fence.
 ///
-/// The index's entries are point-read as decision refs and filtered by the record's attempt, so the
-/// work is bounded by this attempt's decisions and not by the tenant's undecided backlog (QC3-3).
-/// An **absent index** — a repository written before it existed, or a decision created outside
-/// `publish_batch` — falls back to one listing of the pending namespace, the only view that can see
-/// a decision with no entry; that fallback is what keeps the last-owner answer correct for old
-/// state.
+/// The listing is authoritative and its cost is accepted (`write-entry-orchestration.md` §5.2):
+/// a batch writer creates its decision ref while holding the same fence, so any decision that will
+/// exist is already visible here, and a pass-start snapshot can miss a peer that decided in
+/// between. An index cannot replace this read: its writes would have to be ordered against the
+/// decision itself, and the measurement that decides whether another shape is needed is the
+/// delivery record's catch-up and settlement-cost bucket (S12), not a guess made here (D34).
+///
+/// One listing answers both questions — "is this the last owner?" and "which commits does a peer
+/// still name?" — so a settlement visits the tenant's decided-but-unsettled set once, linear in
+/// that set per settlement.
+/// Test-only tally of ownership listings, scoped per repository: another test's settlement in its
+/// own repository must not move this test's count.
 #[cfg(test)]
-static OWNERSHIP_LISTINGS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static OWNERSHIP_LISTINGS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::BTreeMap<std::path::PathBuf, usize>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::BTreeMap::new()));
+
+#[cfg(test)]
+fn note_ownership_listing(repo: &Repo) {
+    let mut listings = OWNERSHIP_LISTINGS.lock().expect("ownership listing tally");
+    *listings.entry(repo.path().to_path_buf()).or_insert(0) += 1;
+}
 
 fn attempt_ownership(
     repo: &Repo,
@@ -731,53 +744,31 @@ fn attempt_ownership(
     attempt: &str,
     operation: &refs::OperationId,
 ) -> Result<(bool, std::collections::BTreeSet<gix::hash::ObjectId>), KnowledgeError> {
-    let listed = decisions::listed(repo, attempt)?;
-    if listed.is_empty() {
-        #[cfg(test)]
-        OWNERSHIP_LISTINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        pending.refresh(repo)?;
-        return Ok((
-            pending.peers_from_listing(attempt, operation).is_empty(),
-            pending.shared_from_listing(attempt, operation)?,
-        ));
-    }
-    let mut last_owner = true;
-    let mut shared = std::collections::BTreeSet::new();
-    for candidate in &listed {
-        if candidate == operation {
-            continue;
-        }
-        let record = match pending.record_for(repo, candidate) {
-            Ok(record) => record,
-            Err(KnowledgeError::NotFound(_)) => continue,
-            Err(other) => return Err(other),
-        };
-        if record.attempt != attempt {
-            continue;
-        }
-        last_owner = false;
-        for target in &record.targets {
-            let commit = gix::hash::ObjectId::from_hex(target.commit.as_bytes()).map_err(|_| {
-                KnowledgeError::ProviderFailed(format!(
-                    "batch record for {} names a malformed candidate id: {}",
-                    candidate.key(),
-                    target.commit
-                ))
-            })?;
-            shared.insert(commit);
-        }
-    }
-    Ok((last_owner, shared))
+    #[cfg(test)]
+    note_ownership_listing(repo);
+    pending.refresh(repo)?;
+    Ok((
+        pending.peers_from_listing(attempt, operation).is_empty(),
+        pending.shared_from_listing(attempt, operation)?,
+    ))
 }
 
 #[cfg(test)]
-pub(crate) fn ownership_listings() -> usize {
-    OWNERSHIP_LISTINGS.load(std::sync::atomic::Ordering::Relaxed)
+pub(crate) fn ownership_listings(repo: &Repo) -> usize {
+    OWNERSHIP_LISTINGS
+        .lock()
+        .expect("ownership listing tally")
+        .get(repo.path())
+        .copied()
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
-pub(crate) fn reset_ownership_listings() {
-    OWNERSHIP_LISTINGS.store(0, std::sync::atomic::Ordering::Relaxed);
+pub(crate) fn reset_ownership_listings(repo: &Repo) {
+    OWNERSHIP_LISTINGS
+        .lock()
+        .expect("ownership listing tally")
+        .remove(repo.path());
 }
 
 /// One step for one target: the same compare-and-swap a publish-time swap performs.
@@ -1653,10 +1644,11 @@ mod tests {
             .is_none());
     }
 
-    /// QC3-3: the ownership check answers from each attempt's own decision index, so settling `B`
-    /// independent decisions performs no per-settlement listing of the `batch/` namespace.
+    /// D34: the ownership check is the fenced `batch/` listing, and its shape is pinned here so it
+    /// cannot silently become an index again. One settlement visits the namespace once; the cost is
+    /// linear in the tenant's decided-but-unsettled set and is measured at S12, not guessed.
     #[tokio::test]
-    async fn settling_independent_decisions_lists_no_batch_namespace_per_settlement() {
+    async fn each_settlement_re_reads_the_batch_namespace_once() {
         let (_dir, store) = store().await;
         const DECISIONS: usize = 4;
         for index in 0..DECISIONS {
@@ -1674,14 +1666,14 @@ mod tests {
                 .await
                 .expect("decide");
         }
-        reset_ownership_listings();
+        reset_ownership_listings(store.repo());
         let settled = store.settle_pending().expect("settlement");
         assert_eq!(settled.len(), DECISIONS);
         assert!(store.pending_batches().expect("pending").is_empty());
         assert_eq!(
-            ownership_listings(),
-            0,
-            "each settlement answered ownership from its attempt's index, without re-listing batch/"
+            ownership_listings(store.repo()),
+            DECISIONS,
+            "every settlement re-lists the namespace once for its ownership answer"
         );
     }
 

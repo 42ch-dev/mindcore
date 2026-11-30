@@ -19,16 +19,15 @@
 //! settled batch record, or a staged candidate commit that is the head or an ancestor of it (§2.2,
 //! "A repair writes only on durable publication evidence" and "The publication witness is staged,
 //! then proved by reachability"). Intent membership alone is never that proof. Row 5 accepts a
-//! superseded publication through the witness recorded at step 4b (`staged_commits`); only an
-//! intent with no witness at all falls back to the bounded attribution walk, and never as evidence
-//! of absence.
+//! superseded publication through the witness recorded at step 4b (`staged_commits`); there is no
+//! secondary history search, so an intent with no recorded candidate answers `unknown` (nothing
+//! published through this gate) and a candidate that is not reachable proves nothing.
 //!
-//! Before a terminal receipt is persisted the decider re-reads the operation's decision once
-//! (§2.2, "A terminal answer is re-checked against a decision that appeared mid-read"): a decision
-//! that landed while the decider worked answers `in_flight` or its settled outcome, so no probe a
-//! decision invalidated becomes a stored state.
+//! The read order is fixed by §2.2's "A terminal answer is decided after the reads that can change
+//! it": the attempt marker first, then `settled`, `batch`, `settled` again, and only then a
+//! persist. Settlement writes its record before it revokes the attempt and deletes the decision
+//! ref, so that order never observes neither a live attempt nor a durable record.
 
-use chrono::DateTime;
 use mindcore_knowledge::store::{
     operation_id, AttemptState, GitDocumentStore, OperationId, SettledRecord,
 };
@@ -50,14 +49,6 @@ macro_rules! ok {
         }
     };
 }
-
-/// How far the row 5 fallback reads behind the head when the intent recorded **no** witness.
-///
-/// Only an intent written before `staged_commits` existed has no candidate commits, so the fallback
-/// exists for those rows alone and is never evidence of absence: a witness, when present, is proved
-/// by reachability with no depth bound. The intent's `created_at` is the tighter bound and is always
-/// applied.
-const HISTORY_DEPTH: usize = 64;
 
 /// One target's publication result, in target input order (§2.3).
 ///
@@ -113,113 +104,67 @@ pub async fn receipt(
 
     let operation = ok!(operation(principal_id, request_id));
 
-    // 3/4. Settlement writes `settled/<op>` before it deletes `batch/<op>`. Reading them in that
-    // order could observe neither, so the decision ref is read first and the record second: a batch
-    // that settles inside the window is either still decided (`in_flight`) or already settled.
-    let decided = ok!(document(store.has_batch(&operation)));
-    #[cfg(test)]
-    if decided {
-        gate::park(&format!("receipt-batch:{}", operation.key()));
-    }
-    if decided {
-        if let Some(record) = ok!(document(store.settled_outcome(&operation))) {
-            return settle_from_record(pool, store, &intent, &record).await;
+    // 3. The attempt marker first. A live marker can still stage and publish this request, so the
+    //    answer is `in_flight` and no later record can make it less true. A non-live marker is only
+    //    truthful together with the durable records read next: settlement writes its record before
+    //    it revokes the attempt, so a revoked marker implies either a settled record or nothing to
+    //    find (§2.2, "A terminal answer is decided after the reads that can change it").
+    let live = match intent.attempt.as_deref() {
+        Some(attempt) => {
+            matches!(
+                ok!(document(store.attempt_state(attempt))),
+                Some(AttemptState::Live)
+            )
         }
+        None => false,
+    };
+    #[cfg(test)]
+    gate::park_armed(&format!("receipt-attempt:{}", operation.key()));
+    if live {
         return SpokeResult::Ok(Receipt::InFlight);
     }
-    // The decision ref is absent, so a settlement that already ran left its record behind. Re-read
-    // it once before falling through to the heads.
+    #[cfg(test)]
+    gate::park_armed(&format!("receipt-settled:{}", operation.key()));
+
+    // 4. `settled` → `batch` → `settled` again. Settlement writes the record before it deletes the
+    //    decision ref, so this order observes either the record, the decision, or the record that
+    //    replaced the decision — never neither.
+    if let Some(record) = ok!(document(store.settled_outcome(&operation))) {
+        return settle_from_record(pool, store, &intent, &record).await;
+    }
+    #[cfg(test)]
+    gate::park_armed(&format!("receipt-batch:{}", operation.key()));
+    let decided = ok!(document(store.has_batch(&operation)));
+    if decided {
+        return match ok!(document(store.settled_outcome(&operation))) {
+            Some(record) => settle_from_record(pool, store, &intent, &record).await,
+            None => SpokeResult::Ok(Receipt::InFlight),
+        };
+    }
     if let Some(record) = ok!(document(store.settled_outcome(&operation))) {
         return settle_from_record(pool, store, &intent, &record).await;
     }
 
-    // 5. Every target resolves to a publication this request made: the head itself, or a staged
-    //    candidate the head equals or descends from — the witness recorded at step 4b.
+    // 5. Every target resolves to a publication this request made: the head itself, or a candidate
+    //    the intent recorded in `staged_commits` that the head equals or descends from.
     if let Some(outcomes) = ok!(head_evidence(store, &intent)) {
-        // A decision that appeared while the heads were read invalidates this probe: answer from
-        // it instead of persisting a terminal state it can no longer mean.
-        match ok!(late_decision(store, &operation).await) {
-            Some(Late::Settled(record)) => {
-                return settle_from_record(pool, store, &intent, &record).await
-            }
-            Some(Late::InFlight) => return SpokeResult::Ok(Receipt::InFlight),
-            None => {}
-        }
         ok!(repair(pool, store, &intent, ReceiptState::Committed, &outcomes).await);
         return SpokeResult::Ok(Receipt::Committed(outcomes));
     }
 
-    // The same check guards the derived answers: a decision that landed after the first probe must
-    // not read as `unknown` (or as a stale `in_flight`) once the attempt is revoked.
-    match ok!(late_decision(store, &operation).await) {
-        Some(Late::Settled(record)) => {
-            return settle_from_record(pool, store, &intent, &record).await
-        }
-        Some(Late::InFlight) => return SpokeResult::Ok(Receipt::InFlight),
-        None => {}
-    }
-
-    // 6. A live attempt marker can still stage and publish this request, whatever the lease says.
-    if let Some(attempt) = intent.attempt.as_deref() {
-        if let Some(AttemptState::Live) = ok!(document(store.attempt_state(attempt))) {
-            return SpokeResult::Ok(Receipt::InFlight);
-        }
-    }
-
-    // 7. No marker, or the revoked one: nothing was published and nothing can publish.
+    // 6/7. The marker is not live and no durable record proves a publication: nothing published
+    //      and nothing can publish, which is the only state a resend is safe in.
     SpokeResult::Ok(Receipt::Unknown)
 }
 
-/// A decision that a probe can be overtaken by (§2.2, "A terminal answer is re-checked against a
-/// decision that appeared mid-read").
-enum Late {
-    /// The batch decided and has not settled: the answer is `in_flight`, stored nowhere.
-    InFlight,
-    /// The batch settled: its record is the terminal answer.
-    Settled(SettledRecord),
-}
-
-/// Re-read the operation's decision once, in settlement's write order: the decision ref first, the
-/// retained record second.
-///
-/// A decision read here is authoritative over any earlier negative probe: an unsettled decision
-/// answers `in_flight`, a settled one answers its record. `None` means the operation was undecided
-/// at this read, so the caller's own probe still stands.
-async fn late_decision(
-    store: &GitDocumentStore,
-    operation: &OperationId,
-) -> SpokeResult<Option<Late>> {
-    #[cfg(test)]
-    gate::park_armed(&format!("receipt-confirm:{}", operation.key()));
-    if ok!(document(store.has_batch(operation))) {
-        return match ok!(document(store.settled_outcome(operation))) {
-            Some(record) => SpokeResult::Ok(Some(Late::Settled(record))),
-            None => SpokeResult::Ok(Some(Late::InFlight)),
-        };
-    }
-    match ok!(document(store.settled_outcome(operation))) {
-        Some(record) => SpokeResult::Ok(Some(Late::Settled(record))),
-        None => SpokeResult::Ok(None),
-    }
-}
-
 /// Answer from a settled batch record, repairing the row before returning.
-///
-/// The record is re-read inside [`late_decision`] before anything is persisted: a settlement that
-/// ran while the caller held an older probe is the answer, not the probe.
 async fn settle_from_record(
     pool: &SqlitePool,
     store: &GitDocumentStore,
     intent: &WriteIntent,
     record: &SettledRecord,
 ) -> SpokeResult<Receipt> {
-    let operation = ok!(operation(&intent.principal_id, &intent.request_id));
-    let record = match ok!(late_decision(store, &operation).await) {
-        Some(Late::Settled(record)) => record,
-        Some(Late::InFlight) => return SpokeResult::Ok(Receipt::InFlight),
-        None => record.clone(),
-    };
-    let outcomes = ok!(outcomes_from_record(intent, &record));
+    let outcomes = ok!(outcomes_from_record(intent, record));
     let state = terminal_state(&outcomes);
     ok!(repair(pool, store, intent, state, &outcomes).await);
     SpokeResult::Ok(answer(state, outcomes))
@@ -332,15 +277,14 @@ fn outcomes_from_record(intent: &WriteIntent, record: &SettledRecord) -> SpokeRe
 /// The head is read first, and the head's own attribution is the shortest proof. When it is not
 /// this request's, the witness recorded at step 4b decides: a candidate the head equals or descends
 /// from is this request's publication, proved by reachability with no depth bound, and its version
-/// comes from its own trailers. Only an intent that recorded **no** witness at all falls back to
-/// the bounded attribution walk — that column did not exist for such rows, and the walk is not
-/// evidence of absence. `None` is not an error: no head, no attribution, or no reachable candidate
-/// simply means this row cannot answer committed, and the attempt decides instead.
+/// comes from its own trailers. An intent with no recorded candidate has no secondary search —
+/// nothing published through this gate, so `None` stands. `None` is not an error: no head, no
+/// attribution, or no reachable candidate simply means this row cannot answer committed, and the
+/// not-live marker decides instead.
 fn head_evidence(
     store: &GitDocumentStore,
     intent: &WriteIntent,
 ) -> SpokeResult<Option<Vec<Outcome>>> {
-    let since = ok!(created_at_seconds(intent));
     let mut outcomes = Vec::with_capacity(intent.targets.len());
     for target in &intent.targets {
         let document_ref = DocumentRef {
@@ -356,7 +300,7 @@ fn head_evidence(
         });
         let publication = if head_carries_request {
             Some((head.head.version, head.commit.clone()))
-        } else if !intent.staged_commits.is_empty() {
+        } else {
             let mut published = None;
             for candidate in intent.staged_commits.iter().filter(|candidate| {
                 candidate.collection == target.collection && candidate.entry_id == target.entry_id
@@ -370,16 +314,6 @@ fn head_evidence(
                 }
             }
             published
-        } else {
-            // The intent predates the witness column. The bounded walk is the only proof left, and
-            // a miss is never read as absence; the attempt answers instead.
-            ok!(document(store.attributed_ancestor(
-                &document_ref,
-                &intent.request_id,
-                &intent.principal_id,
-                since,
-                HISTORY_DEPTH,
-            )))
         };
         let Some((version, commit)) = publication else {
             return SpokeResult::Ok(None);
@@ -394,16 +328,6 @@ fn head_evidence(
         });
     }
     SpokeResult::Ok(Some(outcomes))
-}
-
-/// The intent's `created_at` as Unix seconds: the history walk never crosses it.
-fn created_at_seconds(intent: &WriteIntent) -> SpokeResult<i64> {
-    match DateTime::parse_from_rfc3339(&intent.created_at) {
-        Ok(at) => SpokeResult::Ok(at.timestamp()),
-        Err(_) => SpokeResult::Reject(internal_reject(
-            "the write intent's created_at is not a timestamp",
-        )),
-    }
 }
 
 /// The principal-qualified operation id every store lookup is addressed by (§2.5).
@@ -543,17 +467,6 @@ pub(crate) mod gate {
         if !state.armed.contains(key) {
             return;
         }
-        state.parked.insert(key.to_string());
-        wake.notify_all();
-        while !state.released.contains(key) {
-            state = wake.wait(state).expect("receipt gate");
-        }
-    }
-
-    /// Park the calling thread until this key is released.
-    pub(crate) fn park(key: &str) {
-        let (lock, wake) = state();
-        let mut state = lock.lock().expect("receipt gate");
         state.parked.insert(key.to_string());
         wake.notify_all();
         while !state.released.contains(key) {
@@ -718,6 +631,7 @@ mod tests {
         let pool = fixture.db.pool.clone();
         let store = Arc::clone(&fixture.store);
         let key = format!("receipt-batch:{}", operation.key());
+        gate::arm(&key);
         let reader = std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -765,64 +679,32 @@ mod tests {
         assert_eq!(stored.receipt, Some(ReceiptState::Committed));
     }
 
-    /// QC2-1: a decision that lands after the first probe and before the persist must not be
-    /// overtaken. The head already proves this request, so without the re-check the decider would
-    /// persist `committed` from a probe the decision has invalidated.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_decision_that_lands_after_the_first_probe_is_not_overtaken() {
+    /// D35: with no recorded witness there is no secondary search — the honest answer is `unknown`,
+    /// not a bounded walk that ran out of depth.
+    #[tokio::test]
+    async fn an_intent_without_a_witness_answers_unknown_even_when_the_head_carries_it() {
         let fixture = fixture().await;
         admit(&fixture.db.pool, &["spec.a"]).await;
         let attempt = fixture.store.begin_attempt().await.expect("attempt");
-        let a = stage(&fixture.store, &attempt, "spec.a", REQUEST, "a").await;
+        let a = stage(&fixture.store, &attempt, "spec.a", "req-foreign", "a").await;
         fixture
             .store
             .publish(&attempt, &a)
             .await
-            .expect("the single publish");
-        let operation = match operation_id(PRINCIPAL, REQUEST) {
-            Ok(operation) => operation,
-            Err(error) => panic!("operation id: {error}"),
-        };
-        let key = format!("receipt-confirm:{}", operation.key());
-        gate::arm(&key);
-
-        let pool = fixture.db.pool.clone();
-        let store = Arc::clone(&fixture.store);
-        let reader = std::thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("runtime");
-            runtime.block_on(receipt(&pool, &store, PRINCIPAL, REQUEST))
-        });
-
-        gate::wait_until_parked(&key);
-        // The decision lands between the reader's probe and its persist: an unsettled batch,
-        // decided by the same attempt while the reader waits.
-        let b = stage(&fixture.store, &attempt, "spec.b", REQUEST, "b").await;
+            .expect("the publish");
         fixture
             .store
-            .publish_batch_typed(&operation, &attempt, &[b], None, false)
+            .discard(&attempt)
             .await
-            .expect("the decision");
-        gate::release(&key);
+            .expect("the revocation");
 
-        let answer = match reader.join().expect("reader") {
-            SpokeResult::Ok(value) => value,
-            SpokeResult::Reject(reject) => panic!("receipt: {reject:?}"),
-        };
         assert_eq!(
-            answer,
-            Receipt::InFlight,
-            "a decision that appeared mid-read is in_flight, not committed"
-        );
-        let stored = match read_intent(&fixture.db.pool, PRINCIPAL, REQUEST).await {
-            SpokeResult::Ok(value) => value.expect("the intent"),
-            SpokeResult::Reject(reject) => panic!("intent: {reject:?}"),
-        };
-        assert_eq!(
-            stored.receipt, None,
-            "no terminal receipt derived from the invalidated probe was written"
+            match receipt(&fixture.db.pool, &fixture.store, PRINCIPAL, REQUEST).await {
+                SpokeResult::Ok(value) => value,
+                SpokeResult::Reject(reject) => panic!("receipt: {reject:?}"),
+            },
+            Receipt::Unknown,
+            "nothing recorded a witness, so nothing proves this request published"
         );
     }
 

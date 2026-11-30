@@ -35,7 +35,6 @@
 // caller bypass the store's fences and state transitions (QC1-03). The crate's own tests and the
 // contract fixture reach the provider only through this surface.
 mod batch;
-mod decisions;
 mod history;
 mod lineage;
 mod objects;
