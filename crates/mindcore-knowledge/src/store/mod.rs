@@ -386,6 +386,10 @@ fn provider_failed(error: gix::Error) -> KnowledgeError {
 /// read and write-refusal groups of the S1 contract suite exercise.
 pub struct GitDocumentStore {
     repo: Arc<Repo>,
+    /// Reachability walks this store has run: diagnostic state a test reads, never a decision
+    /// input. It lives on the store so the tally is per-tenant and dies with the handle, instead of
+    /// one process-global map keyed by path.
+    ancestry_queries: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// A document's head commit and the write attribution that commit carries.
@@ -441,6 +445,7 @@ impl GitDocumentStore {
     pub fn init(path: impl AsRef<Path>) -> Result<Self, KnowledgeError> {
         let store = Self {
             repo: Arc::new(Repo::init(path)?),
+            ancestry_queries: Arc::default(),
         };
         recovery::recover(store.repo())?;
         Ok(store)
@@ -458,6 +463,7 @@ impl GitDocumentStore {
     pub(crate) fn open_raw(path: impl AsRef<Path>) -> Result<Self, KnowledgeError> {
         Ok(Self {
             repo: Arc::new(Repo::open(path)?),
+            ancestry_queries: Arc::default(),
         })
     }
 
@@ -564,6 +570,8 @@ impl GitDocumentStore {
     pub fn reaches(&self, candidate: &str, head: &str) -> Result<bool, KnowledgeError> {
         let candidate = hex_commit(candidate)?;
         let head = hex_commit(head)?;
+        self.ancestry_queries
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         history::reaches(self.repo(), candidate, head)
     }
 
@@ -579,13 +587,15 @@ impl GitDocumentStore {
     /// crate without `cfg(test)`), not a consumer-facing operation.
     #[doc(hidden)]
     pub fn ancestry_queries(&self) -> usize {
-        history::ancestry_queries(self.repo())
+        self.ancestry_queries
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Reset the tally (diagnostic, `#[doc(hidden)]` for the same reason).
     #[doc(hidden)]
     pub fn reset_ancestry_queries(&self) {
-        history::reset_ancestry_queries(self.repo());
+        self.ancestry_queries
+            .store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Every head in one collection: one ref listing plus one commit read per head, with no

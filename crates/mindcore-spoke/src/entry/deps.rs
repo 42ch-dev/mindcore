@@ -831,8 +831,9 @@ mod tests {
     }
 
     // The failed set: the second finding names a commit that violates the finding's CHECK, so the
-    // settlement transaction fails after one row has been written. The fixture writes through the
-    // only production path, so the caller's rollback is what makes the set atomic.
+    // settlement transaction fails after the first row has been written into it. The assertion below
+    // names that second row, which is what shows the first one was written before the failure; the
+    // rollback then leaves neither.
     #[tokio::test]
     async fn a_failed_post_check_leaves_no_finding_row() {
         let fixture = fixture().await;
@@ -853,27 +854,33 @@ mod tests {
             .version;
         publish(&fixture.store, "spec.a", "# a v2\n").await;
 
+        let moves = expect_ok(
+            observe_dependency_moves(&fixture.store, &intent).await,
+            "the post-publication observation",
+        );
         let good = PublishOutcome::Published {
             document: document("spec.ours"),
             version,
             commit: CommitRef(candidate.commit.0.clone()),
         };
+
         let bad = PublishOutcome::Published {
             document: document("spec.twin"),
             version,
             commit: CommitRef("not-a-commit".to_string()),
         };
-        let moves = expect_ok(
-            observe_dependency_moves(&fixture.store, &intent).await,
-            "the post-publication observation",
-        );
         let reject = expect_reject(
             settle_finding(&fixture, REQUEST, PRINCIPAL, &[good, bad], &moves).await,
             "the failed post-publication check",
         );
         assert_eq!(reject.code, SpokeRejectCode::InternalError);
+        assert!(
+            format!("{reject:?}").contains("document_commit"),
+            "the failure is the second row's commit CHECK: the first row was written before it"
+        );
 
-        // The caller's rollback is what makes the set atomic: no row survives it.
+        // The caller's rollback is what makes the set atomic: the count is still the one row the
+        // earlier settle wrote, so nothing of the failing call survived it.
         assert!(
             expect_ok(
                 read_findings(&fixture.db.pool, PRINCIPAL, REQUEST).await,
