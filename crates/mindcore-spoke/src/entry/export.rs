@@ -9,7 +9,8 @@
 //! the only writers of `document.md` and `manifest.json` are the two calls below, so no source
 //! can mistake an export for a store.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use mindcore_knowledge::store::{ExportedVersion, ReadOnlyStore};
 use mindcore_knowledge::{CanonicalCompiler, VERSION};
@@ -55,8 +56,8 @@ pub fn export(
         serde_json::to_vec_pretty(&manifest).map_err(|error| format!("manifest.json: {error}"))?;
     manifest_bytes.push(b'\n');
 
-    // Both targets are refused before anything is written, so a refused export leaves no half
-    // output.
+    // Both targets are refused before anything is written; the check is the cheap pre-filter,
+    // and the publish's hard link below is the no-overwrite guarantee.
     let document_path = out.join(DOCUMENT_FILE);
     let manifest_path = out.join(MANIFEST_FILE);
     for path in [&document_path, &manifest_path] {
@@ -71,55 +72,78 @@ pub fn export(
         ));
     }
 
-    // Both bytes land in temporaries beside their targets first, so a failed manifest write
-    // cannot leave a live `document.md` behind: the renames run only after both writes
-    // succeeded, and the failure path removes every temporary and every target this call
-    // renamed. The targets are re-checked immediately before the renames, so a target that
-    // appeared meanwhile is still refused rather than renamed over.
-    let document_temp = out.join(format!("{DOCUMENT_FILE}{TEMP_SUFFIX}"));
-    let manifest_temp = out.join(format!("{MANIFEST_FILE}{TEMP_SUFFIX}"));
-    write_temp(&document_temp, &exported.bytes)?;
-    if let Err(error) = write_temp(&manifest_temp, &manifest_bytes) {
-        let _ = std::fs::remove_file(&document_temp);
+    let (document_temp, manifest_temp) = temporary_pair(out);
+    let mut published = Vec::new();
+    let result = write_and_link(
+        &[
+            (document_temp.as_path(), exported.bytes.as_slice()),
+            (manifest_temp.as_path(), manifest_bytes.as_slice()),
+        ],
+        [document_path.as_path(), manifest_path.as_path()],
+        &mut published,
+    );
+    // Every temporary is unlinked on every exit path, and on a failed publish the targets
+    // linked so far are undone, so no exit leaves half output behind.
+    for temp in [&document_temp, &manifest_temp] {
+        let _ = std::fs::remove_file(temp);
+    }
+    if let Err(error) = result {
+        for target in &published {
+            let _ = std::fs::remove_file(target);
+        }
         return Err(error);
     }
-    for path in [&document_path, &manifest_path] {
-        if path.symlink_metadata().is_ok() {
-            let _ = std::fs::remove_file(&document_temp);
-            let _ = std::fs::remove_file(&manifest_temp);
-            return Err(format!("{} already exists", path.display()));
-        }
-    }
-    rename_both([
-        (&document_temp, &document_path),
-        (&manifest_temp, &manifest_path),
-    ])
+    Ok(())
 }
 
-/// The temporaries' suffix beside their targets. Only the targets carry the no-overwrite
-/// guarantee: a temporary a crashed export left behind is replaced, never refused.
+/// The temporaries' suffix beside their targets.
 const TEMP_SUFFIX: &str = ".export-tmp";
 
-/// Write `bytes` to a temporary beside the targets.
-fn write_temp(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    std::fs::write(path, bytes).map_err(|error| format!("{}: {error}", path.display()))
+/// The next export's identity in its temporaries' names.
+static EXPORT_ORDINAL: AtomicU64 = AtomicU64::new(0);
+
+/// One export's two temporary names, unique per call.
+///
+/// Two exports running beside each other never share a temporary, so a second export cannot
+/// truncate the first's half-written bytes and publish a document and a manifest that do not
+/// belong to each other.
+fn temporary_pair(out: &Path) -> (PathBuf, PathBuf) {
+    let id = format!(
+        "{}-{}",
+        std::process::id(),
+        EXPORT_ORDINAL.fetch_add(1, Ordering::Relaxed),
+    );
+    (
+        out.join(format!("{DOCUMENT_FILE}.{id}{TEMP_SUFFIX}")),
+        out.join(format!("{MANIFEST_FILE}.{id}{TEMP_SUFFIX}")),
+    )
 }
 
-/// Rename both temporaries onto their targets, or undo the renames already done.
+/// Write both temporaries, then link them onto their targets.
 ///
-/// Only this call's own renames are undone: a target that appeared under a racing export is
-/// never this call's to remove.
-fn rename_both(renames: [(&Path, &Path); 2]) -> Result<(), String> {
-    let mut done = Vec::new();
-    for (temp, target) in renames {
-        if let Err(error) = std::fs::rename(temp, target) {
-            for path in done {
-                let _ = std::fs::remove_file(path);
-            }
-            let _ = std::fs::remove_file(temp);
-            return Err(format!("{}: {error}", target.display()));
+/// The link, not the preceding check, is the no-overwrite guarantee: `hard_link` fails
+/// atomically with `AlreadyExists` when a target appeared, and nothing is ever renamed or
+/// truncated over. On failure the caller undoes the targets linked so far (`published`) and
+/// unlinks the temporaries; the temporaries are always the caller's to remove, because a
+/// published target and its temporary share one inode until it is.
+fn write_and_link(
+    temporaries: &[(&Path, &[u8]); 2],
+    targets: [&Path; 2],
+    published: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    for (temp, bytes) in temporaries {
+        std::fs::write(temp, bytes).map_err(|error| format!("{}: {error}", temp.display()))?;
+    }
+    for (temp, target) in temporaries.iter().map(|(temp, _)| *temp).zip(targets) {
+        if let Err(error) = std::fs::hard_link(temp, target) {
+            return Err(match error.kind() {
+                std::io::ErrorKind::AlreadyExists => {
+                    format!("{} already exists", target.display())
+                }
+                _ => format!("{}: {error}", target.display()),
+            });
         }
-        done.push(target);
+        published.push(target.to_path_buf());
     }
     Ok(())
 }
@@ -152,6 +176,12 @@ fn open_tenant(root: &Path, tenant: &str) -> Result<ReadOnlyStore, String> {
             "{} is a link or resolves outside the tenant root",
             directory.display()
         ));
+    }
+    // Anything that is not a directory at the tenant path is not a tenant: the kind is judged
+    // here, before the repository path is composed, so a plain file answers the spec's
+    // "unknown tenant" and not a repository-open error.
+    if !canonical.is_dir() {
+        return Err(format!("unknown tenant {tenant}"));
     }
     let repository = canonical.join(REPOSITORY);
     match std::fs::symlink_metadata(&repository) {
@@ -278,6 +308,9 @@ impl<'a> Manifest<'a> {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
 
     use mindcore_knowledge::store::{Attribution, Dependency, GitDocumentStore};
     use mindcore_spi::knowledge::{DocumentStore, StageRequest};
@@ -468,37 +501,174 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_manifest_write_leaves_no_document() {
+    async fn a_failed_write_leaves_no_output() {
         let dir = tempfile::tempdir().expect("temp dir");
         fixture(dir.path()).await;
         let out = dir.path().join("export");
         std::fs::create_dir_all(&out).expect("the out directory");
-        // The manifest temporary cannot be created, which fails the manifest write after the
-        // document temporary has already landed.
-        let blocker = out.join(format!("{MANIFEST_FILE}{TEMP_SUFFIX}"));
-        std::fs::create_dir_all(&blocker).expect("the manifest temporary's blocker");
+        // An unwritable `--out` fails the first temporary's write, before either target is
+        // touched.
+        #[cfg(unix)]
+        std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o500))
+            .expect("the read-only out directory");
 
         let refused = export(dir.path(), TENANT, COLLECTION, ENTRY, 1, &out)
-            .expect_err("the blocked manifest write");
+            .expect_err("the blocked temporary write");
 
-        assert!(refused.contains(MANIFEST_FILE), "{refused} names the file");
+        assert!(
+            refused.contains(DOCUMENT_FILE),
+            "{refused} names the temporary"
+        );
         assert!(
             !out.join(DOCUMENT_FILE).exists(),
-            "no document.md survives the failed manifest write"
+            "no document.md survives the failed write"
         );
         assert!(
-            !out.join(format!("{DOCUMENT_FILE}{TEMP_SUFFIX}")).exists(),
-            "the document temporary was removed with it"
+            !out.join(MANIFEST_FILE).exists(),
+            "no manifest.json survives the failed write"
+        );
+        assert!(
+            std::fs::read_dir(&out).expect("the out directory").count() == 0,
+            "no temporary survives either"
         );
 
-        // A directory at the target itself is refused before anything is written.
+        // Restore, so the temp dir can be dropped.
+        #[cfg(unix)]
+        std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o700))
+            .expect("the restored out directory");
+    }
+
+    #[tokio::test]
+    async fn a_blocked_target_refuses_before_anything_is_written() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        fixture(dir.path()).await;
+        let out = dir.path().join("export");
+        std::fs::create_dir_all(&out).expect("the out directory");
         std::fs::create_dir_all(out.join(MANIFEST_FILE)).expect("the manifest blocker");
+
         let refused = export(dir.path(), TENANT, COLLECTION, ENTRY, 1, &out)
             .expect_err("the blocked manifest target");
+
         assert!(refused.contains(MANIFEST_FILE), "{refused} names the file");
         assert!(
             !out.join(DOCUMENT_FILE).exists(),
             "no document.md survives the refused target"
+        );
+    }
+
+    #[test]
+    fn a_failed_link_is_refused_and_its_half_publish_is_undone() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let document_temp = dir.path().join("document.export-tmp");
+        let manifest_temp = dir.path().join("manifest.export-tmp");
+        std::fs::write(&document_temp, b"document bytes").expect("the first temporary");
+        std::fs::write(&manifest_temp, b"manifest bytes").expect("the second temporary");
+        let document_path = dir.path().join(DOCUMENT_FILE);
+        let manifest_path = dir.path().join(MANIFEST_FILE);
+        // The second target appeared before the link: `hard_link` refuses it atomically, even
+        // though the pre-filter ran before it.
+        std::fs::write(&manifest_path, b"a competing export's manifest")
+            .expect("the target in the way");
+
+        let mut published = Vec::new();
+        let refused = write_and_link(
+            &[
+                (document_temp.as_path(), b"document bytes".as_slice()),
+                (manifest_temp.as_path(), b"manifest bytes".as_slice()),
+            ],
+            [document_path.as_path(), manifest_path.as_path()],
+            &mut published,
+        )
+        .expect_err("the link that cannot publish");
+
+        assert!(refused.contains("already exists"), "{refused}");
+        assert!(
+            refused.contains(MANIFEST_FILE),
+            "{refused} names the target"
+        );
+        assert_eq!(
+            published,
+            vec![document_path.clone()],
+            "only the first target was linked"
+        );
+
+        // The caller's undo, exactly what `export` runs on any failure.
+        for target in &published {
+            let _ = std::fs::remove_file(target);
+        }
+        assert!(!document_path.exists(), "the half publish is undone");
+        assert_eq!(
+            std::fs::read(&manifest_path).expect("the competitor's manifest"),
+            b"a competing export's manifest",
+            "the target in the way was never overwritten"
+        );
+    }
+
+    #[tokio::test]
+    async fn temporary_names_are_unique_per_export() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (first_document, first_manifest) = temporary_pair(dir.path());
+        let (second_document, second_manifest) = temporary_pair(dir.path());
+        assert_ne!(
+            first_document, second_document,
+            "two calls never share a name"
+        );
+        assert_ne!(first_manifest, second_manifest);
+
+        // A temporary a crashed export left behind under its own name is neither reused nor
+        // truncated by the next export of the same target.
+        fixture(dir.path()).await;
+        let out = dir.path();
+        std::fs::write(&first_document, b"a crashed export's bytes").expect("the stale temporary");
+        std::fs::write(&first_manifest, b"a crashed export's manifest")
+            .expect("the stale temporary");
+
+        let (bytes, manifest) = run(dir.path(), 1, out).expect("the export");
+
+        assert_eq!(bytes, BODY.as_bytes());
+        assert_eq!(manifest["version"], 1);
+        assert_eq!(
+            std::fs::read(&first_document).expect("the stale temporary"),
+            b"a crashed export's bytes",
+            "the next export does not truncate another export's temporary"
+        );
+        assert_eq!(
+            std::fs::read(&first_manifest).expect("the stale temporary"),
+            b"a crashed export's manifest",
+        );
+        let leftovers = std::fs::read_dir(out)
+            .expect("the out directory")
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(TEMP_SUFFIX))
+            .filter(|entry| entry.path() != first_document && entry.path() != first_manifest)
+            .count();
+        assert_eq!(leftovers, 0, "every temporary is unlinked once published");
+        assert_ne!(
+            first_document, second_document,
+            "uniqueness holds after a run"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_plain_file_at_the_tenant_path_is_an_unknown_tenant() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::create_dir_all(dir.path().join(TENANTS)).expect("the tenants root");
+        std::fs::write(dir.path().join(TENANTS).join("plain"), b"not a tenant")
+            .expect("the plain file");
+
+        let refused = export(
+            dir.path(),
+            "plain",
+            COLLECTION,
+            ENTRY,
+            1,
+            &dir.path().join("export"),
+        )
+        .expect_err("a plain file at the tenant path");
+
+        assert_eq!(
+            refused, "unknown tenant plain",
+            "the tenant path's kind is judged before the repository path is composed"
         );
     }
 
