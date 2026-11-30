@@ -9,13 +9,15 @@
 //! names the item it covers, so a failure maps to an acceptance line.
 
 use std::str::FromStr;
+use std::sync::Arc;
 
 use mindcore_base::cognition::CARRIER_NAMESPACE;
 use mindcore_base::knowledge::{adoption_anchor_parts, KnowledgeScope};
 use mindcore_spi::{adopt_knowledge_entry, AdoptionOutcome};
 use mindcore_sqlite::cognition::read_records;
 use mindcore_sqlite::{
-    read_carrier_header, read_entry, write_entry, MindStore, RoutedKnowledgeStore,
+    bind_caller, read_carrier_header, read_entry, write_entry, MindStore, RoutedKnowledgeStore,
+    TenantAuthorities,
 };
 use serde_json::{json, Value};
 use spoke_operations::{KnowledgeEntryPort, ScopedKnowledgePort, SpokeRejectCode, SpokeResult};
@@ -40,6 +42,9 @@ const ROUTE: &str = "shared-route";
 const SHARED_SCOPE: &str = "spc_shared_world";
 const OWNER_VIEWPOINT: &str = "holder_one";
 const FOREIGN_VIEWPOINT: &str = "holder_two";
+/// The tenant every served scope binds, and the session its binding carries.
+const TENANT: &str = "acme";
+const SESSION: &str = "1733020800000000000-1";
 
 const GATE_ONE: &str = "the north gate shuts after dusk";
 const GATE_TWO: &str = "the north gate shuts after dusk; a keeper walks it";
@@ -160,8 +165,30 @@ async fn register_mind(pool: &SqlitePool, space_id: &str, collection: &str, carr
 }
 
 fn viewpoint_scope(viewpoint: &str) -> Scope {
-    serde_json::from_value(json!({ "scope_id": ROUTE, "viewpoint": viewpoint }))
-        .expect("scope JSON matches the schema")
+    let mut scope: Scope =
+        serde_json::from_value(json!({ "scope_id": ROUTE, "viewpoint": viewpoint }))
+            .expect("scope JSON matches the schema");
+    bind_caller(&mut scope, "p_holder", TENANT, SESSION);
+    scope
+}
+
+/// The tenant directory the rehearsal's writer opened:
+/// `<root>/tenants/<tenant>/authority.sqlite3`. The directory is created here, so the writer and the
+/// served port name one file.
+fn tenant_database(root: &std::path::Path) -> std::path::PathBuf {
+    let directory = root.join("tenants").join(TENANT);
+    std::fs::create_dir_all(&directory).expect("create the tenant directory");
+    directory.join("authority.sqlite3")
+}
+
+/// The routed store over the tenant cache rooted at `root`, whose `tenants/<tenant>` holds the
+/// writer's own authority database.
+async fn served_over(root: &std::path::Path) -> RoutedKnowledgeStore {
+    let authorities = match TenantAuthorities::open(root.to_path_buf()).await {
+        SpokeResult::Ok(authorities) => Arc::new(authorities),
+        SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
+    };
+    RoutedKnowledgeStore::new(authorities)
 }
 
 /// The shared source row as stored: revision and payload bytes, read from the column because no
@@ -298,12 +325,12 @@ async fn expect_live_disclosure(
 #[tokio::test]
 async fn shared_scope_holds_the_seven_named_facts() {
     let temp = TempDb::new("shared-scope-rehearsal");
-    let path = temp.database_path();
+    let path = tenant_database(temp.root());
     let store = MindStore::open(&path).await.expect("open store");
     let pool = store.pool();
     let shared = store.knowledge(KnowledgeScope::new(SHARED));
     let personal = store.knowledge(KnowledgeScope::new(PERSONAL));
-    let served = store.served_knowledge();
+    let served = served_over(temp.root()).await;
 
     expect_ok(
         shared
@@ -621,8 +648,18 @@ async fn shared_scope_holds_the_seven_named_facts() {
         "I-000009 item 5 (carrier transaction): the rolled-back rewrite left no checkpoint behind"
     );
 
+    // The served port holds a connection of its own, so closing the writer no longer checkpoints
+    // the log on its own: the copy below must name committed pages, not a log beside them.
+    sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+        .execute(&pool)
+        .await
+        .expect("checkpoint the log before the copy");
     store.close().await;
-    let restored_path = temp.root().join("restored.db");
+    // The copy is a tenant authority under its own root, so the served port over that root selects
+    // it exactly as the writer's root does — and no cache holds the destination file while it is
+    // being written.
+    let restored_root = temp.root().join("restored");
+    let restored_path = tenant_database(&restored_root);
     std::fs::copy(&path, &restored_path).expect("copy the closed store as a file");
     let restored = MindStore::open(&restored_path)
         .await
@@ -630,7 +667,7 @@ async fn shared_scope_holds_the_seven_named_facts() {
     let pool = restored.pool();
     let shared = restored.knowledge(KnowledgeScope::new(SHARED));
     let personal = restored.knowledge(KnowledgeScope::new(PERSONAL));
-    let served = restored.served_knowledge();
+    let served = served_over(&restored_root).await;
 
     assert_eq!(
         expect_ok(

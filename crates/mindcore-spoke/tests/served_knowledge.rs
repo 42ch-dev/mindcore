@@ -20,7 +20,7 @@ use mindcore_base::ids::MindId;
 use mindcore_spoke::MindKnowledgePort;
 use mindcore_sqlite::minds::{knowledge_collection_of, CreateMind};
 use mindcore_sqlite::{
-    bind_caller, bound_caller, MindStore, RoutedKnowledgeStore, CALLER_NAMESPACE,
+    bind_caller, bound_caller, MindStore, RoutedKnowledgeStore, TenantAuthorities, CALLER_NAMESPACE,
 };
 use spoke_operations::{ScopedKnowledgePort, SpokeReject, SpokeRejectCode, SpokeResult};
 use spoke_schemas::knowledge_entry::{
@@ -37,6 +37,9 @@ const HALF_WRITER: &str = "p_half_writer";
 const SPLIT: &str = "p_split";
 const STRANGER: &str = "p_stranger";
 const NOW: &str = "2026-11-26T09:00:00.000Z";
+/// The tenant every fixture scope binds, and the authority root the fixture serves from.
+const TENANT: &str = "acme";
+const SESSION: &str = "1733020800000000000-1";
 
 /// One Mind created through the library's own entry point, so the space, carrier and the owner's
 /// default grant are exactly what a served face would find.
@@ -50,9 +53,19 @@ struct Harness {
 impl Harness {
     async fn open() -> Self {
         let dir = TempDir::new().expect("temporary directory");
-        let store = MindStore::open(&dir.path().join("served_knowledge.db"))
-            .await
-            .expect("open store");
+        let tenants = Arc::new(
+            match TenantAuthorities::open(dir.path().join("authority")).await {
+                SpokeResult::Ok(tenants) => tenants,
+                SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
+            },
+        );
+        // The Mind registry lives inside its tenant's authority, so the writer and the port share
+        // one database: the Mind this fixture creates is one the served face admits.
+        let database = match tenants.for_tenant(TENANT).await {
+            SpokeResult::Ok(db) => db.directory.join("authority.sqlite3"),
+            SpokeResult::Reject(reject) => panic!("tenant {TENANT}: {reject:?}"),
+        };
+        let store = MindStore::open(&database).await.expect("open store");
         let mut tx = store.pool().begin().await.expect("begin");
         let created = mindcore_sqlite::minds::create(
             &mut tx,
@@ -69,8 +82,8 @@ impl Harness {
         }
         tx.commit().await.expect("commit mind");
 
-        let routed = Arc::new(store.served_knowledge());
-        let port = MindKnowledgePort::new(store.pool(), routed.clone());
+        let routed = Arc::new(RoutedKnowledgeStore::new(Arc::clone(&tenants)));
+        let port = MindKnowledgePort::new(tenants, routed.clone());
         Self {
             _dir: dir,
             pool: store.pool(),
@@ -139,7 +152,7 @@ fn collection_of(mind: &str) -> String {
 fn bound_scope(principal: &str) -> Scope {
     let mut scope: Scope =
         serde_json::from_value(json!({ "scope_id": MIND })).expect("scope JSON matches the schema");
-    bind_caller(&mut scope, principal);
+    bind_caller(&mut scope, principal, TENANT, SESSION);
     scope
 }
 

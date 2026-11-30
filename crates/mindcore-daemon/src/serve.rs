@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 
 use mindcore_base::knowledge::KnowledgeScope;
 use mindcore_runtime::{journal_dir, AdoptionRoute, MindcoreServe, MindcoreSurface, ServeFaces};
-use mindcore_sqlite::MindStore;
+use mindcore_sqlite::{MindStore, TenantAuthorities};
 use serde_json::json;
 use spoke_connect::remote::{
     connect_responder, ConnectResponder, ConnectResponderOptions, MemoryAdmission, RemoteIdentity,
@@ -36,7 +36,7 @@ use tokio::signal::unix::{signal, SignalKind};
 use tokio::task::JoinSet;
 
 use crate::config::{hex32, DaemonConfig};
-use crate::lock::StoreLock;
+use crate::lock::{host_database, StoreLock};
 use crate::transport::{GatedTransport, UnixSocketTransport};
 use crate::DaemonError;
 
@@ -258,25 +258,42 @@ impl Drop for BoundSocket {
 
 /// Runs the serving phase of the lifecycle order: store, journal, surface, listen, accept, drain.
 ///
-/// `store_path` is the caller's one canonical resolution, the same path the lock was taken on; it is
-/// opened here unchanged. The lock arrives held and is dropped last, after every live session has
+/// `store_path` is the authority root: the caller's one canonical resolution, the same path the
+/// lock was taken on. The host's memory database lives under it, and each tenant's directory is
+/// created by the tenant cache (`tenant-authority.md` §1.5). The lock arrives held and is dropped last, after every live session has
 /// been told to close.
 pub async fn run(
     config: DaemonConfig,
     store_path: PathBuf,
     lock: StoreLock,
 ) -> Result<(), DaemonError> {
-    let store = MindStore::open(&store_path)
+    let database = host_database(&store_path);
+    let store = MindStore::open(&database)
         .await
-        .map_err(|error| DaemonError::Store(format!("{}: {error}", store_path.display())))?;
+        .map_err(|error| DaemonError::Store(format!("{}: {error}", database.display())))?;
     let pool = store.pool();
+    let tenants = match TenantAuthorities::open(store_path.clone()).await {
+        SpokeResult::Ok(tenants) => Arc::new(tenants),
+        SpokeResult::Reject(reject) => {
+            pool.close().await;
+            return Err(DaemonError::Store(format!(
+                "{}: {}",
+                reject.code, reject.message
+            )));
+        }
+    };
     if let Err(error) = journal_root(&config.journal.dir).await {
         pool.close().await;
         return Err(error);
     }
-    let surface = match MindcoreServe::new(store, false, journal_dir(config.journal.dir.clone()))
-        .surface(faces(&config))
-        .await
+    let surface = match MindcoreServe::new(
+        store,
+        tenants,
+        false,
+        journal_dir(config.journal.dir.clone()),
+    )
+    .surface(faces(&config))
+    .await
     {
         SpokeResult::Ok(surface) => Arc::new(surface),
         SpokeResult::Reject(reject) => {
@@ -329,6 +346,18 @@ pub async fn run(
     pool.close().await;
     drop(lock);
     settle(serving, removed, &config.socket_path)
+}
+
+/// One connection's session id: `<unix nanos>-<connection ordinal>`.
+///
+/// The shape `begin_attempt` already mints, so no dependency is added. The id dies with the
+/// process: a session does not survive a restart, which is what "session" means for attribution.
+fn mint_session(ordinal: usize) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    format!("{nanos}-{ordinal}")
 }
 
 /// The drain's last word: both faults travel.
@@ -704,13 +733,16 @@ async fn serve_connection(stream: UnixStream, id: usize, host: Arc<Host>) {
     let gated = Arc::new(GatedTransport::new(
         Arc::clone(&transport) as Arc<dyn Transport>
     ));
+    // One session per accepted connection: every knowledge request of this connection carries it,
+    // and it dies with the process, which is what "session" means for attribution.
+    let session = mint_session(id);
     let options = ConnectResponderOptions {
         transport: Arc::clone(&gated) as Arc<dyn Transport>,
         identity: RemoteIdentity { seed: host.seed },
         manifest: host.surface.manifest.clone(),
         allowlist: host.allowlist.clone(),
         peer_keys: host.peer_keys.clone(),
-        ports: Some(Arc::clone(&host.surface.ports)),
+        ports: Some(host.surface.ports_for_session(&session).await),
         invoke_timeout_ms: host.invoke_timeout_ms,
     };
     let responder = connect_responder(options).await;
@@ -948,11 +980,11 @@ fn file_type_name(file_type: &std::fs::FileType) -> &'static str {
     }
 }
 
-/// The host's peer-to-principal mapping: a peer with an entry answers its principal, any other
-/// answers `NotAuthorized`. The copy is the whole rule — nothing is read from the wire.
-fn principals(peers: BTreeMap<String, String>) -> MemoryAdmission {
+/// The host's peer-to-principal mapping: a peer with an entry answers its principal and tenant,
+/// any other answers `NotAuthorized`. The copy is the whole rule — nothing is read from the wire.
+fn principals(peers: BTreeMap<String, PeerRow>) -> MemoryAdmission {
     Arc::new(move |peer_id: &str| match peers.get(peer_id) {
-        Some(principal) => spoke_ok(principal_of(principal)),
+        Some(row) => spoke_ok(principal_of(&row.principal, &row.tenant)),
         None => spoke_reject(
             SpokeRejectCode::NotAuthorized,
             format!("peer {peer_id} is not mapped to a principal"),
@@ -961,11 +993,19 @@ fn principals(peers: BTreeMap<String, String>) -> MemoryAdmission {
     })
 }
 
-/// The `Principal` a configured principal id answers as.
-fn principal_of(principal_id: &str) -> Principal {
+/// One configured peer row as the mapping reads it: who the peer is and which tenant it serves.
+struct PeerRow {
+    principal: String,
+    tenant: String,
+}
+
+/// The `Principal` a configured peer answers as: its principal id, and the tenant in the host's
+/// own `mindcore` extension namespace — the one place a tenant can come from, since no wire member
+/// names one.
+fn principal_of(principal_id: &str, tenant: &str) -> Principal {
     serde_json::from_value(json!({
         "principal_id": principal_id,
-        "extensions": {},
+        "extensions": { "mindcore": { "tenant": tenant } },
     }))
     .expect("the configured principal matches the schema")
 }
@@ -982,11 +1022,34 @@ fn faces(config: &DaemonConfig) -> ServeFaces {
         "extensions": {},
     }))
     .expect("the daemon's manifest metadata matches the schema");
-    let peers = config
+    let peers: BTreeMap<String, PeerRow> = config
         .peers
         .iter()
-        .map(|(peer_id, peer)| (peer_id.clone(), peer.principal.clone()))
+        .map(|(peer_id, peer)| {
+            (
+                peer_id.clone(),
+                PeerRow {
+                    principal: peer.principal.clone(),
+                    tenant: peer.tenant.clone(),
+                },
+            )
+        })
         .collect();
+    // Config load refuses a principal bound to two tenants, so this collection is one entry per
+    // principal and nothing is displaced. The debug assertion states the premise the knowledge
+    // faces rely on: a collapsed map here would silently select one tenant for the other's requests.
+    let principal_tenants: BTreeMap<String, String> = peers
+        .values()
+        .map(|row| (row.principal.clone(), row.tenant.clone()))
+        .collect();
+    debug_assert!(
+        peers.values().all(|row| {
+            principal_tenants
+                .get(&row.principal)
+                .is_some_and(|tenant| *tenant == row.tenant)
+        }),
+        "every principal's entry names the tenant of its own row"
+    );
     ServeFaces {
         manifest,
         memory: None,
@@ -997,6 +1060,7 @@ fn faces(config: &DaemonConfig) -> ServeFaces {
             source: KnowledgeScope::new(&adoption.source.collection),
         }),
         principals: principals(peers),
+        principal_tenants: Arc::new(principal_tenants),
         providers: Default::default(),
         tools: Vec::new(),
     }
@@ -1043,6 +1107,7 @@ mod tests {
 
     /// A config whose every path lives under `dir`, as the phase sequence would have loaded one.
     fn config(dir: &Path) -> DaemonConfig {
+        std::fs::create_dir_all(dir.join("store.db")).expect("create the authority root");
         let seed = dir.join("seed");
         std::fs::write(&seed, SEED).expect("write seed");
         std::fs::set_permissions(&seed, std::fs::Permissions::from_mode(0o600))
@@ -1059,6 +1124,7 @@ mod tests {
                 PeerConfig {
                     public_key: PEER_KEY.to_string(),
                     principal: "prn_a".to_string(),
+                    tenant: "acme".to_string(),
                 },
             )]),
             journal: JournalConfig {
@@ -1072,26 +1138,39 @@ mod tests {
         _dir: TempDir,
         config: DaemonConfig,
         store: MindStore,
+        tenants: Arc<TenantAuthorities>,
     }
 
     impl Fixture {
         async fn open() -> Self {
             let dir = TempDir::new().expect("temporary directory");
             let config = config(dir.path());
-            let store = MindStore::open(&config.store_path)
+            let store = MindStore::open(&crate::lock::host_database(&config.store_path))
                 .await
-                .expect("open store");
+                .expect("open the host database");
+            let tenants = Arc::new(
+                match TenantAuthorities::open(config.store_path.clone()).await {
+                    SpokeResult::Ok(tenants) => tenants,
+                    SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
+                },
+            );
             Self {
                 _dir: dir,
                 config,
                 store,
+                tenants,
             }
+        }
+
+        fn tenants(&self) -> Arc<TenantAuthorities> {
+            Arc::clone(&self.tenants)
         }
 
         /// The serving side over this fixture's store. `surface` reads the store, so one fixture
         /// answers as many assemblies as a test needs.
         fn serve(self) -> MindcoreServe {
-            MindcoreServe::new(self.store, false, |_| Ok(()))
+            let tenants = self.tenants();
+            MindcoreServe::new(self.store, tenants, false, |_| Ok(()))
         }
     }
 
@@ -1135,7 +1214,7 @@ mod tests {
         );
         assert_eq!(capabilities(&surface.manifest), default_capabilities());
         assert!(
-            surface.ports.as_memory().is_none(),
+            surface.memory_ports.as_memory().is_none(),
             "the daemon composes no memory face"
         );
     }
@@ -1156,7 +1235,14 @@ mod tests {
         expected.push("spoke-history".to_string());
         expected.sort();
         assert_eq!(capabilities(&composed.manifest), expected);
-        assert!(composed.ports.as_history().is_some(), "the face is served");
+        assert!(
+            composed
+                .ports_for_session("1733020800000000000-1")
+                .await
+                .as_history()
+                .is_some(),
+            "the face is served"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1180,7 +1266,14 @@ mod tests {
         expected.push("spoke-knowledge-adoption".to_string());
         expected.sort();
         assert_eq!(capabilities(&composed.manifest), expected);
-        assert!(composed.ports.as_adoption().is_some(), "the face is served");
+        assert!(
+            composed
+                .ports_for_session("1733020800000000000-1")
+                .await
+                .as_adoption()
+                .is_some(),
+            "the face is served"
+        );
     }
 
     /// No config composes a memory face or an ownership conjunct, so neither family may ever be
@@ -1267,7 +1360,15 @@ mod tests {
             config
                 .peers
                 .iter()
-                .map(|(peer_id, peer)| (peer_id.clone(), peer.principal.clone()))
+                .map(|(peer_id, peer)| {
+                    (
+                        peer_id.clone(),
+                        PeerRow {
+                            principal: peer.principal.clone(),
+                            tenant: peer.tenant.clone(),
+                        },
+                    )
+                })
                 .collect(),
         );
         match admission("peer-a") {
@@ -1462,9 +1563,9 @@ mod tests {
             other => panic!("a file at the journal root is a journal fault, not {other:?}"),
         }
 
-        let reopened = MindStore::open(&store_path)
+        let reopened = MindStore::open(&host_database(&store_path))
             .await
-            .expect("the store reopens after the failed start");
+            .expect("the host database reopens after the failed start");
         reopened.close().await;
     }
 
@@ -2024,21 +2125,22 @@ mod tests {
         drop(bound);
     }
 
-    /// F-001 end to end: a socket path naming the store is refused, because the store is a regular
+    /// F-001 end to end: a socket path naming the host database is refused, because it is a regular
     /// file and the daemon unlinks nothing that is not a dead socket. The bytes survive.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_socket_path_naming_the_store_is_refused_and_the_store_survives() {
         let dir = TempDir::new().expect("temporary directory");
         let config = config(dir.path());
-        MindStore::open(&config.store_path)
+        let database = host_database(&config.store_path);
+        MindStore::open(&database)
             .await
-            .expect("create the store")
+            .expect("create the host database")
             .close()
             .await;
-        let bytes = std::fs::read(&config.store_path).expect("read the store");
+        let bytes = std::fs::read(&database).expect("read the host database");
         assert!(!bytes.is_empty(), "the store has content to protect");
         let collided = DaemonConfig {
-            socket_path: config.store_path.clone(),
+            socket_path: database.clone(),
             ..config.clone()
         };
         let store_path = crate::lock::canonical_store_path(&collided.store_path)
@@ -2052,22 +2154,23 @@ mod tests {
             Ok(()) => panic!("a socket path naming the store must not serve"),
         }
         assert_eq!(
-            std::fs::read(&config.store_path).expect("read the store again"),
+            std::fs::read(&database).expect("read the host database again"),
             bytes,
-            "the store survives the refusal"
+            "the database survives the refusal"
         );
     }
 
-    /// The alias form of the same case: a symlink to the store is refused as a symlink, and the
-    /// store keeps its bytes.
+    /// The alias form of the same case: a symlink to the host database is refused as a symlink, and
+    /// the database keeps its bytes.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_symlink_to_the_store_is_refused_and_the_store_survives() {
         let dir = TempDir::new().expect("temporary directory");
         let config = config(dir.path());
+        let database = host_database(&config.store_path);
         let bytes = b"the store's bytes";
-        std::fs::write(&config.store_path, bytes).expect("write the store");
+        std::fs::write(&database, bytes).expect("write the host database");
         let alias = dir.path().join("alias.sock");
-        std::os::unix::fs::symlink(&config.store_path, &alias).expect("link to the store");
+        std::os::unix::fs::symlink(&database, &alias).expect("link to the database");
         let collided = DaemonConfig {
             socket_path: alias.clone(),
             ..config.clone()
@@ -2080,9 +2183,9 @@ mod tests {
         }
         assert!(alias.exists(), "the symlink survives");
         assert_eq!(
-            std::fs::read(&config.store_path).expect("read the store"),
+            std::fs::read(&database).expect("read the host database"),
             bytes,
-            "the store survives"
+            "the database survives"
         );
     }
 
@@ -2220,15 +2323,22 @@ mod tests {
                 PeerConfig {
                     public_key: "nonsense".to_string(),
                     principal: "prn_a".to_string(),
+                    tenant: "acme".to_string(),
                 },
             )]),
             ..config(dir.path())
         };
-        let store = MindStore::open(&config.store_path)
+        let store = MindStore::open(&crate::lock::host_database(&config.store_path))
             .await
-            .expect("open the store");
+            .expect("open the host database");
+        let tenants = Arc::new(
+            match TenantAuthorities::open(config.store_path.clone()).await {
+                SpokeResult::Ok(tenants) => tenants,
+                SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
+            },
+        );
         let surface = expect_ok(
-            MindcoreServe::new(store, false, |_| Ok(()))
+            MindcoreServe::new(store, tenants, false, |_| Ok(()))
                 .surface(faces(&config))
                 .await,
             "assemble the surface the start serves",
@@ -2271,6 +2381,7 @@ mod tests {
                 PeerConfig {
                     public_key: "nonsense".to_string(),
                     principal: "prn_a".to_string(),
+                    tenant: "acme".to_string(),
                 },
             )]),
             ..config(dir.path())
@@ -2424,9 +2535,10 @@ mod tests {
             _dir,
             config,
             store,
+            tenants,
         } = Fixture::open().await;
         let surface = expect_ok(
-            MindcoreServe::new(store, false, |_| Ok(()))
+            MindcoreServe::new(store, tenants, false, |_| Ok(()))
                 .surface(faces(&config))
                 .await,
             "assemble the surface the connection serves",
@@ -2472,9 +2584,10 @@ mod tests {
             _dir,
             config,
             store,
+            tenants,
         } = Fixture::open().await;
         let surface = expect_ok(
-            MindcoreServe::new(store, false, |_| Ok(()))
+            MindcoreServe::new(store, tenants, false, |_| Ok(()))
                 .surface(faces(&config))
                 .await,
             "assemble the surface the connection serves",

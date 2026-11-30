@@ -8,12 +8,16 @@ use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mindcore_base::cognition::CARRIER_NAMESPACE;
 use mindcore_base::knowledge::{adoption_anchor_parts, KnowledgeScope};
 use mindcore_spi::{adopt_knowledge_entry, AdoptionOutcome};
-use mindcore_sqlite::{append_cognition, prune_entry_history, MindStore, PruneReport};
+use mindcore_sqlite::{
+    append_cognition, prune_entry_history, MindStore, PruneReport, RoutedKnowledgeStore,
+    TenantAuthorities,
+};
 use serde_json::{json, Map, Value};
 use spoke_operations::{
     revision_snapshots_equal_canonical, HistoryPort, KnowledgeEntryPort, SpokeReject,
@@ -31,6 +35,9 @@ static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// The scope id naming the shared source collection this lifecycle reads from.
 const SHARED_SCOPE: &str = "spc_shared";
+/// The tenant every fixture scope binds, and the session its binding carries.
+const TENANT: &str = "acme";
+const SESSION: &str = "1733020800000000000-1";
 
 fn database_path(label: &str) -> PathBuf {
     let nanos = SystemTime::now()
@@ -1277,8 +1284,36 @@ fn scope_with_selection(selection: Value) -> Scope {
 }
 
 fn principal(id: &str) -> Principal {
-    serde_json::from_value(json!({ "principal_id": id, "extensions": {} }))
-        .expect("principal JSON matches the schema")
+    serde_json::from_value(json!({
+        "principal_id": id,
+        "extensions": { "mindcore": { "tenant": TENANT } },
+    }))
+    .expect("principal JSON matches the schema")
+}
+
+/// The served history port over a tenant cache, and the admitted scope its calls carry: the tenant
+/// binding the admission writes. `root` holds the tenant directory whose `authority.sqlite3` the
+/// fixture's writer opened, so the port's authority is the writer's database.
+async fn served(root: &Path) -> (Arc<TenantAuthorities>, RoutedKnowledgeStore, Scope) {
+    let authorities = match TenantAuthorities::open(root.to_path_buf()).await {
+        SpokeResult::Ok(authorities) => Arc::new(authorities),
+        SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
+    };
+    let mut admitted = scope_of(SHARED_SCOPE);
+    mindcore_sqlite::bind_caller(&mut admitted, "peer-a", TENANT, SESSION);
+    (
+        Arc::clone(&authorities),
+        RoutedKnowledgeStore::new(authorities),
+        admitted,
+    )
+}
+
+/// The tenant directory the fixture's writer opened: `<root>/tenants/<tenant>/authority.sqlite3`.
+/// The directory is created here, so the fixture's own store opens the same file the cache names.
+fn tenant_database(root: &Path) -> PathBuf {
+    let directory = root.join("tenants").join(TENANT);
+    std::fs::create_dir_all(&directory).expect("create the tenant directory");
+    directory.join("authority.sqlite3")
 }
 
 /// The refusal one served history op answers, with its `details` members.
@@ -1309,11 +1344,13 @@ fn expect_prune_reject<T: std::fmt::Debug>(result: SpokeResult<T>, context: &str
 async fn the_history_port_maps_store_refusals_to_contract_codes() {
     let path = database_path("history-port");
     remove_database(&path);
-    let store = MindStore::open(&path).await.expect("open store");
+    let root = path.with_extension("authority");
+    let store = MindStore::open(&tenant_database(&root))
+        .await
+        .expect("open the tenant's authority");
     let shared = store.knowledge(KnowledgeScope::new("shared"));
-    let port = store.served_knowledge();
+    let (_authorities, port, admitted) = served(&root).await;
     let peer = principal("peer-a");
-    let admitted = scope_of("spc_shared");
 
     for (expected, summary) in [
         (None, REVISION_ONE),
@@ -1374,7 +1411,7 @@ async fn the_history_port_maps_store_refusals_to_contract_codes() {
             entry_id, revision, ..
         } => {
             assert_eq!(entry_id.as_str(), "entry-l");
-            assert_eq!(*revision, Some(2));
+            assert_eq!(revision, &Some(2));
         }
         other => panic!("expected a knowledge_entry snapshot, got {other:?}"),
     }
@@ -1556,11 +1593,13 @@ async fn the_history_port_maps_store_refusals_to_contract_codes() {
 async fn a_history_replay_outside_the_admitted_scope_answers_the_generic_absence() {
     let path = database_path("history-replay-visibility");
     remove_database(&path);
-    let store = MindStore::open(&path).await.expect("open store");
+    let root = path.with_extension("authority");
+    let store = MindStore::open(&tenant_database(&root))
+        .await
+        .expect("open the tenant's authority");
     let shared = store.knowledge(KnowledgeScope::new("shared"));
-    let port = store.served_knowledge();
+    let (_authorities, port, admitted) = served(&root).await;
     let peer = principal("peer-a");
-    let admitted = scope_of("spc_shared");
 
     expect_ok(
         shared
@@ -1600,11 +1639,13 @@ async fn a_history_replay_outside_the_admitted_scope_answers_the_generic_absence
 async fn the_history_port_redacts_a_stored_decode_fault() {
     let path = database_path("history-fault");
     remove_database(&path);
-    let store = MindStore::open(&path).await.expect("open store");
+    let root = path.with_extension("authority");
+    let store = MindStore::open(&tenant_database(&root))
+        .await
+        .expect("open the tenant's authority");
     let shared = store.knowledge(KnowledgeScope::new("shared"));
-    let port = store.served_knowledge();
+    let (_authorities, port, admitted) = served(&root).await;
     let peer = principal("peer-a");
-    let admitted = scope_of("spc_shared");
 
     expect_ok(
         shared

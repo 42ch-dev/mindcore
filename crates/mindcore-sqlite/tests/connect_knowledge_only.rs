@@ -21,7 +21,7 @@
 
 use std::collections::HashMap;
 use std::num::NonZeroU64;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -34,7 +34,8 @@ use tempfile::TempDir;
 
 use mindcore_base::knowledge::{adoption_anchor, KnowledgeScope};
 use mindcore_sqlite::{
-    bind_caller, validate_admission_scope, MindStore, SERVED_KNOWLEDGE_LIST_LIMIT,
+    bind_caller, validate_admission_scope, MindStore, RoutedKnowledgeStore, TenantAuthorities,
+    SERVED_KNOWLEDGE_LIST_LIMIT,
 };
 use spoke_connect::core::{
     derive_peer_id_from_ed25519_pubkey, issue_capability_token, CapabilityClaims,
@@ -61,20 +62,35 @@ const COLLECTION: &str = "wren";
 const OTHER_COLLECTION: &str = "studio";
 const OWNER_VIEWPOINT: &str = "kb_mira";
 const FOREIGN_VIEWPOINT: &str = "kb_rival";
+/// The tenant the fixture's scope binds. The registry lives inside this tenant's authority, so the
+/// fixture's writer handle and the port's authority are one database.
+const TENANT: &str = "acme";
+const SESSION: &str = "1733020800000000000-1";
 
 /// One store with the served collection plus a second collection no registry row names, and an
 /// owner-private entry only its own viewpoint sees.
 struct Fixture {
     _dir: TempDir,
     store: MindStore,
+    tenants: Arc<TenantAuthorities>,
+    /// The tenant authority database the fixture's writer opened.
+    database: PathBuf,
 }
 
 impl Fixture {
     async fn open() -> Self {
         let dir = TempDir::new().expect("temporary directory");
-        let store = MindStore::open(&dir.path().join("knowledge_connect.db"))
-            .await
-            .expect("open store");
+        let tenants = Arc::new(
+            match TenantAuthorities::open(dir.path().join("authority")).await {
+                SpokeResult::Ok(tenants) => tenants,
+                SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
+            },
+        );
+        let database = match tenants.for_tenant(TENANT).await {
+            SpokeResult::Ok(db) => db.directory.join("authority.sqlite3"),
+            SpokeResult::Reject(reject) => panic!("tenant {TENANT}: {reject:?}"),
+        };
+        let store = MindStore::open(&database).await.expect("open store");
         let wren = store.knowledge(KnowledgeScope::new(COLLECTION));
         for (entry_id, summary) in [("ke_alpha", "alpha shared"), ("ke_beta", "beta shared")] {
             expect_ok(
@@ -96,7 +112,17 @@ impl Fixture {
             "seed other-collection entry",
         );
         register_mind(&store, SCOPE_ID, COLLECTION, "ke_alpha").await;
-        Self { _dir: dir, store }
+        Self {
+            _dir: dir,
+            store,
+            tenants,
+            database,
+        }
+    }
+
+    /// The routed store over this fixture's tenant cache.
+    fn routed(&self) -> RoutedKnowledgeStore {
+        RoutedKnowledgeStore::new(Arc::clone(&self.tenants))
     }
 }
 
@@ -173,13 +199,22 @@ fn private_entry(entry_id: &str, summary: &str) -> KnowledgeEntry {
     entry
 }
 
+/// The admitted scope the fixture's face returns: the bound caller, tenant and session, as the
+/// admission callback writes them. A scope without them names no authority, so every served op
+/// refuses it before a statement — which is what the unbound cases below assert.
 fn scope_of(scope_id: &str) -> Scope {
-    serde_json::from_value(json!({ "scope_id": scope_id })).expect("scope JSON matches the schema")
+    let mut scope: Scope = serde_json::from_value(json!({ "scope_id": scope_id }))
+        .expect("scope JSON matches the schema");
+    bind_caller(&mut scope, "p_wren", TENANT, SESSION);
+    scope
 }
 
 fn viewpoint_scope(scope_id: &str, viewpoint: &str) -> Scope {
-    serde_json::from_value(json!({ "scope_id": scope_id, "viewpoint": viewpoint }))
-        .expect("scope JSON matches the schema")
+    let mut scope: Scope =
+        serde_json::from_value(json!({ "scope_id": scope_id, "viewpoint": viewpoint }))
+            .expect("scope JSON matches the schema");
+    bind_caller(&mut scope, "p_wren", TENANT, SESSION);
+    scope
 }
 
 /// The served `scope_id` plus one selection the knowledge face does not serve.
@@ -265,7 +300,7 @@ async fn connect_knowledge_session(
     let responder_peer_id = derive_peer_id_from_ed25519_pubkey(&responder_pubkey);
 
     let face = Arc::new(RemoteKnowledgeFace {
-        store: Arc::new(fixture.store.served_knowledge()),
+        store: Arc::new(fixture.routed()),
         admission,
     });
     let ports: Arc<dyn RemoteServePorts + Send + Sync> =
@@ -816,7 +851,7 @@ async fn entry_in_another_collection_is_indistinguishable_from_missing() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn owner_private_entry_stays_hidden_from_a_foreign_viewpoint() {
     let fixture = Fixture::open().await;
-    let served = fixture.store.served_knowledge();
+    let served = fixture.routed();
     let owner = viewpoint_scope(SCOPE_ID, OWNER_VIEWPOINT);
     let foreign = viewpoint_scope(SCOPE_ID, FOREIGN_VIEWPOINT);
 
@@ -887,7 +922,7 @@ async fn a_superseded_entry_is_served_like_a_missing_one() {
         "mark the served entry superseded",
     );
     assert_eq!(superseded, 2);
-    let served = fixture.store.served_knowledge();
+    let served = fixture.routed();
     let foreign = viewpoint_scope(SCOPE_ID, FOREIGN_VIEWPOINT);
 
     let marked = expect_reject(
@@ -972,7 +1007,7 @@ async fn a_marked_row_with_unreadable_payload_is_served_like_a_missing_one() {
         local.supersede_entry("ke_beta", 1, "ke_alpha").await,
         "mark the served entry superseded",
     );
-    let raw = raw_connection(&fixture._dir.path().join("knowledge_connect.db")).await;
+    let raw = raw_connection(&fixture.database).await;
     sqlx::query(
         "UPDATE knowledge_entries SET payload = '{\"broken\":' \
          WHERE collection = ? AND entry_id = 'ke_beta'",
@@ -982,7 +1017,7 @@ async fn a_marked_row_with_unreadable_payload_is_served_like_a_missing_one() {
     .await
     .expect("corrupt the marked payload");
 
-    let served = fixture.store.served_knowledge();
+    let served = fixture.routed();
     let scope = scope_of(SCOPE_ID);
     let marked = expect_reject(
         served.get_scoped_knowledge_entry(&scope, "ke_beta").await,
@@ -1177,7 +1212,7 @@ async fn a_storage_failure_names_no_table_to_the_peer() {
         None,
     )
     .await;
-    let raw = raw_connection(&fixture._dir.path().join("knowledge_connect.db")).await;
+    let raw = raw_connection(&fixture.database).await;
     sqlx::query("DROP TABLE knowledge_entries")
         .execute(&raw)
         .await
@@ -1401,7 +1436,7 @@ async fn negotiated_viewpoint_cannot_bypass_admission_or_disclosure() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unsupported_scope_selections_are_refused_by_the_served_store() {
     let fixture = Fixture::open().await;
-    let served = fixture.store.served_knowledge();
+    let served = fixture.routed();
     let selections = [
         (
             "cognition",
@@ -1473,7 +1508,7 @@ async fn unsupported_scope_selections_are_refused_by_the_served_store() {
     );
 
     let mut bound = scope_of(SCOPE_ID);
-    bind_caller(&mut bound, "p_wren");
+    bind_caller(&mut bound, "p_wren", TENANT, SESSION);
     assert_eq!(
         expect_ok(
             served.get_scoped_knowledge_entry(&bound, "ke_alpha").await,
@@ -1535,7 +1570,7 @@ async fn admission_with_an_unsupported_selection_returns_no_entries() {
 async fn served_list_refuses_a_collection_over_the_bound() {
     let fixture = Fixture::open().await;
     let bounded = KnowledgeScope::new("bounded");
-    let served = fixture.store.served_knowledge();
+    let served = fixture.routed();
     let writer = fixture.store.knowledge(bounded);
     let scope = scope_of(OTHER_SCOPE_ID);
     for index in 0..SERVED_KNOWLEDGE_LIST_LIMIT {
@@ -1652,7 +1687,7 @@ async fn served_list_refuses_a_collection_over_the_bound() {
 async fn the_served_put_is_the_anchor_gate_backstop() {
     let fixture = Fixture::open().await;
     let scope = scope_of(SCOPE_ID);
-    let served = fixture.store.served_knowledge();
+    let served = fixture.routed();
     let local = fixture.store.knowledge(KnowledgeScope::new(COLLECTION));
 
     let mut adopted = entry("ke_adopted", "an adopted copy");
@@ -1732,7 +1767,7 @@ async fn the_served_put_is_the_anchor_gate_backstop() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_scope_id_with_no_registry_row_is_not_authorized() {
     let fixture = Fixture::open().await;
-    let served = fixture.store.served_knowledge();
+    let served = fixture.routed();
     let unregistered = viewpoint_scope(OTHER_SCOPE_ID, OWNER_VIEWPOINT);
 
     let refusals = [
