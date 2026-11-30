@@ -16,16 +16,29 @@
 use async_trait::async_trait;
 use chrono::Utc;
 use sqlx::{Sqlite, Transaction};
+use std::collections::HashMap;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use mindcore_base::ids::SpaceId;
-use mindcore_sqlite::{bound_caller, bound_tenant, validate_admission_scope, TenantAuthorities};
+use mindcore_knowledge::store::GitDocumentStore;
+use mindcore_knowledge::CanonicalCompiler;
+use mindcore_spi::knowledge::{
+    Compiler, DocumentHead, DocumentRef, DocumentStore, DocumentVersion,
+};
+use mindcore_sqlite::entry::{read_claim, Claim, ClaimTarget};
+use mindcore_sqlite::{
+    bound_caller, bound_tenant, validate_admission_scope, TenantAuthorities, TenantDb,
+};
 use spoke_operations::{
     spoke_reject, GrantRequirement, ScopedKnowledgePort, SpokeRejectCode, SpokeResult,
 };
+use spoke_schemas::knowledge_entry::{KnowledgeEntryBody, KnowledgeEntryCanonicalName};
 use spoke_schemas::{KnowledgeEntry, Scope};
 
 use crate::admission;
+use crate::entry::routing::{self, Reading};
+use crate::entry::TenantRepos;
 use crate::{KNOWLEDGE_READ, KNOWLEDGE_WRITE};
 
 /// The one answer every authorization failure of the served faces gives: Connect's own
@@ -87,32 +100,48 @@ pub async fn authorize_knowledge(
 }
 
 /// The served knowledge face's port: the scope's shape, the tenant its binding selected, then the
-/// caller's live grant, then the wrapped store.
+/// caller's live grant, then — for a by-id read — the claim, then the store it routes to.
 ///
 /// The wrapped store is the storage port this face serves (`RoutedKnowledgeStore` today), and it
 /// keeps no grant rule of its own; a face that installs it directly skips this guard, so no face
 /// does. The grant read runs on the tenant's pool, so no statement of this port — the grant
 /// read included — can run before the authority is selected.
+///
+/// **A document is not a row.** The routed store serves SQLite's dynamic rows, so a document its
+/// claim routes to the file store never reaches it; this port answers those reads from the
+/// tenant's bare repository, and a claim in state `reserved` is settled against that head before
+/// either store is called (`tenant-authority.md` §4).
 pub struct MindKnowledgePort {
     authorities: Arc<TenantAuthorities>,
     store: Arc<dyn ScopedKnowledgePort + Send + Sync>,
+    repos: Arc<TenantRepos>,
 }
 
 impl MindKnowledgePort {
+    /// The port over a tenant cache and the storage port it wraps.
+    ///
+    /// The document stores are composed here from the same cache: a read that a claim routes to
+    /// the file store needs that tenant's repository, and a host has no second handle to hand it.
+    /// Opening is lazy and cached by [`TenantRepos`], so a tenant that never holds a document
+    /// never opens a repository, and the cache is bounded by the configured tenant set.
     pub fn new(
         authorities: Arc<TenantAuthorities>,
         store: Arc<dyn ScopedKnowledgePort + Send + Sync>,
     ) -> Self {
-        Self { authorities, store }
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
+        Self {
+            authorities,
+            store,
+            repos,
+        }
     }
 
-    /// Everything before the wrapped store: the admitted shape, the bound caller and tenant, and
-    /// the caller's own live grant covering every named capability.
+    /// The tenant the binding selected, before any statement of any kind.
     ///
     /// The Mind id is the space id, so the scope's `scope_id` names the space whose grants decide
     /// the call. A scope that names no tenant is the one fixed refusal: it selects no authority,
     /// and inventing one would read another tenant's grants.
-    async fn authorize(&self, scope: &Scope, capabilities: &[&str]) -> SpokeResult<()> {
+    async fn admit(&self, scope: &Scope) -> SpokeResult<Admitted> {
         match validate_admission_scope(scope) {
             SpokeResult::Ok(()) => {}
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -120,37 +149,252 @@ impl MindKnowledgePort {
         let (Some(principal), Some(tenant)) = (bound_caller(scope), bound_tenant(scope)) else {
             return refuse();
         };
-        let selected = match self.authorities.for_tenant(tenant).await {
-            SpokeResult::Ok(db) => db,
+        match self.authorities.for_tenant(tenant).await {
+            SpokeResult::Ok(authority) => SpokeResult::Ok(Admitted {
+                principal: principal.to_string(),
+                tenant: tenant.to_string(),
+                authority,
+            }),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
+    }
+
+    /// Selection, then the caller's own live grant: the whole guard the ops that the claim does
+    /// not route need.
+    async fn authorize(&self, scope: &Scope, capabilities: &[&str]) -> SpokeResult<Admitted> {
+        let admitted = match self.admit(scope).await {
+            SpokeResult::Ok(admitted) => admitted,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
+        match Self::granted(&admitted, scope, capabilities).await {
+            SpokeResult::Ok(()) => SpokeResult::Ok(admitted),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
+    }
+
+    /// The caller's own live grant covering every named capability, on the tenant's pool.
+    async fn granted(admitted: &Admitted, scope: &Scope, capabilities: &[&str]) -> SpokeResult<()> {
+        let selected = &admitted.authority;
         let space = SpaceId::new(scope.scope_id.as_str());
         let mut tx = match selected.pool.begin().await {
             Ok(tx) => tx,
             Err(_) => return storage_unavailable(),
         };
-        match authorize_knowledge(&mut tx, principal, &space, capabilities).await {
-            SpokeResult::Ok(()) => match tx.commit().await {
-                Ok(()) => SpokeResult::Ok(()),
-                Err(_) => storage_unavailable(),
-            },
-            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        if let SpokeResult::Reject(reject) =
+            authorize_knowledge(&mut tx, &admitted.principal, &space, capabilities).await
+        {
+            return SpokeResult::Reject(reject);
+        }
+        match tx.commit().await {
+            Ok(()) => SpokeResult::Ok(()),
+            Err(_) => storage_unavailable(),
         }
     }
+
+    /// One by-id read: the claim is the first statement, and it decides which store is called.
+    ///
+    /// Selection is not a statement — it names the database — and the Mind route is the one lookup
+    /// §3.3 puts beside it, because a claim is keyed by `(collection, entry_id)` and an unqualified
+    /// read resolves only the primary Mind collection. Everything after it is the claim's: no
+    /// grant statement and no store call runs before the row is read.
+    ///
+    /// The recovery direction is head first, claim second: a head that exists under a `reserved`
+    /// claim is served and the claim repaired to `published`, so no read hides a published document
+    /// and no release ever frees its id.
+    async fn read(&self, scope: &Scope, entry_id: &str) -> SpokeResult<KnowledgeEntry> {
+        let admitted = match self.admit(scope).await {
+            SpokeResult::Ok(admitted) => admitted,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let collection = match registered_collection(&admitted.authority, &scope.scope_id).await {
+            SpokeResult::Ok(collection) => collection,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let claim = match read_claim(&admitted.authority.pool, &collection, entry_id).await {
+            SpokeResult::Ok(claim) => claim,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        if let SpokeResult::Reject(reject) =
+            Self::granted(&admitted, scope, &[KNOWLEDGE_READ]).await
+        {
+            return SpokeResult::Reject(reject);
+        }
+        let route = routing::route(claim.as_ref());
+        let head = match route {
+            routing::Route::Reserved | routing::Route::File => {
+                let store = match self.repos.for_tenant(&admitted.tenant).await {
+                    SpokeResult::Ok(store) => store,
+                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                };
+                match store.head(&document(&collection, entry_id)).await {
+                    Ok(head) => (Some(store), head),
+                    Err(_) => return storage_unavailable(),
+                }
+            }
+            routing::Route::Sqlite | routing::Route::Absent => (None, None),
+        };
+        match routing::resolve(route, head.1.is_some()) {
+            Reading::File => {
+                let store = match head.0 {
+                    Some(store) => store,
+                    None => return storage_unavailable(),
+                };
+                let document = match served_document(&store, &collection, entry_id, &head.1).await {
+                    SpokeResult::Ok(document) => document,
+                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                };
+                if route == routing::Route::Reserved {
+                    if let Some(claim) = claim.as_ref() {
+                        self.repair(&admitted, claim, &collection, entry_id).await;
+                    }
+                }
+                SpokeResult::Ok(document)
+            }
+            Reading::Sqlite => self.store.get_scoped_knowledge_entry(scope, entry_id).await,
+            Reading::Absent => absent(entry_id),
+        }
+    }
+
+    /// The I2 repair that follows a served head: `reserved → published`, in its own transaction.
+    ///
+    /// The proof is the head this read just observed, which is the strongest evidence there is;
+    /// [`publish_claim`](mindcore_sqlite::entry::publish_claim) re-checks that the claim is still
+    /// this request's own reservation, so a concurrent release or publish leaves it untouched and
+    /// answers no error. A repair that cannot be written is not allowed to fail the read: the
+    /// document is already served, and the next read repairs again.
+    async fn repair(&self, admitted: &Admitted, claim: &Claim, collection: &str, entry_id: &str) {
+        let (Some(principal), Some(request)) =
+            (claim.principal_id.as_deref(), claim.request_id.as_deref())
+        else {
+            return;
+        };
+        let target = ClaimTarget {
+            collection,
+            entry_id,
+        };
+        let _ = mindcore_sqlite::entry::publish_claim(
+            &admitted.authority.pool,
+            principal,
+            request,
+            &target,
+        )
+        .await;
+    }
+}
+
+/// What an authorized call carries forward: the caller, its tenant, and that tenant's authority.
+struct Admitted {
+    principal: String,
+    tenant: String,
+    authority: Arc<TenantDb>,
+}
+
+/// The Mind's registered knowledge collection, on the tenant's authority.
+async fn registered_collection(authority: &TenantDb, mind: &str) -> SpokeResult<String> {
+    match mindcore_sqlite::minds::registered_collection(&authority.pool, mind).await {
+        SpokeResult::Ok(Some(collection)) => SpokeResult::Ok(collection),
+        SpokeResult::Ok(None) => refuse(),
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
+}
+
+fn document(collection: &str, entry_id: &str) -> DocumentRef {
+    DocumentRef {
+        collection: collection.to_string(),
+        entry_id: entry_id.to_string(),
+    }
+}
+
+/// The file store's answer for one by-id read: the head version's bytes, projected onto the wire
+/// entry shape.
+///
+/// A tombstone is a head too — the claim routes the document's whole life — and it answers absent:
+/// its bytes are empty and it names nothing to serve. `revision` is the immutable document version,
+/// the fence the write side checks, and the compiled card supplies the name, the summary and the
+/// tags.
+async fn served_document(
+    store: &GitDocumentStore,
+    collection: &str,
+    entry_id: &str,
+    head: &Option<DocumentHead>,
+) -> SpokeResult<KnowledgeEntry> {
+    let Some(head) = head else {
+        return absent(entry_id);
+    };
+    if head.deleted {
+        return absent(entry_id);
+    }
+    let version = DocumentVersion {
+        document: document(collection, entry_id),
+        version: head.version,
+    };
+    let bytes = match store.blob(&version).await {
+        Ok(bytes) => bytes,
+        Err(_) => return storage_unavailable(),
+    };
+    let compilation = match CanonicalCompiler.compile(&bytes) {
+        Ok(compilation) => compilation,
+        Err(_) => return storage_unavailable(),
+    };
+    let card = compilation.metadata;
+    let name = card
+        .as_ref()
+        .map(|card| card.canonical_path.clone())
+        .unwrap_or_else(|| entry_id.to_string());
+    let summary = card.as_ref().map(|card| card.summary.clone());
+    SpokeResult::Ok(KnowledgeEntry {
+        adoption_anchor: None,
+        body: KnowledgeEntryBody {
+            summary,
+            tags: card
+                .as_ref()
+                .map(|card| card.tags.clone())
+                .unwrap_or_default(),
+            ..KnowledgeEntryBody::default()
+        },
+        canonical_name: match KnowledgeEntryCanonicalName::try_from(name) {
+            Ok(name) => name,
+            Err(_) => return storage_unavailable(),
+        },
+        created_at: None,
+        disclosure: None,
+        entry_id: entry_id.to_string(),
+        entry_type: DOCUMENT_TYPE.to_string(),
+        extensions: HashMap::new(),
+        modules: HashMap::new(),
+        owner: None,
+        revision: Some(head.version),
+        schema_version: NonZeroU64::new(1).expect("non-zero wire baseline"),
+        source_anchor: None,
+        status: "confirmed".to_string(),
+        updated_at: None,
+    })
+}
+
+/// The wire label of a document (`tenant-authority.md` §3.2), and the compiler this face reads
+/// bytes with — the same version the write gate pinned into the commit's attribution.
+const DOCUMENT_TYPE: &str = "spec";
+
+/// One absent document: the answer a missing row gives on this face, so a read cannot tell a
+/// reservation apart from an id that never existed.
+fn absent<T>(entry_id: &str) -> SpokeResult<T> {
+    spoke_reject(
+        SpokeRejectCode::KnowledgeEntryNotFound,
+        format!("no knowledge entry {entry_id} in the admitted scope"),
+        None,
+    )
 }
 
 #[async_trait]
 impl ScopedKnowledgePort for MindKnowledgePort {
+    /// The by-id read is the only op the claim routes: a document never exists as a row, so the
+    /// wrapped store never sees an id a claim sends to the file store.
     async fn get_scoped_knowledge_entry(
         &self,
         scope: &Scope,
         entry_id: &str,
     ) -> SpokeResult<KnowledgeEntry> {
-        match self.authorize(scope, &[KNOWLEDGE_READ]).await {
-            SpokeResult::Ok(()) => {}
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-        }
-        self.store.get_scoped_knowledge_entry(scope, entry_id).await
+        self.read(scope, entry_id).await
     }
 
     /// A put is authorized on both capabilities: Connect reads the entry through `get` before it
@@ -167,7 +411,7 @@ impl ScopedKnowledgePort for MindKnowledgePort {
             .authorize(scope, &[KNOWLEDGE_WRITE, KNOWLEDGE_READ])
             .await
         {
-            SpokeResult::Ok(()) => {}
+            SpokeResult::Ok(_) => {}
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         }
         self.store
@@ -175,12 +419,14 @@ impl ScopedKnowledgePort for MindKnowledgePort {
             .await
     }
 
+    /// The list is unchanged: it serves the registered collection's rows, and a document is not a
+    /// row, so no claim is consulted (§4, last paragraph).
     async fn list_scoped_knowledge_entries(
         &self,
         scope: &Scope,
     ) -> SpokeResult<Vec<KnowledgeEntry>> {
         match self.authorize(scope, &[KNOWLEDGE_READ]).await {
-            SpokeResult::Ok(()) => {}
+            SpokeResult::Ok(_) => {}
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         }
         self.store.list_scoped_knowledge_entries(scope).await
