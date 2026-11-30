@@ -1178,10 +1178,9 @@ fn encode_targets(targets: &[AdmittedTarget<'_>]) -> SpokeResult<String> {
 
 /// `[{"collection":…,"entry_id":…,"version":…}]` sorted by `(collection, entry_id, version)`.
 ///
-/// §4.1 sorts by `(collection, entry_id)` and refuses only a repeated *triple*, so one document
-/// may legitimately be declared at two versions. The pair is therefore not total over an
-/// admissible declaration, and ordering by it alone would let two spellings of one declaration
-/// encode differently; `version` is the tie-breaker that makes the stored value canonical. The
+/// §4.1 refuses a document declared twice (`DEPENDENCY_DUPLICATE`), so the pair is total over an
+/// admissible declaration. `version` stays the last sort key anyway: it costs nothing, and it keeps
+/// the stored spelling canonical for any declaration the gate admits. The
 /// value is rebuilt from the parsed declaration, never copied from request bytes.
 fn encode_dependencies(dependencies: &[Dependency]) -> SpokeResult<String> {
     let mut dependencies = dependencies.to_vec();

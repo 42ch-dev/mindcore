@@ -2,6 +2,7 @@
 //! the bare-Git store.
 
 pub mod authority;
+pub mod deps;
 pub mod intent;
 pub mod receipt;
 
