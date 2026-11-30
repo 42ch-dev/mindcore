@@ -156,14 +156,14 @@ function sourceDir(dirs, repo) {
  * moved on still builds the declared corpus. A pin the checkout does not contain is exit 2 rather
  * than a silent fallback to HEAD.
  */
-function pinnedSource(dirs, commits, repo) {
+function pinnedSource(dirs, commits, repo, remediation = `fetch it or pass --commit ${repo}=<40 hex>`) {
   const dir = sourceDir(dirs, repo);
   const commit = commits.get(repo) ?? PINS[repo];
   if (!/^[0-9a-f]{40}$/.test(commit)) throw new Exit(2, `${repo}: pin ${commit} is not a 40-hex commit`);
   try {
     git(dir, ["cat-file", "-e", `${commit}^{commit}`], "utf8");
   } catch {
-    throw new Exit(2, `${repo}: ${dir} does not contain pinned commit ${commit}; fetch it or pass --commit ${repo}=<40 hex>`);
+    throw new Exit(2, `${repo}: ${dir} does not contain pinned commit ${commit}; ${remediation}`);
   }
   const remotes = git(dir, ["remote"], "utf8").trim().split("\n");
   if (!remotes.includes("origin")) throw new Exit(2, `${dir}: no origin remote to record for ${repo}`);
@@ -172,7 +172,7 @@ function pinnedSource(dirs, commits, repo) {
 }
 
 /** Tracked `*.md` files of one repository below the requested corpus directories. */
-function listRealDocuments({ repo, dir, commit }, collections) {
+function listRealDocuments({ repo, dir, commit }, collections, selected) {
   const documents = [];
   for (const collection of collections) {
     const prefix = CORPORA[collection];
@@ -186,7 +186,14 @@ function listRealDocuments({ repo, dir, commit }, collections) {
       const [mode, type] = record.slice(0, tab).split(" ");
       const path = record.slice(tab + 1);
       if (!path.endsWith(".md")) continue;
-      if (mode === "120000") throw new Exit(2, `${repo}: ${path} is a tracked symbolic link, refusing to copy it`);
+      // Only a document the bucket selects is refused; a link the bucket never reads is skipped, so
+      // it aborts neither the build nor the check and never enters the collision set (D22).
+      if (mode === "120000") {
+        if (selected.includes(collection)) {
+          throw new Exit(2, `${repo}: ${path} is a tracked symbolic link, refusing to copy it`);
+        }
+        continue;
+      }
       if (type !== "blob") continue;
       documents.push({ repo, collection, path, entry_id: path.slice(prefix.length + 1, -3) });
     }
@@ -289,13 +296,17 @@ export function deriveDocument(bucket, n, pool) {
 /**
  * Every document of the pinned sources: each pinned repository below every corpus directory.
  * Disambiguation runs over this whole set, so a ref does not depend on which bucket selects it.
+ * A tracked link outside the bucket's selection is skipped rather than listed, so it cannot block
+ * a bucket that never reads it.
  */
-function pinnedDocuments(sources) {
+function pinnedDocuments(sources, bucket) {
+  const definition = BUCKETS[bucket];
   const documents = [];
   for (const repo of PINNED_REPOS) {
     const source = sources.get(repo);
     if (!source) throw new Exit(2, `missing source ${repo}: pass --source ${repo}=<path>`);
-    for (const doc of listRealDocuments(source, PINNED_COLLECTIONS)) documents.push(doc);
+    const selected = definition.repos.includes(repo) ? definition.collections : [];
+    for (const doc of listRealDocuments(source, PINNED_COLLECTIONS, selected)) documents.push(doc);
   }
   disambiguate(documents);
   return documents;
@@ -304,7 +315,7 @@ function pinnedDocuments(sources) {
 /** The manifest documents of one bucket, read at the pinned commits. */
 function buildDocuments(bucket, sources) {
   const definition = BUCKETS[bucket];
-  const real = pinnedDocuments(sources).filter(
+  const real = pinnedDocuments(sources, bucket).filter(
     (doc) => definition.repos.includes(doc.repo) && definition.collections.includes(doc.collection),
   );
 
@@ -468,8 +479,9 @@ function checkBucket(bucketDir, dirs) {
   // A source the manifest omits is still resolved (at the contract pin) so the omitted-source line
   // above is drift the run reports rather than an unbuildable checkout it aborts on.
   const recorded = new Map(manifest.sources.map((source) => [source.repo, source.commit]));
+  // `--check` refuses `--commit`, so its remediation names only the fetch.
   const sources = new Map();
-  for (const repo of PINNED_REPOS) sources.set(repo, pinnedSource(dirs, recorded, repo));
+  for (const repo of PINNED_REPOS) sources.set(repo, pinnedSource(dirs, recorded, repo, "fetch it"));
 
   const expected = new Map(buildDocuments(manifest.bucket, sources).map((doc) => [refKey(doc.document_ref), doc]));
   for (const doc of manifest.documents) {

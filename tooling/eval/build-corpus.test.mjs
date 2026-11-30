@@ -259,6 +259,8 @@ test('a pin the checkout does not contain exits 2', (t) => {
   ]);
   assert.equal(checked.code, 2, checked.out + checked.err);
   assert.match(checked.err, /mindcore: .* does not contain pinned commit c{40}/);
+  // The build path accepts `--commit`, so its remediation names the override.
+  assert.match(checked.err, /fetch it or pass --commit mindcore=<40 hex>/);
 });
 
 // The default pins are the contract's; a checkout lacking one refuses rather than reading HEAD.
@@ -395,6 +397,21 @@ test('--check refuses an explicit --commit instead of guessing', (t) => {
   assert.match(checked.err, /--check reads the commits in the bucket's manifest/);
 });
 
+// PR-88 thread: `--check` refuses `--commit`, so a missing recorded commit may only be remedied
+// by fetching it. Telling the user to pass a flag the same path rejects is a contradiction.
+test('--check names no --commit remediation for a missing recorded commit', (t) => {
+  const root = sandbox(t);
+  const sources = fixtureSources(root);
+  const out = join(root, 'out');
+  assert.equal(build(sources, out).code, 0);
+
+  const elsewhere = fixtureRepo(join(root, 'elsewhere'), 'mindcore', {});
+  const checked = check({ ...sources, mindcore: elsewhere }, join(out, 'bucket-100'));
+  assert.equal(checked.code, 2, checked.out + checked.err);
+  assert.match(checked.err, /does not contain pinned commit [0-9a-f]{40}; fetch it\n/);
+  assert.doesNotMatch(checked.err, /--commit/);
+});
+
 test('a usage error exits 2', () => {
   const unknown = run(['--nope']);
   assert.equal(unknown.code, 2);
@@ -476,6 +493,40 @@ test('a tracked symbolic link is refused instead of copied', (t) => {
   const built = build(sources, join(root, 'out'));
   assert.equal(built.code, 2, built.out + built.err);
   assert.match(built.err, /\.agents\/specs\/doc-000\.md is a tracked symbolic link/);
+});
+
+// PR-88 thread: only a document the bucket selects can be copied, so a link under a pinned
+// repository or collection the bucket never reads must not abort the build or the check. It also
+// stays out of the collision set, so it cannot decide another document's ref.
+test('a tracked symbolic link outside the bucket selection is skipped', (t) => {
+  const root = sandbox(t);
+  const sources = fixtureSources(root, (i) => (i === 0 ? 'overview.md' : `doc-${String(i).padStart(3, '0')}.md`));
+  const target = join(root, 'outside.md');
+  writeFileSync(target, '# outside the source\n');
+
+  // nexus is not in bucket-100, and mindcore's docs/ is not one of its collections.
+  sources.nexus = fixtureRepo(join(root, 'nexus-fixture'), 'nexus', {});
+  mkdirSync(join(sources.nexus.dir, '.agents', 'specs'), { recursive: true });
+  symlinkSync(target, join(sources.nexus.dir, '.agents', 'specs', 'overview.md'));
+  sources.nexus.commit = commit(sources.nexus.dir, 'symlinked document');
+  mkdirSync(join(sources.mindcore.dir, 'docs'), { recursive: true });
+  symlinkSync(target, join(sources.mindcore.dir, 'docs', 'guide.md'));
+  sources.mindcore.commit = commit(sources.mindcore.dir, 'symlinked docs document');
+
+  const out = join(root, 'out');
+  const built = build(sources, out);
+  assert.equal(built.code, 0, built.out + built.err);
+
+  const bucketDir = join(out, 'bucket-100');
+  const manifest = JSON.parse(readFileSync(join(bucketDir, 'manifest.json'), 'utf8'));
+  // Neither link was copied, and the nexus link never entered the collision set: mindcore's own
+  // overview keeps the unprefixed ref.
+  assert.ok(!existsSync(join(bucketDir, 'docs')), 'a non-selected collection was copied');
+  const refs = manifest.documents.map((doc) => `${doc.document_ref.collection}/${doc.document_ref.entry_id}`);
+  assert.ok(refs.includes('specs/overview'), refs.join(' '));
+  assert.ok(!refs.some((ref) => ref.startsWith('docs/')));
+
+  assert.equal(check(sources, bucketDir).code, 0);
 });
 
 // QC3 B4: `--check` certifies one complete bucket. A self-consistent partial manifest is legal for
