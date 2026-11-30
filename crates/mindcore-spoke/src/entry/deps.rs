@@ -320,6 +320,7 @@ mod tests {
             collection: COLLECTION,
             entry_id,
             operation: TargetOperation::Create,
+            claimed_version: None,
         }
     }
 
@@ -367,6 +368,7 @@ mod tests {
             collection: COLLECTION,
             entry_id: "spec.ours",
             operation: TargetOperation::Create,
+            claimed_version: None,
         }];
         let intent = NewIntent {
             principal_id: PRINCIPAL,

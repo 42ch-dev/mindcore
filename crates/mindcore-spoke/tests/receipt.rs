@@ -15,9 +15,9 @@ use mindcore_spoke::entry::intent::{self, Admission};
 use mindcore_spoke::entry::receipt::{receipt, Outcome, Receipt};
 use mindcore_spoke::entry::TenantRepos;
 use mindcore_sqlite::entry::{
-    read_claim, read_findings, read_intent, record_staged_commits, settle_intent, AdmittedTarget,
-    ClaimState, ClaimTarget, Dependency, DependencyMove, FindingRow, IntentState, NewIntent,
-    ReceiptState, Settlement, StagedCommit, TargetOperation,
+    read_claim, read_findings, read_intent, read_staged_commits, record_staged_commits,
+    settle_intent, AdmittedTarget, ClaimState, ClaimTarget, Dependency, DependencyMove, FindingRow,
+    IntentState, NewIntent, ReceiptState, Settlement, StagedCommit, TargetOperation,
 };
 use mindcore_sqlite::{TenantAuthorities, TenantDb};
 use spoke_operations::SpokeResult;
@@ -115,6 +115,7 @@ fn targets<'a>(entry_ids: &[&'a str]) -> Vec<AdmittedTarget<'a>> {
             collection: COLLECTION,
             entry_id,
             operation: TargetOperation::Create,
+            claimed_version: None,
         })
         .collect()
 }
@@ -146,6 +147,7 @@ async fn admit_as(
             collection: COLLECTION,
             entry_id,
             operation,
+            claimed_version: None,
         })
         .collect();
     let intent = NewIntent {
@@ -180,6 +182,7 @@ async fn admit_declaring(
             collection: COLLECTION,
             entry_id,
             operation: TargetOperation::Create,
+            claimed_version: None,
         })
         .collect();
     let intent = NewIntent {
@@ -261,6 +264,7 @@ async fn a_stale_attempt_cannot_overwrite_a_newer_witness() {
         collection: COLLECTION,
         entry_id: "spec.policy",
         operation: TargetOperation::Create,
+        claimed_version: None,
     }];
     let advanced = expect_ok(
         intent::retry(&tenant.db.pool, &observed, &second.0, LEASE, &advertised).await,
@@ -301,9 +305,22 @@ async fn a_stale_attempt_cannot_overwrite_a_newer_witness() {
         ),
         "a stale attempt cannot overwrite a newer witness"
     );
-    let stored = row(&tenant.db.pool, PRINCIPAL, REQUEST).await;
-    assert_eq!(stored.staged_commits.len(), 1);
-    assert_eq!(stored.staged_commits[0].commit, fresh.commit.0);
+    // The witness is append-only: the earlier attempt's candidate stays, the newer one joins it,
+    // and the stale write adds nothing. What a stale attempt cannot do is erase evidence.
+    let stored = expect_ok(
+        read_staged_commits(
+            &tenant.db.pool,
+            PRINCIPAL,
+            REQUEST,
+            COLLECTION,
+            "spec.policy",
+        )
+        .await,
+        "the stored witness",
+    );
+    assert_eq!(stored.len(), 2, "both attempts' candidates survive");
+    assert_eq!(stored[0].commit, old.commit.0);
+    assert_eq!(stored[1].commit, fresh.commit.0);
 }
 
 /// D37: an in-flight update whose head is still the staging base proves non-publication with one
@@ -342,6 +359,7 @@ async fn an_in_flight_update_runs_no_ancestry_query() {
         collection: COLLECTION,
         entry_id: "spec.policy",
         operation: TargetOperation::Update,
+        claimed_version: Some(1),
     }];
     let advanced = expect_ok(
         intent::retry(&tenant.db.pool, &observed, &attempt.0, LEASE, &advertised).await,
@@ -395,6 +413,7 @@ async fn a_live_marker_does_not_hide_a_published_superseded_write() {
         collection: COLLECTION,
         entry_id: "spec.policy",
         operation: TargetOperation::Create,
+        claimed_version: None,
     }];
     let advanced = expect_ok(
         intent::retry(&tenant.db.pool, &observed, &attempt.0, LEASE, &advertised).await,
@@ -830,10 +849,93 @@ async fn a_request_without_a_witness_has_no_secondary_search() {
     tenant.store.publish(&later, &v2).await.expect("publish v2");
     tenant.store.discard(&first).await.expect("the revocation");
 
+    // The witness is read after the marker, so a candidate recorded before the revocation is
+    // visible here; this request recorded none, so no publication of its own can be hidden.
     assert_eq!(
         decide(&tenant, PRINCIPAL, REQUEST).await,
         Receipt::Unknown,
         "an empty witness is evidence; a bounded search is not"
+    );
+    assert_eq!(
+        tenant.store.ancestry_queries(),
+        0,
+        "a stale witness list is never completed by walking history"
+    );
+}
+
+/// D40: the witness is append-only. A retry of one request reuses the request key, so a second
+/// attempt's step 4b must not overwrite the candidate that the first attempt published — for a
+/// single-document write that row is the only record of the publication.
+#[tokio::test]
+async fn a_retry_cannot_erase_the_candidate_the_earlier_attempt_published() {
+    let tenant = tenant().await;
+    admit(&tenant.db.pool, PRINCIPAL, REQUEST, &["spec.policy"]).await;
+    let first = tenant.store.begin_attempt().await.expect("attempt");
+    let observed = row(&tenant.db.pool, PRINCIPAL, REQUEST).await;
+    let advertised = [AdmittedTarget {
+        collection: COLLECTION,
+        entry_id: "spec.policy",
+        operation: TargetOperation::Create,
+        claimed_version: None,
+    }];
+    let advanced = expect_ok(
+        intent::retry(&tenant.db.pool, &observed, &first.0, LEASE, &advertised).await,
+        "the retry",
+    );
+    assert_eq!(advanced, Some(1));
+    let a = stage(
+        &tenant.store,
+        &first,
+        "spec.policy",
+        PRINCIPAL,
+        REQUEST,
+        None,
+    )
+    .await;
+    witness(
+        &tenant.db.pool,
+        PRINCIPAL,
+        REQUEST,
+        1,
+        "spec.policy",
+        None,
+        &a.commit.0,
+    )
+    .await;
+    tenant.store.publish(&first, &a).await.expect("publish a");
+
+    // The same request retries again; I2 never ran, so its witness is the only evidence.
+    let again = row(&tenant.db.pool, PRINCIPAL, REQUEST).await;
+    let second = tenant.store.begin_attempt().await.expect("attempt");
+    let advanced = expect_ok(
+        intent::retry(&tenant.db.pool, &again, &second.0, LEASE, &advertised).await,
+        "the retry",
+    );
+    assert_eq!(advanced, Some(2));
+    let b = stage(
+        &tenant.store,
+        &second,
+        "spec.policy",
+        PRINCIPAL,
+        REQUEST,
+        Some(1),
+    )
+    .await;
+    witness(
+        &tenant.db.pool,
+        PRINCIPAL,
+        REQUEST,
+        2,
+        "spec.policy",
+        Some(&a.commit.0),
+        &b.commit.0,
+    )
+    .await;
+
+    assert_eq!(
+        decide(&tenant, PRINCIPAL, REQUEST).await,
+        Receipt::Committed(vec![published("spec.policy", 1, a.commit.0.clone())]),
+        "the earlier attempt's candidate survives the retry's witness"
     );
 }
 
@@ -994,7 +1096,7 @@ async fn a_persisted_receipt_answers_the_same_state_after_a_restart() {
     // witness column is cleared, and the attempt is revoked — so nothing but row 2 can answer.
     advance_versions(&tenant.store, "spec.policy", 1, 65).await;
     let cleared = sqlx::query(
-        "UPDATE write_intents SET staged_commits = '[]' WHERE principal_id = ? AND request_id = ?",
+        "DELETE FROM knowledge_staged_commits WHERE principal_id = ? AND request_id = ?",
     )
     .bind(PRINCIPAL)
     .bind(REQUEST)

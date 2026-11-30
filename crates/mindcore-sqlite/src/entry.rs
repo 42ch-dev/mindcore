@@ -80,9 +80,9 @@ pub struct Dependency {
 /// the candidate it staged (`commit`). `write-entry-orchestration.md` §2.2, "The publication
 /// witness is staged, then proved by reachability".
 ///
-/// Stored in `write_intents.staged_commits` in the intent's target input order, one object per
-/// document. `base` is what keeps an in-flight poll cheap: `head == base` proves the attempt has
-/// not published yet with one ref read and no ancestry query.
+/// Stored in `knowledge_staged_commits`, append-only, in the intent's target input order: one row
+/// per `(target, candidate)` that step 4b staged. `base` is what keeps an in-flight poll cheap:
+/// `head == base` proves the attempt has not published yet with one ref read and no ancestry query.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StagedCommit {
     pub collection: String,
@@ -143,7 +143,6 @@ pub struct WriteIntent {
     pub tool: String,
     pub compiler: String,
     pub targets: Vec<IntentTarget>,
-    pub staged_commits: Vec<StagedCommit>,
     pub dependencies: Vec<Dependency>,
     pub state: IntentState,
     /// The live attempt credential of the most recent attempt.
@@ -209,6 +208,8 @@ pub struct AdmittedTarget<'a> {
     pub collection: &'a str,
     pub entry_id: &'a str,
     pub operation: TargetOperation,
+    /// The head version the fence observed; `None` for a create (the id was absent).
+    pub claimed_version: Option<u64>,
 }
 
 /// The claim inventory states.
@@ -338,9 +339,9 @@ pub async fn insert_intent_row(
     let inserted = sqlx::query(
         "INSERT INTO write_intents (\
              principal_id, request_id, session_id, request_digest, tool, compiler, targets, \
-             staged_commits, dependencies, state, attempt, attempt_seq, lease_expires_at, receipt, \
-             outcomes, created_at, updated_at\
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, '[]', ?, 'staging', NULL, 0, ?, NULL, NULL, ?, ?)",
+             dependencies, state, attempt, attempt_seq, lease_expires_at, receipt, outcomes, \
+             created_at, updated_at\
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'staging', NULL, 0, ?, NULL, NULL, ?, ?)",
     )
     .bind(intent.principal_id)
     .bind(intent.request_id)
@@ -525,8 +526,8 @@ pub async fn read_intent(
 ) -> SpokeResult<Option<WriteIntent>> {
     let row = sqlx::query(
         "SELECT principal_id, request_id, session_id, request_digest, tool, compiler, targets, \
-                staged_commits, dependencies, state, attempt, attempt_seq, lease_expires_at, \
-                receipt, outcomes, created_at, updated_at \
+                dependencies, state, attempt, attempt_seq, lease_expires_at, receipt, outcomes, \
+                created_at, updated_at \
          FROM write_intents WHERE principal_id = ? AND request_id = ?",
     )
     .bind(principal_id)
@@ -546,13 +547,17 @@ pub async fn read_intent(
     }
 }
 
-/// Record the candidate commit of every target, at step 4b (`write-entry-orchestration.md` §2.2,
-/// the publication witness).
+/// Record the candidates this attempt staged, at step 4b (`write-entry-orchestration.md` §2.2,
+/// "The publication witness is staged, then proved by reachability").
 ///
-/// The write is guarded by `attempt_seq`: the witness belongs to the attempt that staged the
-/// candidates, so an older caller that resumes after a release and a retry cannot overwrite a newer
-/// attempt's list. A row that moved (retry, release, settlement) answers `false`, and the caller must
-/// treat that as "this attempt no longer owns the witness" rather than retrying the write.
+/// **Append-only.** Each call inserts one row per `(target, candidate)`; nothing deletes a witness.
+/// A retry of one request reuses the request key and, for a single-document write, adds no decision
+/// ref and no settled record, so an earlier attempt's candidate is the only evidence that it
+/// published — a single overwritten column would lose it. `attempt_seq` is the caller's own fence:
+/// the write is accepted only while the intent is still `staging` at that sequence, so a caller that
+/// resumed after a release and a retry cannot add a candidate to the newer attempt's generation.
+/// A row that moved answers `false`, and the caller must treat that as "this attempt no longer owns
+/// step 4b", not retry the insert.
 pub async fn record_staged_commits(
     pool: &SqlitePool,
     principal_id: &str,
@@ -560,30 +565,88 @@ pub async fn record_staged_commits(
     attempt_seq: i64,
     commits: &[StagedCommit],
 ) -> SpokeResult<bool> {
-    let commits = match serde_json::to_string(commits) {
-        Ok(commits) => commits,
-        Err(error) => {
-            return storage(
-                "the staged commits could not be encoded",
-                &sqlx::Error::Protocol(error.to_string()),
-            )
-        }
-    };
-    let updated = sqlx::query(
-        "UPDATE write_intents SET staged_commits = ?, updated_at = ? \
-         WHERE principal_id = ? AND request_id = ? AND state = 'staging' AND attempt_seq = ?",
+    let mut tx = ok!(begin(pool, "the witness transaction").await);
+    let current: Result<Option<i64>, sqlx::Error> = sqlx::query_scalar(
+        "SELECT attempt_seq FROM write_intents WHERE principal_id = ? AND request_id = ? \
+         AND state = 'staging'",
     )
-    .bind(commits)
-    .bind(now_stamp())
     .bind(principal_id)
     .bind(request_id)
-    .bind(attempt_seq)
-    .execute(pool)
+    .fetch_optional(&mut *tx)
     .await;
-    match updated {
-        Ok(result) => SpokeResult::Ok(result.rows_affected() == 1),
-        Err(error) => storage("the staged commits could not be recorded", &error),
+    match current {
+        Ok(Some(sequence)) if sequence == attempt_seq => {}
+        Ok(_) => {
+            ok!(commit(tx, "the witness transaction").await);
+            return SpokeResult::Ok(false);
+        }
+        Err(error) => return storage("the write intent could not be read", &error),
     }
+    let now = now_stamp();
+    for commit in commits {
+        let inserted = sqlx::query(
+            "INSERT INTO knowledge_staged_commits (\
+                 principal_id, request_id, document_collection, document_entry_id, base, candidate, \
+                 created_at\
+             ) VALUES (?, ?, ?, ?, ?, ?, ?) \
+             ON CONFLICT (principal_id, request_id, document_collection, document_entry_id, \
+                          candidate) DO NOTHING",
+        )
+        .bind(principal_id)
+        .bind(request_id)
+        .bind(&commit.collection)
+        .bind(&commit.entry_id)
+        .bind(&commit.base)
+        .bind(&commit.commit)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await;
+        if let Err(error) = inserted {
+            return storage("the staged commit could not be recorded", &error);
+        }
+    }
+    ok!(commit(tx, "the witness transaction").await);
+    SpokeResult::Ok(true)
+}
+
+/// Every witness this principal's request records for one target, in insertion order.
+///
+/// The read is per `(request, collection, entry)` because the witness is append-only: a retry adds
+/// candidates beside the earlier attempt's, and the decider must see all of them.
+pub async fn read_staged_commits(
+    pool: &SqlitePool,
+    principal_id: &str,
+    request_id: &str,
+    collection: &str,
+    entry_id: &str,
+) -> SpokeResult<Vec<StagedCommit>> {
+    let rows = sqlx::query(
+        "SELECT document_collection, document_entry_id, base, candidate \
+         FROM knowledge_staged_commits \
+         WHERE principal_id = ? AND request_id = ? \
+           AND document_collection = ? AND document_entry_id = ? \
+         ORDER BY created_at, candidate",
+    )
+    .bind(principal_id)
+    .bind(request_id)
+    .bind(collection)
+    .bind(entry_id)
+    .fetch_all(pool)
+    .await;
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(error) => return storage("the staged commits could not be read", &error),
+    };
+    SpokeResult::Ok(
+        rows.iter()
+            .map(|row| StagedCommit {
+                collection: row.get(0),
+                entry_id: row.get(1),
+                base: row.get(2),
+                commit: row.get(3),
+            })
+            .collect(),
+    )
 }
 
 /// Every `staging` intent whose lease expired, oldest lease first, bounded by `limit`.
@@ -743,7 +806,8 @@ pub async fn read_claim_row(
     entry_id: &str,
 ) -> SpokeResult<Option<Claim>> {
     let row = sqlx::query(
-        "SELECT collection, entry_id, state, principal_id, request_id, created_at, updated_at \
+        "SELECT collection, entry_id, state, principal_id, request_id, \
+                created_at, updated_at \
          FROM knowledge_claims WHERE collection = ? AND entry_id = ?",
     )
     .bind(collection)
@@ -1340,11 +1404,11 @@ fn encode_dependencies(dependencies: &[Dependency]) -> SpokeResult<String> {
 }
 
 fn decode_intent(row: &sqlx::sqlite::SqliteRow) -> SpokeResult<WriteIntent> {
-    let state: String = row.get(9);
+    let state: String = row.get(8);
     let Some(state) = IntentState::parse(&state) else {
         return corrupt("state", &state);
     };
-    let receipt: Option<String> = row.get(13);
+    let receipt: Option<String> = row.get(12);
     let receipt = match receipt {
         Some(receipt) => match ReceiptState::parse(&receipt) {
             Some(parsed) => Some(parsed),
@@ -1354,9 +1418,7 @@ fn decode_intent(row: &sqlx::sqlite::SqliteRow) -> SpokeResult<WriteIntent> {
     };
     let targets: String = row.get(6);
     let targets = ok!(decode_json("targets", &targets));
-    let staged_commits: String = row.get(7);
-    let staged_commits = ok!(decode_json("staged_commits", &staged_commits));
-    let dependencies: String = row.get(8);
+    let dependencies: String = row.get(7);
     let dependencies = ok!(decode_json("dependencies", &dependencies));
     SpokeResult::Ok(WriteIntent {
         principal_id: row.get(0),
@@ -1366,16 +1428,15 @@ fn decode_intent(row: &sqlx::sqlite::SqliteRow) -> SpokeResult<WriteIntent> {
         tool: row.get(4),
         compiler: row.get(5),
         targets,
-        staged_commits,
         dependencies,
         state,
-        attempt: row.get(10),
-        attempt_seq: row.get(11),
-        lease_expires_at: row.get(12),
+        attempt: row.get(9),
+        attempt_seq: row.get(10),
+        lease_expires_at: row.get(11),
         receipt,
-        outcomes: row.get(14),
-        created_at: row.get(15),
-        updated_at: row.get(16),
+        outcomes: row.get(13),
+        created_at: row.get(14),
+        updated_at: row.get(15),
     })
 }
 

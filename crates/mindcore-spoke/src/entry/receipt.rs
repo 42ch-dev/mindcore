@@ -34,7 +34,8 @@ use mindcore_knowledge::store::{
 };
 use mindcore_spi::knowledge::{DocumentRef, KnowledgeError};
 use mindcore_sqlite::entry::{
-    read_intent, settle_intent, ClaimTarget, FindingRow, ReceiptState, Settlement, WriteIntent,
+    read_intent, read_staged_commits, settle_intent, ClaimTarget, FindingRow, ReceiptState,
+    Settlement, WriteIntent,
 };
 use serde::{Deserialize, Serialize};
 use spoke_operations::{spoke_reject, SpokeReject, SpokeRejectCode, SpokeResult};
@@ -128,7 +129,7 @@ pub async fn receipt(
     // A recorded candidate proved by `(base, candidate)`: one ref read when the head is the base
     // (not published, in-flight poll cheap), outright publication when it is the candidate, and one
     // ancestry query for any other head. The repair persists its answer.
-    let witness = ok!(head_evidence(store, &intent));
+    let witness = ok!(head_evidence(pool, store, &intent).await);
 
     #[cfg(test)]
     gate::park_armed(&format!("receipt-settled:{}", operation.key()));
@@ -149,8 +150,11 @@ pub async fn receipt(
         return SpokeResult::Ok(Receipt::InFlight);
     }
 
-    // 5. No settled record at the final read, no reachable candidate, no decision ref, no live
-    //    attempt: nothing published through this gate and nothing can publish.
+    // 5. No settled record, no reachable candidate, no decision ref, no live attempt: nothing
+    //    published through this gate and nothing can publish. The witness is read *after* the
+    //    marker, so the only interleaving that could add a candidate — a step 4b that precedes a
+    //    publish that precedes a revocation — is already visible here; an empty answer came from an
+    //    attempt that had not reached 4b when the marker was read, and that attempt is not live.
     SpokeResult::Ok(Receipt::Unknown)
 }
 
@@ -271,17 +275,27 @@ fn outcomes_from_record(intent: &WriteIntent, record: &SettledRecord) -> SpokeRe
 
 /// Every target's publication by this request, or `None` when any one target has none.
 ///
-/// `(base, candidate)` makes the negative answer cheap (§2.2, "The publication witness is staged,
-/// then proved by reachability"): `head == base` proves the attempt has not published yet with one
-/// ref read and no ancestry query, `head == candidate` proves publication outright, and any other
-/// head runs the ancestry query exactly once and is persisted by the caller's repair. A repair is
-/// the only path that repeats this read, so an in-flight poll never walks the document's history.
-fn head_evidence(
+/// The witness is append-only and read per target. `(base, candidate)` makes the negative answer
+/// cheap (§2.2, "The publication witness is staged, then proved by reachability"): `head == base`
+/// proves the attempt has not published yet with one ref read and no ancestry query,
+/// `head == candidate` proves publication outright, and any other head runs the ancestry query once
+/// and is persisted by the caller's repair. Every recorded candidate of the target is considered,
+/// so a later attempt cannot hide an earlier one's publication.
+async fn head_evidence(
+    pool: &SqlitePool,
     store: &GitDocumentStore,
     intent: &WriteIntent,
 ) -> SpokeResult<Option<Vec<Outcome>>> {
     let mut outcomes = Vec::with_capacity(intent.targets.len());
     for target in &intent.targets {
+        let witness = ok!(read_staged_commits(
+            pool,
+            &intent.principal_id,
+            &intent.request_id,
+            &target.collection,
+            &target.entry_id,
+        )
+        .await);
         let document_ref = DocumentRef {
             collection: target.collection.clone(),
             entry_id: target.entry_id.clone(),
@@ -290,22 +304,20 @@ fn head_evidence(
             return SpokeResult::Ok(None);
         };
         let mut publication = None;
-        for witness in intent.staged_commits.iter().filter(|witness| {
-            witness.collection == target.collection && witness.entry_id == target.entry_id
-        }) {
-            if witness.base.as_deref() == Some(head.commit.as_str()) {
+        for row in &witness {
+            if row.base.as_deref() == Some(head.commit.as_str()) {
                 // The attempt staged against exactly this head and has not moved it: not published,
                 // and no ancestry query is needed.
                 continue;
             }
-            if head.commit == witness.commit {
-                publication = Some((head.head.version, witness.commit.clone()));
+            if head.commit == row.commit {
+                publication = Some((head.head.version, row.commit.clone()));
                 break;
             }
-            if ok!(document(store.reaches(&witness.commit, &head.commit))) {
+            if ok!(document(store.reaches(&row.commit, &head.commit))) {
                 publication = Some((
-                    ok!(document(store.witness_version(&witness.commit))),
-                    witness.commit.clone(),
+                    ok!(document(store.witness_version(&row.commit))),
+                    row.commit.clone(),
                 ));
                 break;
             }
@@ -558,6 +570,7 @@ mod tests {
                 collection: COLLECTION,
                 entry_id,
                 operation: TargetOperation::Create,
+                claimed_version: None,
             })
             .collect();
         let intent = mindcore_sqlite::entry::NewIntent {
@@ -663,6 +676,7 @@ mod tests {
                 collection: COLLECTION,
                 entry_id,
                 operation: TargetOperation::Create,
+                claimed_version: None,
             })
             .collect::<Vec<_>>();
         let advanced = match mindcore_sqlite::entry::advance_intent(
@@ -868,7 +882,6 @@ mod tests {
                 },
             ],
             dependencies: Vec::new(),
-            staged_commits: Vec::new(),
             state: mindcore_sqlite::entry::IntentState::Staging,
             attempt: None,
             attempt_seq: 0,

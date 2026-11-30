@@ -175,7 +175,7 @@ async fn columns_of(pool: &SqlitePool, table: &str) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn the_three_tables_carry_exactly_the_declared_columns() {
+async fn every_declared_table_carries_exactly_the_declared_columns() {
     let temp = TempDir::new().expect("temporary root");
     let db = tenant(&temp, "columns").await;
 
@@ -190,7 +190,6 @@ async fn the_three_tables_carry_exactly_the_declared_columns() {
                 "tool",
                 "compiler",
                 "targets",
-                "staged_commits",
                 "dependencies",
                 "state",
                 "attempt",
@@ -212,6 +211,18 @@ async fn the_three_tables_carry_exactly_the_declared_columns() {
                 "request_id",
                 "created_at",
                 "updated_at",
+            ],
+        ),
+        (
+            "knowledge_staged_commits",
+            vec![
+                "principal_id",
+                "request_id",
+                "document_collection",
+                "document_entry_id",
+                "base",
+                "candidate",
+                "created_at",
             ],
         ),
         (
@@ -302,6 +313,7 @@ async fn each_declared_index_exists_with_its_partial_predicate() {
         ("idx_write_intents_lease", "WHERE state = 'staging'"),
         ("idx_knowledge_claims_reserved", "WHERE state = 'reserved'"),
         ("idx_knowledge_write_findings_document", ""),
+        ("idx_knowledge_staged_commits_target", ""),
     ];
     for (name, predicate) in expected {
         let sql: Option<String> =
@@ -1068,6 +1080,7 @@ fn admitted<'a>(
             collection: &target.collection,
             entry_id: &target.entry_id,
             operation,
+            claimed_version: None,
         })
         .collect()
 }
@@ -1917,6 +1930,7 @@ async fn a_retry_must_name_exactly_the_persisted_targets() {
         collection: "c1",
         entry_id: "spec.c",
         operation: TargetOperation::Create,
+        claimed_version: None,
     });
     assert_refused(
         advance_intent(&db.pool, "p1", "r1", 0, "a1", LEASE, &extra).await,

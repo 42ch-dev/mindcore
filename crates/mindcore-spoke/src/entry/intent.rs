@@ -209,6 +209,7 @@ mod tests {
             collection: COLLECTION,
             entry_id,
             operation: TargetOperation::Create,
+            claimed_version: None,
         }
     }
 

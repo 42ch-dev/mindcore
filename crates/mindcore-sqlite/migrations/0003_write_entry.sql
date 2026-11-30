@@ -25,11 +25,6 @@ CREATE TABLE write_intents (
     targets          TEXT NOT NULL
                      CHECK (json_valid(targets) AND json_type(targets) = 'array'
                             AND json_array_length(targets) > 0),
-    -- The witness this request staged, one entry per target, written at step 4b: the base commit it
-    -- staged against and the candidate it staged. [{"collection","entry_id","base","commit"}],
-    -- '[]' until 4b; `base` makes an in-flight poll one ref read with no ancestry query.
-    staged_commits   TEXT NOT NULL DEFAULT '[]'
-                     CHECK (json_valid(staged_commits) AND json_type(staged_commits) = 'array'),
     -- The declared dependencies, (collection, entry_id, version) ascending; '[]' for none.
     dependencies     TEXT NOT NULL
                      CHECK (json_valid(dependencies) AND json_type(dependencies) = 'array'),
@@ -56,6 +51,26 @@ CREATE TABLE write_intents (
 CREATE INDEX idx_write_intents_lease
     ON write_intents (lease_expires_at)
     WHERE state = 'staging';
+
+-- ── Publication witness ──
+-- Append-only: step 4b inserts one row per (target, candidate) and nothing deletes it. A retry of one
+-- request reuses the request key and, for a single-document write, adds no decision ref and no
+-- settled record, so an earlier attempt's candidate is the only evidence that it published; a single
+-- overwritten column could lose it. `base` is the head the attempt staged against, which makes an
+-- in-flight poll one ref read with no ancestry query.
+CREATE TABLE knowledge_staged_commits (
+    principal_id        TEXT NOT NULL CHECK (length(principal_id) > 0),
+    request_id          TEXT NOT NULL,
+    document_collection TEXT NOT NULL CHECK (length(document_collection) > 0),
+    document_entry_id   TEXT NOT NULL CHECK (length(document_entry_id) > 0),
+    base                TEXT CHECK (base IS NULL OR length(base) = 40),
+    candidate           TEXT NOT NULL CHECK (length(candidate) = 40),
+    created_at          TEXT NOT NULL,
+    PRIMARY KEY (principal_id, request_id, document_collection, document_entry_id, candidate)
+) WITHOUT ROWID;
+
+CREATE INDEX idx_knowledge_staged_commits_target
+    ON knowledge_staged_commits (document_collection, document_entry_id);
 
 -- ── Document id claims ──
 -- `absent` is the unclaimed state and has no row. `legacy_occupied` is written once by activation
