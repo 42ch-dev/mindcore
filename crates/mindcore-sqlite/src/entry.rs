@@ -1272,7 +1272,11 @@ pub async fn is_activated(pool: &SqlitePool) -> SpokeResult<bool> {
             .fetch_optional(pool)
             .await;
     match marker {
-        Ok(Some(_)) => SpokeResult::Ok(true),
+        // Presence alone is not activation. A marker carrying any other value — hand-written, or
+        // left by a version whose seed never ran — must not admit document writes while the
+        // `legacy_occupied` rows it should have produced are missing: that is how a document would
+        // shadow a live SQLite citation.
+        Ok(Some(value)) => SpokeResult::Ok(value == ACTIVATION_ACTIVE),
         Ok(None) => SpokeResult::Ok(false),
         Err(error) => storage("the activation marker could not be read", &error),
     }

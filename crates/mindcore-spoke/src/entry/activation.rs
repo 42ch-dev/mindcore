@@ -8,8 +8,10 @@
 //! `legacy_occupied` is written once and never leaves the table: the seed is its only writer and
 //! no rule un-reserves it, so a document can never shadow a live SQLite citation.
 //!
-//! [`require_activated`] is the gate's marker read (`tenant-authority.md` §3.3): an absent marker
-//! refuses a document write as `INVALID_INPUT {reason: ACTIVATION_REQUIRED}`, the wire spelling.
+//! [`require_activated`] is the gate's marker read (`tenant-authority.md` §3.3): a marker that is
+//! absent, or present with any value other than [`ACTIVATION_ACTIVE`], refuses a document write as
+//! `INVALID_INPUT {reason: ACTIVATION_REQUIRED}`, the wire spelling. Presence alone would admit
+//! writes on a tenant whose seed never ran.
 //! Before the marker exists a `spec.`-prefixed id stays a dynamic row and takes the SQLite path
 //! unchanged; after it, every such id is in the claim inventory.
 //!
@@ -227,7 +229,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_marker_row_with_another_value_admits_and_activation_writes_nothing() {
+    async fn a_marker_row_with_another_value_does_not_activate() {
         let fixture = fixture().await;
         let pool = &fixture.db.pool;
         insert_entry(pool, "spec.a").await;
@@ -239,9 +241,13 @@ mod tests {
         .await
         .expect("a hand-written marker row");
 
-        expect_ok(
-            require_activated(pool).await,
-            "the marker's presence is the activation fact",
+        // Presence is not activation: a row carrying another value must not admit document writes
+        // while the `legacy_occupied` rows its seed would have produced are missing.
+        let reject = expect_reject(require_activated(pool).await, "the gate");
+        assert_eq!(
+            reason(&reject),
+            Some(ACTIVATION_REQUIRED),
+            "a marker with another value is not an activated tenant"
         );
         assert_eq!(
             expect_ok(activate(pool).await, "activate"),
