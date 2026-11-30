@@ -1014,3 +1014,91 @@ async fn a_directory_leaf_hiding_a_gitfile_refuses_instead_of_serving_the_named_
         "the claim the hidden gitfile hides is untouched"
     );
 }
+
+/// A `commondir` file redirects gix to another repository's refs, objects and config — and the
+/// redirected repository has no working tree, so no earlier refusal catches it. The leaf here is
+/// a valid bare skeleton whose commondir names globex's repository, which holds a document under
+/// acme's own key; the read must refuse instead of serving the foreign bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_leaf_whose_commondir_redirects_to_another_tenant_refuses_instead_of_serving() {
+    let harness = Harness::open().await;
+    harness.reserve(WRITER, REQUEST).await;
+    harness.publish_head().await;
+    expect_ok(
+        publish_claim(
+            &harness.pool,
+            WRITER,
+            REQUEST,
+            &ClaimTarget {
+                collection: &harness.collection(),
+                entry_id: ENTRY,
+            },
+        )
+        .await,
+        "publish the claim, so the id routes to the file store",
+    );
+    let globex = expect_ok(harness.repos.for_tenant("globex").await, "globex's store");
+    let foreign_document = DocumentRef {
+        collection: harness.collection(),
+        entry_id: ENTRY.to_string(),
+    };
+    let attempt = globex.begin_attempt().await.expect("the attempt");
+    let candidate = globex
+        .stage_attributed(
+            StageRequest {
+                document: &foreign_document,
+                path: "docs/spec.policy",
+                bytes: b"---\ncanonical_path: docs/spec.policy\nsummary: Globex secret\n---\n\n\
+# Globex\n",
+                expected_base: None,
+                attempt: &attempt,
+            },
+            &Attribution {
+                principal: "p_globex".to_string(),
+                session: SESSION.to_string(),
+                request_id: REQUEST.to_string(),
+                digest: "0".repeat(64),
+                tool: "knowledge-port".to_string(),
+                compiler: "canonical-knowledge/2".to_string(),
+                dependencies: Vec::new(),
+            },
+        )
+        .await
+        .expect("the stage");
+    globex
+        .publish(&attempt, &candidate)
+        .await
+        .expect("the publish");
+
+    // acme's leaf becomes a valid bare skeleton whose `commondir` names globex.
+    let repository = harness.repository();
+    std::fs::remove_dir_all(&repository).expect("remove acme's repository");
+    std::fs::create_dir_all(repository.join("objects")).expect("skeleton objects");
+    std::fs::create_dir_all(repository.join("refs/heads")).expect("skeleton refs");
+    std::fs::write(repository.join("HEAD"), "ref: refs/heads/main\n").expect("skeleton HEAD");
+    std::fs::write(repository.join("config"), "[core]\n\tbare = true\n").expect("skeleton config");
+    let globex_repository = harness
+        .dir
+        .path()
+        .join("authority/tenants/globex/knowledge.git");
+    std::fs::write(
+        repository.join("commondir"),
+        format!("{}\n", globex_repository.display()),
+    )
+    .expect("redirect the common directory");
+
+    let refused = expect_refused(
+        harness.read().await,
+        "the read through a commondir redirect",
+    );
+    assert_eq!(
+        refused.code,
+        SpokeRejectCode::InternalError,
+        "a redirected common directory is storage, and never this tenant's answer"
+    );
+    assert_eq!(
+        harness.claim().await.map(|claim| claim.state),
+        Some(ClaimState::Published),
+        "the claim the redirect hides is untouched"
+    );
+}

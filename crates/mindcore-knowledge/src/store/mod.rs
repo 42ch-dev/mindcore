@@ -840,7 +840,14 @@ impl ReadOnlyStore {
     /// repository that never passed the caller's checks. A working tree is refused, the bounded
     /// ref-lock timeouts stay, and no object or ref is touched.
     pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, KnowledgeError> {
-        let path = path.as_ref().to_path_buf();
+        // The view keeps the leaf's resolved form, so every comparison it makes — and
+        // `path()`, which names what was opened — is on the same real directory.
+        let path = std::fs::canonicalize(path.as_ref()).map_err(|_| {
+            KnowledgeError::ProviderFailed(format!(
+                "{} is not usable as a store: the path cannot be resolved",
+                path.as_ref().display()
+            ))
+        })?;
         let repo = gix::open_opts(
             &path,
             gix::open::Options::default()
@@ -853,6 +860,25 @@ impl ReadOnlyStore {
             return Err(KnowledgeError::ProviderFailed(format!(
                 "{} is not usable as a store: a bare repository is required",
                 path.display()
+            )));
+        }
+        // The common directory is where this repository's shared state — refs,
+        // objects, config — was actually resolved. A `commondir` file inside the
+        // leaf redirects that resolution to another repository, and the redirected
+        // repository has no working tree, so the work-tree refusal above cannot catch
+        // it. The common directory must be exactly the leaf that was opened: the
+        // repository read is the directory judged, not whatever a file inside it names.
+        let common = std::fs::canonicalize(repo.to_thread_local().common_dir()).map_err(|_| {
+            KnowledgeError::ProviderFailed(format!(
+                "{} names a common directory that cannot be resolved",
+                path.display()
+            ))
+        })?;
+        if common != path {
+            return Err(KnowledgeError::ProviderFailed(format!(
+                "{} redirects to the common directory {}",
+                path.display(),
+                common.display()
             )));
         }
         Ok(Self {
