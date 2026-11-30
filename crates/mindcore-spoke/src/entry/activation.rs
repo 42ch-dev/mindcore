@@ -12,6 +12,13 @@
 //! refuses a document write as `INVALID_INPUT {reason: ACTIVATION_REQUIRED}`, the wire spelling.
 //! Before the marker exists a `spec.`-prefixed id stays a dynamic row and takes the SQLite path
 //! unchanged; after it, every such id is in the claim inventory.
+//!
+//! **Wiring is deferred, deliberately.** Nothing calls [`require_activated`] or [`activate`] yet:
+//! the daemon's startup call and the write path's gate check are `knowledge-write-admission`
+//! tasks 2 and 6, which own the per-tenant selection and the wire split those call sites need. Until
+//! they land, a document write is not refused with `ACTIVATION_REQUIRED` and no tenant is seeded
+//! automatically. The gap is stated here so it is visible rather than implied, and the plan that
+//! closes it is named.
 
 use mindcore_sqlite::entry;
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
