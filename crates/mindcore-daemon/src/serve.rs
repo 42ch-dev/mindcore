@@ -36,7 +36,7 @@ use tokio::signal::unix::{signal, SignalKind};
 use tokio::task::JoinSet;
 
 use crate::config::{hex32, DaemonConfig};
-use crate::lock::StoreLock;
+use crate::lock::{host_database, StoreLock};
 use crate::transport::{GatedTransport, UnixSocketTransport};
 use crate::DaemonError;
 
@@ -258,19 +258,21 @@ impl Drop for BoundSocket {
 
 /// Runs the serving phase of the lifecycle order: store, journal, surface, listen, accept, drain.
 ///
-/// `store_path` is the caller's one canonical resolution, the same path the lock was taken on; it is
-/// opened here unchanged. The lock arrives held and is dropped last, after every live session has
+/// `store_path` is the authority root: the caller's one canonical resolution, the same path the
+/// lock was taken on. The host's memory database lives under it, and each tenant's directory is
+/// created by the tenant cache (`tenant-authority.md` §1.5). The lock arrives held and is dropped last, after every live session has
 /// been told to close.
 pub async fn run(
     config: DaemonConfig,
     store_path: PathBuf,
     lock: StoreLock,
 ) -> Result<(), DaemonError> {
-    let store = MindStore::open(&store_path)
+    let database = host_database(&store_path);
+    let store = MindStore::open(&database)
         .await
-        .map_err(|error| DaemonError::Store(format!("{}: {error}", store_path.display())))?;
+        .map_err(|error| DaemonError::Store(format!("{}: {error}", database.display())))?;
     let pool = store.pool();
-    let tenants = match TenantAuthorities::open(authority_root(&store_path)).await {
+    let tenants = match TenantAuthorities::open(store_path.clone()).await {
         SpokeResult::Ok(tenants) => Arc::new(tenants),
         SpokeResult::Reject(reject) => {
             pool.close().await;
@@ -344,22 +346,6 @@ pub async fn run(
     pool.close().await;
     drop(lock);
     settle(serving, removed, &config.socket_path)
-}
-
-/// The tenant authority root: `<store>.authority` beside the store file.
-///
-/// The root holds one directory per tenant under `tenants/`, which is the layout
-/// `tenant-authority.md` §1.5 fixes one level down (`<root>/tenants/<tenant>/authority.sqlite3`).
-/// It is derived from the store path so two daemons in one directory never share a tenant tree,
-/// and the host's memory database stays a file of its own — no store file is migrated (compass D4).
-///
-/// shortcut: the root is a sibling of the store file rather than the store path itself; task 6
-/// ("startup activation and wiring proof") adopts the store path as the directory root, which is
-/// also where the lock and the startup warm move.
-fn authority_root(store_path: &Path) -> PathBuf {
-    let mut root = store_path.as_os_str().to_os_string();
-    root.push(".authority");
-    PathBuf::from(root)
 }
 
 /// One connection's session id: `<unix nanos>-<connection ordinal>`.
@@ -1110,6 +1096,7 @@ mod tests {
 
     /// A config whose every path lives under `dir`, as the phase sequence would have loaded one.
     fn config(dir: &Path) -> DaemonConfig {
+        std::fs::create_dir_all(dir.join("store.db")).expect("create the authority root");
         let seed = dir.join("seed");
         std::fs::write(&seed, SEED).expect("write seed");
         std::fs::set_permissions(&seed, std::fs::Permissions::from_mode(0o600))
@@ -1147,11 +1134,11 @@ mod tests {
         async fn open() -> Self {
             let dir = TempDir::new().expect("temporary directory");
             let config = config(dir.path());
-            let store = MindStore::open(&config.store_path)
+            let store = MindStore::open(&crate::lock::host_database(&config.store_path))
                 .await
-                .expect("open store");
+                .expect("open the host database");
             let tenants = Arc::new(
-                match TenantAuthorities::open(authority_root(&config.store_path)).await {
+                match TenantAuthorities::open(config.store_path.clone()).await {
                     SpokeResult::Ok(tenants) => tenants,
                     SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
                 },
@@ -1565,9 +1552,9 @@ mod tests {
             other => panic!("a file at the journal root is a journal fault, not {other:?}"),
         }
 
-        let reopened = MindStore::open(&store_path)
+        let reopened = MindStore::open(&host_database(&store_path))
             .await
-            .expect("the store reopens after the failed start");
+            .expect("the host database reopens after the failed start");
         reopened.close().await;
     }
 
@@ -2127,21 +2114,22 @@ mod tests {
         drop(bound);
     }
 
-    /// F-001 end to end: a socket path naming the store is refused, because the store is a regular
+    /// F-001 end to end: a socket path naming the host database is refused, because it is a regular
     /// file and the daemon unlinks nothing that is not a dead socket. The bytes survive.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_socket_path_naming_the_store_is_refused_and_the_store_survives() {
         let dir = TempDir::new().expect("temporary directory");
         let config = config(dir.path());
-        MindStore::open(&config.store_path)
+        let database = host_database(&config.store_path);
+        MindStore::open(&database)
             .await
-            .expect("create the store")
+            .expect("create the host database")
             .close()
             .await;
-        let bytes = std::fs::read(&config.store_path).expect("read the store");
+        let bytes = std::fs::read(&database).expect("read the host database");
         assert!(!bytes.is_empty(), "the store has content to protect");
         let collided = DaemonConfig {
-            socket_path: config.store_path.clone(),
+            socket_path: database.clone(),
             ..config.clone()
         };
         let store_path = crate::lock::canonical_store_path(&collided.store_path)
@@ -2155,22 +2143,23 @@ mod tests {
             Ok(()) => panic!("a socket path naming the store must not serve"),
         }
         assert_eq!(
-            std::fs::read(&config.store_path).expect("read the store again"),
+            std::fs::read(&database).expect("read the host database again"),
             bytes,
-            "the store survives the refusal"
+            "the database survives the refusal"
         );
     }
 
-    /// The alias form of the same case: a symlink to the store is refused as a symlink, and the
-    /// store keeps its bytes.
+    /// The alias form of the same case: a symlink to the host database is refused as a symlink, and
+    /// the database keeps its bytes.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_symlink_to_the_store_is_refused_and_the_store_survives() {
         let dir = TempDir::new().expect("temporary directory");
         let config = config(dir.path());
+        let database = host_database(&config.store_path);
         let bytes = b"the store's bytes";
-        std::fs::write(&config.store_path, bytes).expect("write the store");
+        std::fs::write(&database, bytes).expect("write the host database");
         let alias = dir.path().join("alias.sock");
-        std::os::unix::fs::symlink(&config.store_path, &alias).expect("link to the store");
+        std::os::unix::fs::symlink(&database, &alias).expect("link to the database");
         let collided = DaemonConfig {
             socket_path: alias.clone(),
             ..config.clone()
@@ -2183,9 +2172,9 @@ mod tests {
         }
         assert!(alias.exists(), "the symlink survives");
         assert_eq!(
-            std::fs::read(&config.store_path).expect("read the store"),
+            std::fs::read(&database).expect("read the host database"),
             bytes,
-            "the store survives"
+            "the database survives"
         );
     }
 
@@ -2328,11 +2317,11 @@ mod tests {
             )]),
             ..config(dir.path())
         };
-        let store = MindStore::open(&config.store_path)
+        let store = MindStore::open(&crate::lock::host_database(&config.store_path))
             .await
-            .expect("open the store");
+            .expect("open the host database");
         let tenants = Arc::new(
-            match TenantAuthorities::open(authority_root(&config.store_path)).await {
+            match TenantAuthorities::open(config.store_path.clone()).await {
                 SpokeResult::Ok(tenants) => tenants,
                 SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
             },
