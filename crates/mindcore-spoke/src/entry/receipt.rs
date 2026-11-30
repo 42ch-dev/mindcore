@@ -867,9 +867,9 @@ mod tests {
         );
     }
 
-    /// D35: with no recorded witness there is no secondary search — the honest answer is `unknown`,
-    /// not a bounded walk that ran out of depth. The fixture stages and publishes a *foreign*
-    /// request, then revokes; the intent itself never recorded a candidate.
+    /// The fallback walk is positive evidence only (D43): the fixture publishes a *foreign* request,
+    /// so the walk finds no commit carrying this request's attribution and proves nothing. The
+    /// answer stays `unknown`, which is the only answer a miss can support.
     #[tokio::test]
     async fn an_intent_with_no_recorded_witness_answers_unknown_after_another_request_published() {
         let fixture = fixture().await;

@@ -1,10 +1,16 @@
 -- Additive changes to the write entry's records, appended rather than edited into 0003.
 --
--- `0003_write_entry.sql` landed in this same iteration and has never shipped in a release, but it is
--- already applied in development authorities and in every checkout that ran a build carrying it, so
--- it is treated as published: `store.rs` states the embedded set is append-only, and sqlx refuses a
--- changed applied migration with `VersionMismatch`, which would stop the tenant from opening at all.
--- A schema change therefore appends here.
+-- `0003_write_entry.sql` is treated as published even though it has never shipped in a release: it is
+-- already applied in development authorities and in every checkout that ran a build carrying it, and
+-- sqlx refuses a changed applied migration with `VersionMismatch`, which would stop the tenant from
+-- opening at all. `store.rs` states the same rule, so a schema change appends here.
+--
+-- The findings table is rebuilt rather than altered (SQLite cannot widen a primary key in place), and
+-- the rebuild does not carry rows over. That is safe by construction rather than by luck: the only
+-- writer of this table is the settlement path, which ships in this same migration set, so a database
+-- that has the table but not the writer cannot hold a row. A database that somehow did would lose
+-- rows here, and that is the accepted cost of getting the principal into the key before the first
+-- release; there is no principal to backfill from.
 
 -- ── Publication witness ──
 -- Append-only: step 4b inserts one row per (target, candidate) and nothing deletes it. A retry of one
