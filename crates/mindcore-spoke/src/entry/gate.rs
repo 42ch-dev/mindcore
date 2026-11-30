@@ -2961,61 +2961,65 @@ mod tests {
         assert!(attempt_refs(&fixture).is_empty(), "no attempt was minted");
     }
 
-    // QC1-03: a lost I1′ install race answers a named retryable refusal, never `Ok`.
+    // QC1-03 / QC1-R2-03: a real lost I1′ install answers a named retryable refusal, never `Ok`.
     //
-    // Two calls of one request can both reach I1′ on the same generation. The winner installs its
-    // attempt, refuses a moved dependency and releases; the loser's guarded update then matches
-    // nothing, and the decider — no publication, no receipt — answers `unknown`. `unknown` is a
-    // receipt lookup, not a put result: answering it as `Ok` reports a write that moved no head as
-    // a success.
+    // Two admissions of one request reach I1′ on the same generation. The loser drives the gate
+    // from a blocking thread — the thread the responder runs its admission on — and parks at the
+    // gate's pre-install seam, after its attempt is minted and **before** `intent::retry`. The park
+    // holds no SQLite connection, but it does hold an async worker if the caller is a task: sqlx
+    // returns a finished connection on a worker, so a parked *task* starves a one-connection pool.
+    // The blocking thread is the shape production uses and the only one that leaves the winner a
+    // connection to take.
     //
-    // The winner's interleaving cannot be driven concurrently with the loser: the winner needs the
-    // tenant's single connection, which a parked loser holds for the length of the park. So the
-    // winner's aftermath is built with the same production calls its own refusal leaves behind
-    // (`intent::retry`, then `sweep::release` — the gate's `unwind`), and the loser's install is
-    // the armed fault, which is exactly the state its guarded update would find.
-    #[tokio::test]
+    // The winner installs its attempt and releases its generation with the production calls its
+    // own refusal leaves behind (`intent::retry`, then `sweep::release` — the gate's `unwind`), as
+    // a second admission of the same request would. The loser's guarded update then names the
+    // sequence it read before the park and matches nothing.
+    //
+    // The assertions pin the losing state rather than a fabricated one: the winner's released
+    // generation is unchanged by the loser (same `attempt_seq`, no attempt installed over it, still
+    // `Released`), nothing published, no receipt — and the loser's answer is `WRITE_UNSETTLED`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_lost_install_race_refuses_instead_of_reporting_a_write() {
         let fixture = fixture().await;
-        let request = GateRequest {
-            principal_id: PRINCIPAL,
-            session_id: SESSION,
-            request_id: "req-lost",
-            request_digest: &digest(34),
-            tool: "knowledge-port",
-            targets: vec![target("spec.a", None, &document(PATH_A, "part", "A."))],
-            dependencies: None,
-            lease_expires_at: LEASE,
-        };
-        // I1: the intent and its reservation, exactly as this request's own admission leaves them.
-        let observed = {
-            expect_ok(
-                mindcore_sqlite::entry::insert_intent(
-                    &fixture.db.pool,
-                    &NewIntent {
+        receipt::gate::arm("gate-install:peer.acme/req-lost");
+        // A parked task is a stuck test if an assertion below fails first: the guard releases the
+        // seam on every exit path, so a failing case answers instead of hanging the harness.
+        struct Unpark;
+        impl Drop for Unpark {
+            fn drop(&mut self) {
+                receipt::gate::release("gate-install:peer.acme/req-lost");
+            }
+        }
+        let _unpark = Unpark;
+        let loser = tokio::task::spawn_blocking({
+            let pool = fixture.db.pool.clone();
+            let store = Arc::clone(&fixture.store);
+            move || {
+                let request_digest = digest(34);
+                tokio::runtime::Handle::current().block_on(async move {
+                    let request = GateRequest {
                         principal_id: PRINCIPAL,
-                        request_id: "req-lost",
                         session_id: SESSION,
-                        request_digest: &digest(34),
+                        request_id: "req-lost",
+                        request_digest: &request_digest,
                         tool: "knowledge-port",
-                        compiler: compiler::VERSION,
-                        targets: &[AdmittedTarget {
-                            collection: COLLECTION,
-                            entry_id: "spec.a",
-                            operation: TargetOperation::Create,
-                        }],
-                        dependencies: &[],
+                        targets: vec![target("spec.a", None, &document(PATH_A, "part", "A."))],
+                        dependencies: None,
                         lease_expires_at: LEASE,
-                    },
-                )
-                .await,
-                "the intent row",
-            );
-            row(&fixture, "req-lost").await
-        };
+                    };
+                    super::write(&pool, &store, &request).await
+                })
+            }
+        });
+        receipt::gate::wait_until_parked("gate-install:peer.acme/req-lost");
 
-        // The winner: I1′ installs its attempt, then its generation is released. A release is what
-        // the gate's `unwind` calls after any refusal that follows an install.
+        // The loser's own I1 is on disk and reserved, and the parked call minted its attempt in
+        // Git but has not installed it on the row: that install is the step it is parked before.
+        let observed = row(&fixture, "req-lost").await;
+
+        // The winner: I1′ installs its attempt on the observed generation, then the production
+        // release returns that generation to `released` with its attempt revoked.
         let winner = fixture
             .store
             .begin_attempt()
@@ -3030,21 +3034,28 @@ mod tests {
             intent::retry(&fixture.db.pool, &observed, &winner.0, LEASE, &admitted).await,
             "the winner's install",
         );
-        assert_eq!(installed, Some(observed.attempt_seq + 1));
         let winning = row(&fixture, "req-lost").await;
         let release = expect_ok(
             sweep::release(&fixture.db.pool, &fixture.store, &winning).await,
             "the winner's release",
         );
+        let released = row(&fixture, "req-lost").await;
+
+        // The loser resumes at I1′ and its guarded update matches nothing.
+        receipt::gate::release("gate-install:peer.acme/req-lost");
+        let reject = expect_reject(loser.await.expect("the loser"), "the loser");
+
+        // What the winner left, and what the loser could not take.
+        assert_eq!(
+            observed.state,
+            IntentState::Staging,
+            "the loser's I1 reserved the row"
+        );
+        assert_eq!(installed, Some(observed.attempt_seq + 1));
         assert!(
             matches!(release, sweep::Release::Released),
             "the winner left its generation released: {release:?}"
         );
-        assert_eq!(row(&fixture, "req-lost").await.state, IntentState::Released);
-
-        // The loser reaches I1′ after all of that, and its guarded update matches nothing.
-        faults::arm(&format!("gate-lost-install:{PRINCIPAL}/req-lost"));
-        let reject = expect_reject(gate(&fixture, &request).await, "the loser");
         assert_eq!(
             reject.code,
             SpokeRejectCode::RevisionConflict,
@@ -3055,9 +3066,23 @@ mod tests {
             head(&fixture, "spec.a").await.is_none(),
             "nothing published"
         );
+        let after = row(&fixture, "req-lost").await;
         assert_eq!(
-            row(&fixture, "req-lost").await.receipt,
-            None,
+            after.state,
+            IntentState::Released,
+            "the loser did not re-open the released generation"
+        );
+        assert_eq!(
+            after.attempt_seq, released.attempt_seq,
+            "the loser did not advance the sequence"
+        );
+        assert_eq!(
+            after.attempt.as_deref(),
+            released.attempt.as_deref(),
+            "the loser did not install an attempt over the winner's"
+        );
+        assert_eq!(
+            after.receipt, None,
             "no receipt was written for a write that never happened"
         );
     }
