@@ -2394,6 +2394,110 @@ mod tests {
         }
     }
 
+    /// A forged tenant never selects an authority: a declared namespace or an extra member beside
+    /// the binding is `INVALID_INPUT` before a statement, and the op answers the same on a scope
+    /// whose tenant it could not read. Nothing is created in either tenant.
+    #[tokio::test]
+    async fn a_forged_tenant_namespace_is_refused_and_changes_no_tenant() {
+        let temp = TempDir::new().expect("temporary root");
+        let authorities = Arc::new(
+            match TenantAuthorities::open(temp.path().join("root")).await {
+                SpokeResult::Ok(authorities) => authorities,
+                SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
+            },
+        );
+        let routed = RoutedKnowledgeStore::new(Arc::clone(&authorities));
+
+        for (label, extensions) in [
+            (
+                "a smuggled tenant namespace beside the binding",
+                json!({
+                    "mindcore_caller": binding("p_wren", "acme", "1-0"),
+                    "mindcore_tenant": { "tenant": "globex" }
+                }),
+            ),
+            (
+                "a second tenant member inside the binding",
+                json!({
+                    "mindcore_caller": {
+                        "principal": "p_wren",
+                        "tenant": "acme",
+                        "session": "1-0",
+                        "tenant_override": "globex"
+                    }
+                }),
+            ),
+        ] {
+            let scope = scope_with_extensions(extensions);
+            match validate_admission_scope(&scope) {
+                SpokeResult::Reject(reject) => {
+                    assert_eq!(reject.code, SpokeRejectCode::InvalidInput, "{label}")
+                }
+                SpokeResult::Ok(()) => panic!("{label} is refused"),
+            }
+            match routed.get_scoped_knowledge_entry(&scope, "ke_forged").await {
+                SpokeResult::Reject(reject) => assert_eq!(
+                    reject.code,
+                    SpokeRejectCode::InvalidInput,
+                    "{label} is refused before a statement: {reject:?}"
+                ),
+                SpokeResult::Ok(entry) => panic!("{label} served {entry:?}"),
+            }
+        }
+
+        for tenant in ["acme", "globex"] {
+            let db = match authorities.for_tenant(tenant).await {
+                SpokeResult::Ok(db) => db,
+                SpokeResult::Reject(reject) => panic!("{tenant}: {reject:?}"),
+            };
+            let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM knowledge_entries")
+                .fetch_one(&db.pool)
+                .await
+                .expect("count the tenant's rows");
+            assert_eq!(rows, 0, "tenant {tenant} holds no row the forgery wrote");
+        }
+    }
+
+    /// A scope whose binding carries no tenant names no authority: every op refuses it, and no
+    /// tenant is opened for it.
+    #[tokio::test]
+    async fn a_scope_without_a_tenant_is_not_authorized() {
+        let temp = TempDir::new().expect("temporary root");
+        let authorities = Arc::new(
+            match TenantAuthorities::open(temp.path().join("root")).await {
+                SpokeResult::Ok(authorities) => authorities,
+                SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
+            },
+        );
+        let routed = RoutedKnowledgeStore::new(Arc::clone(&authorities));
+        let unbound = scope_of("spc_wren");
+
+        let got = routed
+            .get_scoped_knowledge_entry(&unbound, "ke_absent")
+            .await;
+        match got {
+            SpokeResult::Reject(reject) => assert_eq!(
+                reject.code,
+                SpokeRejectCode::NotAuthorized,
+                "an unbound get: {reject:?}"
+            ),
+            SpokeResult::Ok(entry) => panic!("an unbound get served {}", entry.entry_id),
+        }
+        let listed = routed.list_scoped_knowledge_entries(&unbound).await;
+        match listed {
+            SpokeResult::Reject(reject) => assert_eq!(
+                reject.code,
+                SpokeRejectCode::NotAuthorized,
+                "an unbound list: {reject:?}"
+            ),
+            SpokeResult::Ok(entries) => panic!("an unbound list served {} entries", entries.len()),
+        }
+        assert!(
+            matches!(authorities.tenant_names(), SpokeResult::Ok(names) if names.is_empty()),
+            "no tenant directory was created for a scope that names none"
+        );
+    }
+
     fn plain_carrier(entry_id: &str) -> KnowledgeEntry {
         KnowledgeEntry {
             adoption_anchor: None,
