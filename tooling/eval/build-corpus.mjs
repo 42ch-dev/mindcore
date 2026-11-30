@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Builds one evaluation bucket from pinned source checkouts, and re-verifies an existing bucket
-// against its manifest (contract: specs/testing/eval-contract.md §2, §3).
+// against its manifest (contract: .agents/specs/testing/eval-contract.md §2, §3).
 //
 // Every real document is read from the source commit, never from a working tree, so a dirty
 // checkout changes nothing this script produces. Derived documents come from the §3 rule alone:
@@ -8,7 +8,7 @@
 
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -28,6 +28,10 @@ const CORPORA = {
   docs: "docs",
 };
 const AGENT_CORPUS = ["specs", "knowledge", "adr"];
+
+// Every directory a bucket can hold; a rebuild clears these so no document of a previous build
+// survives a pinned-set change.
+const COLLECTION_DIRS = [...AGENT_CORPUS, "docs", "derived"];
 
 // §2: bucket-100 takes mindcore's agent corpus only; bucket-1k takes all three repositories,
 // agent corpus and docs/.
@@ -206,7 +210,14 @@ export function derivationPool(real) {
   return real.filter((doc) => /\S/.test(doc.text));
 }
 
-/** §3: one derived document, a pure function of the bucket's eligible pool and `n`. */
+/**
+ * §3: one derived document, a pure function of the bucket's eligible pool and `n`.
+ *
+ * A one-block source contributes that whole block: §3 step 3 rounds the half up, and the
+ * "No whole real document" promise still holds because the second contribution is always
+ * present, so the result is never byte-equal to a real document. The contract states this
+ * explicitly; the pool rule is not narrowed here.
+ */
 export function deriveDocument(bucket, n, pool) {
   const entryId = `d-${String(n).padStart(4, "0")}`;
   const h = createHash("sha256").update(`derive/v1|${bucket}|${n}`).digest();
@@ -290,6 +301,23 @@ function buildBucket(bucket, dirs, outRoot) {
   const manifestLink = linkedComponent(bucketDir, manifestFile);
   if (manifestLink !== null) {
     throw new Exit(2, `${manifestLink} is a symbolic link; refusing to write outside the bucket`);
+  }
+  // A rebuild reproduces the bucket, so the collection trees of a previous build are cleared
+  // first: a pinned-set change otherwise leaves a stale document that `--check` reports as
+  // drift the builder itself caused. Only known collection directories are removed, and a
+  // linked one refuses the build rather than being followed.
+  for (const collection of COLLECTION_DIRS) {
+    const dir = join(bucketDir, collection);
+    let stat;
+    try {
+      stat = lstatSync(dir);
+    } catch {
+      continue; // not built yet
+    }
+    if (stat.isSymbolicLink()) {
+      throw new Exit(2, `${dir} is a symbolic link; refusing to write outside the bucket`);
+    }
+    rmSync(dir, { recursive: true, force: true });
   }
   for (const doc of documents) {
     const file = join(bucketDir, doc.document_ref.collection, `${doc.document_ref.entry_id}.md`);

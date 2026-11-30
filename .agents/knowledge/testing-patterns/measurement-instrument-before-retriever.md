@@ -137,14 +137,18 @@ and one question field shape, not the corpus, the derivation rule or the formula
 
 ## Verification
 
-A later runner can rely on the following, all of which exist without it:
+A later runner can rely on the following; the last item is a duty it must perform itself:
 
 - Rebuilding a bucket from the pinned commits reproduces byte-identical manifests and trees, and
   the drift check exits 1 listing every document whose bytes, set or `document_ref` changed.
-- `node tooling/eval/validate-questions.mjs` exits 0 on a clean question set, 1 on any violation
-  (reporting all of them, not the first), and 2 on a usage error or an unreadable input.
-- Every gold answer resolves to a real document in the bucket's manifest, and its headings resolve
-  to exactly one section id each.
+- `node tooling/eval/validate-questions.mjs --questions tooling/eval/fixtures/pilot-40.jsonl
+  --bucket <bucket-dir>` exits 0 on a clean question set, 1 on any violation (reporting all of
+  them, not the first), and 2 on a usage error or an unreadable input.
+- Every gold answer resolves to a real document in the bucket's manifest; `ANSWER_NOT_IN_BUCKET`
+  and `ANSWER_IS_DERIVED` enforce that and nothing else. Heading→section-id resolution is not
+  checked by any shipped tool: the runner must resolve each gold heading to exactly one section
+  id in the primary answer document before it measures anything, and invalidate a question whose
+  heading matches zero or two sections.
 - The four metric formulas read only `document_ref`, section id and the per-question cost triple,
   so any read path that exposes those three shapes can be measured without re-freezing the
   contract.
