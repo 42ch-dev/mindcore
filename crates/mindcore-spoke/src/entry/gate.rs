@@ -472,18 +472,11 @@ pub async fn write(
     } else {
         ReceiptState::Incomplete
     };
-    // Step 7's write. A failure here leaves the commit and the settlement standing (§2.3), so
-    // the answer is the one the next read would give: the decider repairs the row from durable
-    // evidence and this call answers that projection, never a fault dressed as success.
-    if let SpokeResult::Reject(reject) = terminal(pool, request, state, &outcomes, &moves).await {
-        let repaired =
-            ok!(receipt::receipt(pool, store, request.principal_id, request.request_id).await);
-        return match repaired {
-            // The repair read could not write either: the fault is real and the caller must know.
-            Receipt::Unknown => SpokeResult::Reject(reject),
-            answer => SpokeResult::Ok(answer),
-        };
-    }
+    // Step 7's write. §2.3 gives this row `INTERNAL_ERROR`: the commit and the settlement stand,
+    // and the answer is the refusal this call got — never a success a caller could not tell from
+    // a clean write. The row is repaired by the **next** receipt read, which is why the read-repair
+    // path has a real caller; nothing here retries or masks the failure.
+    ok!(terminal(pool, request, state, &outcomes, &moves).await);
     SpokeResult::Ok(outcome_receipt(state, outcomes))
 }
 
@@ -2357,10 +2350,11 @@ mod tests {
         let _ = request;
     }
 
-    // F6 (I2 half): the gate's step-7 write fails, the commit stands, and the answer is the
-    // projection the next read repairs from durable evidence — never a fault dressed as success.
+    // F6 (I2 half): the gate's step-7 write fails. §2.3 requires the write itself to answer
+    // `INTERNAL_ERROR` — a caller that got success could not tell a durable write had failed —
+    // and the **next** read to repair from the commit and the witness.
     #[tokio::test]
-    async fn a_failed_i2_answers_the_repaired_receipt() {
+    async fn a_failed_i2_refuses_and_the_next_read_repairs() {
         let fixture = fixture().await;
         faults::arm("gate-i2:peer.acme/req-i2");
         let request = GateRequest {
@@ -2373,13 +2367,37 @@ mod tests {
             dependencies: None,
             lease_expires_at: LEASE,
         };
-        let answer = expect_ok(gate(&fixture, &request).await, "the failed I2");
 
-        // The commit stands, and the answer is the publication it proved.
+        // First half: the write answers the refusal it got, not a success.
+        let reject = expect_reject(gate(&fixture, &request).await, "the failed I2");
+        assert_eq!(
+            reject.code,
+            SpokeRejectCode::InternalError,
+            "§2.3's step-7 row is INTERNAL_ERROR: {reject:?}"
+        );
+
+        // The commit and the settlement stand, and the row was not repaired by this call.
         assert_eq!(head(&fixture, "spec.a").await.expect("head").version, 1);
-        let outcomes = match answer {
+        assert_eq!(
+            row(&fixture, "req-i2").await.state,
+            IntentState::Staging,
+            "a failure is never written as a success"
+        );
+        let claim = expect_ok(
+            mindcore_sqlite::entry::read_claim(&fixture.db.pool, COLLECTION, "spec.a").await,
+            "the claim",
+        );
+        assert_eq!(
+            claim.as_ref().map(|claim| claim.state),
+            Some(ClaimState::Reserved),
+            "the failed I2 leaves the reservation as it found it: {claim:?}"
+        );
+
+        // Second half: the next read repairs from the commit and answers what it proves.
+        let repaired = expect_ok(gate(&fixture, &request).await, "the repaired read");
+        let outcomes = match repaired {
             Receipt::Committed(outcomes) => outcomes,
-            other => panic!("the repair answers committed, not {other:?}"),
+            other => panic!("the next read answers committed, not {other:?}"),
         };
         assert_eq!(outcomes.len(), 1);
         assert!(outcomes[0].published);
@@ -2390,7 +2408,7 @@ mod tests {
             "the repaired outcome names the published commit"
         );
 
-        // No claim was deleted: the repair promoted the reservation to `published`.
+        // The repair wrote the terminal rows: claim promoted, intent settled.
         let claim = expect_ok(
             mindcore_sqlite::entry::read_claim(&fixture.db.pool, COLLECTION, "spec.a").await,
             "the claim",
@@ -2400,16 +2418,17 @@ mod tests {
             Some(ClaimState::Published),
             "the reservation became a published claim: {claim:?}"
         );
-
-        // The row is repaired, and a second read answers the same terminal state without the fault.
         let observed = row(&fixture, "req-i2").await;
         assert_eq!(observed.state, IntentState::Settled);
         assert_eq!(observed.receipt, Some(ReceiptState::Committed));
+
+        // A third read answers the same terminal state from the row alone.
         assert_eq!(
-            expect_ok(gate(&fixture, &request).await, "the repaired replay"),
+            expect_ok(gate(&fixture, &request).await, "the persisted replay"),
             Receipt::Committed(outcomes),
             "the persisted answer is stable"
         );
+        assert_eq!(head(&fixture, "spec.a").await.expect("head").version, 1);
     }
 
     // F7: a replay of a live single write leaves an unrelated settleable decision untouched.
