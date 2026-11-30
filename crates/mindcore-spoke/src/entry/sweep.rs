@@ -48,7 +48,8 @@ pub struct SweepReport {
     pub settled: Vec<String>,
     /// Request ids released this pass, in selection order per tenant.
     pub released: Vec<String>,
-    /// Request ids whose attempt a decided batch owns, in selection order per tenant.
+    /// Request ids this pass left alone, in selection order per tenant: an attempt a decided batch
+    /// owns, or one whose release met a busy ref lock and will be retried on the next pass.
     pub skipped: Vec<String>,
     /// Refusals this pass: a tenant's whole pass, or one intent the pass could not release.
     /// Each is logged with its tenant, and a per-intent one names the request id and cause.
