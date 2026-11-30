@@ -208,15 +208,22 @@ impl Sweeper {
                         handled += 1;
                     }
                     SpokeResult::Ok(Release::NotReleased) => handled += 1,
-                    SpokeResult::Reject(reject) => {
+                    SpokeResult::Reject(_reject) => {
                         // A decision can land between the read above and `discard`; the retried
-                        // ref read decides, so a late decision is a skip, not a tenant failure.
+                        // ref read decides, so a late decision is a skip, and an unexplainable
+                        // head is one intent's failure, never a stalled tenant pass.
                         match store.has_batch(&operation) {
                             Ok(true) => {
                                 report.skipped.push(request_id);
                                 continue;
                             }
-                            Ok(false) => return Err(reject),
+                            // One intent with an unexplainable head is that intent's defect, not
+                            // the tenant's: counting it and moving on keeps every later expired
+                            // intent reachable, where aborting the pass would starve them all.
+                            Ok(false) => {
+                                report.failures += 1;
+                                continue;
+                            }
                             Err(error) => {
                                 return Err(internal(format!(
                                     "the decision of {request_id} could not be re-read: {error}"
@@ -1326,7 +1333,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn an_expired_create_with_a_head_and_no_proof_fails_the_tenant_pass() {
+    async fn an_expired_create_with_a_head_and_no_proof_is_one_failure_not_a_stalled_pass() {
         let world = world(&["acme"]).await;
         let tenant = &world.tenants["acme"];
         admit(&tenant.db, PRINCIPAL, "req-ghost", &["alpha"], EXPIRED).await;
@@ -1339,9 +1346,17 @@ mod tests {
             .await
             .expect("publish");
 
+        // A later expired intent must still be released: the unexplainable head is one intent's
+        // defect, and aborting the pass on it would starve every intent behind it.
+        admit(&tenant.db, PRINCIPAL, "req-later", &["beta"], EXPIRED).await;
+
         let report = sweep(&sweeper(&world, 64)).await;
-        assert_eq!(report.failures, 1, "a reservation with no proof is refused");
-        assert!(report.released.is_empty());
+        assert_eq!(report.failures, 1, "a reservation with no proof is counted");
+        assert_eq!(
+            report.released,
+            vec!["req-later".to_string()],
+            "the intent behind the wedged one is still released"
+        );
         assert_eq!(
             read_row(&tenant.db, PRINCIPAL, "req-ghost").await.state,
             IntentState::Staging
