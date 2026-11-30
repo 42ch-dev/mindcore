@@ -15,9 +15,9 @@ use tempfile::TempDir;
 
 use mindcore_sqlite::entry::{
     activate, advance_intent, insert_finding, insert_intent, is_activated, publish_claim,
-    read_claim, read_findings, read_intent, release_claims, reserve_claim_row, AdmittedTarget,
-    ClaimState, ClaimTarget, Dependency, DependencyMove, IntentState, IntentTarget, NewIntent,
-    TargetOperation, ACTIVATION_ACTIVE, ACTIVATION_KEY,
+    read_claim, read_findings, read_intent, release_claims, reserve_claim_row, settle_intent,
+    AdmittedTarget, ClaimState, ClaimTarget, Dependency, DependencyMove, IntentState, IntentTarget,
+    NewIntent, ReceiptState, TargetOperation, ACTIVATION_ACTIVE, ACTIVATION_KEY,
 };
 use mindcore_sqlite::{is_tenant_token, TenantAuthorities};
 use spoke_operations::{SpokeRejectCode, SpokeResult};
@@ -239,6 +239,50 @@ async fn the_three_tables_carry_exactly_the_declared_columns() {
         alive, 1,
         "the tenant pool stays open for the process's life"
     );
+}
+
+/// The repair path's claim write tolerates a reservation that no longer exists. A lease expiry can
+/// release the claim after the write published; refusing then would leave the only evidence-based
+/// repair rejecting a write that landed, on every attempt.
+#[tokio::test]
+async fn a_repair_after_the_reservation_was_released_still_settles() {
+    let temp = TempDir::new().expect("temporary root");
+    let db = tenant(&temp, "repair-release").await;
+    let targets = [IntentTarget {
+        collection: "c1".to_string(),
+        entry_id: "spec.a".to_string(),
+    }];
+    insert(&db.pool, "p1", "r1", &targets)
+        .await
+        .expect_ok("the admission");
+    sqlx::query("DELETE FROM knowledge_claims WHERE collection = ? AND entry_id = ?")
+        .bind("c1")
+        .bind("spec.a")
+        .execute(&db.pool)
+        .await
+        .expect("release the reservation");
+
+    let published = [ClaimTarget {
+        collection: "c1",
+        entry_id: "spec.a",
+    }];
+    let settled = settle_intent(
+        &db.pool,
+        "p1",
+        "r1",
+        ReceiptState::Committed,
+        "[]",
+        &published,
+        &[],
+    )
+    .await
+    .expect_ok("the repair");
+    assert!(settled, "the receipt is written despite the vanished claim");
+    let intent = read_intent(&db.pool, "p1", "r1")
+        .await
+        .expect_ok("the intent")
+        .expect("the intent exists");
+    assert_eq!(intent.receipt, Some(ReceiptState::Committed));
 }
 
 #[tokio::test]

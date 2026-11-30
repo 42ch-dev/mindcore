@@ -326,16 +326,11 @@ pub fn settled_outcome(
 #[cfg(test)]
 pub fn settle(
     repo: &Repo,
-    operation_id: &str,
+    operation: &refs::OperationId,
     batch_commit: gix::hash::ObjectId,
 ) -> Result<Option<SettledRecord>, KnowledgeError> {
     let mut pending = PendingDecisions::read(repo)?;
-    settle_with(
-        repo,
-        &mut pending,
-        &refs::OperationId::bare(operation_id)?,
-        batch_commit,
-    )
+    settle_with(repo, &mut pending, operation, batch_commit)
 }
 
 /// [`settle`] against a caller's snapshot of the pending decisions.
@@ -690,18 +685,17 @@ pub(crate) struct AttemptPending {
 fn attempt_pending(
     repo: &Repo,
     attempt: &str,
-    operation_id: &str,
+    operation: &refs::OperationId,
 ) -> Result<AttemptPending, KnowledgeError> {
     let mut pending = AttemptPending {
         operations: Vec::new(),
         shared: std::collections::BTreeSet::new(),
     };
-    let operation = refs::OperationId::bare(operation_id)?;
     for (name, commit) in repo.list_refs(&format!("{}/batch/", refs::ROOT))? {
         let Some(candidate) = refs::operation_of(&name, "batch") else {
             continue;
         };
-        if candidate == operation {
+        if &candidate == operation {
             continue;
         }
         let peer = batch::read_record(repo, commit).map_err(|error| {
@@ -1786,9 +1780,13 @@ mod tests {
             .read_ref(&crate::store::refs::batch("op-strand-1").expect("ref"))
             .expect("read")
             .expect("decision");
-        super::settle(store.repo(), "op-strand-1", batch_commit)
-            .expect("settle the first")
-            .expect("settled");
+        super::settle(
+            store.repo(),
+            &refs::OperationId::bare("op-strand-1").expect("operation id"),
+            batch_commit,
+        )
+        .expect("settle the first")
+        .expect("settled");
 
         // The second decision's credential and decision ref are untouched, and the
         // attempt is still live because a decision still holds it.
@@ -2056,7 +2054,13 @@ mod tests {
             let losing = {
                 let store = std::sync::Arc::clone(&store);
                 let operation = operation.clone();
-                std::thread::spawn(move || super::settle(store.repo(), &operation, batch_commit))
+                std::thread::spawn(move || {
+                    super::settle(
+                        store.repo(),
+                        &refs::OperationId::bare(&operation).expect("operation id"),
+                        batch_commit,
+                    )
+                })
             };
             gate.arrived().expect("the losing settle reached its gate");
 
@@ -2144,10 +2148,14 @@ mod tests {
             .expect("read")
             .expect("decision");
         assert_eq!(
-            super::settle(impatient.repo(), "op-shared-1", batch_commit)
-                .expect("settle")
-                .expect("settled")
-                .state,
+            super::settle(
+                impatient.repo(),
+                &refs::OperationId::bare("op-shared-1").expect("operation id"),
+                batch_commit,
+            )
+            .expect("settle")
+            .expect("settled")
+            .state,
             SettledState::Committed
         );
 
@@ -2339,7 +2347,11 @@ mod tests {
         );
         // And through `settle`, so the probe cannot swallow it either.
         assert!(matches!(
-            super::settle(store.repo(), "op-orphaned", batch_commit),
+            super::settle(
+                store.repo(),
+                &refs::OperationId::bare("op-orphaned").expect("operation id"),
+                batch_commit,
+            ),
             Err(mindcore_spi::knowledge::KnowledgeError::ProviderFailed(_))
         ));
         // A genuinely undecided id answers `Ok(None)` — the distinction the branch exists for. The
@@ -2348,7 +2360,11 @@ mod tests {
         // whole pass rather than proceeding with a namespace it cannot interpret.
         assert!(
             matches!(
-                super::settle(store.repo(), "op-never-decided", batch_commit),
+                super::settle(
+                    store.repo(),
+                    &refs::OperationId::bare("op-never-decided").expect("operation id"),
+                    batch_commit,
+                ),
                 Err(mindcore_spi::knowledge::KnowledgeError::ProviderFailed(_))
             ),
             "a pass over an uninterpretable namespace refuses rather than skipping the record"
@@ -2803,7 +2819,11 @@ mod tests {
 
         assert!(
             matches!(
-                super::attempt_pending(store.repo(), &attempt.0, "op-malformed-peer"),
+                super::attempt_pending(
+                    store.repo(),
+                    &attempt.0,
+                    &refs::OperationId::bare("op-malformed-peer").expect("operation id"),
+                ),
                 Err(mindcore_spi::knowledge::KnowledgeError::ProviderFailed(ref message))
                     if message.contains("malformed candidate id")
             ),
@@ -2846,7 +2866,13 @@ mod tests {
             crate::store::stage::gate::arm(&super::ownership_gate_key(store.repo(), "op-race-a"));
         let settling = {
             let store = std::sync::Arc::clone(&store);
-            std::thread::spawn(move || super::settle(store.repo(), "op-race-a", a_commit))
+            std::thread::spawn(move || {
+                super::settle(
+                    store.repo(),
+                    &refs::OperationId::bare("op-race-a").expect("operation id"),
+                    a_commit,
+                )
+            })
         };
         gate.arrived()
             .expect("the settling operation reached its ownership check");

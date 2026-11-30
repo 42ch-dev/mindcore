@@ -868,6 +868,11 @@ pub async fn publish_claim(
 /// every claim idempotently repairable and the row unsettled, which the next read repairs again.
 /// The answer is whether this call wrote the receipt; a row already `settled` keeps its state and
 /// its `updated_at`.
+///
+/// A published target's reservation that no longer exists is not a failure: the write landed, so the
+/// claim moved on — released by a lease expiry, or taken by a later request — and rewriting it would
+/// be wrong either way. Refusing instead would turn the one repair path into a permanent rejection
+/// of a write whose evidence is already durable.
 pub async fn settle_intent(
     pool: &SqlitePool,
     principal_id: &str,
@@ -879,7 +884,7 @@ pub async fn settle_intent(
 ) -> SpokeResult<bool> {
     let mut tx = ok!(begin(pool, "the receipt transaction").await);
     for target in published {
-        ok!(publish_claim_row(&mut tx, principal_id, request_id, target).await);
+        ok!(repair_claim_row(&mut tx, principal_id, request_id, target).await);
     }
     if !unpublished.is_empty() {
         ok!(release_claim_rows(&mut tx, principal_id, request_id, unpublished).await);
@@ -888,6 +893,36 @@ pub async fn settle_intent(
         ok!(settle_intent_row(&mut tx, principal_id, request_id, receipt, outcomes).await);
     ok!(commit(tx, "the receipt transaction").await);
     SpokeResult::Ok(settled)
+}
+
+/// Mark a reservation this request published, tolerating a reservation that no longer exists.
+///
+/// The repair path's write: the evidence already proves the publication, so the claim is record
+/// keeping, not a lock. A row a lease expiry released or a later request reserved keeps its own
+/// state; only this request's own `reserved` row moves to `published`.
+async fn repair_claim_row(
+    conn: &mut SqliteConnection,
+    principal_id: &str,
+    request_id: &str,
+    target: &ClaimTarget<'_>,
+) -> SpokeResult<()> {
+    let published = sqlx::query(
+        "UPDATE knowledge_claims SET state = 'published', principal_id = NULL, \
+             request_id = NULL, updated_at = ? \
+         WHERE collection = ? AND entry_id = ? \
+           AND state = 'reserved' AND principal_id = ? AND request_id = ?",
+    )
+    .bind(now_stamp())
+    .bind(target.collection)
+    .bind(target.entry_id)
+    .bind(principal_id)
+    .bind(request_id)
+    .execute(&mut *conn)
+    .await;
+    match published {
+        Ok(_) => SpokeResult::Ok(()),
+        Err(error) => storage("the document claim could not be published", &error),
+    }
 }
 
 /// Write the terminal receipt, inside the caller's transaction.
