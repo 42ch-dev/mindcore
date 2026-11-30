@@ -41,7 +41,19 @@ impl StoreLock {
     /// create is created here first, empty. This runs before `MindStore::open`, so a losing instance
     /// never opens or migrates the store. A store reachable under more than one name is refused.
     pub fn acquire(store_path: &Path) -> Result<Self, DaemonError> {
-        create_root(store_path)?;
+        Self::acquire_with(store_path, || {})
+    }
+
+    /// [`acquire`](Self::acquire) with the probe hook the first-start race test needs.
+    ///
+    /// `between_check_and_create` runs inside the root-creation step, after the absence check and
+    /// before `create_dir` — the exact window a competing start wins in. It is the same acquisition
+    /// body either way; the production entry passes a no-op, so no second implementation exists.
+    fn acquire_with(
+        store_path: &Path,
+        between_check_and_create: impl FnOnce(),
+    ) -> Result<Self, DaemonError> {
+        create_root_with(store_path, between_check_and_create)?;
         refuse_second_name(&host_database(store_path))?;
         let path = lock_path(store_path);
         let mut open = OpenOptions::new();
@@ -69,14 +81,8 @@ impl StoreLock {
 /// A root that exists as anything but a directory is a start failure naming the path: a file at
 /// that name cannot hold the tenants' directories, and every later open would fail after the lock
 /// was already taken.
-fn create_root(root: &Path) -> Result<(), DaemonError> {
-    create_root_with(root, || {})
-}
-
-/// [`create_root`] with the probe hook the first-start race test needs.
-///
-/// `between_check_and_create` runs after the absence check and before `create_dir`, which is the
-/// window a competing start wins in. The production call passes a no-op; only the test drives it.
+/// The root-creation step, with the probe hook [`StoreLock::acquire_with`] exposes. Production
+/// passes a no-op, so the acquisition body is one function for the daemon and the race test.
 fn create_root_with(
     root: &Path,
     between_check_and_create: impl FnOnce(),
@@ -626,13 +632,13 @@ mod tests {
         assert_eq!(std::fs::read(&target).expect("read"), BYTES);
     }
 
-    /// Two first starts racing the same absent root: one genuinely loses `create_dir` with
-    /// `AlreadyExists`, and that loser must reach the advisory lock and answer `LockHeld`.
+    /// One first start loses the root-creation race while the winner already holds the lock, and
+    /// **that same call** must go on to contend and answer `LockHeld`.
     ///
-    /// The race is reproduced at its exact window — the loser has already checked that the root is
-    /// absent and has not created it yet — so the winner's creation happens between those two steps.
-    /// Removing the `AlreadyExists` handler makes this test fail with the store error the round-2
-    /// code returned, which is the property under test.
+    /// The whole path is one invocation of [`StoreLock::acquire_with`]: it reaches `create_dir`,
+    /// loses with `AlreadyExists` because the winner created the root inside its probe window, then
+    /// continues to `try_lock`. The final assertion is on this call's own result, so reverting the
+    /// `AlreadyExists` branch fails here — on the losing call — and not on a nearby creation error.
     #[test]
     fn a_competing_root_creation_reaches_the_lock() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -643,24 +649,26 @@ mod tests {
         // alive past the loser's attempt: the race is "loser loses create_dir while the winner
         // already holds the lock".
         let mut winner = None;
-        let loser = create_root_with(&root, || {
-            create_root(&root).expect("the winner creates the root");
+        let loser = StoreLock::acquire_with(&root, || {
+            create_root_with(&root, || {}).expect("the winner creates the root");
             winner = Some(StoreLock::acquire(&root).expect("the winner takes the lock"));
         });
 
-        // The loser has lost `create_dir`; it must proceed to the advisory lock rather than exit.
-        match loser {
-            Ok(()) => {}
-            Err(error) => {
-                panic!("the loser must reach the lock after AlreadyExists, not exit: {error:?}")
-            }
-        }
         assert!(
             winner.is_some(),
             "the winner holds the lock through the loser's attempt"
         );
-        let contended = acquire(&root).expect_err("the loser contends for the held lock");
-        assert_held(&contended, &root);
+        // The losing call lost `create_dir`; its own answer is the contention refusal, naming the
+        // root it was given.
+        match loser {
+            Err(DaemonError::LockHeld(named)) => assert_eq!(
+                resolved(&named),
+                resolved(&root),
+                "the losing call's refusal names its own root"
+            ),
+            Err(other) => panic!("the losing call must contend, not fail otherwise: {other:?}"),
+            Ok(_) => panic!("the losing first start must not acquire the held lock"),
+        }
     }
 
     /// An unusable root parent is a config fault naming the path, not a lock failure.
