@@ -67,8 +67,9 @@ A real document is a tracked `*.md` file at the pinned commit under `.agents/spe
 `.agents/knowledge`, `.agents/adr` (the agent corpus) or `docs/`. Any other tracked file in those
 trees (`.gitkeep`, `docs/assets/*`) is not a document and is not counted.
 
-Path resolution for a source document and for a bucket file refuses symbolic links: a symlinked
-document is a build error, exit 2, never silently copied, and a link is never hashed through.
+Path resolution for a source document and for a bucket file refuses symbolic links: a symlink in a
+selected document is a build error, exit 2, never copied and never hashed through. A symlink in a
+non-selected repository or collection is skipped, and never enters the collision set.
 
 Its `document_ref` is two strings and nothing else:
 
