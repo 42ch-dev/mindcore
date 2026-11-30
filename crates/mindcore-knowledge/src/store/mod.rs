@@ -807,16 +807,29 @@ impl DocumentStore for GitDocumentStore {
 /// `repository` is the configured leaf and `directory` the tenant directory that leaf belongs to.
 /// The leaf's own existence is judged without following a link: an absent leaf has never held a
 /// head, which is a real answer and not a refusal. Everything else is a refusal, and nothing here
-/// creates, recovers or writes: a dangling link, a link loop, a permission, a repository that
-/// resolves outside the tenant directory (another tenant's store), and a leaf that is not a
-/// directory (a gitfile, which gix would follow) are all refused. A contained leaf is opened by
-/// [`ReadOnlyStore::open_read_only`], whose own checks (`common_dir` inside the leaf, no
+/// creates, recovers or writes: a link of any kind, a dangling link, a link loop, a permission, a
+/// repository that resolves outside the tenant directory (another tenant's store), and a leaf that
+/// is not a directory (a gitfile, which gix would follow) are all refused. A contained leaf is
+/// opened by [`ReadOnlyStore::open_read_only`], whose own checks (`common_dir` inside the leaf, no
 /// alternates) then decide whether it is a standalone bare repository.
+///
+/// **A repository leaf is never a link.** The writing side resolves the leaf once, at startup, and
+/// keeps that repository for the process's life; a leaf that is a link can be re-pointed under a
+/// running server, and each boundary that re-resolves it would then name a different repository
+/// (QC1-R2-02). One lifecycle closes that: the configured leaf is a directory in the tenant, all
+/// three boundaries refuse a link with the same words, and a re-point is refused by both reads
+/// rather than read from two stores.
 pub fn open_contained(
     repository: &Path,
     directory: &Path,
 ) -> Result<Option<ReadOnlyStore>, KnowledgeError> {
     match std::fs::symlink_metadata(repository) {
+        Ok(existing) if existing.is_symlink() => {
+            return Err(KnowledgeError::ProviderFailed(format!(
+                "{} is a link; a repository leaf is never followed",
+                repository.display()
+            )))
+        }
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {

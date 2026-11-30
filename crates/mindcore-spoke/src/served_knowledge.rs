@@ -281,8 +281,11 @@ impl MindKnowledgePort {
         collection: &str,
         entry_id: &str,
     ) -> SpokeResult<Option<ServedHead>> {
-        let repository = PathBuf::from(&admitted.authority.repo_path);
+        // The configured leaf, not `repo_path`'s resolved target: a repository leaf is never a
+        // link, so every boundary — this read, the write cache and export — names one path, and a
+        // link planted under a running server is refused by all three instead of followed by one.
         let directory = PathBuf::from(&admitted.authority.directory);
+        let repository = directory.join(crate::entry::authority::REPOSITORY);
         let key = document(collection, entry_id);
         let read = match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
@@ -604,6 +607,113 @@ mod tests {
         assert_ne!(
             read_on, worker,
             "the probe runs on a blocking thread, not on the runtime worker that awaits it"
+        );
+    }
+
+    /// QC1-R2-02: a served read and an export name one repository leaf, so a leaf re-pointed
+    /// under a running server cannot make them read two stores.
+    ///
+    /// The shape: the tenant's `knowledge.git` is a link to `store-a` when the server warms, a
+    /// head is published, and the link is then re-pointed at `store-b` (which holds a different
+    /// version). Both boundaries resolve the configured leaf on every call, so both refuse it —
+    /// the accepted alternative is that both read `store-a`, which the link's re-point forbids
+    /// only because the leaf is a link at all. What may never happen is one of them reading
+    /// `store-b` while the other keeps `store-a`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_re_pointed_leaf_is_refused_by_the_read_and_the_export_alike() {
+        use mindcore_knowledge::store::GitDocumentStore;
+        use mindcore_spi::knowledge::{DocumentStore, StageRequest};
+
+        let dir = tempfile::TempDir::new().expect("temporary root");
+        let authorities = match TenantAuthorities::open(dir.path().join("root")).await {
+            SpokeResult::Ok(authorities) => Arc::new(authorities),
+            SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
+        };
+        let authority = match authorities.for_tenant("acme").await {
+            SpokeResult::Ok(authority) => authority,
+            SpokeResult::Reject(reject) => panic!("acme: {reject:?}"),
+        };
+        let leaf = authority
+            .directory
+            .join(crate::entry::authority::REPOSITORY);
+        // Two contained bare repositories, both holding `spec.policy` at version 1 but with
+        // different bytes: a reader of the wrong one is visible in the answer, not only in a log.
+        for (name, body) in [
+            (
+                "store-a",
+                "---\ncanonical_path: docs/spec.policy\nsummary: A\n---\n\n# A\n",
+            ),
+            (
+                "store-b",
+                "---\ncanonical_path: docs/spec.policy\nsummary: B\n---\n\n# B\n",
+            ),
+        ] {
+            let store =
+                GitDocumentStore::init(authority.directory.join(name)).expect("bare repository");
+            let document = DocumentRef {
+                collection: "mind_wren".to_string(),
+                entry_id: "spec.policy".to_string(),
+            };
+            let attempt = store.begin_attempt().await.expect("attempt");
+            let candidate = store
+                .stage(StageRequest {
+                    document: &document,
+                    path: "docs/spec.policy",
+                    bytes: body.as_bytes(),
+                    expected_base: None,
+                    attempt: &attempt,
+                })
+                .await
+                .expect("stage");
+            store.publish(&attempt, &candidate).await.expect("publish");
+        }
+        // The configured leaf is a link at the instant the server resolves its tenant.
+        std::os::unix::fs::symlink("store-a", &leaf).expect("the contained repository link");
+
+        let port = MindKnowledgePort::new(Arc::clone(&authorities), Arc::new(UnusedStore));
+        let admitted = Admitted {
+            principal: "p_wren".to_string(),
+            authority: Arc::clone(&authority),
+        };
+        let served_before = port
+            .served_head(&admitted, "mind_wren", "spec.policy")
+            .await;
+
+        // Re-point the link under the running server: `store-b` from here on.
+        std::fs::remove_file(&leaf).expect("remove the link");
+        std::os::unix::fs::symlink("store-b", &leaf).expect("re-point the link");
+
+        let served_after = port
+            .served_head(&admitted, "mind_wren", "spec.policy")
+            .await;
+        let exported = crate::entry::export::export(
+            &dir.path().join("root"),
+            "acme",
+            "mind_wren",
+            "spec.policy",
+            1,
+            &dir.path().join("export"),
+        );
+
+        // The accepted lifecycle is that both boundaries refuse: a linked leaf is never followed,
+        // so neither reader can be moved to `store-b` while the other stays on `store-a`.
+        assert!(
+            matches!(served_before, SpokeResult::Reject(_)),
+            "a linked leaf is refused from the first read"
+        );
+        assert!(
+            matches!(served_after, SpokeResult::Reject(_)),
+            "the re-pointed leaf is refused by the served read"
+        );
+        let refused = exported.expect_err("the re-pointed leaf");
+        assert!(
+            refused.contains("is a link"),
+            "{refused} names the rule the served read applies"
+        );
+        assert!(
+            !dir.path().join("export/document.md").exists(),
+            "the refused export wrote no version from either store"
         );
     }
 }

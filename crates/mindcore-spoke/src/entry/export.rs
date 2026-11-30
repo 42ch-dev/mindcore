@@ -18,15 +18,18 @@ use mindcore_spi::knowledge::{Compiler, DocumentRef};
 use mindcore_sqlite::is_tenant_token;
 use serde::Serialize;
 
+use super::authority::REPOSITORY;
+
 /// The two files an export writes into `--out`.
 const DOCUMENT_FILE: &str = "document.md";
 const MANIFEST_FILE: &str = "manifest.json";
 
-/// The authority layout's two names (tenant-authority.md §1.5). They live here because export
-/// must not open a tenant — [`mindcore_sqlite::TenantAuthorities`] would create the directory
-/// and migrate a fresh database — and the path is read-only composed from the root instead.
+/// The tenants directory under the authority root (tenant-authority.md §1.5). It lives here
+/// because export must not open a tenant — [`mindcore_sqlite::TenantAuthorities`] would create the
+/// directory and migrate a fresh database — and the path is read-only composed from the root
+/// instead. The repository leaf's name is the one the writing side resolves, imported rather than
+/// repeated, so a served write and an export cannot disagree about which leaf they read.
 const TENANTS: &str = "tenants";
-const REPOSITORY: &str = "knowledge.git";
 
 /// Export `collection/entry_id` at `version` from tenant `tenant` under the authority `root`,
 /// writing `document.md` and `manifest.json` into `out`.
@@ -721,9 +724,9 @@ mod tests {
         fixture(dir.path()).await;
         let out = dir.path().join("export");
 
-        // Tenant `ally`'s repository is a link to `acme`'s store: the target is outside `ally`'s
-        // own directory, so the shared containment policy refuses it instead of reading another
-        // tenant's store through the alias.
+        // Tenant `ally`'s repository is a link to `acme`'s store. It is refused by its type: a
+        // repository leaf is never followed, which is the rule that also keeps a re-pointed leaf
+        // from moving one reader to a store the other never opened (QC1-R2-02).
         let ally = dir.path().join(TENANTS).join("ally");
         std::fs::create_dir_all(&ally).expect("the aliased tenant directory");
         symlink(
@@ -734,8 +737,8 @@ mod tests {
         let refused = export(dir.path(), "ally", COLLECTION, ENTRY, 1, &out)
             .expect_err("the cross-tenant repository link");
         assert!(
-            refused.contains("ally/knowledge.git") && refused.contains("outside the tenant"),
-            "{refused} names the path and the containment rule"
+            refused.contains("ally/knowledge.git") && refused.contains("is a link"),
+            "{refused} names the path and the rule"
         );
 
         // The same alias one level up: a tenant directory that is itself a link.
@@ -758,18 +761,19 @@ mod tests {
         assert_eq!(manifest["version"], 1);
     }
 
-    /// `knowledge.git` may be a link into the tenant's own directory — the layout startup and the
-    /// served read accept — so export must accept it too (QC1-06): the same bytes, through the
-    /// same read-only view.
+    /// A repository leaf is never a link — the one lifecycle that keeps a running server and an
+    /// export on one repository (QC1-R2-02). A contained link would otherwise let export resolve a
+    /// different repository from the one the writing side opened at startup, and re-pointing the
+    /// link under a bound socket would silently split the two. So export refuses a linked leaf by
+    /// its type, naming the leaf, rather than reading a store the daemon never opened.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_repository_link_inside_the_tenant_is_served_and_exported() {
+    async fn a_repository_link_is_refused_by_its_type() {
         use std::os::unix::fs::symlink;
 
         let dir = tempfile::tempdir().expect("temp dir");
         let tenant = dir.path().join(TENANTS).join(TENANT);
         std::fs::create_dir_all(&tenant).expect("the tenant directory");
-        // The store lives at `store/` and the configured leaf points at it from inside the tenant.
         let store = GitDocumentStore::init(tenant.join("store")).expect("bare repository");
         let attempt = store.begin_attempt().await.expect("attempt");
         let document = DocumentRef {
@@ -790,10 +794,16 @@ mod tests {
         symlink("store", tenant.join(REPOSITORY)).expect("the contained repository link");
 
         let out = dir.path().join("export");
-        let (bytes, manifest) = run(dir.path(), 1, &out).expect("the contained layout exports");
+        let refused = run(dir.path(), 1, &out).expect_err("the linked repository leaf");
 
-        assert_eq!(bytes, BODY.as_bytes(), "the blob's exact bytes");
-        assert_eq!(manifest["version"], 1);
+        assert!(
+            refused.contains("knowledge.git") && refused.contains("is a link"),
+            "{refused} names the leaf and the rule"
+        );
+        assert!(
+            !out.join(DOCUMENT_FILE).exists(),
+            "a refused export writes nothing"
+        );
     }
 
     /// A dangling link is refused rather than answered as an unknown tenant or an absent
