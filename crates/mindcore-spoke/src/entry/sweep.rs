@@ -40,7 +40,7 @@ use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
 use sqlx::SqlitePool;
 use tokio::runtime::Handle;
 
-use super::receipt::{receipt, Receipt};
+use super::receipt::{receipt_with, Receipt};
 use super::{intent, TenantRepos};
 
 /// The counts one pass reports (§5.1).
@@ -161,9 +161,14 @@ impl Sweeper {
                 )))
             }
         };
-        report
-            .settled
-            .extend(settled.into_iter().map(|operation| operation.key()));
+        // One tenant's pass owns its settlement list: the same principal and request id can be
+        // mid-write in two tenants, and each tenant's settled operations are counted where they
+        // happened. Deduplicating against the whole report would let one tenant swallow another's.
+        let mut settled_keys: Vec<String> = settled
+            .into_iter()
+            .map(|operation| operation.key())
+            .collect();
+        report.settled.extend(settled_keys.iter().cloned());
 
         let now = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
         // The budget pays for release attempts, not for reads: a row skipped as busy is retried on
@@ -232,10 +237,12 @@ impl Sweeper {
                         handled += 1;
                     }
                     SpokeResult::Ok(Release::Settled) => {
-                        // The same list `settle_pending` feeds: the operations one pass finished.
-                        // A batch the roll-forward already settled is reported once.
+                        // The same list `settle_pending` feeds, scoped to this tenant's pass: a
+                        // batch the roll-forward already settled is reported once, and another
+                        // tenant's identical operation id is never swallowed by this one.
                         let key = operation.key();
-                        if !report.settled.contains(&key) {
+                        if !settled_keys.contains(&key) {
+                            settled_keys.push(key.clone());
                             report.settled.push(key);
                         }
                         handled += 1;
@@ -316,11 +323,18 @@ pub async fn release(
     // may never come. `InFlight` and `Unknown` fall through to the release below; asking first
     // keeps an unexplainable head observable with its attempt live, so the write that produced it
     // can still finish.
-    match receipt(pool, store, &observed.principal_id, &observed.request_id).await {
-        SpokeResult::Ok(Receipt::Committed(_) | Receipt::Incomplete(_)) => {
+    match receipt_with(pool, store, &observed.principal_id, &observed.request_id).await {
+        SpokeResult::Ok((Receipt::Committed(_) | Receipt::Incomplete(_), true)) => {
             return SpokeResult::Ok(Release::Settled);
         }
-        SpokeResult::Ok(Receipt::InFlight | Receipt::Unknown) => {}
+        // The row was already terminal: a concurrent read's repair wrote the receipt between this
+        // pass's row read and the decider's (the stale `observed` snapshot still says `staging`,
+        // which is why the state check above let it through). The pass wrote nothing, so the row
+        // is not this pass's settlement.
+        SpokeResult::Ok((Receipt::Committed(_) | Receipt::Incomplete(_), false)) => {
+            return SpokeResult::Ok(Release::NotReleased);
+        }
+        SpokeResult::Ok((Receipt::InFlight | Receipt::Unknown, _)) => {}
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     }
     // The decider proved nothing published through this request. A head it holds a reservation
@@ -1350,8 +1364,12 @@ mod tests {
         assert_eq!(guards.len(), 3);
     }
 
+    /// A decision landing after the pass's batch read is never a release and never a failure.
+    /// With the head-self proof the decider goes further: the late decision's heads carry this
+    /// request's attribution, so the witness answers `committed` ahead of the decided check and
+    /// the pass settles the row from proof instead of parking it for a person.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_decision_landing_after_the_read_is_skipped() {
+    async fn a_decision_landing_after_the_read_settles_from_proof() {
         let world = world(&["acme"]).await;
         let tenant = &world.tenants["acme"];
         let entries = ["alpha", "beta"];
@@ -1390,17 +1408,39 @@ mod tests {
         decided.expect("the late decision");
 
         let report = running.await.expect("the sweep task");
-        assert_eq!(report.skipped, vec!["req-late".to_string()]);
-        assert!(report.released.is_empty());
-        assert_eq!(report.failures, 0, "a late decision is not a failure");
         assert_eq!(
-            read_row(&tenant.db, PRINCIPAL, "req-late").await.state,
-            IntentState::Staging
+            report.settled,
+            vec![operation.key()],
+            "the late decision is settled from the heads' attribution, not parked: {report:?}"
         );
-        assert_eq!(
-            tenant.store.attempt_state(&attempt.0).expect("marker"),
-            Some(AttemptState::Live),
-            "release never revoked the attempt it could not release"
+        assert!(
+            report.released.is_empty() && report.skipped.is_empty(),
+            "the row is neither released nor left for a person: {report:?}"
+        );
+        assert_eq!(report.failures, 0, "a late decision is not a failure");
+        let settled_row = read_row(&tenant.db, PRINCIPAL, "req-late").await;
+        assert_eq!(settled_row.state, IntentState::Settled);
+        assert_eq!(settled_row.receipt, Some(ReceiptState::Committed));
+        for entry_id in entries {
+            let claim = expect_ok(
+                read_claim(&tenant.db.pool, COLLECTION, entry_id).await,
+                "the claim",
+            )
+            .expect("the claim");
+            assert_eq!(claim.state, ClaimState::Published, "{entry_id}");
+            assert!(claim.principal_id.is_none() && claim.request_id.is_none());
+        }
+        assert!(
+            matches!(
+                expect_ok(
+                    receipt(&tenant.db.pool, &tenant.store, PRINCIPAL, "req-late").await,
+                    "the receipt"
+                ),
+                Receipt::Committed(ref outcomes)
+                    if outcomes.len() == 2
+                        && outcomes.iter().all(|outcome| outcome.published)
+            ),
+            "both targets are named published"
         );
     }
 
@@ -1786,6 +1826,219 @@ mod tests {
             sweep(&sweeper(&world, 64)).await,
             SweepReport::default(),
             "the settled row has left the expiry queue"
+        );
+    }
+
+    /// A publication still **at** the head, with no witness row recorded: the attribution walk
+    /// starts at the head's first parent, so the head itself is invisible to it and only the
+    /// head commit's own attribution can prove this one. Without that proof the decider answered
+    /// `in_flight` (the attempt is still live) and the release answered `needs-decision` — the
+    /// row wedged forever although its publication is the head itself
+    /// (`tenant-authority.md` §2.2, proof 1 in the decider's own list).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_publication_at_the_head_settles_from_the_heads_own_attribution() {
+        let world = world(&["acme"]).await;
+        let tenant = &world.tenants["acme"];
+        let document = mindcore_spi::knowledge::DocumentRef {
+            collection: COLLECTION.to_string(),
+            entry_id: "alpha".to_string(),
+        };
+        admit(&tenant.db, PRINCIPAL, "req-head", &["alpha"], EXPIRED).await;
+        let attempt = begin_attempt(
+            &tenant.db,
+            &tenant.store,
+            PRINCIPAL,
+            "req-head",
+            &["alpha"],
+            EXPIRED,
+        )
+        .await;
+        let v1 = stage(&tenant.store, &attempt, PRINCIPAL, "req-head", "alpha").await;
+        tenant
+            .store
+            .publish(&attempt, &v1)
+            .await
+            .expect("publish v1");
+
+        // The single-document path writes no batch decision, and the helpers record no witness
+        // row: the head commit's attribution naming req-head is the only evidence there is.
+        let head = tenant
+            .store
+            .head(&document)
+            .await
+            .expect("head")
+            .expect("the head");
+        assert_eq!(head.version, 1);
+        assert_eq!(
+            tenant
+                .store
+                .settled_outcome(&operation(PRINCIPAL, "req-head"))
+                .expect("settled"),
+            None,
+            "no batch decision exists"
+        );
+
+        let report = sweep(&sweeper(&world, 64)).await;
+        let operation = operation(PRINCIPAL, "req-head");
+        assert_eq!(
+            report.settled,
+            vec![operation.key()],
+            "the head itself is the proof: {report:?}"
+        );
+        assert!(
+            report.released.is_empty() && report.skipped.is_empty() && report.failures == 0,
+            "{report:?}"
+        );
+        let settled = read_row(&tenant.db, PRINCIPAL, "req-head").await;
+        assert_eq!(settled.state, IntentState::Settled);
+        assert_eq!(settled.receipt, Some(ReceiptState::Committed));
+        assert!(
+            matches!(
+                expect_ok(
+                    receipt(&tenant.db.pool, &tenant.store, PRINCIPAL, "req-head").await,
+                    "the receipt"
+                ),
+                Receipt::Committed(ref outcomes)
+                    if outcomes.len() == 1
+                        && outcomes[0].entry_id == "alpha"
+                        && outcomes[0].version == Some(1)
+            ),
+            "the receipt names the version at the head"
+        );
+        let claim = expect_ok(
+            read_claim(&tenant.db.pool, COLLECTION, "alpha").await,
+            "the claim",
+        )
+        .expect("the claim");
+        assert_eq!(claim.state, ClaimState::Published);
+        assert!(claim.principal_id.is_none() && claim.request_id.is_none());
+        assert_eq!(
+            sweep(&sweeper(&world, 64)).await,
+            SweepReport::default(),
+            "the settled row has left the expiry queue"
+        );
+    }
+
+    /// The settled report is scoped to the tenant whose pass did the settling: the same principal
+    /// and request id can be mid-write in two tenants, and deduplicating against the whole report
+    /// let one tenant's entry swallow the other's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_tenants_settling_the_same_request_report_it_twice() {
+        let world = world(&["acme", "beaux"]).await;
+        for name in ["acme", "beaux"] {
+            let tenant = &world.tenants[name];
+            admit(&tenant.db, PRINCIPAL, "req-twin", &["alpha"], EXPIRED).await;
+            let attempt = begin_attempt(
+                &tenant.db,
+                &tenant.store,
+                PRINCIPAL,
+                "req-twin",
+                &["alpha"],
+                EXPIRED,
+            )
+            .await;
+            let v1 = stage(&tenant.store, &attempt, PRINCIPAL, "req-twin", "alpha").await;
+            tenant
+                .store
+                .publish(&attempt, &v1)
+                .await
+                .expect("publish v1");
+        }
+
+        let report = sweep(&sweeper(&world, 64)).await;
+        let key = operation(PRINCIPAL, "req-twin").key();
+        assert_eq!(
+            report.settled,
+            vec![key.clone(), key],
+            "each tenant's settlement is its own: {report:?}"
+        );
+        assert!(
+            report.released.is_empty() && report.skipped.is_empty() && report.failures == 0,
+            "{report:?}"
+        );
+        for name in ["acme", "beaux"] {
+            let tenant = &world.tenants[name];
+            assert_eq!(
+                read_row(&tenant.db, PRINCIPAL, "req-twin").await.state,
+                IntentState::Settled,
+                "both tenants' rows settled"
+            );
+        }
+    }
+
+    /// A concurrent read's repair can write the receipt between this pass's row read and the
+    /// decider's: the stale snapshot still says `staging`, so the state check lets the decider
+    /// run — and only its `written == false` tells the pass it did not settle anything. Counting
+    /// the row would claim another caller's work.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_settlement_a_concurrent_read_won_is_not_this_passs() {
+        let world = world(&["acme"]).await;
+        let tenant = &world.tenants["acme"];
+        let document = mindcore_spi::knowledge::DocumentRef {
+            collection: COLLECTION.to_string(),
+            entry_id: "alpha".to_string(),
+        };
+        admit(&tenant.db, PRINCIPAL, "req-race", &["alpha"], EXPIRED).await;
+        let attempt = begin_attempt(
+            &tenant.db,
+            &tenant.store,
+            PRINCIPAL,
+            "req-race",
+            &["alpha"],
+            EXPIRED,
+        )
+        .await;
+        let v1 = stage(&tenant.store, &attempt, PRINCIPAL, "req-race", "alpha").await;
+        tenant
+            .store
+            .publish(&attempt, &v1)
+            .await
+            .expect("publish v1");
+
+        // Park the pass after its snapshot, run the concurrent read to its repair, then let the
+        // pass continue into a decider that finds the receipt already stored.
+        let key = format!("sweep:{PRINCIPAL}:req-race");
+        gate::arm(&key);
+        let sweeper = sweeper(&world, 64);
+        let running = tokio::task::spawn_blocking(move || match sweeper.run_once() {
+            Ok(report) => report,
+            Err(reject) => panic!("the sweep: {reject:?}"),
+        });
+        if let Err(error) = gate::wait_until_parked(&key, Duration::from_secs(10)) {
+            gate::release(&key);
+            panic!("{error}");
+        }
+        let answered = expect_ok(
+            receipt(&tenant.db.pool, &tenant.store, PRINCIPAL, "req-race").await,
+            "the concurrent read",
+        );
+        assert!(
+            matches!(answered, Receipt::Committed(_)),
+            "the read proves the publication and writes the receipt: {answered:?}"
+        );
+        gate::release(&key);
+
+        let report = running.await.expect("the sweep task");
+        assert!(
+            report.settled.is_empty(),
+            "the pass wrote nothing, so nothing is counted as its settlement: {report:?}"
+        );
+        assert!(
+            report.released.is_empty() && report.skipped.is_empty() && report.failures == 0,
+            "{report:?}"
+        );
+        let settled = read_row(&tenant.db, PRINCIPAL, "req-race").await;
+        assert_eq!(settled.state, IntentState::Settled);
+        assert_eq!(settled.receipt, Some(ReceiptState::Committed));
+        assert_eq!(
+            tenant
+                .store
+                .head(&document)
+                .await
+                .expect("head")
+                .map(|head| head.version),
+            Some(1),
+            "the publication stands"
         );
     }
 }
