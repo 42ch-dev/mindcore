@@ -440,8 +440,16 @@ async fn steps(
         request.principal_id, request.request_id
     ));
 
-    // Step 6: the publish-or-batch choice is the target count.
-    let operation = ok!(operation_id_of(request));
+    // Step 6: the publish-or-batch choice is the target count. The operation id is formed here, and
+    // a failure releases like every other post-I1 refusal: leaving the attempt installed would keep
+    // its claims reserved against every other writer until the lease expires.
+    let operation = match operation_id_of(request) {
+        SpokeResult::Ok(operation) => operation,
+        SpokeResult::Reject(reject) => {
+            ok!(unwind(pool, store, &observed).await);
+            return SpokeResult::Reject(reject);
+        }
+    };
     let outcomes = if let [candidate] = &candidates[..] {
         match store.publish(&attempt, candidate).await {
             Ok(version) => vec![Outcome {

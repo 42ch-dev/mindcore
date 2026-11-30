@@ -525,7 +525,6 @@ pub(crate) fn read_head(
 pub struct ReadTally {
     documents: AtomicUsize,
     trailers: AtomicUsize,
-    parents: AtomicUsize,
 }
 
 #[cfg(test)]
@@ -534,7 +533,6 @@ impl ReadTally {
         Self {
             documents: AtomicUsize::new(0),
             trailers: AtomicUsize::new(0),
-            parents: AtomicUsize::new(0),
         }
     }
 
@@ -546,12 +544,15 @@ impl ReadTally {
         self.trailers.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// `(document reads, trailer reads, parent-link reads)` since the view was opened.
-    pub fn tally(&self) -> (usize, usize, usize) {
+    /// `(document reads, trailer reads)` since the view was opened.
+    ///
+    /// A parent counter would be structurally zero here: the view's only entry is `head`, which
+    /// reads one commit and never walks to a parent. Counting what is not measured is how an
+    /// assertion ends up proving nothing, so the tuple carries the two reads a change could move.
+    pub fn tally(&self) -> (usize, usize) {
         (
             self.documents.load(Ordering::Relaxed),
             self.trailers.load(Ordering::Relaxed),
-            self.parents.load(Ordering::Relaxed),
         )
     }
 }

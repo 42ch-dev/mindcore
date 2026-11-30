@@ -961,12 +961,12 @@ impl ReadOnlyStore {
         &self.path
     }
 
-    /// The object reads this view performed: `(documents, trailers, parents)` since it opened.
+    /// The object reads this view performed: `(documents, trailers)` since it opened.
     ///
     /// Counted for this view alone — a second view, or the writable store, can never add to it —
     /// so a caller (or a test) can assert what one view read without holding a lock.
     #[cfg(test)]
-    fn tally(&self) -> (usize, usize, usize) {
+    fn tally(&self) -> (usize, usize) {
         self.tally.tally()
     }
 
@@ -2225,7 +2225,7 @@ mod tests {
         let view = ReadOnlyStore::open_read_only(dir.path()).expect("read-only");
         assert_eq!(
             view.tally(),
-            (0, 0, 0),
+            (0, 0),
             "a fresh view has read nothing, so the count is this test's alone"
         );
         let head = view
@@ -2238,7 +2238,7 @@ mod tests {
         // parent walk. Without the shared loader the same answer costs two trailer reads and a
         // parent walk, because the bytes, the trailers and the attribution would each load the
         // commit again.
-        assert_eq!(view.tally(), (1, 1, 0));
+        assert_eq!(view.tally(), (1, 1));
     }
 
     fn mind_contract(entry_id: &str) -> mindcore_spi::knowledge::DocumentRef {
