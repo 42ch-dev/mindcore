@@ -1211,7 +1211,7 @@ mod tests {
         );
         assert_eq!(capabilities(&surface.manifest), default_capabilities());
         assert!(
-            surface.ports.as_memory().is_none(),
+            surface.memory_ports.as_memory().is_none(),
             "the daemon composes no memory face"
         );
     }
@@ -1232,7 +1232,13 @@ mod tests {
         expected.push("spoke-history".to_string());
         expected.sort();
         assert_eq!(capabilities(&composed.manifest), expected);
-        assert!(composed.ports.as_history().is_some(), "the face is served");
+        assert!(
+            composed
+                .ports_for_session("1733020800000000000-1")
+                .as_history()
+                .is_some(),
+            "the face is served"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1256,7 +1262,13 @@ mod tests {
         expected.push("spoke-knowledge-adoption".to_string());
         expected.sort();
         assert_eq!(capabilities(&composed.manifest), expected);
-        assert!(composed.ports.as_adoption().is_some(), "the face is served");
+        assert!(
+            composed
+                .ports_for_session("1733020800000000000-1")
+                .as_adoption()
+                .is_some(),
+            "the face is served"
+        );
     }
 
     /// No config composes a memory face or an ownership conjunct, so neither family may ever be

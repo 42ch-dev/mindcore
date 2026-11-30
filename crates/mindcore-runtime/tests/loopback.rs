@@ -3101,10 +3101,22 @@ async fn an_un_routed_face_answers_a_missing_port() {
             capabilities(&surface)
         );
     }
-    assert!(surface.ports.as_knowledge().is_none());
-    assert!(surface.ports.as_scoped_knowledge().is_none());
-    assert!(surface.ports.as_history().is_none());
-    assert!(surface.ports.as_adoption().is_none());
+    assert!(surface
+        .ports_for_session("1733020800000000000-1")
+        .as_knowledge()
+        .is_none());
+    assert!(surface
+        .ports_for_session("1733020800000000000-1")
+        .as_scoped_knowledge()
+        .is_none());
+    assert!(surface
+        .ports_for_session("1733020800000000000-1")
+        .as_history()
+        .is_none());
+    assert!(surface
+        .ports_for_session("1733020800000000000-1")
+        .as_adoption()
+        .is_none());
 
     let session = connect(&surface, &claimed).await;
     let dialer = &*session.adapter;
@@ -5123,7 +5135,10 @@ async fn the_responder_gate_order_puts_the_marker_and_shape_ahead_of_the_face() 
     let (_dir, serve) = fixture.serve();
     let surface = knowledge_surface(&serve, raw_wire_admission()).await;
     assert!(
-        surface.ports.as_scoped_knowledge().is_some(),
+        surface
+            .ports_for_session("1733020800000000000-1")
+            .as_scoped_knowledge()
+            .is_some(),
         "the face is composed for this ordering test"
     );
     let (client, session_id) = raw_wire::open_raw_session(&surface, &["spoke-knowledge"]).await;

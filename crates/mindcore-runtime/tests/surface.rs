@@ -224,27 +224,45 @@ async fn manifest_follows_the_composed_faces() {
     );
 
     assert!(
-        surface.ports.as_baseline().is_none(),
+        surface
+            .ports_for_session("1733020800000000000-1")
+            .as_baseline()
+            .is_none(),
         "no baseline provider is composed"
     );
     assert!(
-        surface.ports.as_knowledge().is_none(),
+        surface
+            .ports_for_session("1733020800000000000-1")
+            .as_knowledge()
+            .is_none(),
         "no peer-only knowledge face is composed"
     );
     assert!(
-        surface.ports.as_scoped_knowledge().is_none(),
+        surface
+            .ports_for_session("1733020800000000000-1")
+            .as_scoped_knowledge()
+            .is_none(),
         "no scoped knowledge face is composed: the responder answers its ops as a missing port"
     );
     assert!(
-        surface.ports.as_history().is_none(),
+        surface
+            .ports_for_session("1733020800000000000-1")
+            .as_history()
+            .is_none(),
         "no history face is composed"
     );
     assert!(
-        surface.ports.as_adoption().is_none(),
+        surface
+            .ports_for_session("1733020800000000000-1")
+            .as_adoption()
+            .is_none(),
         "no adoption face is composed"
     );
     assert!(
-        surface.ports.as_memory().is_none(),
+        surface
+            .ports_for_session("1733020800000000000-1")
+            .as_memory()
+            .is_none(),
         "no memory service was attached"
     );
 }
@@ -335,11 +353,20 @@ async fn attached_memory_service_is_advertised_and_served() {
         ]
     );
     assert!(
-        surface.ports.as_memory().is_some(),
+        surface
+            .ports_for_session("1733020800000000000-1")
+            .as_memory()
+            .is_some(),
         "the host's memory service is served"
     );
-    assert!(surface.ports.as_knowledge().is_none());
-    assert!(surface.ports.as_baseline().is_none());
+    assert!(surface
+        .ports_for_session("1733020800000000000-1")
+        .as_knowledge()
+        .is_none());
+    assert!(surface
+        .ports_for_session("1733020800000000000-1")
+        .as_baseline()
+        .is_none());
 }
 
 /// A bare `RemoteMemoryService` takes the trait's default and reports no operation, so it earns
@@ -487,11 +514,17 @@ async fn the_knowledge_face_is_advertised_exactly_when_it_is_composed() {
         capabilities(&composed)
     );
     assert!(
-        composed.ports.as_scoped_knowledge().is_some(),
+        composed
+            .ports_for_session("1733020800000000000-1")
+            .as_scoped_knowledge()
+            .is_some(),
         "the composed face answers the scoped probe"
     );
     assert!(
-        composed.ports.as_knowledge().is_none(),
+        composed
+            .ports_for_session("1733020800000000000-1")
+            .as_knowledge()
+            .is_none(),
         "the request-scoped face is the one composed, never the peer-only fallback beside it"
     );
     expect_ok(
@@ -511,7 +544,10 @@ async fn the_knowledge_face_is_advertised_exactly_when_it_is_composed() {
         );
     }
     assert!(
-        absent.ports.as_scoped_knowledge().is_none(),
+        absent
+            .ports_for_session("1733020800000000000-1")
+            .as_scoped_knowledge()
+            .is_none(),
         "the absent face answers no scoped probe"
     );
 }
@@ -538,7 +574,10 @@ async fn the_history_face_is_advertised_exactly_when_it_is_composed() {
         capabilities(&composed)
     );
     assert!(
-        composed.ports.as_history().is_some(),
+        composed
+            .ports_for_session("1733020800000000000-1")
+            .as_history()
+            .is_some(),
         "the composed face answers the history probe"
     );
     expect_ok(
@@ -562,7 +601,10 @@ async fn the_history_face_is_advertised_exactly_when_it_is_composed() {
         capabilities(&absent)
     );
     assert!(
-        absent.ports.as_history().is_none(),
+        absent
+            .ports_for_session("1733020800000000000-1")
+            .as_history()
+            .is_none(),
         "the absent face answers no history probe"
     );
 
@@ -675,7 +717,10 @@ async fn the_adoption_face_is_advertised_exactly_when_a_source_is_configured() {
         capabilities(&composed)
     );
     assert!(
-        composed.ports.as_adoption().is_some(),
+        composed
+            .ports_for_session("1733020800000000000-1")
+            .as_adoption()
+            .is_some(),
         "the configured face answers the adoption probe"
     );
     expect_ok(
@@ -698,7 +743,10 @@ async fn the_adoption_face_is_advertised_exactly_when_a_source_is_configured() {
         capabilities(&absent)
     );
     assert!(
-        absent.ports.as_adoption().is_none(),
+        absent
+            .ports_for_session("1733020800000000000-1")
+            .as_adoption()
+            .is_none(),
         "the absent face answers no adoption probe"
     );
 }

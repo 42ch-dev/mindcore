@@ -197,8 +197,8 @@ impl MindcoreServe {
             history: faces.history,
             adoption: faces.adoption,
         });
-        let surface = MindcoreSurface {
-            ports: Arc::new(MindPorts {
+        SpokeResult::Ok(MindcoreSurface {
+            memory_ports: Arc::new(MindPorts {
                 memory: memory.clone(),
                 knowledge: None,
                 history: None,
@@ -210,10 +210,6 @@ impl MindcoreServe {
             pool: self.store.pool(),
             memory,
             knowledge,
-        };
-        SpokeResult::Ok(MindcoreSurface {
-            ports: surface.ports_for_session(""),
-            ..surface
         })
     }
 
@@ -690,14 +686,15 @@ impl ToolRegistration {
 /// The assembled surface: what `ConnectResponderOptions` takes, and the handler installation that
 /// must run before inbound hello traffic reaches the responder.
 pub struct MindcoreSurface {
-    /// Serve these ports: the host's memory face when it attached one, and genuine absence for
-    /// every other family. No baseline provider is composed.
+    /// The memory face's ports, and genuine absence for every other family. No baseline provider
+    /// is composed.
     ///
-    /// The knowledge faces are composed here under the empty session; a host that mints one
-    /// session per connection calls [`ports_for_session`](Self::ports_for_session) instead, which
-    /// binds that connection's id into every knowledge request. Two live connections of one peer
-    /// therefore carry distinct attribution.
-    pub ports: Arc<dyn RemoteServePorts + Send + Sync>,
+    /// The knowledge faces are deliberately absent here: their admission binds a session, and a
+    /// process-wide value would answer the wrong question for two live connections of one peer. A
+    /// host serves them through [`ports_for_session`](Self::ports_for_session), which requires the
+    /// connection's own id — there is no session-free knowledge handle a host can install by
+    /// mistake and watch refuse every valid request.
+    pub memory_ports: Arc<dyn RemoteServePorts + Send + Sync>,
     /// Advertise this manifest: it lists exactly the capabilities `ports` and the registrations
     /// serve.
     pub manifest: HostCapabilityManifest,
@@ -726,13 +723,14 @@ struct KnowledgeFaces {
 impl MindcoreSurface {
     /// The ports for one connection, with `session` bound into every knowledge request.
     ///
-    /// The daemon mints one session per accepted connection and calls this once per connection, so
-    /// two live connections of one peer carry distinct attribution. Composing is one `Arc` clone
-    /// for the memory face and one closure per composed knowledge face, so no per-request work is
-    /// added.
+    /// This is the only handle that serves knowledge: the admission requires a session, so a host
+    /// cannot install a face whose binding would refuse every request. The daemon mints one session
+    /// per accepted connection and calls this once per connection, so two live connections of one
+    /// peer carry distinct attribution. Composing is one `Arc` clone for the memory face and one
+    /// closure per composed knowledge face, so no per-request work is added.
     pub fn ports_for_session(&self, session: &str) -> Arc<dyn RemoteServePorts + Send + Sync> {
         let Some(faces) = &self.knowledge else {
-            return Arc::clone(&self.ports);
+            return Arc::clone(&self.memory_ports);
         };
         let knowledge = scoped_knowledge(
             &faces.tenants,
