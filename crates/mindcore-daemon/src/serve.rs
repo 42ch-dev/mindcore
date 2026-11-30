@@ -376,16 +376,15 @@ pub async fn run(
     if let Err(error) = sweep_task.await {
         eprintln!("mindcore-daemon: sweeper task failed: {error}");
     }
+    // The join boundary is an artifact, not a claim: the host pool a pass could still touch is
+    // open here and only here, so a close moved ahead of the join trips this in every build. Only
+    // the trace mark beside it is test-only.
+    assert!(
+        !pool.is_closed(),
+        "the host pool closes only after the sweeper task has ended"
+    );
     #[cfg(test)]
-    {
-        // The join boundary is an artifact, not a claim: the host pool a pass could still touch is
-        // open here and only here, so a close moved ahead of the join trips this.
-        assert!(
-            !pool.is_closed(),
-            "the host pool closes only after the sweeper task has ended"
-        );
-        trace::record(&store_path, "sweeper-joined");
-    }
+    trace::record(&store_path, "sweeper-joined");
     let live = std::mem::take(&mut *host.live.lock().expect("live lock"));
     drain_sessions(&live);
     connections.shutdown().await;
@@ -617,9 +616,11 @@ async fn sweep_until_stopped(
         // awaits it: two passes never overlap (§5.4). A stop that lands during a pass is honoured
         // after it — a pass in flight is awaited, not abandoned.
         let passing = Arc::clone(&sweeper);
+        #[cfg(test)]
+        let (park_root, park_watch) = (root.clone(), stopping.clone());
         match tokio::task::spawn_blocking(move || {
             #[cfg(test)]
-            park_before_pass();
+            park_before_pass(&park_root, &park_watch);
             passing.run_once()
         })
         .await
@@ -646,36 +647,77 @@ async fn sweep_until_stopped(
 ///
 /// A stop that lands during a pass must be honoured after it, and that window is otherwise
 /// unreachable from this crate — the pass is fast and the store's own park is internal to
-/// `mindcore-spoke`. Under `cfg(test)` a test arms this before spawning the task, so the first pass
-/// blocks on a channel the test owns.
+/// `mindcore-spoke`. Under `cfg(test)` a test arms this for one authority root before spawning the
+/// task, and only that root's pass is parked: two tests' sweepers run in parallel, and an unkeyed
+/// arm would let one test's pass take another's.
+///
+/// The parked pass hands out its own `watch::Receiver`, so a test can wait until the shutdown has
+/// actually written the stop before releasing it — the supervisor writes it, and releasing earlier
+/// would let the pass finish before the stop was recorded.
 #[cfg(test)]
-fn park_before_pass() {
-    let seam = PASS_PARK.lock().expect("pass park lock").take();
-    if let Some(mut seam) = seam {
-        let _ = seam.started.send(());
-        let _ = seam.release.blocking_recv();
-    }
+fn park_before_pass(root: &Path, stopping: &tokio::sync::watch::Receiver<bool>) {
+    let Some(mut seam) = take_pass_park(root) else {
+        return;
+    };
+    *seam.watch.lock().expect("pass watch slot") = Some(stopping.clone());
+    let _ = seam.started.send(());
+    let _ = seam.release.blocking_recv();
 }
 
 #[cfg(test)]
 struct PassPark {
     started: tokio::sync::mpsc::UnboundedSender<()>,
     release: tokio::sync::mpsc::UnboundedReceiver<()>,
+    /// The parked pass's own view of the stop watch, published when the pass parks.
+    watch: Arc<Mutex<Option<tokio::sync::watch::Receiver<bool>>>>,
 }
 
 #[cfg(test)]
-static PASS_PARK: Mutex<Option<PassPark>> = Mutex::new(None);
+static PASS_PARK: Mutex<Vec<(PathBuf, PassPark)>> = Mutex::new(Vec::new());
 
-/// Arms the next pass to park, answering the "it started" receiver and the "release it" sender.
 #[cfg(test)]
-fn arm_pass_park() -> (
-    tokio::sync::mpsc::UnboundedReceiver<()>,
-    tokio::sync::mpsc::UnboundedSender<()>,
-) {
+fn pass_park_key(root: &Path) -> PathBuf {
+    std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
+}
+
+/// Removes the arm registered for `root`, leaving every other root's arm in place.
+#[cfg(test)]
+fn take_pass_park(root: &Path) -> Option<PassPark> {
+    let key = pass_park_key(root);
+    let mut armed = PASS_PARK.lock().expect("pass park lock");
+    let index = armed
+        .iter()
+        .position(|(path, _)| pass_park_key(path) == key)?;
+    Some(armed.remove(index).1)
+}
+
+/// What a test holds to drive one root's parked pass.
+#[cfg(test)]
+struct PassArm {
+    started: tokio::sync::mpsc::UnboundedReceiver<()>,
+    release: tokio::sync::mpsc::UnboundedSender<()>,
+    /// Filled by the pass when it parks: the stop watch it will observe.
+    watch: Arc<Mutex<Option<tokio::sync::watch::Receiver<bool>>>>,
+}
+
+#[cfg(test)]
+fn arm_pass_park(root: &Path) -> PassArm {
     let (started, started_rx) = tokio::sync::mpsc::unbounded_channel();
     let (release_tx, release) = tokio::sync::mpsc::unbounded_channel();
-    *PASS_PARK.lock().expect("pass park lock") = Some(PassPark { started, release });
-    (started_rx, release_tx)
+    let watch = Arc::new(Mutex::new(None));
+    PASS_PARK.lock().expect("pass park lock").push((
+        root.to_path_buf(),
+        PassPark {
+            started,
+            release,
+            watch: Arc::clone(&watch),
+        },
+    ));
+    PassArm {
+        started: started_rx,
+        release: release_tx,
+        watch,
+    }
 }
 
 /// One line per pass with the report's counts, and one per failure (§5.4).
@@ -3107,8 +3149,9 @@ mod tests {
         let lock = StoreLock::acquire(&store_path).expect("take the lock");
         let stop = install_shutdown(&store_path);
         // The first pass is held in flight, so the stop below lands inside it: the ordering's
-        // sweeper clauses are then about a real pass and a real task end, not an idle loop.
-        let (mut started, release) = arm_pass_park();
+        // sweeper clauses are then about a real pass and a real task end, not an idle loop. The arm
+        // is keyed to this root, so a parallel test's sweeper cannot take it.
+        let arm = arm_pass_park(&store_path);
         let starting = tokio::spawn(run(config.clone(), store_path.clone(), lock));
         // The socket's own existence is the bind artifact: the start's `bound` step is recorded only
         // for a name that really is a socket, and this dial proves the name accepts.
@@ -3125,13 +3168,41 @@ mod tests {
             .await
             .expect("the bound name accepts a dial");
         drop(dial);
-        started
-            .recv()
+        let PassArm {
+            mut started,
+            release,
+            watch,
+        } = arm;
+        tokio::time::timeout(std::time::Duration::from_secs(10), started.recv())
             .await
+            .expect("the sweeper's first pass parks within the budget — a lost arm fails here")
             .expect("the sweeper's first pass started");
-        // Stop with the pass in flight: the task finishes that pass, exits, and only then does the
-        // start's join return — so the sequence below is a proof, not a timing accident.
+        // Stop with the pass in flight. `stop.send` only reaches `run`; the sweeper's own watch is
+        // written when `run` is scheduled, so the pass stays parked until that write is observed.
         stop.send(()).expect("stop the in-process start");
+        let mut seen = watch
+            .lock()
+            .expect("pass watch slot")
+            .clone()
+            .expect("the parked pass publishes its stop watch");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            seen.wait_for(|stopped| *stopped),
+        )
+        .await
+        .expect("the shutdown writes the sweeper's stop")
+        .expect("the watch outlives the write");
+        // The stop is recorded and the pass is still in flight: nothing may have crossed the join
+        // boundary yet, so a dropped join cannot produce the sequence below.
+        assert!(
+            !starting.is_finished(),
+            "the start still waits for the pass it parked"
+        );
+        assert!(
+            !trace::steps(&store_path).contains(&"sweeper-joined"),
+            "the join boundary has not been crossed: {:?}",
+            trace::steps(&store_path)
+        );
         release.send(()).expect("release the in-flight pass");
         starting
             .await
@@ -3305,6 +3376,33 @@ mod tests {
             steps.last() == Some(&"sweeper-exit"),
             "the task exited last: {steps:?}"
         );
+    }
+
+    /// The park seam is keyed to the root that armed it: two sweepers of two roots can run in
+    /// parallel, and neither may take the other's arm.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_pass_park_is_keyed_to_the_root_that_armed_it() {
+        let dir = TempDir::new().expect("temporary directory");
+        let acme = dir.path().join("acme-root");
+        let globex = dir.path().join("globex-root");
+        let first = arm_pass_park(&acme);
+        let second = arm_pass_park(&globex);
+        assert!(
+            !Arc::ptr_eq(&first.watch, &second.watch),
+            "each arm publishes to its own slot"
+        );
+
+        let taken = take_pass_park(&globex).expect("globex's arm is the one its root takes");
+        assert!(
+            Arc::ptr_eq(&taken.watch, &second.watch),
+            "the arm taken is the one armed for that root"
+        );
+        assert!(
+            take_pass_park(&acme).is_some(),
+            "acme's arm survives globex's take"
+        );
+        assert!(take_pass_park(&acme).is_none(), "an arm is taken once");
+        drop(first);
     }
 
     /// A second start seeds nothing: the seed's own answer is its row count, so zero is the proof
