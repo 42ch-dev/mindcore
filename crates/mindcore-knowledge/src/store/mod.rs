@@ -43,28 +43,6 @@ mod recovery;
 mod refs;
 mod stage;
 
-/// The repository must not link an alternate object store.
-///
-/// An `objects/info/alternates` file — relative entries and absolute entries alike — lets a local
-/// ref name a commit that is only present in a foreign store, so a read that must refuse would
-/// return foreign content. The file's presence is the refusal: it is never parsed or followed.
-/// Called at the open and again at every object read, so a file planted while a view is open is
-/// caught by that view's next read rather than never.
-fn refuse_alternates(repo: &gix::ThreadSafeRepository, leaf: &Path) -> Result<(), KnowledgeError> {
-    let alternates = repo.objects_dir().join("info").join("alternates");
-    match std::fs::metadata(&alternates) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Ok(_) => Err(KnowledgeError::ProviderFailed(format!(
-            "{} links an alternate object store, which this store never reads",
-            leaf.display()
-        ))),
-        Err(error) => Err(KnowledgeError::ProviderFailed(format!(
-            "{} has an alternates file that cannot be examined: {error}",
-            leaf.display()
-        ))),
-    }
-}
-
 /// The object-read tally the cost proof uses.
 ///
 /// Public because the measurement lives in an integration test binary, which links this crate as
@@ -907,7 +885,7 @@ impl ReadOnlyStore {
         // a local ref name a commit that is only present in a foreign store. The
         // open refuses one it starts with; `Self::head` refuses again at every read
         // that depends on it, for a file planted while the view is open.
-        refuse_alternates(&repo, &path)?;
+        objects::refuse_alternates(&repo.to_thread_local())?;
         Ok(Self {
             repo,
             path,
@@ -935,7 +913,9 @@ impl ReadOnlyStore {
     /// One ref read and one commit read, and `None` when no head exists. The three answers are
     /// deliberately not separable: a caller that serves these bytes while proving a different
     /// commit's attribution would be serving a document it cannot explain, so the version, the
-    /// blob and the `Write-*` trailers come from the same commit id here.
+    /// blob and the `Write-*` trailers come from the same commit id here. The read
+    /// also passes the alternates check, because its commit load carries it: a file
+    /// planted while the view was open is caught by this read's own load.
     ///
     /// Opening runs no recovery and writes no sentinel (`Self::open_read_only`), so a reader of an
     /// id the store may never have written pays only these two reads.
@@ -943,7 +923,6 @@ impl ReadOnlyStore {
         // The alternates file is re-examined at this read, because this is the read that depends
         // on it: a file planted while the view was open is caught here, not served through the
         // view's earlier verdict.
-        refuse_alternates(&self.repo, &self.path)?;
         let local = self.repo.to_thread_local();
         let Some(commit) = read_ref(&local, &refs::document_head(document)?)? else {
             return Ok(None);
@@ -2140,6 +2119,15 @@ mod tests {
         assert!(
             matches!(refused, KnowledgeError::ProviderFailed(_)),
             "a file planted after the open is caught at the read: {refused:?}"
+        );
+        // The other object-read entry goes through the same commit load, so it
+        // refuses too: neither face can serve through the planted link.
+        let refused = view
+            .version(&document, 1)
+            .expect_err("the planted file, historical read");
+        assert!(
+            matches!(refused, KnowledgeError::ProviderFailed(_)),
+            "a historical read through the planted link refuses: {refused:?}"
         );
     }
 

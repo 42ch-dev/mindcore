@@ -1175,3 +1175,52 @@ fn copy_dir(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()>
     }
     Ok(())
 }
+
+/// A dangling `objects/info/alternates` symlink is the shape that separates presence from
+/// reachability: gix itself would ignore the link it cannot read, but the boundary refuses
+/// anything present at the path, so an entry an actor plants — reachable or not — cannot widen
+/// what a read resolves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dangling_alternates_symlink_refuses_instead_of_serving() {
+    let harness = Harness::open().await;
+    harness.reserve(WRITER, REQUEST).await;
+    harness.publish_head().await;
+    expect_ok(
+        publish_claim(
+            &harness.pool,
+            WRITER,
+            REQUEST,
+            &ClaimTarget {
+                collection: &harness.collection(),
+                entry_id: ENTRY,
+            },
+        )
+        .await,
+        "publish the claim, so the id routes to the file store",
+    );
+    let alternates = harness
+        .repository()
+        .join("objects")
+        .join("info")
+        .join("alternates");
+    std::os::unix::fs::symlink(
+        harness.dir.path().join("authority/tenants/nowhere"),
+        &alternates,
+    )
+    .expect("plant the dangling alternates link");
+
+    let refused = expect_refused(
+        harness.read().await,
+        "the read with a dangling alternates link",
+    );
+    assert_eq!(
+        refused.code,
+        SpokeRejectCode::InternalError,
+        "a link present at the path refuses even though gix could not read it"
+    );
+    assert_eq!(
+        harness.claim().await.map(|claim| claim.state),
+        Some(ClaimState::Published),
+        "the claim the link hides is untouched"
+    );
+}

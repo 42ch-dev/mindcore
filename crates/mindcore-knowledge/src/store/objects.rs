@@ -890,10 +890,36 @@ pub fn first_parent(
 /// `ProviderFailed`, so no caller reads a broken store as an absent version.
 ///
 /// A stored object of another kind is corruption too, and keeps `ProviderFailed`.
+/// The repository must not link an alternate object store.
+///
+/// An `objects/info/alternates` file — relative entries and absolute entries alike — lets a local
+/// ref name a commit that is only present in a foreign store, so a read that must refuse would
+/// return foreign content. The check sits on the commit load that every object read goes through,
+/// so no entry can forget it, and it judges the entry without following a link: anything present
+/// at the path — regular file, symlink, dangling link, directory — refuses; only a genuinely
+/// absent entry passes. A file planted while a view is open is caught by that view's next load.
+pub(crate) fn refuse_alternates(repo: &gix::Repository) -> Result<(), KnowledgeError> {
+    // The object directory gix resolved for this repository — not a literal
+    // `objects` path guessed from the leaf, so a redirected location is caught too.
+    let objects = repo.objects.store_ref().path();
+    let alternates = objects.join("info").join("alternates");
+    match std::fs::symlink_metadata(&alternates) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err(KnowledgeError::ProviderFailed(
+            "this repository links an alternate object store, which this store never reads"
+                .to_owned(),
+        )),
+        Err(error) => Err(KnowledgeError::ProviderFailed(format!(
+            "this repository has an alternates file that cannot be examined: {error}"
+        ))),
+    }
+}
+
 fn commit_object(
     repo: &gix::Repository,
     commit: ObjectId,
 ) -> Result<gix::Commit<'_>, KnowledgeError> {
+    refuse_alternates(repo)?;
     lookup_object(commit, repo.try_find_object(commit))?
         .try_into_commit()
         .map_err(|error| KnowledgeError::ProviderFailed(error.to_string()))
