@@ -1,6 +1,6 @@
 # ADR: A file-backed Knowledge domain beside the SQLite runtime domain
 
-Status: proposed — the boundary is a direction only; no store, schema or interface implements it yet
+Status: implemented — the dual-store boundary: claim routing, tenant authority, export and startup activation ship
 Date: 2026-11-27
 Scope: Where a knowledge-shaped datum lives, and how one request reads both domains without giving either store authority over the other's data
 Related: `2026-11-27-machine-owned-knowledge-writes.md`, `2026-11-27-per-document-versioning.md`, `2026-11-27-derived-knowledge-indexes.md`, `2026-11-25-mind-is-one-memory-space.md`
@@ -13,7 +13,7 @@ Splitting the data across a file store and SQLite creates a risk of its own. If 
 
 The stakes are concrete: without a boundary rule, the refactor produces either a second authority with two answers to "what is current", or an automatic conversion path that manufactures documents nobody approved.
 
-## Proposal
+## Decision
 
 Two domains will exist, each the sole authority for its own data.
 
@@ -54,7 +54,13 @@ On the wire, a Knowledge document will be a knowledge entry of the reserved type
 - **An automatic Memory → Knowledge promotion flow.** Rejected by the owner: it produces prose no one authored, and any provenance trailer it writes describes a pipeline, not a decision. An external caller may write a document, which keeps the decision where it belongs.
 - **Mirror documents as Facts for search convenience.** Rejected: two authorities, two revisions, and a staleness question that has no answer the protocol can express. Search will read projections of documents instead.
 
-## Acceptance criteria
+## Consequences
+
+A knowledge document lives in one tenant's bare Git store and its claim lives in that tenant's SQLite authority; the claim decides which store a by-id read uses, and the two never disagree because the gate is the only writer and the claim is repaired from the head it finds. Serving and export read through one containment policy, and startup activates every configured tenant before the daemon binds.
+
+The criteria below are what the shipped code and its tests hold;
+keep them as the acceptance evidence for this decision.
+
 
 - A schema and repository check will show no document blob in a SQLite payload column and no Fact, Memory, Cognition or `MindState` row in the file store.
 - A read that requests both domains will return each item tagged with its domain and its own version; a test will assert that no item appears in both domains and that no item carries a merged identity.
