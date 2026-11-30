@@ -125,15 +125,27 @@ impl Sweeper {
     /// is the pass's only whole-pass refusal; one tenant's refusal is counted in `failures` and the
     /// next tenant still runs.
     pub fn run_once(&self) -> Result<SweepReport, SpokeReject> {
+        self.run_once_until(&|| false)
+    }
+
+    /// The same pass, stopping before the next unit of work once `stop` answers true.
+    ///
+    /// The stop is observed between rows and between tenants, never inside one: a release's R1/R2
+    /// and I3 stay one unit, so a pass that stops mid-order cannot leave a row half released. The
+    /// report is the work actually done, and every unvisited row is selected again by the next
+    /// pass — the cursor starts over and the budget bounds releases, not reads (§5.4). Without it,
+    /// a backlog of unreleasable intents holds the daemon's shutdown join open for a full scan
+    /// (QC3-P2-3), because the blocking pass never looks at the stop watch between passes.
+    pub fn run_once_until(&self, stop: &dyn Fn() -> bool) -> Result<SweepReport, SpokeReject> {
         match Handle::try_current() {
-            Ok(handle) => handle.block_on(self.pass()),
+            Ok(handle) => handle.block_on(self.pass(stop)),
             Err(_) => Err(internal(
                 "the sweeper needs the daemon's runtime to read the tenant authorities",
             )),
         }
     }
 
-    async fn pass(&self) -> Result<SweepReport, SpokeReject> {
+    async fn pass(&self, stop: &dyn Fn() -> bool) -> Result<SweepReport, SpokeReject> {
         // List without opening: one tenant that cannot open must not hide the rest (§5.4).
         let tenants = match self.tenants.tenant_names() {
             SpokeResult::Ok(tenants) => tenants,
@@ -141,7 +153,10 @@ impl Sweeper {
         };
         let mut report = SweepReport::default();
         for tenant in &tenants {
-            if let Err(reject) = self.pass_tenant(tenant, &mut report).await {
+            if stop() {
+                break;
+            }
+            if let Err(reject) = self.pass_tenant(tenant, &mut report, stop).await {
                 eprintln!("mindcore sweeper: tenant {tenant}: {reject:?}");
                 report.failures += 1;
             }
@@ -149,7 +164,12 @@ impl Sweeper {
         Ok(report)
     }
 
-    async fn pass_tenant(&self, tenant: &str, report: &mut SweepReport) -> Result<(), SpokeReject> {
+    async fn pass_tenant(
+        &self,
+        tenant: &str,
+        report: &mut SweepReport,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<(), SpokeReject> {
         let db = match self.tenants.for_tenant(tenant).await {
             SpokeResult::Ok(db) => db,
             SpokeResult::Reject(reject) => return Err(reject),
@@ -200,6 +220,11 @@ impl Sweeper {
                 break;
             }
             for (principal_id, request_id, _, lease_expires_at) in rows {
+                // A stop that lands mid-pass ends it here, after the row in flight: an
+                // unreleasable backlog must not hold the shutdown join open (§5.4, QC3-P2-3).
+                if stop() {
+                    return Ok(());
+                }
                 cursor = Some((lease_expires_at, principal_id.clone(), request_id.clone()));
                 let observed = match read_intent(&db.pool, &principal_id, &request_id).await {
                     SpokeResult::Ok(Some(observed)) => observed,
@@ -582,6 +607,7 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use mindcore_knowledge::store::{operation_id, AttemptState, Attribution, OperationId};
     use mindcore_spi::knowledge::DocumentStore;
@@ -1199,6 +1225,76 @@ mod tests {
             read_row(&acme.db, PRINCIPAL, "req-live").await.state,
             IntentState::Staging,
             "a lease in the future is not expired"
+        );
+    }
+
+    /// QC3-P2-3: the stop is consulted between units of work, so a backlog of unreleasable
+    /// intents cannot hold a pass past it. One row releases, the flag lands while the pass is
+    /// parked ahead of the next row, and everything behind it — including the second tenant — is
+    /// left for the next pass, which a cleared stop then finishes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_between_intents_ends_the_pass_after_the_row_in_flight() {
+        let world = world(&["acme", "globex"]).await;
+        let acme = &world.tenants["acme"];
+        let globex = &world.tenants["globex"];
+        admit(&acme.db, PRINCIPAL, "req-one", &["alpha"], EXPIRED).await;
+        admit(&acme.db, PRINCIPAL, "req-two", &["beta"], EXPIRED).await;
+        admit(&globex.db, PRINCIPAL, "req-g", &["alpha"], EXPIRED).await;
+
+        // Park the pass ahead of req-one's release, land the stop while it waits, then let the
+        // row in flight finish: the check runs at the top of every later row and every tenant.
+        let stop = Arc::new(AtomicBool::new(false));
+        let key = format!("sweep:{PRINCIPAL}:req-one");
+        gate::arm(&key);
+        let passing = sweeper(&world, 64);
+        let flagged = Arc::clone(&stop);
+        let running = tokio::task::spawn_blocking(move || {
+            passing.run_once_until(&|| flagged.load(Ordering::SeqCst))
+        });
+        if let Err(error) = gate::wait_until_parked(&key, Duration::from_secs(10)) {
+            gate::release(&key);
+            panic!("{error}");
+        }
+        stop.store(true, Ordering::SeqCst);
+        gate::release(&key);
+
+        let report = running.await.expect("the sweep task").expect("the pass");
+        assert_eq!(
+            report.released,
+            vec!["req-one".to_string()],
+            "the row in flight finished: {report:?}"
+        );
+        assert!(
+            report.skipped.is_empty() && report.failures == 0,
+            "{report:?}"
+        );
+        assert_eq!(
+            read_row(&acme.db, PRINCIPAL, "req-two").await.state,
+            IntentState::Staging,
+            "the row behind the stop was never visited"
+        );
+        assert_eq!(
+            read_row(&globex.db, PRINCIPAL, "req-g").await.state,
+            IntentState::Staging,
+            "the tenant behind the stop was never opened"
+        );
+
+        // An already-signalled pass schedules nothing at all.
+        let passing = sweeper(&world, 64);
+        let flagged = Arc::clone(&stop);
+        let report = tokio::task::spawn_blocking(move || {
+            passing.run_once_until(&|| flagged.load(Ordering::SeqCst))
+        })
+        .await
+        .expect("the sweep task")
+        .expect("the pass");
+        assert_eq!(report, SweepReport::default(), "{report:?}");
+
+        stop.store(false, Ordering::SeqCst);
+        assert_eq!(
+            sweep(&sweeper(&world, 64)).await.released,
+            vec!["req-two".to_string(), "req-g".to_string()],
+            "the next pass finishes what the stopped pass left behind"
         );
     }
 
