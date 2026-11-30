@@ -29,6 +29,8 @@ const DIGEST = /^[0-9a-f]{64}$/;
 const DERIVED_ID = /^d-\d{4}$/;
 const ENTRY_KEYS = ["document_ref", "kind", "repo", "path", "digest", "derived_from"];
 const REF_KEYS = ["collection", "entry_id"];
+// D21: `derived` is reserved, so a real document lives in one of the four corpus collections.
+const REAL_COLLECTIONS = ["specs", "knowledge", "adr", "docs"];
 
 const compareText = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 const compareDocuments = (a, b) =>
@@ -146,6 +148,14 @@ export function parseManifest(text, where = MANIFEST_FILE) {
       fail(`${at}.digest is not a lowercase 64-hex sha256`);
     }
     if (doc.kind === "real") {
+      // D21: the reserved collection and the kind must agree, or the validator would accept a
+      // derived document as a real answer.
+      if (!REAL_COLLECTIONS.includes(doc.document_ref.collection)) {
+        fail(
+          `${at}.document_ref.collection is ${JSON.stringify(doc.document_ref.collection)}, ` +
+            `expected one of ${REAL_COLLECTIONS.join(", ")} for a real document`,
+        );
+      }
       if (typeof doc.repo !== "string" || !repos.has(doc.repo)) fail(`${at}.repo is not one of the manifest sources`);
       if (typeof doc.path !== "string" || doc.path === "") fail(`${at}.path is not a non-empty string`);
       if (!Array.isArray(doc.derived_from) || doc.derived_from.length !== 0) {

@@ -221,6 +221,33 @@ test('JSONL framing violations are rejected', (t) => {
   assert.match(blankLine.err, /:2: SCHEMA_INVALID: line is blank/);
 });
 
+// QC3-05/N4: §4 requires UTF-8 with LF line ends. JSON.parse tolerates a trailing CR, and a
+// non-fatal decode would absorb a malformed byte as U+FFFD, so both must be refused explicitly.
+test('CRLF line ends are rejected', (t) => {
+  const { root, bucket } = sandbox(t);
+  const file = join(root, 'questions.jsonl');
+  writeFileSync(file, jsonl(question()).replace('\n', '\r\n'));
+
+  const checked = run(['--questions', file, '--bucket', bucket]);
+  assert.equal(checked.code, 1, checked.out);
+  assert.match(checked.err, /questions\.jsonl:1: SCHEMA_INVALID: line ends with CR; the file must use LF line ends/);
+});
+
+test('a question file that is not valid UTF-8 exits 2', (t) => {
+  const { root, bucket } = sandbox(t);
+  const file = join(root, 'questions.jsonl');
+  // 0x80 is a lone continuation byte: no UTF-8 sequence can contain it, so a lenient decode
+  // would have replaced it with U+FFFD and let the line through.
+  const bytes = Buffer.from(jsonl(question()), 'utf8');
+  const at = bytes.indexOf('How does');
+  bytes[at] = 0x80;
+  writeFileSync(file, bytes);
+
+  const checked = run(['--questions', file, '--bucket', bucket]);
+  assert.equal(checked.code, 2, checked.out);
+  assert.match(checked.err, /questions\.jsonl: is not valid UTF-8/);
+});
+
 test('usage and IO errors exit 2', (t) => {
   const { root, bucket } = sandbox(t);
   assert.equal(run([]).code, 2);

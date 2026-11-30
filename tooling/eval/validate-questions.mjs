@@ -176,6 +176,9 @@ function checkQuestion(q, manifest, lineNo, seen) {
 
 /** Violations of one raw line; a non-object line yields one SCHEMA_INVALID and skips the rest. */
 function checkLine(line, manifest, lineNo, seen) {
+  // §4 requires LF line ends. JSON.parse tolerates a trailing CR, so it is refused here rather
+  // than silently accepted as whitespace.
+  if (line.endsWith("\r")) return [{ code: "SCHEMA_INVALID", message: "line ends with CR; the file must use LF line ends" }];
   if (line.trim() === "") return [{ code: "SCHEMA_INVALID", message: "line is blank" }];
   let q;
   try {
@@ -202,8 +205,11 @@ export function main(argv) {
   }
   let text;
   try {
-    text = readFileSync(questionsFile, "utf8");
+    // §4: the file is UTF-8. A non-fatal decode would replace a malformed byte with U+FFFD and
+    // let it through as a question string, so the decode itself has to fail.
+    text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(readFileSync(questionsFile));
   } catch (error) {
+    if (error instanceof TypeError) throw new Exit(2, `${questionsFile}: is not valid UTF-8`);
     throw new Exit(2, `${questionsFile}: ${error.code === "ENOENT" ? "not found" : error.message}`);
   }
 

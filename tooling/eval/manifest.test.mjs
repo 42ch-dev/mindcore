@@ -13,6 +13,7 @@ import {
   parseManifest,
   readManifest,
   refKey,
+  refLabel,
   serializeManifest,
 } from './manifest.mjs';
 
@@ -48,10 +49,18 @@ const manifestOf = (documents, overrides = {}) => {
   };
 };
 
-test('a document_ref indexes and labels as its two fields', () => {
+// The contract exposes identity and lookup by the two fields, never a key spelling: this test
+// asserts how two refs compare, so an equivalent internal encoding keeps passing.
+test('a document_ref is identified by exactly its two fields', () => {
   const ref = { collection: 'specs', entry_id: 'architecture/facade' };
-  assert.equal(refKey(ref), 'specs\u0000architecture/facade');
+  assert.equal(refKey(ref), refKey({ collection: 'specs', entry_id: 'architecture/facade' }));
   assert.notEqual(refKey(ref), refKey({ collection: 'docs', entry_id: 'architecture/facade' }));
+  // Both fields must matter: shifting text across the separator is a different document.
+  assert.notEqual(
+    refKey({ collection: 'specs', entry_id: 'a/b' }),
+    refKey({ collection: 'specs/a', entry_id: 'b' }),
+  );
+  assert.equal(refLabel(ref), 'specs/architecture/facade');
 });
 
 test('serialize fixes key order, sorts documents and sources, and ends with one LF', () => {
@@ -115,6 +124,9 @@ test('parse rejects a manifest that breaks the §2 shape', () => {
     ['a commit that is not 40 hex', manifestOf([realDoc('specs', 'a')], { sources: [{ repo: 'mindcore', remote: 'r', commit: 'abc' }] })],
     ['a duplicate document_ref', manifestOf([realDoc('specs', 'a'), realDoc('specs', 'a')])],
     ['a real document with derived_from', manifestOf([{ ...realDoc('specs', 'a'), derived_from: [{ collection: 'specs', entry_id: 'b' }] }])],
+    // D21: `derived` is a reserved collection, so a row marked real cannot live in it. Without
+    // this the validator would accept a derived document as a real answer.
+    ['a real document in the derived collection', manifestOf([realDoc('specs', 'a'), realDoc('derived', 'd-0001')])],
     ['a derived document with one source', manifestOf([realDoc('specs', 'a'), realDoc('specs', 'b'), derivedDoc('d-0001', [{ collection: 'specs', entry_id: 'a' }])])],
     ['a derived document sourced from a non-real ref', manifestOf([realDoc('specs', 'a'), derivedDoc('d-0001', [{ collection: 'specs', entry_id: 'a' }, { collection: 'specs', entry_id: 'missing' }])])],
     ['a derived path that is not derived/<id>.md', manifestOf([realDoc('specs', 'a'), realDoc('specs', 'b'), { ...derivedDoc('d-0001', [{ collection: 'specs', entry_id: 'a' }, { collection: 'specs', entry_id: 'b' }]), path: 'x.md' }])],
@@ -138,6 +150,30 @@ test('readManifest names a missing manifest instead of throwing a raw fs error',
 test('splitBlocks separates on blank lines and keeps heading blocks intact', () => {
   assert.deepEqual(splitBlocks('one\n\n# two\nbody\n\n\nthree\n'), ['one', '# two\nbody', 'three']);
   assert.deepEqual(splitBlocks('only\n'), ['only']);
+});
+
+// §3 step 2 / N5, focused: `R` excludes zero-block documents, so a selection that would land on
+// one under the unfiltered pool must land on a real contributor instead. With five documents the
+// old arithmetic picks `empty` at n=2 and n=4, which is why those two numbers are pinned here.
+test('deriveDocument never selects a zero-block document as R[i] or R[j]', () => {
+  const real = [
+    { collection: 'specs', entry_id: 'empty', text: '' },
+    { collection: 'specs', entry_id: 'blank', text: ' \n\t\n' },
+    { collection: 'specs', entry_id: 'a', text: 'a one\n\na two' },
+    { collection: 'specs', entry_id: 'b', text: 'b one\n\nb two' },
+    { collection: 'specs', entry_id: 'c', text: 'c one\n\nc two' },
+  ];
+  for (let n = 1; n <= 8; n += 1) {
+    const derived = deriveDocument('bucket-100', n, real);
+    const from = derived.derived_from.map((ref) => ref.entry_id);
+    assert.equal(from.length, 2, `d-${n} did not name two sources`);
+    for (const id of ['empty', 'blank']) {
+      assert.ok(!from.includes(id), `d-${n} used the zero-block document ${id}`);
+    }
+    // Both contributions are present: the template never ends in two newlines.
+    const text = derived.bytes.toString('utf8');
+    assert.ok(text.endsWith('\n') && !text.endsWith('\n\n'), `d-${n} has an empty contribution`);
+  }
 });
 
 // §3 promises: a derived document never equals a real one, is never a whole real document, and

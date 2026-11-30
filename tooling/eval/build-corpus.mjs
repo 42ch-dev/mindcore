@@ -8,8 +8,8 @@
 
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
@@ -138,9 +138,18 @@ function listRealDocuments({ repo, dir, commit }, collections) {
   const documents = [];
   for (const collection of collections) {
     const prefix = CORPORA[collection];
-    const listing = git(dir, ["ls-tree", "-r", "--name-only", commit, "--", prefix], "utf8");
-    for (const path of listing.split("\n")) {
+    // -z keeps paths raw and NUL-separated, so `core.quotePath` cannot C-quote a non-ASCII
+    // name out of `.endsWith(".md")`. The full record also carries the mode, which is how a
+    // tracked symbolic link is refused instead of copied (D22).
+    const listing = git(dir, ["ls-tree", "-r", "-z", commit, "--", prefix], "utf8");
+    for (const record of listing.split("\u0000")) {
+      if (record === "") continue;
+      const tab = record.indexOf("\t");
+      const [mode, type] = record.slice(0, tab).split(" ");
+      const path = record.slice(tab + 1);
       if (!path.endsWith(".md")) continue;
+      if (mode === "120000") throw new Exit(2, `${repo}: ${path} is a tracked symbolic link, refusing to copy it`);
+      if (type !== "blob") continue;
       documents.push({ repo, collection, path, entry_id: path.slice(prefix.length + 1, -3) });
     }
   }
@@ -150,7 +159,7 @@ function listRealDocuments({ repo, dir, commit }, collections) {
 // §2: the corpus index file of specs/knowledge/adr is carried by more than one pinned repository,
 // so it always carries its repo prefix. That keeps a document's ref identical in every bucket,
 // and covers any further collision the same way.
-function disambiguate(documents) {
+export function disambiguate(documents) {
   const counts = new Map();
   for (const doc of documents) {
     const key = `${doc.collection}/${doc.entry_id}`;
@@ -192,17 +201,20 @@ export function splitBlocks(text) {
 export function deriveDocument(bucket, n, real) {
   const entryId = `d-${String(n).padStart(4, "0")}`;
   const h = createHash("sha256").update(`derive/v1|${bucket}|${n}`).digest();
-  const m = real.length;
-  if (m < 2) throw new Exit(2, `${bucket}: derivation needs at least two real documents, found ${m}`);
+  // §3 step 2: `R` is the real documents that carry at least one block. A zero-block document
+  // stays a real document of the bucket but can never contribute, so it is not a candidate.
+  const pool = real.filter((doc) => splitBlocks(doc.text).length > 0);
+  const m = pool.length;
+  if (m < 2) throw new Exit(2, `${bucket}: derivation needs at least two real documents with a block, found ${m}`);
   const i = h.readUInt32BE(0) % m;
   let j = h.readUInt32BE(4) % (m - 1);
   if (j >= i) j += 1;
 
-  const left = splitBlocks(real[i].text);
-  const right = splitBlocks(real[j].text);
+  const left = splitBlocks(pool[i].text);
+  const right = splitBlocks(pool[j].text);
   const head = left.slice(0, Math.ceil(left.length / 2));
   const tail = right.slice(Math.max(0, right.length - Math.max(1, Math.floor(right.length / 2))));
-  const from = [real[i], real[j]].map((doc) => ({ collection: doc.collection, entry_id: doc.entry_id }));
+  const from = [pool[i], pool[j]].map((doc) => ({ collection: doc.collection, entry_id: doc.entry_id }));
 
   const text =
     `<!-- derived ${entryId} from ${refLabel(from[0])} + ${refLabel(from[1])} -->\n\n` +
@@ -267,6 +279,8 @@ function buildBucket(bucket, dirs, outRoot) {
   const bucketDir = join(outRoot, bucket);
   for (const doc of documents) {
     const file = join(bucketDir, doc.document_ref.collection, `${doc.document_ref.entry_id}.md`);
+    const link = linkedComponent(bucketDir, file);
+    if (link !== null) throw new Exit(2, `${link} is a symbolic link; refusing to write outside the bucket`);
     mkdirSync(dirname(file), { recursive: true });
     writeFileSync(file, doc.bytes);
   }
@@ -291,7 +305,25 @@ function listMarkdown(dir) {
     if (error.code === "ENOENT") throw new Exit(2, `${dir} does not exist`);
     throw error;
   }
-  return entries.filter((entry) => entry.isFile() && entry.name.endsWith(".md"));
+  // Symbolic links are kept in the inventory so `--check` can name them instead of ignoring
+  // them; a directory entry is not a document.
+  return entries.filter((entry) => !entry.isDirectory() && entry.name.endsWith(".md"));
+}
+
+/** D22: the first path component of `file` below `bucketDir` that is a symbolic link, if any. */
+function linkedComponent(bucketDir, file) {
+  let at = bucketDir;
+  for (const part of ["", ...relative(bucketDir, file).split(sep).filter(Boolean)]) {
+    at = part === "" ? bucketDir : join(at, part);
+    let stat;
+    try {
+      stat = lstatSync(at);
+    } catch {
+      return null; // not created yet, so nothing below it can be a link
+    }
+    if (stat.isSymbolicLink()) return at;
+  }
+  return null;
 }
 
 function checkBucket(bucketDir, dirs) {
@@ -332,6 +364,13 @@ function checkBucket(bucketDir, dirs) {
     if (built.derived_from.map(refKey).join("\n") !== doc.derived_from.map(refKey).join("\n")) {
       drift.push(`${label}: derived_from differs from the recorded commit`);
     }
+    // D22: a link is not the bucket's own materialized document; hashing through it would
+    // certify whatever it points at.
+    const link = linkedComponent(bucketDir, join(bucketDir, ref.collection, `${ref.entry_id}.md`));
+    if (link !== null) {
+      drift.push(`${label}: ${relative(bucketDir, link)} is a symbolic link, not a bucket document`);
+      continue;
+    }
     let bytes;
     try {
       bytes = readFileSync(join(bucketDir, ref.collection, `${ref.entry_id}.md`));
@@ -347,6 +386,11 @@ function checkBucket(bucketDir, dirs) {
   for (const entry of listMarkdown(bucketDir)) {
     const rel = join(entry.parentPath, entry.name).slice(bucketDir.length + 1);
     const ref = { collection: rel.split("/")[0], entry_id: rel.slice(rel.indexOf("/") + 1, -3) };
+    // A link the manifest lists is already named by the loop above; only an unlisted one is new.
+    if (entry.isSymbolicLink()) {
+      if (!manifest.index.has(refKey(ref))) drift.push(`${rel}: bucket file is a symbolic link and not in the manifest`);
+      continue;
+    }
     if (!manifest.index.has(refKey(ref))) drift.push(`${rel}: bucket file is not in the manifest`);
   }
 

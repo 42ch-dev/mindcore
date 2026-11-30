@@ -4,17 +4,22 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
   appendFileSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   readdirSync,
   rmSync,
+  symlinkSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+
+import { disambiguate } from './build-corpus.mjs';
 
 const BUILDER = join(dirname(fileURLToPath(import.meta.url)), 'build-corpus.mjs');
 
@@ -30,12 +35,12 @@ const commit = (cwd, message) => {
   return git(cwd, 'rev-parse', 'HEAD');
 };
 
-/** A checkout with 81 tracked specs documents. */
-function fixtureSource(root) {
+/** A checkout with 81 tracked specs documents; `name` renames them for the encoding cases. */
+function fixtureSource(root, name = (i) => `doc-${String(i).padStart(3, '0')}.md`) {
   const dir = join(root, 'mindcore');
   mkdirSync(join(dir, '.agents', 'specs'), { recursive: true });
   for (let i = 0; i < REAL; i += 1) {
-    writeFileSync(join(dir, '.agents', 'specs', `doc-${String(i).padStart(3, '0')}.md`), `# doc ${i}\n\nbody ${i}\n`);
+    writeFileSync(join(dir, '.agents', 'specs', name(i)), `# doc ${i}\n\nbody ${i}\n`);
   }
   git(dir, 'init', '-q');
   git(dir, 'config', 'user.name', 'corpus test');
@@ -44,6 +49,44 @@ function fixtureSource(root) {
   git(dir, 'remote', 'add', 'origin', 'https://github.com/42ch-dev/mindcore.git');
   return { dir, commit: commit(dir, 'fixture') };
 }
+
+// §2: a colliding (collection, entry_id) carries its repo prefix, so a document keeps one ref in
+// every bucket. These are the three branches: the fixed index files, any further collision, and a
+// pair that still collides once prefixed.
+test('disambiguate prefixes a corpus index file with its repo', () => {
+  const documents = [
+    { repo: 'mindcore', collection: 'specs', entry_id: 'README' },
+    { repo: 'mindcore', collection: 'specs', entry_id: 'architecture/facade' },
+  ];
+  disambiguate(documents);
+  assert.deepEqual(
+    documents.map((doc) => `${doc.collection}/${doc.entry_id}`),
+    ['specs/mindcore/README', 'specs/architecture/facade'],
+  );
+});
+
+test('disambiguate prefixes both sides of a collision that is not an index file', () => {
+  const documents = [
+    { repo: 'mindcore', collection: 'docs', entry_id: 'specs/cli/overview' },
+    { repo: 'spoke', collection: 'docs', entry_id: 'specs/cli/overview' },
+    { repo: 'mindcore', collection: 'specs', entry_id: 'unique' },
+  ];
+  disambiguate(documents);
+  assert.deepEqual(
+    documents.map((doc) => `${doc.collection}/${doc.entry_id}`),
+    ['docs/mindcore/specs/cli/overview', 'docs/spoke/specs/cli/overview', 'specs/unique'],
+  );
+});
+
+test('disambiguate throws when prefixing still collides', () => {
+  // The index file takes its repo prefix; a second document that was already named
+  // `nexus/README` is not prefixed, because its own key occurs once.
+  const documents = [
+    { repo: 'nexus', collection: 'specs', entry_id: 'README' },
+    { repo: 'nexus', collection: 'specs', entry_id: 'nexus/README' },
+  ];
+  assert.throws(() => disambiguate(documents), /specs\/nexus\/README collides with another document/);
+});
 
 const run = (args) => {
   const result = spawnSync(process.execPath, [BUILDER, ...args], { encoding: 'utf8' });
@@ -193,4 +236,87 @@ test('a usage error exits 2', () => {
   const both = run(['--check', '/tmp/x', '--bucket', 'bucket-100']);
   assert.equal(both.code, 2);
   assert.match(both.err, /--check takes a bucket directory, sources and nothing else/);
+});
+
+// §3 step 2 / N5: a zero-block document stays a real document of its bucket but is never a
+// derivation source, because a contributor with no block would break the "second contribution is
+// always present" promise. One of the 81 fixture documents is whitespace only, so every derived
+// document of the bucket has to avoid it.
+test('a zero-block real document stays in the bucket and is never a derivation source', (t) => {
+  const root = sandbox(t);
+  const source = fixtureSource(root);
+  writeFileSync(join(source.dir, '.agents', 'specs', 'doc-000.md'), ' \n\t\n');
+  commit(source.dir, 'zero-block document');
+
+  const out = join(root, 'out');
+  const built = build(root, source, out);
+  assert.equal(built.code, 0, built.out + built.err);
+
+  const bucketDir = join(out, 'bucket-100');
+  const manifest = JSON.parse(readFileSync(join(bucketDir, 'manifest.json'), 'utf8'));
+  const empty = manifest.documents.find((doc) => doc.document_ref.entry_id === 'doc-000');
+  // Still a real document of the bucket, with its own bytes and digest.
+  assert.equal(empty.kind, 'real');
+  assert.equal(readFileSync(join(bucketDir, 'specs', 'doc-000.md'), 'utf8'), ' \n\t\n');
+  // Never a source of any derived document.
+  for (const doc of manifest.documents.filter((d) => d.kind === 'derived')) {
+    assert.ok(
+      !doc.derived_from.some((ref) => ref.entry_id === 'doc-000'),
+      `${doc.document_ref.entry_id} used the zero-block document`,
+    );
+  }
+  // Both contributions are present in each derived file, so none ends in two newlines.
+  for (const doc of manifest.documents.filter((d) => d.kind === 'derived')) {
+    const text = readFileSync(join(bucketDir, 'derived', `${doc.document_ref.entry_id}.md`), 'utf8');
+    assert.ok(!text.endsWith('\n\n'), `${doc.document_ref.entry_id} has an empty contribution`);
+  }
+});
+
+// QC3-03/B6: `ls-tree --name-only` renders paths in Git's display format, so a non-ASCII name
+// arrives C-quoted and fails `.endsWith(".md")` before the count guard sees it. The fixture sets
+// quotePath explicitly so the case holds whatever the ambient Git config says.
+test('a non-ASCII path is enumerated and built under quotePath', (t) => {
+  const root = sandbox(t);
+  const source = fixtureSource(root, (i) => `doc-${String(i).padStart(3, '0')}-日本.md`);
+  git(source.dir, 'config', 'core.quotePath', 'true');
+
+  const out = join(root, 'out');
+  const built = build(root, source, out);
+  assert.equal(built.code, 0, built.out + built.err);
+  // Every one of the 81 real documents carries the suffix, so a dropped path would have broken
+  // the count guard instead of passing silently.
+  assert.ok(existsSync(join(out, 'bucket-100', 'specs', 'doc-000-日本.md')));
+});
+
+test('a tracked symbolic link is refused instead of copied', (t) => {
+  const root = sandbox(t);
+  const source = fixtureSource(root);
+  const target = join(root, 'outside.md');
+  writeFileSync(target, '# outside the source\n');
+  const document = join(source.dir, '.agents', 'specs', 'doc-000.md');
+  unlinkSync(document);
+  symlinkSync(target, document);
+  commit(source.dir, 'symlinked document');
+
+  const built = build(root, source, join(root, 'out'));
+  assert.equal(built.code, 2, built.out + built.err);
+  assert.match(built.err, /\.agents\/specs\/doc-000\.md is a tracked symbolic link/);
+});
+
+test('--check refuses a linked bucket entry and does not hash through it', (t) => {
+  const root = sandbox(t);
+  const source = fixtureSource(root);
+  const out = join(root, 'out');
+  assert.equal(build(root, source, out).code, 0);
+
+  const bucketDir = join(out, 'bucket-100');
+  const file = join(bucketDir, 'specs', 'doc-000.md');
+  const away = join(root, 'away.md');
+  writeFileSync(away, readFileSync(file));
+  unlinkSync(file);
+  symlinkSync(away, file);
+
+  const checked = run(['--check', bucketDir, '--source', `mindcore=${source.dir}`]);
+  assert.equal(checked.code, 1, checked.out + checked.err);
+  assert.match(checked.err, /specs\/doc-000: specs\/doc-000\.md is a symbolic link, not a bucket document/);
 });
