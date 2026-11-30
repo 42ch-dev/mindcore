@@ -23,11 +23,12 @@
 //! secondary history search, so an intent with no recorded candidate answers `unknown` (nothing
 //! published through this gate) and a candidate that is not reachable proves nothing.
 //!
-//! The order follows §2.2's "The answer is the strongest evidence, not the first probe": the
-//! receipt column, `settled`, a published witness candidate, `batch`, the live attempt marker, then
-//! `unknown`. Settlement writes its record before it deletes the decision ref and revokes the
-//! attempt last, so `settled` is read before the decision ref and re-read once after it, before a
-//! terminal answer is persisted. A live attempt is not evidence of non-publication.
+//! The order is §2.2's: the persisted receipt column, then `batch`, `settled`, the attempt marker,
+//! the append-only witness, `settled` again, and the intent row last. The two monotone facts — the
+//! settled record and the witness — settle the answer, the marker is read before the witness so a
+//! revocation cannot hide a candidate, and the closing row read compares `attempt_seq` so a retry
+//! that installed itself during the call answers `in_flight`. A live attempt is not evidence of
+//! non-publication.
 
 use mindcore_knowledge::store::{
     operation_id, AttemptState, GitDocumentStore, OperationId, SettledRecord,
@@ -106,10 +107,11 @@ pub async fn receipt(
 
     let operation = ok!(operation(principal_id, request_id));
 
-    // 3. The row above carries the witness and the attempt; the transient facts are read next, and
-    //    the settled record is the **last** read (§2.2, "The settled record is the last read"). A
-    //    settlement that lands before the final read is therefore always visible; one that lands
-    //    after it is answered by the next call, never guessed at now.
+    // 3. The transient facts are read first, then the monotone ones, then the row again (§2.2,
+    //    "The monotone facts are read last, and after the marker"): a settlement that lands before
+    //    the final settled read is always visible, one that lands after it is answered by the next
+    //    call, and a retry that installed a newer attempt anywhere in this call is caught by the
+    //    closing `attempt_seq` comparison.
     #[cfg(test)]
     gate::park_armed(&format!("receipt-batch:{}", operation.key()));
     let decided = ok!(document(store.has_batch(&operation)));
