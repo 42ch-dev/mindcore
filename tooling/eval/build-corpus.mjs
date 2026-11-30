@@ -33,6 +33,18 @@ const AGENT_CORPUS = ["specs", "knowledge", "adr"];
 // survives a pinned-set change.
 const COLLECTION_DIRS = [...AGENT_CORPUS, "docs", "derived"];
 
+// §2: every source is read at the commit this contract pins, so a checkout that moved on still
+// produces the declared corpus. `--commit <repo>=<40-hex>` overrides one pin explicitly.
+const PINS = {
+  mindcore: "80a8ee3fc330e71016641ed48f8c1ee2d3f38159",
+  nexus: "5097e185932afdc52c3127544576690b84069192",
+  spoke: "2e1c8d0511f88bfa4dcea91016f1f2173c756162",
+};
+const PINNED_REPOS = Object.keys(PINS);
+// The ref of a document is a property of the pinned sources, not of a bucket, so every build
+// lists every pinned repository below every corpus directory.
+const PINNED_COLLECTIONS = [...AGENT_CORPUS, "docs"];
+
 // §2: bucket-100 takes mindcore's agent corpus only; bucket-1k takes all three repositories,
 // agent corpus and docs/.
 const BUCKETS = {
@@ -47,17 +59,25 @@ const DEFAULT_OUT = join(REPO_ROOT, ".mstar", "iterations", "020-eval-corpus", "
 const MAX_BLOB = 1 << 28;
 
 const USAGE = `usage:
-  node tooling/eval/build-corpus.mjs --bucket <bucket> [--source <repo>=<path>]... [--out <dir>]
+  node tooling/eval/build-corpus.mjs --bucket <bucket> [--source <repo>=<path>]... [--commit <repo>=<40 hex>]... [--out <dir>]
   node tooling/eval/build-corpus.mjs --check <bucket-dir> [--source <repo>=<path>]...
 
 buckets:
   bucket-100  mindcore agent corpus (specs, knowledge, adr)      81 real +  19 derived
   bucket-1k   mindcore, nexus, spoke, agent corpus plus docs/   591 real + 409 derived
 
+Pins: mindcore ${PINS.mindcore}
+      nexus    ${PINS.nexus}
+      spoke    ${PINS.spoke}
+
+Every build and check reads all three pinned repositories, because a document_ref is a property
+of the pinned sources: bucket-100 only keeps mindcore's agent corpus, but a collision with nexus
+or spoke still decides its refs.
 --source defaults to <repo> beside the main checkout.
+--commit overrides one pin; the default pin is used otherwise.
 --out defaults to .mstar/iterations/020-eval-corpus/corpus in the checkout.
 --check exits 0 when the bucket matches its manifest, 1 on drift, and 2 on a usage error, a
-missing source, or a source whose HEAD is not the commit the manifest records.`;
+missing source, or a pin that the checkout does not contain.`;
 
 class Exit extends Error {
   constructor(code, message) {
@@ -80,7 +100,7 @@ function git(dir, args, encoding) {
 }
 
 function parseArgs(argv) {
-  const args = { sources: new Map() };
+  const args = { sources: new Map(), commits: new Map() };
   for (let i = 0; i < argv.length; i += 1) {
     const flag = argv[i];
     const value = () => {
@@ -91,12 +111,15 @@ function parseArgs(argv) {
     if (flag === "--bucket") args.bucket = value();
     else if (flag === "--out") args.out = value();
     else if (flag === "--check") args.check = value();
-    else if (flag === "--source") {
+    else if (flag === "--source" || flag === "--commit") {
       const [repo, ...rest] = value().split("=");
       if (!repo || rest.length === 0 || rest.join("=") === "") {
-        throw new Exit(2, `--source expects <repo>=<path>, got ${JSON.stringify(argv[i])}`);
+        throw new Exit(2, `${flag} expects <repo>=<value>, got ${JSON.stringify(argv[i])}`);
       }
-      args.sources.set(repo, rest.join("="));
+      if (!PINNED_REPOS.includes(repo)) {
+        throw new Exit(2, `${flag}: unknown repository ${repo}; expected ${PINNED_REPOS.join(", ")}`);
+      }
+      (flag === "--source" ? args.sources : args.commits).set(repo, rest.join("="));
     } else if (flag === "--help" || flag === "-h") args.help = true;
     else throw new Exit(2, `unknown argument ${flag}\n${USAGE}`);
   }
@@ -126,11 +149,22 @@ function sourceDir(dirs, repo) {
   return dir;
 }
 
-/** The pinned source of one repository: the commit its checkout sits at, and its origin remote. */
-function pinnedSource(dirs, repo) {
+/**
+ * The pinned source of one repository: the pinned commit, and its origin remote.
+ *
+ * §2: the commit comes from the contract's pin, never from the checkout's HEAD, so a checkout that
+ * moved on still builds the declared corpus. A pin the checkout does not contain is exit 2 rather
+ * than a silent fallback to HEAD.
+ */
+function pinnedSource(dirs, commits, repo) {
   const dir = sourceDir(dirs, repo);
-  const commit = git(dir, ["rev-parse", "HEAD"], "utf8").trim();
-  if (!/^[0-9a-f]{40}$/.test(commit)) throw new Exit(2, `${dir}: HEAD ${commit} is not a 40-hex commit`);
+  const commit = commits.get(repo) ?? PINS[repo];
+  if (!/^[0-9a-f]{40}$/.test(commit)) throw new Exit(2, `${repo}: pin ${commit} is not a 40-hex commit`);
+  try {
+    git(dir, ["cat-file", "-e", `${commit}^{commit}`], "utf8");
+  } catch {
+    throw new Exit(2, `${repo}: ${dir} does not contain pinned commit ${commit}; fetch it or pass --commit ${repo}=<40 hex>`);
+  }
   const remotes = git(dir, ["remote"], "utf8").trim().split("\n");
   if (!remotes.includes("origin")) throw new Exit(2, `${dir}: no origin remote to record for ${repo}`);
   const remote = git(dir, ["remote", "get-url", "origin"], "utf8").trim();
@@ -160,9 +194,13 @@ function listRealDocuments({ repo, dir, commit }, collections) {
   return documents;
 }
 
-// §2: the corpus index file of specs/knowledge/adr is carried by more than one pinned repository,
-// so it always carries its repo prefix. That keeps a document's ref identical in every bucket,
-// and covers any further collision the same way.
+/**
+ * §2: when the pinned sources would produce the same `(collection, entry_id)` more than once, each
+ * occurrence's `entry_id` becomes `<repo>/<entry_id>`; the corpus index files always take it.
+ *
+ * The caller hands in every pinned source's documents, not one bucket's: a collision is a property
+ * of the pinned set, so the same document carries the same ref in every bucket.
+ */
 export function disambiguate(documents) {
   const counts = new Map();
   for (const doc of documents) {
@@ -248,16 +286,27 @@ export function deriveDocument(bucket, n, pool) {
   };
 }
 
+/**
+ * Every document of the pinned sources: each pinned repository below every corpus directory.
+ * Disambiguation runs over this whole set, so a ref does not depend on which bucket selects it.
+ */
+function pinnedDocuments(sources) {
+  const documents = [];
+  for (const repo of PINNED_REPOS) {
+    const source = sources.get(repo);
+    if (!source) throw new Exit(2, `missing source ${repo}: pass --source ${repo}=<path>`);
+    for (const doc of listRealDocuments(source, PINNED_COLLECTIONS)) documents.push(doc);
+  }
+  disambiguate(documents);
+  return documents;
+}
+
 /** The manifest documents of one bucket, read at the pinned commits. */
 function buildDocuments(bucket, sources) {
   const definition = BUCKETS[bucket];
-  const real = [];
-  for (const repo of definition.repos) {
-    const source = sources.get(repo);
-    if (!source) throw new Exit(2, `missing source ${repo}: pass --source ${repo}=<path>`);
-    for (const doc of listRealDocuments(source, definition.collections)) real.push(doc);
-  }
-  disambiguate(real);
+  const real = pinnedDocuments(sources).filter(
+    (doc) => definition.repos.includes(doc.repo) && definition.collections.includes(doc.collection),
+  );
 
   for (const doc of real) {
     const source = sources.get(doc.repo);
@@ -283,9 +332,11 @@ function buildDocuments(bucket, sources) {
   return documents;
 }
 
-function buildBucket(bucket, dirs, outRoot) {
+function buildBucket(bucket, dirs, commits, outRoot) {
+  // Every pinned repository is read, not only the bucket's: the ref set is a property of the
+  // pinned sources, so a bucket needs the others' documents to disambiguate its own.
   const sources = new Map();
-  for (const repo of BUCKETS[bucket].repos) sources.set(repo, pinnedSource(dirs, repo));
+  for (const repo of PINNED_REPOS) sources.set(repo, pinnedSource(dirs, commits, repo));
 
   const documents = buildDocuments(bucket, sources);
   const counts = BUCKET_COUNTS[bucket];
@@ -388,12 +439,15 @@ function checkBucket(bucketDir, dirs) {
         `are not the declared {real: ${declared.real}, derived: ${declared.derived}, total: ${declared.total}}`,
     );
   }
-  // A manifest the builder would never write must not certify: the bucket's source set is fixed
-  // too, and a rebuild of it would not carry an extra or a missing repository.
-  const declaredRepos = [...BUCKETS[manifest.bucket].repos].sort().join(", ");
+  // A manifest the builder would never write must not certify: both buckets are built from the
+  // whole pinned source set, because a document's ref is decided by collisions across it. Such a
+  // manifest is not a bucket, so there is nothing to rebuild against; report and stop.
+  const declaredRepos = [...PINNED_REPOS].sort().join(", ");
   const manifestRepos = manifest.sources.map((source) => source.repo).sort().join(", ");
   if (manifestRepos !== declaredRepos) {
-    drift.push(`${manifest.bucket}: sources are ${manifestRepos}, the bucket is built from ${declaredRepos}`);
+    for (const line of drift) console.error(line);
+    console.error(`${manifest.bucket}: sources are ${manifestRepos}, the pinned source set is ${declaredRepos}`);
+    return 1;
   }
   const inventory = listMarkdown(bucketDir);
   const onDisk = { real: 0, derived: 0 };
@@ -409,16 +463,13 @@ function checkBucket(bucketDir, dirs) {
     );
   }
 
-  // §2: `--check` refuses (exit 2) a source whose HEAD is not the recorded commit.
+  // §2: `--check` reads the commits the manifest records, and refuses (exit 2) a checkout that does
+  // not contain one — the bucket's own manifest decides, so an explicit build pin stays checkable.
+  // A source the manifest omits is still resolved (at the contract pin) so the omitted-source line
+  // above is drift the run reports rather than an unbuildable checkout it aborts on.
+  const recorded = new Map(manifest.sources.map((source) => [source.repo, source.commit]));
   const sources = new Map();
-  for (const source of manifest.sources) {
-    const dir = sourceDir(dirs, source.repo);
-    const head = git(dir, ["rev-parse", "HEAD"], "utf8").trim();
-    if (head !== source.commit) {
-      throw new Exit(2, `${source.repo}: HEAD is ${head}, the manifest records ${source.commit}`);
-    }
-    sources.set(source.repo, { repo: source.repo, dir, commit: source.commit, remote: source.remote });
-  }
+  for (const repo of PINNED_REPOS) sources.set(repo, pinnedSource(dirs, recorded, repo));
 
   const expected = new Map(buildDocuments(manifest.bucket, sources).map((doc) => [refKey(doc.document_ref), doc]));
   for (const doc of manifest.documents) {
@@ -490,10 +541,14 @@ export function main(argv) {
     return 0;
   }
   const dirs = new Map([...args.sources].map(([repo, dir]) => [repo, dir]));
+  const commits = new Map([...args.commits]);
 
   if (args.check !== undefined) {
     if (args.bucket !== undefined || args.out !== undefined) {
       throw new Exit(2, `--check takes a bucket directory, sources and nothing else\n${USAGE}`);
+    }
+    if (commits.size > 0) {
+      throw new Exit(2, `--check reads the commits in the bucket's manifest; drop --commit\n${USAGE}`);
     }
     return checkBucket(resolve(args.check), dirs);
   }
@@ -501,7 +556,7 @@ export function main(argv) {
   if (!Object.hasOwn(BUCKETS, args.bucket)) {
     throw new Exit(2, `unknown bucket ${args.bucket}; expected ${Object.keys(BUCKETS).join(", ")}`);
   }
-  return buildBucket(args.bucket, dirs, resolve(args.out ?? DEFAULT_OUT));
+  return buildBucket(args.bucket, dirs, commits, resolve(args.out ?? DEFAULT_OUT));
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

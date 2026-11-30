@@ -43,9 +43,16 @@ Two buckets exist, at fixed sizes.
 | `bucket-100` | 81 | 19 | 100 | mindcore (agent corpus only) | smoke only |
 | `bucket-1k` | 591 | 409 | 1 000 | mindcore, nexus, spoke | primary measurement |
 
-Real documents per repository, counted as tracked `*.md` files at the pinned commits. The rows sum
-to `bucket-1k`. `bucket-100` takes the mindcore row's `specs`, `knowledge` and `adr` cells only (81)
-and none of the `docs/` pages:
+Real documents per repository, counted as tracked `*.md` files at the pinned commits:
+
+| Repository | Pinned commit |
+|---|---|
+| mindcore | `80a8ee3fc330e71016641ed48f8c1ee2d3f38159` |
+| nexus | `5097e185932afdc52c3127544576690b84069192` |
+| spoke | `2e1c8d0511f88bfa4dcea91016f1f2173c756162` |
+
+The rows sum to `bucket-1k`. `bucket-100` takes the mindcore row's `specs`, `knowledge` and `adr`
+cells only (81) and none of the `docs/` pages:
 
 | Repository | `specs` | `knowledge` | `adr` | `docs` | Total |
 |---|---|---|---|---|---|
@@ -164,14 +171,20 @@ a derived one to the two real documents it was made from.
 ```sh
 node tooling/eval/build-corpus.mjs --bucket bucket-1k \
   --source mindcore=../mindcore --source nexus=../nexus --source spoke=../spoke --out <dir>
-node tooling/eval/build-corpus.mjs --bucket bucket-100 --source mindcore=../mindcore --out <dir>
+node tooling/eval/build-corpus.mjs --bucket bucket-100 --out <dir>
 node tooling/eval/build-corpus.mjs --check <dir>/bucket-1k
 ```
 
-- `bucket-100` reads mindcore's agent corpus only (`.agents/specs`, `.agents/knowledge`,
-  `.agents/adr`); `bucket-1k` reads all three repositories, agent corpus and `docs/`. A missing
-  source, or a `--check` run against a source whose `HEAD` is not the manifest's recorded commit,
-  is exit 2.
+- Every source is read at its pinned commit from the table above, never at its checkout's `HEAD`, so
+  a checkout that moved on still builds the declared counts. `--commit <repo>=<40 hex>` overrides one
+  pin for an ad-hoc corpus; a pin the checkout does not contain is exit 2, never a silent fallback to
+  `HEAD`. `--check` reads the commits its manifest records and refuses `--commit`.
+- Every build and every `--check` resolves all three pinned repositories, not only the bucket's: a
+  `document_ref` is a property of the pinned sources, so a collision with a repository the bucket
+  does not select still decides a ref inside it. `bucket-100` selects mindcore's agent corpus only
+  (`.agents/specs`, `.agents/knowledge`, `.agents/adr`); `bucket-1k` selects all three
+  repositories, agent corpus and `docs/`. A missing source, or a `--check` run against a checkout
+  that does not contain the commit its manifest records, is exit 2.
 - The builder enumerates tracked paths with `git ls-tree` and reads each blob with
   `git cat-file blob <commit>:<path>`, the byte-preserving read: no text conversion is applied. It
   never reads a working-tree file and makes no network call, so a dirty working tree changes nothing
@@ -305,8 +318,14 @@ manifest as the truth about what exists and what is derived.
 | `DUPLICATE_QUESTION` | G7 | the normalized `question` already occurred, or `answer_documents[0]` already serves as another line's primary answer |
 
 `ANSWER_NOT_IN_BUCKET` and `ANSWER_IS_DERIVED` are exclusive: kind is read only for a ref that
-exists. The four schema-and-reachability classes have one negative test each; `DUPLICATE_QUESTION`
-has two (repeated text, repeated primary answer); one positive case passes a valid file.
+exists. `tooling/eval/validate-questions.test.mjs` ships these cases: one valid file (exit 0); a
+BOM-prefixed file (exit 0); `SCHEMA_INVALID` on a bucket mismatch, an out-of-range `schema_version`,
+an `answer_documents` of invalid length or item shape, a non-instant `audit.reviewed_at`, missing
+final newline, an empty file, a blank line and CRLF line ends; one `DUPLICATE_ID`, one
+`ANSWER_NOT_IN_BUCKET` and one `ANSWER_IS_DERIVED`; two `DUPLICATE_QUESTION` (repeated normalized
+text, repeated primary answer); and the exit-2 IO cases (invalid UTF-8, missing file, missing
+manifest, usage errors). One test reports several violations of one file at once, so the count of
+tests is smaller than the count of covered rules.
 
 ### Metrics and the status-quo baseline
 

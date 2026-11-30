@@ -233,6 +233,19 @@ test('CRLF line ends are rejected', (t) => {
   assert.match(checked.err, /questions\.jsonl:1: SCHEMA_INVALID: line ends with CR; the file must use LF line ends/);
 });
 
+// PR-88 thread: a UTF-8 BOM is legal in the byte stream but is not part of the first JSON object.
+// With `ignoreBOM: true` the decoder kept U+FEFF, JSON.parse refused the line and the failure was
+// reported as SCHEMA_INVALID against perfectly good questions.
+test('a BOM-prefixed UTF-8 question file validates', (t) => {
+  const { root, bucket } = sandbox(t);
+  const file = join(root, 'questions.jsonl');
+  writeFileSync(file, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(jsonl(question()), 'utf8')]));
+
+  const checked = run(['--questions', file, '--bucket', bucket]);
+  assert.equal(checked.code, 0, checked.out + checked.err);
+  assert.match(checked.out, /ok: 1 questions against bucket-100/);
+});
+
 test('a question file that is not valid UTF-8 exits 2', (t) => {
   const { root, bucket } = sandbox(t);
   const file = join(root, 'questions.jsonl');

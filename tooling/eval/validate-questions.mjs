@@ -206,8 +206,9 @@ export function main(argv) {
   let text;
   try {
     // §4: the file is UTF-8. A non-fatal decode would replace a malformed byte with U+FFFD and
-    // let it through as a question string, so the decode itself has to fail.
-    text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(readFileSync(questionsFile));
+    // let it through as a question string, so the decode itself has to fail. `ignoreBOM` stays off
+    // so a leading UTF-8 BOM is stripped rather than left in the first line and blamed on JSON.
+    text = new TextDecoder("utf-8", { fatal: true }).decode(readFileSync(questionsFile));
   } catch (error) {
     if (error instanceof TypeError) throw new Exit(2, `${questionsFile}: is not valid UTF-8`);
     throw new Exit(2, `${questionsFile}: ${error.code === "ENOENT" ? "not found" : error.message}`);
