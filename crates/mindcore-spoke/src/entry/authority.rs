@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use mindcore_knowledge::store::GitDocumentStore;
-use mindcore_sqlite::{directory_leaf, storage_leaf, TenantAuthorities};
+use mindcore_sqlite::{directory_leaf, TenantAuthorities};
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
 use tokio::sync::Mutex;
 
@@ -70,6 +70,9 @@ fn note_claim_at_init(authorities: &TenantAuthorities, leaf: &std::path::Path) {
     probe::record(leaf, claimed);
 }
 
+/// The repository leaf inside a tenant directory: the authority layout's name for it.
+pub const REPOSITORY: &str = "knowledge.git";
+
 /// The document stores behind one tenant authority set, one per tenant.
 pub struct TenantRepos {
     authorities: Arc<TenantAuthorities>,
@@ -82,6 +85,15 @@ impl TenantRepos {
             authorities,
             opened: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// The authority set this cache opens tenants under.
+    ///
+    /// The cache is the one handle a caller needs: it carries both halves of the tenant selection,
+    /// so a write split built over it cannot authorize in one root's database and resolve the
+    /// repository in another's (QC1-R2-01).
+    pub fn authorities(&self) -> &Arc<TenantAuthorities> {
+        &self.authorities
     }
 
     /// The tenant's document store, created and recovered on first use.
@@ -97,37 +109,35 @@ impl TenantRepos {
             SpokeResult::Ok(db) => db,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let store = match storage_leaf(&db.directory, "knowledge.git") {
-            SpokeResult::Ok(path) => {
-                // The directory is created here and the identity taken before `init` runs recovery,
-                // which moves refs: a repository that already exists is refused before the first
-                // read, and a fresh one is registered before its initialization writes anything.
-                // A leaf that is not a directory is refused by its type, never opened.
-                if let SpokeResult::Reject(reject) = directory_leaf(&path) {
-                    return SpokeResult::Reject(reject);
-                }
-                let claim = match self.authorities.claim_leaf(tenant, &path) {
-                    SpokeResult::Ok(claim) => claim,
-                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-                };
-                // The claim is released on the failure path below: an identity left behind by a
-                // failed open would refuse a later tenant whose leaf received the freed inode.
-                #[cfg(test)]
-                note_claim_at_init(&self.authorities, &path);
-                match GitDocumentStore::init(&path) {
-                    Ok(store) => {
-                        claim.commit();
-                        Arc::new(store)
-                    }
-                    Err(error) => {
-                        let reason = format!(
-                            "the document store for tenant {tenant} could not be opened: {error}"
-                        );
-                        return spoke_reject(SpokeRejectCode::InternalError, reason, None);
-                    }
-                }
-            }
+        // The configured leaf, not `repo_path`'s resolved target: a repository leaf is never a
+        // link, so this is the one path a write, a served read and an export all name — a link
+        // re-pointed under the socket cannot move one of them to a store the others do not read.
+        let path = db.directory.join(REPOSITORY);
+        // The directory is created here and the identity taken before `init` runs recovery, which
+        // moves refs: a repository that already exists is refused before the first read, and a
+        // fresh one is registered before its initialization writes anything. `directory_leaf`
+        // judges the leaf by its own type, so a link is refused here rather than followed.
+        if let SpokeResult::Reject(reject) = directory_leaf(&path) {
+            return SpokeResult::Reject(reject);
+        }
+        let claim = match self.authorities.claim_leaf(tenant, &path) {
+            SpokeResult::Ok(claim) => claim,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        // The claim is released on the failure path below: an identity left behind by a failed
+        // open would refuse a later tenant whose leaf received the freed inode.
+        #[cfg(test)]
+        note_claim_at_init(&self.authorities, &path);
+        let store = match GitDocumentStore::init(&path) {
+            Ok(store) => {
+                claim.commit();
+                Arc::new(store)
+            }
+            Err(error) => {
+                let reason =
+                    format!("the document store for tenant {tenant} could not be opened: {error}");
+                return spoke_reject(SpokeRejectCode::InternalError, reason, None);
+            }
         };
         opened.insert(tenant.to_string(), Arc::clone(&store));
         SpokeResult::Ok(store)

@@ -102,7 +102,9 @@ fn caller_key() -> ExtensionKey {
 pub struct SplitKnowledgePort {
     authorities: Arc<TenantAuthorities>,
     legacy: Arc<dyn ScopedKnowledgePort + Send + Sync>,
-    repos: Arc<TenantRepos>,
+    /// The process's one document-store cache, or `None` when it was built over another authority
+    /// set — a port whose two halves name different roots refuses every document write (QC1-R2-01).
+    repos: Option<Arc<TenantRepos>>,
 }
 
 impl SplitKnowledgePort {
@@ -111,6 +113,11 @@ impl SplitKnowledgePort {
         legacy: Arc<dyn ScopedKnowledgePort + Send + Sync>,
         repos: Arc<TenantRepos>,
     ) -> Self {
+        // One root selects both halves of a write: the cache carries its own authority set, so a
+        // caller handing a different one would authorize a claim in one tenant database and
+        // publish its head in another tenant's repository. The pair is judged once, here; a
+        // mismatch leaves no store to write through rather than two roots to write across.
+        let repos = Arc::ptr_eq(&authorities, repos.authorities()).then_some(repos);
         Self {
             authorities,
             legacy,
@@ -170,6 +177,11 @@ impl SplitKnowledgePort {
             SpokeResult::Ok(referenced) => referenced,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
+        // The two halves of this write must name one root: a composition fault refuses before the
+        // tenant is opened, so a request this call can never settle mutates nothing.
+        let Some(repos) = self.repos.as_ref() else {
+            return unpaired();
+        };
         let admitted = match self.admitted(scope).await {
             SpokeResult::Ok(admitted) => admitted,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -216,7 +228,7 @@ impl SplitKnowledgePort {
             SpokeResult::Ok(digest) => digest,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let store = match self.repos.for_tenant(&admitted.tenant).await {
+        let store = match repos.for_tenant(&admitted.tenant).await {
             SpokeResult::Ok(store) => store,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
@@ -470,6 +482,18 @@ fn not_authorized<T>() -> SpokeResult<T> {
     )
 }
 
+/// A composition fault: this port's authority set and its document-store cache name two roots.
+///
+/// No wire member selects a tenant authority or a repository, so reaching this guard is a host
+/// wiring mistake, not caller input: the refusal is `INTERNAL_ERROR` and names no path.
+fn unpaired<T>() -> SpokeResult<T> {
+    spoke_reject(
+        SpokeRejectCode::InternalError,
+        "the write split was built over a document-store cache of another authority root",
+        None,
+    )
+}
+
 fn mismatch<T>(message: impl Into<String>) -> SpokeResult<T> {
     reason(DOCUMENT_REF_MISMATCH, message)
 }
@@ -549,5 +573,96 @@ mod tests {
             "a ref into a foreign collection",
         );
         assert_eq!(reject.code, SpokeRejectCode::NotAuthorized);
+    }
+
+    /// QC1-R2-01: the split authorizes and selects claims in its authority set, so the document
+    /// stores it publishes into must be that same set's. Two independently opened roots both serve
+    /// tenant `acme`, so a matching tenant name proves nothing: the pair is judged by identity, and
+    /// a port built across two roots refuses every labelled write before it opens a tenant.
+    ///
+    /// The refusal is the assertion, but so is the state it leaves: no tenant directory is created,
+    /// because the guard runs before `admitted` and a mismatched composition must not mutate either
+    /// root for a write that can never settle.
+    #[tokio::test]
+    async fn a_port_over_two_roots_refuses_before_it_opens_a_tenant() {
+        struct Unused;
+        #[async_trait]
+        impl ScopedKnowledgePort for Unused {
+            async fn get_scoped_knowledge_entry(
+                &self,
+                _scope: &spoke_schemas::Scope,
+                _entry_id: &str,
+            ) -> SpokeResult<KnowledgeEntry> {
+                not_authorized()
+            }
+            async fn put_scoped_knowledge_entry(
+                &self,
+                _scope: &spoke_schemas::Scope,
+                _entry: KnowledgeEntry,
+                _expected_base: Option<u64>,
+            ) -> SpokeResult<KnowledgeEntry> {
+                not_authorized()
+            }
+            async fn list_scoped_knowledge_entries(
+                &self,
+                _scope: &spoke_schemas::Scope,
+            ) -> SpokeResult<Vec<KnowledgeEntry>> {
+                not_authorized()
+            }
+        }
+
+        let left = tempfile::TempDir::new().expect("the first root's parent");
+        let right = tempfile::TempDir::new().expect("the second root's parent");
+        let authorities = match TenantAuthorities::open(left.path().join("root")).await {
+            SpokeResult::Ok(authorities) => Arc::new(authorities),
+            SpokeResult::Reject(reject) => panic!("the first authority root: {reject:?}"),
+        };
+        let foreign = match TenantAuthorities::open(right.path().join("root")).await {
+            SpokeResult::Ok(authorities) => Arc::new(authorities),
+            SpokeResult::Reject(reject) => panic!("the second authority root: {reject:?}"),
+        };
+        // The cache is warmed over the second root: its tenant `acme` is a real store, so only the
+        // pairing check stands between this port and a head written across the two roots.
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&foreign)));
+        let split = SplitKnowledgePort::new(
+            Arc::clone(&authorities),
+            Arc::new(Unused),
+            Arc::clone(&repos),
+        );
+
+        let mut scope: spoke_schemas::Scope =
+            serde_json::from_value(serde_json::json!({"scope_id": "spc_wren"}))
+                .expect("scope JSON matches the schema");
+        mindcore_sqlite::bind_caller(&mut scope, "p_writer", "acme", "1733020800000000000-1");
+        let mut namespace = Map::new();
+        namespace.insert(
+            REQUEST_ID_MEMBER.to_string(),
+            Value::String("req-cross-root".to_string()),
+        );
+        let entry = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "entry_id": ENTRY,
+            "entry_type": DOCUMENT_TYPE,
+            "canonical_name": "policy",
+            "status": "confirmed",
+            "body": {},
+            "extensions": {},
+        }))
+        .expect("entry JSON matches the schema");
+
+        let reject = expect_reject(
+            split.gated(&scope, entry, None, &namespace).await,
+            "a write split over two authority roots",
+        );
+        assert_eq!(
+            reject.code,
+            SpokeRejectCode::InternalError,
+            "a mismatched composition is this host's fault: {reject:?}"
+        );
+        assert!(
+            !left.path().join("root/tenants/acme").exists()
+                && !right.path().join("root/tenants/acme").exists(),
+            "neither root was opened for a write that could never settle"
+        );
     }
 }
