@@ -52,8 +52,10 @@ mod stage;
 pub use objects::reads;
 
 pub use objects::{read_attribution, Attribution, Dependency};
+pub use refs::{operation_id, OperationId};
 
 pub use recovery::SettledRecord;
+pub use stage::AttemptState;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -386,6 +388,17 @@ pub struct GitDocumentStore {
     repo: Arc<Repo>,
 }
 
+/// A document's head commit and the write attribution that commit carries.
+///
+/// The two are read from one ref snapshot: the receipt decider treats the commit as proof that a
+/// request published the target only when the attribution names that request and principal
+/// (`write-entry-orchestration.md` §2.2 row 5).
+pub struct HeadAttribution {
+    pub head: DocumentHead,
+    pub commit: String,
+    pub attribution: Option<Attribution>,
+}
+
 impl GitDocumentStore {
     /// Open the bare repository at `path` and run recovery.
     ///
@@ -471,9 +484,34 @@ impl GitDocumentStore {
         stage::stage(&self.repo, request, attribution).await
     }
 
+    /// Publish a decided batch under a shape-carrying operation id.
+    ///
+    /// The frozen seam's operation argument is a string and therefore always bare; a
+    /// principal-qualified operation reaches the store only here, the way
+    /// [`stage_attributed`](Self::stage_attributed) carries the attribution the seam omits. The
+    /// caller composes the value from admission state (`store::operation_id`).
+    pub async fn publish_batch_typed(
+        &self,
+        operation: &OperationId,
+        attempt: &AttemptCredential,
+        candidates: &[StagedCandidate],
+        lineage: Option<&LineageRecord>,
+        require_atomic: bool,
+    ) -> Result<BatchOutcome, KnowledgeError> {
+        batch::publish_batch_typed(
+            &self.repo,
+            operation,
+            attempt,
+            candidates,
+            lineage,
+            require_atomic,
+        )
+        .await
+    }
+
     /// Settle every decided batch that has no settled record, in ascending ref order.
     /// Returns the operations this pass settled; a busy target leaves its batch decided.
-    pub fn settle_pending(&self) -> Result<Vec<String>, KnowledgeError> {
+    pub fn settle_pending(&self) -> Result<Vec<OperationId>, KnowledgeError> {
         recovery::settle_pending(self.repo())
     }
 
@@ -489,21 +527,53 @@ impl GitDocumentStore {
     /// not pending; a decision whose record appears after this read was genuinely pending when
     /// it was answered. The reverse order — snapshot the settled archive, then list decisions —
     /// could report a batch that settled between the two listings.
-    pub fn pending_batches(&self) -> Result<Vec<String>, KnowledgeError> {
+    pub fn pending_batches(&self) -> Result<Vec<OperationId>, KnowledgeError> {
         let repo = self.repo();
-        let operations = operation_ids(repo, &format!("{}/batch/", refs::ROOT))?;
+        let operations = operation_ids(repo, "batch")?;
         // A test can park here — after the listing, before the outcome reads. This is the exact
         // window in which a settlement writes its durable record while its decision ref still
         // exists, so a snapshot taken before the listing could report the batch as pending.
         #[cfg(test)]
-        stage::gate::wait(&format!("pending-batches:{operations:?}"));
+        stage::gate::wait(&format!(
+            "pending-batches:{:?}",
+            operations.iter().map(OperationId::key).collect::<Vec<_>>()
+        ));
         let mut pending = Vec::new();
         for operation in operations {
-            if repo.read_ref(&refs::settled(&operation)?)?.is_none() {
+            if repo.read_ref(&refs::settled_of(&operation)?)?.is_none() {
                 pending.push(operation);
             }
         }
         Ok(pending)
+    }
+
+    /// Whether `operation_id` holds a decision ref.
+    ///
+    /// The raw ref read, beside [`pending_batches`](Self::pending_batches)'s decided-and-unsettled
+    /// answer: the receipt decider reads this first and the settled record second, the opposite of
+    /// settlement's write order, so a batch settling between the two reads is never missed.
+    pub fn has_batch(&self, operation: &OperationId) -> Result<bool, KnowledgeError> {
+        Ok(self.repo.read_ref(&refs::batch_of(operation)?)?.is_some())
+    }
+
+    /// The newest commit below `document`'s head carrying this request's and principal's
+    /// attribution, at or after `since_seconds`, within `depth` commits of the head.
+    pub fn attributed_ancestor(
+        &self,
+        document: &DocumentRef,
+        request_id: &str,
+        principal_id: &str,
+        since_seconds: i64,
+        depth: usize,
+    ) -> Result<Option<(u64, String)>, KnowledgeError> {
+        history::attributed_ancestor(
+            self.repo(),
+            document,
+            request_id,
+            principal_id,
+            since_seconds,
+            depth,
+        )
     }
 
     /// Every head in one collection: one ref listing plus one commit read per head, with no
@@ -515,9 +585,42 @@ impl GitDocumentStore {
     /// The retained settlement record for `operation_id`, or `None` while undecided.
     pub fn settled_outcome(
         &self,
-        operation_id: &str,
+        operation: &OperationId,
     ) -> Result<Option<recovery::SettledRecord>, KnowledgeError> {
-        recovery::settled_outcome(self.repo(), operation_id)
+        recovery::settled_outcome(self.repo(), operation)
+    }
+
+    /// `document`'s head commit and the attribution it carries; `None` when no head exists.
+    ///
+    /// One ref read, then the commit's trailers and its `Write-*` lines. A commit composed without
+    /// attribution answers `attribution: None`, which is not proof of any request.
+    pub fn head_attribution(
+        &self,
+        document: &DocumentRef,
+    ) -> Result<Option<HeadAttribution>, KnowledgeError> {
+        let Some(commit) = self.repo.read_ref(&refs::document_head(document)?)? else {
+            return Ok(None);
+        };
+        let local = self.repo.local();
+        let trailers = objects::read_trailers(&local, commit)?;
+        let attribution = objects::read_attribution(&local, commit)?;
+        Ok(Some(HeadAttribution {
+            head: DocumentHead {
+                document: document.clone(),
+                version: trailers.version,
+                deleted: trailers.deleted,
+            },
+            commit: commit.to_string(),
+            attribution,
+        }))
+    }
+
+    /// What `attempt`'s marker reads; `None` when this store never issued that attempt.
+    pub fn attempt_state(
+        &self,
+        attempt: &str,
+    ) -> Result<Option<stage::AttemptState>, KnowledgeError> {
+        stage::state(&self.repo, &AttemptCredential(attempt.to_owned()))
     }
 }
 
@@ -525,11 +628,11 @@ impl GitDocumentStore {
 ///
 /// An operation id is the ref's last component, encoded like every other component; the
 /// batch reader decodes it the same way, so the two agree on the spelling.
-fn operation_ids(repo: &Repo, prefix: &str) -> Result<Vec<String>, KnowledgeError> {
+fn operation_ids(repo: &Repo, namespace: &str) -> Result<Vec<OperationId>, KnowledgeError> {
     let mut ids = Vec::new();
-    for (name, _) in repo.list_refs(prefix)? {
-        if let Some(component) = name.rsplit('/').next() {
-            ids.push(String::from_utf8_lossy(&refs::dec(component)).into_owned());
+    for (name, _) in repo.list_refs(&format!("{}/{namespace}/", refs::ROOT))? {
+        if let Some(operation) = refs::operation_of(&name, namespace) {
+            ids.push(operation);
         }
     }
     Ok(ids)
@@ -573,6 +676,10 @@ impl DocumentStore for GitDocumentStore {
         lineage: Option<&LineageRecord>,
         require_atomic: bool,
     ) -> Result<BatchOutcome, KnowledgeError> {
+        // The seam carries the operation as a string, and a string is always a bare id (§2.5,
+        // "Strings are bare; only typed values are qualified"). `batch::publish_batch` converts it
+        // after the attempt check; a qualified operation reaches the store through
+        // `publish_batch_typed`.
         batch::publish_batch(
             &self.repo,
             operation_id,
@@ -621,6 +728,14 @@ impl DocumentStore for GitDocumentStore {
 mod tests {
     use super::*;
     use crate::store::objects::{read_trailers, write_document};
+
+    fn op(id: &str) -> refs::OperationId {
+        refs::OperationId::bare(id).expect("operation id")
+    }
+
+    fn keys(operations: &[refs::OperationId]) -> Vec<String> {
+        operations.iter().map(refs::OperationId::key).collect()
+    }
 
     fn store() -> (tempfile::TempDir, Repo) {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -1045,14 +1160,399 @@ mod tests {
             .expect("batch");
 
         assert_eq!(
-            store.pending_batches().expect("pending"),
+            keys(&store.pending_batches().expect("pending")),
             vec!["op-pending".to_owned()]
         );
         assert_eq!(
-            store.settle_pending().expect("settle"),
+            keys(&store.settle_pending().expect("settle")),
             vec!["op-pending".to_owned()]
         );
         assert!(store.pending_batches().expect("pending").is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_long_principal_publishes_and_writes_lineage_under_its_operation_id() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = GitDocumentStore::init(dir.path()).expect("bare repository");
+        for (index, principal) in ["é".repeat(16), "a".repeat(refs::MAX_COMPONENT - 1)]
+            .into_iter()
+            .enumerate()
+        {
+            let operation = refs::operation_id(&principal, "req-1").expect("operation id");
+            assert!(
+                operation.key().len() > refs::MAX_COMPONENT,
+                "the qualified id exceeds one component"
+            );
+            // A qualified id reaches the lineage ref only through the batch's typed operation;
+            // the standalone seam is bare-only by contract.
+            let lineage = LineageRecord {
+                operation_id: operation.key(),
+                bindings: Vec::new(),
+            };
+            let attempt = store.begin_attempt().await.expect("attempt");
+            let document = mind_contract(&format!("long-{index}"));
+            let candidate = store
+                .stage(StageRequest {
+                    document: &document,
+                    path: "docs/a.md",
+                    bytes: b"# L\n",
+                    expected_base: None,
+                    attempt: &attempt,
+                })
+                .await
+                .expect("stage");
+            store
+                .publish_batch_typed(
+                    &operation,
+                    &attempt,
+                    std::slice::from_ref(&candidate),
+                    Some(&lineage),
+                    false,
+                )
+                .await
+                .expect("batch under a qualified id");
+            assert!(
+                store
+                    .repo()
+                    .read_ref(&refs::lineage_of(&operation).expect("ref"))
+                    .expect("read")
+                    .is_some(),
+                "the lineage record lives under the qualified operation"
+            );
+            assert_eq!(
+                store.settle_pending().expect("settle"),
+                vec![operation.clone()]
+            );
+            assert!(store
+                .settled_outcome(&operation)
+                .expect("settled")
+                .is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bare_escaped_operation_id_is_found_and_settled_after_a_reopen() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let operation = "op 1";
+        let store = GitDocumentStore::init(dir.path()).expect("bare repository");
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let document = mind_contract("escaped-op");
+        let candidate = store
+            .stage(StageRequest {
+                document: &document,
+                path: "docs/a.md",
+                bytes: b"# E\n",
+                expected_base: None,
+                attempt: &attempt,
+            })
+            .await
+            .expect("stage");
+        store
+            .publish_batch(
+                operation,
+                &attempt,
+                std::slice::from_ref(&candidate),
+                None,
+                false,
+            )
+            .await
+            .expect("batch");
+        assert_eq!(
+            keys(&store.pending_batches().expect("pending")),
+            vec![operation.to_owned()],
+            "the listing answers the decoded bare id"
+        );
+        drop(store);
+
+        // The reopen replays the residual decision; a double-encoded id would miss both its
+        // decision ref and its retained record and leave the batch pending.
+        let reopened = GitDocumentStore::open(dir.path()).expect("reopen");
+        assert!(
+            reopened.pending_batches().expect("pending").is_empty(),
+            "the reopen settled the pending batch"
+        );
+        assert!(reopened
+            .settled_outcome(&op(operation))
+            .expect("settled")
+            .is_some());
+    }
+
+    /// A seam string is always a bare id (§2.5): a digest-shaped spelling addresses the
+    /// one-segment decision and lineage refs, and never the qualified operation that shares the
+    /// same text.
+    #[tokio::test]
+    async fn a_seam_operation_string_is_always_bare() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = GitDocumentStore::init(dir.path()).expect("bare repository");
+        let digest = "0123456789abcdef0123456789abcdef";
+        let field = format!("p/{digest}");
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let document = mind_contract("seam-bare");
+        let candidate = store
+            .stage(StageRequest {
+                document: &document,
+                path: "docs/a.md",
+                bytes: b"# B\n",
+                expected_base: None,
+                attempt: &attempt,
+            })
+            .await
+            .expect("stage");
+
+        let lineage = LineageRecord {
+            operation_id: field.clone(),
+            bindings: Vec::new(),
+        };
+        store
+            .write_lineage(&lineage)
+            .await
+            .expect("the bare lineage write");
+        store
+            .publish_batch(
+                &field,
+                &attempt,
+                std::slice::from_ref(&candidate),
+                Some(&lineage),
+                false,
+            )
+            .await
+            .expect("the seam batch");
+
+        let bare = refs::OperationId::Bare(field.clone());
+        let qualified = refs::OperationId::Qualified {
+            principal: "p".to_owned(),
+            request_digest: digest.to_owned(),
+        };
+        assert!(store
+            .repo()
+            .read_ref(&refs::batch_of(&bare).expect("ref"))
+            .expect("read")
+            .is_some());
+        assert!(store
+            .repo()
+            .read_ref(&refs::batch_of(&qualified).expect("ref"))
+            .expect("read")
+            .is_none());
+        assert!(store
+            .repo()
+            .read_ref(&refs::lineage_of(&bare).expect("ref"))
+            .expect("read")
+            .is_some());
+        assert!(store
+            .repo()
+            .read_ref(&refs::lineage_of(&qualified).expect("ref"))
+            .expect("read")
+            .is_none());
+        assert_eq!(
+            store.lineage(&field).await.expect("the seam read"),
+            Some(lineage)
+        );
+    }
+
+    /// A decision taken through the typed method is found by the seam's bare spelling, so a late
+    /// lineage write answers `AlreadyExists` and creates no second ref.
+    #[tokio::test]
+    async fn a_lineage_write_after_a_typed_decision_answers_already_exists() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = GitDocumentStore::init(dir.path()).expect("bare repository");
+        let digest = "0123456789abcdef0123456789abcdef";
+        let field = format!("p/{digest}");
+        let operation = refs::OperationId::Bare(field.clone());
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let document = mind_contract("typed-bare");
+        let candidate = store
+            .stage(StageRequest {
+                document: &document,
+                path: "docs/a.md",
+                bytes: b"# T\n",
+                expected_base: None,
+                attempt: &attempt,
+            })
+            .await
+            .expect("stage");
+        store
+            .publish_batch_typed(
+                &operation,
+                &attempt,
+                std::slice::from_ref(&candidate),
+                None,
+                false,
+            )
+            .await
+            .expect("the typed batch");
+
+        let late = LineageRecord {
+            operation_id: field.clone(),
+            bindings: Vec::new(),
+        };
+        assert_eq!(
+            store.write_lineage(&late).await,
+            Err(mindcore_spi::knowledge::KnowledgeError::AlreadyExists(
+                field.clone()
+            ))
+        );
+        assert!(
+            store
+                .repo()
+                .read_ref(&refs::lineage_of(&operation).expect("ref"))
+                .expect("read")
+                .is_none(),
+            "the refused write created no second ref"
+        );
+    }
+
+    /// The lineage seam carries bare 018 ids: a digest-shaped field is stored at its one-segment
+    /// ref and read back from there, never parsed into a qualified operation.
+    #[tokio::test]
+    async fn a_lineage_record_is_addressed_by_its_bare_id() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = GitDocumentStore::init(dir.path()).expect("bare repository");
+        let digest = "0123456789abcdef0123456789abcdef";
+        let field = format!("p/{digest}");
+        let record = LineageRecord {
+            operation_id: field.clone(),
+            bindings: Vec::new(),
+        };
+        store.write_lineage(&record).await.expect("the write");
+
+        let bare = refs::lineage_of(&refs::OperationId::Bare(field.clone())).expect("bare ref");
+        let qualified = refs::lineage_of(&refs::OperationId::Qualified {
+            principal: "p".to_owned(),
+            request_digest: digest.to_owned(),
+        })
+        .expect("qualified ref");
+        assert!(
+            store.repo().read_ref(&bare).expect("read").is_some(),
+            "the record lives at its one-segment id"
+        );
+        assert!(
+            store.repo().read_ref(&qualified).expect("read").is_none(),
+            "the qualified id names another operation"
+        );
+        assert_eq!(
+            store.lineage(&field).await.expect("the read"),
+            Some(record),
+            "the seam reads the bare id it wrote"
+        );
+    }
+
+    /// A one-segment layout id may contain a `/` once decoded. Its shape comes from the ref's
+    /// segment count, so recovery settles it instead of reading it as a qualified id.
+    #[tokio::test]
+    async fn a_slash_bearing_bare_operation_id_is_listed_and_settled_after_a_reopen() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let operation = "p/h";
+        let store = GitDocumentStore::init(dir.path()).expect("bare repository");
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let document = mind_contract("slash-op");
+        let candidate = store
+            .stage(StageRequest {
+                document: &document,
+                path: "docs/a.md",
+                bytes: b"# S\n",
+                expected_base: None,
+                attempt: &attempt,
+            })
+            .await
+            .expect("stage");
+        store
+            .publish_batch(
+                operation,
+                &attempt,
+                std::slice::from_ref(&candidate),
+                None,
+                false,
+            )
+            .await
+            .expect("batch");
+        assert_eq!(
+            store.pending_batches().expect("pending"),
+            vec![op(operation)],
+            "the listing answers the one-segment shape"
+        );
+        drop(store);
+
+        let reopened = GitDocumentStore::open(dir.path()).expect("reopen");
+        assert!(
+            reopened.pending_batches().expect("pending").is_empty(),
+            "the reopen settled the slash-bearing bare decision"
+        );
+        assert!(reopened
+            .settled_outcome(&op(operation))
+            .expect("settled")
+            .is_some());
+    }
+
+    /// A bare id whose text ends in 32 hex characters is not a qualified one: the one-segment ref
+    /// and `p/<digest>` are two different operations, and the listing keeps them apart.
+    #[tokio::test]
+    async fn a_digest_shaped_bare_operation_id_does_not_resolve_to_a_qualified_one() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = GitDocumentStore::init(dir.path()).expect("bare repository");
+        let digest = "0123456789abcdef0123456789abcdef";
+        let qualified = refs::OperationId::Qualified {
+            principal: "p".to_owned(),
+            request_digest: digest.to_owned(),
+        };
+        let bare = refs::OperationId::Bare(format!("p/{digest}"));
+
+        // Decide one real qualified batch, then keep a one-segment ref to the same decision: the
+        // exact durable pair the old layout could leave behind.
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let document = mind_contract("digest-shaped");
+        let candidate = store
+            .stage(StageRequest {
+                document: &document,
+                path: "docs/a.md",
+                bytes: b"# D\n",
+                expected_base: None,
+                attempt: &attempt,
+            })
+            .await
+            .expect("stage");
+        store
+            .publish_batch_typed(
+                &qualified,
+                &attempt,
+                std::slice::from_ref(&candidate),
+                None,
+                false,
+            )
+            .await
+            .expect("batch");
+        let decision = store
+            .repo()
+            .read_ref(&refs::batch_of(&qualified).expect("ref"))
+            .expect("read")
+            .expect("decision");
+        assert_eq!(
+            store
+                .repo()
+                .cas_create(&refs::batch_of(&bare).expect("ref"), decision),
+            Ok(Cas::Applied)
+        );
+
+        let listed = store.pending_batches().expect("pending");
+        assert!(
+            listed.contains(&bare),
+            "the one-segment decision is listed as itself: {listed:?}"
+        );
+        assert!(
+            listed.contains(&qualified),
+            "the qualified decision is unaffected: {listed:?}"
+        );
+        assert_ne!(
+            refs::settled_of(&bare).expect("bare ref"),
+            refs::settled_of(&qualified).expect("qualified ref")
+        );
+
+        // Both settle under their own ids; neither lookup reads the other's record.
+        assert_eq!(store.settle_pending().expect("settle").len(), 2);
+        assert!(store.settled_outcome(&bare).expect("bare record").is_some());
+        assert!(store
+            .settled_outcome(&qualified)
+            .expect("qualified record")
+            .is_some());
     }
 
     #[tokio::test]
@@ -1083,7 +1583,7 @@ mod tests {
             .await
             .expect("batch");
         assert_eq!(
-            store.pending_batches().expect("pending"),
+            keys(&store.pending_batches().expect("pending")),
             vec!["op-settled-mid-read".to_owned()]
         );
 
@@ -1128,7 +1628,7 @@ mod tests {
         );
 
         assert_eq!(
-            settling.join().expect("thread").expect("settle"),
+            keys(&settling.join().expect("thread").expect("settle")),
             vec!["op-settled-mid-read".to_owned()]
         );
         assert!(store.pending_batches().expect("pending").is_empty());
@@ -1163,7 +1663,7 @@ mod tests {
 
         let read_only = GitDocumentStore::open_raw(dir.path()).expect("read-only");
         assert_eq!(
-            read_only.pending_batches().expect("pending"),
+            keys(&read_only.pending_batches().expect("pending")),
             vec!["op-read-only".to_owned()]
         );
         assert_eq!(

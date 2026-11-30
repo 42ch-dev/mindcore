@@ -131,7 +131,7 @@ impl SettledRecord {
 ///
 /// Returns the operations this pass settled, in the order it processed them. A batch
 /// whose roll-forward stays busy is left decided for the next pass.
-pub fn settle_pending(repo: &Repo) -> Result<Vec<String>, KnowledgeError> {
+pub fn settle_pending(repo: &Repo) -> Result<Vec<refs::OperationId>, KnowledgeError> {
     let mut pending = PendingDecisions::read(repo)?;
     settle_pending_with(repo, &mut pending)
 }
@@ -140,7 +140,7 @@ pub fn settle_pending(repo: &Repo) -> Result<Vec<String>, KnowledgeError> {
 pub(crate) fn settle_pending_with(
     repo: &Repo,
     cache: &mut PendingDecisions,
-) -> Result<Vec<String>, KnowledgeError> {
+) -> Result<Vec<refs::OperationId>, KnowledgeError> {
     // Every pending decision is listed and decoded **once** for the whole pass, so a backlog of `B`
     // independent decisions costs `B` decodes, not `B(B-1)/2` — the ownership question is then
     // answered from this snapshot instead of by re-reading the namespace per settlement (QC3-02).
@@ -149,7 +149,7 @@ pub(crate) fn settle_pending_with(
     cache.refresh(repo)?;
     // Collected first: settlement needs `&mut cache` to refresh the namespace under its fence,
     // so it cannot iterate the snapshot borrowingly at the same time.
-    let order: Vec<(String, gix::hash::ObjectId)> = cache
+    let order: Vec<(refs::OperationId, gix::hash::ObjectId)> = cache
         .entries()
         .map(|(operation, commit)| (operation.clone(), *commit))
         .collect();
@@ -178,7 +178,7 @@ pub(crate) fn settle_pending_with(
 /// Decoding is still deduplicated: `records` caches the decode per commit, so re-listing costs one
 /// `read_ref` per ref and no second decode for anything already seen.
 pub(crate) struct PendingDecisions {
-    entries: Vec<(String, gix::hash::ObjectId)>,
+    entries: Vec<(refs::OperationId, gix::hash::ObjectId)>,
     records: std::collections::HashMap<gix::hash::ObjectId, BatchRecord>,
 }
 
@@ -196,10 +196,9 @@ impl PendingDecisions {
     fn refresh(&mut self, repo: &Repo) -> Result<(), KnowledgeError> {
         self.entries.clear();
         for (name, commit) in repo.list_refs(&format!("{}/batch/", refs::ROOT))? {
-            let Some(candidate) = name.rsplit('/').next().map(refs::dec) else {
+            let Some(operation_id) = refs::operation_of(&name, "batch") else {
                 continue;
             };
-            let operation_id = String::from_utf8_lossy(&candidate).into_owned();
             if let std::collections::hash_map::Entry::Vacant(slot) = self.records.entry(commit) {
                 let record = batch::read_record(repo, commit).map_err(|error| {
                     KnowledgeError::ProviderFailed(format!("batch record {name}: {error}"))
@@ -217,7 +216,7 @@ impl PendingDecisions {
             .expect("every listed commit was decoded")
     }
 
-    fn entries(&self) -> impl Iterator<Item = (&String, &gix::hash::ObjectId)> {
+    fn entries(&self) -> impl Iterator<Item = (&refs::OperationId, &gix::hash::ObjectId)> {
         self.entries
             .iter()
             .map(|(operation, commit)| (operation, commit))
@@ -230,12 +229,12 @@ impl PendingDecisions {
     fn record_for(
         &mut self,
         repo: &Repo,
-        operation_id: &str,
+        operation: &refs::OperationId,
     ) -> Result<&BatchRecord, KnowledgeError> {
-        let name = refs::batch(operation_id)?;
+        let name = refs::batch_of(operation)?;
         let commit = repo
             .read_ref(&name)?
-            .ok_or_else(|| KnowledgeError::NotFound(format!("batch {operation_id}")))?;
+            .ok_or_else(|| KnowledgeError::NotFound(format!("batch {}", operation.key())))?;
         if let std::collections::hash_map::Entry::Vacant(slot) = self.records.entry(commit) {
             let record = batch::read_record(repo, commit).map_err(|error| {
                 KnowledgeError::ProviderFailed(format!("batch record {name}: {error}"))
@@ -249,13 +248,17 @@ impl PendingDecisions {
     }
 
     /// Peers of `operation_id` on `attempt`, from the current listing without re-listing.
-    fn peers_from_listing(&self, attempt: &str, operation_id: &str) -> Vec<String> {
+    fn peers_from_listing(
+        &self,
+        attempt: &str,
+        operation: &refs::OperationId,
+    ) -> Vec<refs::OperationId> {
         self.entries
             .iter()
-            .filter(|(operation, commit)| {
-                operation != operation_id && self.record(commit).attempt == attempt
+            .filter(|(candidate, commit)| {
+                *candidate != *operation && self.record(commit).attempt == attempt
             })
-            .map(|(operation, _)| operation.clone())
+            .map(|(candidate, _)| candidate.clone())
             .collect()
     }
 
@@ -264,18 +267,19 @@ impl PendingDecisions {
     fn shared_from_listing(
         &self,
         attempt: &str,
-        operation_id: &str,
+        operation: &refs::OperationId,
     ) -> Result<std::collections::BTreeSet<gix::hash::ObjectId>, KnowledgeError> {
         let mut shared = std::collections::BTreeSet::new();
-        for (operation, commit) in &self.entries {
-            if operation == operation_id || self.record(commit).attempt != attempt {
+        for (candidate, commit) in &self.entries {
+            if candidate == operation || self.record(commit).attempt != attempt {
                 continue;
             }
             for target in &self.record(commit).targets {
                 let named =
                     gix::hash::ObjectId::from_hex(target.commit.as_bytes()).map_err(|_| {
                         KnowledgeError::ProviderFailed(format!(
-                            "batch record for {operation} names a malformed candidate id: {}",
+                            "batch record for {} names a malformed candidate id: {}",
+                            candidate.key(),
                             target.commit
                         ))
                     })?;
@@ -289,15 +293,15 @@ impl PendingDecisions {
 /// `settled_outcome`: the retained settlement record for `operation_id`, if any.
 pub fn settled_outcome(
     repo: &Repo,
-    operation_id: &str,
+    operation: &refs::OperationId,
 ) -> Result<Option<SettledRecord>, KnowledgeError> {
-    let name = refs::settled(operation_id)?;
+    let name = refs::settled_of(operation)?;
     let Some(commit) = repo.read_ref(&name)? else {
         return Ok(None);
     };
     let bytes = objects::read_record_bytes(&repo.local(), &name, commit)?;
     let record: SettledRecord = serde_json::from_slice(&bytes).map_err(|error| {
-        KnowledgeError::ProviderFailed(format!("settled record {operation_id}: {error}"))
+        KnowledgeError::ProviderFailed(format!("settled record {}: {error}", operation.key()))
     })?;
     Ok(Some(record))
 }
@@ -322,25 +326,25 @@ pub fn settled_outcome(
 #[cfg(test)]
 pub fn settle(
     repo: &Repo,
-    operation_id: &str,
+    operation: &refs::OperationId,
     batch_commit: gix::hash::ObjectId,
 ) -> Result<Option<SettledRecord>, KnowledgeError> {
     let mut pending = PendingDecisions::read(repo)?;
-    settle_with(repo, &mut pending, operation_id, batch_commit)
+    settle_with(repo, &mut pending, operation, batch_commit)
 }
 
 /// [`settle`] against a caller's snapshot of the pending decisions.
 fn settle_with(
     repo: &Repo,
     pending: &mut PendingDecisions,
-    operation_id: &str,
+    operation: &refs::OperationId,
     batch_commit: gix::hash::ObjectId,
 ) -> Result<Option<SettledRecord>, KnowledgeError> {
     // An already-settled operation is terminal: complete the cleanup in the replay order
     // and write nothing.
-    if let Some(record) = settled_outcome(repo, operation_id)? {
+    if let Some(record) = settled_outcome(repo, operation)? {
         let _fence = stage::Fence::acquire(repo, &record.attempt)?;
-        complete_settled(repo, pending, &record, batch_commit)?;
+        complete_settled(repo, pending, &record, operation, batch_commit)?;
         return Ok(Some(record));
     }
 
@@ -355,14 +359,14 @@ fn settle_with(
     // A test can park here — before the probe — so a settler that finishes the whole operation
     // in this window exercises the absent-batch path rather than the in-fence one.
     #[cfg(test)]
-    stage::gate::wait(&format!("settle-pre-probe:{}", operation_id));
+    stage::gate::wait(&format!("settle-pre-probe:{}", operation.key()));
 
-    let probe_attempt = match pending.record_for(repo, operation_id) {
+    let probe_attempt = match pending.record_for(repo, operation) {
         Ok(record) => record.attempt.clone(),
-        Err(KnowledgeError::NotFound(_)) => match settled_outcome(repo, operation_id)? {
+        Err(KnowledgeError::NotFound(_)) => match settled_outcome(repo, operation)? {
             Some(record) => {
                 let _fence = stage::Fence::acquire(repo, &record.attempt)?;
-                complete_settled(repo, pending, &record, batch_commit)?;
+                complete_settled(repo, pending, &record, operation, batch_commit)?;
                 return Ok(Some(record));
             }
             // No decision and no settled record: this operation was never decided under
@@ -382,7 +386,7 @@ fn settle_with(
     // between this pass's snapshot and this settlement's ownership check. Anything written in that
     // window is visible to the re-list under the fence.
     #[cfg(test)]
-    stage::gate::wait(&ownership_gate_key(repo, operation_id));
+    stage::gate::wait(&ownership_gate_key(repo, &operation.key()));
 
     // The attempt fence covers the roll-forward and the whole cleanup. Without it a
     // `stage` that passed its own in-fence liveness check could create a staging ref
@@ -393,19 +397,20 @@ fn settle_with(
     // a concurrent settler may have finished this operation (its settled record is
     // terminal, and `complete_settled` finishes any leftover cleanup), or the decision ref
     // may have gone with nothing settled, which means this pass has nothing to do.
-    if let Some(record) = settled_outcome(repo, operation_id)? {
-        complete_settled(repo, pending, &record, batch_commit)?;
+    if let Some(record) = settled_outcome(repo, operation)? {
+        complete_settled(repo, pending, &record, operation, batch_commit)?;
         return Ok(Some(record));
     }
-    let record = match repo.read_ref(&refs::batch(operation_id)?)? {
-        Some(_) => pending.record_for(repo, operation_id)?,
+    let record = match repo.read_ref(&refs::batch_of(operation)?)? {
+        Some(_) => pending.record_for(repo, operation)?,
         None => return Ok(None),
     };
     if record.attempt != probe_attempt {
         // The decision changed owner under us, which this store never writes: the batch
         // ref is created once and deleted once.
         return Err(KnowledgeError::ProviderFailed(format!(
-            "batch record {operation_id} changed attempts under the fence"
+            "batch record {} changed attempts under the fence",
+            operation.key()
         )));
     }
 
@@ -445,14 +450,14 @@ fn settle_with(
         SettledState::Incomplete
     };
     let record = SettledRecord {
-        operation_id: operation_id.to_owned(),
+        operation_id: operation.key(),
         attempt: record.attempt.clone(),
         state,
         outcomes,
     };
 
     // Step 2: the durable outcome, before any credential is touched.
-    write_settled(repo, &record)?;
+    write_settled(repo, &record, operation)?;
 
     // A test can stop the producer between the outcome and the cleanup — the crash window the
     // ordering exists for. It asserts the settled record is already durable while every
@@ -467,7 +472,7 @@ fn settle_with(
     stage::gate::wait(&format!("settle-after-outcome:{}", record.operation_id));
 
     // Steps 3–5.
-    revoke_then_clean(repo, pending, &record, batch_commit)?;
+    revoke_then_clean(repo, pending, &record, operation, batch_commit)?;
     Ok(Some(record))
 }
 
@@ -485,6 +490,7 @@ fn revoke_then_clean(
     repo: &Repo,
     pending: &mut PendingDecisions,
     record: &SettledRecord,
+    operation: &refs::OperationId,
     batch_commit: gix::hash::ObjectId,
 ) -> Result<(), KnowledgeError> {
     // Steps 3 and 4 depend on whether this attempt carries another decision.
@@ -506,8 +512,8 @@ fn revoke_then_clean(
     // One listing answers both ownership questions (QC3-02 #5): a second refresh would add no
     // visibility, since nothing between the two calls can create a decision without this fence.
     pending.refresh(repo)?;
-    let siblings = pending.peers_from_listing(&record.attempt, &record.operation_id);
-    let shared = pending.shared_from_listing(&record.attempt, &record.operation_id)?;
+    let siblings = pending.peers_from_listing(&record.attempt, operation);
+    let shared = pending.shared_from_listing(&record.attempt, operation)?;
 
     // Step 3: the marker, live → revoked.
     if siblings.is_empty() {
@@ -532,7 +538,7 @@ fn revoke_then_clean(
 
     // Step 5: the decision ref, compared against the record it was created with. An
     // absent ref is already the end state, so it is not an error and not an edit.
-    let name = refs::batch(&record.operation_id)?;
+    let name = refs::batch_of(operation)?;
     if repo.read_ref(&name)?.is_none() {
         return Ok(());
     }
@@ -555,6 +561,7 @@ fn complete_settled(
     repo: &Repo,
     pending: &mut PendingDecisions,
     record: &SettledRecord,
+    operation: &refs::OperationId,
     batch_commit: gix::hash::ObjectId,
 ) -> Result<(), KnowledgeError> {
     // The replay order, as the spec fixes it: **sweep → revoke → delete the decision**.
@@ -576,13 +583,13 @@ fn complete_settled(
     // nor a decode.
     pending.refresh(repo)?;
     let last_owner = pending
-        .peers_from_listing(&record.attempt, &record.operation_id)
+        .peers_from_listing(&record.attempt, operation)
         .is_empty();
 
     if last_owner {
         stage::sweep_staging(repo, &record.attempt)?;
     } else {
-        let shared = pending.shared_from_listing(&record.attempt, &record.operation_id)?;
+        let shared = pending.shared_from_listing(&record.attempt, operation)?;
         sweep_targets(repo, record, &shared)?;
     }
 
@@ -605,7 +612,7 @@ fn complete_settled(
         }
     }
 
-    let name = refs::batch(&record.operation_id)?;
+    let name = refs::batch_of(operation)?;
     if repo.read_ref(&name)?.is_some() {
         match repo.cas_delete(&name, batch_commit)? {
             Cas::Applied | Cas::Refused(Precondition::Mismatch | Precondition::Missing) => {}
@@ -678,18 +685,17 @@ pub(crate) struct AttemptPending {
 fn attempt_pending(
     repo: &Repo,
     attempt: &str,
-    operation_id: &str,
+    operation: &refs::OperationId,
 ) -> Result<AttemptPending, KnowledgeError> {
     let mut pending = AttemptPending {
         operations: Vec::new(),
         shared: std::collections::BTreeSet::new(),
     };
     for (name, commit) in repo.list_refs(&format!("{}/batch/", refs::ROOT))? {
-        let Some(candidate) = name.rsplit('/').next().map(refs::dec) else {
+        let Some(candidate) = refs::operation_of(&name, "batch") else {
             continue;
         };
-        let candidate = String::from_utf8_lossy(&candidate).into_owned();
-        if candidate == operation_id {
+        if &candidate == operation {
             continue;
         }
         let peer = batch::read_record(repo, commit).map_err(|error| {
@@ -710,7 +716,7 @@ fn attempt_pending(
             })?;
             pending.shared.insert(commit);
         }
-        pending.operations.push(candidate);
+        pending.operations.push(candidate.key());
     }
     Ok(pending)
 }
@@ -759,16 +765,15 @@ pub fn recover(repo: &Repo) -> Result<(), KnowledgeError> {
     //    so the pending list is the complete candidate set and the archive is never enumerated
     //    (QC3-01).
     for (name, batch_commit) in &pending_batch {
-        let Some(operation_id) = name.rsplit('/').next().map(refs::dec) else {
+        let Some(operation) = refs::operation_of(name, "batch") else {
             continue;
         };
-        let operation_id = String::from_utf8_lossy(&operation_id).into_owned();
-        let Some(record) = settled_outcome(repo, &operation_id)? else {
+        let Some(record) = settled_outcome(repo, &operation)? else {
             // Undecided or already rolled forward: phase 2 handles the decision.
             continue;
         };
         let _fence = stage::Fence::acquire(repo, &record.attempt)?;
-        complete_settled(repo, &mut pending, &record, *batch_commit)?;
+        complete_settled(repo, &mut pending, &record, &operation, *batch_commit)?;
     }
 
     // 2. Decided, unsettled operations roll forward, through this pass's cache: one decode per
@@ -814,13 +819,18 @@ pub fn recover(repo: &Repo) -> Result<(), KnowledgeError> {
 /// uncached reader the tests use to assert what a fresh read of the namespace yields.
 #[cfg(test)]
 fn read_batch(repo: &Repo, operation_id: &str) -> Result<BatchRecord, KnowledgeError> {
+    let operation = refs::OperationId::bare(operation_id)?;
     let commit = repo
-        .read_ref(&refs::batch(operation_id)?)?
+        .read_ref(&refs::batch_of(&operation)?)?
         .ok_or_else(|| KnowledgeError::NotFound(format!("batch {operation_id}")))?;
     batch::read_record(repo, commit)
 }
 
-fn write_settled(repo: &Repo, record: &SettledRecord) -> Result<(), KnowledgeError> {
+fn write_settled(
+    repo: &Repo,
+    record: &SettledRecord,
+    operation: &refs::OperationId,
+) -> Result<(), KnowledgeError> {
     let bytes = serde_json::to_vec(record).map_err(|error| {
         KnowledgeError::ProviderFailed(format!("serialising settled record: {error}"))
     })?;
@@ -831,11 +841,11 @@ fn write_settled(repo: &Repo, record: &SettledRecord) -> Result<(), KnowledgeErr
         .detach();
     let tree = objects::single_entry_tree(&repo.local(), "settled.json", blob)?;
     let commit = objects::record_commit_with_tree(&repo.local(), "mindcore settled\n", tree)?;
-    match repo.cas_create(&refs::settled(&record.operation_id)?, commit)? {
+    match repo.cas_create(&refs::settled_of(operation)?, commit)? {
         Cas::Applied => Ok(()),
         // An identical record is the idempotent answer; a different one is corruption
         // of a terminal state, which this store never writes.
-        Cas::Refused(Precondition::Exists) => match settled_outcome(repo, &record.operation_id)? {
+        Cas::Refused(Precondition::Exists) => match settled_outcome(repo, operation)? {
             Some(existing) if existing == *record => Ok(()),
             _ => Err(KnowledgeError::ProviderFailed(format!(
                 "settled record {} already exists with different content",
@@ -918,6 +928,14 @@ mod tests {
     use super::super::GitDocumentStore;
     use super::*;
 
+    fn op(id: &str) -> refs::OperationId {
+        refs::OperationId::bare(id).expect("operation id")
+    }
+
+    fn keys(operations: &[refs::OperationId]) -> Vec<String> {
+        operations.iter().map(refs::OperationId::key).collect()
+    }
+
     fn entry(id: &str) -> DocumentRef {
         DocumentRef {
             collection: "mind:contract".to_owned(),
@@ -995,12 +1013,12 @@ mod tests {
             .read_ref(&crate::store::refs::batch("op-ac9").expect("ref"))
             .expect("read")
             .is_some());
-        assert_eq!(store.settled_outcome("op-ac9").expect("read"), None);
+        assert_eq!(store.settled_outcome(&op("op-ac9")).expect("read"), None);
 
         let settled = store.settle_pending().expect("settle");
-        assert_eq!(settled, vec!["op-ac9".to_owned()]);
+        assert_eq!(keys(&settled), vec!["op-ac9".to_owned()]);
         let record = store
-            .settled_outcome("op-ac9")
+            .settled_outcome(&op("op-ac9"))
             .expect("read")
             .expect("settled record");
         assert_eq!(record.state, SettledState::Committed);
@@ -1046,7 +1064,7 @@ mod tests {
         drop(store);
         let reopened = GitDocumentStore::open(dir.path()).expect("reopen");
         assert_eq!(
-            reopened.settled_outcome("op-ac9").expect("read"),
+            reopened.settled_outcome(&op("op-ac9")).expect("read"),
             Some(record),
             "the settled record content is unchanged across a restart"
         );
@@ -1100,7 +1118,7 @@ mod tests {
                 store.repo().cas_delete(&name, head).expect("unpublish");
             }
         }
-        assert_eq!(store.settled_outcome("op-ac14").expect("read"), None);
+        assert_eq!(store.settled_outcome(&op("op-ac14")).expect("read"), None);
         drop(store);
 
         // A fresh **raw** handle decodes the pending payload before any replay — the record is
@@ -1130,7 +1148,7 @@ mod tests {
         // `open` then replays it to completion.
         let reopened = GitDocumentStore::open(dir.path()).expect("reopen");
         let record = reopened
-            .settled_outcome("op-ac14")
+            .settled_outcome(&op("op-ac14"))
             .expect("read")
             .expect("settled after replay");
         assert_eq!(record.state, SettledState::Committed);
@@ -1187,21 +1205,21 @@ mod tests {
             .await
             .expect("decide");
         let first = store.settle_pending().expect("settle");
-        assert_eq!(first, vec!["op-idempotent".to_owned()]);
+        assert_eq!(keys(&first), vec!["op-idempotent".to_owned()]);
         let settled = store
-            .settled_outcome("op-idempotent")
+            .settled_outcome(&op("op-idempotent"))
             .expect("read")
             .expect("record");
 
         let second = store.settle_pending().expect("settle again");
         assert!(second.is_empty(), "nothing is pending a second time");
         assert_eq!(
-            store.settled_outcome("op-idempotent").expect("read"),
+            store.settled_outcome(&op("op-idempotent")).expect("read"),
             Some(settled.clone())
         );
         super::recover(store.repo()).expect("recover");
         assert_eq!(
-            store.settled_outcome("op-idempotent").expect("read"),
+            store.settled_outcome(&op("op-idempotent")).expect("read"),
             Some(settled)
         );
     }
@@ -1376,7 +1394,7 @@ mod tests {
                 "both directions of a mutual move are retained"
             );
             let settled = store
-                .settled_outcome(operation)
+                .settled_outcome(&op(operation))
                 .expect("read")
                 .expect("record");
             assert_eq!(settled.outcomes.len(), 2);
@@ -1447,7 +1465,7 @@ mod tests {
 
         // The durable outcome exists and every credential is still present: the ordering.
         let record = store
-            .settled_outcome(operation_id)
+            .settled_outcome(&op(operation_id))
             .expect("read")
             .expect("the outcome is durable before cleanup");
         assert_eq!(
@@ -1486,7 +1504,7 @@ mod tests {
         let reopened = GitDocumentStore::open(dir.path()).expect("reopen");
 
         assert_eq!(
-            reopened.settled_outcome(operation_id).expect("read"),
+            reopened.settled_outcome(&op(operation_id)).expect("read"),
             Some(record)
         );
         assert_eq!(
@@ -1543,7 +1561,10 @@ mod tests {
 
         // A diagnostic handle neither replays nor settles.
         let raw = GitDocumentStore::open_raw(dir.path()).expect("raw handle");
-        assert_eq!(raw.settled_outcome("op-transparent").expect("read"), None);
+        assert_eq!(
+            raw.settled_outcome(&op("op-transparent")).expect("read"),
+            None
+        );
         assert_eq!(raw.head(&document).await.expect("head"), None);
         assert!(raw
             .repo()
@@ -1555,7 +1576,7 @@ mod tests {
         // `open` does, with no extra call.
         let opened = GitDocumentStore::open(dir.path()).expect("open");
         assert!(opened
-            .settled_outcome("op-transparent")
+            .settled_outcome(&op("op-transparent"))
             .expect("read")
             .is_some());
         assert_eq!(
@@ -1627,7 +1648,9 @@ mod tests {
         };
         std::thread::sleep(std::time::Duration::from_millis(150));
         assert_eq!(
-            store.settled_outcome("op-fenced-settle").expect("read"),
+            store
+                .settled_outcome(&op("op-fenced-settle"))
+                .expect("read"),
             None,
             "settlement must not finish while a stage holds the attempt fence"
         );
@@ -1642,7 +1665,7 @@ mod tests {
         let staged = parked.await.expect("task");
         assert!(staged.is_ok(), "the stage succeeded before settlement ran");
         let settled = settling.join().expect("thread").expect("settle");
-        assert_eq!(settled, vec!["op-fenced-settle".to_owned()]);
+        assert_eq!(keys(&settled), vec!["op-fenced-settle".to_owned()]);
         assert_eq!(
             stage::state(store.repo(), &attempt).expect("state"),
             Some(stage::AttemptState::Revoked)
@@ -1693,7 +1716,7 @@ mod tests {
         for (operation, document) in [("op-owner-1", &first), ("op-owner-2", &second)] {
             assert_eq!(
                 store
-                    .settled_outcome(operation)
+                    .settled_outcome(&op(operation))
                     .expect("read")
                     .expect("record")
                     .state,
@@ -1757,9 +1780,13 @@ mod tests {
             .read_ref(&crate::store::refs::batch("op-strand-1").expect("ref"))
             .expect("read")
             .expect("decision");
-        super::settle(store.repo(), "op-strand-1", batch_commit)
-            .expect("settle the first")
-            .expect("settled");
+        super::settle(
+            store.repo(),
+            &refs::OperationId::bare("op-strand-1").expect("operation id"),
+            batch_commit,
+        )
+        .expect("settle the first")
+        .expect("settled");
 
         // The second decision's credential and decision ref are untouched, and the
         // attempt is still live because a decision still holds it.
@@ -1785,7 +1812,7 @@ mod tests {
 
         // Its own settlement then publishes it.
         assert_eq!(
-            store.settle_pending().expect("settle the second"),
+            keys(&store.settle_pending().expect("settle the second")),
             vec!["op-strand-2".to_owned()]
         );
         assert_eq!(
@@ -1844,7 +1871,7 @@ mod tests {
 
         // The first target publishes during the pass; the second stays busy.
         assert_eq!(
-            store.settle_pending().expect("settle pass"),
+            keys(&store.settle_pending().expect("settle pass")),
             Vec::<String>::new()
         );
         assert_eq!(
@@ -1857,7 +1884,9 @@ mod tests {
             "settlement itself advanced the earlier target, and that advance stands"
         );
         assert_eq!(
-            store.settled_outcome("op-busy-boundary").expect("read"),
+            store
+                .settled_outcome(&op("op-busy-boundary"))
+                .expect("read"),
             None
         );
         assert!(store
@@ -1900,12 +1929,12 @@ mod tests {
         // The retry finishes once the lock is gone.
         std::fs::remove_file(&lock).expect("release");
         assert_eq!(
-            store.settle_pending().expect("retry"),
+            keys(&store.settle_pending().expect("retry")),
             vec!["op-busy-boundary".to_owned()]
         );
         assert_eq!(
             store
-                .settled_outcome("op-busy-boundary")
+                .settled_outcome(&op("op-busy-boundary"))
                 .expect("read")
                 .expect("record")
                 .state,
@@ -1938,7 +1967,7 @@ mod tests {
             .expect("decide");
         store.settle_pending().expect("settle");
         let settled = store
-            .settled_outcome("op-idle")
+            .settled_outcome(&op("op-idle"))
             .expect("read")
             .expect("record");
         drop(store);
@@ -1970,7 +1999,7 @@ mod tests {
 
         let reopened = GitDocumentStore::open(dir.path()).expect("reopen");
         assert_eq!(
-            reopened.settled_outcome("op-idle").expect("read"),
+            reopened.settled_outcome(&op("op-idle")).expect("read"),
             Some(settled)
         );
         drop(reopened);
@@ -2025,7 +2054,13 @@ mod tests {
             let losing = {
                 let store = std::sync::Arc::clone(&store);
                 let operation = operation.clone();
-                std::thread::spawn(move || super::settle(store.repo(), &operation, batch_commit))
+                std::thread::spawn(move || {
+                    super::settle(
+                        store.repo(),
+                        &refs::OperationId::bare(&operation).expect("operation id"),
+                        batch_commit,
+                    )
+                })
             };
             gate.arrived().expect("the losing settle reached its gate");
 
@@ -2113,10 +2148,14 @@ mod tests {
             .expect("read")
             .expect("decision");
         assert_eq!(
-            super::settle(impatient.repo(), "op-shared-1", batch_commit)
-                .expect("settle")
-                .expect("settled")
-                .state,
+            super::settle(
+                impatient.repo(),
+                &refs::OperationId::bare("op-shared-1").expect("operation id"),
+                batch_commit,
+            )
+            .expect("settle")
+            .expect("settled")
+            .state,
             SettledState::Committed
         );
 
@@ -2142,7 +2181,7 @@ mod tests {
 
         // The peer settles on the next pass.
         assert_eq!(
-            impatient.settle_pending().expect("settle peer"),
+            keys(&impatient.settle_pending().expect("settle peer")),
             vec!["op-shared-2".to_owned()]
         );
         assert_eq!(
@@ -2182,7 +2221,7 @@ mod tests {
             .expect("decision");
         store.settle_pending().expect("settle");
         let settled = store
-            .settled_outcome("op-strand")
+            .settled_outcome(&op("op-strand"))
             .expect("read")
             .expect("record");
 
@@ -2231,7 +2270,7 @@ mod tests {
         gate.release();
         replay.join().expect("replay thread").expect("recover");
         assert_eq!(
-            store.settled_outcome("op-strand").expect("read"),
+            store.settled_outcome(&op("op-strand")).expect("read"),
             Some(settled)
         );
         assert!(store
@@ -2308,7 +2347,11 @@ mod tests {
         );
         // And through `settle`, so the probe cannot swallow it either.
         assert!(matches!(
-            super::settle(store.repo(), "op-orphaned", batch_commit),
+            super::settle(
+                store.repo(),
+                &refs::OperationId::bare("op-orphaned").expect("operation id"),
+                batch_commit,
+            ),
             Err(mindcore_spi::knowledge::KnowledgeError::ProviderFailed(_))
         ));
         // A genuinely undecided id answers `Ok(None)` — the distinction the branch exists for. The
@@ -2317,7 +2360,11 @@ mod tests {
         // whole pass rather than proceeding with a namespace it cannot interpret.
         assert!(
             matches!(
-                super::settle(store.repo(), "op-never-decided", batch_commit),
+                super::settle(
+                    store.repo(),
+                    &refs::OperationId::bare("op-never-decided").expect("operation id"),
+                    batch_commit,
+                ),
                 Err(mindcore_spi::knowledge::KnowledgeError::ProviderFailed(_))
             ),
             "a pass over an uninterpretable namespace refuses rather than skipping the record"
@@ -2518,7 +2565,10 @@ mod tests {
             ),
             "a dangling recorded candidate must fail as corruption, got {got:?}"
         );
-        assert_eq!(store.settled_outcome("op-dangling").expect("read"), None);
+        assert_eq!(
+            store.settled_outcome(&op("op-dangling")).expect("read"),
+            None
+        );
         assert!(store
             .repo()
             .read_ref(&crate::store::refs::batch("op-dangling").expect("ref"))
@@ -2640,7 +2690,7 @@ mod tests {
 
         // And its own settlement then completes without needing the credential gone.
         assert_eq!(
-            impatient.settle_pending().expect("settle"),
+            keys(&impatient.settle_pending().expect("settle")),
             vec!["op-claimed".to_owned()]
         );
     }
@@ -2700,7 +2750,7 @@ mod tests {
         remove_object(dir.path(), settled_commit);
         assert!(
             matches!(
-                super::settled_outcome(store.repo(), "op-retained"),
+                super::settled_outcome(store.repo(), &op("op-retained")),
                 Err(mindcore_spi::knowledge::KnowledgeError::ProviderFailed(_))
             ),
             "a settled ref whose object is gone must fail closed"
@@ -2769,7 +2819,11 @@ mod tests {
 
         assert!(
             matches!(
-                super::attempt_pending(store.repo(), &attempt.0, "op-malformed-peer"),
+                super::attempt_pending(
+                    store.repo(),
+                    &attempt.0,
+                    &refs::OperationId::bare("op-malformed-peer").expect("operation id"),
+                ),
                 Err(mindcore_spi::knowledge::KnowledgeError::ProviderFailed(ref message))
                     if message.contains("malformed candidate id")
             ),
@@ -2812,7 +2866,13 @@ mod tests {
             crate::store::stage::gate::arm(&super::ownership_gate_key(store.repo(), "op-race-a"));
         let settling = {
             let store = std::sync::Arc::clone(&store);
-            std::thread::spawn(move || super::settle(store.repo(), "op-race-a", a_commit))
+            std::thread::spawn(move || {
+                super::settle(
+                    store.repo(),
+                    &refs::OperationId::bare("op-race-a").expect("operation id"),
+                    a_commit,
+                )
+            })
         };
         gate.arrived()
             .expect("the settling operation reached its ownership check");

@@ -4,7 +4,8 @@
 //! `publish_claim` (I2-repair) and `activate` each open one `BEGIN IMMEDIATE` and compose their
 //! statements over that transaction's connection. The statements themselves
 //! ([`insert_intent_row`], [`admit_claim_row`], [`reserve_claim_row`], [`advance_intent_row`],
-//! [`release_intent_row`], [`release_claim_rows`], [`publish_claim_row`], [`insert_finding_row`])
+//! [`release_intent_row`], [`release_claim_rows`], [`publish_claim_row`], [`settle_intent_row`],
+//! [`insert_finding_row`])
 //! take the caller's connection, so the I2 rule can join them without a second transaction or a
 //! second connection.
 //!
@@ -851,6 +852,109 @@ pub async fn publish_claim(
     ok!(publish_claim_row(&mut tx, principal_id, request_id, target).await);
     ok!(commit(tx, "the publish transaction").await);
     SpokeResult::Ok(())
+}
+
+/// Transaction I2 as the receipt decider's read repair: repair the claims the caller proves
+/// published, release the unpublished targets' reservations, and write the terminal receipt once.
+///
+/// **Precondition:** the caller holds durable publication evidence for *this* request — the
+/// settled record of the request's batch, or every target's head commit carrying this request id
+/// and principal (`write-entry-orchestration.md` §2.2, "A repair writes only on durable publication
+/// evidence"). Intent membership alone is not that proof, so the decider owns the check; this rule
+/// cannot see the Git refs. `published` names the targets that proof covers and `unpublished` the
+/// settled record's failures, whose reservations this request still holds.
+///
+/// The claim updates come first and the guarded intent update last: a crash between them leaves
+/// every claim idempotently repairable and the row unsettled, which the next read repairs again.
+/// The answer is whether this call wrote the receipt; a row already `settled` keeps its state and
+/// its `updated_at`.
+///
+/// A published target's reservation that no longer exists is not a failure: the write landed, so the
+/// claim moved on — released by a lease expiry, or taken by a later request — and rewriting it would
+/// be wrong either way. Refusing instead would turn the one repair path into a permanent rejection
+/// of a write whose evidence is already durable.
+pub async fn settle_intent(
+    pool: &SqlitePool,
+    principal_id: &str,
+    request_id: &str,
+    receipt: ReceiptState,
+    outcomes: &str,
+    published: &[ClaimTarget<'_>],
+    unpublished: &[ClaimTarget<'_>],
+) -> SpokeResult<bool> {
+    let mut tx = ok!(begin(pool, "the receipt transaction").await);
+    for target in published {
+        ok!(repair_claim_row(&mut tx, principal_id, request_id, target).await);
+    }
+    if !unpublished.is_empty() {
+        ok!(release_claim_rows(&mut tx, principal_id, request_id, unpublished).await);
+    }
+    let settled =
+        ok!(settle_intent_row(&mut tx, principal_id, request_id, receipt, outcomes).await);
+    ok!(commit(tx, "the receipt transaction").await);
+    SpokeResult::Ok(settled)
+}
+
+/// Mark a reservation this request published, tolerating a reservation that no longer exists.
+///
+/// The repair path's write: the evidence already proves the publication, so the claim is record
+/// keeping, not a lock. A row a lease expiry released or a later request reserved keeps its own
+/// state; only this request's own `reserved` row moves to `published`.
+async fn repair_claim_row(
+    conn: &mut SqliteConnection,
+    principal_id: &str,
+    request_id: &str,
+    target: &ClaimTarget<'_>,
+) -> SpokeResult<()> {
+    let published = sqlx::query(
+        "UPDATE knowledge_claims SET state = 'published', principal_id = NULL, \
+             request_id = NULL, updated_at = ? \
+         WHERE collection = ? AND entry_id = ? \
+           AND state = 'reserved' AND principal_id = ? AND request_id = ?",
+    )
+    .bind(now_stamp())
+    .bind(target.collection)
+    .bind(target.entry_id)
+    .bind(principal_id)
+    .bind(request_id)
+    .execute(&mut *conn)
+    .await;
+    match published {
+        Ok(_) => SpokeResult::Ok(()),
+        Err(error) => storage("the document claim could not be published", &error),
+    }
+}
+
+/// Write the terminal receipt, inside the caller's transaction.
+///
+/// The guard is the legal set's "exactly once": a row that is already `settled` matches nothing,
+/// so a repair never moves a receipt and never rewrites the column that records when it did.
+pub async fn settle_intent_row(
+    conn: &mut SqliteConnection,
+    principal_id: &str,
+    request_id: &str,
+    receipt: ReceiptState,
+    outcomes: &str,
+) -> SpokeResult<bool> {
+    let receipt = match receipt {
+        ReceiptState::Committed => "committed",
+        ReceiptState::Incomplete => "incomplete",
+    };
+    let settled = sqlx::query(
+        "UPDATE write_intents SET state = 'settled', receipt = ?, outcomes = ?, updated_at = ? \
+         WHERE principal_id = ? AND request_id = ? AND state <> 'settled'",
+    )
+    .bind(receipt)
+    .bind(outcomes)
+    .bind(now_stamp())
+    .bind(principal_id)
+    .bind(request_id)
+    .execute(&mut *conn)
+    .await;
+    match settled {
+        Ok(result) => SpokeResult::Ok(result.rows_affected() == 1),
+        Err(error) => storage("the write intent could not be settled", &error),
+    }
 }
 
 /// Record one post-publication dependency finding as its own transaction.

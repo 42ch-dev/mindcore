@@ -421,16 +421,18 @@ pub struct OperationFence {
 impl OperationFence {
     /// Take the fence for `operation_id`, creating its file if this is the first user.
     ///
-    /// The id is validated first, through the same encoder the operation refs use. That
-    /// is the difference between this and the attempt fence: an operation id comes
-    /// straight from the caller, so an illegal one must refuse the way the seam says —
-    /// `InvalidDocument` naming the field — *before* a lock file exists. The digest
+    /// The caller's shape-aware value is already validated (constructed from `(principal_id, request_id)` by
+    /// the gate, or `refs::operation_of` from a listing): each segment against its own rule, never
+    /// the joined qualified id, whose escaped principal may be longer than any one component. The
+    /// fence key is the canonical operation spelling and its lock file is a digest, so neither is
+    /// bounded by a ref component. The digest
     /// makes the file name legal for any key, which would otherwise turn a bad id into
     /// a lasting file and a later error.
-    pub fn acquire(repo: &Repo, operation_id: &str) -> Result<Self, KnowledgeError> {
-        refs::enc("operation id", operation_id.as_bytes())?;
+    pub fn acquire(repo: &Repo, operation: &refs::OperationId) -> Result<Self, KnowledgeError> {
+        // The key is the canonical spelling; the fence file name is a digest, so its length is
+        // never a constraint, and the shape check happened when the value was built.
         Ok(Self {
-            _fence: Fence::acquire_in(repo, "operation", operation_id)?,
+            _fence: Fence::acquire_in(repo, "operation", &operation.key())?,
         })
     }
 }

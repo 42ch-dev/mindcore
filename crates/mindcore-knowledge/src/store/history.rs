@@ -189,6 +189,49 @@ pub async fn head(
     }))
 }
 
+/// The newest commit below `document`'s head carrying this request's and principal's attribution.
+///
+/// The head itself is the caller's first read (the receipt decider checks it before walking), so the
+/// walk starts at its first parent. It stops at `depth` commits or at the first commit older than
+/// `since_seconds`, whichever comes first, and answers the commit's document version with its id.
+/// A commit written before the intent existed cannot be this request's publication, and the depth
+/// cap bounds the walk over a long history.
+pub fn attributed_ancestor(
+    repo: &Repo,
+    document: &DocumentRef,
+    request_id: &str,
+    principal_id: &str,
+    since_seconds: i64,
+    depth: usize,
+) -> Result<Option<(u64, String)>, KnowledgeError> {
+    let Some(head) = repo.read_ref(&refs::document_head(document)?)? else {
+        return Ok(None);
+    };
+    let local = repo.local();
+    let mut cursor = objects::first_parent(&local, head)?;
+    for _ in 0..depth {
+        let Some(commit) = cursor else {
+            break;
+        };
+        let (trailers, parent) = objects::version_and_parent(&local, commit)?;
+        let (attribution, seconds) = objects::attribution_and_time(&local, commit)?;
+        // The cutoff runs first by design (`write-entry-orchestration.md` §2.2, D20): a commit
+        // written before the intent existed cannot be this request's publication, whatever
+        // attribution it carries, so a replay of an older write never reads as a fresh one. The
+        // cost is a skewed clock hiding a publication, which answers `in_flight`, never a resend.
+        if seconds < since_seconds {
+            break;
+        }
+        if let Some(attribution) = attribution {
+            if attribution.request_id == request_id && attribution.principal == principal_id {
+                return Ok(Some((trailers.version, commit.to_string())));
+            }
+        }
+        cursor = parent;
+    }
+    Ok(None)
+}
+
 /// One version's document bytes, the tombstone version included.
 pub async fn blob(repo: &Repo, version: &DocumentVersion) -> Result<Vec<u8>, KnowledgeError> {
     let record = version_at(repo, &version.document, version.version)?;

@@ -1,0 +1,748 @@
+//! The receipt decider's acceptance cases: every §2.1 state and every read the spec orders.
+//!
+//! Each case builds the durable state a crash would leave — a dropped single publish, a decided
+//! batch, a settled batch, a live or revoked attempt — and asserts the answer the decider's read
+//! order gives. The negatives (another principal, another request's head, a revoked marker) exist
+//! so the positive answers are proved by the checks that exclude them, not by their absence.
+
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use mindcore_knowledge::store::{operation_id, Attribution, GitDocumentStore};
+use mindcore_spi::knowledge::{DocumentRef, DocumentStore, StageRequest, StagedCandidate};
+use mindcore_spoke::entry::intent::{self, Admission};
+use mindcore_spoke::entry::receipt::{receipt, Outcome, Receipt};
+use mindcore_spoke::entry::TenantRepos;
+use mindcore_sqlite::entry::{
+    read_claim, read_intent, settle_intent, AdmittedTarget, ClaimState, ClaimTarget, IntentState,
+    NewIntent, ReceiptState, TargetOperation,
+};
+use mindcore_sqlite::{TenantAuthorities, TenantDb};
+use spoke_operations::SpokeResult;
+use sqlx::SqlitePool;
+use tempfile::TempDir;
+
+const PRINCIPAL: &str = "peer.acme";
+const COLLECTION: &str = "mind_wren";
+const REQUEST: &str = "req-0001";
+const LEASE: &str = "2030-01-01T00:00:00.000000000Z";
+
+static STAGES: AtomicUsize = AtomicUsize::new(0);
+
+struct Tenant {
+    _temp: TempDir,
+    root: std::path::PathBuf,
+    _authorities: Arc<TenantAuthorities>,
+    _repos: TenantRepos,
+    db: Arc<TenantDb>,
+    store: Arc<GitDocumentStore>,
+}
+
+struct Opened {
+    authorities: Arc<TenantAuthorities>,
+    repos: TenantRepos,
+    db: Arc<TenantDb>,
+    store: Arc<GitDocumentStore>,
+}
+
+fn expect_ok<T>(result: SpokeResult<T>, context: &str) -> T {
+    match result {
+        SpokeResult::Ok(value) => value,
+        SpokeResult::Reject(reject) => panic!("{context}: {reject:?}"),
+    }
+}
+
+async fn open(root: &Path) -> Opened {
+    let authorities = Arc::new(expect_ok(
+        TenantAuthorities::open(root.to_path_buf()).await,
+        "the authority root",
+    ));
+    let repos = TenantRepos::new(Arc::clone(&authorities));
+    let db = expect_ok(authorities.for_tenant("acme").await, "acme");
+    let store = expect_ok(repos.for_tenant("acme").await, "acme's store");
+    Opened {
+        authorities,
+        repos,
+        db,
+        store,
+    }
+}
+
+async fn tenant() -> Tenant {
+    let temp = TempDir::new().expect("temporary root");
+    let root = temp.path().join("root");
+    let opened = open(&root).await;
+    Tenant {
+        _temp: temp,
+        root,
+        _authorities: opened.authorities,
+        _repos: opened.repos,
+        db: opened.db,
+        store: opened.store,
+    }
+}
+
+/// The principal-qualified operation id every decided batch is named by (§2.5).
+fn operation(principal_id: &str, request_id: &str) -> mindcore_knowledge::store::OperationId {
+    operation_id(principal_id, request_id).expect("the operation id")
+}
+
+fn document(entry_id: &str) -> DocumentRef {
+    DocumentRef {
+        collection: COLLECTION.to_string(),
+        entry_id: entry_id.to_string(),
+    }
+}
+
+fn attribution(principal: &str, request_id: &str) -> Attribution {
+    Attribution {
+        principal: principal.to_string(),
+        session: "session-7".to_string(),
+        request_id: request_id.to_string(),
+        digest: "0".repeat(64),
+        tool: "knowledge-port".to_string(),
+        compiler: "canonical-knowledge/2".to_string(),
+        dependencies: Vec::new(),
+    }
+}
+
+fn targets<'a>(entry_ids: &[&'a str]) -> Vec<AdmittedTarget<'a>> {
+    entry_ids
+        .iter()
+        .map(|entry_id| AdmittedTarget {
+            collection: COLLECTION,
+            entry_id,
+            operation: TargetOperation::Create,
+        })
+        .collect()
+}
+
+/// Admit one request the way the gate's step 1b does.
+async fn admit(pool: &SqlitePool, principal_id: &str, request_id: &str, entry_ids: &[&str]) {
+    admit_as(
+        pool,
+        principal_id,
+        request_id,
+        entry_ids,
+        TargetOperation::Create,
+    )
+    .await;
+}
+
+/// Admit a request whose targets already exist, as an update of each.
+async fn admit_as(
+    pool: &SqlitePool,
+    principal_id: &str,
+    request_id: &str,
+    entry_ids: &[&str],
+    operation: TargetOperation,
+) {
+    let digest = "0".repeat(64);
+    let admitted: Vec<AdmittedTarget<'_>> = entry_ids
+        .iter()
+        .map(|entry_id| AdmittedTarget {
+            collection: COLLECTION,
+            entry_id,
+            operation,
+        })
+        .collect();
+    let intent = NewIntent {
+        principal_id,
+        request_id,
+        session_id: "session-7",
+        request_digest: &digest,
+        tool: "knowledge-port",
+        compiler: "canonical-knowledge/2",
+        targets: &admitted,
+        dependencies: &[],
+        lease_expires_at: LEASE,
+    };
+    assert_eq!(
+        expect_ok(intent::admit(pool, &intent).await, "the admission"),
+        Admission::Fresh
+    );
+}
+
+async fn stage(
+    store: &GitDocumentStore,
+    attempt: &mindcore_spi::knowledge::AttemptCredential,
+    entry_id: &str,
+    principal_id: &str,
+    request_id: &str,
+    base: Option<u64>,
+) -> StagedCandidate {
+    let document = document(entry_id);
+    let path = format!("spec/{entry_id}");
+    // Two candidates for one target must differ, or the store refuses the repeated credential.
+    let bytes = format!("# {entry_id} {}\n", STAGES.fetch_add(1, Ordering::Relaxed));
+    store
+        .stage_attributed(
+            StageRequest {
+                document: &document,
+                path: &path,
+                bytes: bytes.as_bytes(),
+                expected_base: base,
+                attempt,
+            },
+            &attribution(principal_id, request_id),
+        )
+        .await
+        .expect("stage")
+}
+
+async fn row(
+    pool: &SqlitePool,
+    principal_id: &str,
+    request_id: &str,
+) -> mindcore_sqlite::entry::WriteIntent {
+    expect_ok(
+        read_intent(pool, principal_id, request_id).await,
+        "the write intent",
+    )
+    .expect("the write intent exists")
+}
+
+async fn decide(tenant: &Tenant, principal_id: &str, request_id: &str) -> Receipt {
+    expect_ok(
+        receipt(&tenant.db.pool, &tenant.store, principal_id, request_id).await,
+        "the receipt",
+    )
+}
+
+fn published(entry_id: &str, version: u64, commit: String) -> Outcome {
+    Outcome {
+        collection: COLLECTION.to_string(),
+        entry_id: entry_id.to_string(),
+        published: true,
+        version: Some(version),
+        commit: Some(commit),
+        reason: None,
+    }
+}
+
+/// Row 5: the head commit is the only witness a crash between the head swap and I2 left behind.
+#[tokio::test]
+async fn a_dropped_single_answer_is_committed_and_repaired() {
+    let tenant = tenant().await;
+    admit(&tenant.db.pool, PRINCIPAL, REQUEST, &["spec.policy"]).await;
+    let attempt = tenant.store.begin_attempt().await.expect("attempt");
+    let candidate = stage(
+        &tenant.store,
+        &attempt,
+        "spec.policy",
+        PRINCIPAL,
+        REQUEST,
+        None,
+    )
+    .await;
+    tenant
+        .store
+        .publish(&attempt, &candidate)
+        .await
+        .expect("the publish");
+
+    let answer = decide(&tenant, PRINCIPAL, REQUEST).await;
+    let committed = published("spec.policy", 1, candidate.commit.0.clone());
+    assert_eq!(answer, Receipt::Committed(vec![committed.clone()]));
+
+    let stored = row(&tenant.db.pool, PRINCIPAL, REQUEST).await;
+    assert_eq!(stored.state, IntentState::Settled);
+    assert_eq!(stored.receipt, Some(ReceiptState::Committed));
+    assert_eq!(
+        serde_json::from_str::<Vec<Outcome>>(stored.outcomes.as_deref().expect("outcomes"))
+            .expect("stored outcomes"),
+        vec![committed],
+        "the repair stores the same outcomes it answers"
+    );
+    let claim = expect_ok(
+        read_claim(&tenant.db.pool, COLLECTION, "spec.policy").await,
+        "the claim",
+    )
+    .expect("the claim exists");
+    assert_eq!(claim.state, ClaimState::Published);
+}
+
+/// Row 4 before row 5: every head here already carries this request's attribution, and the batch
+/// has not settled, so a committed answer would report a decision that still owes its settlement.
+#[tokio::test]
+async fn a_decided_batch_answers_in_flight_until_it_settles() {
+    let tenant = tenant().await;
+    admit(&tenant.db.pool, PRINCIPAL, REQUEST, &["spec.a", "spec.b"]).await;
+    let attempt = tenant.store.begin_attempt().await.expect("attempt");
+    let a = stage(&tenant.store, &attempt, "spec.a", PRINCIPAL, REQUEST, None).await;
+    let b = stage(&tenant.store, &attempt, "spec.b", PRINCIPAL, REQUEST, None).await;
+    let decided = tenant
+        .store
+        .publish_batch_typed(
+            &operation(PRINCIPAL, REQUEST),
+            &attempt,
+            &[a.clone(), b.clone()],
+            None,
+            false,
+        )
+        .await
+        .expect("the decision");
+    assert!(decided.is_committed(), "both targets published");
+
+    assert_eq!(decide(&tenant, PRINCIPAL, REQUEST).await, Receipt::InFlight);
+    assert_eq!(
+        row(&tenant.db.pool, PRINCIPAL, REQUEST).await.receipt,
+        None,
+        "in_flight is never stored"
+    );
+    assert_eq!(
+        tenant.store.pending_batches().expect("pending batches"),
+        vec![operation(PRINCIPAL, REQUEST)],
+        "the decided set names the principal-qualified operation"
+    );
+
+    assert_eq!(
+        tenant.store.settle_pending().expect("settlement"),
+        vec![operation(PRINCIPAL, REQUEST)]
+    );
+    let answer = decide(&tenant, PRINCIPAL, REQUEST).await;
+    assert_eq!(
+        answer,
+        Receipt::Committed(vec![
+            published("spec.a", 1, a.commit.0.clone()),
+            published("spec.b", 1, b.commit.0.clone()),
+        ])
+    );
+    assert_eq!(
+        row(&tenant.db.pool, PRINCIPAL, REQUEST).await.receipt,
+        Some(ReceiptState::Committed)
+    );
+}
+
+/// Row 3 where a target was re-staged: the store records two candidates for one target and calls the
+/// batch `incomplete`, but every target the intent names is published, so the receipt is
+/// `committed` and agrees with its own outcomes (§2.1 classifies targets, not candidates).
+#[tokio::test]
+async fn a_re_staged_target_answers_committed_when_every_target_published() {
+    let tenant = tenant().await;
+    admit(&tenant.db.pool, PRINCIPAL, REQUEST, &["spec.a", "spec.b"]).await;
+    let attempt = tenant.store.begin_attempt().await.expect("attempt");
+    let a = stage(&tenant.store, &attempt, "spec.a", PRINCIPAL, REQUEST, None).await;
+    let b_first = stage(&tenant.store, &attempt, "spec.b", PRINCIPAL, REQUEST, None).await;
+    let b_second = stage(&tenant.store, &attempt, "spec.b", PRINCIPAL, REQUEST, None).await;
+
+    // Two candidates for one target: the first swap moves the head, so the second's swap loses
+    // and the batch records one unpublished candidate. The batch is decided, never committed.
+    let decided = tenant
+        .store
+        .publish_batch_typed(
+            &operation(PRINCIPAL, REQUEST),
+            &attempt,
+            &[a.clone(), b_first.clone(), b_second],
+            None,
+            false,
+        )
+        .await
+        .expect("the decision");
+    assert!(!decided.is_committed(), "one candidate lost its swap");
+    assert_eq!(
+        tenant.store.settle_pending().expect("settlement"),
+        vec![operation(PRINCIPAL, REQUEST)]
+    );
+
+    let answer = decide(&tenant, PRINCIPAL, REQUEST).await;
+    assert_eq!(
+        answer,
+        Receipt::Committed(vec![
+            published("spec.a", 1, a.commit.0.clone()),
+            published("spec.b", 1, b_first.commit.0.clone()),
+        ])
+    );
+    let stored = row(&tenant.db.pool, PRINCIPAL, REQUEST).await;
+    assert_eq!(stored.receipt, Some(ReceiptState::Committed));
+    assert_eq!(stored.state, IntentState::Settled);
+}
+
+/// §2.5: the request segment is a digest, so the schema's 128-byte maximum, and an id whose escaped
+/// form would exceed one ref component, both name a valid operation — and the decider answers from
+/// that operation's settled record.
+#[tokio::test]
+async fn a_request_id_too_long_to_escape_reads_its_own_settled_record() {
+    let tenant = tenant().await;
+    for (request, entry) in [
+        ("a".repeat(128), "spec.long-ascii"),
+        ("é".repeat(40), "spec.long-escaped"),
+    ] {
+        admit(&tenant.db.pool, PRINCIPAL, &request, &[entry]).await;
+        let attempt = tenant.store.begin_attempt().await.expect("attempt");
+        let candidate = stage(&tenant.store, &attempt, entry, PRINCIPAL, &request, None).await;
+        let op = operation(PRINCIPAL, &request);
+        tenant
+            .store
+            .publish_batch_typed(&op, &attempt, std::slice::from_ref(&candidate), None, false)
+            .await
+            .expect("the decision");
+        assert_eq!(tenant.store.settle_pending().expect("settlement"), vec![op]);
+        assert_eq!(
+            decide(&tenant, PRINCIPAL, &request).await,
+            Receipt::Committed(vec![published(entry, 1, candidate.commit.0.clone())])
+        );
+    }
+}
+
+/// Row 5 accepts a superseded publication: a later legitimate write moved the head, so the head no
+/// longer names this request, and the bounded history walk finds the commit this request made.
+#[tokio::test]
+async fn a_superseded_publication_is_recovered_from_history() {
+    let tenant = tenant().await;
+    admit(&tenant.db.pool, PRINCIPAL, REQUEST, &["spec.policy"]).await;
+    let first = tenant.store.begin_attempt().await.expect("attempt");
+    let v1 = stage(
+        &tenant.store,
+        &first,
+        "spec.policy",
+        PRINCIPAL,
+        REQUEST,
+        None,
+    )
+    .await;
+    tenant.store.publish(&first, &v1).await.expect("publish v1");
+
+    let later = tenant.store.begin_attempt().await.expect("attempt");
+    let v2 = stage(
+        &tenant.store,
+        &later,
+        "spec.policy",
+        PRINCIPAL,
+        "req-later",
+        Some(1),
+    )
+    .await;
+    tenant.store.publish(&later, &v2).await.expect("publish v2");
+
+    assert_eq!(
+        decide(&tenant, PRINCIPAL, REQUEST).await,
+        Receipt::Committed(vec![published("spec.policy", 1, v1.commit.0.clone())])
+    );
+    assert_eq!(
+        row(&tenant.db.pool, PRINCIPAL, REQUEST).await.receipt,
+        Some(ReceiptState::Committed)
+    );
+
+    // A request that never published against the same history stays unknown.
+    admit_as(
+        &tenant.db.pool,
+        PRINCIPAL,
+        "req-never",
+        &["spec.policy"],
+        TargetOperation::Update,
+    )
+    .await;
+    assert_eq!(
+        decide(&tenant, PRINCIPAL, "req-never").await,
+        Receipt::Unknown
+    );
+}
+
+/// The history walk never crosses the intent's `created_at`: a commit older than the intent cannot
+/// be its publication. The test forges a future `created_at` (the only durable bound the walk reads)
+/// so the bound, not the attribution, decides the answer.
+#[tokio::test]
+async fn a_publication_older_than_the_intent_is_not_proof() {
+    let tenant = tenant().await;
+    admit(&tenant.db.pool, PRINCIPAL, REQUEST, &["spec.policy"]).await;
+    let first = tenant.store.begin_attempt().await.expect("attempt");
+    let v1 = stage(
+        &tenant.store,
+        &first,
+        "spec.policy",
+        PRINCIPAL,
+        REQUEST,
+        None,
+    )
+    .await;
+    tenant.store.publish(&first, &v1).await.expect("publish v1");
+
+    let later = tenant.store.begin_attempt().await.expect("attempt");
+    let v2 = stage(
+        &tenant.store,
+        &later,
+        "spec.policy",
+        PRINCIPAL,
+        "req-later",
+        Some(1),
+    )
+    .await;
+    tenant.store.publish(&later, &v2).await.expect("publish v2");
+
+    sqlx::query(
+        "UPDATE write_intents SET created_at = ? WHERE principal_id = ? AND request_id = ?",
+    )
+    .bind("2099-01-01T00:00:00.000000000Z")
+    .bind(PRINCIPAL)
+    .bind(REQUEST)
+    .execute(&tenant.db.pool)
+    .await
+    .expect("the forged bound");
+
+    assert_eq!(
+        decide(&tenant, PRINCIPAL, REQUEST).await,
+        Receipt::Unknown,
+        "the walk stopped before the commit the intent predates"
+    );
+}
+
+/// §2.5: one request id under two principals is two operation ids, so each principal answers from
+/// its own records — one committed, one unknown — and neither reads the other's settled batch.
+#[tokio::test]
+async fn two_principals_with_one_request_id_each_answer_from_their_own_records() {
+    let tenant = tenant().await;
+    admit(&tenant.db.pool, PRINCIPAL, REQUEST, &["spec.a", "spec.b"]).await;
+    let attempt = tenant.store.begin_attempt().await.expect("attempt");
+    let a = stage(&tenant.store, &attempt, "spec.a", PRINCIPAL, REQUEST, None).await;
+    let b = stage(&tenant.store, &attempt, "spec.b", PRINCIPAL, REQUEST, None).await;
+    tenant
+        .store
+        .publish_batch_typed(
+            &operation(PRINCIPAL, REQUEST),
+            &attempt,
+            &[a, b],
+            None,
+            false,
+        )
+        .await
+        .expect("the decision");
+    assert_eq!(
+        tenant.store.settle_pending().expect("settlement"),
+        vec![operation(PRINCIPAL, REQUEST)]
+    );
+
+    assert!(matches!(
+        decide(&tenant, PRINCIPAL, REQUEST).await,
+        Receipt::Committed(_)
+    ));
+
+    // The other principal admitted the same request id for its own target and never published it.
+    admit(&tenant.db.pool, "peer.globex", REQUEST, &["spec.c"]).await;
+    assert_eq!(
+        decide(&tenant, "peer.globex", REQUEST).await,
+        Receipt::Unknown,
+        "the first principal's settled record is not this principal's receipt"
+    );
+}
+
+/// Row 5's evidence must name this request *and* this principal; a head alone is not a receipt.
+#[tokio::test]
+async fn a_head_naming_another_request_or_principal_is_not_commit_proof() {
+    let tenant = tenant().await;
+
+    // Same principal, a head this request did not publish.
+    admit(&tenant.db.pool, PRINCIPAL, "req-other", &["spec.d"]).await;
+    let attempt = tenant.store.begin_attempt().await.expect("attempt");
+    let d = stage(
+        &tenant.store,
+        &attempt,
+        "spec.d",
+        PRINCIPAL,
+        "req-foreign",
+        None,
+    )
+    .await;
+    tenant.store.publish(&attempt, &d).await.expect("publish");
+    assert_eq!(
+        decide(&tenant, PRINCIPAL, "req-other").await,
+        Receipt::Unknown
+    );
+
+    // Same request id, a head another principal published.
+    admit(&tenant.db.pool, "peer.globex", "req-shared", &["spec.c"]).await;
+    let attempt = tenant.store.begin_attempt().await.expect("attempt");
+    let c = stage(
+        &tenant.store,
+        &attempt,
+        "spec.c",
+        PRINCIPAL,
+        "req-shared",
+        None,
+    )
+    .await;
+    tenant.store.publish(&attempt, &c).await.expect("publish");
+    assert_eq!(
+        decide(&tenant, "peer.globex", "req-shared").await,
+        Receipt::Unknown
+    );
+}
+
+/// Row 6 answers `in_flight` only for a live marker; the revoked sentinel removes the state.
+#[tokio::test]
+async fn a_live_attempt_answers_in_flight_and_a_revoked_one_never_does() {
+    let tenant = tenant().await;
+    admit(&tenant.db.pool, PRINCIPAL, "req-live", &["spec.live"]).await;
+    let observed = row(&tenant.db.pool, PRINCIPAL, "req-live").await;
+    let attempt = tenant.store.begin_attempt().await.expect("attempt");
+    let retried = targets(&["spec.live"]);
+    let advanced = expect_ok(
+        intent::retry(&tenant.db.pool, &observed, &attempt.0, LEASE, &retried).await,
+        "the retry",
+    );
+    assert_eq!(advanced, Some(1), "the observed sequence advanced once");
+
+    assert_eq!(
+        decide(&tenant, PRINCIPAL, "req-live").await,
+        Receipt::InFlight
+    );
+
+    tenant
+        .store
+        .discard(&attempt)
+        .await
+        .expect("the revocation");
+    assert_eq!(
+        decide(&tenant, PRINCIPAL, "req-live").await,
+        Receipt::Unknown,
+        "a revoked attempt can no longer publish"
+    );
+}
+
+/// The stored receipt moves once and never again, so the answer survives every restart.
+#[tokio::test]
+async fn a_persisted_receipt_answers_the_same_state_after_a_restart() {
+    let tenant = tenant().await;
+    admit(&tenant.db.pool, PRINCIPAL, REQUEST, &["spec.policy"]).await;
+    let attempt = tenant.store.begin_attempt().await.expect("attempt");
+    let candidate = stage(
+        &tenant.store,
+        &attempt,
+        "spec.policy",
+        PRINCIPAL,
+        REQUEST,
+        None,
+    )
+    .await;
+    tenant
+        .store
+        .publish(&attempt, &candidate)
+        .await
+        .expect("the publish");
+
+    let answer = decide(&tenant, PRINCIPAL, REQUEST).await;
+    let repaired = row(&tenant.db.pool, PRINCIPAL, REQUEST).await;
+
+    // A later legitimate write moves the head, so row 5 can no longer answer this request; the
+    // persisted receipt must still be the answer.
+    let later = tenant.store.begin_attempt().await.expect("attempt");
+    let next = stage(
+        &tenant.store,
+        &later,
+        "spec.policy",
+        PRINCIPAL,
+        "req-later",
+        Some(1),
+    )
+    .await;
+    tenant.store.publish(&later, &next).await.expect("publish");
+
+    let reopened = open(&tenant.root).await;
+    let restarted = expect_ok(
+        receipt(&reopened.db.pool, &reopened.store, PRINCIPAL, REQUEST).await,
+        "the receipt after a restart",
+    );
+    assert_eq!(restarted, answer, "row 2 answers the persisted state");
+    assert_eq!(
+        row(&reopened.db.pool, PRINCIPAL, REQUEST).await,
+        repaired,
+        "a second read rewrites no column, `updated_at` included"
+    );
+}
+
+/// Transaction I2's guard: the receipt is written by the first repair and by no later one.
+#[tokio::test]
+async fn the_receipt_is_written_once_and_a_later_settle_changes_nothing() {
+    let tenant = tenant().await;
+    admit(&tenant.db.pool, PRINCIPAL, "req-once", &["spec.once"]).await;
+    let claim = [ClaimTarget {
+        collection: COLLECTION,
+        entry_id: "spec.once",
+    }];
+
+    let first = expect_ok(
+        settle_intent(
+            &tenant.db.pool,
+            PRINCIPAL,
+            "req-once",
+            ReceiptState::Committed,
+            "[]",
+            &claim,
+            &[],
+        )
+        .await,
+        "the first settle",
+    );
+    assert!(first, "the first repair writes the receipt");
+    let settled = row(&tenant.db.pool, PRINCIPAL, "req-once").await;
+    assert_eq!(settled.receipt, Some(ReceiptState::Committed));
+
+    let second = expect_ok(
+        settle_intent(
+            &tenant.db.pool,
+            PRINCIPAL,
+            "req-once",
+            ReceiptState::Committed,
+            "[]",
+            &claim,
+            &[],
+        )
+        .await,
+        "the second settle",
+    );
+    assert!(!second, "a settled row matches nothing");
+    assert_eq!(
+        row(&tenant.db.pool, PRINCIPAL, "req-once").await,
+        settled,
+        "the second repair rewrites no column"
+    );
+}
+
+/// The unpublished half of I2: a target the settled record leaves unpublished loses its
+/// reservation, and the stored row answers that outcome after a restart.
+#[tokio::test]
+async fn an_incomplete_repair_releases_the_unpublished_targets_reservation() {
+    let tenant = tenant().await;
+    admit(&tenant.db.pool, PRINCIPAL, "req-half", &["spec.half"]).await;
+    let claim = [ClaimTarget {
+        collection: COLLECTION,
+        entry_id: "spec.half",
+    }];
+    let outcomes = [Outcome {
+        collection: COLLECTION.to_string(),
+        entry_id: "spec.half".to_string(),
+        published: false,
+        version: None,
+        commit: None,
+        reason: Some("head_moved".to_string()),
+    }];
+
+    let written = expect_ok(
+        settle_intent(
+            &tenant.db.pool,
+            PRINCIPAL,
+            "req-half",
+            ReceiptState::Incomplete,
+            &serde_json::to_string(&outcomes).expect("outcomes"),
+            &[],
+            &claim,
+        )
+        .await,
+        "the incomplete repair",
+    );
+    assert!(written);
+    assert_eq!(
+        expect_ok(
+            read_claim(&tenant.db.pool, COLLECTION, "spec.half").await,
+            "spec.half's claim"
+        ),
+        None,
+        "the unpublished target's reservation is released"
+    );
+
+    assert_eq!(
+        decide(&tenant, PRINCIPAL, "req-half").await,
+        Receipt::Incomplete(outcomes.to_vec())
+    );
+}

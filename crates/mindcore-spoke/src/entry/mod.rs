@@ -3,5 +3,6 @@
 
 pub mod authority;
 pub mod intent;
+pub mod receipt;
 
 pub use authority::TenantRepos;

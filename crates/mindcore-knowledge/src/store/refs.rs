@@ -133,28 +133,170 @@ pub fn attempt(attempt: &str) -> Result<String, KnowledgeError> {
     ))
 }
 
-/// `refs/mindcore/batch/<enc op>` — the decision ref, deleted at settlement.
+/// The principal-qualified operation id: `enc(principal_id)` + `/` + `hex(BLAKE3-128(request_id))`.
+///
+/// Two principals may choose the same request id, so the operation id carries the principal; `enc`
+/// never emits `/`, so the separator is the only one in the value. The request segment is a fixed
+/// 32-character digest rather than an escaped id because `enc` refuses a component over 64 bytes
+/// while a request id admits 128 — the digest makes the operation id independent of that limit
+/// (`write-entry-orchestration.md` §2.5). The gate passes this value to `publish_batch` /
+/// `settle_pending`.
+///
+/// **A qualified id is constructed only from `(principal_id, request_id)`.** Every other carrier of
+/// an operation id — a `LineageRecord.operation_id`, the frozen `DocumentStore` string methods — is
+/// the 018 one-segment layout and is built as [`OperationId::Bare`]; nothing infers a qualified id
+/// from such a string, because a bare id may itself contain `/` or end in 32 hex characters.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OperationId {
+    /// One ref segment: an operation a caller named before the principal became part of the id.
+    /// The value is decoded, and it may itself contain a `/`.
+    Bare(String),
+    /// Two ref segments: `enc(principal_id)` and the fixed-width request digest, as written.
+    Qualified {
+        principal: String,
+        request_digest: String,
+    },
+}
+
+impl OperationId {
+    /// Build the qualified id for one principal's request.
+    pub fn qualified(principal_id: &str, request_id: &str) -> Result<Self, KnowledgeError> {
+        Ok(Self::Qualified {
+            principal: enc("principal id", principal_id.as_bytes())?,
+            request_digest: crate::digest::digest(request_id.as_bytes()),
+        })
+    }
+
+    /// Build a bare id, refusing one that cannot be a ref component.
+    pub fn bare(value: &str) -> Result<Self, KnowledgeError> {
+        enc("operation id", value.as_bytes())?;
+        Ok(Self::Bare(value.to_owned()))
+    }
+
+    /// The canonical spelling for logs, reports and the operation fence key.
+    pub fn key(&self) -> String {
+        match self {
+            Self::Bare(value) => value.clone(),
+            Self::Qualified {
+                principal,
+                request_digest,
+            } => format!("{principal}/{request_digest}"),
+        }
+    }
+
+    /// The value the ref constructors append after their namespace, validated by shape.
+    fn ref_suffix(&self) -> Result<String, KnowledgeError> {
+        match self {
+            Self::Bare(value) => enc("operation id", value.as_bytes()),
+            Self::Qualified {
+                principal,
+                request_digest,
+            } => {
+                if enc("principal id", &dec(principal))? != *principal
+                    || !is_request_digest(request_digest)
+                {
+                    return Err(KnowledgeError::InvalidDocument(
+                        "the operation id is not the canonical principal-qualified form".to_owned(),
+                    ));
+                }
+                Ok(format!("{principal}/{request_digest}"))
+            }
+        }
+    }
+}
+
+/// The qualified operation id for one principal's request (§2.5).
+pub fn operation_id(principal_id: &str, request_id: &str) -> Result<OperationId, KnowledgeError> {
+    OperationId::qualified(principal_id, request_id)
+}
+
+/// Whether `value` is the request segment of a qualified operation id: 32 lowercase hex digits.
+fn is_request_digest(value: &str) -> bool {
+    value.len() == 32
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// One operation ref from a shape-carrying id.
+///
+/// The segments of a qualified id are already `enc`/digest output, so they are inserted verbatim —
+/// re-encoding the principal would escape every `%` a second time, and the digest is not an escaped
+/// value. A bare id is encoded once, as one component. The assembled ref is checked against
+/// [`MAX_REF`]; the joined id is never compared with the component limit, which its escaped
+/// principal may legitimately exceed.
+fn operation_ref(namespace: &str, operation: &OperationId) -> Result<String, KnowledgeError> {
+    let name = format!("{ROOT}/{namespace}/{}", operation.ref_suffix()?);
+    if name.len() > MAX_REF {
+        return Err(KnowledgeError::InvalidDocument(format!(
+            "the {namespace} ref would exceed {MAX_REF} bytes"
+        )));
+    }
+    checked(name)
+}
+
+/// The operation id a `batch/`, `lineage/` or `settled/` ref name carries.
+///
+/// The shape comes from the **segment count**, never from the decoded text: one segment is a bare id
+/// (decoded once), two are a qualified id whose segments are taken as written. A bare id can decode
+/// to a string containing `/` (a legacy `p/h`), so re-inferring the shape from the value would turn
+/// it into a different operation. `None` for a name outside the namespace, an empty segment, more
+/// than two segments, or segments that are not a canonical qualified spelling.
+pub fn operation_of(name: &str, namespace: &str) -> Option<OperationId> {
+    let suffix = name.strip_prefix(&format!("{ROOT}/{namespace}/"))?;
+    let mut segments = suffix.split('/');
+    let first = segments.next().filter(|segment| !segment.is_empty())?;
+    match segments.next() {
+        Some(second) if !second.is_empty() => {
+            if segments.next().is_some()
+                || !is_request_digest(second)
+                || enc("principal id", &dec(first)).ok()? != first
+            {
+                return None;
+            }
+            Some(OperationId::Qualified {
+                principal: first.to_owned(),
+                request_digest: second.to_owned(),
+            })
+        }
+        Some(_) => None,
+        None => Some(OperationId::Bare(
+            String::from_utf8_lossy(&dec(first)).into_owned(),
+        )),
+    }
+}
+
+/// `refs/mindcore/batch/<op>` — the decision ref, deleted at settlement.
+pub fn batch_of(operation: &OperationId) -> Result<String, KnowledgeError> {
+    operation_ref("batch", operation)
+}
+
+/// `refs/mindcore/lineage/<op>` — the retained lineage record.
+pub fn lineage_of(operation: &OperationId) -> Result<String, KnowledgeError> {
+    operation_ref("lineage", operation)
+}
+
+/// `refs/mindcore/settled/<op>` — the retained settlement record.
+pub fn settled_of(operation: &OperationId) -> Result<String, KnowledgeError> {
+    operation_ref("settled", operation)
+}
+
+/// The caller-spelling forms of the three constructors: a string is **always** a bare id (the 018
+/// seam contract), so it is encoded as one component. A consumer of a listing must use
+/// [`operation_of`] and the `*_of` constructors instead.
+#[cfg(test)]
 pub fn batch(operation_id: &str) -> Result<String, KnowledgeError> {
-    checked(format!(
-        "{ROOT}/batch/{}",
-        enc("operation id", operation_id.as_bytes())?
-    ))
+    batch_of(&OperationId::bare(operation_id)?)
 }
 
-/// `refs/mindcore/lineage/<enc op>` — the retained lineage record.
+#[cfg(test)]
 pub fn lineage(operation_id: &str) -> Result<String, KnowledgeError> {
-    checked(format!(
-        "{ROOT}/lineage/{}",
-        enc("operation id", operation_id.as_bytes())?
-    ))
+    lineage_of(&OperationId::bare(operation_id)?)
 }
 
-/// `refs/mindcore/settled/<enc op>` — the retained settlement record.
+#[cfg(test)]
 pub fn settled(operation_id: &str) -> Result<String, KnowledgeError> {
-    checked(format!(
-        "{ROOT}/settled/{}",
-        enc("operation id", operation_id.as_bytes())?
-    ))
+    settled_of(&OperationId::bare(operation_id)?)
 }
 
 fn checked(name: String) -> Result<String, KnowledgeError> {
@@ -328,9 +470,20 @@ mod tests {
             lineage("op 1").expect("lineage"),
             "refs/mindcore/lineage/op%201"
         );
+        // A principal-qualified operation id is two segments (§2.5): the escaped principal and the
+        // fixed-width request digest, so the `/` between them is the only literal separator.
+        let qualified = operation_id("peer.acme", "req/1").expect("operation id");
+        let digest = crate::digest::digest(b"req/1");
+        assert_eq!(qualified.key(), format!("peer%2Eacme/{digest}"));
+        let expected_ref = format!("refs/mindcore/settled/peer%2Eacme/{digest}");
+        assert_eq!(settled_of(&qualified).expect("settled"), expected_ref);
         assert_eq!(
-            settled("op/1").expect("settled"),
-            "refs/mindcore/settled/op%2F1"
+            operation_of(&expected_ref, "settled"),
+            Some(qualified.clone())
+        );
+        assert_eq!(
+            operation_of("refs/mindcore/settled/op%201", "settled"),
+            Some(OperationId::Bare("op 1".to_owned()))
         );
         // Two candidates of one document under one attempt never collide.
         let other =
@@ -339,6 +492,55 @@ mod tests {
             staging("a-1", commit).expect("first"),
             staging("a-1", other).expect("second")
         );
+    }
+
+    #[test]
+    fn a_long_request_id_still_forms_an_operation_ref() {
+        // The schema's 128-byte maximum, and 40 non-ASCII characters whose escaped spelling would
+        // take 240 bytes — both longer than one ref component may hold. The digest segment keeps
+        // the operation id short and injective.
+        let ascii = "a".repeat(128);
+        let escaped_too_long = "é".repeat(40);
+        assert!(
+            enc("request id", escaped_too_long.as_bytes()).is_err(),
+            "the escaped request id does not fit one ref component"
+        );
+        for request in [ascii, escaped_too_long] {
+            let operation = operation_id("peer.acme", &request).expect("operation id");
+            let key = operation.key();
+            let digest = key.rsplit_once('/').expect("two segments").1;
+            assert_eq!(digest.len(), 32);
+            assert!(
+                digest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f')),
+                "the request segment is lowercase hex: {digest}"
+            );
+            let name = settled_of(&operation).expect("settled ref");
+            assert_eq!(
+                operation_of(&name, "settled"),
+                Some(operation.clone()),
+                "the ref answers the operation id it was built from"
+            );
+        }
+    }
+
+    #[test]
+    fn a_long_principal_forms_a_valid_operation_id() {
+        // 32 bytes escaping to 96 characters, and the 63-byte component maximum: in both cases the
+        // qualified id is longer than one ref component, which the whole-id check refused.
+        for principal in ["é".repeat(16), "a".repeat(MAX_COMPONENT - 1)] {
+            let operation = operation_id(&principal, "req").expect("operation id");
+            let key = operation.key();
+            assert!(
+                key.len() > MAX_COMPONENT,
+                "the qualified id exceeds one component: {key}"
+            );
+            assert_eq!(key.split('/').count(), 2);
+            let batch = batch_of(&operation).expect("batch ref");
+            assert!(batch.len() <= MAX_REF);
+            assert_eq!(operation_of(&batch, "batch"), Some(operation.clone()));
+        }
     }
 
     #[test]
