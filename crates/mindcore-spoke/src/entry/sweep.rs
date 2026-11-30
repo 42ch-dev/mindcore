@@ -61,8 +61,11 @@ pub struct SweepReport {
 pub enum Release {
     /// R1/R2 revoked the attempt (or none existed) and transaction I3 released the intent.
     Released,
-    /// A ref R1/R2 must edit is locked: nothing was written, the row stays `staging` with its
-    /// claims, and a later pass retries it. A busy row does not consume the pass budget (§5.3).
+    /// A ref R1/R2 must edit is locked. The stable invariant is that **I3 did not run**: the row
+    /// stays `staging` and its claims stay `reserved`. R1 may already have revoked the marker and R2
+    /// may have removed earlier staging refs, so Git-side revocation or collection can have
+    /// progressed partially; a later pass retries the row. A busy row does not consume the pass
+    /// budget (§5.3).
     Skipped,
     /// The row moved before I3 (a retry or another release won), so this pass changed nothing.
     NotReleased,
@@ -315,8 +318,9 @@ pub async fn release(
         };
         if marker == Some(AttemptState::Live) {
             if let Err(error) = store.discard(&credential).await {
-                // A held ref lock is not this tenant's failure: nothing moved, the intent keeps its
-                // claims, and a later pass retries (§5.3, "A pass must not be starved or aborted").
+                // A held ref lock is not this tenant's failure: I3 did not run, the claims stay
+                // reserved, and a later pass retries (§5.3, "A pass must not be starved or aborted").
+                // The revocation marker may already be advanced, so the row is not "untouched".
                 if matches!(error, KnowledgeError::RefBusy) {
                     return SpokeResult::Ok(Release::Skipped);
                 }
