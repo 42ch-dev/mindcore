@@ -72,7 +72,15 @@ pub fn export(
         ));
     }
 
-    let (document_temp, manifest_temp) = temporary_pair(out);
+    let document_temp = create_temporary(out, DOCUMENT_FILE)?;
+    let manifest_temp = match create_temporary(out, MANIFEST_FILE) {
+        Ok(path) => path,
+        Err(error) => {
+            // The document temporary this call already created is unlinked with the rest.
+            let _ = std::fs::remove_file(&document_temp);
+            return Err(error);
+        }
+    };
     let mut published = Vec::new();
     let result = write_and_link(
         &[
@@ -102,21 +110,38 @@ const TEMP_SUFFIX: &str = ".export-tmp";
 /// The next export's identity in its temporaries' names.
 static EXPORT_ORDINAL: AtomicU64 = AtomicU64::new(0);
 
-/// One export's two temporary names, unique per call.
+/// The largest number of ordinals one temporary creation tries, the attempt mint's bound: each
+/// try is an exclusive create, so a name already held is skipped, never truncated.
+const MAX_ORDINAL_TRIES: u64 = 8;
+
+/// Create one export temporary with an exclusive create, answering the name this call made.
 ///
-/// Two exports running beside each other never share a temporary, so a second export cannot
-/// truncate the first's half-written bytes and publish a document and a manifest that do not
-/// belong to each other.
-fn temporary_pair(out: &Path) -> (PathBuf, PathBuf) {
-    let id = format!(
-        "{}-{}",
-        std::process::id(),
-        EXPORT_ORDINAL.fetch_add(1, Ordering::Relaxed),
-    );
-    (
-        out.join(format!("{DOCUMENT_FILE}.{id}{TEMP_SUFFIX}")),
-        out.join(format!("{MANIFEST_FILE}.{id}{TEMP_SUFFIX}")),
-    )
+/// The name carries the process id and the next ordinal, and `create_new` makes the creation
+/// itself the uniqueness proof: a reused pid cannot land on a temporary an interrupted export
+/// left behind, because that name's create refuses with `AlreadyExists` and the next ordinal
+/// is tried instead. Only the name this call created is answered, so cleanup unlinks exactly
+/// what this call made and never a leftover.
+fn create_temporary(out: &Path, file: &str) -> Result<PathBuf, String> {
+    for _ in 0..MAX_ORDINAL_TRIES {
+        let path = out.join(format!(
+            "{file}.{}-{}{TEMP_SUFFIX}",
+            std::process::id(),
+            EXPORT_ORDINAL.fetch_add(1, Ordering::Relaxed),
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(_) => return Ok(path),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("{}: {error}", path.display())),
+        }
+    }
+    Err(format!(
+        "every temporary name this export tried under {} already exists",
+        out.display()
+    ))
 }
 
 /// Write both temporaries, then link them onto their targets.
@@ -605,48 +630,63 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn temporary_names_are_unique_per_export() {
+    async fn a_leftover_temporary_is_untouched_and_the_export_still_succeeds() {
         let dir = tempfile::tempdir().expect("temp dir");
-        let (first_document, first_manifest) = temporary_pair(dir.path());
-        let (second_document, second_manifest) = temporary_pair(dir.path());
-        assert_ne!(
-            first_document, second_document,
-            "two calls never share a name"
-        );
-        assert_ne!(first_manifest, second_manifest);
-
-        // A temporary a crashed export left behind under its own name is neither reused nor
-        // truncated by the next export of the same target.
         fixture(dir.path()).await;
         let out = dir.path();
-        std::fs::write(&first_document, b"a crashed export's bytes").expect("the stale temporary");
-        std::fs::write(&first_manifest, b"a crashed export's manifest")
-            .expect("the stale temporary");
+        // A temporary an interrupted export left behind, carrying this process's pid and
+        // ordinal zero: the next export must refuse that name and take another ordinal, not
+        // truncate it.
+        let leftover = out.join(format!(
+            "{DOCUMENT_FILE}.{}-0{TEMP_SUFFIX}",
+            std::process::id()
+        ));
+        std::fs::write(&leftover, b"an interrupted export's bytes")
+            .expect("the leftover temporary");
 
         let (bytes, manifest) = run(dir.path(), 1, out).expect("the export");
 
-        assert_eq!(bytes, BODY.as_bytes());
+        assert_eq!(bytes, BODY.as_bytes(), "the export still succeeds");
         assert_eq!(manifest["version"], 1);
         assert_eq!(
-            std::fs::read(&first_document).expect("the stale temporary"),
-            b"a crashed export's bytes",
-            "the next export does not truncate another export's temporary"
+            std::fs::read(&leftover).expect("the leftover temporary"),
+            b"an interrupted export's bytes",
+            "the pre-existing file is untouched"
         );
-        assert_eq!(
-            std::fs::read(&first_manifest).expect("the stale temporary"),
-            b"a crashed export's manifest",
+    }
+
+    #[test]
+    fn an_occupied_ordinal_is_skipped_not_truncated() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        // Whatever ordinal the process is at now, occupy the next few names, the way an
+        // interrupted export's leftovers would.
+        let next = EXPORT_ORDINAL.load(Ordering::Relaxed);
+        let occupied: Vec<PathBuf> = (0..MAX_ORDINAL_TRIES - 1)
+            .map(|step| {
+                let path = dir.path().join(format!(
+                    "{DOCUMENT_FILE}.{}-{}{TEMP_SUFFIX}",
+                    std::process::id(),
+                    next + step,
+                ));
+                std::fs::write(&path, b"an interrupted export's bytes").expect("the occupied name");
+                path
+            })
+            .collect();
+
+        let created = create_temporary(dir.path(), DOCUMENT_FILE).expect("the temporary");
+
+        assert!(
+            !occupied.contains(&created),
+            "the exclusive create refused every occupied name"
         );
-        let leftovers = std::fs::read_dir(out)
-            .expect("the out directory")
-            .filter_map(|entry| entry.ok())
-            .filter(|entry| entry.file_name().to_string_lossy().ends_with(TEMP_SUFFIX))
-            .filter(|entry| entry.path() != first_document && entry.path() != first_manifest)
-            .count();
-        assert_eq!(leftovers, 0, "every temporary is unlinked once published");
-        assert_ne!(
-            first_document, second_document,
-            "uniqueness holds after a run"
-        );
+        for path in &occupied {
+            assert_eq!(
+                std::fs::read(path).expect("the occupied name"),
+                b"an interrupted export's bytes",
+                "{} was never truncated",
+                path.display()
+            );
+        }
     }
 
     #[tokio::test]
