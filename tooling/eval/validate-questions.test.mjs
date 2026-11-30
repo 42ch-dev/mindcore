@@ -165,6 +165,62 @@ test('every violation in the file is reported, not only the first', (t) => {
   assert.match(checked.err, /:4: DUPLICATE_QUESTION: knowledge\/doc-002 is already the primary answer on line 3/);
 });
 
+test('an invalid answer_documents length still checks every item and the primary answer', (t) => {
+  const checked = validate(
+    t,
+    question({ question: 'First question?' }),
+    question({
+      id: 'q-0002',
+      question: 'Second question?',
+      answer_documents: [
+        { collection: 'specs', entry_id: 'doc-000' }, // repeats line 1's primary answer
+        { collection: 'derived', entry_id: 'd-0001' }, // a derived document
+        { collection: 'specs', entry_id: 'doc-999' }, // absent from the bucket
+        { collection: 'specs' }, // not exactly {collection, entry_id}
+      ],
+    }),
+  );
+  assert.equal(checked.code, 1, checked.out);
+  assert.match(checked.err, /:2: SCHEMA_INVALID: answer_documents is not an array of 1 to 3 document_ref items/);
+  assert.match(checked.err, /:2: SCHEMA_INVALID: answer_documents\[3\] is not exactly \{collection, entry_id\}/);
+  assert.match(checked.err, /:2: DUPLICATE_QUESTION: specs\/doc-000 is already the primary answer on line 1/);
+  assert.match(checked.err, /:2: ANSWER_IS_DERIVED: derived\/d-0001 is a derived document/);
+  assert.match(checked.err, /:2: ANSWER_NOT_IN_BUCKET: specs\/doc-999 is not in the manifest/);
+});
+
+test('audit.reviewed_at must be a real ISO-8601 UTC instant, not just the digit shape', (t) => {
+  const badShape = validate(t, question({ audited: true, audit: { reviewer: 'alice', reviewed_at: '2026-99-99T99:99:99Z' } }));
+  assert.equal(badShape.code, 1, badShape.out);
+  assert.match(badShape.err, /:1: SCHEMA_INVALID: audit is not \{reviewer, reviewed_at: ISO-8601 UTC\} while audited is true/);
+
+  const badCalendar = validate(t, question({ id: 'q-0002', audited: true, audit: { reviewer: 'alice', reviewed_at: '2026-02-30T00:00:00Z' } }));
+  assert.equal(badCalendar.code, 1, badCalendar.out);
+
+  const realInstant = validate(t, question({ audited: true, audit: { reviewer: 'alice', reviewed_at: '2026-06-15T12:34:56.500Z' } }));
+  assert.equal(realInstant.code, 0, realInstant.err);
+});
+
+test('JSONL framing violations are rejected', (t) => {
+  const { root, bucket } = sandbox(t);
+  const file = join(root, 'questions.jsonl');
+  const write = (text) => {
+    writeFileSync(file, text);
+    return run(['--questions', file, '--bucket', bucket]);
+  };
+
+  const noFinalLf = write(JSON.stringify(question()));
+  assert.equal(noFinalLf.code, 1, noFinalLf.out);
+  assert.match(noFinalLf.err, /:1: SCHEMA_INVALID: the file does not end with one newline/);
+
+  const empty = write('');
+  assert.equal(empty.code, 1, empty.out);
+  assert.match(empty.err, /:0: SCHEMA_INVALID: the file is empty/);
+
+  const blankLine = write(`${jsonl(question())}\n${jsonl(question({ id: 'q-0002', answer_documents: [{ collection: 'specs', entry_id: 'doc-001' }], question: 'Another question?' }))}`);
+  assert.equal(blankLine.code, 1, blankLine.out);
+  assert.match(blankLine.err, /:2: SCHEMA_INVALID: line is blank/);
+});
+
 test('usage and IO errors exit 2', (t) => {
   const { root, bucket } = sandbox(t);
   assert.equal(run([]).code, 2);

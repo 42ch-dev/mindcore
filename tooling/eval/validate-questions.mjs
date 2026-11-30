@@ -44,7 +44,15 @@ function parseArgs(argv) {
 }
 
 const ID = /^q-\d{4}$/;
-const ISO_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/;
+
+// A real ISO-8601 UTC instant: the digit shape alone is not enough, the calendar fields must
+// resolve (2026-99-99T99:99:99Z matches the shape but is no instant). The round-trip prefix
+// also rejects any date a parser would roll over.
+const isIsoUtc = (value) => {
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/.test(value)) return false;
+  const instant = new Date(value);
+  return !Number.isNaN(instant.getTime()) && instant.toISOString().slice(0, 19) === value.slice(0, 19);
+};
 
 // §4 G7 normalization: NFKC, lowercased, whitespace collapsed to one space, punctuation removed.
 const normalizeQuestion = (text) =>
@@ -77,10 +85,14 @@ function schemaViolations(q, manifest) {
   }
 
   let answers = null;
-  if (!Array.isArray(q.answer_documents) || q.answer_documents.length < 1 || q.answer_documents.length > 3) {
+  if (!Array.isArray(q.answer_documents)) {
     violations.push("answer_documents is not an array of 1 to 3 document_ref items");
   } else {
+    // An invalid length is one violation; it does not suppress the per-item and primary checks.
     answers = q.answer_documents;
+    if (answers.length < 1 || answers.length > 3) {
+      violations.push("answer_documents is not an array of 1 to 3 document_ref items");
+    }
     answers.forEach((ref, i) => {
       if (!isRef(ref)) violations.push(`answer_documents[${i}] is not exactly {collection, entry_id}`);
     });
@@ -107,7 +119,7 @@ function schemaViolations(q, manifest) {
       Object.keys(audit).length !== 2 ||
       !nonEmptyString(audit.reviewer) ||
       typeof audit.reviewed_at !== "string" ||
-      !ISO_UTC.test(audit.reviewed_at)
+      !isIsoUtc(audit.reviewed_at)
     ) {
       violations.push("audit is not {reviewer, reviewed_at: ISO-8601 UTC} while audited is true");
     }
@@ -164,6 +176,7 @@ function checkQuestion(q, manifest, lineNo, seen) {
 
 /** Violations of one raw line; a non-object line yields one SCHEMA_INVALID and skips the rest. */
 function checkLine(line, manifest, lineNo, seen) {
+  if (line.trim() === "") return [{ code: "SCHEMA_INVALID", message: "line is blank" }];
   let q;
   try {
     q = JSON.parse(line);
@@ -194,18 +207,25 @@ export function main(argv) {
     throw new Exit(2, `${questionsFile}: ${error.code === "ENOENT" ? "not found" : error.message}`);
   }
 
-  // One trailing LF terminates the last line; a blank line inside the file is a violation.
+  // §4 framing: one JSON object per line, no blank line, exactly one trailing newline; an empty
+  // file is not a question set.
   const lines = text.split("\n");
-  if (lines.at(-1) === "") lines.pop();
+  const terminated = lines.at(-1) === "";
+  if (terminated) lines.pop();
 
   const seen = { ids: new Map(), texts: new Map(), primaries: new Map() };
   let bad = false;
-  lines.forEach((line, i) => {
-    for (const { code, message } of checkLine(line, manifest, i + 1, seen)) {
-      bad = true;
-      console.error(`${args.questions}:${i + 1}: ${code}: ${message}`);
-    }
-  });
+  const report = (lineNo, code, message) => {
+    bad = true;
+    console.error(`${args.questions}:${lineNo}: ${code}: ${message}`);
+  };
+  if (lines.length === 0) report(0, "SCHEMA_INVALID", "the file is empty");
+  else {
+    if (!terminated) report(lines.length, "SCHEMA_INVALID", "the file does not end with one newline");
+    lines.forEach((line, i) => {
+      for (const { code, message } of checkLine(line, manifest, i + 1, seen)) report(i + 1, code, message);
+    });
+  }
   if (bad) return 1;
   console.log(`ok: ${lines.length} questions against ${manifest.bucket}`);
   return 0;
