@@ -137,7 +137,7 @@ pub(crate) async fn receipt_of(
     // 2. The persisted receipt wins: a repaired row answers the same state after every restart.
     //    No write happened in this call — the receipt was stored before it began.
     if let Some(stored) = intent.receipt {
-        return SpokeResult::Ok((answer(stored, ok!(stored_outcomes(&intent))), false));
+        return SpokeResult::Ok((answer(stored, ok!(stored_outcomes(intent))), false));
     }
 
     let operation = ok!(operation(&intent.principal_id, &intent.request_id));
@@ -166,7 +166,7 @@ pub(crate) async fn receipt_of(
     // A recorded candidate proved by `(base, candidate)`: one ref read when the head is the base
     // (not published, in-flight poll cheap), outright publication when it is the candidate, and one
     // ancestry query for any other head. The repair persists its answer.
-    let witness = ok!(head_evidence(pool, store, &intent).await);
+    let witness = ok!(head_evidence(pool, store, intent).await);
 
     #[cfg(test)]
     gate::park_armed(&format!("receipt-settled:{}", operation.key()));
@@ -177,10 +177,10 @@ pub(crate) async fn receipt_of(
     // 4. The settled record is the decision: it wins over a witness that suggests `committed` when
     //    any target it names is unpublished, and its outcomes are what I2 persists.
     if let Some(record) = settled {
-        return settle_from_record(pool, store, &intent, &record).await;
+        return settle_from_record(pool, store, intent, &record).await;
     }
     if let Some(outcomes) = witness {
-        let wrote = ok!(repair(pool, store, &intent, ReceiptState::Committed, &outcomes).await);
+        let wrote = ok!(repair(pool, store, intent, ReceiptState::Committed, &outcomes).await);
         return SpokeResult::Ok((Receipt::Committed(outcomes), wrote));
     }
     if decided || live {
