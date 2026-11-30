@@ -25,7 +25,7 @@ use mindcore_spoke::entry::TenantRepos;
 use mindcore_spoke::MindKnowledgePort;
 use mindcore_sqlite::entry::{
     publish_claim, read_claim, read_intent, AdmittedTarget, ClaimState, ClaimTarget, IntentState,
-    NewIntent, TargetOperation, CLAIM_RESERVED,
+    NewIntent, ReceiptState, TargetOperation, CLAIM_RESERVED,
 };
 use mindcore_sqlite::minds::{knowledge_collection_of, CreateMind};
 use mindcore_sqlite::{bind_caller, MindStore, RoutedKnowledgeStore, TenantAuthorities};
@@ -397,7 +397,8 @@ async fn a_head_published_before_its_claim_update_is_served_and_the_claim_repair
 /// AC7's second clause, proved at the release rule: a target with a head is never freed.
 ///
 /// The release runs the sweeper's own code, and the intent is expired, so every condition that
-/// would free the reservation holds except the one under test.
+/// would free the reservation holds except the one under test. The release path is I3-free
+/// whenever the head is provable: the pass settles the row instead of freeing it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_release_happens_while_a_head_exists() {
     let harness = Harness::open().await;
@@ -419,14 +420,29 @@ async fn no_release_happens_while_a_head_exists() {
     );
     assert_eq!(
         release,
-        Release::Released,
-        "the release itself runs; only the claim must survive it"
+        Release::Settled,
+        "with a provable head the pass settles the row itself and I3 never runs"
     );
     let claim = harness.claim().await.expect("the claim survives");
     assert_eq!(
         claim.state,
         ClaimState::Published,
         "a head forces the repair, and a repaired claim is never deleted"
+    );
+    let settled = expect_ok(
+        read_intent(&harness.pool, WRITER, REQUEST).await,
+        "the intent after the release",
+    )
+    .expect("the intent row the release settled");
+    assert_eq!(
+        settled.state,
+        IntentState::Settled,
+        "the row leaves the expiry queue by settling, not by being freed"
+    );
+    assert_eq!(
+        settled.receipt,
+        Some(ReceiptState::Committed),
+        "the settled row carries the committed receipt"
     );
     assert_eq!(
         expect_ok(harness.read().await, "the read after the release").revision,
