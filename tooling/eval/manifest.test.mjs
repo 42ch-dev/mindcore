@@ -224,3 +224,27 @@ test('deriveDocument is deterministic and takes at most half of each source', ()
     assert.ok(!text.includes(['first', 'second', 'third', 'fourth'].map((line) => `${id} ${line}`).join('\n\n')));
   }
 });
+
+// §3 "No whole real document": a one-block source contributes its single block, which is a
+// whole document on its own, so the guarantee does not rest on taking a part — it rests on the
+// second contribution always following it. Every derived document of such a pool is asserted
+// to differ from every real document's bytes.
+test('a one-block source contributes its block and the result is never a real document', () => {
+  const oneBlock = { collection: 'specs', entry_id: 'single', text: '# single\nbody only' };
+  const multi = {
+    collection: 'specs',
+    entry_id: 'multi',
+    text: ['m one', 'm two', 'm three', 'm four'].join('\n\n'),
+  };
+  assert.equal(splitBlocks(oneBlock.text).length, 1);
+  const pool = derivationPool([oneBlock, multi]);
+  assert.equal(pool.length, 2);
+
+  let contributed = false;
+  for (let n = 1; n <= 8; n += 1) {
+    const text = deriveDocument('bucket-100', n, pool).bytes.toString('utf8');
+    if (text.includes(oneBlock.text)) contributed = true;
+    for (const doc of pool) assert.notEqual(text, doc.text, `d-${n} equals a real document`);
+  }
+  assert.ok(contributed, 'no derived document carried the one-block source at all');
+});

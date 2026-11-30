@@ -1,4 +1,4 @@
-// Shape of one bucket manifest (contract: specs/testing/eval-contract.md §2). The builder
+// Shape of one bucket manifest (contract: .agents/specs/testing/eval-contract.md §2). The builder
 // writes through this module and the validator reads through it, so a shape change has one
 // home. Serialization fixes key order, array order and the trailing newline; that is what
 // makes two builds of one bucket byte-identical (AC1).

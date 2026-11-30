@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Validates one JSON Lines question file against one bucket manifest (contract:
-// specs/testing/eval-contract.md §4, §5).
+// .agents/specs/testing/eval-contract.md §4, §5).
 //
 // Truth about what exists and what is derived is the manifest, read through manifest.mjs.
 // No retrieval happens here and no bucket .md file is read: answer_sections' verbatim-heading

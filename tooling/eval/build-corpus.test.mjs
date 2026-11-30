@@ -396,3 +396,52 @@ test('--check refuses a linked bucket entry and does not hash through it', (t) =
   assert.equal(checked.code, 1, checked.out + checked.err);
   assert.match(checked.err, /specs\/doc-000: specs\/doc-000\.md is a symbolic link, not a bucket document/);
 });
+
+// BUG-01: the bucket is a rebuild target, so a stale document of a previous build must not
+// survive one. A rebuild of the same pinned set into the same `--out` has to pass `--check`
+// again instead of reporting the builder's own leftovers as drift.
+test('a rebuild into the same output directory clears the previous build and passes --check', (t) => {
+  const root = sandbox(t);
+  const source = fixtureSource(root);
+  const out = join(root, 'out');
+  assert.equal(build(root, source, out).code, 0);
+
+  // A document the next build will not produce, standing in for a pinned-set change (a renamed
+  // spec, a dropped page) that leaves a file behind in an output directory reused as-is.
+  writeFileSync(join(out, 'bucket-100', 'specs', 'stale-document.md'), '# stale\n\nbody\n');
+  writeFileSync(join(out, 'bucket-100', 'derived', 'd-9999.md'), '<!-- stale derived -->\n\nbody\n');
+
+  const checked = run(['--check', join(out, 'bucket-100'), '--source', `mindcore=${source.dir}`]);
+  assert.equal(checked.code, 1, checked.out + checked.err);
+  assert.match(checked.err, /specs\/stale-document\.md: bucket file is not in the manifest/);
+
+  const rebuilt = build(root, source, out);
+  assert.equal(rebuilt.code, 0, rebuilt.out + rebuilt.err);
+  assert.ok(!existsSync(join(out, 'bucket-100', 'specs', 'stale-document.md')), 'stale real document survived');
+  assert.ok(!existsSync(join(out, 'bucket-100', 'derived', 'd-9999.md')), 'stale derived document survived');
+
+  const after = run(['--check', join(out, 'bucket-100'), '--source', `mindcore=${source.dir}`]);
+  assert.equal(after.code, 0, after.out + after.err);
+  assert.match(after.out, /ok: bucket-100 100 documents/);
+});
+
+// BUG-01 / D22: clearing a bucket must never follow a link out of it.
+test('a rebuild refuses a linked collection directory instead of clearing through it', (t) => {
+  const root = sandbox(t);
+  const source = fixtureSource(root);
+  const out = join(root, 'out');
+  assert.equal(build(root, source, out).code, 0);
+
+  const bucketDir = join(out, 'bucket-100');
+  const specs = join(bucketDir, 'specs');
+  const away = join(root, 'away-specs');
+  rmSync(specs, { recursive: true, force: true });
+  mkdirSync(away);
+  writeFileSync(join(away, 'keep.md'), '# keep\n\nbody\n');
+  symlinkSync(away, specs);
+
+  const rebuilt = build(root, source, out);
+  assert.equal(rebuilt.code, 2, rebuilt.out + rebuilt.err);
+  assert.match(rebuilt.err, /specs is a symbolic link; refusing to write outside the bucket/);
+  assert.equal(readFileSync(join(away, 'keep.md'), 'utf8'), '# keep\n\nbody\n');
+});
