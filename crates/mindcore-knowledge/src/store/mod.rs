@@ -420,15 +420,6 @@ impl GitDocumentStore {
         Ok(store)
     }
 
-    /// Open without recovery: a read-only handle for an export while a writer serves.
-    ///
-    /// This is [`GitDocumentStore::open`] minus the recovery pass, so it writes no ref and
-    /// needs no store lock. A caller that may write, or that must observe a settled store,
-    /// wants `open`; a decided batch stays decided here.
-    pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self, KnowledgeError> {
-        Self::open_raw(path)
-    }
-
     /// Create the bare repository at `path`, or adopt the one already there, and run recovery.
     ///
     /// Adoption does not imply cleanliness: a store a previous process interrupted carries the
@@ -489,7 +480,8 @@ impl GitDocumentStore {
     /// The operation ids that own a `batch/<op>` ref and no `settled/<op>` record.
     ///
     /// This is the decided-but-unsettled set: `settle_pending` answers what one pass
-    /// finished, and this answers what is still waiting, in ascending operation order.
+    /// finished, and this answers what is still waiting, in the listing's encoded ref-name order
+    /// (ascending, but by the encoded operation segment rather than by operation id).
     ///
     /// The decision refs are listed first and each matching settled ref is then point-read, as
     /// settlement itself reads them. Settlement writes its durable record before it deletes the
@@ -1169,7 +1161,7 @@ mod tests {
             .await
             .expect("batch");
 
-        let read_only = GitDocumentStore::open_read_only(dir.path()).expect("read-only");
+        let read_only = GitDocumentStore::open_raw(dir.path()).expect("read-only");
         assert_eq!(
             read_only.pending_batches().expect("pending"),
             vec!["op-read-only".to_owned()]
