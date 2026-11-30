@@ -19,7 +19,7 @@ import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { disambiguate } from './build-corpus.mjs';
+import { disambiguate, toPosix } from './build-corpus.mjs';
 
 const BUILDER = join(dirname(fileURLToPath(import.meta.url)), 'build-corpus.mjs');
 
@@ -92,6 +92,28 @@ const run = (args) => {
   const result = spawnSync(process.execPath, [BUILDER, ...args], { encoding: 'utf8' });
   return { code: result.status, out: result.stdout, err: result.stderr };
 };
+
+// PR-88 thread: `--check` splits on-disk paths it built with `join` while the manifest stores
+// POSIX paths, so the conversion has to happen before any split — on a host whose `sep` is `\`
+// the unnormalized form reads as one component and reports drift on a clean bucket.
+test('toPosix converts a joined path to the manifest form before it is split', () => {
+  const bucketDir = join(tmpdir(), 'bucket-100');
+  const joined = join(bucketDir, 'derived', 'd-0001.md').slice(bucketDir.length + 1);
+  const rel = toPosix(joined);
+
+  assert.equal(rel, 'derived/d-0001.md');
+  assert.equal(rel.split('/')[0], 'derived');
+  assert.equal(rel.slice(rel.indexOf('/') + 1, -3), 'd-0001');
+
+  // The separator-dependent failure this thread reported, replayed: a backslash-joined path read
+  // without conversion is one component, so the clean bucket would count every document as real
+  // and name a ref that is not in the manifest.
+  const naive = 'derived\\d-0001.md';
+  assert.equal(naive.split('/')[0], 'derived\\d-0001.md');
+  assert.equal(naive.indexOf('/'), -1);
+  // Idempotent: an already-POSIX path passes through unchanged.
+  assert.equal(toPosix(rel), rel);
+});
 
 const readTree = (root) => {
   const files = new Map();
