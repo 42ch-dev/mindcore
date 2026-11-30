@@ -4612,6 +4612,170 @@ mod tenant_boundary {
             "acme's write",
         );
     }
+
+    /// The peer path reaches the write split: the face `ports_for_session` composes puts a labelled
+    /// document through the gate — its answer carries the receipt, the id is claimed, and no row
+    /// lands — while an unlabelled write on the same face keeps the SQLite path.
+    ///
+    /// The document's tenant is activated first, since startup activation is task 6's and a test
+    /// must drive the production transaction itself.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_peer_path_reaches_the_write_split() {
+        use mindcore_sqlite::{
+            bind_caller,
+            entry::{activate, is_activated},
+        };
+        use spoke_schemas::KnowledgeEntry;
+
+        const DOCUMENT: &str = "---\ncanonical_path: docs/spec.policy\nsummary: Retention policy\n\
+            ---\n\n# Retention\n\n## rule {#rule kind=policy}\n\nKeep thirty days.\n";
+
+        let root = root_with(&["acme"]).await;
+        let acme_store = seed_tenant(root.path(), "acme", "p_wren", None, None).await;
+        sqlx::query(
+            "INSERT INTO memory_grants \
+             (grant_id, space_id, subject_id, principal_id, capabilities_json, context_ids_json, \
+              shared_access, expires_at, revoked_at, revision, created_at) \
+             VALUES ('grt_split_writer', ?, NULL, ?, ?, '[]', 0, NULL, NULL, 1, ?)",
+        )
+        .bind(SPACE)
+        .bind("p_writer")
+        .bind(json!(["knowledge_write", "knowledge_read"]).to_string())
+        .bind(NOW)
+        .execute(&acme_store.pool())
+        .await
+        .expect("seed the writer's grant");
+        let database = root
+            .path()
+            .join("tenants")
+            .join("acme")
+            .join("authority.sqlite3");
+        expect_ok(activate(&acme_store.pool()).await, "activate acme");
+        acme_store.close().await;
+        let tenant = MindStore::open(&database)
+            .await
+            .expect("reopen the tenant's authority");
+
+        let dialer = dialer_peer_id();
+        let (surface, _host) = surface_over(
+            root.path(),
+            &database,
+            &[(&dialer, "p_writer", "acme")],
+            knowledge_only,
+        )
+        .await;
+        let session = "1733020800000000000-7";
+        let face = surface
+            .ports_for_session(session)
+            .await
+            .as_scoped_knowledge()
+            .expect("the scoped knowledge face is composed");
+
+        let document = |entry_id: &str, request_id: &str, base: Option<u64>| {
+            let mut entry: KnowledgeEntry = serde_json::from_value(json!({
+                "schema_version": 1,
+                "entry_id": entry_id,
+                "entry_type": "spec",
+                "canonical_name": format!("{entry_id} name"),
+                "status": "confirmed",
+                "body": {},
+                "extensions": {
+                    "mindcore": {
+                        "request_id": request_id,
+                        "document": DOCUMENT,
+                    },
+                },
+            }))
+            .expect("the document JSON matches the schema");
+            entry.revision = base;
+            entry
+        };
+        let mut scope = request_scope(SPACE, None);
+        bind_caller(&mut scope, "p_writer", "acme", session);
+
+        let written = expect_ok(
+            face.store
+                .put_scoped_knowledge_entry(&scope, document("spec.policy", "req-peer", None), None)
+                .await,
+            "the peer's document write",
+        );
+        let answered = serde_json::to_value(&written).expect("the answer serializes");
+        assert_eq!(
+            answered
+                .pointer("/extensions/mindcore/write_receipt/state")
+                .and_then(Value::as_str),
+            Some("committed"),
+            "the put's answer is the gate's receipt: {answered}"
+        );
+        let claimed = expect_ok(
+            mindcore_sqlite::entry::read_claim(
+                &tenant.pool(),
+                &mindcore_sqlite::minds::knowledge_collection_of(&mindcore_base::ids::MindId::new(
+                    SPACE,
+                )),
+                "spec.policy",
+            )
+            .await,
+            "the claim",
+        )
+        .expect("the create reserved then published the id");
+        assert_eq!(claimed.state, mindcore_sqlite::entry::ClaimState::Published);
+        let rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM knowledge_entries WHERE entry_id = 'spec.policy'",
+        )
+        .fetch_one(&tenant.pool())
+        .await
+        .expect("count the tenant's rows");
+        assert_eq!(rows, 0, "a document is not a row");
+
+        // The unlabelled write on the same face keeps the SQLite path: one write, one row, and the
+        // reserved-namespace refusal is the legacy guard's own answer.
+        let plain: KnowledgeEntry = serde_json::from_value(json!({
+            "schema_version": 1,
+            "entry_id": "ke_peer_plain",
+            "entry_type": "note",
+            "canonical_name": "ke_peer_plain name",
+            "status": "confirmed",
+            "body": { "summary": "a plain note" },
+            "extensions": {},
+        }))
+        .expect("the plain entry JSON matches the schema");
+        let legacy = expect_ok(
+            face.store
+                .put_scoped_knowledge_entry(&scope, plain, None)
+                .await,
+            "the peer's dynamic write",
+        );
+        assert_eq!(legacy.entry_id, "ke_peer_plain");
+        let reserved: KnowledgeEntry = serde_json::from_value(json!({
+            "schema_version": 1,
+            "entry_id": "spec.reserved",
+            "entry_type": "note",
+            "canonical_name": "spec.reserved name",
+            "status": "confirmed",
+            "body": {},
+            "extensions": {},
+        }))
+        .expect("the reserved entry JSON matches the schema");
+        let refused = expect_reject(
+            face.store
+                .put_scoped_knowledge_entry(&scope, reserved, None)
+                .await,
+            "an unlabelled create under the reserved prefix",
+        );
+        assert_eq!(
+            refused
+                .details
+                .as_ref()
+                .and_then(|details| details.get("reason"))
+                .and_then(Value::as_str),
+            Some("DOCUMENT_NAMESPACE_RESERVED")
+        );
+        assert!(
+            matches!(is_activated(&tenant.pool()).await, SpokeResult::Ok(true)),
+            "the tenant is the one the guard judged"
+        );
+    }
 }
 
 /// The composed knowledge face serves the admitted Mind's own collection: a put creates an entry
