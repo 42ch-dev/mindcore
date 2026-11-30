@@ -736,11 +736,16 @@ impl RoutedKnowledgeStore {
             SpokeResult::Ok(collection) => collection,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
+        match visible(&entry, scope) {
+            SpokeResult::Ok(true) => {}
+            SpokeResult::Ok(false) => return not_authorized(),
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        }
         // The reserved prefix is the claim inventory's, so an activated tenant admits no new
         // dynamic row under it: a create there would put an id outside the inventory, and a later
         // document could shadow it. A row that already owns its id keeps being written: its own
         // `legacy_occupied` claim is what says so (`tenant-authority.md` §3.3).
-        if expected_base_revision.is_none() && entry.entry_id.starts_with(DOCUMENT_PREFIX) {
+        if entry.entry_id.starts_with(DOCUMENT_PREFIX) {
             let activated = match activation_marker(&mut transaction).await {
                 SpokeResult::Ok(activated) => activated,
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -756,11 +761,6 @@ impl RoutedKnowledgeStore {
                     SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
                 }
             }
-        }
-        match visible(&entry, scope) {
-            SpokeResult::Ok(true) => {}
-            SpokeResult::Ok(false) => return not_authorized(),
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         }
         let existing = read_stored_row(&mut transaction, &collection, &entry.entry_id, false).await;
         let existing = match existing {
