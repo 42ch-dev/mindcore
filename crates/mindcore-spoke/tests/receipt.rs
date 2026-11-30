@@ -812,10 +812,12 @@ async fn a_superseded_publication_is_recovered_from_the_witness() {
     );
 }
 
-/// D35: no recorded witness means no secondary search. Even with a head that names another
-/// request, this request has no proof that it published, so the answer is `unknown`.
+/// D43: with no recorded witness the decider falls back to the attribution walk, which is positive
+/// evidence only. This request's v1 sits below a head another request superseded, so the walk finds
+/// the publication without the witness and the answer is `committed` — not the resend
+/// authorization `unknown`, which a witness-only path would have given for a write that landed.
 #[tokio::test]
-async fn a_request_without_a_witness_has_no_secondary_search() {
+async fn a_request_without_a_witness_is_proved_by_the_attribution_walk() {
     let tenant = tenant().await;
     admit(&tenant.db.pool, PRINCIPAL, REQUEST, &["spec.policy"]).await;
     let first = tenant.store.begin_attempt().await.expect("attempt");
@@ -843,17 +845,16 @@ async fn a_request_without_a_witness_has_no_secondary_search() {
     tenant.store.publish(&later, &v2).await.expect("publish v2");
     tenant.store.discard(&first).await.expect("the revocation");
 
-    // The witness is read after the marker, so a candidate recorded before the revocation is
-    // visible here; this request recorded none, so no publication of its own can be hidden.
+    // No witness row was ever recorded for this request, so the answer rests on the walk alone.
     assert_eq!(
         decide(&tenant, PRINCIPAL, REQUEST).await,
-        Receipt::Unknown,
-        "an empty witness is evidence; a bounded search is not"
+        Receipt::Committed(vec![published("spec.policy", 1, v1.commit.0.clone())]),
+        "the attribution walk proves the publication the witness does not record"
     );
     assert_eq!(
         tenant.store.ancestry_queries(),
         0,
-        "a stale witness list is never completed by walking history"
+        "the fallback walks attribution, not reachability"
     );
 }
 

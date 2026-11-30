@@ -851,6 +851,27 @@ fn provider_failed(error: gix::Error) -> KnowledgeError {
     KnowledgeError::ProviderFailed(error.to_string())
 }
 
+/// The attribution a commit message carries and the commit's committer time, from one object read.
+///
+/// The receipt decider's fallback walk needs both per commit: the time bounds how far back the walk
+/// may go, the attribution is the proof it is looking for.
+pub fn attribution_and_time(
+    repo: &gix::Repository,
+    commit: ObjectId,
+) -> Result<(Option<Attribution>, i64), KnowledgeError> {
+    reads::trailers();
+    let object = commit_object(repo, commit)?;
+    let seconds = object
+        .committer()
+        .map_err(|error| KnowledgeError::ProviderFailed(error.to_string()))?
+        .time()
+        .map_err(|error| KnowledgeError::ProviderFailed(error.to_string()))?
+        .seconds;
+    let message = object.message_raw().map_err(provider_failed)?;
+    let attribution = attribution_of(commit, message)?;
+    Ok((attribution, seconds))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

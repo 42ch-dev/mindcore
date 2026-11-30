@@ -173,6 +173,48 @@ pub fn range_at(
 
 /// Count of ancestry queries, so a test can prove an in-flight poll runs none without measuring
 /// wall time. Scoped per repository path; diagnostic only (`#[doc(hidden)]` on the store accessor).
+/// The newest commit below `document`'s head carrying this request's and principal's attribution.
+///
+/// The head itself is the caller's first read, so the walk starts at its first parent. It stops at
+/// `depth` commits or at the first commit older than `since_seconds`, whichever comes first.
+///
+/// **Positive evidence only.** This is the receipt's fallback for a write that published before the
+/// witness existed or could be recorded: a match proves publication, so the answer is `committed`.
+/// A miss proves nothing — a depth cap or a skewed clock could have stopped the walk early — and the
+/// caller must not turn it into `unknown`; that is why the witness, not this walk, is what the
+/// decider reads first and what `unknown` rests on.
+pub fn attributed_ancestor(
+    repo: &Repo,
+    document: &DocumentRef,
+    request_id: &str,
+    principal_id: &str,
+    since_seconds: i64,
+    depth: usize,
+) -> Result<Option<(u64, String)>, KnowledgeError> {
+    let Some(head) = repo.read_ref(&refs::document_head(document)?)? else {
+        return Ok(None);
+    };
+    let local = repo.local();
+    let mut cursor = objects::first_parent(&local, head)?;
+    for _ in 0..depth {
+        let Some(commit) = cursor else {
+            break;
+        };
+        let (trailers, parent) = objects::version_and_parent(&local, commit)?;
+        let (attribution, seconds) = objects::attribution_and_time(&local, commit)?;
+        if seconds < since_seconds {
+            break;
+        }
+        if let Some(attribution) = attribution {
+            if attribution.request_id == request_id && attribution.principal == principal_id {
+                return Ok(Some((trailers.version, commit.to_string())));
+            }
+        }
+        cursor = parent;
+    }
+    Ok(None)
+}
+
 /// Whether `candidate` is `head` or one of its first-parent ancestors.
 ///
 /// Document commits form one first-parent chain, so this is a walk of the graph with **no depth

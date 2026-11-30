@@ -575,6 +575,30 @@ impl GitDocumentStore {
         history::reaches(self.repo(), candidate, head)
     }
 
+    /// The newest commit below `document`'s head carrying this request's and principal's
+    /// attribution, at or after `since_seconds`, within `depth` commits of the head.
+    ///
+    /// Positive evidence only: a match proves the publication, a miss proves nothing. The receipt
+    /// decider uses it as the fallback when no witness was recorded, and never as a reason to answer
+    /// `unknown`.
+    pub fn attributed_ancestor(
+        &self,
+        document: &DocumentRef,
+        request_id: &str,
+        principal_id: &str,
+        since_seconds: i64,
+        depth: usize,
+    ) -> Result<Option<(u64, String)>, KnowledgeError> {
+        history::attributed_ancestor(
+            self.repo(),
+            document,
+            request_id,
+            principal_id,
+            since_seconds,
+            depth,
+        )
+    }
+
     /// The version a witness commit's trailers name.
     pub fn witness_version(&self, commit: &str) -> Result<u64, KnowledgeError> {
         history::version_of(self.repo(), hex_commit(commit)?)

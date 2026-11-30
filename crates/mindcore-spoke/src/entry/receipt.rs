@@ -39,6 +39,7 @@ use mindcore_sqlite::entry::{
     Settlement, WriteIntent,
 };
 use serde::{Deserialize, Serialize};
+
 use spoke_operations::{spoke_reject, SpokeReject, SpokeRejectCode, SpokeResult};
 use sqlx::SqlitePool;
 
@@ -333,6 +334,20 @@ async fn head_evidence(
                 break;
             }
         }
+        // No witness answered. The fallback is positive evidence only: a matching commit below the
+        // head proves this request published, and a miss leaves the answer to the rows after this
+        // one. Without it a write whose I2 never ran would answer `unknown` — the one answer that
+        // authorizes a resend — for a publication that landed.
+        let publication = match publication {
+            Some(found) => Some(found),
+            None => ok!(document(store.attributed_ancestor(
+                &document_ref,
+                &intent.request_id,
+                &intent.principal_id,
+                ok!(created_at_seconds(intent)),
+                HISTORY_DEPTH,
+            ))),
+        };
         let Some((version, commit)) = publication else {
             return SpokeResult::Ok(None);
         };
@@ -346,6 +361,20 @@ async fn head_evidence(
         });
     }
     SpokeResult::Ok(Some(outcomes))
+}
+
+/// How far back the fallback walk reads when no witness was recorded (§2.2). A cap this walk
+/// stops at is why a miss proves nothing.
+const HISTORY_DEPTH: usize = 64;
+
+/// The intent's creation time, as the bound the fallback walk uses.
+fn created_at_seconds(intent: &WriteIntent) -> SpokeResult<i64> {
+    match chrono::DateTime::parse_from_rfc3339(&intent.created_at) {
+        Ok(at) => SpokeResult::Ok(at.timestamp()),
+        Err(_) => SpokeResult::Reject(internal_reject(
+            "the write intent's created_at is not a timestamp",
+        )),
+    }
 }
 
 /// The principal-qualified operation id every store lookup is addressed by (§2.5).
