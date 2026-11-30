@@ -1675,19 +1675,20 @@ async fn a_retry_re_reserves_a_released_claim_or_rolls_the_advance_back() {
 }
 
 #[tokio::test]
-async fn one_document_declared_at_two_versions_encodes_canonically() {
+async fn the_version_orders_two_documents_in_one_collection_canonically() {
     let temp = TempDir::new().expect("temporary root");
     let db = tenant(&temp, "dependency-order").await;
     let targets = [IntentTarget {
         collection: "c1".to_string(),
         entry_id: "spec.a".to_string(),
     }];
-    // §4.1 refuses a repeated triple, not a repeated document: these are two distinct triples,
-    // so the declaration is admissible and the encoder must order them deterministically.
+    // §4.1 refuses a document declared twice (D42), so the admissible set has one version per
+    // document and `version` never decides between two members. It stays the last sort key, and
+    // this pins that the encoder's order is by `(collection, entry_id)` with that key after it.
     let dependencies = [
         Dependency {
             collection: "c1".to_string(),
-            entry_id: "spec.y".to_string(),
+            entry_id: "spec.z".to_string(),
             version: 3,
         },
         Dependency {
@@ -1712,7 +1713,7 @@ async fn one_document_declared_at_two_versions_encodes_canonically() {
         },
     )
     .await
-    .expect_ok("two versions of one document are two triples");
+    .expect_ok("one version per document is the admissible set");
     let stored = read_intent(&db.pool, "p1", "r1")
         .await
         .expect_ok("read the intent")
@@ -1720,7 +1721,7 @@ async fn one_document_declared_at_two_versions_encodes_canonically() {
     assert_eq!(
         stored.dependencies,
         vec![dependencies[1].clone(), dependencies[0].clone()],
-        "the version orders two triples of one document"
+        "the entry id orders the set; the version is the last key"
     );
 }
 
