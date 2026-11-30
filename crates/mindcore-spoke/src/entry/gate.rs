@@ -43,8 +43,10 @@ use sqlx::SqlitePool;
 
 use mindcore_knowledge::compiler;
 use mindcore_knowledge::lineage::{IdHistory, NamedDocument, ParentCompilation, WriteCandidate};
-use mindcore_knowledge::store::GitDocumentStore;
-use mindcore_knowledge::store::{operation_id, Attribution, Dependency as TrailerDependency};
+use mindcore_knowledge::store::{
+    operation_id, Attribution, Dependency as TrailerDependency, OperationId,
+};
+use mindcore_knowledge::store::{GitDocumentStore, SettledRecord};
 use mindcore_knowledge::validator;
 use mindcore_spi::knowledge::{
     AttemptCredential, Compilation, DocumentRef, DocumentStore, DocumentVersion, KnowledgeError,
@@ -107,6 +109,12 @@ pub struct GateRequest<'a> {
     pub lease_expires_at: &'a str,
 }
 
+/// One target's step-2 answer: the head and what the write does to it.
+struct Fenced {
+    /// The head commit the attempt stages against: the publication witness's `base`.
+    head: Option<String>,
+}
+
 /// One target resolved through the fence and the validator.
 struct Resolved {
     document: DocumentRef,
@@ -132,6 +140,20 @@ pub async fn write(
 
     let named: Vec<IntentTarget> = request.targets.iter().map(intent_target).collect();
     let declared = ok!(deps::declare(request.dependencies, &named));
+
+    // Step 1, the replay half **before** the claim half: a request id already holding an intent
+    // with different bytes is a reused id whatever its targets' claims now say, so the digest is
+    // judged here and never masked by a claim conflict below. The transactional collision check
+    // stays in I1, which is what decides a request racing a *new* id.
+    if let Some(existing) = ok!(read_intent(pool, request.principal_id, request.request_id).await) {
+        if existing.request_digest != request.request_digest {
+            return SpokeResult::Reject(refusal(
+                SpokeRejectCode::IdempotencyConflict,
+                "this request id already holds an intent for a different payload",
+                Some(details(intent::REQUEST_DIGEST_MISMATCH)),
+            ));
+        }
+    }
 
     // Step 1, the claim half: what each target's claim says, and the two states that refuse
     // before I1 can.
@@ -222,18 +244,31 @@ pub async fn write(
         }
     }
 
-    // Steps 2 and 3, per target: fence, then compile and validate against the base. A refusal
-    // here leaves through I3, because I1 already reserved every target and no attempt exists yet
-    // (§2.3 steps 2 and 3).
-    let mut resolved = Vec::with_capacity(request.targets.len());
-    for (index, target) in request.targets.iter().enumerate() {
-        match resolve(store, index, target).await {
-            SpokeResult::Ok(resolution) => resolved.push(resolution),
+    // Steps 2 and 3. §2.1 allocates one fence for **every** target before validation runs, so the
+    // two are separate passes: a malformed candidate on target A can never report itself in place
+    // of target B's version conflict, and the refusal class does not depend on the input order.
+    // A refusal in either pass leaves through I3, because I1 already reserved every target and no
+    // attempt exists yet (§2.3 steps 2 and 3).
+    let mut fenced = Vec::with_capacity(request.targets.len());
+    for target in &request.targets {
+        match fence(store, target).await {
+            SpokeResult::Ok(fence) => fenced.push(fence),
             SpokeResult::Reject(reject) => {
                 ok!(unwind(pool, store, &observed).await);
                 return SpokeResult::Reject(reject);
             }
         }
+    }
+    let mut resolved = Vec::with_capacity(request.targets.len());
+    for (index, target) in request.targets.iter().enumerate() {
+        let resolution = match validate(store, index, target, &fenced[index]).await {
+            SpokeResult::Ok(resolution) => resolution,
+            SpokeResult::Reject(reject) => {
+                ok!(unwind(pool, store, &observed).await);
+                return SpokeResult::Reject(reject);
+            }
+        };
+        resolved.push(resolution);
     }
 
     // Step 4a: the attempt. Every refusal from here releases through R1/R2/R3.
@@ -245,16 +280,35 @@ pub async fn write(
         }
     };
 
+    #[cfg(test)]
+    receipt::gate::park_armed(&format!(
+        "gate-install:{}/{}",
+        request.principal_id, request.request_id
+    ));
+
     // I1′ installs the attempt on the row. A fresh write takes the same guarded update a retry
     // does — `staging → staging` under the sequence this call read, which only this call holds.
-    let Some(sequence) = (ok!(intent::retry(
+    //
+    // A row that moved or a refused install leaves this attempt live and unreferenced: the
+    // sweeper selects intent rows and can only release the attempt a row names, so an attempt the
+    // row does not name is revoked here — never handed to a pass that cannot see it.
+    let installed = match intent::retry(
         pool,
         &observed,
         &attempt.0,
         request.lease_expires_at,
-        &admitted
+        &admitted,
     )
-    .await)) else {
+    .await
+    {
+        SpokeResult::Ok(sequence) => sequence,
+        SpokeResult::Reject(reject) => {
+            let _ = store.discard(&attempt).await;
+            return SpokeResult::Reject(reject);
+        }
+    };
+    let Some(sequence) = installed else {
+        let _ = store.discard(&attempt).await;
         // The row moved under this call: a concurrent retry, a release or a settlement owns it,
         // so its receipt is the answer.
         return settle_receipt(pool, store, request).await;
@@ -285,7 +339,7 @@ pub async fn write(
             Ok(candidate) => candidate,
             Err(error) => {
                 ok!(unwind(pool, store, &observed).await);
-                return SpokeResult::Reject(store_refusal(error, "the stage"));
+                return SpokeResult::Reject(stage_refusal(error));
             }
         };
         witness.push(StagedCommit {
@@ -345,14 +399,23 @@ pub async fn write(
         {
             Ok(batch) => {
                 // Step 6b. A busy target leaves the batch decided, so the decision ref read is
-                // what separates `settled` from `in_flight`.
-                let _ = store.settle_pending();
+                // what separates `settled` from `in_flight`. A decision that is now settled is
+                // read back as the **authoritative** outcome: settlement can publish a target this
+                // call's pass reported busy, and carrying the stale candidate outcome into I2
+                // would record `incomplete` for a document that has a head — and delete its claim.
+                settle_own_batch(store, &operation);
                 match store.has_batch(&operation) {
                     Ok(false) => {}
                     Ok(true) => return SpokeResult::Ok(Receipt::InFlight),
                     Err(error) => return SpokeResult::Reject(store_refusal(error, "the decision")),
                 }
-                batch.outcomes.iter().map(published_outcome).collect()
+                match store.settled_outcome(&operation) {
+                    Ok(Some(record)) => ok!(settled_outcomes(&resolved, &record)),
+                    Ok(None) => batch.outcomes.iter().map(published_outcome).collect(),
+                    Err(error) => {
+                        return SpokeResult::Reject(store_refusal(error, "the settled record"))
+                    }
+                }
             }
             // A decision already exists for this operation id: the request is a replay of a
             // decided write, and an unsettled batch is completed before the receipt answers.
@@ -378,16 +441,16 @@ pub async fn write(
     SpokeResult::Ok(outcome_receipt(state, outcomes))
 }
 
-/// Steps 2 and 3 for one target: the fence, then the two compilations and the validator.
-async fn resolve(store: &GitDocumentStore, index: usize, target: &Target) -> SpokeResult<Resolved> {
+/// Step 2 for one target: the head, and the create/update/delete rules.
+///
+/// One read supplies the version, the deleted flag and the commit the attempt stages against, so
+/// the fence can never pair a version from one head with a parent from another.
+async fn fence(store: &GitDocumentStore, target: &Target) -> SpokeResult<Fenced> {
     let document = DocumentRef {
         collection: target.collection.clone(),
         entry_id: target.entry_id.clone(),
     };
     let label = format!("{}/{}", document.collection, document.entry_id);
-
-    // Step 2. One read supplies the version, the deleted flag and the commit the attempt stages
-    // against, so the fence cannot pair a version from one head with a parent from another.
     let head = match store.head_attribution(&document) {
         Ok(head) => head,
         Err(error) => return SpokeResult::Reject(store_refusal(error, "the head")),
@@ -425,8 +488,22 @@ async fn resolve(store: &GitDocumentStore, index: usize, target: &Target) -> Spo
         }
         (Some(_), Some(_)) => {}
     }
+    SpokeResult::Ok(Fenced {
+        head: head.map(|head| head.commit),
+    })
+}
 
-    // Step 3. The parent's compilation, then the candidate's.
+/// Step 3 for one target: the two compilations, then the validator over the pair.
+async fn validate(
+    store: &GitDocumentStore,
+    index: usize,
+    target: &Target,
+    fenced: &Fenced,
+) -> SpokeResult<Resolved> {
+    let document = DocumentRef {
+        collection: target.collection.clone(),
+        entry_id: target.entry_id.clone(),
+    };
     let parent = match target.base {
         None => None,
         Some(base) => {
@@ -497,7 +574,7 @@ async fn resolve(store: &GitDocumentStore, index: usize, target: &Target) -> Spo
             .map_or_else(String::new, |metadata| metadata.canonical_path.clone()),
         document,
         base: target.base,
-        head: head.map(|head| head.commit),
+        head: fenced.head.clone(),
         index,
     })
 }
@@ -648,8 +725,85 @@ async fn settle_receipt(
     store: &GitDocumentStore,
     request: &GateRequest<'_>,
 ) -> SpokeResult<Receipt> {
-    let _ = store.settle_pending();
+    if let SpokeResult::Ok(operation) = operation_id_of(request) {
+        settle_own_batch(store, &operation);
+    }
     receipt::receipt(pool, store, request.principal_id, request.request_id).await
+}
+
+/// Settle this operation's decided batch, and no other's (§2.4).
+///
+/// §2.4 permits a replay to roll forward **its own** decided batch. `settle_pending` scans every
+/// decision in the tenant, so a replay of one request would advance an unrelated batch's heads;
+/// the decision ref is read first, and the tenant-wide pass runs only when this operation owns one.
+fn settle_own_batch(store: &GitDocumentStore, operation: &OperationId) {
+    if matches!(store.has_batch(operation), Ok(true)) {
+        let _ = store.settle_pending();
+    }
+}
+
+/// The settled record's outcomes, in the intent's target order (§2.3).
+///
+/// The record is the decision; the candidate outcomes are only what one pass observed. A target
+/// the record publishes is reported published at the record's version and commit, and a target it
+/// leaves unpublished is reported at its own reason — so I2 never records a document as missing
+/// while the store holds its head.
+fn settled_outcomes(resolved: &[Resolved], record: &SettledRecord) -> SpokeResult<Vec<Outcome>> {
+    let mut outcomes = Vec::with_capacity(resolved.len());
+    for target in resolved {
+        let found = record.outcomes.iter().find(|outcome| {
+            outcome.collection == target.document.collection
+                && outcome.entry_id == target.document.entry_id
+                && outcome.published
+        });
+        let outcome = match found {
+            Some(published) => Outcome {
+                collection: published.collection.clone(),
+                entry_id: published.entry_id.clone(),
+                published: true,
+                version: Some(published.version),
+                commit: published.commit.clone(),
+                reason: None,
+            },
+            None => {
+                let Some(unpublished) = record.outcomes.iter().find(|outcome| {
+                    outcome.collection == target.document.collection
+                        && outcome.entry_id == target.document.entry_id
+                }) else {
+                    return internal("the settled record names no outcome for a declared target");
+                };
+                Outcome {
+                    collection: unpublished.collection.clone(),
+                    entry_id: unpublished.entry_id.clone(),
+                    published: false,
+                    version: None,
+                    commit: None,
+                    reason: unpublished
+                        .reason
+                        .clone()
+                        .or_else(|| Some("not_found".to_string())),
+                }
+            }
+        };
+        outcomes.push(outcome);
+    }
+    SpokeResult::Ok(outcomes)
+}
+
+/// A stage's refusal: a missing attempt marker is §2.3's "revoked or missing attempt".
+///
+/// The store answers `NotFound("attempt")` for a marker it never issued, which at this boundary is
+/// the same fact as a revoked one — the attempt cannot publish — so it carries the same wire
+/// spelling. Every other `NotFound` keeps its own mapping.
+fn stage_refusal(error: KnowledgeError) -> SpokeReject {
+    match error {
+        KnowledgeError::NotFound(what) if what == "attempt" => refusal(
+            SpokeRejectCode::RevisionConflict,
+            "the stage: the attempt marker does not exist",
+            Some(details(ATTEMPT_REVOKED)),
+        ),
+        other => store_refusal(other, "the stage"),
+    }
 }
 
 fn outcome_receipt(state: ReceiptState, outcomes: Vec<Outcome>) -> Receipt {
@@ -1894,6 +2048,423 @@ mod tests {
             fault.details, None,
             "a fault carries no caller-facing detail"
         );
+    }
+
+    // F4: every target is fenced before any candidate is validated, so a format error on one
+    // target can never answer in place of another target's version conflict — and the refusal
+    // class does not depend on the input order.
+    #[tokio::test]
+    async fn every_target_is_fenced_before_any_is_validated() {
+        let fixture = fixture().await;
+        let seed = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-seed",
+            request_digest: &digest(31),
+            tool: "knowledge-port",
+            targets: vec![target(
+                "spec.b",
+                None,
+                &document("docs/spec.b", "part", "B."),
+            )],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        expect_ok(gate(&fixture, &seed).await, "the seeded document");
+
+        // Target A is malformed (step 3) and target B declares a version that is not its head
+        // (step 2). Step 2 runs for both targets first, so B's version conflict answers.
+        let malformed = b"no metadata block here\n".to_vec();
+        let request = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-precedence",
+            request_digest: &digest(32),
+            tool: "knowledge-port",
+            targets: vec![
+                target("spec.a", None, &malformed),
+                target(
+                    "spec.b",
+                    Some(9),
+                    &document("docs/spec.b", "part", "B, revised."),
+                ),
+            ],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        let reject = expect_reject(gate(&fixture, &request).await, "the two-target write");
+        assert_eq!(
+            reject.code,
+            SpokeRejectCode::RevisionConflict,
+            "target B's fence answers before target A's format rule: {reject:?}"
+        );
+        assert_eq!(
+            reject
+                .details
+                .as_ref()
+                .and_then(|details| details.get("declared_version")),
+            Some(&Value::from(9_u64)),
+            "the refusal names B's declared version"
+        );
+        assert!(head(&fixture, "spec.a").await.is_none());
+        assert_eq!(head(&fixture, "spec.b").await.expect("b").version, 1);
+        assert_eq!(
+            row(&fixture, "req-precedence").await.state,
+            IntentState::Released
+        );
+    }
+
+    // F2: an attempt that I1′ does not install is revoked, so no orphaned marker outlives the
+    // refusal. A row whose persisted targets differ from the request's is the deterministic
+    // refusal I1′ gives (`DOCUMENT_REF_MISMATCH`), and it leaves the attempt unreferenced exactly
+    // as a lost install race does.
+    #[tokio::test]
+    async fn an_attempt_that_i1_refuses_is_revoked() {
+        let fixture = fixture().await;
+        let request_digest = digest(33);
+        // Seed this request's row against another target, with this request's own digest: the
+        // key is taken and the bytes match, so step 1b is a replay and I1′ is what refuses.
+        let seeded = [AdmittedTarget {
+            collection: COLLECTION,
+            entry_id: "spec.b",
+            operation: TargetOperation::Create,
+        }];
+        expect_ok(
+            mindcore_sqlite::entry::insert_intent(
+                &fixture.db.pool,
+                &NewIntent {
+                    principal_id: PRINCIPAL,
+                    request_id: "req-mismatch",
+                    session_id: SESSION,
+                    request_digest: &request_digest,
+                    tool: "knowledge-port",
+                    compiler: compiler::VERSION,
+                    targets: &seeded,
+                    dependencies: &[],
+                    lease_expires_at: LEASE,
+                },
+            )
+            .await,
+            "the seeded row",
+        );
+        assert!(attempt_refs(&fixture).is_empty(), "no attempt exists yet");
+
+        let request = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-mismatch",
+            request_digest: &request_digest,
+            tool: "knowledge-port",
+            targets: vec![target("spec.a", None, &document(PATH_A, "part", "A."))],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        let reject = expect_reject(gate(&fixture, &request).await, "the refused install");
+        assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
+        assert_eq!(
+            refusal_reason(&reject),
+            Some(mindcore_sqlite::entry::DOCUMENT_REF_MISMATCH)
+        );
+
+        // The attempt the gate created is neither installed on the row nor left live: it is
+        // revoked, which is the only state a later stage can read as "cannot publish".
+        let markers = attempt_refs(&fixture);
+        assert_eq!(markers.len(), 1, "exactly the gate's own attempt exists");
+        let marker = markers[0]
+            .file_name()
+            .and_then(|name| name.to_str())
+            .expect("the attempt name");
+        assert_eq!(
+            fixture.store.attempt_state(marker).expect("the marker"),
+            Some(mindcore_knowledge::store::AttemptState::Revoked),
+            "the unreferenced attempt was revoked"
+        );
+        assert_eq!(
+            row(&fixture, "req-mismatch").await.attempt,
+            None,
+            "no row names the attempt"
+        );
+        assert!(head(&fixture, "spec.a").await.is_none());
+    }
+
+    // F1: when the batch's own settlement publishes a target the pass reported busy, the settled
+    // record is what I2 writes — never the stale candidate outcome.
+    //
+    // This is the recovery window §2.2's 6 → 6b boundary names: a busy target is released before
+    // step 6b reads the decision, so settlement (run from the gate's own 6b) publishes it.
+    #[tokio::test]
+    async fn a_settlement_that_wins_the_busy_target_is_what_i2_records() {
+        let fixture = fixture().await;
+        let guard = lock_head(&fixture, "spec.b");
+        let request = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-settle",
+            request_digest: &digest(41),
+            tool: "knowledge-port",
+            targets: vec![
+                target("spec.a", None, &document(PATH_A, "part", "A.")),
+                target("spec.b", None, &document("docs/spec.b", "part", "B.")),
+            ],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        // Release the lock between the decision and the settlement the gate runs, so the pass
+        // that decides sees `RefBusy` and the pass that settles publishes.
+        let holder = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            let _ = std::fs::remove_file(&guard);
+        });
+        let answer = expect_ok(gate(&fixture, &request).await, "the settling batch");
+        holder.join().expect("the holder");
+
+        // Whatever the call answered, both documents have a head and the receipt agrees with them.
+        assert_eq!(head(&fixture, "spec.a").await.expect("a").version, 1);
+        assert_eq!(head(&fixture, "spec.b").await.expect("b").version, 1);
+        let observed = row(&fixture, "req-settle").await;
+        match answer {
+            // The settlement landed before step 6b read the decision: the record is the answer,
+            // and I2 must record both targets published.
+            Receipt::Committed(outcomes) => {
+                assert!(
+                    outcomes.iter().all(|outcome| outcome.published),
+                    "{outcomes:?}"
+                );
+                assert_eq!(observed.receipt, Some(ReceiptState::Committed));
+                let stored: Vec<Outcome> =
+                    serde_json::from_str(observed.outcomes.as_deref().expect("outcomes"))
+                        .expect("outcomes decode");
+                assert!(
+                    stored.iter().all(|outcome| outcome.published),
+                    "I2 never records a published document as unpublished: {stored:?}"
+                );
+            }
+            // The settlement had not landed when step 6b read: the batch stays in flight and its
+            // claims stay reserved — never a terminal `incomplete` for a document with a head.
+            Receipt::InFlight => {
+                assert_eq!(observed.state, IntentState::Staging);
+                assert_eq!(observed.receipt, None, "nothing terminal was written");
+            }
+            other => panic!("the batch answered {other:?}"),
+        }
+        // The claim of a document that has a head is never deleted.
+        let claim = expect_ok(
+            mindcore_sqlite::entry::read_claim(&fixture.db.pool, COLLECTION, "spec.b").await,
+            "the claim",
+        );
+        let state = claim.as_ref().map(|claim| claim.state);
+        assert!(
+            matches!(state, Some(ClaimState::Published | ClaimState::Reserved)),
+            "a published document keeps a claim: {claim:?}"
+        );
+    }
+
+    // F3: a reused request id is judged before any target's claim conflict.
+    #[tokio::test]
+    async fn a_reused_request_id_outranks_a_claim_conflict() {
+        let fixture = fixture().await;
+        let first = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-1",
+            request_digest: &digest(34),
+            tool: "knowledge-port",
+            targets: vec![target("spec.a", None, &document(PATH_A, "part", "A."))],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        expect_ok(gate(&fixture, &first).await, "the first write");
+
+        // A different request holds `spec.b`, and the reused id now names `spec.b` with different
+        // bytes. The claim conflict must not mask the reuse.
+        let mut conn = fixture.db.pool.acquire().await.expect("connection");
+        expect_ok(
+            reserve_claim_row(
+                &mut conn,
+                PRINCIPAL,
+                "another-request",
+                &ClaimTarget {
+                    collection: COLLECTION,
+                    entry_id: "spec.b",
+                },
+            )
+            .await,
+            "the reservation",
+        );
+        drop(conn);
+
+        let reused = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-1",
+            request_digest: &digest(35),
+            tool: "knowledge-port",
+            targets: vec![target(
+                "spec.b",
+                None,
+                &document("docs/spec.b", "part", "B."),
+            )],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        let reject = expect_reject(gate(&fixture, &reused).await, "the reused id");
+        assert_eq!(
+            reject.code,
+            SpokeRejectCode::IdempotencyConflict,
+            "the digest answers, not the claim: {reject:?}"
+        );
+        assert_eq!(
+            refusal_reason(&reject),
+            Some(intent::REQUEST_DIGEST_MISMATCH)
+        );
+    }
+
+    // F5: a missing attempt marker at a stage answers `ATTEMPT_REVOKED`, not `INTERNAL_ERROR`.
+    //
+    // The marker is removed between `begin_attempt` and the stage, which the gate's own install
+    // hook makes deterministic.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_missing_attempt_marker_refuses_as_revoked() {
+        let fixture = fixture().await;
+        receipt::gate::arm("gate-stage:req-missing");
+        let gate = tokio::spawn({
+            let pool = fixture.db.pool.clone();
+            let store = Arc::clone(&fixture.store);
+            let targets = vec![target("spec.a", None, &document(PATH_A, "part", "A."))];
+            let request_digest = digest(36);
+            async move {
+                let request = GateRequest {
+                    principal_id: PRINCIPAL,
+                    session_id: SESSION,
+                    request_id: "req-missing",
+                    request_digest: &request_digest,
+                    tool: "knowledge-port",
+                    targets,
+                    dependencies: None,
+                    lease_expires_at: LEASE,
+                };
+                super::write(&pool, &store, &request).await
+            }
+        });
+        receipt::gate::wait_until_parked("gate-stage:req-missing");
+
+        // Remove the marker itself, so the store answers `NotFound("attempt")` at the stage.
+        for marker in attempt_refs(&fixture) {
+            std::fs::remove_file(&marker).expect("remove the marker");
+        }
+        receipt::gate::release("gate-stage:req-missing");
+        let answer = gate.await.expect("the gate");
+
+        let reject = expect_reject(answer, "the missing attempt");
+        assert_eq!(
+            reject.code,
+            SpokeRejectCode::RevisionConflict,
+            "§2.3's revoked-or-missing row: {reject:?}"
+        );
+        assert_eq!(refusal_reason(&reject), Some(ATTEMPT_REVOKED));
+        assert!(head(&fixture, "spec.a").await.is_none());
+        assert_eq!(
+            row(&fixture, "req-missing").await.state,
+            IntentState::Released
+        );
+    }
+
+    // F6: a competing update between the fence and the publication is refused by the store's own
+    // compare-and-swap, and the loser's reservation is released.
+    //
+    // The competitor writes through the store directly: the gate holds the tenant's only SQLite
+    // connection for the length of its park, so a second *gate* call could not run beside it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_lost_publication_compare_and_swap_releases_the_reservation() {
+        let fixture = fixture().await;
+        let seed = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-seed",
+            request_digest: &digest(37),
+            tool: "knowledge-port",
+            targets: vec![target("spec.a", None, &document(PATH_A, "part", "A."))],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        expect_ok(gate(&fixture, &seed).await, "the seeded version");
+
+        // Park the writer right before its publication, then move the head under it.
+        receipt::gate::arm("gate-publish:peer.acme/req-loser");
+        let loser = tokio::spawn({
+            let pool = fixture.db.pool.clone();
+            let store = Arc::clone(&fixture.store);
+            let targets = vec![target(
+                "spec.a",
+                Some(1),
+                &document(PATH_A, "part", "A, from the loser."),
+            )];
+            let request_digest = digest(38);
+            async move {
+                let request = GateRequest {
+                    principal_id: PRINCIPAL,
+                    session_id: SESSION,
+                    request_id: "req-loser",
+                    request_digest: &request_digest,
+                    tool: "knowledge-port",
+                    targets,
+                    dependencies: None,
+                    lease_expires_at: LEASE,
+                };
+                super::write(&pool, &store, &request).await
+            }
+        });
+        receipt::gate::wait_until_parked("gate-publish:peer.acme/req-loser");
+
+        // The competing writer: its own attempt, its own version 2, published directly.
+        let rival = fixture
+            .store
+            .begin_attempt()
+            .await
+            .expect("the rival attempt");
+        let rival_document = DocumentRef {
+            collection: COLLECTION.to_string(),
+            entry_id: "spec.a".to_string(),
+        };
+        let rival_bytes = document(PATH_A, "part", "A, from the rival.");
+        let candidate = fixture
+            .store
+            .stage(StageRequest {
+                document: &rival_document,
+                path: PATH_A,
+                bytes: &rival_bytes,
+                expected_base: Some(1),
+                attempt: &rival,
+            })
+            .await
+            .expect("the rival candidate");
+        fixture
+            .store
+            .publish(&rival, &candidate)
+            .await
+            .expect("the rival publication");
+        receipt::gate::release("gate-publish:peer.acme/req-loser");
+        let answer = loser.await.expect("the loser");
+
+        let reject = expect_reject(answer, "the lost swap");
+        assert_eq!(reject.code, SpokeRejectCode::RevisionConflict);
+        let details = reject.details.as_ref().expect("details");
+        assert_eq!(
+            details.get("declared_version").and_then(Value::as_u64),
+            Some(1)
+        );
+        assert_eq!(
+            details.get("current_version").and_then(Value::as_u64),
+            Some(2)
+        );
+        let head = head(&fixture, "spec.a").await.expect("head");
+        assert_eq!(head.version, 2, "the rival's version stands");
+        assert_eq!(
+            row(&fixture, "req-loser").await.state,
+            IntentState::Released,
+            "the loser released its reservation"
+        );
+        assert!(staging_refs(&fixture).is_empty(), "nothing stayed staged");
     }
 
     // §2.3 step 6b: a target that stays busy leaves the batch decided, and the answer is
