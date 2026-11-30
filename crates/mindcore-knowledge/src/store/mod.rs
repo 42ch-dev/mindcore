@@ -864,13 +864,15 @@ impl ReadOnlyStore {
         let Some(commit) = read_ref(&local, &refs::document_head(document)?)? else {
             return Ok(None);
         };
-        let (trailers, _) = objects::version_and_parent(&local, commit)?;
+        // One object read answers the trailers, the blob and the attribution: the three are the
+        // same commit's by construction, not by two more reads agreeing in time.
+        let (trailers, bytes, attribution) = objects::read_head(&local, commit)?;
         Ok(Some(ExportedVersion {
             version: trailers.version,
             commit: commit.to_string(),
             deleted: trailers.deleted,
-            bytes: objects::read_document(&local, commit)?,
-            attribution: objects::read_attribution(&local, commit)?,
+            bytes,
+            attribution,
         }))
     }
 
@@ -2000,6 +2002,50 @@ mod tests {
             store.repo.read_ref(&marker).expect("the marker").is_some(),
             "the attempt marker the store issued is still there"
         );
+    }
+
+    #[tokio::test]
+    async fn a_head_read_loads_the_commit_object_once() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = GitDocumentStore::init(dir.path()).expect("bare repository");
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let document = mind_contract("read-only");
+        let candidate = store
+            .stage_attributed(
+                StageRequest {
+                    document: &document,
+                    path: "docs/a.md",
+                    bytes: b"# A\n",
+                    expected_base: None,
+                    attempt: &attempt,
+                },
+                &Attribution {
+                    principal: "p_wren".to_owned(),
+                    session: "session-4".to_owned(),
+                    request_id: "request-4".to_owned(),
+                    digest: "0".repeat(64),
+                    tool: "knowledge-port".to_owned(),
+                    compiler: crate::VERSION.to_owned(),
+                    dependencies: Vec::new(),
+                },
+            )
+            .await
+            .expect("stage");
+        store.publish(&attempt, &candidate).await.expect("publish");
+
+        let view = ReadOnlyStore::open_read_only(dir.path()).expect("read-only");
+        objects::reads::reset();
+        let head = view
+            .head(&document)
+            .expect("the head read")
+            .expect("a head exists");
+        assert_eq!(head.commit, candidate.commit.0);
+
+        // One object read answers everything: one document read, one trailer read, and no
+        // parent walk. Without the shared loader the same answer costs two trailer reads and a
+        // parent walk, because the bytes, the trailers and the attribution would each load the
+        // commit again.
+        assert_eq!(objects::reads::tally(), (1, 1, 0));
     }
 
     fn mind_contract(entry_id: &str) -> mindcore_spi::knowledge::DocumentRef {

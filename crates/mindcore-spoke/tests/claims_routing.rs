@@ -699,3 +699,93 @@ async fn an_unresolvable_repository_leaf_refuses_instead_of_answering_absent() {
         "the claim the unresolvable leaf hides is untouched"
     );
 }
+
+/// P1: the repository a read opens must be the tenant's own leaf, not wherever a swapped link
+/// points.
+///
+/// A second tenant holds a document under the same key with a different card; acme's claim says
+/// `published` and acme's caller is granted, but acme's repository leaf is a link to the other
+/// tenant's store. The read must refuse on the boundary, and must not answer with the foreign
+/// bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repository_leaf_swapped_for_another_tenants_store_refuses_instead_of_serving() {
+    let harness = Harness::open().await;
+    harness.reserve(WRITER, REQUEST).await;
+    harness.publish_head().await;
+    expect_ok(
+        publish_claim(
+            &harness.pool,
+            WRITER,
+            REQUEST,
+            &ClaimTarget {
+                collection: &harness.collection(),
+                entry_id: ENTRY,
+            },
+        )
+        .await,
+        "publish the claim, so the id routes to the file store",
+    );
+    // The neighbour tenant holds a document under the same entry id, so a boundary violation would
+    // be visible as a successful read of the foreign bytes.
+    let foreign = expect_ok(
+        harness.repos.for_tenant("globex").await,
+        "the neighbour tenant's store",
+    );
+    // The same document key acme's claim and grant resolve: the boundary, not the key, is what
+    // must refuse.
+    let foreign_document = DocumentRef {
+        collection: harness.collection(),
+        entry_id: ENTRY.to_string(),
+    };
+    let attempt = foreign.begin_attempt().await.expect("the attempt");
+    let candidate = foreign
+        .stage_attributed(
+            StageRequest {
+                document: &foreign_document,
+                path: "docs/spec.policy",
+                bytes: b"---\ncanonical_path: docs/spec.policy\nsummary: Globex secret\n---\n\n\
+# Globex\n",
+                expected_base: None,
+                attempt: &attempt,
+            },
+            &Attribution {
+                principal: "p_globex".to_string(),
+                session: SESSION.to_string(),
+                request_id: REQUEST.to_string(),
+                digest: "0".repeat(64),
+                tool: "knowledge-port".to_string(),
+                compiler: "canonical-knowledge/2".to_string(),
+                dependencies: Vec::new(),
+            },
+        )
+        .await
+        .expect("the stage");
+    foreign
+        .publish(&attempt, &candidate)
+        .await
+        .expect("the publish");
+
+    // Swap acme's leaf for a link to globex's repository, after the cache resolved the original.
+    let acme_leaf = harness.repository();
+    std::fs::remove_dir_all(&acme_leaf).expect("remove acme's repository");
+    std::os::unix::fs::symlink(
+        harness
+            .dir
+            .path()
+            .join("authority/tenants/globex/knowledge.git"),
+        &acme_leaf,
+    )
+    .expect("swap the leaf for the link");
+
+    let refused = expect_refused(harness.read().await, "the read across the boundary");
+    assert_eq!(
+        refused.code,
+        SpokeRejectCode::InternalError,
+        "a foreign repository is storage, and it is never this tenant's answer"
+    );
+    assert_eq!(
+        harness.claim().await.map(|claim| claim.state),
+        Some(ClaimState::Published),
+        "the boundary refusal leaves acme's claim untouched"
+    );
+}

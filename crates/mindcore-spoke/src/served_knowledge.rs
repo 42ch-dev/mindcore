@@ -263,16 +263,29 @@ impl MindKnowledgePort {
         entry_id: &str,
     ) -> SpokeResult<Option<ServedHead>> {
         let repository = &admitted.authority.repo_path;
-        match std::fs::symlink_metadata(repository) {
+        // The leaf is probed through the link, so a repository behind a dangling link is as absent
+        // as a missing one, and every other failure — a link loop, a permission, a directory where
+        // the leaf belongs — is storage, never absence.
+        match std::fs::metadata(repository) {
             Ok(_) => {}
-            // A repository that is not there has never held a head: the absent answer is the
-            // routing decision, not a storage failure.
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return SpokeResult::Ok(None);
             }
             Err(_) => return storage_unavailable(),
         }
-        let view = match ReadOnlyStore::open_read_only(repository) {
+        // The leaf that is read must be the leaf the cache resolved: the cache does not re-validate
+        // its path, so a leaf swapped for a link to another tenant's repository would answer that
+        // tenant's bytes under this one's claim and grant. Resolving the link and requiring the
+        // repository to stay inside the tenant's own directory closes that swap; anything else it
+        // resolves to is storage, never another tenant's answer.
+        let resolved = match std::fs::canonicalize(repository) {
+            Ok(resolved) => resolved,
+            Err(_) => return storage_unavailable(),
+        };
+        if !resolved.starts_with(&admitted.authority.directory) {
+            return storage_unavailable();
+        }
+        let view = match ReadOnlyStore::open_read_only(&resolved) {
             Ok(view) => view,
             Err(_) => return storage_unavailable(),
         };

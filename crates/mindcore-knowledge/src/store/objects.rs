@@ -444,18 +444,28 @@ pub mod reads {
 /// The document bytes a commit holds: the leaf blob's bytes, or empty for a
 /// tombstone's empty tree.
 pub fn read_document(repo: &gix::Repository, commit: ObjectId) -> Result<Vec<u8>, KnowledgeError> {
+    let object = commit_object(repo, commit)?;
+    document_bytes(repo, object.tree().map_err(provider_failed)?)
+}
+
+/// The document bytes a decoded commit's tree holds: the leaf blob's bytes, or
+/// empty for a tombstone's empty tree. The commit is the caller's: a reader
+/// that also needs the commit's trailers or attribution loads the object once
+/// and hands the decoded tree here, instead of paying a second object read for
+/// bytes a commit id already names.
+fn document_bytes<'repo>(
+    repo: &'repo gix::Repository,
+    mut tree: gix::Tree<'repo>,
+) -> Result<Vec<u8>, KnowledgeError> {
     reads::document();
-    let mut tree = commit_object(repo, commit)?
-        .tree()
-        .map_err(provider_failed)?;
     loop {
         let only_entry = {
             let mut entries = tree.iter();
             let first = entries.next().transpose().map_err(provider_failed)?;
             if entries.next().is_some() {
-                return Err(KnowledgeError::ProviderFailed(format!(
-                    "document commit {commit} holds more than one path"
-                )));
+                return Err(KnowledgeError::ProviderFailed(
+                    "a document commit holds more than one path".to_owned(),
+                ));
             }
             first.map(|entry| (entry.kind(), entry.oid().to_owned()))
         };
@@ -469,12 +479,33 @@ pub fn read_document(repo: &gix::Repository, commit: ObjectId) -> Result<Vec<u8>
             }
             EntryKind::Tree => tree = repo.find_tree(oid).map_err(provider_failed)?,
             _ => {
-                return Err(KnowledgeError::ProviderFailed(format!(
-                    "document commit {commit} holds a non-file entry"
-                )))
+                return Err(KnowledgeError::ProviderFailed(
+                    "a document commit holds a non-file entry".to_owned(),
+                ))
             }
         }
     }
+}
+
+/// The trailers, the document bytes and the attribution of one commit, from one
+/// object read.
+///
+/// A reader that serves a document while proving *which* commit it served needs
+/// the three answers to be the same commit's, so the commit is loaded here once
+/// and every answer is derived from that load: pairing one commit's bytes with
+/// another's attribution would serve a document no reader can explain.
+pub(crate) fn read_head(
+    repo: &gix::Repository,
+    commit: ObjectId,
+) -> Result<(Trailers, Vec<u8>, Option<Attribution>), KnowledgeError> {
+    let object = commit_object(repo, commit)?;
+    let tree = object.tree().map_err(provider_failed)?;
+    let message = object.message_raw().map_err(provider_failed)?;
+    reads::trailers();
+    let trailers = trailers_of(commit, message)?;
+    let attribution = attribution_of(commit, message)?;
+    let bytes = document_bytes(repo, tree)?;
+    Ok((trailers, bytes, attribution))
 }
 
 /// The version and deleted flag of a document commit, from its trailers.
