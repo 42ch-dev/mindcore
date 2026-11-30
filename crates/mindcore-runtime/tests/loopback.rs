@@ -4622,6 +4622,9 @@ mod tenant_boundary {
     async fn the_wire_put_routes_documents_through_the_gate() {
         const DOCUMENT: &str = "---\ncanonical_path: docs/spec.policy\nsummary: Retention policy\n\
             ---\n\n# Retention\n\n## rule {#rule kind=policy}\n\nKeep thirty days.\n";
+        const UPDATE: &str =
+            "---\ncanonical_path: docs/spec.policy\nsummary: Retention policy v2\n\
+            ---\n\n# Retention\n\n## rule {#rule kind=policy}\n\nKeep sixty days.\n";
 
         let root = root_with(&["acme"]).await;
         let acme_store = seed_tenant(root.path(), "acme", "p_wren", None, None).await;
@@ -4760,11 +4763,12 @@ mod tenant_boundary {
         );
         let staged = staging_refs();
 
-        // Exact retry: the response was dropped and the caller resends the identical put. The
-        // pre-read answers absent for a claimed id (§4 read routing is task 4's face, not this
-        // branch), so the retry reaches the split, and the gate answers the settled `committed`
-        // receipt without staging anything anew (§3.4).
-        let replayed = wire(expect_ok(
+        // Served retry: the response was dropped and the caller resends the identical put. The
+        // face's pre-read serves the document the first write published, so the responder's CAS
+        // answers the retry itself — the wire contract for a retry the pre-read can serve. The
+        // receipt stays the gate/typed-port contract, deferred on the wire by D44; the caller
+        // recovers by re-reading the served document.
+        let served_retry = expect_reject(
             dialer
                 .put_knowledge_entry_in_scope(
                     document("spec.policy", "req-w1", Some(DOCUMENT)),
@@ -4772,12 +4776,28 @@ mod tenant_boundary {
                     Some(&scope),
                 )
                 .await,
-            "the wire retry",
-        ));
-        assert_eq!(receipt_state(&replayed), "committed");
-        assert_eq!(replayed["revision"], 1, "no second version was written");
+            "the exact retry of a published create",
+        );
+        assert_eq!(
+            served_retry.code,
+            SpokeRejectCode::RevisionConflict,
+            "served retry: {served_retry:?}"
+        );
+        assert_eq!(
+            served_retry
+                .details
+                .as_ref()
+                .and_then(|details| details.get("entry_id"))
+                .and_then(Value::as_str),
+            Some("spec.policy")
+        );
         assert_eq!(staging_refs(), staged, "the retry staged nothing");
         assert_eq!(rows_of(&tenant.pool(), "spec.policy").await, 0);
+        assert_eq!(
+            claimed_state(&tenant.pool(), "spec.policy").await,
+            "Published",
+            "the document is unchanged at v1"
+        );
         let row =
             match mindcore_sqlite::entry::read_intent(&tenant.pool(), "p_writer", "req-w1").await {
                 SpokeResult::Ok(Some(row)) => row,
@@ -4855,27 +4875,60 @@ mod tenant_boundary {
             "the claim is unchanged"
         );
 
-        // Stale/absent base: a versioned labelled put the pre-read cannot serve answers the
-        // responder's stale shape on this branch (§4 read routing is task 4's face; after it
-        // lands, the same versioned put answers the same code as a stale-base retry). Recovery is
-        // re-read, then resubmit at the served base under a new request id.
-        let stale = expect_reject(
+        // Ordinary update: a new request id resubmits at the served base, the CAS passes, and the
+        // gate publishes version two.
+        let updated = wire(expect_ok(
             dialer
                 .put_knowledge_entry_in_scope(
-                    document("spec.policy", "req-w6", Some(DOCUMENT)),
+                    document("spec.policy", "req-w2", Some(UPDATE)),
                     Some(1),
                     Some(&scope),
                 )
                 .await,
-            "a versioned labelled put at an unserved base",
+            "the wire update",
+        ));
+        assert_eq!(receipt_state(&updated), "committed");
+        assert_eq!(updated["revision"], 2, "the update published version two");
+
+        // Stale base: the same request id as the create, fenced at the version that write served
+        // while the head has moved to two — the pre-read finds the entry, and the responder's
+        // mismatch branch refuses, names both revisions, and stages nothing. Recovery is re-read,
+        // then resubmit at the served base.
+        let stale = expect_reject(
+            dialer
+                .put_knowledge_entry_in_scope(
+                    document("spec.policy", "req-w1", Some(DOCUMENT)),
+                    Some(1),
+                    Some(&scope),
+                )
+                .await,
+            "the create's request id fenced at the stale base",
         );
         assert_eq!(stale.code, SpokeRejectCode::StoredRevisionStale);
         assert_eq!(
+            stale
+                .details
+                .as_ref()
+                .and_then(|details| details.get("storeRevision"))
+                .and_then(Value::as_i64),
+            Some(2),
+            "the refusal names the served revision: {stale:?}"
+        );
+        assert_eq!(
+            stale
+                .details
+                .as_ref()
+                .and_then(|details| details.get("expectedBaseRevision"))
+                .and_then(Value::as_i64),
+            Some(1),
+            "the refusal names the caller's fence: {stale:?}"
+        );
+        assert_eq!(
             claimed_state(&tenant.pool(), "spec.policy").await,
             "Published",
-            "the refused put changed nothing"
+            "the refused retry changed nothing"
         );
-        assert_eq!(staging_refs(), staged, "the refused put staged nothing");
+        assert_eq!(staging_refs(), staged, "the refused retry staged nothing");
 
         // A changed baseline under the same request id is a different operation: the digest binds
         // the caller's fence, so it conflicts instead of answering the earlier receipt. The
