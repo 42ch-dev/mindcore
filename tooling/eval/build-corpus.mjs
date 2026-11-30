@@ -319,7 +319,15 @@ function checkBucket(bucketDir, dirs) {
       continue;
     }
     expected.delete(refKey(ref));
-    if (built.kind !== doc.kind) drift.push(`${label}: kind is ${built.kind}, the manifest says ${doc.kind}`);
+    // §2 provenance: a manifest that names another repo, path, kind or digest than the pinned
+    // commit yields must not certify; each differing field is named.
+    for (const field of ["repo", "path", "kind"]) {
+      if (built[field] !== doc[field]) {
+        drift.push(
+          `${label}: ${field} is ${JSON.stringify(built[field])}, the manifest says ${JSON.stringify(doc[field])}`,
+        );
+      }
+    }
     if (built.digest !== doc.digest) drift.push(`${label}: bytes differ from the recorded commit`);
     if (built.derived_from.map(refKey).join("\n") !== doc.derived_from.map(refKey).join("\n")) {
       drift.push(`${label}: derived_from differs from the recorded commit`);
