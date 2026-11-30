@@ -850,6 +850,30 @@ impl ReadOnlyStore {
         &self.path
     }
 
+    /// The document's head as one read: its commit, bytes and attribution together.
+    ///
+    /// One ref read and one commit read, and `None` when no head exists. The three answers are
+    /// deliberately not separable: a caller that serves these bytes while proving a different
+    /// commit's attribution would be serving a document it cannot explain, so the version, the
+    /// blob and the `Write-*` trailers come from the same commit id here.
+    ///
+    /// Opening runs no recovery and writes no sentinel (`Self::open_read_only`), so a reader of an
+    /// id the store may never have written pays only these two reads.
+    pub fn head(&self, document: &DocumentRef) -> Result<Option<ExportedVersion>, KnowledgeError> {
+        let local = self.repo.to_thread_local();
+        let Some(commit) = read_ref(&local, &refs::document_head(document)?)? else {
+            return Ok(None);
+        };
+        let (trailers, _) = objects::version_and_parent(&local, commit)?;
+        Ok(Some(ExportedVersion {
+            version: trailers.version,
+            commit: commit.to_string(),
+            deleted: trailers.deleted,
+            bytes: objects::read_document(&local, commit)?,
+            attribution: objects::read_attribution(&local, commit)?,
+        }))
+    }
+
     /// One version of `document`, resolved against one head snapshot.
     ///
     /// The first-parent walk [`history::version_at`] serves, minus its `NotFound`: a head that
@@ -1903,6 +1927,78 @@ mod tests {
             store.repo.list_refs("refs/mindcore/").expect("refs"),
             before,
             "the view moved no ref"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_head_read_answers_the_commit_bytes_and_attribution_from_one_commit() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = GitDocumentStore::init(dir.path()).expect("bare repository");
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let document = mind_contract("read-only");
+        let candidate = store
+            .stage_attributed(
+                StageRequest {
+                    document: &document,
+                    path: "docs/a.md",
+                    bytes: b"# A\n",
+                    expected_base: None,
+                    attempt: &attempt,
+                },
+                &Attribution {
+                    principal: "p_wren".to_owned(),
+                    session: "session-4".to_owned(),
+                    request_id: "request-4".to_owned(),
+                    digest: "0".repeat(64),
+                    tool: "knowledge-port".to_owned(),
+                    compiler: crate::VERSION.to_owned(),
+                    dependencies: Vec::new(),
+                },
+            )
+            .await
+            .expect("stage");
+        store.publish(&attempt, &candidate).await.expect("publish");
+        let before = store.repo.list_refs("refs/mindcore/").expect("refs");
+
+        let view = ReadOnlyStore::open_read_only(dir.path()).expect("read-only");
+        let head = view
+            .head(&document)
+            .expect("the head read")
+            .expect("a head exists");
+        assert_eq!(head.commit, candidate.commit.0, "the commit the ref holds");
+        assert_eq!(head.bytes, b"# A\n", "the blob's exact bytes");
+        assert_eq!(head.version, 1);
+        assert!(!head.deleted);
+        assert_eq!(
+            head.attribution.expect("attribution"),
+            Attribution {
+                principal: "p_wren".to_owned(),
+                session: "session-4".to_owned(),
+                request_id: "request-4".to_owned(),
+                digest: "0".repeat(64),
+                tool: "knowledge-port".to_owned(),
+                compiler: crate::VERSION.to_owned(),
+                dependencies: Vec::new(),
+            },
+            "the attribution is the published commit's own, not a later head's"
+        );
+
+        assert_eq!(
+            view.head(&mind_contract("absent")).expect("the head read"),
+            None,
+            "an absent document answers no head"
+        );
+        // The read is a read: no ref moved, so the attempt marker the store issued and the head
+        // are exactly as the publish left them — this view writes none of them.
+        assert_eq!(
+            store.repo.list_refs("refs/mindcore/").expect("refs"),
+            before,
+            "the head read moved no ref"
+        );
+        let marker = refs::attempt(&attempt.0).expect("the attempt ref");
+        assert!(
+            store.repo.read_ref(&marker).expect("the marker").is_some(),
+            "the attempt marker the store issued is still there"
         );
     }
 

@@ -24,8 +24,8 @@ use mindcore_spoke::entry::sweep::{self, Release};
 use mindcore_spoke::entry::TenantRepos;
 use mindcore_spoke::MindKnowledgePort;
 use mindcore_sqlite::entry::{
-    read_claim, read_intent, AdmittedTarget, ClaimState, IntentState, NewIntent, TargetOperation,
-    CLAIM_RESERVED,
+    publish_claim, read_claim, read_intent, AdmittedTarget, ClaimState, ClaimTarget, IntentState,
+    NewIntent, TargetOperation, CLAIM_RESERVED,
 };
 use mindcore_sqlite::minds::{knowledge_collection_of, CreateMind};
 use mindcore_sqlite::{bind_caller, MindStore, RoutedKnowledgeStore, TenantAuthorities};
@@ -46,6 +46,11 @@ const ENTRY: &str = "spec.policy";
 
 /// The stored bytes of a valid canonical document whose `canonical_path` ends in `spec.policy`.
 const BYTES: &str = "---\ncanonical_path: docs/spec.policy\nsummary: Retention policy\n---\n\n\
+# Retention\n\n## rule {#rule kind=policy}\n\nKeep thirty days.\n";
+
+/// A second version's bytes, so the head commit's card differs from its ancestor's.
+const SECOND_BYTES: &str =
+    "---\ncanonical_path: docs/spec.policy\nsummary: Amended retention\n---\n\n\
 # Retention\n\n## rule {#rule kind=policy}\n\nKeep thirty days.\n";
 
 struct Harness {
@@ -198,6 +203,48 @@ impl Harness {
             .expect("the publish");
     }
 
+    /// Publish [`ENTRY`] again as an update, so the head is a later version whose bytes differ
+    /// from every earlier commit's — the property that binds the served bytes to the attested
+    /// commit rather than to any commit in the chain.
+    async fn publish_update(&self, principal: &str, request: &str, bytes: &str) {
+        let document = DocumentRef {
+            collection: self.collection(),
+            entry_id: ENTRY.to_string(),
+        };
+        let store = self.store().await;
+        let attempt = store.begin_attempt().await.expect("the attempt");
+        let base = store
+            .head(&document)
+            .await
+            .expect("the head")
+            .map(|head| head.version);
+        let candidate = store
+            .stage_attributed(
+                StageRequest {
+                    document: &document,
+                    path: "docs/spec.policy",
+                    bytes: bytes.as_bytes(),
+                    expected_base: base,
+                    attempt: &attempt,
+                },
+                &Attribution {
+                    principal: principal.to_string(),
+                    session: SESSION.to_string(),
+                    request_id: request.to_string(),
+                    digest: "0".repeat(64),
+                    tool: "knowledge-port".to_string(),
+                    compiler: "canonical-knowledge/2".to_string(),
+                    dependencies: Vec::new(),
+                },
+            )
+            .await
+            .expect("the stage");
+        store
+            .publish(&attempt, &candidate)
+            .await
+            .expect("the publish");
+    }
+
     async fn claim(&self) -> Option<mindcore_sqlite::entry::Claim> {
         expect_ok(
             read_claim(&self.pool, &self.collection(), ENTRY).await,
@@ -300,6 +347,10 @@ fn reason(reject: &SpokeReject) -> Option<&str> {
 
 /// AC7: a head that exists while its claim still reads `reserved` is served by the by-id read,
 /// and the read repairs the claim to `published`.
+///
+/// The head is a second version, so the bytes the read serves are distinguishable from every
+/// other commit in the chain: a read that paired one commit's bytes with another's attribution
+/// cannot pass it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_head_published_before_its_claim_update_is_served_and_the_claim_repairs() {
     let harness = Harness::open().await;
@@ -310,6 +361,7 @@ async fn a_head_published_before_its_claim_update_is_served_and_the_claim_repair
         "the reservation is the state this case repairs"
     );
     harness.publish_head().await;
+    harness.publish_update(WRITER, REQUEST, SECOND_BYTES).await;
     assert_eq!(
         harness.claim().await.map(|claim| claim.state),
         Some(ClaimState::Reserved),
@@ -321,13 +373,13 @@ async fn a_head_published_before_its_claim_update_is_served_and_the_claim_repair
     assert_eq!(entry.entry_type, "spec");
     assert_eq!(
         entry.revision,
-        Some(1),
+        Some(2),
         "the served entry names the document version the head holds"
     );
     assert_eq!(
         entry.body.summary.as_deref(),
-        Some("Retention policy"),
-        "the served entry carries the compiled card"
+        Some("Amended retention"),
+        "the bytes are the head commit's own, not an ancestor's"
     );
 
     assert_eq!(
@@ -351,6 +403,7 @@ async fn no_release_happens_while_a_head_exists() {
     let harness = Harness::open().await;
     harness.reserve(WRITER, REQUEST).await;
     harness.publish_head().await;
+    harness.publish_update(WRITER, REQUEST, SECOND_BYTES).await;
 
     let observed = expect_ok(
         read_intent(&harness.pool, WRITER, REQUEST).await,
@@ -377,7 +430,7 @@ async fn no_release_happens_while_a_head_exists() {
     );
     assert_eq!(
         expect_ok(harness.read().await, "the read after the release").revision,
-        Some(1),
+        Some(2),
         "the document is still served"
     );
 }
@@ -565,5 +618,84 @@ async fn a_claim_query_failure_is_answered_as_the_fixed_refusal_not_as_storage()
     assert_eq!(
         refused.details, None,
         "the refusal is the fixed one, carrying no driver text and no existence hint"
+    );
+}
+
+/// P2-3: a leaf that exists but cannot be read is a storage refusal, not absence.
+///
+/// A `published` claim whose repository leaf was replaced by a plain file names a document no view
+/// can open; answering that as absent would hide the document behind a routing decision.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unopenable_repository_refuses_instead_of_answering_absent() {
+    let harness = Harness::open().await;
+    harness.reserve(WRITER, REQUEST).await;
+    harness.publish_head().await;
+    expect_ok(
+        publish_claim(
+            &harness.pool,
+            WRITER,
+            REQUEST,
+            &ClaimTarget {
+                collection: &harness.collection(),
+                entry_id: ENTRY,
+            },
+        )
+        .await,
+        "publish the claim, so the id routes to the file store",
+    );
+    let repository = harness.repository();
+    std::fs::remove_dir_all(&repository).expect("remove the repository");
+    std::fs::write(&repository, b"a plain file, not a bare repository")
+        .expect("replace the repository leaf");
+
+    let refused = expect_refused(harness.read().await, "the read of a broken repository leaf");
+    assert_eq!(
+        refused.code,
+        SpokeRejectCode::InternalError,
+        "a real probe failure surfaces; only a missing leaf may answer absent"
+    );
+    assert_eq!(
+        harness.claim().await.map(|claim| claim.state),
+        Some(ClaimState::Published),
+        "the claim the broken leaf hides is untouched"
+    );
+}
+
+/// P2-3's other half: the probe's own failure is not absence either.
+///
+/// A repository leaf that is a symlink pointing at itself cannot be resolved at all; a read that
+/// treated that as "no repository" would answer absent for a document the claim says exists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unresolvable_repository_leaf_refuses_instead_of_answering_absent() {
+    let harness = Harness::open().await;
+    harness.reserve(WRITER, REQUEST).await;
+    harness.publish_head().await;
+    expect_ok(
+        publish_claim(
+            &harness.pool,
+            WRITER,
+            REQUEST,
+            &ClaimTarget {
+                collection: &harness.collection(),
+                entry_id: ENTRY,
+            },
+        )
+        .await,
+        "publish the claim, so the id routes to the file store",
+    );
+    let repository = harness.repository();
+    std::fs::remove_dir_all(&repository).expect("remove the repository");
+    std::os::unix::fs::symlink(&repository, &repository).expect("create the link loop");
+
+    let refused = expect_refused(harness.read().await, "the read of an unresolvable leaf");
+    assert_eq!(
+        refused.code,
+        SpokeRejectCode::InternalError,
+        "a link loop is storage, not absence"
+    );
+    assert_eq!(
+        harness.claim().await.map(|claim| claim.state),
+        Some(ClaimState::Published),
+        "the claim the unresolvable leaf hides is untouched"
     );
 }

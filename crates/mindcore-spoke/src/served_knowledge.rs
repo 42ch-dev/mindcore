@@ -21,9 +21,9 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use mindcore_base::ids::SpaceId;
-use mindcore_knowledge::store::Attribution;
+use mindcore_knowledge::store::{Attribution, ReadOnlyStore};
 use mindcore_knowledge::CanonicalCompiler;
-use mindcore_spi::knowledge::{Compiler, DocumentRef, DocumentStore, DocumentVersion};
+use mindcore_spi::knowledge::{Compiler, DocumentRef};
 use mindcore_sqlite::entry::{read_claim, Claim, ClaimTarget};
 use mindcore_sqlite::{
     bound_caller, bound_tenant, validate_admission_scope, TenantAuthorities, TenantDb,
@@ -36,7 +36,6 @@ use spoke_schemas::{KnowledgeEntry, Scope};
 
 use crate::admission;
 use crate::entry::routing::{self, Reading};
-use crate::entry::TenantRepos;
 use crate::{KNOWLEDGE_READ, KNOWLEDGE_WRITE};
 
 /// The one answer every authorization failure of the served faces gives: Connect's own
@@ -112,26 +111,19 @@ pub async fn authorize_knowledge(
 pub struct MindKnowledgePort {
     authorities: Arc<TenantAuthorities>,
     store: Arc<dyn ScopedKnowledgePort + Send + Sync>,
-    repos: Arc<TenantRepos>,
 }
 
 impl MindKnowledgePort {
     /// The port over a tenant cache and the storage port it wraps.
     ///
-    /// The document stores are composed here from the same cache: a read that a claim routes to
-    /// the file store needs that tenant's repository, and a host has no second handle to hand it.
-    /// Opening is lazy and cached by [`TenantRepos`], so a tenant that never holds a document
-    /// never opens a repository, and the cache is bounded by the configured tenant set.
+    /// A read the claim routes to the file store is answered through a read-only view of that
+    /// tenant's repository (`tenant-authority.md` §5.1): no recovery, no sentinel write, nothing
+    /// created, and no store lock taken beside a serving daemon.
     pub fn new(
         authorities: Arc<TenantAuthorities>,
         store: Arc<dyn ScopedKnowledgePort + Send + Sync>,
     ) -> Self {
-        let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
-        Self {
-            authorities,
-            store,
-            repos,
-        }
+        Self { authorities, store }
     }
 
     /// The tenant the binding selected, before any statement of any kind.
@@ -150,7 +142,6 @@ impl MindKnowledgePort {
         match self.authorities.for_tenant(tenant).await {
             SpokeResult::Ok(authority) => SpokeResult::Ok(Admitted {
                 principal: principal.to_string(),
-                tenant: tenant.to_string(),
                 authority,
             }),
             SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
@@ -262,8 +253,9 @@ impl MindKnowledgePort {
     /// A reservation exists before its attempt and its repository do (§2.2, I1 → fence), so this
     /// probe must not initialize one: an id no head names answers absent, and paying for a store
     /// open — and worse, answering its failure instead — would turn a routing decision into a
-    /// storage one. An absent repository is therefore no head; one that exists but cannot be read
-    /// is still a real refusal.
+    /// storage one. The repository leaf decides whether a repository exists; an absent one is no
+    /// head, and a present one is read through [`ReadOnlyStore`], which runs no recovery and
+    /// writes nothing.
     async fn served_head(
         &self,
         admitted: &Admitted,
@@ -271,35 +263,31 @@ impl MindKnowledgePort {
         entry_id: &str,
     ) -> SpokeResult<Option<ServedHead>> {
         let repository = &admitted.authority.repo_path;
-        if std::fs::symlink_metadata(repository).is_err() {
-            return SpokeResult::Ok(None);
+        match std::fs::symlink_metadata(repository) {
+            Ok(_) => {}
+            // A repository that is not there has never held a head: the absent answer is the
+            // routing decision, not a storage failure.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return SpokeResult::Ok(None);
+            }
+            Err(_) => return storage_unavailable(),
         }
-        let store = match self.repos.for_tenant(&admitted.tenant).await {
-            SpokeResult::Ok(store) => store,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        let view = match ReadOnlyStore::open_read_only(repository) {
+            Ok(view) => view,
+            Err(_) => return storage_unavailable(),
         };
-        let document = document(collection, entry_id);
         // One commit read answers the version, the bytes and the attribution together, so the
-        // repair's proof and the served document cannot come from two different commits.
-        let head = match store.head_attribution(&document) {
-            Ok(Some(head)) => head,
-            Ok(None) => return SpokeResult::Ok(None),
+        // repair's proof and the served document cannot come from two different commits — not even
+        // a concurrently moved head can separate them, because the blob is read by the commit id
+        // this read attested, never by re-resolving the ref.
+        let head = match view.head(&document(collection, entry_id)) {
+            Ok(head) => head,
             Err(_) => return storage_unavailable(),
         };
-        let bytes = match store
-            .blob(&DocumentVersion {
-                document,
-                version: head.head.version,
-            })
-            .await
-        {
-            Ok(bytes) => bytes,
-            Err(_) => return storage_unavailable(),
-        };
-        SpokeResult::Ok(Some(ServedHead {
-            version: head.head.version,
-            deleted: head.head.deleted,
-            bytes,
+        SpokeResult::Ok(head.map(|head| ServedHead {
+            version: head.version,
+            deleted: head.deleted,
+            bytes: head.bytes,
             attribution: head.attribution,
         }))
     }
@@ -334,7 +322,6 @@ impl MindKnowledgePort {
 /// What an authorized call carries forward: the caller, its tenant, and that tenant's authority.
 struct Admitted {
     principal: String,
-    tenant: String,
     authority: Arc<TenantDb>,
 }
 
