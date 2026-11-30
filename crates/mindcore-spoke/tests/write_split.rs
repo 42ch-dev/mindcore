@@ -827,6 +827,7 @@ async fn admit_live_reservation(
             entry.entry_id.as_str(),
             entry,
             None,
+            None,
         ),
         "the replay digest",
     );
@@ -934,7 +935,14 @@ async fn a_crash_window_replay_answers_committed_and_repairs_the_claim() {
         entry_id: "spec.policy".to_string(),
     };
     let digest = expect_ok(
-        request_digest(MIND, &fixture.collection(), "spec.policy", &entry, None),
+        request_digest(
+            MIND,
+            &fixture.collection(),
+            "spec.policy",
+            &entry,
+            None,
+            None,
+        ),
         "the replay digest",
     );
     let staged_candidate = fixture
@@ -1012,6 +1020,40 @@ async fn a_crash_window_replay_answers_committed_and_repairs_the_claim() {
         "the replay minted no attempt"
     );
     assert_eq!(fixture.refs("staging"), staged, "the replay staged nothing");
+}
+
+// ── P1-2: the caller's fence belongs to the replay identity ─────────────────
+
+#[tokio::test]
+async fn the_same_request_id_over_a_different_base_conflicts() {
+    let fixture = Fixture::open(true).await;
+    expect_ok(
+        fixture
+            .document_write("spec.policy", intent_bag("req-19", Some(BYTES)), None)
+            .await,
+        "the create at base none",
+    );
+    // The identical entry and request id, resubmitted over a different baseline: a changed
+    // operation, which must conflict rather than answer the earlier receipt.
+    let refused = expect_refused(
+        fixture
+            .document_write("spec.policy", intent_bag("req-19", Some(BYTES)), Some(1))
+            .await,
+        "the same request id over base one",
+    );
+    assert_eq!(refused.code, SpokeRejectCode::IdempotencyConflict);
+    assert_eq!(reason(&refused), Some("REQUEST_DIGEST_MISMATCH"));
+    assert_eq!(
+        fixture.head("spec.policy").await.map(|head| head.version),
+        Some(1),
+        "the conflicting write published nothing"
+    );
+    let row = expect_ok(
+        read_intent(&fixture.pool, WRITER, "req-19").await,
+        "the intent",
+    )
+    .expect("the intent row exists");
+    assert_eq!(row.state, IntentState::Settled, "the original write stands");
 }
 
 // ── F2: the digest binds the Mind, so one id cannot alias two Minds ────────

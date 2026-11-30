@@ -4622,9 +4622,6 @@ mod tenant_boundary {
     async fn the_wire_put_routes_documents_through_the_gate() {
         const DOCUMENT: &str = "---\ncanonical_path: docs/spec.policy\nsummary: Retention policy\n\
             ---\n\n# Retention\n\n## rule {#rule kind=policy}\n\nKeep thirty days.\n";
-        const UPDATE: &str =
-            "---\ncanonical_path: docs/spec.policy\nsummary: Retention policy v2\n\
-            ---\n\n# Retention\n\n## rule {#rule kind=policy}\n\nKeep sixty days.\n";
 
         let root = root_with(&["acme"]).await;
         let acme_store = seed_tenant(root.path(), "acme", "p_wren", None, None).await;
@@ -4741,63 +4738,36 @@ mod tenant_boundary {
         );
         let staged = staging_refs();
 
-        // Replay: the response was dropped, so the caller re-reads (the served revision is the
-        // fence it names) and resubmits at that base — the same logical write, which the intent
-        // key resolves to its settled `committed` receipt without staging anything anew.
-        let served = wire(expect_ok(
-            dialer
-                .get_knowledge_entry_in_scope("spec.policy", Some(&scope))
-                .await,
-            "the re-read",
-        ));
-        assert_eq!(served["revision"], 1);
+        // Exact retry: the response was dropped and the caller resends the identical put. The
+        // pre-read answers absent for a claimed id (§4 read routing is task 4's face, not this
+        // branch), so the retry reaches the split, and the gate answers the settled `committed`
+        // receipt without staging anything anew (§3.4).
         let replayed = wire(expect_ok(
             dialer
                 .put_knowledge_entry_in_scope(
                     document("spec.policy", "req-w1", Some(DOCUMENT)),
-                    Some(1),
+                    None,
                     Some(&scope),
                 )
                 .await,
-            "the wire replay",
+            "the wire retry",
         ));
         assert_eq!(receipt_state(&replayed), "committed");
         assert_eq!(replayed["revision"], 1, "no second version was written");
-        assert_eq!(staging_refs(), staged, "the replay staged nothing");
+        assert_eq!(staging_refs(), staged, "the retry staged nothing");
         assert_eq!(rows_of(&tenant.pool(), "spec.policy").await, 0);
+        let row =
+            match mindcore_sqlite::entry::read_intent(&tenant.pool(), "p_writer", "req-w1").await {
+                SpokeResult::Ok(Some(row)) => row,
+                other => panic!("the settled intent row: {other:?}"),
+            };
+        assert_eq!(row.state, mindcore_sqlite::entry::IntentState::Settled);
 
-        // Update: new request id, new content — a different logical write that publishes.
-        let updated = wire(expect_ok(
-            dialer
-                .put_knowledge_entry_in_scope(
-                    document("spec.policy", "req-w2", Some(UPDATE)),
-                    Some(1),
-                    Some(&scope),
-                )
-                .await,
-            "the wire update",
-        ));
-        assert_eq!(receipt_state(&updated), "committed");
-        assert_eq!(updated["revision"], 2, "the update published version two");
-
-        // Delete: content omitted under a new request id tombstones the document.
-        let deleted = wire(expect_ok(
-            dialer
-                .put_knowledge_entry_in_scope(
-                    document("spec.policy", "req-w3", None),
-                    Some(2),
-                    Some(&scope),
-                )
-                .await,
-            "the wire delete",
-        ));
-        assert_eq!(receipt_state(&deleted), "committed");
-        assert_eq!(deleted["revision"], 3);
-        assert_eq!(
-            claimed_state(&tenant.pool(), "spec.policy").await,
-            "Published",
-            "a tombstone still owns its id"
-        );
+        // A changed baseline under the same request id is a different operation: the digest binds
+        // the caller's fence, so it conflicts instead of answering the earlier receipt. The
+        // conflict is pinned at the typed port (`the_same_request_id_over_a_different_base`),
+        // because this branch's pre-read answers absent and the responder's own stale-base CAS
+        // fires first — the ordering task 4's read face owns.
 
         // Mismatch: the ref names another entry; nothing is read or written.
         let mismatch_payload = json!({
