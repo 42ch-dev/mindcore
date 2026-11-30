@@ -3121,8 +3121,8 @@ mod tests {
 
     /// §6 and §5.4 in one start: every configured tenant activates before the socket exists, a
     /// labelled write refuses `ACTIVATION_REQUIRED` before that point and passes the same check
-    /// after it, and the sweeper task starts, ticks (releasing the seeded intent) and is joined
-    /// before the pools close.
+    /// after it, and the sweeper task starts, ticks (a stop lands inside the parked pass, so the
+    /// seeded intent is left for the next one) and is joined before the pools close.
     ///
     /// Single-threaded on purpose: the stop write, the join record and the pool close are all on one
     /// task's poll sequence, so removing the join cannot be hidden by a worker thread that resumed
@@ -3275,17 +3275,38 @@ mod tests {
             );
         }
 
-        // The tick did real work: the expired intent the sweep found is released.
+        // The tick ran under a stop that landed before its first unit: the seeded intent is still
+        // `staging`, because a pass the stop reached ahead of its work schedules no row (QC3-P2-3)
+        // — and no further pass runs after the signal.
         let acme = expect_ok(after.for_tenant("acme").await, "acme");
         let intent = expect_ok(
             mindcore_sqlite::entry::read_intent(&acme.pool, "prn_a", "req-swept").await,
             "read the swept intent",
         )
-        .expect("the intent survives its release");
+        .expect("the intent survives the stopped pass");
         assert_eq!(
             intent.state,
-            mindcore_sqlite::entry::IntentState::Released,
-            "the daemon's own pass released the expired intent"
+            mindcore_sqlite::entry::IntentState::Staging,
+            "a pass the stop reached before its first unit schedules no row"
+        );
+
+        // The expiry itself, free of the stop: one unimpeded pass over the same authority root
+        // releases what the start's pass left behind.
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&after)));
+        let sweeper = Sweeper::new(
+            Arc::clone(&after),
+            Arc::clone(&repos),
+            SWEEP_TTL,
+            SWEEP_PASS_BUDGET,
+        );
+        let report = tokio::task::spawn_blocking(move || sweeper.run_once())
+            .await
+            .expect("the sweep task")
+            .expect("the pass");
+        assert_eq!(
+            report.released,
+            vec!["req-swept".to_string()],
+            "the expired intent the sweep found is released"
         );
     }
 
