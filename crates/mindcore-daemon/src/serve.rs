@@ -296,10 +296,13 @@ pub async fn run(
             )));
         }
     };
-    // Every configured tenant activates before the surface exists and before the socket is bound
-    // (`tenant-authority.md` §1.7, §6): after this start no labelled write meets an unactivated
-    // tenant, and the marker's absence can only mean a tenant added after this process started.
-    if let Err(error) = activate_tenants(&tenants, &config, &store_path).await {
+    // The startup phase warms both halves of every configured tenant — its authority database and
+    // its document repository — and activates the authority, all before the surface exists and
+    // before the socket is bound (`tenant-authority.md` §1.7, §6). After it, no labelled write
+    // meets an unactivated tenant, and no first request pays for a tenant's first open; a broken
+    // repository is a start failure rather than a fault discovered under a bound socket.
+    let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
+    if let Err(error) = activate_tenants(&tenants, &repos, &config, &store_path).await {
         pool.close().await;
         return Err(error);
     }
@@ -351,13 +354,11 @@ pub async fn run(
         }
     };
     let (listener, _) = bound.into_parts();
-    #[cfg(test)]
-    trace::record(&store_path, "bound");
 
     // The sweeper's lifetime is inside the pools': it starts before the accept loop and its task is
     // joined below, before `pool.close()` and the drain, so no pass holds a pool while it closes
-    // (`write-entry-orchestration.md` §5.4).
-    let (stop_sweeper, sweep_task) = start_sweeper(&tenants, &store_path);
+    // (`write-entry-orchestration.md` §5.4). It reuses the repositories the startup phase opened.
+    let (stop_sweeper, sweep_task) = start_sweeper(&tenants, &repos, &store_path);
 
     let mut connections: JoinSet<()> = JoinSet::new();
     let serving = {
@@ -376,7 +377,15 @@ pub async fn run(
         eprintln!("mindcore-daemon: sweeper task failed: {error}");
     }
     #[cfg(test)]
-    trace::record(&store_path, "sweeper-stop");
+    {
+        // The join boundary is an artifact, not a claim: the host pool a pass could still touch is
+        // open here and only here, so a close moved ahead of the join trips this.
+        assert!(
+            !pool.is_closed(),
+            "the host pool closes only after the sweeper task has ended"
+        );
+        trace::record(&store_path, "sweeper-joined");
+    }
     let live = std::mem::take(&mut *host.live.lock().expect("live lock"));
     drain_sessions(&live);
     connections.shutdown().await;
@@ -474,12 +483,17 @@ pub(crate) mod trace {
     }
 }
 
-/// Activates every tenant the daemon is configured to serve, before the surface exists.
+/// Warms and activates every tenant the daemon is configured to serve, before the surface exists.
 ///
 /// The set is the configured peer set plus whatever tenant directories already exist under the
 /// root: the peer table is what the spec calls "configured" (`tenant-authority.md` §1.5), and a
 /// directory an earlier start created is warmed too, so a first-use open of a tenant added later is
 /// the only path that can still meet a cold tenant.
+///
+/// Both halves are warmed here. The database is opened and migrated by `for_tenant` on the cache;
+/// the document repository is opened by `TenantRepos::for_tenant`, which refuses a leaf that is not
+/// a usable store — so a broken repository fails the start instead of surfacing as a first write's
+/// or the sweeper's error under a bound socket.
 ///
 /// The activation transaction is idempotent (`write-entry-orchestration.md` §6.3), so a restart
 /// seeds nothing and writes nothing: this call is the D5 startup point, not a one-shot. The answer
@@ -487,6 +501,7 @@ pub(crate) mod trace {
 /// first.
 async fn activate_tenants(
     tenants: &TenantAuthorities,
+    repos: &TenantRepos,
     config: &DaemonConfig,
     root: &Path,
 ) -> Result<u64, DaemonError> {
@@ -517,6 +532,12 @@ async fn activate_tenants(
                 )))
             }
         };
+        if let SpokeResult::Reject(reject) = repos.for_tenant(&tenant).await {
+            return Err(DaemonError::Store(format!(
+                "tenant {tenant}: {}: {}",
+                reject.code, reject.message
+            )));
+        }
         match activation::activate(&db.pool).await {
             SpokeResult::Ok(count) => {
                 #[cfg(test)]
@@ -540,6 +561,7 @@ async fn activate_tenants(
 /// a pass never outlives the authority it reads (`write-entry-orchestration.md` §5.4).
 fn start_sweeper(
     tenants: &Arc<TenantAuthorities>,
+    repos: &Arc<TenantRepos>,
     root: &Path,
 ) -> (
     tokio::sync::watch::Sender<bool>,
@@ -547,50 +569,113 @@ fn start_sweeper(
 ) {
     let sweeper = Arc::new(Sweeper::new(
         Arc::clone(tenants),
-        Arc::new(TenantRepos::new(Arc::clone(tenants))),
+        Arc::clone(repos),
         SWEEP_TTL,
         SWEEP_PASS_BUDGET,
     ));
-    let (stop, mut stopping) = tokio::sync::watch::channel(false);
+    let (stop, stopping) = tokio::sync::watch::channel(false);
+    #[cfg(test)]
+    trace::record(root, "sweeper-start");
+    let task = tokio::spawn(sweep_until_stopped(sweeper, root.to_path_buf(), stopping));
+    (stop, task)
+}
+
+/// One sweeper task's life: a pass at once, then one per interval, until the stop signal fires.
+///
+/// The stop is checked before every dispatch, so an already-signalled task — one stopped before it
+/// first ran — performs no pass at all, and a signal that arrives in the same poll as a due tick
+/// wins the biased select. A pass already in flight is awaited before the loop notices the stop, so
+/// the task's end is the pass's end.
+async fn sweep_until_stopped(
+    sweeper: Arc<Sweeper>,
+    root: PathBuf,
+    mut stopping: tokio::sync::watch::Receiver<bool>,
+) {
+    // The trace lives under `cfg(test)`; production carries no path through this loop.
     #[cfg(not(test))]
     let _ = root;
-    #[cfg(test)]
-    let root = root.to_path_buf();
-    #[cfg(test)]
-    trace::record(&root, "sweeper-start");
-    let task = tokio::spawn(async move {
-        let mut ticks = tokio::time::interval(SWEEP_INTERVAL);
-        // A tick missed while a pass ran is skipped, not coalesced into a burst of passes.
-        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // The interval's first tick is immediate; the first pass below stands in for it, so a
-        // started daemon sweeps once at once and only then waits a full interval.
-        ticks.tick().await;
-        loop {
-            // The store's settlement path is blocking, so one pass owns a blocking thread and the
-            // task awaits it: two passes never overlap (§5.4).
-            let passing = Arc::clone(&sweeper);
-            match tokio::task::spawn_blocking(move || passing.run_once()).await {
-                Ok(Ok(report)) => {
-                    #[cfg(test)]
-                    trace::record(&root, "sweeper-tick");
-                    log_pass(&report)
-                }
-                Ok(Err(reject)) => eprintln!(
-                    "mindcore sweeper: the pass refused: {}: {}",
-                    reject.code, reject.message
-                ),
-                Err(error) => eprintln!("mindcore sweeper: the pass task failed: {error}"),
-            }
-            if *stopping.borrow() {
-                break;
-            }
-            tokio::select! {
-                _ = ticks.tick() => {}
-                _ = stopping.changed() => break,
-            }
+    let mut ticks = tokio::time::interval(SWEEP_INTERVAL);
+    // A tick missed while a pass ran is skipped, not coalesced into a burst of passes.
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        // Stop first: a signal that is already set — including one sent before this task first ran
+        // — ends the loop before the interval's immediate first tick can dispatch a pass.
+        if *stopping.borrow() {
+            break;
         }
-    });
-    (stop, task)
+        // Stop wins the poll too, so a signal arriving in the same poll as a due tick starts no
+        // further pass. `changed()` also resolves when the sender is dropped: that is a stop.
+        tokio::select! {
+            biased;
+            _ = stopping.changed() => break,
+            _ = ticks.tick() => {}
+        }
+        if *stopping.borrow() {
+            break;
+        }
+        // The store's settlement path is blocking, so one pass owns a blocking thread and the task
+        // awaits it: two passes never overlap (§5.4). A stop that lands during a pass is honoured
+        // after it — a pass in flight is awaited, not abandoned.
+        let passing = Arc::clone(&sweeper);
+        match tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            park_before_pass();
+            passing.run_once()
+        })
+        .await
+        {
+            Ok(Ok(report)) => {
+                #[cfg(test)]
+                trace::record(&root, "sweeper-tick");
+                log_pass(&report)
+            }
+            Ok(Err(reject)) => eprintln!(
+                "mindcore sweeper: the pass refused: {}: {}",
+                reject.code, reject.message
+            ),
+            Err(error) => eprintln!("mindcore sweeper: the pass task failed: {error}"),
+        }
+    }
+    // The worker's own last act, so the join this start performs is observable from inside the
+    // task: an exit mark means this task ended, not that the supervisor said so.
+    #[cfg(test)]
+    trace::record(&root, "sweeper-exit");
+}
+
+/// The in-flight seam: parks the pass that runs on a blocking thread until a test releases it.
+///
+/// A stop that lands during a pass must be honoured after it, and that window is otherwise
+/// unreachable from this crate — the pass is fast and the store's own park is internal to
+/// `mindcore-spoke`. Under `cfg(test)` a test arms this before spawning the task, so the first pass
+/// blocks on a channel the test owns.
+#[cfg(test)]
+fn park_before_pass() {
+    let seam = PASS_PARK.lock().expect("pass park lock").take();
+    if let Some(mut seam) = seam {
+        let _ = seam.started.send(());
+        let _ = seam.release.blocking_recv();
+    }
+}
+
+#[cfg(test)]
+struct PassPark {
+    started: tokio::sync::mpsc::UnboundedSender<()>,
+    release: tokio::sync::mpsc::UnboundedReceiver<()>,
+}
+
+#[cfg(test)]
+static PASS_PARK: Mutex<Option<PassPark>> = Mutex::new(None);
+
+/// Arms the next pass to park, answering the "it started" receiver and the "release it" sender.
+#[cfg(test)]
+fn arm_pass_park() -> (
+    tokio::sync::mpsc::UnboundedReceiver<()>,
+    tokio::sync::mpsc::UnboundedSender<()>,
+) {
+    let (started, started_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (release_tx, release) = tokio::sync::mpsc::unbounded_channel();
+    *PASS_PARK.lock().expect("pass park lock") = Some(PassPark { started, release });
+    (started_rx, release_tx)
 }
 
 /// One line per pass with the report's counts, and one per failure (§5.4).
@@ -1192,6 +1277,26 @@ fn check_is_own(socket_path: &Path, owned: SocketIdentity) -> Result<Occupant, S
 /// destroyed. The one removal on a start re-checks the identity it just took, so a socket swapped
 /// in between the probe and the unlink survives.
 async fn listen(config: &DaemonConfig) -> Result<BoundSocket, DaemonError> {
+    let bound = bind_name(config).await?;
+    // The bind itself, not the later handoff: the name exists and would accept a dial from here.
+    // The step is recorded only for a name that really is a socket, so the ordering test's
+    // sequence cannot pass on an event that says a bind was intended rather than performed.
+    #[cfg(test)]
+    trace::record(&config.store_path, bound_step(&config.socket_path));
+    Ok(bound)
+}
+
+/// `bound` for a name that is a socket, and a step the ordering test rejects otherwise.
+#[cfg(test)]
+fn bound_step(socket_path: &Path) -> &'static str {
+    match std::fs::symlink_metadata(socket_path) {
+        Ok(metadata) if metadata.file_type().is_socket() => "bound",
+        _ => "bound-without-a-socket",
+    }
+}
+
+/// The bind proper, so `listen` records the one instant the name exists.
+async fn bind_name(config: &DaemonConfig) -> Result<BoundSocket, DaemonError> {
     let socket_path = &config.socket_path;
     let fail = |fault: String| DaemonError::Socket(format!("{}: {fault}", socket_path.display()));
 
@@ -3001,12 +3106,33 @@ mod tests {
 
         let lock = StoreLock::acquire(&store_path).expect("take the lock");
         let stop = install_shutdown(&store_path);
+        // The first pass is held in flight, so the stop below lands inside it: the ordering's
+        // sweeper clauses are then about a real pass and a real task end, not an idle loop.
+        let (mut started, release) = arm_pass_park();
         let starting = tokio::spawn(run(config.clone(), store_path.clone(), lock));
-        // The bind is the surface's boundary, and the first tick is the sweeper's: waiting for both
-        // makes the stop land after a real pass instead of racing it.
+        // The socket's own existence is the bind artifact: the start's `bound` step is recorded only
+        // for a name that really is a socket, and this dial proves the name accepts.
         wait_for_step(&store_path, "bound").await;
-        wait_for_step(&store_path, "sweeper-tick").await;
+        assert!(
+            std::fs::symlink_metadata(&config.socket_path)
+                .expect("the socket name exists")
+                .file_type()
+                .is_socket(),
+            "the ordering's bind really created {}",
+            config.socket_path.display()
+        );
+        let dial = UnixStream::connect(&config.socket_path)
+            .await
+            .expect("the bound name accepts a dial");
+        drop(dial);
+        started
+            .recv()
+            .await
+            .expect("the sweeper's first pass started");
+        // Stop with the pass in flight: the task finishes that pass, exits, and only then does the
+        // start's join return — so the sequence below is a proof, not a timing accident.
         stop.send(()).expect("stop the in-process start");
+        release.send(()).expect("release the in-flight pass");
         starting
             .await
             .expect("the start task")
@@ -3022,10 +3148,29 @@ mod tests {
                 "bound",
                 "sweeper-start",
                 "sweeper-tick",
-                "sweeper-stop",
+                "sweeper-exit",
+                "sweeper-joined",
                 "pool-close",
             ],
-            "activation precedes the surface and the bind; the sweeper lives inside the pools"
+            "activation precedes the real bind; the sweeper's task exits and is joined before the \
+             pools close"
+        );
+        assert!(
+            !config.socket_path.exists(),
+            "the drain removed the name it bound"
+        );
+        // The exit mark is written by the task itself, after its loop; the join mark by the start,
+        // after awaiting the handle. Their order is the task's own end before the pools close.
+        let steps = trace::steps(&store_path);
+        let exit = steps.iter().position(|step| *step == "sweeper-exit");
+        let joined = steps.iter().position(|step| *step == "sweeper-joined");
+        assert!(
+            matches!((exit, joined), (Some(exit), Some(joined)) if exit < joined),
+            "the sweeper task ended before the start joined it: {steps:?}"
+        );
+        assert!(
+            steps.iter().filter(|step| **step == "sweeper-tick").count() == 1,
+            "a stopped sweeper performs no further pass: {steps:?}"
         );
 
         // After the start, every configured tenant passes the same check and every authority
@@ -3060,6 +3205,108 @@ mod tests {
         );
     }
 
+    /// §1.7 and §6: the startup phase warms the document repository too, so a broken one is a start
+    /// failure reported before the bind rather than a first write's or the sweeper's error under a
+    /// bound socket.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_broken_tenant_repository_fails_the_start_before_it_binds() {
+        let dir = TempDir::new().expect("temporary directory");
+        let config = config(dir.path());
+        let store_path =
+            crate::lock::canonical_store_path(&config.store_path).expect("resolve the store path");
+        // A `knowledge.git` directory holding a working tree's `.git` is refused by the store's
+        // `init`, which is the leaf check the warm runs.
+        let repository = store_path
+            .join("tenants")
+            .join("acme")
+            .join("knowledge.git");
+        std::fs::create_dir_all(repository.join(".git")).expect("a working tree's repository");
+
+        let lock = StoreLock::acquire(&store_path).expect("take the lock");
+        // Bounded: a start that warmed only SQLite would reach `listen` and serve, so a regression
+        // fails on this budget instead of hanging the test.
+        let failure = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            run(config.clone(), store_path.clone(), lock),
+        )
+        .await
+        .expect("the start refuses instead of serving with a broken repository")
+        .expect_err("a broken repository fails the start");
+        assert!(
+            matches!(failure, DaemonError::Store(_)),
+            "the repository refusal is a store failure: {failure:?}"
+        );
+        assert!(
+            failure.to_string().contains("acme"),
+            "the refusal names the tenant: {failure}"
+        );
+        assert!(
+            !config.socket_path.exists(),
+            "the start refused before it bound anything"
+        );
+        assert!(
+            !trace::steps(&store_path).contains(&"bound"),
+            "no bind step was recorded: {:?}",
+            trace::steps(&store_path)
+        );
+    }
+
+    /// §5.4: a stop is honoured before any further dispatch. An already-signalled task performs no
+    /// pass at all, and a stop that lands while the first pass is in flight lets that pass finish and
+    /// starts no second one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stopped_sweeper_dispatches_no_further_pass() {
+        let dir = TempDir::new().expect("temporary directory");
+        let config = config(dir.path());
+        let store_path = config.store_path.clone();
+        let tenants = Arc::new(expect_ok(
+            TenantAuthorities::open(store_path.clone()).await,
+            "the authority root",
+        ));
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
+        let sweeper = Arc::new(Sweeper::new(
+            Arc::clone(&tenants),
+            Arc::clone(&repos),
+            SWEEP_TTL,
+            SWEEP_PASS_BUDGET,
+        ));
+
+        // Already stopped before the task first ran: no pass.
+        let (stop, stopping) = tokio::sync::watch::channel(false);
+        stop.send_replace(true);
+        sweep_until_stopped(Arc::clone(&sweeper), store_path.clone(), stopping).await;
+        assert_eq!(
+            trace::steps(&store_path),
+            vec!["sweeper-exit"],
+            "an already-stopped sweeper performed no pass: it only exits"
+        );
+
+        // A stop that lands after a pass has run ends the loop at the next poll, so the task exits
+        // without waiting out the interval and without a second pass.
+        let (stop, stopping) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(sweep_until_stopped(
+            Arc::clone(&sweeper),
+            store_path.clone(),
+            stopping,
+        ));
+        wait_for_step(&store_path, "sweeper-tick").await;
+        stop.send_replace(true);
+        tokio::time::timeout(std::time::Duration::from_secs(10), task)
+            .await
+            .expect("the stopped task exits instead of sleeping out the interval")
+            .expect("the sweeper task");
+        let steps = trace::steps(&store_path);
+        assert_eq!(
+            steps.iter().filter(|step| **step == "sweeper-tick").count(),
+            1,
+            "one pass, and none after the stop: {steps:?}"
+        );
+        assert!(
+            steps.last() == Some(&"sweeper-exit"),
+            "the task exited last: {steps:?}"
+        );
+    }
+
     /// A second start seeds nothing: the seed's own answer is its row count, so zero is the proof
     /// that the restart wrote no claim — and the marker's early return is why.
     #[tokio::test(flavor = "multi_thread")]
@@ -3073,16 +3320,17 @@ mod tests {
         ));
         let db = expect_ok(tenants.for_tenant("acme").await, "acme");
         seed_spec_row(&db, "spec.a").await;
+        let repos = TenantRepos::new(Arc::clone(&tenants));
 
         assert_eq!(
-            activate_tenants(&tenants, &config, &config.store_path)
+            activate_tenants(&tenants, &repos, &config, &config.store_path)
                 .await
                 .expect("the first start"),
             1,
             "the first start seeds the row that existed before it"
         );
         assert_eq!(
-            activate_tenants(&tenants, &config, &config.store_path)
+            activate_tenants(&tenants, &repos, &config, &config.store_path)
                 .await
                 .expect("the restart"),
             0,
