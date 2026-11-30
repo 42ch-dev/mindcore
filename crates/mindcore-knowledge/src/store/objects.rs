@@ -3,10 +3,12 @@
 //!
 //! A document commit holds one document: a tree built from the request path (one
 //! blob at the leaf, directories above it), exactly one parent when the document
-//! already has a version, and the two trailers `Document-Version` and
-//! `Document-State`. A tombstone has the empty tree and is the same shape
-//! otherwise, which is why `head` answers version and deleted from one commit
-//! read whatever the chain length.
+//! already has a version, and the three `Document-*` trailers. A commit staged with
+//! attribution carries six `Write-*` trailers after them and, when the write
+//! declared dependencies, one `Write-Dependencies` line. No `Write-*` key shares a
+//! prefix with a `Document-*` key, so the addition changes no document read. A
+//! tombstone has the empty tree and is the same shape otherwise, which is why `head`
+//! answers version and deleted from one commit read whatever the chain length.
 //!
 //! Record commits — the attempt sentinels here, and the batch, lineage and
 //! settlement records their own modules write — use the fixed identity and
@@ -39,6 +41,24 @@ const TRAILER_STATE: &str = "Document-State: ";
 /// an escape token), so the separator is unambiguous.
 const TRAILER_ADDRESS: &str = "Document-Address: ";
 
+// The attribution trailers, written only by `write_document_attributed`. The order
+// below is the composition order, and no key shares a prefix with a `Document-*` key,
+// so a document reader and an attribution reader never see each other's lines.
+const TRAILER_PRINCIPAL: &str = "Write-Principal: ";
+const TRAILER_SESSION: &str = "Write-Session: ";
+const TRAILER_REQUEST: &str = "Write-Request: ";
+const TRAILER_DIGEST: &str = "Write-Digest: ";
+const TRAILER_TOOL: &str = "Write-Tool: ";
+const TRAILER_COMPILER: &str = "Write-Compiler: ";
+const TRAILER_DEPENDENCIES: &str = "Write-Dependencies: ";
+
+/// The longest accepted attribution scalar, in bytes.
+const MAX_ATTRIBUTION: usize = 256;
+/// The most dependencies one write may declare.
+const MAX_DEPENDENCIES: usize = 64;
+/// The longest accepted encoded dependency list, in bytes.
+const MAX_DEPENDENCIES_TEXT: usize = 4096;
+
 /// What a document commit's trailers say.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Trailers {
@@ -47,6 +67,129 @@ pub struct Trailers {
     /// The two encoded components naming the document, or `None` for a commit this
     /// store did not write as a document version.
     pub address: Option<(String, String)>,
+}
+
+/// One version a write declares it read, as `(collection, entry_id, version)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Dependency {
+    pub collection: String,
+    pub entry_id: String,
+    pub version: u64,
+}
+
+/// The host-attested attribution a staged candidate's commit carries.
+///
+/// The six scalars and the declared dependencies are composed by the store into the
+/// commit's trailers, so a caller never hands in a trailer string. [`Attribution::none`]
+/// is the absent value: the trait's `stage` path composes no `Write-*` line at all.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Attribution {
+    pub principal: String,
+    pub session: String,
+    pub request_id: String,
+    pub digest: String,
+    pub tool: String,
+    pub compiler: String,
+    pub dependencies: Vec<Dependency>,
+}
+
+impl Attribution {
+    /// The absent attribution: no `Write-*` line is composed.
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    /// The trailer text this attribution contributes, or `""` for [`Self::none`].
+    ///
+    /// Every value is checked against its grammar here, before any object is written, so
+    /// a value that cannot be encoded refuses the stage instead of entering the object
+    /// store. A set with some scalars and not others is refused rather than written
+    /// partially, because `read_attribution` treats a partial set as corruption.
+    fn trailer_lines(&self) -> Result<String, KnowledgeError> {
+        if *self == Self::none() {
+            return Ok(String::new());
+        }
+        for (key, value) in [
+            (TRAILER_PRINCIPAL, &self.principal),
+            (TRAILER_SESSION, &self.session),
+            (TRAILER_REQUEST, &self.request_id),
+            (TRAILER_TOOL, &self.tool),
+            (TRAILER_COMPILER, &self.compiler),
+        ] {
+            text_value(key, value)?;
+        }
+        if self.digest.len() != 64
+            || !self
+                .digest
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(KnowledgeError::InvalidDocument(format!(
+                "{TRAILER_DIGEST}must be 64 lowercase hex digits"
+            )));
+        }
+        let mut text = format!(
+            "{TRAILER_PRINCIPAL}{}\n{TRAILER_SESSION}{}\n{TRAILER_REQUEST}{}\n\
+             {TRAILER_DIGEST}{}\n{TRAILER_TOOL}{}\n{TRAILER_COMPILER}{}\n",
+            self.principal, self.session, self.request_id, self.digest, self.tool, self.compiler
+        );
+        if !self.dependencies.is_empty() {
+            text.push_str(TRAILER_DEPENDENCIES);
+            text.push_str(&encode_dependencies(&self.dependencies)?);
+            text.push('\n');
+        }
+        Ok(text)
+    }
+}
+
+/// One attribution scalar's grammar: single-line text of 1 to 256 bytes.
+fn text_value(key: &str, value: &str) -> Result<(), KnowledgeError> {
+    let bytes = value.as_bytes();
+    let bad = bytes.is_empty()
+        || bytes.len() > MAX_ATTRIBUTION
+        || bytes.iter().any(|byte| matches!(byte, b'\r' | b'\n' | 0))
+        || bytes.first() == Some(&b' ')
+        || bytes.last() == Some(&b' ');
+    if bad {
+        return Err(KnowledgeError::InvalidDocument(format!(
+            "{key}must be 1 to {MAX_ATTRIBUTION} bytes of single-line text"
+        )));
+    }
+    Ok(())
+}
+
+/// The encoded dependency list: `enc(collection)/enc(entry_id)@<version>`, comma-separated.
+///
+/// Both separators are outside the encoder's literal alphabet, so neither can appear in a
+/// component and the spelling is unambiguous.
+fn encode_dependencies(dependencies: &[Dependency]) -> Result<String, KnowledgeError> {
+    if dependencies.len() > MAX_DEPENDENCIES {
+        return Err(KnowledgeError::InvalidDocument(format!(
+            "at most {MAX_DEPENDENCIES} dependencies per write"
+        )));
+    }
+    let mut triples = Vec::with_capacity(dependencies.len());
+    for dependency in dependencies {
+        if dependency.version == 0 {
+            return Err(KnowledgeError::InvalidDocument(format!(
+                "dependency {}/{} has version 0",
+                dependency.collection, dependency.entry_id
+            )));
+        }
+        triples.push(format!(
+            "{}/{}@{}",
+            crate::store::refs::enc("dependency collection", dependency.collection.as_bytes())?,
+            crate::store::refs::enc("dependency entry id", dependency.entry_id.as_bytes())?,
+            dependency.version
+        ));
+    }
+    let text = triples.join(",");
+    if text.len() > MAX_DEPENDENCIES_TEXT {
+        return Err(KnowledgeError::InvalidDocument(format!(
+            "dependency list is longer than {MAX_DEPENDENCIES_TEXT} bytes"
+        )));
+    }
+    Ok(text)
 }
 
 /// The two attempt sentinel object ids, computed once when the store opens.
@@ -128,11 +271,12 @@ fn sentinel_commit(repo: &gix::Repository, message: &str) -> Result<ObjectId, Kn
     record_commit_with_tree(repo, message, repo.empty_tree().id)
 }
 
-/// Write one document commit and return its object id.
+/// Write one document commit with no attribution, and return its object id.
 ///
-/// `parent` is the previous version of the same document and `version` is its
-/// version plus one, or one for a root. Empty `bytes` is the tombstone: no blob,
-/// the empty tree, and `Document-State: deleted`.
+/// Test-only: it is how a fixture writes the candidate the trait's `stage` path produces,
+/// without going through [`write_document_attributed`]. Production always composes through
+/// the attributed form, which `Attribution::none()` makes equivalent to this one.
+#[cfg(test)]
 pub fn write_document(
     repo: &gix::Repository,
     document: &mindcore_spi::knowledge::DocumentRef,
@@ -141,6 +285,38 @@ pub fn write_document(
     parent: Option<ObjectId>,
     version: u64,
 ) -> Result<ObjectId, KnowledgeError> {
+    write_document_attributed(
+        repo,
+        document,
+        path,
+        bytes,
+        parent,
+        version,
+        &Attribution::none(),
+    )
+}
+
+/// Write one document commit and return its object id.
+///
+/// `parent` is the previous version of the same document and `version` is its
+/// version plus one, or one for a root. Empty `bytes` is the tombstone: no blob,
+/// the empty tree, and `Document-State: deleted`.
+///
+/// `attribution` rides the commit as the `Write-*` trailers; `Attribution::none()` composes
+/// exactly the unattributed message. The composition is the store's: a caller names the six
+/// scalars and the dependency triples, never a trailer string.
+pub fn write_document_attributed(
+    repo: &gix::Repository,
+    document: &mindcore_spi::knowledge::DocumentRef,
+    path: &str,
+    bytes: &[u8],
+    parent: Option<ObjectId>,
+    version: u64,
+    attribution: &Attribution,
+) -> Result<ObjectId, KnowledgeError> {
+    // Checked before the blob and tree: an unencodable attribution refuses the stage and
+    // leaves no object behind.
+    let write_trailers = attribution.trailer_lines()?;
     let deleted = bytes.is_empty();
     let tree = if deleted {
         repo.empty_tree().id
@@ -158,13 +334,14 @@ pub fn write_document(
         time: &time,
     };
     let address = address_of(document)?;
-    let message = format!(
+    let mut message = format!(
         "mindcore document v{version}\n\n{TRAILER_VERSION}{version}\n{TRAILER_STATE}{}\n\
          {TRAILER_ADDRESS}{}/{}\n",
         if deleted { "deleted" } else { "live" },
         address.0,
         address.1
     );
+    message.push_str(&write_trailers);
     let commit = repo
         .new_commit_as(
             signature,
@@ -220,9 +397,10 @@ fn write_tree_node(
 /// A process-global tally of the object reads the store performs, so a cost claim can be
 /// asserted rather than argued.
 ///
-/// The counters sit on the only three functions that reach an object: `read_document` (blob
-/// bytes and the trees above them), `read_trailers` (one commit), and `first_parent` (one
-/// commit's parent link). Reset, run an operation, read the tally.
+/// The counters sit on the only four functions that reach an object: `read_document` (blob
+/// bytes and the trees above them), `read_trailers` (one commit), `read_attribution` (one
+/// commit's message), and `first_parent` (one commit's parent link). Reset, run an operation,
+/// read the tally.
 ///
 /// Compiled in every build — an integration test links this crate as an ordinary dependency, so
 /// `cfg(test)` would hide the counter from it. Outside a test nothing reads the tally, so the
@@ -362,6 +540,138 @@ fn trailers_of(commit: ObjectId, message: &[u8]) -> Result<Trailers, KnowledgeEr
         )));
     }
     Ok(trailers)
+}
+
+/// The attribution a commit carries, or `None` for a commit written without one.
+///
+/// A commit carrying some but not all of the six scalars is refused: a partial set is a
+/// composition fault, and answering it as attribution would let a caller treat an unproven
+/// request id as proof. A commit carrying none is the trait-`stage` path — a valid document
+/// commit — so this reader proves *attribution* while `read_trailers` proves a document
+/// commit, and a caller that needs both asks both.
+///
+/// Each key may appear at most once: the composer emits one line per key, and two
+/// `Write-Request` lines would name two requests the §2.2 receipt check cannot choose between.
+pub fn read_attribution(
+    repo: &gix::Repository,
+    commit: ObjectId,
+) -> Result<Option<Attribution>, KnowledgeError> {
+    reads::trailers();
+    let object = commit_object(repo, commit)?;
+    let message = object.message_raw().map_err(provider_failed)?;
+    let text = std::str::from_utf8(message).map_err(|_| {
+        KnowledgeError::ProviderFailed(format!("commit {commit} has a non-UTF-8 message"))
+    })?;
+    let keys = [
+        TRAILER_PRINCIPAL,
+        TRAILER_SESSION,
+        TRAILER_REQUEST,
+        TRAILER_DIGEST,
+        TRAILER_TOOL,
+        TRAILER_COMPILER,
+    ];
+    let mut values: [Option<&str>; 6] = [None; 6];
+    let mut dependencies: Option<&str> = None;
+    for line in text.lines() {
+        if let Some((index, key)) = keys
+            .iter()
+            .enumerate()
+            .find(|(_, key)| line.starts_with(*key))
+        {
+            if values[index].replace(&line[key.len()..]).is_some() {
+                return Err(repeated_attribution(commit));
+            }
+        } else if let Some(value) = line.strip_prefix(TRAILER_DEPENDENCIES) {
+            if dependencies.replace(value).is_some() {
+                return Err(repeated_attribution(commit));
+            }
+        }
+    }
+    if values.iter().all(|value| value.is_none()) && dependencies.is_none() {
+        return Ok(None);
+    }
+    let mut attribution = Attribution::none();
+    for (field, value) in [
+        &mut attribution.principal,
+        &mut attribution.session,
+        &mut attribution.request_id,
+        &mut attribution.digest,
+        &mut attribution.tool,
+        &mut attribution.compiler,
+    ]
+    .into_iter()
+    .zip(values)
+    {
+        *field = value.ok_or_else(|| partial_attribution(commit))?.to_owned();
+    }
+    attribution.dependencies = dependencies
+        .map(|value| parse_dependencies(commit, value))
+        .transpose()?
+        .unwrap_or_default();
+    // The same grammar the writer enforces, so a hand-written commit cannot answer with a
+    // value the store would refuse to compose.
+    attribution
+        .trailer_lines()
+        .map_err(|error| KnowledgeError::ProviderFailed(format!("commit {commit}: {error}")))?;
+    Ok(Some(attribution))
+}
+
+/// The dependency list a `Write-Dependencies` value spells, in its stored order.
+///
+/// The parse is strict: the triples it decodes must re-encode to exactly the stored line, so a
+/// hand-written value with a literal separator, a lowercase or malformed escape, whitespace, an
+/// empty member or a padded version is refused rather than read as a differently-spelled
+/// value. That is what keeps the trailer a byte-exact round trip.
+fn parse_dependencies(commit: ObjectId, value: &str) -> Result<Vec<Dependency>, KnowledgeError> {
+    if value.is_empty() || value.len() > MAX_DEPENDENCIES_TEXT {
+        return Err(malformed_dependencies(commit));
+    }
+    let mut dependencies = Vec::new();
+    for triple in value.split(',') {
+        let (address, version) = triple
+            .split_once('@')
+            .ok_or_else(|| malformed_dependencies(commit))?;
+        let (collection, entry_id) = address
+            .split_once('/')
+            .ok_or_else(|| malformed_dependencies(commit))?;
+        let version: u64 = version
+            .parse()
+            .map_err(|_| malformed_dependencies(commit))?;
+        let collection = String::from_utf8(crate::store::refs::dec(collection))
+            .map_err(|_| malformed_dependencies(commit))?;
+        let entry_id = String::from_utf8(crate::store::refs::dec(entry_id))
+            .map_err(|_| malformed_dependencies(commit))?;
+        dependencies.push(Dependency {
+            collection,
+            entry_id,
+            version,
+        });
+    }
+    // The canonical comparison is the strictness: it covers the escape spelling, the
+    // separators, whitespace, empty members, the version's spelling and the count limit that
+    // `encode_dependencies` enforces.
+    let canonical =
+        encode_dependencies(&dependencies).map_err(|_| malformed_dependencies(commit))?;
+    if canonical != value {
+        return Err(malformed_dependencies(commit));
+    }
+    Ok(dependencies)
+}
+
+fn malformed_dependencies(commit: ObjectId) -> KnowledgeError {
+    KnowledgeError::ProviderFailed(format!(
+        "commit {commit} has a malformed dependency trailer"
+    ))
+}
+
+fn partial_attribution(commit: ObjectId) -> KnowledgeError {
+    KnowledgeError::ProviderFailed(format!("commit {commit} carries a partial attribution"))
+}
+
+fn repeated_attribution(commit: ObjectId) -> KnowledgeError {
+    KnowledgeError::ProviderFailed(format!(
+        "commit {commit} carries a repeated attribution trailer"
+    ))
 }
 
 /// A retained record's bytes, with the presence rule every durable reader shares.
@@ -778,5 +1088,265 @@ mod tests {
             .to_owned();
         assert_eq!(a_blob, b_blob);
         assert_ne!(a, b, "a document commit carries the clock and the path");
+    }
+
+    fn attributed() -> Attribution {
+        Attribution {
+            principal: "p_wren".to_owned(),
+            session: "1733020800000000000-4".to_owned(),
+            request_id: "6b0f0d1e-4a3c-4f6e-9a52-0d7f2c1b8e44".to_owned(),
+            digest: "3f9a1c07d8b2e45f60a1c3d95e7b284f0a6c1d3e9b42f7a8c05d61e2b9f04a37".to_owned(),
+            tool: "knowledge-port".to_owned(),
+            compiler: "canonical-knowledge/2".to_owned(),
+            dependencies: vec![
+                Dependency {
+                    collection: "mind_wren".to_owned(),
+                    entry_id: "spec.escalation".to_owned(),
+                    version: 7,
+                },
+                // Both separators and an escape live in the encoded components, so the
+                // comma-separated spelling is proven unambiguous rather than assumed.
+                Dependency {
+                    collection: "mind/wren".to_owned(),
+                    entry_id: "a,b@c".to_owned(),
+                    version: 12,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn an_attributed_commit_round_trips_byte_exactly() {
+        let (_dir, repo) = repository();
+        let attribution = attributed();
+        let commit =
+            write_document_attributed(&repo, &document(), "docs/a", b"body", None, 1, &attribution)
+                .expect("commit");
+
+        assert_eq!(
+            raw_message(&repo, commit),
+            "mindcore document v1\n\nDocument-Version: 1\nDocument-State: live\n\
+             Document-Address: mind/doc\nWrite-Principal: p_wren\n\
+             Write-Session: 1733020800000000000-4\n\
+             Write-Request: 6b0f0d1e-4a3c-4f6e-9a52-0d7f2c1b8e44\n\
+             Write-Digest: 3f9a1c07d8b2e45f60a1c3d95e7b284f0a6c1d3e9b42f7a8c05d61e2b9f04a37\n\
+             Write-Tool: knowledge-port\nWrite-Compiler: canonical-knowledge/2\n\
+             Write-Dependencies: mind_wren/spec%2Eescalation@7,mind%2Fwren/a%2Cb%40c@12\n"
+        );
+        // The document reader is unchanged by the added lines.
+        assert_eq!(
+            read_trailers(&repo, commit).expect("document commit"),
+            Trailers {
+                version: 1,
+                deleted: false,
+                address: Some(objects_address())
+            }
+        );
+        assert_eq!(
+            read_attribution(&repo, commit).expect("attribution"),
+            Some(attribution)
+        );
+    }
+
+    #[test]
+    fn an_attribution_without_dependencies_composes_no_dependency_line() {
+        let (_dir, repo) = repository();
+        let attribution = Attribution {
+            dependencies: Vec::new(),
+            ..attributed()
+        };
+        let commit =
+            write_document_attributed(&repo, &document(), "docs/a", b"body", None, 1, &attribution)
+                .expect("commit");
+
+        assert!(!raw_message(&repo, commit).contains(TRAILER_DEPENDENCIES));
+        assert_eq!(
+            read_attribution(&repo, commit).expect("attribution"),
+            Some(attribution)
+        );
+    }
+
+    #[test]
+    fn a_partial_attribution_is_refused_on_both_sides() {
+        let (_dir, repo) = repository();
+        // A commit that is a document version and carries three of the six scalars.
+        let commit = write_record_document(
+            &repo,
+            "mindcore document v1\n\nDocument-Version: 1\nDocument-State: live\n\
+             Document-Address: mind/doc\nWrite-Principal: p_wren\n\
+             Write-Session: s\nWrite-Tool: knowledge-port\n",
+        )
+        .expect("fixture commit");
+
+        assert_eq!(
+            read_trailers(&repo, commit)
+                .expect("document commit")
+                .version,
+            1
+        );
+        assert!(matches!(
+            read_attribution(&repo, commit),
+            Err(KnowledgeError::ProviderFailed(_))
+        ));
+
+        // The writer refuses the same shape before it composes a message.
+        let partial = Attribution {
+            principal: "p_wren".to_owned(),
+            ..Attribution::none()
+        };
+        assert!(matches!(
+            write_document_attributed(&repo, &document(), "docs/a", b"body", None, 1, &partial),
+            Err(KnowledgeError::InvalidDocument(_))
+        ));
+    }
+
+    #[test]
+    fn an_out_of_grammar_attribution_is_refused() {
+        let (_dir, repo) = repository();
+        let cases = [
+            Attribution {
+                digest: "abc".to_owned(),
+                ..attributed()
+            },
+            Attribution {
+                session: "s\n".to_owned(),
+                ..attributed()
+            },
+            Attribution {
+                principal: " padded".to_owned(),
+                ..attributed()
+            },
+            Attribution {
+                dependencies: vec![Dependency {
+                    collection: "c".to_owned(),
+                    entry_id: "e".to_owned(),
+                    version: 0,
+                }],
+                ..attributed()
+            },
+        ];
+        for attribution in cases {
+            assert!(
+                matches!(
+                    write_document_attributed(
+                        &repo,
+                        &document(),
+                        "docs/a",
+                        b"body",
+                        None,
+                        1,
+                        &attribution
+                    ),
+                    Err(KnowledgeError::InvalidDocument(_))
+                ),
+                "refused: {attribution:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_document_commit_without_attribution_reads_as_no_attribution() {
+        let (_dir, repo) = repository();
+        let commit =
+            write_document(&repo, &document(), "docs/a", b"body", None, 1).expect("commit");
+
+        assert!(read_trailers(&repo, commit).is_ok());
+        assert_eq!(read_attribution(&repo, commit).expect("attribution"), None);
+    }
+
+    #[test]
+    fn attribution_does_not_make_a_record_read_as_a_document() {
+        let (_dir, repo) = repository();
+        let commit = write_record_document(
+            &repo,
+            &format!(
+                "record\n\nWrite-Principal: p\nWrite-Session: s\nWrite-Request: r\n\
+                 Write-Digest: {}\nWrite-Tool: t\nWrite-Compiler: c\n",
+                "0".repeat(64)
+            ),
+        )
+        .expect("fixture commit");
+
+        assert!(matches!(
+            read_trailers(&repo, commit),
+            Err(KnowledgeError::ProviderFailed(_))
+        ));
+        assert!(read_attribution(&repo, commit)
+            .expect("attribution")
+            .is_some());
+    }
+
+    /// A complete, canonical attribution message whose dependency line is the caller's.
+    fn attributed_message(dependencies: &str) -> String {
+        format!(
+            "mindcore document v1\n\nDocument-Version: 1\nDocument-State: live\n\
+             Document-Address: mind/doc\nWrite-Principal: p_wren\n\
+             Write-Session: 1733020800000000000-4\n\
+             Write-Request: 6b0f0d1e-4a3c-4f6e-9a52-0d7f2c1b8e44\n\
+             Write-Digest: 3f9a1c07d8b2e45f60a1c3d95e7b284f0a6c1d3e9b42f7a8c05d61e2b9f04a37\n\
+             Write-Tool: knowledge-port\nWrite-Compiler: canonical-knowledge/2\n\
+             Write-Dependencies: {dependencies}\n"
+        )
+    }
+
+    #[test]
+    fn a_non_canonical_dependency_trailer_is_refused() {
+        let (_dir, repo) = repository();
+        for non_canonical in [
+            // A literal separator the composer escapes.
+            "mind_wren/spec/escalation@7",
+            // A lowercase escape, and an escape that does not decode at all.
+            "mind_wren/spec%2eescalation@7",
+            "mind_wren/spec%zzescalation@7",
+            // A padded version and trailing whitespace.
+            "mind_wren/spec%2Eescalation@07",
+            "mind_wren/spec%2Eescalation@7 ",
+            // An empty member.
+            "/spec%2Eescalation@7",
+        ] {
+            let commit =
+                write_record_document(&repo, &attributed_message(non_canonical)).expect("commit");
+            assert!(
+                matches!(
+                    read_attribution(&repo, commit),
+                    Err(KnowledgeError::ProviderFailed(_))
+                ),
+                "accepted {non_canonical:?}"
+            );
+        }
+
+        // The canonical spelling of the same triple is accepted, so the check is strictness
+        // rather than a blanket refusal.
+        let commit =
+            write_record_document(&repo, &attributed_message("mind_wren/spec%2Eescalation@7"))
+                .expect("commit");
+        assert!(read_attribution(&repo, commit)
+            .expect("canonical")
+            .is_some());
+    }
+
+    #[test]
+    fn a_repeated_attribution_key_is_refused() {
+        let (_dir, repo) = repository();
+        let repeated_request = format!(
+            "mindcore document v1\n\nDocument-Version: 1\nDocument-State: live\n\
+             Document-Address: mind/doc\nWrite-Principal: p_wren\nWrite-Session: s\n\
+             Write-Request: first\nWrite-Request: second\nWrite-Digest: {}\n\
+             Write-Tool: t\nWrite-Compiler: c\n",
+            "0".repeat(64)
+        );
+        let mut repeated_dependencies = attributed_message("mind_wren/spec%2Eescalation@7");
+        repeated_dependencies.push_str("Write-Dependencies: mind_wren/spec%2Eescalation@7\n");
+
+        for message in [repeated_request, repeated_dependencies] {
+            let commit = write_record_document(&repo, &message).expect("commit");
+            assert!(
+                matches!(
+                    read_attribution(&repo, commit),
+                    Err(KnowledgeError::ProviderFailed(_))
+                ),
+                "accepted a repeated key: {message}"
+            );
+        }
     }
 }
