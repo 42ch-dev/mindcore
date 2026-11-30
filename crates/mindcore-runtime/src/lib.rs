@@ -351,7 +351,7 @@ async fn served_history(
     // connection that never prunes, and one tenant's open failure answers only for its own
     // principals.
     let tenants_index = Arc::new(history_dedup::TenantIndex::new(
-        (*principal_tenants).clone(),
+        Arc::clone(&principal_tenants),
         Arc::clone(tenants),
     ));
     Arc::new(

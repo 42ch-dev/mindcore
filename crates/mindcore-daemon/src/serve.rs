@@ -1042,14 +1042,13 @@ fn faces(config: &DaemonConfig) -> ServeFaces {
         .values()
         .map(|row| (row.principal.clone(), row.tenant.clone()))
         .collect();
-    debug_assert_eq!(
-        principal_tenants.len(),
-        peers
-            .values()
-            .map(|row| row.principal.as_str())
-            .collect::<std::collections::BTreeSet<_>>()
-            .len(),
-        "every principal is bound to exactly one tenant"
+    debug_assert!(
+        peers.values().all(|row| {
+            principal_tenants
+                .get(&row.principal)
+                .is_some_and(|tenant| *tenant == row.tenant)
+        }),
+        "every principal's entry names the tenant of its own row"
     );
     ServeFaces {
         manifest,

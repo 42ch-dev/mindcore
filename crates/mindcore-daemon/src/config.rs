@@ -380,6 +380,26 @@ tenant = "acme"
         load(&write(dir.path(), &text)).expect("one principal under one tenant");
     }
 
+    /// The dedup bucket for an unparsable key is spelled with U+0000, outside the principal
+    /// namespace. A configured principal cannot hold it, so the bucket is unforgeable by
+    /// configuration rather than merely unlikely.
+    #[test]
+    fn a_principal_with_a_control_character_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let text = minimal(dir.path())
+            .replace("principal = \"principal-a\"", "principal = \"prn\\u0000x\"");
+        let error = load(&write(dir.path(), &text)).expect_err("a control character");
+        let message = error.to_string();
+        assert!(
+            message.contains("peers.peer-a.principal"),
+            "the message names the key: {message}"
+        );
+        assert!(
+            message.contains("control character"),
+            "the message names the rule: {message}"
+        );
+    }
+
     #[test]
     fn a_missing_key_names_it() {
         let dir = tempfile::tempdir().expect("tempdir");

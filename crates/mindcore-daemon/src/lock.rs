@@ -70,6 +70,17 @@ impl StoreLock {
 /// that name cannot hold the tenants' directories, and every later open would fail after the lock
 /// was already taken.
 fn create_root(root: &Path) -> Result<(), DaemonError> {
+    create_root_with(root, || {})
+}
+
+/// [`create_root`] with the probe hook the first-start race test needs.
+///
+/// `between_check_and_create` runs after the absence check and before `create_dir`, which is the
+/// window a competing start wins in. The production call passes a no-op; only the test drives it.
+fn create_root_with(
+    root: &Path,
+    between_check_and_create: impl FnOnce(),
+) -> Result<(), DaemonError> {
     match std::fs::symlink_metadata(root) {
         Ok(metadata) if metadata.is_dir() => return Ok(()),
         Ok(_) => {
@@ -85,6 +96,7 @@ fn create_root(root: &Path) -> Result<(), DaemonError> {
     // A competing first start may create the root in this window. That is not a failure: both
     // callers must reach the advisory lock and let it pick the winner, so an `AlreadyExists` that
     // now names a directory is success. Anything else there is the refusal below.
+    between_check_and_create();
     match std::fs::create_dir(root) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -614,22 +626,41 @@ mod tests {
         assert_eq!(std::fs::read(&target).expect("read"), BYTES);
     }
 
-    /// Two first starts racing the same root both reach the advisory lock: the creation step is
-    /// idempotent, so the loser contends instead of exiting on `AlreadyExists`.
+    /// Two first starts racing the same absent root: one genuinely loses `create_dir` with
+    /// `AlreadyExists`, and that loser must reach the advisory lock and answer `LockHeld`.
+    ///
+    /// The race is reproduced at its exact window — the loser has already checked that the root is
+    /// absent and has not created it yet — so the winner's creation happens between those two steps.
+    /// Removing the `AlreadyExists` handler makes this test fail with the store error the round-2
+    /// code returned, which is the property under test.
     #[test]
     fn a_competing_root_creation_reaches_the_lock() {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().join("mind");
+        assert!(!root.exists(), "the race starts from an absent root");
 
-        // The winner creates the root; the loser then finds it and must contend, not fail on the
-        // existence of the directory.
-        create_root(&root).expect("the winner creates the root");
-        create_root(&root).expect("the loser finds a directory and proceeds to the lock");
+        // The winner creates the root inside the loser's check/create window and keeps its guard
+        // alive past the loser's attempt: the race is "loser loses create_dir while the winner
+        // already holds the lock".
+        let mut winner = None;
+        let loser = create_root_with(&root, || {
+            create_root(&root).expect("the winner creates the root");
+            winner = Some(StoreLock::acquire(&root).expect("the winner takes the lock"));
+        });
 
-        let first = acquire(&root).expect("the winner takes the lock");
-        let error = acquire(&root).expect_err("the loser contends");
-        assert_held(&error, &root);
-        drop(first);
+        // The loser has lost `create_dir`; it must proceed to the advisory lock rather than exit.
+        match loser {
+            Ok(()) => {}
+            Err(error) => {
+                panic!("the loser must reach the lock after AlreadyExists, not exit: {error:?}")
+            }
+        }
+        assert!(
+            winner.is_some(),
+            "the winner holds the lock through the loser's attempt"
+        );
+        let contended = acquire(&root).expect_err("the loser contends for the held lock");
+        assert_held(&contended, &root);
     }
 
     /// An unusable root parent is a config fault naming the path, not a lock failure.

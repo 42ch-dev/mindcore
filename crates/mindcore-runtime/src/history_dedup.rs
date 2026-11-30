@@ -104,9 +104,12 @@ use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
 /// so it cannot read a session's admission. The key embeds the principal, and this table is the one
 /// place that principal's tenant is written — the same table admission reads.
 pub(crate) struct TenantIndex {
-    /// One entry per configured principal; a principal is bound to exactly one tenant (config load
-    /// refuses a second row for one principal, so this map cannot collapse two tenants into one).
-    by_principal: BTreeMap<String, String>,
+    /// One entry per configured principal, shared with the surface rather than copied: a connection
+    /// that never prunes retains the same pointer, not its own deep copy of every row.
+    ///
+    /// A principal is bound to exactly one tenant (config load refuses a second row for one
+    /// principal, so this map cannot collapse two tenants into one).
+    by_principal: Arc<BTreeMap<String, String>>,
     authorities: Arc<TenantAuthorities>,
     /// Every tenant this connection has opened, cached for its life. A tenant absent from here is
     /// opened on first use, and only that tenant's failure can answer `None` for its principals.
@@ -115,7 +118,7 @@ pub(crate) struct TenantIndex {
 
 impl TenantIndex {
     pub(crate) fn new(
-        by_principal: BTreeMap<String, String>,
+        by_principal: Arc<BTreeMap<String, String>>,
         authorities: Arc<TenantAuthorities>,
     ) -> Self {
         Self {
@@ -691,10 +694,12 @@ mod tests {
         };
         // Every principal the cases name, bound to this fixture's one tenant. A principal absent
         // from the table is what the unbound cases assert.
-        let by_principal = [PRINCIPAL, "prn_one", "prn_noisy", "prn_quiet", "unknown"]
-            .into_iter()
-            .map(|principal| (principal.to_string(), TENANT.to_string()))
-            .collect();
+        let by_principal = Arc::new(
+            [PRINCIPAL, "prn_one", "prn_noisy", "prn_quiet", "unknown"]
+                .into_iter()
+                .map(|principal| (principal.to_string(), TENANT.to_string()))
+                .collect(),
+        );
         let dedup =
             SqliteHistoryDedupStore::new(Arc::new(TenantIndex::new(by_principal, authorities)));
         (store, dedup)
@@ -831,10 +836,10 @@ mod tests {
             SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
         };
         let dedup = SqliteHistoryDedupStore::new(Arc::new(TenantIndex::new(
-            BTreeMap::from([
+            Arc::new(BTreeMap::from([
                 ("prn_healthy".to_string(), "acme".to_string()),
                 ("prn_broken".to_string(), "globex".to_string()),
-            ]),
+            ])),
             authorities,
         )));
 
