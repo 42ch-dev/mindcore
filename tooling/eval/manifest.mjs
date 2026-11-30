@@ -3,7 +3,7 @@
 // home. Serialization fixes key order, array order and the trailing newline; that is what
 // makes two builds of one bucket byte-identical (AC1).
 
-import { readFileSync } from "node:fs";
+import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 export const MANIFEST_FILE = "manifest.json";
@@ -213,8 +213,14 @@ export function readManifest(bucketDir) {
   const file = join(bucketDir, MANIFEST_FILE);
   let text;
   try {
+    // D22: the manifest is a bucket-owned regular file. Following a link would certify whatever
+    // it points at, so a linked manifest is refused exactly like a linked document.
+    if (lstatSync(file).isSymbolicLink()) {
+      throw new ManifestError(`${file}: is a symbolic link, not a bucket file`);
+    }
     text = readFileSync(file, "utf8");
   } catch (error) {
+    if (error instanceof ManifestError) throw error;
     throw new ManifestError(`${file}: ${error.code === "ENOENT" ? "not found" : error.message}`);
   }
   return parseManifest(text, file);

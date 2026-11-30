@@ -277,6 +277,13 @@ function buildBucket(bucket, dirs, outRoot) {
   }
 
   const bucketDir = join(outRoot, bucket);
+  // D22: the manifest is a bucket-owned regular file like every document, and the guard runs
+  // before the first write so a linked manifest refuses the build instead of redirecting it.
+  const manifestFile = join(bucketDir, MANIFEST_FILE);
+  const manifestLink = linkedComponent(bucketDir, manifestFile);
+  if (manifestLink !== null) {
+    throw new Exit(2, `${manifestLink} is a symbolic link; refusing to write outside the bucket`);
+  }
   for (const doc of documents) {
     const file = join(bucketDir, doc.document_ref.collection, `${doc.document_ref.entry_id}.md`);
     const link = linkedComponent(bucketDir, file);
@@ -285,7 +292,7 @@ function buildBucket(bucket, dirs, outRoot) {
     writeFileSync(file, doc.bytes);
   }
   writeFileSync(
-    join(bucketDir, MANIFEST_FILE),
+    manifestFile,
     serializeManifest({
       bucket,
       sources: [...sources.values()].map(({ repo, remote, commit }) => ({ repo, remote, commit })),
@@ -328,6 +335,40 @@ function linkedComponent(bucketDir, file) {
 
 function checkBucket(bucketDir, dirs) {
   const manifest = readManifest(bucketDir);
+  const drift = [];
+
+  // B4: `--check` certifies one complete bucket, so the manifest must both declare that bucket's
+  // fixed profile and agree with the tree it is certifying. The parser already refuses a manifest
+  // whose counts disagree with its own document list (exit 2); these guards cover what it cannot
+  // see — a self-consistent partial manifest is legal for the validator, never as a bucket.
+  const declared = BUCKET_COUNTS[manifest.bucket];
+  const counts = manifest.counts;
+  if (counts.real !== declared.real || counts.derived !== declared.derived || counts.total !== declared.total) {
+    drift.push(
+      `${manifest.bucket}: counts {real: ${counts.real}, derived: ${counts.derived}, total: ${counts.total}} ` +
+        `are not the declared {real: ${declared.real}, derived: ${declared.derived}, total: ${declared.total}}`,
+    );
+  }
+  // A manifest the builder would never write must not certify: the bucket's source set is fixed
+  // too, and a rebuild of it would not carry an extra or a missing repository.
+  const declaredRepos = [...BUCKETS[manifest.bucket].repos].sort().join(", ");
+  const manifestRepos = manifest.sources.map((source) => source.repo).sort().join(", ");
+  if (manifestRepos !== declaredRepos) {
+    drift.push(`${manifest.bucket}: sources are ${manifestRepos}, the bucket is built from ${declaredRepos}`);
+  }
+  const inventory = listMarkdown(bucketDir);
+  const onDisk = { real: 0, derived: 0 };
+  for (const entry of inventory) {
+    const rel = join(entry.parentPath, entry.name).slice(bucketDir.length + 1);
+    if (rel.split("/")[0] === "derived") onDisk.derived += 1;
+    else onDisk.real += 1;
+  }
+  if (onDisk.real !== counts.real || onDisk.derived !== counts.derived) {
+    drift.push(
+      `${manifest.bucket}: the bucket holds ${onDisk.real} real + ${onDisk.derived} derived files, ` +
+        `the manifest counts ${counts.real} real + ${counts.derived} derived`,
+    );
+  }
 
   // §2: `--check` refuses (exit 2) a source whose HEAD is not the recorded commit.
   const sources = new Map();
@@ -341,7 +382,6 @@ function checkBucket(bucketDir, dirs) {
   }
 
   const expected = new Map(buildDocuments(manifest.bucket, sources).map((doc) => [refKey(doc.document_ref), doc]));
-  const drift = [];
   for (const doc of manifest.documents) {
     const ref = doc.document_ref;
     const label = refLabel(ref);
@@ -383,7 +423,7 @@ function checkBucket(bucketDir, dirs) {
   for (const doc of expected.values()) {
     drift.push(`${refLabel(doc.document_ref)}: produced at the recorded commit but not in the manifest`);
   }
-  for (const entry of listMarkdown(bucketDir)) {
+  for (const entry of inventory) {
     const rel = join(entry.parentPath, entry.name).slice(bucketDir.length + 1);
     const ref = { collection: rel.split("/")[0], entry_id: rel.slice(rel.indexOf("/") + 1, -3) };
     // A link the manifest lists is already named by the loop above; only an unlisted one is new.

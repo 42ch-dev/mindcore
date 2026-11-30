@@ -158,6 +158,7 @@ test('--check exits 1 and names the field when the manifest repo is wrong', (t) 
     `nexus=${source.dir}`,
   ]);
   assert.equal(checked.code, 1, checked.out + checked.err);
+  assert.match(checked.err, /bucket-100: sources are mindcore, nexus, the bucket is built from mindcore/);
   assert.match(checked.err, /repo is "mindcore", the manifest says "nexus"/);
 });
 
@@ -301,6 +302,81 @@ test('a tracked symbolic link is refused instead of copied', (t) => {
   const built = build(root, source, join(root, 'out'));
   assert.equal(built.code, 2, built.out + built.err);
   assert.match(built.err, /\.agents\/specs\/doc-000\.md is a tracked symbolic link/);
+});
+
+// QC3 B4: `--check` certifies one complete bucket. A self-consistent partial manifest is legal for
+// the schema validator but is not a bucket of the declared profile, so it must not pass.
+test('--check exits 1 when the manifest counts are not the bucket profile', (t) => {
+  const root = sandbox(t);
+  const source = fixtureSource(root);
+  const out = join(root, 'out');
+  assert.equal(build(root, source, out).code, 0);
+
+  const bucketDir = join(out, 'bucket-100');
+  const manifestFile = join(bucketDir, 'manifest.json');
+  const manifest = JSON.parse(readFileSync(manifestFile, 'utf8'));
+  // Drop one real document and keep the counts consistent with the shortened list, which is
+  // exactly the small self-consistent manifest the count guard alone would have certified.
+  manifest.documents = manifest.documents.filter((doc) => doc.document_ref.entry_id !== 'doc-000');
+  manifest.counts = { real: REAL - 1, derived: 19, total: REAL - 1 + 19 };
+  writeFileSync(manifestFile, `${JSON.stringify(manifest, null, 2)}\n`);
+
+  const checked = run(['--check', bucketDir, '--source', `mindcore=${source.dir}`]);
+  assert.equal(checked.code, 1, checked.out + checked.err);
+  assert.match(checked.err, /bucket-100: counts \{real: 80, derived: 19, total: 99\} are not the declared/);
+  assert.match(checked.err, /\{real: 81, derived: 19, total: 100\}/);
+});
+
+// QC3 B4: the counts belong to the tree, so `--check` recounts the bucket files instead of trusting
+// the manifest's own arithmetic.
+test('--check exits 1 when the bucket contents disagree with the manifest counts', (t) => {
+  const root = sandbox(t);
+  const source = fixtureSource(root);
+  const out = join(root, 'out');
+  assert.equal(build(root, source, out).code, 0);
+
+  const bucketDir = join(out, 'bucket-100');
+  unlinkSync(join(bucketDir, 'derived', 'd-0019.md'));
+
+  const checked = run(['--check', bucketDir, '--source', `mindcore=${source.dir}`]);
+  assert.equal(checked.code, 1, checked.out + checked.err);
+  assert.match(checked.err, /bucket-100: the bucket holds 81 real \+ 18 derived files, the manifest counts 81 real \+ 19 derived/);
+});
+
+// QC3 B5: the manifest is a bucket-owned file like every document, on both access paths.
+test('a build refuses to write through a linked manifest', (t) => {
+  const root = sandbox(t);
+  const source = fixtureSource(root);
+  const out = join(root, 'out');
+  const bucketDir = join(out, 'bucket-100');
+  mkdirSync(bucketDir, { recursive: true });
+  const target = join(root, 'elsewhere.json');
+  writeFileSync(target, '{}\n');
+  symlinkSync(target, join(bucketDir, 'manifest.json'));
+
+  const built = build(root, source, out);
+  assert.equal(built.code, 2, built.out + built.err);
+  assert.match(built.err, /manifest\.json is a symbolic link; refusing to write outside the bucket/);
+  // The link target is still the caller's own file, untouched by the refused build.
+  assert.equal(readFileSync(target, 'utf8'), '{}\n');
+});
+
+test('--check refuses a linked manifest instead of reading through it', (t) => {
+  const root = sandbox(t);
+  const source = fixtureSource(root);
+  const out = join(root, 'out');
+  assert.equal(build(root, source, out).code, 0);
+
+  const bucketDir = join(out, 'bucket-100');
+  const manifestFile = join(bucketDir, 'manifest.json');
+  const away = join(root, 'away.json');
+  writeFileSync(away, readFileSync(manifestFile));
+  unlinkSync(manifestFile);
+  symlinkSync(away, manifestFile);
+
+  const checked = run(['--check', bucketDir, '--source', `mindcore=${source.dir}`]);
+  assert.equal(checked.code, 2, checked.out + checked.err);
+  assert.match(checked.err, /manifest\.json: is a symbolic link, not a bucket file/);
 });
 
 test('--check refuses a linked bucket entry and does not hash through it', (t) => {
