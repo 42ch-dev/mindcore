@@ -192,8 +192,9 @@ pub async fn head(
 /// The newest commit below `document`'s head carrying this request's and principal's attribution.
 ///
 /// The head itself is the caller's first read (the receipt decider checks it before walking), so the
-/// walk starts at its first parent. It stops at `depth` commits or at the first commit older than
-/// `since_seconds`, whichever comes first, and answers the commit's document version with its id.
+/// walk starts at its first parent. A commit that carries this request's attribution answers
+/// immediately, whatever its timestamp; the walk otherwise stops at `depth` commits or at the first
+/// commit older than `since_seconds`, whichever comes first.
 /// A commit written before the intent existed cannot be this request's publication, and the depth
 /// cap bounds the walk over a long history.
 pub fn attributed_ancestor(
@@ -215,13 +216,16 @@ pub fn attributed_ancestor(
         };
         let (trailers, parent) = objects::version_and_parent(&local, commit)?;
         let (attribution, seconds) = objects::attribution_and_time(&local, commit)?;
-        if seconds < since_seconds {
-            break;
-        }
+        // Attribution is tested before the time cutoff: committer timestamps along first-parent are
+        // not monotone when more than one process writes the store, so a skewed commit must not be
+        // able to hide a publication that carries this request's attribution.
         if let Some(attribution) = attribution {
             if attribution.request_id == request_id && attribution.principal == principal_id {
                 return Ok(Some((trailers.version, commit.to_string())));
             }
+        }
+        if seconds < since_seconds {
+            break;
         }
         cursor = parent;
     }
