@@ -118,14 +118,29 @@ pub async fn receipt_with(
     let Some(intent) = intent else {
         return SpokeResult::Ok((Receipt::Unknown, false));
     };
+    receipt_of(pool, store, &intent).await
+}
 
+/// The decider over a row the caller already holds.
+///
+/// [`receipt_with`] reads the row itself, which is the right shape for a caller that answers from
+/// `(principal_id, request_id)` alone. A caller that read the row moments before it decided — the
+/// sweeper selects the expired rows and reads each before it may release it — hands that snapshot
+/// here instead, so the tenant's single connection answers the row once per pass instead of twice.
+/// D41's freshness is untouched: the closing row read still compares `attempt_seq`, so a row that
+/// moved after the caller's read answers `in_flight` exactly as it would behind a fresh read.
+pub(crate) async fn receipt_of(
+    pool: &SqlitePool,
+    store: &GitDocumentStore,
+    intent: &WriteIntent,
+) -> SpokeResult<(Receipt, bool)> {
     // 2. The persisted receipt wins: a repaired row answers the same state after every restart.
     //    No write happened in this call — the receipt was stored before it began.
     if let Some(stored) = intent.receipt {
         return SpokeResult::Ok((answer(stored, ok!(stored_outcomes(&intent))), false));
     }
 
-    let operation = ok!(operation(principal_id, request_id));
+    let operation = ok!(operation(&intent.principal_id, &intent.request_id));
 
     // 3. The transient facts are read first, then the monotone ones, then the row again (§2.2,
     //    "The monotone facts are read last, and after the marker"): a settlement that lands before
@@ -177,7 +192,7 @@ pub async fn receipt_with(
     //    attempt can be empty for a request whose newest attempt is between the install and the
     //    insert. The closing row read is the guard: the same `attempt_seq` proves that no newer
     //    attempt existed at any read this call made, so no candidate could be inserted unseen.
-    let closing = ok!(read_intent(pool, principal_id, request_id).await);
+    let closing = ok!(read_intent(pool, &intent.principal_id, &intent.request_id).await);
     if closing.map(|row| row.attempt_seq) != Some(intent.attempt_seq) {
         return SpokeResult::Ok((Receipt::InFlight, false));
     }
@@ -389,19 +404,24 @@ async fn head_evidence(
                 break;
             }
         }
-        // No witness answered. The fallback is positive evidence only: a matching commit below the
-        // head proves this request published, and a miss leaves the answer to the rows after this
-        // one. Without it a write whose I2 never ran would answer `unknown` — the one answer that
-        // authorizes a resend — for a publication that landed.
+        // No witness answered. The fallback is the **no-recorded-witness** path only (D43): the
+        // witness is append-only and records every candidate this request staged for the target at
+        // step 4b, before any publish, so a recorded set that matched nothing proves this request
+        // published nothing here and the walk adds cost without a state it could still explain. A
+        // skip row (base == head) is a negative answer, never evidence of publication. Without the
+        // walk a write whose I2 never ran and whose witness never survived still answers committed;
+        // with one, an unchanged base ends the proof at the base instead of paying up to
+        // HISTORY_DEPTH commits per poll.
         let publication = match publication {
             Some(found) => Some(found),
-            None => ok!(document(store.attributed_ancestor(
+            None if witness.is_empty() => ok!(document(store.attributed_ancestor(
                 &document_ref,
                 &intent.request_id,
                 &intent.principal_id,
                 ok!(created_at_seconds(intent)),
                 HISTORY_DEPTH,
             ))),
+            None => None,
         };
         let Some((version, commit)) = publication else {
             return SpokeResult::Ok(None);
@@ -997,6 +1017,80 @@ mod tests {
             answer,
             Receipt::Committed(vec![published("spec.policy", 1, v1.commit.0.clone())]),
             "a reachable candidate makes unknown unreachable"
+        );
+    }
+
+    /// D37/D43 with a recorded witness whose base equals the head: the recorded set ends the proof
+    /// at the base, so the no-witness fallback walk is never taken and a superseded attribution
+    /// below the head cannot resurrect itself as the answer. Without the `witness.is_empty()` guard
+    /// the walk runs after the skip row matched nothing, finds this request's v1 (its witness row
+    /// was never recorded, the pre-gate shape the fallback exists for), and answers `committed` for
+    /// an attempt that has staged against the unchanged head and not published.
+    #[tokio::test]
+    async fn a_recorded_unchanged_base_ends_the_proof_at_the_base() {
+        let fixture = fixture().await;
+        admit(&fixture.db.pool, &["spec.policy"]).await;
+
+        // v1 is this request's publication, staged and published directly so no witness row was
+        // ever recorded for it; v2 is a later request's supersession, so the head does not carry
+        // this request's attribution.
+        let first = fixture.store.begin_attempt().await.expect("attempt");
+        let v1 = stage(&fixture.store, &first, "spec.policy", REQUEST, "v1").await;
+        fixture
+            .store
+            .publish(&first, &v1)
+            .await
+            .expect("publish v1");
+        let later = fixture.store.begin_attempt().await.expect("attempt");
+        let v2 = stage_update(&fixture.store, &later, "spec.policy", "req-later", "v2", 1).await;
+        fixture
+            .store
+            .publish(&later, &v2)
+            .await
+            .expect("publish v2");
+        fixture.store.discard(&first).await.expect("revoke v1");
+
+        // The retry: a live attempt staged against the unchanged head, its witness recorded at
+        // step 4b. `(base, candidate)` with `base == head` is the cheap negative answer.
+        let attempt = fixture.store.begin_attempt().await.expect("attempt");
+        let admitted = [AdmittedTarget {
+            collection: COLLECTION,
+            entry_id: "spec.policy",
+            operation: TargetOperation::Update,
+        }];
+        let advanced = expect_ok(
+            mindcore_sqlite::entry::advance_intent(
+                &fixture.db.pool,
+                PRINCIPAL,
+                REQUEST,
+                0,
+                &attempt.0,
+                LEASE,
+                &admitted,
+            )
+            .await,
+            "the retry",
+        );
+        assert_eq!(advanced, Some(1));
+        let v3 = stage_update(&fixture.store, &attempt, "spec.policy", REQUEST, "v3", 2).await;
+        let witness = [mindcore_sqlite::entry::StagedCommit {
+            collection: COLLECTION.to_string(),
+            entry_id: "spec.policy".to_string(),
+            base: Some(v2.commit.0.clone()),
+            commit: v3.commit.0.clone(),
+        }];
+        assert!(expect_ok(
+            record_staged_commits(&fixture.db.pool, PRINCIPAL, REQUEST, 1, &witness).await,
+            "the witness",
+        ));
+
+        assert_eq!(
+            expect_ok(
+                receipt(&fixture.db.pool, &fixture.store, PRINCIPAL, REQUEST).await,
+                "the receipt"
+            ),
+            Receipt::InFlight,
+            "the recorded unchanged base is the answer: the live attempt has not published"
         );
     }
 
