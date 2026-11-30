@@ -20,8 +20,9 @@ pub use knowledge::{
     load_retirement_entry, principal_tenant, prune_entry_history, read_carrier_header, read_entry,
     read_entry_at_revision, retirement_successors_of, validate_admission_scope, write_entry,
     CarrierHeader, KnowledgeEntryLifecycle, PruneReport, RoutedKnowledgeStore,
-    ScopedKnowledgeStore, CALLER_MEMBER, CALLER_NAMESPACE, PRINCIPAL_NAMESPACE,
-    SERVED_KNOWLEDGE_LIST_LIMIT, SESSION_MEMBER, TENANT_MEMBER,
+    ScopedKnowledgeStore, CALLER_MEMBER, CALLER_NAMESPACE, DOCUMENT_NAMESPACE_RESERVED,
+    DOCUMENT_PREFIX, PRINCIPAL_NAMESPACE, SERVED_KNOWLEDGE_LIST_LIMIT, SESSION_MEMBER,
+    TENANT_MEMBER,
 };
 pub use repository::{
     decodable_grants, MemoryExportRow, MemoryImportRow, MemoryReceiptSummary,

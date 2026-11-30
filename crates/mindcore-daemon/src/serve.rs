@@ -14,7 +14,7 @@
 //! `into_parts` hands the listener over, so a start that fails before that point takes the name
 //! with it.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::ErrorKind;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
@@ -23,6 +23,9 @@ use std::sync::{Arc, Mutex};
 
 use mindcore_base::knowledge::KnowledgeScope;
 use mindcore_runtime::{journal_dir, AdoptionRoute, MindcoreServe, MindcoreSurface, ServeFaces};
+use mindcore_spoke::entry::activation;
+use mindcore_spoke::entry::sweep::{SweepReport, Sweeper};
+use mindcore_spoke::entry::TenantRepos;
 use mindcore_sqlite::{MindStore, TenantAuthorities};
 use serde_json::json;
 use spoke_connect::remote::{
@@ -141,6 +144,19 @@ const SOCKET_MODE: u32 = 0o600;
 
 /// The mode every journal directory this daemon creates carries: owner only.
 const JOURNAL_DIR_MODE: u32 = 0o700;
+
+/// The attempt lease the daemon grants writes; the sweeper compares expired rows against it
+/// (`write-entry-orchestration.md` §5.1).
+/// The attempt lease the daemon grants writes, used for **both** the sweeper's expiry check and the
+/// gate's lease: one clock, so a row the gate would call expired is one the pass releases.
+const SWEEP_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// How often a started daemon sweeps (§5.4). The first tick is immediate, so the start sweeps once
+/// before it accepts.
+const SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The expired intents one pass releases before it yields (§5.1).
+const SWEEP_PASS_BUDGET: usize = 64;
 
 /// The device and inode of the socket name this daemon created.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -282,20 +298,35 @@ pub async fn run(
             )));
         }
     };
+    // The startup phase warms both halves of every configured tenant — its authority database and
+    // its document repository — and activates the authority, all before the surface exists and
+    // before the socket is bound (`tenant-authority.md` §1.7, §6). After it, no labelled write
+    // meets an unactivated tenant, and no first request pays for a tenant's first open; a broken
+    // repository is a start failure rather than a fault discovered under a bound socket.
+    let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
+    if let Err(error) = activate_tenants(&tenants, &repos, &config, &store_path).await {
+        pool.close().await;
+        return Err(error);
+    }
     if let Err(error) = journal_root(&config.journal.dir).await {
         pool.close().await;
         return Err(error);
     }
     let surface = match MindcoreServe::new(
         store,
-        tenants,
+        Arc::clone(&tenants),
+        Arc::clone(&repos),
         false,
         journal_dir(config.journal.dir.clone()),
     )
     .surface(faces(&config))
     .await
     {
-        SpokeResult::Ok(surface) => Arc::new(surface),
+        SpokeResult::Ok(surface) => {
+            #[cfg(test)]
+            trace::record(&store_path, "surface");
+            Arc::new(surface)
+        }
         SpokeResult::Reject(reject) => {
             pool.close().await;
             return Err(DaemonError::Surface(format!(
@@ -327,6 +358,11 @@ pub async fn run(
     };
     let (listener, _) = bound.into_parts();
 
+    // The sweeper's lifetime is inside the pools': it starts before the accept loop and its task is
+    // joined below, before `pool.close()` and the drain, so no pass holds a pool while it closes
+    // (`write-entry-orchestration.md` §5.4). It reuses the repositories the startup phase opened.
+    let (stop_sweeper, sweep_task) = start_sweeper(&tenants, &repos, &store_path);
+
     let mut connections: JoinSet<()> = JoinSet::new();
     let serving = {
         let accepting = accept(listener, &host, &mut connections);
@@ -335,17 +371,370 @@ pub async fn run(
             outcome = &mut accepting => outcome,
             _ = terminate.recv() => Ok(()),
             _ = interrupt.recv() => Ok(()),
+            _ = shutdown_requested(&store_path) => Ok(()),
         }
     };
 
+    stop_sweeper.send_replace(true);
+    if let Err(error) = sweep_task.await {
+        eprintln!("mindcore-daemon: sweeper task failed: {error}");
+    }
+    // The join boundary is an artifact, not a claim: the host pool a pass could still touch is
+    // open here and only here, so a close moved ahead of the join trips this in every build. Only
+    // the trace mark beside it is test-only.
+    assert!(
+        !pool.is_closed(),
+        "the host pool closes only after the sweeper task has ended"
+    );
+    #[cfg(test)]
+    trace::record(&store_path, "sweeper-joined");
     let live = std::mem::take(&mut *host.live.lock().expect("live lock"));
     drain_sessions(&live);
     connections.shutdown().await;
     drain_sessions(&std::mem::take(&mut *host.live.lock().expect("live lock")));
     let removed = remove_own_socket(&config.socket_path, host.socket).await;
+    #[cfg(test)]
+    trace::record(&store_path, "pool-close");
     pool.close().await;
     drop(lock);
     settle(serving, removed, &config.socket_path)
+}
+
+/// The stop a start driven in-process takes, standing in for the signal branch.
+///
+/// A real start is stopped by `SIGTERM`, and a signal raised in a test would reach every test in
+/// this binary — the streams are process-wide. A production start therefore awaits nothing here:
+/// the future is pending, and only the two signals can end it. The seam is keyed to the start's own
+/// authority root, because every `run` in the test binary polls this future and an unkeyed one-shot
+/// would be taken by whichever start polled first.
+async fn shutdown_requested(root: &Path) {
+    #[cfg(test)]
+    if let Some(stop) = take_shutdown(root) {
+        let _ = stop.await;
+        return;
+    }
+    #[cfg(not(test))]
+    let _ = root;
+    std::future::pending::<()>().await
+}
+
+/// The armed stop of one root, removed on the first poll so a later start of the same root waits for
+/// its own signal.
+#[cfg(test)]
+static SHUTDOWN: Mutex<Vec<(PathBuf, tokio::sync::oneshot::Receiver<()>)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn take_shutdown(root: &Path) -> Option<tokio::sync::oneshot::Receiver<()>> {
+    let key = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut armed = SHUTDOWN.lock().expect("shutdown seam lock");
+    let index = armed.iter().position(|(path, _)| {
+        std::fs::canonicalize(path).unwrap_or_else(|_| path.clone()) == key
+    })?;
+    Some(armed.remove(index).1)
+}
+
+#[cfg(test)]
+fn install_shutdown(root: &Path) -> tokio::sync::oneshot::Sender<()> {
+    let (stop, waiting) = tokio::sync::oneshot::channel();
+    SHUTDOWN
+        .lock()
+        .expect("shutdown seam lock")
+        .push((root.to_path_buf(), waiting));
+    stop
+}
+
+/// The lifecycle order this start performed, recorded only under `cfg(test)`.
+///
+/// The acceptance criterion is an ordering, and the end state cannot show one: activation before
+/// the socket exists and the sweeper's task inside the pools' lifetime are both invisible once a
+/// start has finished. So each step appends its name here, and the tests assert the sequence
+/// (`tenant-authority.md` §6, `write-entry-orchestration.md` §5.4).
+#[cfg(test)]
+pub(crate) mod trace {
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    static ORDER: Mutex<Vec<(PathBuf, &'static str)>> = Mutex::new(Vec::new());
+
+    /// Appends one step of `root`'s start, in the order the start reached it.
+    pub(crate) fn record(root: &Path, step: &'static str) {
+        let mut order = lock();
+        order.push((root.to_path_buf(), step));
+    }
+
+    /// The steps `root` recorded, in order. Comparing a path resolves both sides when it can, so a
+    /// caller may name the root by its configured spelling and still match.
+    pub(crate) fn steps(root: &Path) -> Vec<&'static str> {
+        let root = resolve(root);
+        lock()
+            .iter()
+            .filter(|(seen, _)| resolve(seen) == root)
+            .map(|(_, step)| *step)
+            .collect()
+    }
+
+    fn resolve(path: &Path) -> PathBuf {
+        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    }
+
+    fn lock() -> std::sync::MutexGuard<'static, Vec<(PathBuf, &'static str)>> {
+        match ORDER.lock() {
+            Ok(order) => order,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+}
+
+/// Warms and activates every tenant the daemon is configured to serve, before the surface exists.
+///
+/// The set is the configured peer set plus whatever tenant directories already exist under the
+/// root: the peer table is what the spec calls "configured" (`tenant-authority.md` §1.5), and a
+/// directory an earlier start created is warmed too, so a first-use open of a tenant added later is
+/// the only path that can still meet a cold tenant.
+///
+/// Both halves are warmed here. The database is opened and migrated by `for_tenant` on the cache;
+/// the document repository is opened by `TenantRepos::for_tenant`, which refuses a leaf that is not
+/// a usable store — so a broken repository fails the start instead of surfacing as a first write's
+/// or the sweeper's error under a bound socket.
+///
+/// The activation transaction is idempotent (`write-entry-orchestration.md` §6.3), so a restart
+/// seeds nothing and writes nothing: this call is the D5 startup point, not a one-shot. The answer
+/// is how many `legacy_occupied` claims this start seeded, which is zero on every start but the
+/// first.
+async fn activate_tenants(
+    tenants: &TenantAuthorities,
+    repos: &TenantRepos,
+    config: &DaemonConfig,
+    root: &Path,
+) -> Result<u64, DaemonError> {
+    #[cfg(not(test))]
+    let _ = root;
+    let mut names: BTreeSet<String> = config
+        .peers
+        .values()
+        .map(|peer| peer.tenant.clone())
+        .collect();
+    match tenants.tenant_names() {
+        SpokeResult::Ok(existing) => names.extend(existing),
+        SpokeResult::Reject(reject) => {
+            return Err(DaemonError::Store(format!(
+                "{}: {}",
+                reject.code, reject.message
+            )))
+        }
+    }
+    let mut seeded = 0u64;
+    for tenant in names {
+        let db = match tenants.for_tenant(&tenant).await {
+            SpokeResult::Ok(db) => db,
+            SpokeResult::Reject(reject) => {
+                return Err(DaemonError::Store(format!(
+                    "tenant {tenant}: {}: {}",
+                    reject.code, reject.message
+                )))
+            }
+        };
+        if let SpokeResult::Reject(reject) = repos.for_tenant(&tenant).await {
+            return Err(DaemonError::Store(format!(
+                "tenant {tenant}: {}: {}",
+                reject.code, reject.message
+            )));
+        }
+        match activation::activate(&db.pool).await {
+            SpokeResult::Ok(count) => {
+                #[cfg(test)]
+                trace::record(root, "activate");
+                seeded += count;
+            }
+            SpokeResult::Reject(reject) => {
+                return Err(DaemonError::Store(format!(
+                    "tenant {tenant}: {}: {}",
+                    reject.code, reject.message
+                )))
+            }
+        }
+    }
+    Ok(seeded)
+}
+
+/// Starts the sweeper task and answers its stop signal beside its handle.
+///
+/// The caller holds both: it signals on the way out and awaits the handle before the pools close, so
+/// a pass never outlives the authority it reads (`write-entry-orchestration.md` §5.4).
+fn start_sweeper(
+    tenants: &Arc<TenantAuthorities>,
+    repos: &Arc<TenantRepos>,
+    root: &Path,
+) -> (
+    tokio::sync::watch::Sender<bool>,
+    tokio::task::JoinHandle<()>,
+) {
+    let sweeper = Arc::new(Sweeper::new(
+        Arc::clone(tenants),
+        Arc::clone(repos),
+        SWEEP_TTL,
+        SWEEP_PASS_BUDGET,
+    ));
+    let (stop, stopping) = tokio::sync::watch::channel(false);
+    #[cfg(test)]
+    trace::record(root, "sweeper-start");
+    let task = tokio::spawn(sweep_until_stopped(sweeper, root.to_path_buf(), stopping));
+    (stop, task)
+}
+
+/// One sweeper task's life: a pass at once, then one per interval, until the stop signal fires.
+///
+/// The stop is checked before every dispatch, so an already-signalled task — one stopped before it
+/// first ran — performs no pass at all, and a signal that arrives in the same poll as a due tick
+/// wins the biased select. A pass already in flight is awaited before the loop notices the stop, so
+/// the task's end is the pass's end.
+async fn sweep_until_stopped(
+    sweeper: Arc<Sweeper>,
+    root: PathBuf,
+    mut stopping: tokio::sync::watch::Receiver<bool>,
+) {
+    // The trace lives under `cfg(test)`; production carries no path through this loop.
+    #[cfg(not(test))]
+    let _ = root;
+    let mut ticks = tokio::time::interval(SWEEP_INTERVAL);
+    // A tick missed while a pass ran is skipped, not coalesced into a burst of passes.
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        // Stop first: a signal that is already set — including one sent before this task first ran
+        // — ends the loop before the interval's immediate first tick can dispatch a pass.
+        if *stopping.borrow() {
+            break;
+        }
+        // Stop wins the poll too, so a signal arriving in the same poll as a due tick starts no
+        // further pass. `changed()` also resolves when the sender is dropped: that is a stop.
+        tokio::select! {
+            biased;
+            _ = stopping.changed() => break,
+            _ = ticks.tick() => {}
+        }
+        if *stopping.borrow() {
+            break;
+        }
+        // The store's settlement path is blocking, so one pass owns a blocking thread and the task
+        // awaits it: two passes never overlap (§5.4). A stop that lands during a pass is honoured
+        // after it — a pass in flight is awaited, not abandoned, and the pass itself observes the
+        // watch between rows and tenants, so a backlog of unreleasable intents cannot hold this
+        // join open past the signal (QC3-P2-3).
+        let passing = Arc::clone(&sweeper);
+        let stop_probe = stopping.clone();
+        #[cfg(test)]
+        let (park_root, park_watch) = (root.clone(), stopping.clone());
+        match tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            park_before_pass(&park_root, &park_watch);
+            passing.run_once_until(&|| *stop_probe.borrow())
+        })
+        .await
+        {
+            Ok(Ok(report)) => {
+                #[cfg(test)]
+                trace::record(&root, "sweeper-tick");
+                log_pass(&report)
+            }
+            Ok(Err(reject)) => eprintln!(
+                "mindcore sweeper: the pass refused: {}: {}",
+                reject.code, reject.message
+            ),
+            Err(error) => eprintln!("mindcore sweeper: the pass task failed: {error}"),
+        }
+    }
+    // The worker's own last act, so the join this start performs is observable from inside the
+    // task: an exit mark means this task ended, not that the supervisor said so.
+    #[cfg(test)]
+    trace::record(&root, "sweeper-exit");
+}
+
+/// The in-flight seam: parks the pass that runs on a blocking thread until a test releases it.
+///
+/// A stop that lands during a pass must be honoured after it, and that window is otherwise
+/// unreachable from this crate — the pass is fast and the store's own park is internal to
+/// `mindcore-spoke`. Under `cfg(test)` a test arms this for one authority root before spawning the
+/// task, and only that root's pass is parked: two tests' sweepers run in parallel, and an unkeyed
+/// arm would let one test's pass take another's.
+///
+/// The parked pass hands out its own `watch::Receiver`, so a test can wait until the shutdown has
+/// actually written the stop before releasing it — the supervisor writes it, and releasing earlier
+/// would let the pass finish before the stop was recorded.
+#[cfg(test)]
+fn park_before_pass(root: &Path, stopping: &tokio::sync::watch::Receiver<bool>) {
+    let Some(mut seam) = take_pass_park(root) else {
+        return;
+    };
+    *seam.watch.lock().expect("pass watch slot") = Some(stopping.clone());
+    let _ = seam.started.send(());
+    let _ = seam.release.blocking_recv();
+}
+
+#[cfg(test)]
+struct PassPark {
+    started: tokio::sync::mpsc::UnboundedSender<()>,
+    release: tokio::sync::mpsc::UnboundedReceiver<()>,
+    /// The parked pass's own view of the stop watch, published when the pass parks.
+    watch: Arc<Mutex<Option<tokio::sync::watch::Receiver<bool>>>>,
+}
+
+#[cfg(test)]
+static PASS_PARK: Mutex<Vec<(PathBuf, PassPark)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn pass_park_key(root: &Path) -> PathBuf {
+    std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
+}
+
+/// Removes the arm registered for `root`, leaving every other root's arm in place.
+#[cfg(test)]
+fn take_pass_park(root: &Path) -> Option<PassPark> {
+    let key = pass_park_key(root);
+    let mut armed = PASS_PARK.lock().expect("pass park lock");
+    let index = armed
+        .iter()
+        .position(|(path, _)| pass_park_key(path) == key)?;
+    Some(armed.remove(index).1)
+}
+
+/// What a test holds to drive one root's parked pass.
+#[cfg(test)]
+struct PassArm {
+    started: tokio::sync::mpsc::UnboundedReceiver<()>,
+    release: tokio::sync::mpsc::UnboundedSender<()>,
+    /// Filled by the pass when it parks: the stop watch it will observe.
+    watch: Arc<Mutex<Option<tokio::sync::watch::Receiver<bool>>>>,
+}
+
+#[cfg(test)]
+fn arm_pass_park(root: &Path) -> PassArm {
+    let (started, started_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (release_tx, release) = tokio::sync::mpsc::unbounded_channel();
+    let watch = Arc::new(Mutex::new(None));
+    PASS_PARK.lock().expect("pass park lock").push((
+        root.to_path_buf(),
+        PassPark {
+            started,
+            release,
+            watch: Arc::clone(&watch),
+        },
+    ));
+    PassArm {
+        started: started_rx,
+        release: release_tx,
+        watch,
+    }
+}
+
+/// One line per pass with the report's counts, and one per failure (§5.4).
+fn log_pass(report: &SweepReport) {
+    eprintln!(
+        "mindcore sweeper: settled {} released {} skipped {} failures {}",
+        report.settled.len(),
+        report.released.len(),
+        report.skipped.len(),
+        report.failures
+    );
 }
 
 /// One connection's session id: `<unix nanos>-<connection ordinal>`.
@@ -936,6 +1325,26 @@ fn check_is_own(socket_path: &Path, owned: SocketIdentity) -> Result<Occupant, S
 /// destroyed. The one removal on a start re-checks the identity it just took, so a socket swapped
 /// in between the probe and the unlink survives.
 async fn listen(config: &DaemonConfig) -> Result<BoundSocket, DaemonError> {
+    let bound = bind_name(config).await?;
+    // The bind itself, not the later handoff: the name exists and would accept a dial from here.
+    // The step is recorded only for a name that really is a socket, so the ordering test's
+    // sequence cannot pass on an event that says a bind was intended rather than performed.
+    #[cfg(test)]
+    trace::record(&config.store_path, bound_step(&config.socket_path));
+    Ok(bound)
+}
+
+/// `bound` for a name that is a socket, and a step the ordering test rejects otherwise.
+#[cfg(test)]
+fn bound_step(socket_path: &Path) -> &'static str {
+    match std::fs::symlink_metadata(socket_path) {
+        Ok(metadata) if metadata.file_type().is_socket() => "bound",
+        _ => "bound-without-a-socket",
+    }
+}
+
+/// The bind proper, so `listen` records the one instant the name exists.
+async fn bind_name(config: &DaemonConfig) -> Result<BoundSocket, DaemonError> {
     let socket_path = &config.socket_path;
     let fail = |fault: String| DaemonError::Socket(format!("{}: {fault}", socket_path.display()));
 
@@ -1170,7 +1579,8 @@ mod tests {
         /// answers as many assemblies as a test needs.
         fn serve(self) -> MindcoreServe {
             let tenants = self.tenants();
-            MindcoreServe::new(self.store, tenants, false, |_| Ok(()))
+            let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
+            MindcoreServe::new(self.store, tenants, repos, false, |_| Ok(()))
         }
     }
 
@@ -2337,8 +2747,9 @@ mod tests {
                 SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
             },
         );
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
         let surface = expect_ok(
-            MindcoreServe::new(store, tenants, false, |_| Ok(()))
+            MindcoreServe::new(store, tenants, repos, false, |_| Ok(()))
                 .surface(faces(&config))
                 .await,
             "assemble the surface the start serves",
@@ -2537,8 +2948,9 @@ mod tests {
             store,
             tenants,
         } = Fixture::open().await;
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
         let surface = expect_ok(
-            MindcoreServe::new(store, tenants, false, |_| Ok(()))
+            MindcoreServe::new(store, tenants, repos, false, |_| Ok(()))
                 .surface(faces(&config))
                 .await,
             "assemble the surface the connection serves",
@@ -2586,8 +2998,9 @@ mod tests {
             store,
             tenants,
         } = Fixture::open().await;
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
         let surface = expect_ok(
-            MindcoreServe::new(store, tenants, false, |_| Ok(()))
+            MindcoreServe::new(store, tenants, repos, false, |_| Ok(()))
                 .surface(faces(&config))
                 .await,
             "assemble the surface the connection serves",
@@ -2645,5 +3058,475 @@ mod tests {
             "no responder was registered after the snapshot"
         );
         drop(resume);
+    }
+
+    // ── Startup activation and the sweeper's lifetime (§6, §5.4) ─────────────
+
+    /// Three configured peers on three distinct tenants. `initech` gets no directory before the
+    /// start, so only the peer table can explain its authority existing afterwards.
+    fn three_tenant_config(dir: &Path) -> DaemonConfig {
+        let mut config = config(dir);
+        for (peer, principal, tenant) in [
+            ("peer-b", "prn_b", "globex"),
+            ("peer-c", "prn_c", "initech"),
+        ] {
+            config.peers.insert(
+                peer.to_string(),
+                PeerConfig {
+                    public_key: SEED.to_string(),
+                    principal: principal.to_string(),
+                    tenant: tenant.to_string(),
+                },
+            );
+        }
+        config
+    }
+
+    fn reason(reject: &spoke_operations::SpokeReject) -> Option<&str> {
+        reject.details.as_ref()?.get("reason")?.as_str()
+    }
+
+    /// One expired, attempt-less intent for `prn_a`, written before the start so the first pass
+    /// has work: R3 alone releases it, which is the pass's cheapest path.
+    async fn seed_expired_intent(root: &Path) {
+        let authorities = Arc::new(expect_ok(
+            TenantAuthorities::open(root.to_path_buf()).await,
+            "the authority root",
+        ));
+        let db = expect_ok(authorities.for_tenant("acme").await, "acme");
+        let digest = "0".repeat(64);
+        let targets = [mindcore_sqlite::entry::AdmittedTarget {
+            collection: "mind_wren",
+            entry_id: "spec.swept",
+            operation: mindcore_sqlite::entry::TargetOperation::Create,
+        }];
+        expect_ok(
+            mindcore_sqlite::entry::insert_intent(
+                &db.pool,
+                &mindcore_sqlite::entry::NewIntent {
+                    principal_id: "prn_a",
+                    request_id: "req-swept",
+                    session_id: "session-1",
+                    request_digest: &digest,
+                    tool: "knowledge-port",
+                    compiler: "canonical-knowledge/2",
+                    targets: &targets,
+                    dependencies: &[],
+                    lease_expires_at: "2020-01-01T00:00:00.000000000Z",
+                },
+            )
+            .await,
+            "seed the expired intent",
+        );
+        db.pool.close().await;
+    }
+
+    /// §6 and §5.4 in one start: every configured tenant activates before the socket exists, a
+    /// labelled write refuses `ACTIVATION_REQUIRED` before that point and passes the same check
+    /// after it, and the sweeper task starts, ticks (a stop lands inside the parked pass, so the
+    /// seeded intent is left for the next one) and is joined before the pools close.
+    ///
+    /// Single-threaded on purpose: the stop write, the join record and the pool close are all on one
+    /// task's poll sequence, so removing the join cannot be hidden by a worker thread that resumed
+    /// the test in the window between them. The sweeper's own pass still runs on `spawn_blocking`'s
+    /// pool, which is thread-independent.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_start_activates_every_tenant_before_it_binds_and_sweeps_inside_the_pools() {
+        let dir = TempDir::new().expect("temporary directory");
+        let config = three_tenant_config(dir.path());
+        let store_path =
+            crate::lock::canonical_store_path(&config.store_path).expect("resolve the store path");
+        seed_expired_intent(&store_path).await;
+
+        // Before the start, the labelled write's first check — the gate's own marker read — refuses
+        // both tenants, and neither repository has been created by it.
+        let before = Arc::new(expect_ok(
+            TenantAuthorities::open(store_path.clone()).await,
+            "the authority root",
+        ));
+        for tenant in ["acme", "globex"] {
+            let db = expect_ok(before.for_tenant(tenant).await, tenant);
+            match activation::require_activated(&db.pool).await {
+                SpokeResult::Reject(reject) => assert_eq!(
+                    reason(&reject),
+                    Some(activation::ACTIVATION_REQUIRED),
+                    "{tenant} refuses before the start"
+                ),
+                SpokeResult::Ok(()) => panic!("{tenant} must not be active before the start"),
+            }
+            assert!(
+                !db.repo_path.exists(),
+                "{tenant}'s repository is created by the start, not by the refusal"
+            );
+        }
+        drop(before);
+
+        let lock = StoreLock::acquire(&store_path).expect("take the lock");
+        let stop = install_shutdown(&store_path);
+        // The first pass is held in flight, so the stop below lands inside it: the ordering's
+        // sweeper clauses are then about a real pass and a real task end, not an idle loop. The arm
+        // is keyed to this root, so a parallel test's sweeper cannot take it.
+        let arm = arm_pass_park(&store_path);
+        let starting = tokio::spawn(run(config.clone(), store_path.clone(), lock));
+        // The socket's own existence is the bind artifact: the start's `bound` step is recorded only
+        // for a name that really is a socket, and this dial proves the name accepts.
+        wait_for_step(&store_path, "bound").await;
+        assert!(
+            std::fs::symlink_metadata(&config.socket_path)
+                .expect("the socket name exists")
+                .file_type()
+                .is_socket(),
+            "the ordering's bind really created {}",
+            config.socket_path.display()
+        );
+        let dial = UnixStream::connect(&config.socket_path)
+            .await
+            .expect("the bound name accepts a dial");
+        drop(dial);
+        let PassArm {
+            mut started,
+            release,
+            watch,
+        } = arm;
+        tokio::time::timeout(std::time::Duration::from_secs(10), started.recv())
+            .await
+            .expect("the sweeper's first pass parks within the budget — a lost arm fails here")
+            .expect("the sweeper's first pass started");
+        // Stop with the pass in flight. `stop.send` only reaches `run`; the sweeper's own watch is
+        // written when `run` is scheduled, so the pass stays parked until that write is observed.
+        stop.send(()).expect("stop the in-process start");
+        let mut seen = watch
+            .lock()
+            .expect("pass watch slot")
+            .clone()
+            .expect("the parked pass publishes its stop watch");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            seen.wait_for(|stopped| *stopped),
+        )
+        .await
+        .expect("the shutdown writes the sweeper's stop")
+        .expect("the watch outlives the write");
+        // The stop is recorded and the pass is still in flight: nothing may have crossed the join
+        // boundary yet, so a dropped join cannot produce the sequence below.
+        assert!(
+            !starting.is_finished(),
+            "the start still waits for the pass it parked"
+        );
+        assert!(
+            !trace::steps(&store_path).contains(&"sweeper-joined"),
+            "the join boundary has not been crossed: {:?}",
+            trace::steps(&store_path)
+        );
+        release.send(()).expect("release the in-flight pass");
+        starting
+            .await
+            .expect("the start task")
+            .expect("the start serves and drains");
+
+        assert_eq!(
+            trace::steps(&store_path),
+            vec![
+                "activate",
+                "activate",
+                "activate",
+                "surface",
+                "bound",
+                "sweeper-start",
+                "sweeper-tick",
+                "sweeper-exit",
+                "sweeper-joined",
+                "pool-close",
+            ],
+            "activation precedes the real bind; the sweeper's task exits and is joined before the \
+             pools close"
+        );
+        assert!(
+            !config.socket_path.exists(),
+            "the drain removed the name it bound"
+        );
+        // The exit mark is written by the task itself, after its loop; the join mark by the start,
+        // after awaiting the handle. Their order is the task's own end before the pools close.
+        let steps = trace::steps(&store_path);
+        let exit = steps.iter().position(|step| *step == "sweeper-exit");
+        let joined = steps.iter().position(|step| *step == "sweeper-joined");
+        assert!(
+            matches!((exit, joined), (Some(exit), Some(joined)) if exit < joined),
+            "the sweeper task ended before the start joined it: {steps:?}"
+        );
+        assert!(
+            steps.iter().filter(|step| **step == "sweeper-tick").count() == 1,
+            "a stopped sweeper performs no further pass: {steps:?}"
+        );
+
+        // After the start, every configured tenant passes the same check and every authority
+        // exists on disk — including `initech`, whose directory the configuration alone created.
+        let after = Arc::new(expect_ok(
+            TenantAuthorities::open(store_path.clone()).await,
+            "the authority root",
+        ));
+        for tenant in ["acme", "globex", "initech"] {
+            let db = expect_ok(after.for_tenant(tenant).await, tenant);
+            expect_ok(
+                activation::require_activated(&db.pool).await,
+                "a labelled write's first check after the start",
+            );
+            assert!(
+                db.repo_path.join("HEAD").is_file(),
+                "{tenant}'s document store is warmed by the start"
+            );
+        }
+
+        // The tick ran under a stop that landed before its first unit: the seeded intent is still
+        // `staging`, because a pass the stop reached ahead of its work schedules no row (QC3-P2-3)
+        // — and no further pass runs after the signal.
+        let acme = expect_ok(after.for_tenant("acme").await, "acme");
+        let intent = expect_ok(
+            mindcore_sqlite::entry::read_intent(&acme.pool, "prn_a", "req-swept").await,
+            "read the swept intent",
+        )
+        .expect("the intent survives the stopped pass");
+        assert_eq!(
+            intent.state,
+            mindcore_sqlite::entry::IntentState::Staging,
+            "a pass the stop reached before its first unit schedules no row"
+        );
+
+        // The expiry itself, free of the stop: one unimpeded pass over the same authority root
+        // releases what the start's pass left behind.
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&after)));
+        let sweeper = Sweeper::new(
+            Arc::clone(&after),
+            Arc::clone(&repos),
+            SWEEP_TTL,
+            SWEEP_PASS_BUDGET,
+        );
+        let report = tokio::task::spawn_blocking(move || sweeper.run_once())
+            .await
+            .expect("the sweep task")
+            .expect("the pass");
+        assert_eq!(
+            report.released,
+            vec!["req-swept".to_string()],
+            "the expired intent the sweep found is released"
+        );
+    }
+
+    /// §1.7 and §6: the startup phase warms the document repository too, so a broken one is a start
+    /// failure reported before the bind rather than a first write's or the sweeper's error under a
+    /// bound socket.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_broken_tenant_repository_fails_the_start_before_it_binds() {
+        let dir = TempDir::new().expect("temporary directory");
+        let config = config(dir.path());
+        let store_path =
+            crate::lock::canonical_store_path(&config.store_path).expect("resolve the store path");
+        // A `knowledge.git` directory holding a working tree's `.git` is refused by the store's
+        // `init`, which is the leaf check the warm runs.
+        let repository = store_path
+            .join("tenants")
+            .join("acme")
+            .join("knowledge.git");
+        std::fs::create_dir_all(repository.join(".git")).expect("a working tree's repository");
+
+        let lock = StoreLock::acquire(&store_path).expect("take the lock");
+        // Bounded: a start that warmed only SQLite would reach `listen` and serve, so a regression
+        // fails on this budget instead of hanging the test.
+        let failure = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            run(config.clone(), store_path.clone(), lock),
+        )
+        .await
+        .expect("the start refuses instead of serving with a broken repository")
+        .expect_err("a broken repository fails the start");
+        assert!(
+            matches!(failure, DaemonError::Store(_)),
+            "the repository refusal is a store failure: {failure:?}"
+        );
+        assert!(
+            failure.to_string().contains("acme"),
+            "the refusal names the tenant: {failure}"
+        );
+        assert!(
+            !config.socket_path.exists(),
+            "the start refused before it bound anything"
+        );
+        assert!(
+            !trace::steps(&store_path).contains(&"bound"),
+            "no bind step was recorded: {:?}",
+            trace::steps(&store_path)
+        );
+    }
+
+    /// §5.4: a stop is honoured before any further dispatch. An already-signalled task performs no
+    /// pass at all, and a stop that lands while the first pass is in flight lets that pass finish and
+    /// starts no second one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stopped_sweeper_dispatches_no_further_pass() {
+        let dir = TempDir::new().expect("temporary directory");
+        let config = config(dir.path());
+        let store_path = config.store_path.clone();
+        let tenants = Arc::new(expect_ok(
+            TenantAuthorities::open(store_path.clone()).await,
+            "the authority root",
+        ));
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
+        let sweeper = Arc::new(Sweeper::new(
+            Arc::clone(&tenants),
+            Arc::clone(&repos),
+            SWEEP_TTL,
+            SWEEP_PASS_BUDGET,
+        ));
+
+        // Already stopped before the task first ran: no pass.
+        let (stop, stopping) = tokio::sync::watch::channel(false);
+        stop.send_replace(true);
+        sweep_until_stopped(Arc::clone(&sweeper), store_path.clone(), stopping).await;
+        assert_eq!(
+            trace::steps(&store_path),
+            vec!["sweeper-exit"],
+            "an already-stopped sweeper performed no pass: it only exits"
+        );
+
+        // A stop that lands after a pass has run ends the loop at the next poll, so the task exits
+        // without waiting out the interval and without a second pass.
+        let (stop, stopping) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(sweep_until_stopped(
+            Arc::clone(&sweeper),
+            store_path.clone(),
+            stopping,
+        ));
+        wait_for_step(&store_path, "sweeper-tick").await;
+        stop.send_replace(true);
+        tokio::time::timeout(std::time::Duration::from_secs(10), task)
+            .await
+            .expect("the stopped task exits instead of sleeping out the interval")
+            .expect("the sweeper task");
+        let steps = trace::steps(&store_path);
+        assert_eq!(
+            steps.iter().filter(|step| **step == "sweeper-tick").count(),
+            1,
+            "one pass, and none after the stop: {steps:?}"
+        );
+        assert!(
+            steps.last() == Some(&"sweeper-exit"),
+            "the task exited last: {steps:?}"
+        );
+    }
+
+    /// The park seam is keyed to the root that armed it: two sweepers of two roots can run in
+    /// parallel, and neither may take the other's arm.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_pass_park_is_keyed_to_the_root_that_armed_it() {
+        let dir = TempDir::new().expect("temporary directory");
+        let acme = dir.path().join("acme-root");
+        let globex = dir.path().join("globex-root");
+        let first = arm_pass_park(&acme);
+        let second = arm_pass_park(&globex);
+        assert!(
+            !Arc::ptr_eq(&first.watch, &second.watch),
+            "each arm publishes to its own slot"
+        );
+
+        // A root that never armed anything takes nothing. This is the expectation an unkeyed
+        // `pop()` cannot satisfy, so the seam cannot pass by stack order.
+        let initech = dir.path().join("initech-root");
+        assert!(
+            take_pass_park(&initech).is_none(),
+            "an unregistered root takes no arm"
+        );
+
+        let taken = take_pass_park(&globex).expect("globex's arm is the one its root takes");
+        assert!(
+            Arc::ptr_eq(&taken.watch, &second.watch),
+            "the arm taken is the one armed for that root"
+        );
+        let taken = take_pass_park(&acme).expect("acme's arm is still its own");
+        assert!(
+            Arc::ptr_eq(&taken.watch, &first.watch),
+            "the arm taken is the one armed for that root"
+        );
+        assert!(take_pass_park(&acme).is_none(), "an arm is taken once");
+        drop(first);
+    }
+
+    /// A second start seeds nothing: the seed's own answer is its row count, so zero is the proof
+    /// that the restart wrote no claim — and the marker's early return is why.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_second_start_activates_nothing_and_writes_no_state() {
+        let dir = TempDir::new().expect("temporary directory");
+        let config = config(dir.path());
+        let store_path = config.store_path.clone();
+        let tenants = Arc::new(expect_ok(
+            TenantAuthorities::open(store_path.clone()).await,
+            "the authority root",
+        ));
+        let db = expect_ok(tenants.for_tenant("acme").await, "acme");
+        seed_spec_row(&db, "spec.a").await;
+        let repos = TenantRepos::new(Arc::clone(&tenants));
+
+        assert_eq!(
+            activate_tenants(&tenants, &repos, &config, &config.store_path)
+                .await
+                .expect("the first start"),
+            1,
+            "the first start seeds the row that existed before it"
+        );
+        assert_eq!(
+            activate_tenants(&tenants, &repos, &config, &config.store_path)
+                .await
+                .expect("the restart"),
+            0,
+            "the second start seeds nothing"
+        );
+        assert!(
+            expect_ok(
+                mindcore_sqlite::entry::is_activated(&db.pool).await,
+                "read the marker"
+            ),
+            "the marker survives the restart"
+        );
+        assert_eq!(
+            expect_ok(
+                mindcore_sqlite::entry::read_claim(&db.pool, "mind_wren", "spec.a").await,
+                "read the seeded claim",
+            )
+            .map(|claim| claim.state),
+            Some(mindcore_sqlite::entry::ClaimState::LegacyOccupied),
+            "the one claim is the first start's, unchanged by the restart"
+        );
+    }
+
+    /// One dynamic `spec.` row, written the way the legacy path writes one.
+    async fn seed_spec_row(db: &mindcore_sqlite::TenantDb, entry_id: &str) {
+        let entry: spoke_schemas::KnowledgeEntry = serde_json::from_value(json!({
+            "schema_version": 1,
+            "entry_id": entry_id,
+            "entry_type": "note",
+            "canonical_name": format!("{entry_id} name"),
+            "status": "confirmed",
+            "body": {},
+            "extensions": {},
+        }))
+        .expect("entry JSON matches the schema");
+        let mut tx = db.pool.begin().await.expect("begin");
+        expect_ok(
+            mindcore_sqlite::write_entry(&mut tx, "mind_wren", entry, None).await,
+            "seed the dynamic row",
+        );
+        tx.commit().await.expect("commit the row");
+    }
+
+    /// Waits, bounded, until `root`'s start recorded `step`.
+    async fn wait_for_step(root: &Path, step: &str) {
+        let started = std::time::Instant::now();
+        while !trace::steps(root).contains(&step) {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "the start never reached {step:?}: {:?}",
+                trace::steps(root)
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
     }
 }

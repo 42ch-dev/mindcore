@@ -37,8 +37,9 @@ use serde_json::Value;
 use mindcore_base::ids::SpaceId;
 use mindcore_spi::{EmbeddingIdentity, MindWorkflows, SpiError, SpiMindWorkflows};
 use mindcore_spoke::{
-    admitted_mind, authorize_knowledge, is_mind_admission_refusal, MemoryWorkflowBinding,
-    MindHistoryPort, MindKnowledgePort, ServedMemory, TRANSFER_OPERATIONS,
+    admitted_mind, authorize_knowledge, entry::split::SplitKnowledgePort, entry::TenantRepos,
+    is_mind_admission_refusal, MemoryWorkflowBinding, MindHistoryPort, MindKnowledgePort,
+    ServedMemory, TRANSFER_OPERATIONS,
 };
 use mindcore_sqlite::{
     bind_caller, principal_tenant, validate_admission_scope, vectors, MindStore,
@@ -105,6 +106,9 @@ fn reserved_tools() -> Vec<&'static str> {
 pub struct MindcoreServe {
     store: MindStore,
     tenants: Arc<TenantAuthorities>,
+    /// The process's one document-store cache, warmed by the host at startup and reused by the
+    /// sweeper and by every connection's write split (`tenant-authority.md` §1.5).
+    repos: Arc<TenantRepos>,
     reflections: bool,
     publish: Arc<JournalPublisher>,
 }
@@ -114,7 +118,11 @@ pub struct MindcoreServe {
 type JournalPublisher = dyn Fn(&[Value]) -> Result<(), SpiError> + Send + Sync;
 
 impl MindcoreServe {
-    /// Build over the host's store and its tenant authority cache.
+    /// Build over the host's store, its tenant authority cache and its document-store cache.
+    ///
+    /// `repos` is the cache the host already warmed at startup: the sweeper and every served write
+    /// split share it, so no connection pays a first labelled write for a repository open and
+    /// recovery (`tenant-authority.md` §1.5).
     ///
     /// `reflections` matches the memory adapter instance the host serves. `publish` is the
     /// host's journal publisher: a settlement leg without one is refused by the binding, and the
@@ -122,12 +130,14 @@ impl MindcoreServe {
     pub fn new(
         store: MindStore,
         tenants: Arc<TenantAuthorities>,
+        repos: Arc<TenantRepos>,
         reflections: bool,
         publish: impl Fn(&[Value]) -> Result<(), SpiError> + Send + Sync + 'static,
     ) -> Self {
         Self {
             store,
             tenants,
+            repos,
             reflections,
             publish: Arc::new(publish),
         }
@@ -194,6 +204,7 @@ impl MindcoreServe {
         let knowledge = faces.knowledge.then(|| KnowledgeFaces {
             routed: Arc::new(RoutedKnowledgeStore::new(Arc::clone(&self.tenants))),
             tenants: Arc::clone(&self.tenants),
+            repos: Arc::clone(&self.repos),
             principals: Arc::clone(&principals),
             principal_tenants: Arc::clone(&faces.principal_tenants),
             history: faces.history,
@@ -273,13 +284,20 @@ impl MindcoreServe {
 /// commit's attribution can name the connection rather than a process-wide value.
 fn scoped_knowledge(
     tenants: &Arc<TenantAuthorities>,
+    repos: &Arc<TenantRepos>,
     principals: MemoryAdmission,
     routed: &Arc<RoutedKnowledgeStore>,
     session: &str,
 ) -> Arc<RemoteScopedKnowledgeFace> {
     let routed_store: Arc<dyn ScopedKnowledgePort + Send + Sync> = routed.clone();
-    let store: Arc<dyn ScopedKnowledgePort + Send + Sync> =
-        Arc::new(MindKnowledgePort::new(Arc::clone(tenants), routed_store));
+    let store: Arc<dyn ScopedKnowledgePort + Send + Sync> = Arc::new(MindKnowledgePort::new(
+        Arc::clone(tenants),
+        Arc::new(SplitKnowledgePort::new(
+            Arc::clone(tenants),
+            routed_store,
+            Arc::clone(repos),
+        )),
+    ));
     let tenant_cache = Arc::clone(tenants);
     let session = session.to_string();
     let admission: ScopedKnowledgeAdmission = Arc::new(move |peer_id, selector| {
@@ -734,6 +752,10 @@ pub struct MindcoreSurface {
 struct KnowledgeFaces {
     routed: Arc<RoutedKnowledgeStore>,
     tenants: Arc<TenantAuthorities>,
+    /// The process's one document-store cache, shared with the host's startup warm and its sweeper:
+    /// a session adds only its binding, never a second cache that would reopen and recover the
+    /// tenant's repository on its first labelled write.
+    repos: Arc<TenantRepos>,
     principals: MemoryAdmission,
     principal_tenants: Arc<BTreeMap<String, String>>,
     /// Whether the history face is composed beside the knowledge face.
@@ -758,6 +780,7 @@ impl MindcoreSurface {
         };
         let knowledge = scoped_knowledge(
             &faces.tenants,
+            &faces.repos,
             Arc::clone(&faces.principals),
             &faces.routed,
             session,

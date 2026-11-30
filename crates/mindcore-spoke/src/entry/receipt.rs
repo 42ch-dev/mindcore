@@ -95,19 +95,52 @@ pub async fn receipt(
     principal_id: &str,
     request_id: &str,
 ) -> SpokeResult<Receipt> {
+    match receipt_with(pool, store, principal_id, request_id).await {
+        SpokeResult::Ok((answer, _)) => SpokeResult::Ok(answer),
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
+}
+
+/// The same decision, carrying whether **this call** wrote the terminal row.
+///
+/// A terminal answer with `written == false` means the row was already terminal: this call
+/// answered from a receipt a concurrent repair wrote (or from one that was stored before the call
+/// began), so a caller that counts settlements must not count it as its own work.
+pub async fn receipt_with(
+    pool: &SqlitePool,
+    store: &GitDocumentStore,
+    principal_id: &str,
+    request_id: &str,
+) -> SpokeResult<(Receipt, bool)> {
     // 1. The intent row for this principal's request. An absent key is unknown before the store is
     //    consulted at all: another principal's records under the same id are not this request's.
     let intent = ok!(read_intent(pool, principal_id, request_id).await);
     let Some(intent) = intent else {
-        return SpokeResult::Ok(Receipt::Unknown);
+        return SpokeResult::Ok((Receipt::Unknown, false));
     };
+    receipt_of(pool, store, &intent).await
+}
 
+/// The decider over a row the caller already holds.
+///
+/// [`receipt_with`] reads the row itself, which is the right shape for a caller that answers from
+/// `(principal_id, request_id)` alone. A caller that read the row moments before it decided — the
+/// sweeper selects the expired rows and reads each before it may release it — hands that snapshot
+/// here instead, so the tenant's single connection answers the row once per pass instead of twice.
+/// D41's freshness is untouched: the closing row read still compares `attempt_seq`, so a row that
+/// moved after the caller's read answers `in_flight` exactly as it would behind a fresh read.
+pub(crate) async fn receipt_of(
+    pool: &SqlitePool,
+    store: &GitDocumentStore,
+    intent: &WriteIntent,
+) -> SpokeResult<(Receipt, bool)> {
     // 2. The persisted receipt wins: a repaired row answers the same state after every restart.
+    //    No write happened in this call — the receipt was stored before it began.
     if let Some(stored) = intent.receipt {
-        return SpokeResult::Ok(answer(stored, ok!(stored_outcomes(&intent))));
+        return SpokeResult::Ok((answer(stored, ok!(stored_outcomes(intent))), false));
     }
 
-    let operation = ok!(operation(principal_id, request_id));
+    let operation = ok!(operation(&intent.principal_id, &intent.request_id));
 
     // 3. The transient facts are read first, then the monotone ones, then the row again (§2.2,
     //    "The monotone facts are read last, and after the marker"): a settlement that lands before
@@ -133,7 +166,7 @@ pub async fn receipt(
     // A recorded candidate proved by `(base, candidate)`: one ref read when the head is the base
     // (not published, in-flight poll cheap), outright publication when it is the candidate, and one
     // ancestry query for any other head. The repair persists its answer.
-    let witness = ok!(head_evidence(pool, store, &intent).await);
+    let witness = ok!(head_evidence(pool, store, intent).await);
 
     #[cfg(test)]
     gate::park_armed(&format!("receipt-settled:{}", operation.key()));
@@ -144,14 +177,14 @@ pub async fn receipt(
     // 4. The settled record is the decision: it wins over a witness that suggests `committed` when
     //    any target it names is unpublished, and its outcomes are what I2 persists.
     if let Some(record) = settled {
-        return settle_from_record(pool, store, &intent, &record).await;
+        return settle_from_record(pool, store, intent, &record).await;
     }
     if let Some(outcomes) = witness {
-        ok!(repair(pool, store, &intent, ReceiptState::Committed, &outcomes).await);
-        return SpokeResult::Ok(Receipt::Committed(outcomes));
+        let wrote = ok!(repair(pool, store, intent, ReceiptState::Committed, &outcomes).await);
+        return SpokeResult::Ok((Receipt::Committed(outcomes), wrote));
     }
     if decided || live {
-        return SpokeResult::Ok(Receipt::InFlight);
+        return SpokeResult::Ok((Receipt::InFlight, false));
     }
 
     // 5. A generation that moved under this call can still be about to publish: a retry installs its
@@ -159,29 +192,32 @@ pub async fn receipt(
     //    attempt can be empty for a request whose newest attempt is between the install and the
     //    insert. The closing row read is the guard: the same `attempt_seq` proves that no newer
     //    attempt existed at any read this call made, so no candidate could be inserted unseen.
-    let closing = ok!(read_intent(pool, principal_id, request_id).await);
+    let closing = ok!(read_intent(pool, &intent.principal_id, &intent.request_id).await);
     if closing.map(|row| row.attempt_seq) != Some(intent.attempt_seq) {
-        return SpokeResult::Ok(Receipt::InFlight);
+        return SpokeResult::Ok((Receipt::InFlight, false));
     }
 
     // 6. No settled record, no reachable candidate, no decision ref, no live attempt, and no newer
     //    attempt: nothing published through this gate and nothing can publish. The witness is read
     //    *after* the marker, so the only interleaving that could add a candidate — a step 4b that
     //    precedes a publish that precedes a revocation — is already visible here.
-    SpokeResult::Ok(Receipt::Unknown)
+    SpokeResult::Ok((Receipt::Unknown, false))
 }
 
 /// Answer from a settled batch record, repairing the row before returning.
+///
+/// `false` on the flag means a concurrent repair won the guarded settle and this call only read
+/// the receipt it wrote.
 async fn settle_from_record(
     pool: &SqlitePool,
     store: &GitDocumentStore,
     intent: &WriteIntent,
     record: &SettledRecord,
-) -> SpokeResult<Receipt> {
+) -> SpokeResult<(Receipt, bool)> {
     let outcomes = ok!(outcomes_from_record(intent, record));
     let state = terminal_state(&outcomes);
-    ok!(repair(pool, store, intent, state, &outcomes).await);
-    SpokeResult::Ok(answer(state, outcomes))
+    let wrote = ok!(repair(pool, store, intent, state, &outcomes).await);
+    SpokeResult::Ok((answer(state, outcomes), wrote))
 }
 
 /// The answer named by a stored receipt state.
@@ -288,12 +324,26 @@ fn outcomes_from_record(intent: &WriteIntent, record: &SettledRecord) -> SpokeRe
 
 /// Every target's publication by this request, or `None` when any one target has none.
 ///
-/// The witness is append-only and read per target. `(base, candidate)` makes the negative answer
-/// cheap (§2.2, "The publication witness is staged, then proved by reachability"): `head == base`
-/// proves the attempt has not published yet with one ref read and no ancestry query,
-/// `head == candidate` proves publication outright, and any other head runs the ancestry query once
-/// and is persisted by the caller's repair. Every recorded candidate of the target is considered,
-/// so a later attempt cannot hide an earlier one's publication.
+/// Four proofs, consulted in this order — written once, because every caller of the decider must
+/// mean the same thing by "this request published":
+///
+/// 1. The head commit's own attribution naming this request and principal. Attribution is written
+///    onto the commit the request staged, and only that request's attempt publishes its own
+///    candidates, so a head naming this request is a head this request published. It comes first
+///    because the walk in (4) starts at the head's first parent: a publication still **at** the
+///    head with no surviving witness row — the single-document path — is invisible to the rest.
+/// 2. A recorded witness candidate equal to the head.
+/// 3. A recorded witness candidate the head descends from: one ancestry query, however deep the
+///    document's history has grown, so supersession cannot erase the proof.
+/// 4. The attribution walk bounded by the intent's creation time, the fallback when no witness
+///    row survived at all.
+///
+/// The witness is read per target, and only after the head has declined to prove the target
+/// itself — so a failed witness read can never hide a head that proves the publication. It is
+/// append-only, and `(base, candidate)` makes the negative answer cheap (§2.2, "The publication witness is staged, then proved by reachability"): `head == base`
+/// proves the attempt has not published yet with one ref read and no ancestry query. Every
+/// recorded candidate of the target is considered, so a later attempt cannot hide an earlier
+/// one's publication.
 async fn head_evidence(
     pool: &SqlitePool,
     store: &GitDocumentStore,
@@ -301,6 +351,32 @@ async fn head_evidence(
 ) -> SpokeResult<Option<Vec<Outcome>>> {
     let mut outcomes = Vec::with_capacity(intent.targets.len());
     for target in &intent.targets {
+        let document_ref = DocumentRef {
+            collection: target.collection.clone(),
+            entry_id: target.entry_id.clone(),
+        };
+        // The head is asked first, and proof 1 first of all: a head that names this request is the
+        // publication whether or not any witness row survives. Reading the witness first would let
+        // a failed witness read refuse the whole call before a head that proves the target by
+        // itself is ever examined.
+        let Some(head) = ok!(document(store.head_attribution(&document_ref))) else {
+            return SpokeResult::Ok(None);
+        };
+        let head_self = head.attribution.as_ref().is_some_and(|attribution| {
+            attribution.request_id == intent.request_id
+                && attribution.principal == intent.principal_id
+        });
+        if head_self {
+            outcomes.push(Outcome {
+                collection: target.collection.clone(),
+                entry_id: target.entry_id.clone(),
+                published: true,
+                version: Some(head.head.version),
+                commit: Some(head.commit.clone()),
+                reason: None,
+            });
+            continue;
+        }
         let witness = ok!(read_staged_commits(
             pool,
             &intent.principal_id,
@@ -309,13 +385,6 @@ async fn head_evidence(
             &target.entry_id,
         )
         .await);
-        let document_ref = DocumentRef {
-            collection: target.collection.clone(),
-            entry_id: target.entry_id.clone(),
-        };
-        let Some(head) = ok!(document(store.head_attribution(&document_ref))) else {
-            return SpokeResult::Ok(None);
-        };
         let mut publication = None;
         for row in &witness {
             if row.base.as_deref() == Some(head.commit.as_str()) {
@@ -335,19 +404,24 @@ async fn head_evidence(
                 break;
             }
         }
-        // No witness answered. The fallback is positive evidence only: a matching commit below the
-        // head proves this request published, and a miss leaves the answer to the rows after this
-        // one. Without it a write whose I2 never ran would answer `unknown` — the one answer that
-        // authorizes a resend — for a publication that landed.
+        // No witness answered. The fallback is the **no-recorded-witness** path only (D43): the
+        // witness is append-only and records every candidate this request staged for the target at
+        // step 4b, before any publish, so a recorded set that matched nothing proves this request
+        // published nothing here and the walk adds cost without a state it could still explain. A
+        // skip row (base == head) is a negative answer, never evidence of publication. Without the
+        // walk a write whose I2 never ran and whose witness never survived still answers committed;
+        // with one, an unchanged base ends the proof at the base instead of paying up to
+        // HISTORY_DEPTH commits per poll.
         let publication = match publication {
             Some(found) => Some(found),
-            None => ok!(document(store.attributed_ancestor(
+            None if witness.is_empty() => ok!(document(store.attributed_ancestor(
                 &document_ref,
                 &intent.request_id,
                 &intent.principal_id,
                 ok!(created_at_seconds(intent)),
                 HISTORY_DEPTH,
             ))),
+            None => None,
         };
         let Some((version, commit)) = publication else {
             return SpokeResult::Ok(None);
@@ -403,7 +477,7 @@ async fn repair(
     intent: &WriteIntent,
     state: ReceiptState,
     outcomes: &[Outcome],
-) -> SpokeResult<()> {
+) -> SpokeResult<bool> {
     // Git first: the moved set is data by the time I2 opens.
     let moves = ok!(deps::observe_dependency_moves(store, intent).await);
     let published = claim_targets(outcomes, true);
@@ -430,7 +504,7 @@ async fn repair(
             ))
         }
     };
-    ok!(settle_intent(
+    let wrote = ok!(settle_intent(
         pool,
         &Settlement {
             principal_id: &intent.principal_id,
@@ -444,7 +518,7 @@ async fn repair(
         },
     )
     .await);
-    SpokeResult::Ok(())
+    SpokeResult::Ok(wrote)
 }
 
 /// The claim addresses of the outcomes reporting `published`.
@@ -604,6 +678,12 @@ mod tests {
     }
 
     async fn admit(pool: &SqlitePool, entry_ids: &[&str]) {
+        admit_request(pool, REQUEST, entry_ids).await;
+    }
+
+    /// The same admission under a caller's request id: the park points the tests arm are keyed by
+    /// the operation id, so concurrent tests must not share one.
+    async fn admit_request(pool: &SqlitePool, request_id: &'static str, entry_ids: &[&str]) {
         let digest = "0".repeat(64);
         let targets: Vec<AdmittedTarget<'_>> = entry_ids
             .iter()
@@ -615,7 +695,7 @@ mod tests {
             .collect();
         let intent = mindcore_sqlite::entry::NewIntent {
             principal_id: PRINCIPAL,
-            request_id: REQUEST,
+            request_id,
             session_id: "session-7",
             request_digest: &digest,
             tool: "knowledge-port",
@@ -704,11 +784,40 @@ mod tests {
         }
     }
 
-    /// One intent with two targets, an attempt recorded on it, a decided batch, and the candidates
-    /// both tests read.
-    async fn batch_fixture() -> (Fixture, StagedCandidate, StagedCandidate, OperationId) {
+    fn lock(path: &std::path::Path) -> std::path::PathBuf {
+        let lock = std::path::PathBuf::from(format!("{}.lock", path.display()));
+        std::fs::create_dir_all(lock.parent().expect("parent")).expect("dirs");
+        std::fs::write(&lock, b"held elsewhere").expect("lock");
+        lock
+    }
+
+    fn lock_head(fixture: &Fixture, entry_id: &str) -> std::path::PathBuf {
+        // The ref name percent-encodes every byte outside `a-z 0-9 - _`: `spec.b`'s head lives at
+        // `spec%2Eb`. A lock on the unencoded name guards nothing.
+        let encoded = entry_id.replace('.', "%2E");
+        lock(
+            &fixture
+                .db
+                .repo_path
+                .join(format!("refs/mindcore/docs/{COLLECTION}/{encoded}/head")),
+        )
+    }
+
+    /// One intent with two targets and a decided batch whose second target could not publish: its
+    /// head ref is locked at decision time, so the decision holds an unpublished outcome. The
+    /// no-complete-evidence case the D38 tests need: any target without a proof leaves the whole
+    /// witness `None` until settlement runs with the lock released.
+    async fn busy_batch_fixture(
+        request_id: &'static str,
+    ) -> (
+        Fixture,
+        StagedCandidate,
+        StagedCandidate,
+        OperationId,
+        std::path::PathBuf,
+    ) {
         let fixture = fixture().await;
-        admit(&fixture.db.pool, &["spec.a", "spec.b"]).await;
+        admit_request(&fixture.db.pool, request_id, &["spec.a", "spec.b"]).await;
         let attempt = fixture.store.begin_attempt().await.expect("attempt");
         let admitted = ["spec.a", "spec.b"]
             .iter()
@@ -721,7 +830,7 @@ mod tests {
         let advanced = match mindcore_sqlite::entry::advance_intent(
             &fixture.db.pool,
             PRINCIPAL,
-            REQUEST,
+            request_id,
             0,
             &attempt.0,
             LEASE,
@@ -733,27 +842,43 @@ mod tests {
             SpokeResult::Reject(reject) => panic!("advance: {reject:?}"),
         };
         assert_eq!(advanced, Some(1));
-        let a = stage(&fixture.store, &attempt, "spec.a", REQUEST, "a").await;
-        let b = stage(&fixture.store, &attempt, "spec.b", REQUEST, "b").await;
-        let operation = match operation_id(PRINCIPAL, REQUEST) {
+        let a = stage(&fixture.store, &attempt, "spec.a", request_id, "a").await;
+        let b = stage(&fixture.store, &attempt, "spec.b", request_id, "b").await;
+        let operation = match operation_id(PRINCIPAL, request_id) {
             Ok(operation) => operation,
             Err(error) => panic!("operation id: {error}"),
         };
-        fixture
+        let guard = lock_head(&fixture, "spec.b");
+        let outcome = fixture
             .store
             .publish_batch_typed(&operation, &attempt, &[a.clone(), b.clone()], None, false)
             .await
             .expect("the decision");
-        (fixture, a, b, operation)
+        assert!(
+            matches!(
+                outcome.outcomes.as_slice(),
+                [
+                    mindcore_spi::knowledge::PublishOutcome::Published { .. },
+                    mindcore_spi::knowledge::PublishOutcome::Unpublished {
+                        reason: mindcore_spi::knowledge::UnpublishedReason::RefBusy,
+                        ..
+                    }
+                ]
+            ),
+            "the locked target stays unpublished: {:?}",
+            outcome.outcomes
+        );
+        (fixture, a, b, operation, guard)
     }
 
     /// D38(a): a settlement that lands after the marker read but before the final `settled` read
-    /// is answered from its record. If the final read were not last, or were skipped, the live
-    /// marker and the missed decision ref would make the call answer `in_flight` (and `unknown`
-    /// once the attempt is revoked), for a batch that was never that.
+    /// is answered from its record — and with one target unproven at witness time, it can only be
+    /// answered from the record: if the final read were not last, or were skipped, the call would
+    /// answer `in_flight` for a batch that settled.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_settlement_landing_before_the_final_settled_read_answers_its_outcome() {
-        let (fixture, a, b, operation) = batch_fixture().await;
+        let request = "req-d38a";
+        let (fixture, a, b, operation, guard) = busy_batch_fixture(request).await;
         let pool = fixture.db.pool.clone();
         let store = Arc::clone(&fixture.store);
         let key = format!("receipt-settled:{}", operation.key());
@@ -763,25 +888,28 @@ mod tests {
                 .enable_all()
                 .build()
                 .expect("runtime");
-            runtime.block_on(receipt(&pool, &store, PRINCIPAL, REQUEST))
+            runtime.block_on(receipt_with(&pool, &store, PRINCIPAL, request))
         });
 
         gate::wait_until_parked(&key);
+        std::fs::remove_file(&guard).expect("release the head lock");
         assert_eq!(
             fixture.store.settle_pending().expect("settlement"),
             vec![operation]
         );
         gate::release(&key);
 
+        let (answer, written) = expect_ok(reader.join().expect("reader"), "the receipt");
         assert_eq!(
-            expect_ok(reader.join().expect("reader"), "the receipt"),
+            answer,
             Receipt::Committed(vec![
                 published("spec.a", 1, a.commit.0.clone()),
                 published("spec.b", 1, b.commit.0.clone()),
             ]),
             "the final settled read sees the settlement that landed after the marker"
         );
-        let stored = match read_intent(&fixture.db.pool, PRINCIPAL, REQUEST).await {
+        assert!(written, "this call is what wrote the receipt");
+        let stored = match read_intent(&fixture.db.pool, PRINCIPAL, request).await {
             SpokeResult::Ok(value) => value.expect("the intent"),
             SpokeResult::Reject(reject) => panic!("intent: {reject:?}"),
         };
@@ -789,11 +917,13 @@ mod tests {
     }
 
     /// D38(b): a settlement that lands **after** the final settled read is not guessed at. The
-    /// call answers `in_flight` — that is the stronger fact its evidence already gave (a decision
-    /// ref with no settled record), not a fabricated `committed` and not a terminal `unknown`.
+    /// call saw an unpublished target and no record, so it answers `(in_flight, false)` — the
+    /// strongest fact its evidence held — and only the next call, reading the record, answers
+    /// terminal and writes the receipt.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_settlement_landing_after_the_final_settled_read_is_not_guessed() {
-        let (fixture, _a, _b, operation) = batch_fixture().await;
+    async fn a_settlement_missing_the_final_record_answers_in_flight_until_the_next_call() {
+        let request = "req-d38b";
+        let (fixture, a, b, operation, guard) = busy_batch_fixture(request).await;
         let pool = fixture.db.pool.clone();
         let store = Arc::clone(&fixture.store);
         let key = format!("receipt-closing:{}", operation.key());
@@ -803,21 +933,43 @@ mod tests {
                 .enable_all()
                 .build()
                 .expect("runtime");
-            runtime.block_on(receipt(&pool, &store, PRINCIPAL, REQUEST))
+            runtime.block_on(receipt_with(&pool, &store, PRINCIPAL, request))
         });
 
         gate::wait_until_parked(&key);
+        std::fs::remove_file(&guard).expect("release the head lock");
         assert_eq!(
             fixture.store.settle_pending().expect("settlement"),
             vec![operation]
         );
         gate::release(&key);
 
+        let (answer, written) = expect_ok(reader.join().expect("reader"), "the receipt");
         assert_eq!(
-            expect_ok(reader.join().expect("reader"), "the receipt"),
-            Receipt::InFlight,
-            "the answer is the strongest evidence the call actually saw"
+            (answer, written),
+            (Receipt::InFlight, false),
+            "the record landed after this call's settled read: the answer is the strongest fact it saw"
         );
+
+        // The next call reads the record and is the one that settles.
+        let (answer, written) = expect_ok(
+            receipt_with(&fixture.db.pool, &fixture.store, PRINCIPAL, request).await,
+            "the next read",
+        );
+        assert_eq!(
+            answer,
+            Receipt::Committed(vec![
+                published("spec.a", 1, a.commit.0.clone()),
+                published("spec.b", 1, b.commit.0.clone()),
+            ]),
+            "only the call that sees the record answers terminal"
+        );
+        assert!(written, "this call is what wrote the receipt");
+        let stored = match read_intent(&fixture.db.pool, PRINCIPAL, request).await {
+            SpokeResult::Ok(value) => value.expect("the intent"),
+            SpokeResult::Reject(reject) => panic!("intent: {reject:?}"),
+        };
+        assert_eq!(stored.receipt, Some(ReceiptState::Committed));
     }
 
     /// D38(c): `unknown` is unreachable while any target's candidate is reachable from its head.
@@ -865,6 +1017,80 @@ mod tests {
             answer,
             Receipt::Committed(vec![published("spec.policy", 1, v1.commit.0.clone())]),
             "a reachable candidate makes unknown unreachable"
+        );
+    }
+
+    /// D37/D43 with a recorded witness whose base equals the head: the recorded set ends the proof
+    /// at the base, so the no-witness fallback walk is never taken and a superseded attribution
+    /// below the head cannot resurrect itself as the answer. Without the `witness.is_empty()` guard
+    /// the walk runs after the skip row matched nothing, finds this request's v1 (its witness row
+    /// was never recorded, the pre-gate shape the fallback exists for), and answers `committed` for
+    /// an attempt that has staged against the unchanged head and not published.
+    #[tokio::test]
+    async fn a_recorded_unchanged_base_ends_the_proof_at_the_base() {
+        let fixture = fixture().await;
+        admit(&fixture.db.pool, &["spec.policy"]).await;
+
+        // v1 is this request's publication, staged and published directly so no witness row was
+        // ever recorded for it; v2 is a later request's supersession, so the head does not carry
+        // this request's attribution.
+        let first = fixture.store.begin_attempt().await.expect("attempt");
+        let v1 = stage(&fixture.store, &first, "spec.policy", REQUEST, "v1").await;
+        fixture
+            .store
+            .publish(&first, &v1)
+            .await
+            .expect("publish v1");
+        let later = fixture.store.begin_attempt().await.expect("attempt");
+        let v2 = stage_update(&fixture.store, &later, "spec.policy", "req-later", "v2", 1).await;
+        fixture
+            .store
+            .publish(&later, &v2)
+            .await
+            .expect("publish v2");
+        fixture.store.discard(&first).await.expect("revoke v1");
+
+        // The retry: a live attempt staged against the unchanged head, its witness recorded at
+        // step 4b. `(base, candidate)` with `base == head` is the cheap negative answer.
+        let attempt = fixture.store.begin_attempt().await.expect("attempt");
+        let admitted = [AdmittedTarget {
+            collection: COLLECTION,
+            entry_id: "spec.policy",
+            operation: TargetOperation::Update,
+        }];
+        let advanced = expect_ok(
+            mindcore_sqlite::entry::advance_intent(
+                &fixture.db.pool,
+                PRINCIPAL,
+                REQUEST,
+                0,
+                &attempt.0,
+                LEASE,
+                &admitted,
+            )
+            .await,
+            "the retry",
+        );
+        assert_eq!(advanced, Some(1));
+        let v3 = stage_update(&fixture.store, &attempt, "spec.policy", REQUEST, "v3", 2).await;
+        let witness = [mindcore_sqlite::entry::StagedCommit {
+            collection: COLLECTION.to_string(),
+            entry_id: "spec.policy".to_string(),
+            base: Some(v2.commit.0.clone()),
+            commit: v3.commit.0.clone(),
+        }];
+        assert!(expect_ok(
+            record_staged_commits(&fixture.db.pool, PRINCIPAL, REQUEST, 1, &witness).await,
+            "the witness",
+        ));
+
+        assert_eq!(
+            expect_ok(
+                receipt(&fixture.db.pool, &fixture.store, PRINCIPAL, REQUEST).await,
+                "the receipt"
+            ),
+            Receipt::InFlight,
+            "the recorded unchanged base is the answer: the live attempt has not published"
         );
     }
 

@@ -32,6 +32,7 @@ use mindcore_spi::{
     CognitiveTaskKind, Embedder, EmbeddingIdentity, PolicyDecision, PolicyHook, Reasoner,
     SettlementDraft, SpiError, StructuredReasonRequest,
 };
+use mindcore_spoke::entry::TenantRepos;
 use mindcore_spoke::{MemoryAdapter, MemoryStage, ServedMemory, TransferService};
 use mindcore_sqlite::{MindStore, ScopedKnowledgeStore, SqliteMemoryRepository, TenantAuthorities};
 use spoke_connect::core::derive_peer_id_from_ed25519_pubkey;
@@ -345,9 +346,10 @@ impl Fixture {
             store,
             tenants,
         } = self;
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
         (
             dir,
-            MindcoreServe::new(store, tenants, false, |_targets| Ok(())),
+            MindcoreServe::new(store, tenants, repos, false, |_targets| Ok(())),
         )
     }
 
@@ -4278,7 +4280,8 @@ mod tenant_boundary {
         faces.principals = principals;
         faces.principal_tenants = principal_tenants;
         with(&mut faces);
-        let serve = MindcoreServe::new(store, tenants, false, |_targets: &[Value]| Ok(()));
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
+        let serve = MindcoreServe::new(store, tenants, repos, false, |_targets: &[Value]| Ok(()));
         let surface = expect_ok(serve.surface(faces).await, "assemble the surface");
         let host = TempDir::new().expect("host database");
         (surface, host)
@@ -4406,7 +4409,8 @@ mod tenant_boundary {
         );
         faces.knowledge = true;
         faces.principals = principals;
-        let serve = MindcoreServe::new(store, tenants, false, |_targets: &[Value]| Ok(()));
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
+        let serve = MindcoreServe::new(store, tenants, repos, false, |_targets: &[Value]| Ok(()));
         let surface = expect_ok(serve.surface(faces).await, "assemble the surface");
         let session = connect(&surface, &KNOWLEDGE_CAPABILITIES).await;
 
@@ -4611,6 +4615,462 @@ mod tenant_boundary {
                 .await,
             "acme's write",
         );
+    }
+
+    /// The wire put is routed by the split: a labelled document write answers the gate's receipt
+    /// and lands in the tenant's repository, its replay answers `committed` without staging, a
+    /// content update reaches the gate under its own request id, a delete tombstones, and a
+    /// mismatched `document_ref` refuses with nothing written. An unlabelled write on the same
+    /// face keeps the SQLite path, where the reserved prefix refuses a fresh create.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_wire_put_routes_documents_through_the_gate() {
+        const DOCUMENT: &str = "---\ncanonical_path: docs/spec.policy\nsummary: Retention policy\n\
+            ---\n\n# Retention\n\n## rule {#rule kind=policy}\n\nKeep thirty days.\n";
+        const UPDATE: &str =
+            "---\ncanonical_path: docs/spec.policy\nsummary: Retention policy v2\n\
+            ---\n\n# Retention\n\n## rule {#rule kind=policy}\n\nKeep sixty days.\n";
+
+        let root = root_with(&["acme"]).await;
+        let acme_store = seed_tenant(root.path(), "acme", "p_wren", None, None).await;
+        sqlx::query(
+            "INSERT INTO memory_grants \
+             (grant_id, space_id, subject_id, principal_id, capabilities_json, context_ids_json, \
+              shared_access, expires_at, revoked_at, revision, created_at) \
+             VALUES ('grt_split_writer', ?, NULL, ?, ?, '[]', 0, NULL, NULL, 1, ?)",
+        )
+        .bind(SPACE)
+        .bind("p_writer")
+        .bind(json!(["knowledge_write", "knowledge_read"]).to_string())
+        .bind(NOW)
+        .execute(&acme_store.pool())
+        .await
+        .expect("seed the writer's grant");
+        // A legacy row under the reserved prefix, seeded before activation so its
+        // `legacy_occupied` claim is what the inventory carries.
+        let seeded_collection = mindcore_sqlite::minds::knowledge_collection_of(
+            &mindcore_base::ids::MindId::new(SPACE),
+        );
+        let mut seed = acme_store.pool().begin().await.expect("begin the row seed");
+        let seeded = serde_json::from_value::<KnowledgeEntry>(json!({
+            "schema_version": 1,
+            "entry_id": "spec.occupied",
+            "entry_type": "note",
+            "canonical_name": "spec.occupied name",
+            "status": "confirmed",
+            "revision": 1,
+            "body": { "summary": "a legacy row" },
+            "extensions": {},
+        }))
+        .expect("the seeded row JSON matches");
+        match mindcore_sqlite::write_entry(&mut seed, &seeded_collection, seeded, None).await {
+            SpokeResult::Ok(_) => {}
+            other => panic!("seed the occupied row: {other:?}"),
+        }
+        seed.commit().await.expect("commit the occupied row");
+        let database = root
+            .path()
+            .join("tenants")
+            .join("acme")
+            .join("authority.sqlite3");
+        expect_ok(
+            mindcore_sqlite::entry::activate(&acme_store.pool()).await,
+            "activate acme",
+        );
+        acme_store.close().await;
+        let tenant = MindStore::open(&database)
+            .await
+            .expect("reopen the tenant's authority");
+
+        let dialer = dialer_peer_id();
+        let (surface, _host) = surface_over(
+            root.path(),
+            &database,
+            &[(&dialer, "p_writer", "acme")],
+            knowledge_only,
+        )
+        .await;
+        let session = connect(&surface, &KNOWLEDGE_CAPABILITIES).await;
+        let dialer = &*session.adapter;
+        let scope = request_scope(SPACE, None);
+
+        let document = |entry_id: &str, request_id: &str, bytes: Option<&str>| {
+            let mut value = json!({
+                "schema_version": 1,
+                "entry_id": entry_id,
+                "entry_type": "spec",
+                "canonical_name": format!("{entry_id} name"),
+                "status": "confirmed",
+                "body": {},
+                "extensions": { "mindcore": { "request_id": request_id } },
+            });
+            if let Some(bytes) = bytes {
+                value["extensions"]["mindcore"]["document"] = json!(bytes);
+            }
+            serde_json::from_value::<KnowledgeEntry>(value).expect("the document JSON matches")
+        };
+        let receipt_state = |answered: &Value| -> String {
+            answered["extensions"]["mindcore"]["write_receipt"]["state"]
+                .as_str()
+                .expect("the answer carries the write receipt")
+                .to_string()
+        };
+        let staging_refs = || -> usize {
+            fn walk(directory: &std::path::Path, found: &mut usize) {
+                let Ok(entries) = std::fs::read_dir(directory) else {
+                    return;
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        walk(&path, found);
+                    } else if !path
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.ends_with(".lock"))
+                    {
+                        *found += 1;
+                    }
+                }
+            }
+            let mut found = 0;
+            walk(
+                &root
+                    .path()
+                    .join("tenants/acme/knowledge.git/refs/mindcore/staging"),
+                &mut found,
+            );
+            found
+        };
+
+        // Create: the gate publishes version one and the answer carries its receipt.
+        let created = wire(expect_ok(
+            dialer
+                .put_knowledge_entry_in_scope(
+                    document("spec.policy", "req-w1", Some(DOCUMENT)),
+                    None,
+                    Some(&scope),
+                )
+                .await,
+            "the wire create",
+        ));
+        assert_eq!(receipt_state(&created), "committed");
+        assert_eq!(created["revision"], 1);
+        assert_eq!(
+            claimed_state(&tenant.pool(), "spec.policy").await,
+            "Published",
+            "the gate claimed the id"
+        );
+        assert_eq!(
+            rows_of(&tenant.pool(), "spec.policy").await,
+            0,
+            "a document is not a row"
+        );
+        let staged = staging_refs();
+
+        // Served retry: the response was dropped and the caller resends the identical put. The
+        // face's pre-read serves the document the first write published, so the responder's CAS
+        // answers the retry itself — the wire contract for a retry the pre-read can serve. The
+        // receipt stays the gate/typed-port contract, deferred on the wire by D44; the caller
+        // recovers by re-reading the served document.
+        let served_retry = expect_reject(
+            dialer
+                .put_knowledge_entry_in_scope(
+                    document("spec.policy", "req-w1", Some(DOCUMENT)),
+                    None,
+                    Some(&scope),
+                )
+                .await,
+            "the exact retry of a published create",
+        );
+        assert_eq!(
+            served_retry.code,
+            SpokeRejectCode::RevisionConflict,
+            "served retry: {served_retry:?}"
+        );
+        assert_eq!(
+            served_retry
+                .details
+                .as_ref()
+                .and_then(|details| details.get("entry_id"))
+                .and_then(Value::as_str),
+            Some("spec.policy")
+        );
+        assert_eq!(staging_refs(), staged, "the retry staged nothing");
+        assert_eq!(rows_of(&tenant.pool(), "spec.policy").await, 0);
+        assert_eq!(
+            claimed_state(&tenant.pool(), "spec.policy").await,
+            "Published",
+            "the document is unchanged at v1"
+        );
+        let row =
+            match mindcore_sqlite::entry::read_intent(&tenant.pool(), "p_writer", "req-w1").await {
+                SpokeResult::Ok(Some(row)) => row,
+                other => panic!("the settled intent row: {other:?}"),
+            };
+        assert_eq!(row.state, mindcore_sqlite::entry::IntentState::Settled);
+
+        // Occupied slot: a base-less labelled create over a legacy row is answered by the
+        // responder's own CAS — the wire shape the architecture documents for the pinned put. The
+        // contract's `LEGACY_OCCUPIED` is the typed-port answer (pinned in `write_split.rs`), and
+        // the row is untouched.
+        let occupied = expect_reject(
+            dialer
+                .put_knowledge_entry_in_scope(
+                    document("spec.occupied", "req-w5", Some(DOCUMENT)),
+                    None,
+                    Some(&scope),
+                )
+                .await,
+            "a base-less labelled create over an occupied legacy row",
+        );
+        assert_eq!(
+            occupied.code,
+            SpokeRejectCode::RevisionConflict,
+            "occupied reject: {occupied:?}"
+        );
+        assert_eq!(
+            rows_of(&tenant.pool(), "spec.occupied").await,
+            1,
+            "the row survives"
+        );
+        assert_eq!(
+            claimed_state(&tenant.pool(), "spec.occupied").await,
+            "LegacyOccupied",
+            "no document claimed the id"
+        );
+
+        // Mis-fenced over a served row: the same request id as the committed document write,
+        // aimed at the legacy row the pre-read does serve, fenced at a version the row does not
+        // carry — the responder's mismatch branch refuses, names both revisions, and the write
+        // leaves nothing staged and the claim unchanged.
+        let misfenced = expect_reject(
+            dialer
+                .put_knowledge_entry_in_scope(
+                    document("spec.occupied", "req-w1", Some(DOCUMENT)),
+                    Some(2),
+                    Some(&scope),
+                )
+                .await,
+            "a labelled put fenced at a version the served row does not carry",
+        );
+        assert_eq!(misfenced.code, SpokeRejectCode::StoredRevisionStale);
+        assert_eq!(
+            misfenced
+                .details
+                .as_ref()
+                .and_then(|details| details.get("storeRevision"))
+                .and_then(Value::as_i64),
+            Some(1),
+            "the refusal names the served revision: {misfenced:?}"
+        );
+        assert_eq!(
+            misfenced
+                .details
+                .as_ref()
+                .and_then(|details| details.get("expectedBaseRevision"))
+                .and_then(Value::as_i64),
+            Some(2),
+            "the refusal names the caller's fence: {misfenced:?}"
+        );
+        assert_eq!(staging_refs(), staged, "nothing staged");
+        assert_eq!(
+            claimed_state(&tenant.pool(), "spec.occupied").await,
+            "LegacyOccupied",
+            "the claim is unchanged"
+        );
+
+        // Ordinary update: a new request id resubmits at the served base, the CAS passes, and the
+        // gate publishes version two.
+        let updated = wire(expect_ok(
+            dialer
+                .put_knowledge_entry_in_scope(
+                    document("spec.policy", "req-w2", Some(UPDATE)),
+                    Some(1),
+                    Some(&scope),
+                )
+                .await,
+            "the wire update",
+        ));
+        assert_eq!(receipt_state(&updated), "committed");
+        assert_eq!(updated["revision"], 2, "the update published version two");
+
+        // Stale base: the same request id as the create, fenced at the version that write served
+        // while the head has moved to two — the pre-read finds the entry, and the responder's
+        // mismatch branch refuses, names both revisions, and stages nothing. Recovery is re-read,
+        // then resubmit at the served base.
+        let stale = expect_reject(
+            dialer
+                .put_knowledge_entry_in_scope(
+                    document("spec.policy", "req-w1", Some(DOCUMENT)),
+                    Some(1),
+                    Some(&scope),
+                )
+                .await,
+            "the create's request id fenced at the stale base",
+        );
+        assert_eq!(stale.code, SpokeRejectCode::StoredRevisionStale);
+        assert_eq!(
+            stale
+                .details
+                .as_ref()
+                .and_then(|details| details.get("storeRevision"))
+                .and_then(Value::as_i64),
+            Some(2),
+            "the refusal names the served revision: {stale:?}"
+        );
+        assert_eq!(
+            stale
+                .details
+                .as_ref()
+                .and_then(|details| details.get("expectedBaseRevision"))
+                .and_then(Value::as_i64),
+            Some(1),
+            "the refusal names the caller's fence: {stale:?}"
+        );
+        assert_eq!(
+            claimed_state(&tenant.pool(), "spec.policy").await,
+            "Published",
+            "the refused retry changed nothing"
+        );
+        assert_eq!(staging_refs(), staged, "the refused retry staged nothing");
+
+        // A changed baseline under the same request id is a different operation: the digest binds
+        // the caller's fence, so it conflicts instead of answering the earlier receipt. The
+        // conflict is pinned at the typed port (`the_same_request_id_over_a_different_base`),
+        // because this branch's pre-read answers absent and the responder's own stale-base CAS
+        // fires first — the ordering task 4's read face owns.
+
+        // Mismatch: the ref names another entry; nothing is read or written.
+        let mismatch_payload = json!({
+            "schema_version": 1,
+            "entry_id": "spec.mismatch",
+            "entry_type": "spec",
+            "canonical_name": "spec.mismatch name",
+            "status": "confirmed",
+            "body": {},
+            "extensions": {
+                "mindcore": {
+                    "request_id": "req-w4",
+                    "document": DOCUMENT,
+                    "document_ref": {
+                        "collection": mindcore_sqlite::minds::knowledge_collection_of(
+                            &mindcore_base::ids::MindId::new(SPACE),
+                        ),
+                        "entry_id": "spec.elsewhere",
+                    },
+                },
+            },
+        });
+        let mismatch = expect_reject(
+            dialer
+                .put_knowledge_entry_in_scope(
+                    serde_json::from_value::<KnowledgeEntry>(mismatch_payload)
+                        .expect("the mismatch JSON matches"),
+                    None,
+                    Some(&scope),
+                )
+                .await,
+            "a document ref naming another entry",
+        );
+        assert_eq!(mismatch.code, SpokeRejectCode::InvalidInput);
+        assert_eq!(
+            mismatch
+                .details
+                .as_ref()
+                .and_then(|details| details.get("reason"))
+                .and_then(Value::as_str),
+            Some("DOCUMENT_REF_MISMATCH")
+        );
+        assert_eq!(
+            rows_of(&tenant.pool(), "spec.mismatch").await,
+            0,
+            "nothing was written"
+        );
+
+        // Dynamic writes keep the SQLite path on the same face, and the reserved prefix refuses a
+        // fresh unlabelled create with the legacy guard's own reason.
+        let plain: KnowledgeEntry = serde_json::from_value(json!({
+            "schema_version": 1,
+            "entry_id": "ke_wire_plain",
+            "entry_type": "note",
+            "canonical_name": "ke_wire_plain name",
+            "status": "confirmed",
+            "body": { "summary": "a plain note" },
+            "extensions": {},
+        }))
+        .expect("the plain entry JSON matches");
+        let legacy = wire(expect_ok(
+            dialer
+                .put_knowledge_entry_in_scope(plain, None, Some(&scope))
+                .await,
+            "the wire dynamic write",
+        ));
+        assert_eq!(legacy["entry_id"], "ke_wire_plain");
+        assert_eq!(rows_of(&tenant.pool(), "ke_wire_plain").await, 1);
+        let reserved: KnowledgeEntry = serde_json::from_value(json!({
+            "schema_version": 1,
+            "entry_id": "spec.reserved",
+            "entry_type": "note",
+            "canonical_name": "spec.reserved name",
+            "status": "confirmed",
+            "body": {},
+            "extensions": {},
+        }))
+        .expect("the reserved entry JSON matches");
+        let refused = expect_reject(
+            dialer
+                .put_knowledge_entry_in_scope(reserved, None, Some(&scope))
+                .await,
+            "an unlabelled create under the reserved prefix",
+        );
+        assert_eq!(
+            refused
+                .details
+                .as_ref()
+                .and_then(|details| details.get("reason"))
+                .and_then(Value::as_str),
+            Some("DOCUMENT_NAMESPACE_RESERVED")
+        );
+        assert!(
+            matches!(
+                mindcore_sqlite::entry::is_activated(&tenant.pool()).await,
+                SpokeResult::Ok(true)
+            ),
+            "the tenant is the one every refusal judged"
+        );
+    }
+
+    #[allow(dead_code)]
+    fn wire(entry: KnowledgeEntry) -> Value {
+        serde_json::to_value(entry).expect("the served entry serializes")
+    }
+
+    async fn claimed_state(pool: &sqlx::SqlitePool, entry_id: &str) -> String {
+        match mindcore_sqlite::entry::read_claim(
+            pool,
+            &mindcore_sqlite::minds::knowledge_collection_of(&mindcore_base::ids::MindId::new(
+                SPACE,
+            )),
+            entry_id,
+        )
+        .await
+        {
+            SpokeResult::Ok(Some(claim)) => format!("{:?}", claim.state),
+            _ => "absent".to_string(),
+        }
+    }
+
+    async fn rows_of(pool: &sqlx::SqlitePool, entry_id: &str) -> i64 {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM knowledge_entries WHERE collection = ? AND entry_id = ?",
+        )
+        .bind(mindcore_sqlite::minds::knowledge_collection_of(
+            &mindcore_base::ids::MindId::new(SPACE),
+        ))
+        .bind(entry_id)
+        .fetch_one(pool)
+        .await
+        .expect("count the rows")
     }
 }
 
@@ -6636,7 +7096,8 @@ async fn a_prune_replays_its_recorded_outcome_after_the_store_is_reopened() {
         [2, 3],
         "the append wrote checkpoint 3 above the first prune's floor"
     );
-    let serve = MindcoreServe::new(reopened, tenants, false, |_targets| Ok(()));
+    let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
+    let serve = MindcoreServe::new(reopened, tenants, repos, false, |_targets| Ok(()));
     let surface = history_surface(&serve, principal_admission()).await;
     let session = connect(&surface, &HISTORY_CAPABILITIES).await;
     let dialer = &*session.adapter;
@@ -7393,6 +7854,54 @@ async fn adoption_lands_in_the_admitted_mind_and_reads_back_through_its_knowledg
         Some("shared knowledge"),
         "the copy carries the source's content"
     );
+}
+
+/// The served adoption destination passes through the same row writer every creator shares, so an
+/// activated tenant refuses a reserved-prefix destination id there too: the copy would put a
+/// dynamic row outside the claim inventory, where a later document could shadow it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_adoption_destination_under_the_reserved_prefix_is_refused() {
+    let fixture = Fixture::open().await;
+    seed_shared(&fixture.store, &["ke_shared_note"]).await;
+    expect_ok(
+        mindcore_sqlite::entry::activate(&fixture.store.pool()).await,
+        "activate the destination tenant",
+    );
+    let database = tenant_database(fixture.dir.path());
+    let (_dir, serve) = fixture.serve();
+    let surface = adoption_surface(&serve, principal_admission()).await;
+    let session = connect(&surface, &ADOPTION_CAPABILITIES).await;
+    let dialer = &*session.adapter;
+
+    let refused = expect_reject(
+        AdoptionPort::adopt_knowledge_entry(
+            dialer,
+            &principal(),
+            &scope_of(SPACE),
+            &adopt_into_slot("ke_shared_note", "spec.shadow", "k-adopt-reserved"),
+        )
+        .await,
+        "an adoption naming a reserved-prefix destination",
+    );
+    assert_eq!(refused.code, SpokeRejectCode::InvalidInput);
+    assert_eq!(
+        refused
+            .details
+            .as_ref()
+            .and_then(|details| details.get("reason"))
+            .and_then(Value::as_str),
+        Some("DOCUMENT_NAMESPACE_RESERVED")
+    );
+    // The fixture owns the store; borrow it back out of the serve handle's drop guard is not
+    // possible, so the row count is asserted through a fresh open of the same database file.
+    let pool = MindStore::open(&database).await.expect("reopen");
+    let rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM knowledge_entries WHERE entry_id = 'spec.shadow'")
+            .fetch_one(&pool.pool())
+            .await
+            .expect("count the destination rows");
+    pool.close().await;
+    assert_eq!(rows, 0, "no dynamic row was copied there");
 }
 
 /// Admission precedes existence, and a request member selects nothing: a destination in another

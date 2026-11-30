@@ -185,6 +185,12 @@ fn is_exact_caller_binding(scope: &Scope) -> bool {
 /// The members [`bind_caller`] writes and [`is_exact_caller_binding`] requires, all of them.
 const BINDING_MEMBERS: [&str; 3] = [CALLER_MEMBER, TENANT_MEMBER, SESSION_MEMBER];
 
+/// The id prefix the document claim inventory reserves (`tenant-authority.md` §3.3).
+pub const DOCUMENT_PREFIX: &str = "spec.";
+
+/// `details.reason` of an unlabelled create under the reserved prefix on an activated tenant.
+pub const DOCUMENT_NAMESPACE_RESERVED: &str = "DOCUMENT_NAMESPACE_RESERVED";
+
 /// One stored entry together with the liveness marker its row carries: `superseded_by` names the
 /// same-collection entry that replaced it, and stays absent while the entry is current.
 #[derive(Debug)]
@@ -1143,6 +1149,41 @@ fn invalid_input<T>(message: impl Into<String>) -> SpokeResult<T> {
     spoke_reject(SpokeRejectCode::InvalidInput, message, None)
 }
 
+/// An unlabelled create under the reserved prefix on an activated tenant (§3.3).
+fn reserved<T>(entry_id: &str) -> SpokeResult<T> {
+    let mut details = Map::new();
+    details.insert(
+        "reason".to_string(),
+        Value::String(DOCUMENT_NAMESPACE_RESERVED.to_string()),
+    );
+    spoke_reject(
+        SpokeRejectCode::InvalidInput,
+        format!("{entry_id} is reserved for documents on this tenant"),
+        Some(details),
+    )
+}
+
+/// The activation marker, read through the caller's own transaction.
+///
+/// The tenant's pool holds one connection and this call already owns it, so the marker is read on
+/// the transaction rather than on the pool: a pool read here would wait for a connection that
+/// cannot be returned until this transaction ends.
+async fn activation_marker<'e, E>(executor: E) -> SpokeResult<bool>
+where
+    E: Executor<'e, Database = Sqlite>,
+{
+    let marker: Result<Option<String>, sqlx::Error> =
+        sqlx::query_scalar("SELECT value FROM memory_provider_meta WHERE key = ?")
+            .bind(crate::entry::ACTIVATION_KEY)
+            .fetch_optional(executor)
+            .await;
+    match marker {
+        Ok(Some(value)) => SpokeResult::Ok(value == crate::entry::ACTIVATION_ACTIVE),
+        Ok(None) => SpokeResult::Ok(false),
+        Err(_) => storage_unavailable(),
+    }
+}
+
 /// The one answer a failed statement gives on the served face: a `sqlx::Error::Database` names
 /// local tables and columns, and this face forwards its message to an admitted peer. The local
 /// port keeps the detailed message for the host's own logs.
@@ -1823,6 +1864,26 @@ pub async fn write_entry(
         }
     }
 
+    // The reserved prefix is the claim inventory's, so an activated tenant admits no new dynamic
+    // row under it — from this writer, which every row creator shares (the served put, the local
+    // port, the Mind carrier and the adoption destination): a create there would put an id outside
+    // the inventory, and a later document could shadow it. A row that already owns its id keeps
+    // being written: its own `legacy_occupied` claim is what says so (`tenant-authority.md` §3.3).
+    if entry.entry_id.starts_with(DOCUMENT_PREFIX) {
+        let activated = match activation_marker(&mut **tx).await {
+            SpokeResult::Ok(activated) => activated,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        if activated {
+            let claim = crate::entry::read_claim_row(tx, collection, &entry.entry_id).await;
+            match claim {
+                SpokeResult::Ok(Some(claim))
+                    if claim.state == crate::entry::ClaimState::LegacyOccupied => {}
+                SpokeResult::Ok(_) => return reserved(&entry.entry_id),
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            }
+        }
+    }
     let stored: Result<Option<StoredEntryRow>, sqlx::Error> = sqlx::query_as(
         "SELECT revision, created_at, superseded_by, payload FROM knowledge_entries \
          WHERE collection = ? AND entry_id = ?",
