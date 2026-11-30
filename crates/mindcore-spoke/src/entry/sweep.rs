@@ -9,10 +9,9 @@
 //! behind them. The decision is read from the store's own `has_batch` ref before release, so the row
 //! is reported as skipped and a later pass settles it; a decided batch is never abandoned.
 //!
-//! **Wiring is deferred, deliberately.** Nothing constructs a [`Sweeper`] yet: the daemon's periodic
-//! task is `knowledge-write-admission` task 6, the plan that follows this one, which owns the
-//! per-tenant selection the task needs. This module is the pass that task drives; until it lands, no
-//! process runs one, and the gap is stated here rather than implied.
+//! **The daemon drives this pass.** `serve::run` starts one [`Sweeper`] after it warms the tenants and
+//! before it accepts, ticks it on an interval, and joins it before the pools close
+//! (`knowledge-write-admission` task 6). Nothing else constructs one.
 //!
 //! [`release`] asks the receipt decider's proof and this request's reserved-target head at both
 //! ends of the revocation — before R1 and again after R2, immediately before I3 (QC1-01) — then
