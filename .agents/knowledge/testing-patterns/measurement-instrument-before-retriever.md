@@ -2,7 +2,7 @@
 module: tooling/eval
 date: 2026-12-01
 problem_type: testing_pattern
-category: workflow-patterns
+category: testing-patterns
 severity: medium
 plan_id: eval-corpus
 applies_when:
