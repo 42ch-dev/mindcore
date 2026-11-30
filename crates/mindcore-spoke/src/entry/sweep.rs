@@ -63,6 +63,9 @@ pub enum Release {
     Released,
     /// The row moved before I3 (a retry or another release won), so this pass changed nothing.
     NotReleased,
+    /// The row cannot be released by any pass: a target has a head no durable evidence explains.
+    /// Everything was left untouched — the attempt may still publish — and the row needs a person.
+    NeedsDecision,
 }
 
 /// The daemon's sweeper: one pass over every tenant's authority and document store.
@@ -217,6 +220,10 @@ impl Sweeper {
                         handled += 1;
                     }
                     SpokeResult::Ok(Release::NotReleased) => handled += 1,
+                    SpokeResult::Ok(Release::NeedsDecision) => {
+                        report.skipped.push(request_id);
+                        continue;
+                    }
                     SpokeResult::Reject(reject) => {
                         // A decision can land between the read above and `discard`; the retried
                         // ref read decides, so a late decision is a skip, and an unexplainable
@@ -277,19 +284,15 @@ pub async fn release(
     // Checking first keeps that state observable and leaves the attempt live, so the write that
     // produced the head can still finish.
     if let SpokeResult::Reject(reject) = repair_published(pool, store, observed).await {
-        // R2 still runs: the staging set is garbage whether or not the claim can be repaired, and
-        // leaving it behind would hand every later pass the same refs to collect. Only the revoke
-        // and I3 are skipped, because the attempt may still be the one that is about to publish.
-        if let Some(attempt) = &observed.attempt {
-            let credential = AttemptCredential(attempt.clone());
-            if let Err(error) = store.discard_staging(&credential) {
-                return SpokeResult::Reject(internal(format!(
-                    "the staging set of {} could not be collected: {error}",
-                    observed.request_id
-                )));
-            }
-        }
-        return SpokeResult::Reject(reject);
+        // Nothing is touched: the attempt may still be the one about to publish, so its staging set
+        // must survive, and the claim must not move. The row is reported as skipped rather than
+        // counted as a failure on every pass — it needs a person, not a retry — and the message
+        // names what could not be explained.
+        eprintln!(
+            "mindcore sweeper: {} needs a decision: {reject:?}",
+            observed.request_id
+        );
+        return SpokeResult::Ok(Release::NeedsDecision);
     }
     if let Some(attempt) = &observed.attempt {
         let credential = AttemptCredential(attempt.clone());
@@ -1363,7 +1366,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn an_expired_create_with_a_head_and_no_proof_is_one_failure_not_a_stalled_pass() {
+    async fn an_expired_create_with_a_head_and_no_proof_is_skipped_not_retried_forever() {
         let world = world(&["acme"]).await;
         let tenant = &world.tenants["acme"];
         admit(&tenant.db, PRINCIPAL, "req-ghost", &["alpha"], EXPIRED).await;
@@ -1381,7 +1384,15 @@ mod tests {
         admit(&tenant.db, PRINCIPAL, "req-later", &["beta"], EXPIRED).await;
 
         let report = sweep(&sweeper(&world, 64)).await;
-        assert_eq!(report.failures, 1, "a reservation with no proof is counted");
+        assert_eq!(
+            report.failures, 0,
+            "an unexplainable head is not retried as a failure: it needs a person"
+        );
+        assert_eq!(
+            report.skipped,
+            vec!["req-ghost".to_string()],
+            "the row is reported once and left untouched"
+        );
         assert_eq!(
             report.released,
             vec!["req-later".to_string()],
