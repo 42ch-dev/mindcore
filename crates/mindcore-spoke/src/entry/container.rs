@@ -36,13 +36,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use chrono::Utc;
 use sqlx::SqlitePool;
 
-use mindcore_base::ir::{expiry_passed, MemoryGrantRow};
+use mindcore_base::ir::MemoryGrantRow;
 use mindcore_knowledge::compiler;
 use mindcore_knowledge::store::GitDocumentStore;
 use mindcore_spi::knowledge::{DocumentRef, DocumentStore, DocumentVersion, KnowledgeError};
 use mindcore_sqlite::derived_views::{read_cache_identity, write_cache_identity, CacheIdentity};
 use serde_json::{json, Value};
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
+
+use crate::admission::live_grant;
 
 /// One visible child: the version the caller named and the metadata that version declares.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -135,23 +137,28 @@ pub struct Binding<'a> {
 }
 
 impl Binding<'_> {
-    /// The authorization fingerprint: the tenant, the principal and every grant still live at this
-    /// instant, canonically ordered by grant id.
+    /// The authorization fingerprint: the tenant, the principal of the admitted binding, and every
+    /// live grant row with **every** field the coverage predicate reads, canonically ordered by
+    /// grant id.
     ///
-    /// Liveness is the same rule the grant check applies — not revoked and not expired — so the
-    /// fingerprint names exactly the set the read was authorized under. A new grant, a revocation,
-    /// an expiry or a capability change moves it. It is a server-side value: a column of
-    /// `container_cache_keys` and of no response.
+    /// The row's own `space_id` and `principal_id` are fingerprinted, not just the binding's: the
+    /// predicate rejects a row naming another principal or another space, so two grant sets that
+    /// differ only there authorize the same read and must compose the same key. Fingerprinting the
+    /// rows as they are also makes the omission question moot — a row carrying a foreign principal
+    /// moves the fingerprint, and a caller who reads another tenant or principal moves it too.
+    ///
+    /// Liveness reuses [`live_grant`], the predicate the coverage check applies, so the two cannot
+    /// drift. It is a server-side value: a column of `container_cache_keys` and of no response.
     fn fingerprint(&self) -> String {
         let now = Utc::now();
         let live: BTreeMap<&str, Value> = self
             .grants
             .iter()
-            .filter(|grant| {
-                grant.revoked_at.is_none() && !expiry_passed(grant.expires_at.as_deref(), now)
-            })
+            .filter(|grant| live_grant(grant, now))
             .map(|grant| {
                 let body = json!([
+                    grant.space_id.as_str(),
+                    grant.principal_id.as_str(),
                     grant.subject_id.as_ref().map(|id| id.as_str()),
                     grant.capabilities,
                     grant
@@ -187,6 +194,12 @@ impl Derivation {
     /// children and their versions, and a member that repeats another would keep the key stable
     /// after the member it repeats moved.
     pub fn identity(&self, binding: &Binding<'_>) -> CacheIdentity {
+        self.identity_at(binding, compiler::VERSION)
+    }
+
+    /// The identity at an explicit compiler version: the fourth member, named so a test can hold the
+    /// other three fixed and prove a compiler bump alone moves the key.
+    pub fn identity_at(&self, binding: &Binding<'_>, compiler_version: &str) -> CacheIdentity {
         let children: Vec<Value> = self
             .children
             .iter()
@@ -210,7 +223,7 @@ impl Derivation {
                 Value::Array(children.clone()),
                 metadata.clone(),
                 fingerprint,
-                compiler::VERSION
+                compiler_version
             ])
             .to_string(),
         );
@@ -220,7 +233,7 @@ impl Derivation {
             visible_children: Value::Array(children),
             metadata,
             authorization_fingerprint: fingerprint,
-            compiler_version: compiler::VERSION.to_string(),
+            compiler_version: compiler_version.to_string(),
         }
     }
 }

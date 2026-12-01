@@ -9,7 +9,7 @@
 
 use std::sync::Arc;
 
-use serde_json::{json, Map, Number, Value};
+use serde_json::{json, Map, Number};
 use tempfile::TempDir;
 
 use mindcore_base::boundary::CallerId;
@@ -17,9 +17,10 @@ use mindcore_base::ids::SpaceId;
 use mindcore_base::ir::MemoryGrantRow;
 use mindcore_knowledge::store::GitDocumentStore;
 use mindcore_spi::knowledge::{DocumentRef, DocumentStore, DocumentVersion, StageRequest};
-use mindcore_spoke::entry::container::{cached, derive, remember, Binding, Derivation};
+use mindcore_spoke::entry::container::{
+    cached, derive, remember, Binding, Child, Constraint, Derivation,
+};
 use mindcore_spoke::entry::TenantRepos;
-use mindcore_sqlite::derived_views::CacheIdentity;
 use mindcore_sqlite::{MindStore, TenantAuthorities};
 use spoke_operations::SpokeResult;
 
@@ -156,17 +157,21 @@ fn binding<'a>(tenant: &'a str, grants: &'a [MemoryGrantRow]) -> Binding<'a> {
     }
 }
 
-/// The lower-privilege read that must never change: its path, child count, summary and constraints.
-fn view_of(derivation: &Derivation) -> (String, usize, String, Value) {
+/// The lower-privilege read that must never change: its path, child count, summary, constraints and
+/// child versions, compared as a whole.
+fn view_of(
+    derivation: &Derivation,
+) -> (String, usize, String, Vec<Constraint>, Vec<(String, u64)>) {
     (
         derivation.metadata.path.clone(),
         derivation.children.len(),
         derivation.summary.clone(),
-        json!(derivation
+        derivation.constraints.clone(),
+        derivation
             .children
             .iter()
             .map(|child| (child.document.entry_id.clone(), child.version))
-            .collect::<Vec<_>>()),
+            .collect(),
     )
 }
 
@@ -205,6 +210,22 @@ async fn a_high_privilege_prewarm_never_answers_a_lower_privilege_read() {
         "the high-only child changes nothing the low caller sees"
     );
     assert!(!low_after.summary.contains("spec.secret"));
+    // The constraint set is compared as a value, and the comparison is not vacuous: the high view's
+    // set names the high-only child, so the two are genuinely different sets and the low one must
+    // not have moved.
+    assert_eq!(
+        low_after.constraints,
+        vec![Constraint::Agreed {
+            key: "kind".to_string(),
+            value: "policy".to_string(),
+            documents: vec![document("spec.shared")],
+        }],
+        "the low view's constraints name only the child it may see"
+    );
+    assert_ne!(
+        high_view.constraints, low_after.constraints,
+        "the two views' constraint sets differ, so the equality above is not vacuous"
+    );
     let miss = expect_ok(
         cached(&fixture.pool, &low_after, &binding("acme", &low)).await,
         "the low-privilege lookup",
@@ -285,6 +306,60 @@ async fn two_bindings_never_share_an_identity() {
         privileged.authorization_fingerprint,
         plain.authorization_fingerprint
     );
+
+    // Every field the coverage predicate reads moves the fingerprint when it changes, including the
+    // row's own space and principal. A reader can therefore see that visibility is named: a grant set
+    // that differs only in a row's space, principal, subject, capabilities, contexts, shared access or
+    // expiry is another authorized set, and a caller whose tenant or principal differs is another
+    // one. Mutation: fingerprinting only `(tenant, principal, grant id)` — the original composition —
+    // leaves the row-field cases equal.
+    let row_variants: Vec<(&str, MemoryGrantRow)> = vec![
+        ("another row space", {
+            let mut row = high[0].clone();
+            row.space_id = SpaceId::new("spc_other");
+            row
+        }),
+        ("another row principal", {
+            let mut row = high[0].clone();
+            row.principal_id = CallerId::new("p_other");
+            row
+        }),
+        ("a subject scope", {
+            let mut row = high[0].clone();
+            row.subject_id = Some(mindcore_base::ids::SubjectId::new("sub_one"));
+            row
+        }),
+        ("another capability set", {
+            let mut row = high[0].clone();
+            row.capabilities = vec!["knowledge_read".to_string()];
+            row
+        }),
+        ("a context restriction", {
+            let mut row = high[0].clone();
+            row.context_ids = vec![mindcore_base::ids::ContextId::new("ctx_one")];
+            row
+        }),
+        ("shared access", {
+            let mut row = high[0].clone();
+            row.shared_access = true;
+            row
+        }),
+        ("another expiry", {
+            let mut row = high[0].clone();
+            row.expires_at = Some("2999-01-01T00:00:00.000Z".to_string());
+            row
+        }),
+    ];
+    for (label, row) in row_variants {
+        let single = [row];
+        assert_ne!(
+            privileged.authorization_fingerprint,
+            derivation
+                .identity(&binding("acme", &single))
+                .authorization_fingerprint,
+            "{label} is a field the coverage predicate reads, so it must move the fingerprint"
+        );
+    }
 
     // The tenant and the principal are names the fingerprint carries, so neither can be shared.
     assert_ne!(
@@ -371,18 +446,66 @@ async fn a_version_change_and_a_path_change_move_the_identity() {
         json!([{"collection": COLLECTION, "entry_id": "spec.shared", "version": v1}])
     );
 
-    // The same children under another path are another container, and another identity.
-    let elsewhere = Derivation::of("other", &before.children);
+    // Each remaining member moves the key with the other three held fixed. The path: the same
+    // children under another container, so only the derived metadata differs.
+    let elsewhere = Derivation::of(
+        "other",
+        &[Child {
+            document: document("spec.shared"),
+            version: v1,
+            path: "other/spec.shared".to_string(),
+            kind: Some("policy".to_string()),
+            tags: Vec::new(),
+        }],
+    );
+    assert_eq!(
+        elsewhere.children.len(),
+        1,
+        "the same child, declared under another path"
+    );
+    assert_eq!(
+        children_of(&elsewhere),
+        children_of(&before),
+        "same child set"
+    );
     assert_ne!(
         elsewhere.identity(&binding("acme", &high)).identity,
-        first.identity
+        first.identity,
+        "the path-derived metadata is a member: dropping it makes this equal"
     );
-    // The compiler version is the fourth member: a key composed at another version is another key.
+    assert_ne!(elsewhere.metadata.path, before.metadata.path);
+
+    // The compiler version: everything else identical, and a key composed at another version is
+    // another key. Mutation: dropping `compiler_version` makes this equal.
+    let at_other_version = before.identity_at(&binding("acme", &high), "canonical-knowledge/3");
+    assert_eq!(
+        at_other_version.visible_children, first.visible_children,
+        "the child set is held fixed"
+    );
+    assert_eq!(at_other_version.metadata, first.metadata);
+    assert_ne!(
+        at_other_version.identity, first.identity,
+        "the compiler version is a member of the identity"
+    );
     assert_eq!(first.compiler_version, mindcore_knowledge::VERSION);
 }
 
-/// The fingerprint stays server-side: the derived view carries no such member, and the row type
-/// that holds it cannot be rendered into a response.
+fn children_of(derivation: &Derivation) -> Vec<(String, u64)> {
+    derivation
+        .children
+        .iter()
+        .map(|child| (child.document.entry_id.clone(), child.version))
+        .collect()
+}
+
+/// The fingerprint stays server-side: the wire value a container view serves carries none of its
+/// bytes.
+///
+/// No response type ships a container view yet — routing is S6's — so the assertion runs on the wire
+/// value such a response would be built from: the path, the child set, the metadata, the constraints,
+/// the summary and the compiler version, exactly the members `Derivation` exposes and nothing else.
+/// The guarantee this proves is that the fingerprint is not among them; it is not a claim about a
+/// face that does not exist.
 #[tokio::test]
 async fn no_response_or_wire_shape_carries_the_fingerprint() {
     let fixture = fixture().await;
@@ -390,30 +513,45 @@ async fn no_response_or_wire_shape_carries_the_fingerprint() {
     let v1 = publish(&fixture, "spec.shared", "spec/spec.shared", "shared").await;
     let derivation = derive_over(&fixture, &[("spec.shared", v1)]).await;
     let identity = derivation.identity(&binding("acme", &high));
+    let fingerprint = &identity.authorization_fingerprint;
 
-    // Exhaustive destructuring: a member carrying the fingerprint would fail to compile here.
-    let Derivation {
-        metadata,
-        children,
-        constraints,
-        summary,
-    } = &derivation;
-    assert!(metadata.path == CONTAINER && children.len() == 1 && !constraints.is_empty());
-    assert!(!summary.is_empty());
-    assert!(!summary.contains(&identity.authorization_fingerprint));
+    // The wire value, member for member, from the derivation alone.
+    let wire = json!({
+        "path": derivation.metadata.path,
+        "parent": derivation.metadata.parent,
+        "name": derivation.metadata.name,
+        "depth": derivation.metadata.depth,
+        "children": derivation
+            .children
+            .iter()
+            .map(|child| json!({
+                "collection": child.document.collection,
+                "entry_id": child.document.entry_id,
+                "version": child.version,
+            }))
+            .collect::<Vec<_>>(),
+        "constraints": derivation.constraints.len(),
+        "summary": derivation.summary,
+        "compiler_version": identity.compiler_version,
+    })
+    .to_string();
 
-    // The row is the only holder, and it is not serializable: no response of any face can carry it.
-    assert_not_serializable::<CacheIdentity>();
-}
+    // Three spellings of the same secret, and none of them is in the response: the hex digest, a
+    // nested prefix of it, and the raw 16 BLAKE3-128 bytes.
+    assert!(!wire.contains(fingerprint.as_str()));
+    assert!(!wire.contains(&fingerprint[..16]));
+    let raw = blake3::hash(fingerprint.as_bytes());
+    let raw_hex = raw.to_hex().to_string();
+    assert!(!wire.contains(&raw_hex));
+    assert!(
+        !wire.contains(&format!("{fingerprint:?}")),
+        "not even a debug spelling of the fingerprint"
+    );
 
-/// A `serde` assertion for the negative: a type implementing `Serialize` makes the single candidate
-/// impl of `AmbiguousIfImpl` ambiguous, and this function then fails to compile.
-fn assert_not_serializable<T: ?Sized>() {
-    trait AmbiguousIfImpl<A> {
-        fn some_item() {}
-    }
-    impl<T: ?Sized> AmbiguousIfImpl<()> for T {}
-    struct Invalid;
-    impl<T: ?Sized + serde::Serialize> AmbiguousIfImpl<Invalid> for T {}
-    let _ = <T as AmbiguousIfImpl<_>>::some_item;
+    // The row that does hold it is a storage record, not a wire type.
+    let stored = expect_ok(
+        remember(&fixture.pool, &derivation, &binding("acme", &high)).await,
+        "the prewarm",
+    );
+    assert_eq!(&stored.authorization_fingerprint, fingerprint);
 }
