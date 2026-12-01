@@ -18,6 +18,41 @@ use spoke_operations::{spoke_reject, SpokeReject, SpokeRejectCode, SpokeResult};
 use sqlx::sqlite::{Sqlite, SqliteConnection};
 use sqlx::{AssertSqlSafe, Connection, Row, SqlitePool};
 
+/// The seam a unit test uses to hold one projection read between its document row and its
+/// sections, so a replacement committed in that window proves the read is one snapshot.
+///
+/// One process-wide slot, taken by the read that fires it, so a test running beside others can
+/// never consume another's step. Production builds carry nothing at all.
+#[cfg(test)]
+pub(crate) mod read_seam {
+    use tokio::sync::mpsc;
+
+    pub(crate) type Pair = (
+        mpsc::UnboundedSender<&'static str>,
+        mpsc::UnboundedReceiver<&'static str>,
+    );
+
+    static SLOT: std::sync::Mutex<Option<Pair>> = std::sync::Mutex::new(None);
+
+    /// Install the test's channels: the next projection read suspends at the seam.
+    pub(crate) fn install(pair: Pair) {
+        *SLOT.lock().expect("read seam lock") = Some(pair);
+    }
+
+    /// Suspend the read until the test answers, if a test installed a seam.
+    pub(crate) async fn interleave() {
+        let installed = SLOT.lock().expect("read seam lock").take();
+        let (to_test, mut from_test) = match installed {
+            Some(pair) => pair,
+            None => return,
+        };
+        if to_test.send("at_read_seam").is_err() {
+            return;
+        }
+        let _ = from_test.recv().await;
+    }
+}
+
 /// Unwrap a [`SpokeResult`], returning its refusal from the enclosing function.
 ///
 /// `SpokeResult` carries no `Try`, so the unwrap is one macro instead of a match at each call —
@@ -164,6 +199,11 @@ pub struct StoredProjection {
 /// replacement committed by another process between them is never half-visible: the caller sees
 /// every row of one version or the state that preceded it, never old documents beside new sections.
 ///
+/// **Never call this from inside a transaction on the same single-connection pool.** It takes its
+/// own connection for the read's duration, and a tenant pool holds one (`tenants.rs`), so a caller
+/// already inside a transaction deadlocks against itself — a failure it cannot see from outside.
+/// A caller holding a transaction calls [`read_document_in`] instead.
+///
 /// `None` when the document has no projected row.
 pub async fn read_document(
     pool: &SqlitePool,
@@ -194,7 +234,9 @@ pub async fn read_document(
 /// One document's whole derived set, inside the caller's transaction.
 ///
 /// Every statement takes the caller's connection, so a caller holding a transaction reads one
-/// snapshot regardless of what another process commits between the statements.
+/// snapshot regardless of what another process commits between the statements. **The caller must
+/// already hold a transaction** for that to be true: on a bare connection each statement is its own
+/// autocommit read, and a replacement landing between two of them is read half-old, half-new.
 pub async fn read_document_in(
     conn: &mut SqliteConnection,
     collection: &str,
@@ -224,6 +266,11 @@ pub async fn read_document_in(
         compiler: row.get(5),
         span_digest: row.get(6),
     };
+
+    // The stitch point: a replacement committing after this row and before the next read is what a
+    // caller without a transaction would observe. The seam suspends here for the unit test.
+    #[cfg(test)]
+    read_seam::interleave().await;
 
     let sections = match sqlx::query(
         "SELECT section_id, kind, byte_start, byte_end, title, span_digest, fingerprint \
@@ -488,7 +535,22 @@ pub async fn replace_document(
 /// "the step committed": a document whose index cannot be computed leaves the lexical channel
 /// unready, and a search must not treat it as projected.
 fn index_ready(rows: &ProjectionRows) -> bool {
-    rows.document_index.is_some() && (rows.sections.is_empty() || !rows.section_index.is_empty())
+    if rows.document_index.is_none() {
+        return false;
+    }
+    // Coverage, not presence: every section this step writes has a section-index row, and no
+    // section-index row names a section it did not write. `(projection-engine.md` §3.4.)
+    let written: std::collections::BTreeSet<&str> = rows
+        .sections
+        .iter()
+        .map(|section| section.section_id.as_str())
+        .collect();
+    let indexed: std::collections::BTreeSet<&str> = rows
+        .section_index
+        .iter()
+        .map(|index| index.section_id.as_str())
+        .collect();
+    written == indexed
 }
 
 /// Write one document's derived rows as its current set, inside the caller's transaction.
@@ -738,4 +800,208 @@ fn storage<T>(context: &str, error: &sqlx::Error) -> SpokeResult<T> {
         format!("{context}: {error}"),
         None,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    const COMMIT_1: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const COMMIT_2: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const COMPILER: &str = "canonical-knowledge/2";
+
+    /// Two sections and their matching index rows at one version.
+    fn rows(version: u64, commit: &str) -> ProjectionRows {
+        ProjectionRows {
+            document: DocumentRow {
+                collection: "c1".to_string(),
+                entry_id: "spec.a".to_string(),
+                path: "spec/a.md".to_string(),
+                version,
+                commit: commit.to_string(),
+                compiler: COMPILER.to_string(),
+                span_digest: "22222222222222222222222222222222".to_string(),
+            },
+            sections: (1..=2)
+                .map(|n| SectionRow {
+                    section_id: format!("s{version}-{n}"),
+                    kind: "definition".to_string(),
+                    byte_start: n,
+                    byte_end: n + 1,
+                    title: format!("S{n}"),
+                    span_digest: "33333333333333333333333333333333".to_string(),
+                    fingerprint: "44444444444444444444444444444444".to_string(),
+                })
+                .collect(),
+            document_index: Some(DocumentIndexRow {
+                title: "Spec A".to_string(),
+                summary: "the a document".to_string(),
+                tokens: r#"{"a":[0]}"#.to_string(),
+            }),
+            section_index: (1..=2)
+                .map(|n| SectionIndexRow {
+                    section_id: format!("s{version}-{n}"),
+                    text: format!("section {n}"),
+                    tokens: r#"{"section":[0]}"#.to_string(),
+                })
+                .collect(),
+            vectors: Vec::new(),
+        }
+    }
+
+    fn expect_ok<T>(result: SpokeResult<T>, context: &str) -> T {
+        match result {
+            SpokeResult::Ok(value) => value,
+            SpokeResult::Reject(reject) => panic!("{context}: rejected with {reject:?}"),
+        }
+    }
+
+    async fn pool_on(path: &Path) -> SqlitePool {
+        crate::store::MindStore::open(path)
+            .await
+            .expect("a migrated store")
+            .pool()
+    }
+
+    /// Readiness is coverage: a set is ready only when the index rows name exactly the sections the
+    /// step wrote.
+    #[test]
+    fn readiness_is_coverage_of_the_written_sections() {
+        let complete = rows(1, COMMIT_1);
+        assert!(index_ready(&complete), "a complete set is ready");
+
+        let mut none = complete.clone();
+        none.document_index = None;
+        assert!(!index_ready(&none), "no document index is not ready");
+
+        let mut partial = complete.clone();
+        partial.section_index.pop();
+        assert!(
+            !index_ready(&partial),
+            "one of two sections indexed is not ready"
+        );
+
+        let mut foreign = complete.clone();
+        foreign.section_index[0].section_id = "s9-9".to_string();
+        assert!(
+            !index_ready(&foreign),
+            "an index row naming an unwritten section is not ready"
+        );
+
+        let mut extra = complete.clone();
+        extra.section_index.push(SectionIndexRow {
+            section_id: "s1-3".to_string(),
+            text: "not written".to_string(),
+            tokens: r#"{}"#.to_string(),
+        });
+        assert!(
+            !index_ready(&extra),
+            "a surplus index row is not ready, even with every written section covered"
+        );
+
+        let mut empty = complete;
+        empty.sections.clear();
+        empty.section_index.clear();
+        assert!(
+            index_ready(&empty),
+            "a document with no sections and a document index is ready"
+        );
+    }
+
+    /// The step records readiness on the cursor, so a partially covered set is never written as
+    /// current.
+    #[tokio::test]
+    async fn a_partially_covered_step_records_an_unready_cursor() {
+        let temp = tempfile::TempDir::with_prefix("projection-ready").expect("a temporary root");
+        let pool = pool_on(&temp.path().join("authority.sqlite3")).await;
+
+        let mut partial = rows(1, COMMIT_1);
+        partial.section_index.pop();
+        expect_ok(replace_document(&pool, None, &partial).await, "apply");
+        assert!(
+            !expect_ok(read_cursor(&pool, "c1", "spec.a").await, "cursor")
+                .expect("a cursor")
+                .index_ready,
+            "a partially covered step is not index-ready"
+        );
+    }
+
+    /// A replacement committed while the projection read is suspended at its seam, between the
+    /// document row and the sections.
+    ///
+    /// This is the guard `read_document`'s own transaction needs: the test pins nothing itself, so
+    /// removing the wrapper lets the second half of the read see the replacement and the answer
+    /// becomes half-old, half-new.
+    #[tokio::test]
+    async fn a_pool_read_answers_one_version_when_a_replacement_lands_between_its_statements() {
+        let temp = tempfile::TempDir::with_prefix("projection-snapshot").expect("a temporary root");
+        let path = temp.path().join("authority.sqlite3");
+        // Two stores on one file are two pools, hence two connections: the writer's commit is a
+        // second connection's commit, the shape the single-connection tenant pool admits only from
+        // a second process.
+        let reader = pool_on(&path).await;
+        let writer = pool_on(&path).await;
+
+        expect_ok(
+            replace_document(&writer, None, &rows(1, COMMIT_1)).await,
+            "first apply",
+        );
+
+        let (at_seam, mut seam_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (resume, resume_rx) = tokio::sync::mpsc::unbounded_channel();
+        read_seam::install((at_seam, resume_rx));
+
+        let read = tokio::spawn({
+            let reader = reader.clone();
+            async move { read_document(&reader, "c1", "spec.a").await }
+        });
+
+        // The read is now suspended between its document row and its sections.
+        assert_eq!(seam_rx.recv().await, Some("at_read_seam"));
+        let predecessor = CursorFence {
+            version: 1,
+            commit: COMMIT_1.to_string(),
+            compiler: COMPILER.to_string(),
+        };
+        expect_ok(
+            replace_document(&writer, Some(&predecessor), &rows(2, COMMIT_2)).await,
+            "replacement",
+        );
+        resume.send("resume").expect("the read is waiting");
+
+        let stored = expect_ok(read.await.expect("the read task"), "the read")
+            .expect("the document is projected");
+        assert_eq!(
+            stored.document.version, 1,
+            "the read's snapshot never sees the replacement"
+        );
+        assert_eq!(
+            stored
+                .sections
+                .iter()
+                .map(|section| section.section_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["s1-1", "s1-2"],
+            "the sections belong to the same snapshot as the document row"
+        );
+        assert_eq!(
+            stored.cursor.expect("a cursor").version,
+            1,
+            "the cursor belongs to that snapshot too"
+        );
+
+        // A read that starts after the commit answers the replacement, both halves together.
+        let fresh = expect_ok(read_document(&reader, "c1", "spec.a").await, "fresh read")
+            .expect("the document is projected");
+        assert_eq!(fresh.document.version, 2);
+        assert_eq!(
+            fresh
+                .sections
+                .iter()
+                .map(|section| section.section_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["s2-1", "s2-2"]
+        );
+    }
 }

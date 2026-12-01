@@ -5,13 +5,13 @@
 //! tables, and an authoritative row beneath a rebuild — instead of injecting a fault
 //! (`projection-engine.md` §6).
 
-use sqlx::{AssertSqlSafe, Connection, Row, SqlitePool};
+use sqlx::{AssertSqlSafe, Row, SqlitePool};
 use tempfile::TempDir;
 
 use mindcore_sqlite::projection::{
-    drop_derived, read_cursor, read_document, read_document_in, replace_document, Cursor,
-    CursorFence, DocumentIndexRow, DocumentRow, ProjectionRows, SectionIndexRow, SectionRow,
-    VectorRow, DERIVED_SET,
+    drop_derived, read_cursor, read_document, replace_document, Cursor, CursorFence,
+    DocumentIndexRow, DocumentRow, ProjectionRows, SectionIndexRow, SectionRow, VectorRow,
+    DERIVED_SET,
 };
 use mindcore_sqlite::MindStore;
 use spoke_operations::SpokeResult;
@@ -492,85 +492,6 @@ async fn dropping_a_set_the_database_only_partly_holds_succeeds() {
 }
 
 #[tokio::test]
-async fn a_read_sees_one_snapshot_while_another_process_replaces_the_set() {
-    // Two stores on one file are two connections, the shape the single-connection tenant pool
-    // admits only from a second process (`projection-engine.md` §2.1).
-    let temp = TempDir::new().expect("temporary root");
-    let reader = store(&temp, "snapshot").await;
-    let writer = store(&temp, "snapshot").await;
-    let reader_pool = reader.pool();
-    let writer_pool = writer.pool();
-
-    expect_ok(
-        replace_document(&writer_pool, None, &projection(1, COMMIT_1)).await,
-        "first apply",
-    );
-
-    // The read transaction is pinned by its first statement; the replacement below commits after
-    // that, so only a snapshot read can still answer version 1.
-    let mut conn = reader_pool.acquire().await.expect("a reader connection");
-    let mut tx = conn
-        .begin_with("BEGIN DEFERRED")
-        .await
-        .expect("a read transaction");
-    let pinned = expect_ok(
-        read_document_in(&mut tx, "c1", "spec.a").await,
-        "pinned read",
-    )
-    .expect("the document is projected");
-    assert_eq!(pinned.document.version, 1);
-
-    let predecessor = CursorFence {
-        version: 1,
-        commit: COMMIT_1.to_string(),
-        compiler: COMPILER.to_string(),
-    };
-    expect_ok(
-        replace_document(&writer_pool, Some(&predecessor), &projection(2, COMMIT_2)).await,
-        "replacement",
-    );
-
-    let still = expect_ok(
-        read_document_in(&mut tx, "c1", "spec.a").await,
-        "second read",
-    )
-    .expect("the document is still projected");
-    assert_eq!(
-        still.document.version, 1,
-        "the open read transaction never sees the later commit"
-    );
-    assert_eq!(
-        still
-            .sections
-            .iter()
-            .map(|section| section.section_id.as_str())
-            .collect::<Vec<_>>(),
-        vec!["s1"],
-        "the sections belong to the same snapshot as the document row"
-    );
-    tx.rollback().await.expect("end the read transaction");
-    // The reader's only connection returns to its pool before the next read asks for one.
-    drop(conn);
-
-    // A read that starts after the commit answers the replacement, both halves together.
-    let fresh = expect_ok(
-        read_document(&reader_pool, "c1", "spec.a").await,
-        "fresh read",
-    )
-    .expect("the document is projected");
-    assert_eq!(fresh.document.version, 2);
-    assert_eq!(
-        fresh
-            .sections
-            .iter()
-            .map(|section| section.section_id.as_str())
-            .collect::<Vec<_>>(),
-        vec!["s2"],
-        "the document row and its sections always name one version"
-    );
-}
-
-#[tokio::test]
 async fn a_cursor_without_document_rows_still_reads_back() {
     let temp = TempDir::new().expect("temporary root");
     let pool = store(&temp, "cursor-only").await.pool();
@@ -643,5 +564,46 @@ async fn an_interrupted_drop_leaves_every_derived_row() {
             .map(|section| section.section_id.as_str())
             .collect::<Vec<_>>(),
         vec!["s1"]
+    );
+}
+
+#[tokio::test]
+async fn a_complete_set_reports_an_index_ready_cursor() {
+    let temp = TempDir::new().expect("temporary root");
+    let pool = store(&temp, "ready").await.pool();
+
+    let complete = projection(1, COMMIT_1);
+    assert_eq!(
+        complete.sections.len(),
+        complete.section_index.len(),
+        "the fixture covers every section it writes"
+    );
+    expect_ok(replace_document(&pool, None, &complete).await, "apply");
+    assert!(
+        expect_ok(read_cursor(&pool, "c1", "spec.a").await, "cursor")
+            .expect("a cursor")
+            .index_ready,
+        "a complete set is index-ready"
+    );
+
+    // A document with no sections still has a document-level index, so it is ready.
+    let mut empty = projection(2, COMMIT_2);
+    empty.sections.clear();
+    empty.section_index.clear();
+    empty.vectors.clear();
+    let predecessor = CursorFence {
+        version: 1,
+        commit: COMMIT_1.to_string(),
+        compiler: COMPILER.to_string(),
+    };
+    expect_ok(
+        replace_document(&pool, Some(&predecessor), &empty).await,
+        "apply an empty document",
+    );
+    assert!(
+        expect_ok(read_cursor(&pool, "c1", "spec.a").await, "cursor")
+            .expect("a cursor")
+            .index_ready,
+        "no sections and a document index is index-ready"
     );
 }
