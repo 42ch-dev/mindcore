@@ -487,6 +487,11 @@ pub async fn advance_cursor(
 /// deleted and rewritten and the cursor advanced in the same commit; lost, the transaction writes
 /// nothing and answers `false`. `predecessor` is `None` for a document's first projection.
 ///
+/// A predecessor whose compiler differs from the one these rows carry makes this a rebuild
+/// (`projection-engine.md` §3.2): the stamp moves in the same commit, so `projection_meta` never
+/// names a rebuild that rolled back and no reader sees rows at one compiler beside a stamp for
+/// another.
+///
 /// No file-store call is issued here — the caller supplies the compiled rows — so the pool's single
 /// connection is never held across store I/O.
 pub async fn replace_document(
@@ -523,9 +528,33 @@ pub async fn replace_document(
     if let SpokeResult::Reject(reject) = write_rows(&mut tx, rows).await {
         return rollback(tx, Some(reject)).await;
     }
+    if predecessor.is_some_and(|fence| fence.compiler != next.compiler) {
+        if let SpokeResult::Reject(reject) = stamp_compiler(&mut tx, &next.compiler).await {
+            return rollback(tx, Some(reject)).await;
+        }
+    }
     match tx.commit().await {
         Ok(()) => SpokeResult::Ok(true),
         Err(error) => storage("the projection transaction could not be committed", &error),
+    }
+}
+
+/// Record the compiler version the projection was last rebuilt for (`projection-engine.md` §3.2).
+///
+/// A rebuild marker, not an epoch: it fences no write and never appears in a receipt, so only the
+/// commit that replaced a foreign compiler's rows writes it.
+async fn stamp_compiler(conn: &mut SqliteConnection, compiler: &str) -> SpokeResult<()> {
+    let written = sqlx::query(
+        "INSERT INTO projection_meta (key, value, updated_at) \
+         VALUES ('compiler', ?, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) \
+         ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+    )
+    .bind(compiler)
+    .execute(&mut *conn)
+    .await;
+    match written {
+        Ok(_) => SpokeResult::Ok(()),
+        Err(error) => storage("the compiler stamp could not be written", &error),
     }
 }
 

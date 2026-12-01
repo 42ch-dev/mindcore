@@ -330,11 +330,114 @@ async fn the_fence_holds_once_and_the_second_call_writes_nothing() {
     }
 }
 
+/// The rebuild path: a predecessor naming another compiler is a rebuild, so the stamp moves in the
+/// same commit as the rows (`projection-engine.md` §3.2). The stamp is a rebuild marker — an ordinary
+/// step leaves it alone.
+#[tokio::test]
+async fn a_rebuild_stamps_the_compiler_and_an_ordinary_step_leaves_it_alone() {
+    let temp = TempDir::new().expect("temporary root");
+    let pool = store(&temp, "stamp").await.pool();
+
+    async fn stamp(pool: &SqlitePool) -> Option<String> {
+        sqlx::query_scalar("SELECT value FROM projection_meta WHERE key = 'compiler'")
+            .fetch_optional(pool)
+            .await
+            .expect("the stamp read")
+    }
+
+    // A cursor written by the previous compiler: the state §3.2 detects.
+    let mut seeded = projection(1, COMMIT_1);
+    seeded.document.compiler = "canonical-knowledge/1".to_string();
+    expect_ok(replace_document(&pool, None, &seeded).await, "seed");
+    assert_eq!(stamp(&pool).await, None, "an ordinary step stamps nothing");
+
+    // v1 at the same commit, produced by another compiler: the rebuild case.
+    let older = CursorFence {
+        version: 1,
+        commit: COMMIT_1.to_string(),
+        compiler: "canonical-knowledge/1".to_string(),
+    };
+    let mut rebuilt = projection(1, COMMIT_1);
+    rebuilt.sections[0].title = "Rebuilt".to_string();
+    assert!(
+        expect_ok(
+            replace_document(&pool, Some(&older), &rebuilt).await,
+            "rebuild"
+        ),
+        "the rebuild's fence holds against the cursor it replaces"
+    );
+    assert_eq!(
+        stamp(&pool).await.as_deref(),
+        Some(COMPILER),
+        "the rebuild committed the active compiler to `projection_meta`"
+    );
+    let stored = expect_ok(read_document(&pool, "c1", "spec.a").await, "read")
+        .expect("the document is projected");
+    assert_eq!(stored.document.compiler, COMPILER, "the rows moved too");
+
+    // The step that follows the rebuild writes no stamp: the marker is the rebuild's, and a step
+    // re-stamping would make a rebuild indistinguishable from an apply.
+    let after_rebuild = CursorFence {
+        version: 1,
+        commit: COMMIT_1.to_string(),
+        compiler: COMPILER.to_string(),
+    };
+    expect_ok(
+        replace_document(&pool, Some(&after_rebuild), &projection(2, COMMIT_2)).await,
+        "step",
+    );
+    assert_eq!(
+        stamp(&pool).await.as_deref(),
+        Some(COMPILER),
+        "an ordinary step does not move the stamp"
+    );
+}
+
+/// A rebuild whose fence was lost commits neither the rows nor the stamp: `projection_meta` never
+/// names a rebuild that rolled back.
+#[tokio::test]
+async fn a_rebuild_under_a_lost_fence_writes_no_stamp() {
+    let temp = TempDir::new().expect("temporary root");
+    let pool = store(&temp, "stamp-lost").await.pool();
+
+    expect_ok(
+        replace_document(&pool, None, &projection(1, COMMIT_1)).await,
+        "apply",
+    );
+    let before = expect_ok(read_document(&pool, "c1", "spec.a").await, "before")
+        .expect("the document is projected");
+
+    let stale = CursorFence {
+        version: 2,
+        commit: COMMIT_2.to_string(),
+        compiler: "canonical-knowledge/1".to_string(),
+    };
+    assert!(
+        !expect_ok(
+            replace_document(&pool, Some(&stale), &projection(2, COMMIT_2)).await,
+            "lost fence"
+        ),
+        "a predecessor that is not the cursor loses the fence"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT value FROM projection_meta WHERE key = 'compiler'")
+            .fetch_optional(&pool)
+            .await
+            .expect("the stamp read"),
+        None,
+        "the lost rebuild stamped nothing"
+    );
+    assert_eq!(
+        Some(before),
+        expect_ok(read_document(&pool, "c1", "spec.a").await, "after"),
+        "a lost rebuild writes nothing"
+    );
+}
+
 #[tokio::test]
 async fn replace_document_replaces_rather_than_accumulates() {
     let temp = TempDir::new().expect("temporary root");
     let pool = store(&temp, "replace").await.pool();
-
     let first = projection(1, COMMIT_1);
     expect_ok(replace_document(&pool, None, &first).await, "first apply");
 

@@ -6,6 +6,10 @@
 //! [`projection::replace_document`] transaction, so no file-store call is ever issued while the
 //! tenant's single pool connection is held (§5.4, compass D19).
 //!
+//! A cursor naming another compiler version is rebuilt at its own cursor before any step runs
+//! (§3.2, compass D13): the rebuild is the walk's precondition, not its first step, so no step is
+//! ever applied on top of a foreign compiler's rows.
+//!
 //! The seam opens no repository of its own (compass D11): its caller resolves the tenant's warmed
 //! store through `TenantRepos` once it knows a head exists, so a document with no head is
 //! never the reason a leaf is created. And nothing here calls the derived plan (compass D16):
@@ -28,10 +32,15 @@ use sqlx::SqlitePool;
 /// What one catch-up did with one document, for its caller and the derived refresh (compass D16).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CatchUpOutcome {
-    /// No write: the cursor already names the head, or the document exists at neither side.
+    /// No write: the cursor already names the head at the active compiler version, or the document
+    /// exists at neither side.
     Current,
     /// Every step the walk committed, oldest first, naming each `(document, version)` it moved.
     Applied { advanced: Vec<(DocumentRef, u64)> },
+    /// The document's rows were replaced at its own cursor because the cursor named another
+    /// compiler version (§3.2). No version advanced, so this is not a step and appears in no
+    /// `advanced` list: the derived plan has nothing new to read.
+    Rebuilt,
     /// The head version's index rows were rewritten; no version advanced (§3.4).
     Reindexed,
     /// The cursor names work the head's chain does not contain (§2.2). Nothing was written: the
@@ -42,6 +51,17 @@ pub enum CatchUpOutcome {
         head_commit: Option<String>,
     },
 }
+
+/// How many times one invocation re-reads the chain and the cursor before it gives up.
+///
+/// Four passes carry the legitimate reasons to re-plan — a lost fence (§2.1), a competing writer's
+/// rebuild back onto a foreign compiler (§3.2), a step or reindex racing the same writer, and the
+/// reclassification a decision-point read can demand — and the bound is reachable with **zero**
+/// lost fences: a competitor that writes inside every pass's decision window makes every pass
+/// reclassify, and the fourth exhausted pass ends the invocation. That answer is the §2.1 provider
+/// failure with its marker, because a persistent competing writer is what the tenant's
+/// single-connection pool (`tenants.rs`) admits only from a second process.
+const PASSES: u8 = 4;
 
 /// Ensure one document is projected to its head.
 ///
@@ -55,11 +75,14 @@ pub async fn catch_up(
     document: &DocumentRef,
 ) -> SpokeResult<CatchUpOutcome> {
     let mut advanced = Vec::new();
-    // A lost fence or a history that moved under the walk is a race, not a desync (§2.1): the
-    // chain and the cursor are re-read and the plan is re-run, at most once. A second loss is a
-    // persistent competing writer, which the single-connection tenant pool only admits from a
-    // second process, so the invocation answers the provider failure rather than spinning.
-    for _ in 0..2 {
+    // Three facts, not one pass budget. `rebuilt` records that this call replaced the rows once —
+    // it is the outcome's and the "made progress" evidence; `rebuilt_at` is the cursor triple this
+    // call replaced, so a later mismatch can tell a competing writer's rebuild-back from a store
+    // that never moved; `losses` is §2.1's one retry. See [`PASSES`] for the outer bound.
+    let mut rebuilt = false;
+    let mut rebuilt_at: Option<(u64, String)> = None;
+    let mut losses = 0u8;
+    for _ in 0..PASSES {
         // One chain read per pass, outside any transaction: the classification and the walk share
         // it (§2.2), and a re-plan must classify against the winner's history, not a stale one.
         let chain = match chain_of(store, document).await {
@@ -71,13 +94,85 @@ pub async fn catch_up(
                 SpokeResult::Ok(stored) => stored,
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             };
+        // The race window this pass drives: the cursor is read, nothing of this pass is written yet,
+        // so a competing writer's apply — a step, a reindex or a rebuild back onto an older
+        // compiler — lands here and is what the rest of the pass re-plans against.
+        #[cfg(test)]
+        step_seam::interleave(pool).await;
         let classified = planner::plan(stored.as_ref().map(classified_cursor).as_ref(), &chain);
+        // §3.2 (compass D13): a compiler mismatch is the walk's precondition, not its first step.
+        // The cursor's own version's blob is compiled outside any transaction and its rows are
+        // replaced through the §2.1 fence as `(same version, same commit, new compiler)`; the walk
+        // runs only once the cursor reads the active compiler version. A refusal is never rebuilt —
+        // §2.2's desync rewrites nothing.
+        if let Some(cursor) = stored.as_ref() {
+            if cursor.compiler != VERSION && !matches!(classified, Plan::Refused { .. }) {
+                // The rebuild decides on the cursor as it reads *now*, not on the pass-start
+                // snapshot: the seam window above is exactly where a competing writer lands, and
+                // a stale decision here would either rebuild on a foreign stamp or refuse a
+                // document another writer has moved.
+                let unchanged = match decided_on(pool, document, cursor).await {
+                    SpokeResult::Ok(unchanged) => unchanged,
+                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                };
+                if !unchanged {
+                    continue;
+                }
+                // A cursor still naming the compiler this call replaced, at the very version and
+                // commit it replaced, has not moved: the rebuild committed and the row is back on
+                // a foreign compiler, which is storage out of step with itself. A cursor that did
+                // move belongs to a competing writer — an older build rebuilding the document back
+                // is a legitimate write through the same fence (§2.1) — and is reclassified like
+                // any other race, not refused.
+                if rebuilt_at.as_ref() == Some(&(cursor.version, cursor.commit.clone())) {
+                    return provider_failed(
+                        document,
+                        format!(
+                            "still names compiler {} at {} after this call rebuilt it",
+                            cursor.compiler, cursor.commit,
+                        ),
+                    );
+                }
+                match rebuild(pool, store, document, cursor).await {
+                    SpokeResult::Ok(true) => {
+                        rebuilt = true;
+                        rebuilt_at = Some((cursor.version, cursor.commit.clone()));
+                        continue;
+                    }
+                    // The fence was lost or the history moved: the cursor still names the old
+                    // compiler, so the next pass rebuilds again rather than walking on a foreign
+                    // stamp. `retry` keeps that bounded to the one re-plan §2.1 grants.
+                    SpokeResult::Ok(false) => {
+                        if !retry(&mut losses) {
+                            return lost_twice(document);
+                        }
+                        continue;
+                    }
+                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                }
+            }
+        }
         match classified {
             Plan::None => {
-                return SpokeResult::Ok(if advanced.is_empty() {
-                    CatchUpOutcome::Current
-                } else {
-                    CatchUpOutcome::Applied { advanced }
+                // Answering current is a decision too, and it makes no write whose fence could
+                // speak for the snapshot: decide on the cursor as it reads now, and let a
+                // competitor's move reclassify rather than answer for a document it moved.
+                let unchanged = match stored.as_ref() {
+                    // No cursor at either read: the document exists at neither side, so there is
+                    // nothing a competitor could have moved under this pass.
+                    None => true,
+                    Some(cursor) => match decided_on(pool, document, cursor).await {
+                        SpokeResult::Ok(unchanged) => unchanged,
+                        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                    },
+                };
+                if !unchanged {
+                    continue;
+                }
+                return SpokeResult::Ok(match (advanced.is_empty(), rebuilt) {
+                    (true, true) => CatchUpOutcome::Rebuilt,
+                    (true, false) => CatchUpOutcome::Current,
+                    (false, _) => CatchUpOutcome::Applied { advanced },
                 });
             }
             Plan::Refused {
@@ -93,7 +188,12 @@ pub async fn catch_up(
             Plan::Reindex { version, commit } => {
                 let rows = match reindex_rows(pool, store, document, version, &commit).await {
                     SpokeResult::Ok(Some(rows)) => rows,
-                    SpokeResult::Ok(None) => continue,
+                    SpokeResult::Ok(None) => {
+                        if !retry(&mut losses) {
+                            return lost_twice(document);
+                        }
+                        continue;
+                    }
                     SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
                 };
                 let predecessor = stored.as_ref().map(|cursor| cursor.fence());
@@ -103,6 +203,9 @@ pub async fn catch_up(
                     SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
                 };
                 if !held {
+                    if !retry(&mut losses) {
+                        return lost_twice(document);
+                    }
                     continue;
                 }
                 return SpokeResult::Ok(if advanced.is_empty() {
@@ -113,10 +216,6 @@ pub async fn catch_up(
             }
             Plan::Steps(steps) => {
                 let mut predecessor = stored.as_ref().map(|cursor| cursor.fence());
-                // The race window this pass drives: the cursor is read, the steps are named, and
-                // nothing is applied yet.
-                #[cfg(test)]
-                step_seam::interleave(pool).await;
                 let mut lost = false;
                 for step in &steps {
                     let rows = match step_rows(store, document, step).await {
@@ -149,6 +248,9 @@ pub async fn catch_up(
                     });
                 }
                 if lost {
+                    if !retry(&mut losses) {
+                        return lost_twice(document);
+                    }
                     continue;
                 }
                 return SpokeResult::Ok(if advanced.is_empty() {
@@ -159,11 +261,86 @@ pub async fn catch_up(
             }
         }
     }
+    // Every pass was spent re-planning: a competing writer kept the document moving under the walk.
+    // The §2.1 answer — the provider failure, marked — rather than a spin or a bare internal error.
+    lost_twice(document)
+}
+
+/// Whether `stored` is still the cursor as it reads *now*: the complete cursor — version, commit,
+/// compiler and `index_ready` — compared at the decision point, so no branch of the walk answers
+/// or writes for a snapshot a competing writer has already moved. `false` means any field differs,
+/// or the row is gone: reclassify against what the store holds now.
+///
+/// The rebuild and the `Plan::None` answer decide on this read; a step or a reindex needs it not,
+/// because its write carries the §2.1 fence, which is the decision.
+async fn decided_on(
+    pool: &SqlitePool,
+    document: &DocumentRef,
+    stored: &projection::Cursor,
+) -> SpokeResult<bool> {
+    match projection::read_cursor(pool, &document.collection, &document.entry_id).await {
+        SpokeResult::Ok(Some(fresh)) => SpokeResult::Ok(
+            fresh.version == stored.version
+                && fresh.commit == stored.commit
+                && fresh.compiler == stored.compiler
+                && fresh.index_ready == stored.index_ready,
+        ),
+        // The cursor row is gone: a rebuild or an explicit drop landed under this pass. Nothing
+        // this pass read still describes the document.
+        SpokeResult::Ok(None) => SpokeResult::Ok(false),
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
+}
+
+/// The §3.2 rebuild: replace the cursor's own rows at the active compiler version.
+///
+/// The version and the commit do not move — a rebuild is not a step — so only the compiler field
+/// advances, through the same fence as an apply. `false` is a lost fence or a history that moved
+/// under the read, which the caller answers by re-planning rather than writing.
+async fn rebuild(
+    pool: &SqlitePool,
+    store: &dyn DocumentStore,
+    document: &DocumentRef,
+    cursor: &projection::Cursor,
+) -> SpokeResult<bool> {
+    let at_cursor = Step {
+        version: cursor.version,
+        commit: cursor.commit.clone(),
+    };
+    let rows = match step_rows(store, document, &at_cursor).await {
+        SpokeResult::Ok(Some(rows)) => rows,
+        SpokeResult::Ok(None) => return SpokeResult::Ok(false),
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    projection::replace_document(pool, Some(&cursor.fence()), &rows).await
+}
+
+/// Count one lost fence (§2.1) and answer whether the invocation may re-plan.
+///
+/// One retry, shared by a lost step, a lost reindex and a lost rebuild: a second loss on one
+/// invocation is a competing writer from a second process, which the tenant's single-connection pool
+/// (only then two connections) admits, and spinning would not outlast it.
+fn retry(losses: &mut u8) -> bool {
+    *losses += 1;
+    *losses < 2
+}
+
+/// The refusal after a second lost fence: the wire answer carries `InternalError` and the marker
+/// (§2.1 — the protocol's `SpokeRejectCode` has no provider-failure variant).
+fn lost_twice(document: &DocumentRef) -> SpokeResult<CatchUpOutcome> {
+    provider_failed(
+        document,
+        "lost its cursor fence twice to a competing writer".to_owned(),
+    )
+}
+
+/// The `KnowledgeError::ProviderFailed` shape on the wire: `InternalError` plus the
+/// `projection_fence_lost` marker (§2.1 — the protocol's `SpokeRejectCode` has no such variant).
+fn provider_failed(document: &DocumentRef, reason: String) -> SpokeResult<CatchUpOutcome> {
     spoke_reject(
         SpokeRejectCode::InternalError,
         format!(
-            "provider failed: the projection of {}/{} lost its cursor fence twice to a competing \
-             writer",
+            "provider failed: the projection of {}/{} {reason}",
             document.collection, document.entry_id
         ),
         Some(fence_lost()),
@@ -462,11 +639,13 @@ fn tokens(text: &str) -> String {
     serde_json::to_string(&positions).expect("a map of terms to positions serialises")
 }
 
-/// The seam a driving test uses to hold a catch-up between its cursor read and its first apply,
-/// while a competing writer lands a step.
+/// The seam a driving test uses to hold a catch-up between its cursor read and the plan it
+/// classifies, while a competing writer lands a step, a reindex or a rebuild back onto an older
+/// compiler.
 ///
-/// One process-wide slot, taken by the read that fires it, so a test running beside others can
-/// never consume another's step. Production builds carry nothing at all.
+/// One process-wide slot, taken by the pass that fires it, so a test running beside others can
+/// never consume another's step. Installing again arms the next pass. Production builds carry
+/// nothing at all.
 #[cfg(test)]
 pub(crate) mod step_seam {
     use sqlx::SqlitePool;
@@ -486,7 +665,7 @@ pub(crate) mod step_seam {
         std::ptr::from_ref(pool) as usize
     }
 
-    /// Install the test's channels: the pool's next pass suspends before its first apply.
+    /// Install the test's channels: the pool's next pass suspends after its cursor read.
     pub(crate) fn install(pool: &SqlitePool, pair: Pair) {
         SLOTS
             .lock()
@@ -901,7 +1080,7 @@ mod tests {
         step_seam::install(&loser, (to_test, resume_rx));
 
         let (walked, _) = tokio::join!(catch_up(&loser, store.as_ref(), &document), async {
-            assert_eq!(at_seam.recv().await, Some("at_step_seam"));
+            next_seam(&mut at_seam).await;
             let fence = expect_ok(read_cursor(&winner, &document).await, "the cursor")
                 .expect("a cursor")
                 .fence();
@@ -942,7 +1121,7 @@ mod tests {
 
         let (walked, settled) = tokio::join!(catch_up(&loser, store.as_ref(), &document), async {
             // First loss: the winner lands v2 while the driver holds v1's cursor.
-            assert_eq!(at_seam.recv().await, Some("at_step_seam"));
+            next_seam(&mut at_seam).await;
             let fence1 = expect_ok(read_cursor(&winner, &document).await, "the cursor")
                 .expect("a cursor")
                 .fence();
@@ -951,7 +1130,7 @@ mod tests {
             resume_one.send("resume").expect("the driver is waiting");
 
             // Second loss: the winner lands v3 while the driver replans against v2.
-            assert_eq!(at_seam.recv().await, Some("at_step_seam"));
+            next_seam(&mut at_seam).await;
             let fence2 = expect_ok(read_cursor(&winner, &document).await, "the cursor")
                 .expect("a cursor")
                 .fence();
@@ -1180,6 +1359,481 @@ mod tests {
         assert_eq!(before, after, "the refusal wrote nothing");
     }
 
+    /// Write one version's rows under a named compiler, the way a competing older build would:
+    /// its own compile, applied through the fence another writer left.
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_at_compiler(
+        store: &GitDocumentStore,
+        pool: &SqlitePool,
+        document: &DocumentRef,
+        version: u64,
+        compiler: &str,
+        predecessor: Option<&CursorFence>,
+    ) -> ProjectionRows {
+        let commit = commit_of(store, document, version).await;
+        let body = bytes(&version.to_string());
+        let compiled = CanonicalCompiler
+            .compile(&body)
+            .expect("the canonical compiler never refuses bytes");
+        let step = Step { version, commit };
+        let mut applied = rows(document, &step, &body, &compiled);
+        applied.document.compiler = compiler.to_owned();
+        expect_ok(
+            projection::replace_document(pool, predecessor, &applied).await,
+            "the competing apply",
+        );
+        applied
+    }
+
+    /// Arm the pool's next pass and answer the sender whose drop releases it: the walk is parked at
+    /// the seam the moment it has delivered its signal, so the test's write lands before the walk
+    /// reads again, and dropping the sender is what lets it go on.
+    /// The next seam signal, or a failure: a walk that finishes without parking must fail the test
+    /// with a message rather than hang the suite on a sender nobody will drop.
+    async fn next_seam(at_seam: &mut tokio::sync::mpsc::UnboundedReceiver<&'static str>) {
+        const PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
+        match tokio::time::timeout(PATIENCE, at_seam.recv()).await {
+            Ok(Some("at_step_seam")) => {}
+            other => panic!("the walk never parked at the seam: {other:?}"),
+        }
+    }
+
+    fn arm(
+        pool: &SqlitePool,
+        signal: &tokio::sync::mpsc::UnboundedSender<&'static str>,
+    ) -> tokio::sync::mpsc::UnboundedSender<&'static str> {
+        let (release, resume_rx) = tokio::sync::mpsc::unbounded_channel();
+        step_seam::install(pool, (signal.clone(), resume_rx));
+        release
+    }
+
+    /// A competing writer rebuilding the document back onto the old compiler, at the very version
+    /// and commit this call just rebuilt, is a legitimate write through the same fence (§2.1, §3.2)
+    /// — and it leaves the cursor where this call's rebuild left it, so the walk made no progress.
+    /// The answer is the §2.1 provider failure with its marker, never an unmarked internal error.
+    #[tokio::test]
+    async fn a_competing_rebuild_back_at_the_same_cursor_answers_the_provider_failure() {
+        let temp = TempDir::with_prefix("catchup-stamp-race").expect("a temporary root");
+        let store = store_on(&temp.path().join("knowledge.git")).await;
+        let document = document();
+        publish(&store, &document, 1, 1).await;
+        let shared = temp.path().join("authority.sqlite3");
+        let winner = pool_on(&shared).await;
+        let loser = pool_on(&shared).await;
+        seed_older_compiler(&winner, store.as_ref(), &document, 1).await;
+
+        let (to_test, mut at_seam) = tokio::sync::mpsc::unbounded_channel();
+        let walked = {
+            // `release` parks the walk at its seam; dropping it lets the pass go on. It is owned by
+            // this scope, so the walk is never left parked by a handler that has already finished.
+            let mut release = arm(&loser, &to_test);
+            let (walked, _) = tokio::join!(catch_up(&loser, store.as_ref(), &document), async {
+                // Pass 1: the loser has read the old-compiler cursor and is about to rebuild.
+                // Arm the next pass and let it go, so the walk parks again only after the
+                // rebuild committed.
+                next_seam(&mut at_seam).await;
+                release = arm(&loser, &to_test);
+                // Pass 2: the rebuild is on the cursor now. The competitor rebuilds the
+                // document back onto the old compiler through the fence the loser just wrote,
+                // then releases the walk to the refusal the no-progress state earns.
+                next_seam(&mut at_seam).await;
+                let fence = expect_ok(read_cursor(&winner, &document).await, "the winner's cursor")
+                    .expect("a cursor")
+                    .fence();
+                assert_eq!(fence.compiler, VERSION, "the loser's rebuild landed first");
+                apply_at_compiler(
+                    store.as_ref(),
+                    &winner,
+                    &document,
+                    1,
+                    OLD_COMPILER,
+                    Some(&fence),
+                )
+                .await;
+                release = tokio::sync::mpsc::unbounded_channel().0;
+            });
+            walked
+        };
+
+        let rejected = expect_rejected(walked, "no progress");
+        assert_eq!(rejected.code, SpokeRejectCode::InternalError);
+        assert!(
+            rejected.message.starts_with("provider failed:"),
+            "the amended §2.1 vocabulary, not a bare internal error: {}",
+            rejected.message
+        );
+        assert_eq!(
+            rejected
+                .details
+                .as_ref()
+                .and_then(|details| details.get("reason")),
+            Some(&serde_json::Value::String(
+                "projection_fence_lost".to_owned()
+            )),
+            "the marker names the competing writer"
+        );
+        let settled =
+            expect_ok(read_document(&loser, &document).await, "the rows").expect("projected");
+        assert_eq!(
+            settled.document.compiler, OLD_COMPILER,
+            "the refusal rewrote nothing: the competitor's write stands"
+        );
+    }
+
+    /// The same competing writer, but its rebuild lands on a version and commit this call has not
+    /// touched: the cursor moved, so the walk reclassifies and rebuilds again rather than refusing,
+    /// and finishes at the active version.
+    #[tokio::test]
+    async fn a_moved_cursor_with_a_foreign_compiler_is_rebuilt_again() {
+        let temp = TempDir::with_prefix("catchup-stamp-moved").expect("a temporary root");
+        let store = store_on(&temp.path().join("knowledge.git")).await;
+        let document = document();
+        publish(&store, &document, 1, 2).await;
+        let shared = temp.path().join("authority.sqlite3");
+        let winner = pool_on(&shared).await;
+        let loser = pool_on(&shared).await;
+        seed_older_compiler(&winner, store.as_ref(), &document, 1).await;
+
+        let (to_test, mut at_seam) = tokio::sync::mpsc::unbounded_channel();
+        let walked = {
+            let mut release = arm(&loser, &to_test);
+            let (walked, _) = tokio::join!(catch_up(&loser, store.as_ref(), &document), async {
+                // Pass 1: park the walk on the cursor its rebuild wrote.
+                next_seam(&mut at_seam).await;
+                release = arm(&loser, &to_test);
+                // Pass 2: the competitor moves the cursor — an older build publishes v2 and
+                // rebuilds it onto the old compiler through the fence the loser wrote — then
+                // releases the walk to rebuild the moved cursor and walk to the head unseamed.
+                next_seam(&mut at_seam).await;
+                let fence = expect_ok(read_cursor(&winner, &document).await, "the winner's cursor")
+                    .expect("a cursor")
+                    .fence();
+                assert_eq!(fence.compiler, VERSION, "the rebuild landed first");
+                apply_at_compiler(
+                    store.as_ref(),
+                    &winner,
+                    &document,
+                    2,
+                    OLD_COMPILER,
+                    Some(&fence),
+                )
+                .await;
+                release = tokio::sync::mpsc::unbounded_channel().0;
+            });
+            walked
+        };
+
+        // Four passes: the rebuild, the moved cursor's rebuild, and the re-plan that finds the
+        // document current again. Exactly the bound, and no refusal.
+        let outcome = expect_ok(walked, "the moved cursor is rebuilt again");
+        assert_eq!(outcome, CatchUpOutcome::Rebuilt, "no version advanced");
+        let settled =
+            expect_ok(read_document(&loser, &document).await, "the rows").expect("projected");
+        assert_eq!(settled.document.version, 2);
+        assert_eq!(settled.document.compiler, VERSION);
+    }
+
+    /// A competing writer that writes inside every pass's decision window: each pass's fresh
+    /// decision read sees a cursor the pass had not read, so every pass reclassifies and none
+    /// rebuilds — zero lost fences — and the pass bound, not a fence, is what ends the invocation
+    /// with the §2.1 provider failure and its marker.
+    #[tokio::test]
+    async fn a_competing_writer_that_never_lets_the_walk_settle_ends_with_the_marker() {
+        let temp = TempDir::with_prefix("catchup-stamp-thrash").expect("a temporary root");
+        let store = store_on(&temp.path().join("knowledge.git")).await;
+        let document = document();
+        publish(&store, &document, 1, 3).await;
+        let shared = temp.path().join("authority.sqlite3");
+        let winner = pool_on(&shared).await;
+        let loser = pool_on(&shared).await;
+        seed_older_compiler(&winner, store.as_ref(), &document, 1).await;
+
+        let (to_test, mut at_seam) = tokio::sync::mpsc::unbounded_channel();
+        let mut release = arm(&loser, &to_test);
+        let (walked, _) = tokio::join!(catch_up(&loser, store.as_ref(), &document), async {
+            // One round per pass: a rebuild onto the old compiler at a version the pass had not
+            // read, so the pass's decision read differs from its snapshot and reclassifies.
+            // Alternating versions keeps every decision read fresh.
+            for version in [2u64, 3, 2, 3] {
+                next_seam(&mut at_seam).await;
+                let fence = expect_ok(read_cursor(&winner, &document).await, "the cursor")
+                    .expect("a cursor")
+                    .fence();
+                apply_at_compiler(
+                    store.as_ref(),
+                    &winner,
+                    &document,
+                    version,
+                    OLD_COMPILER,
+                    Some(&fence),
+                )
+                .await;
+                release = arm(&loser, &to_test);
+            }
+        });
+
+        let rejected = expect_rejected(walked, "the exhausted pass bound");
+        assert_eq!(rejected.code, SpokeRejectCode::InternalError);
+        assert!(
+            rejected.message.starts_with("provider failed:"),
+            "the amended §2.1 vocabulary: {}",
+            rejected.message
+        );
+        assert_eq!(
+            rejected
+                .details
+                .as_ref()
+                .and_then(|details| details.get("reason")),
+            Some(&serde_json::Value::String(
+                "projection_fence_lost".to_owned()
+            )),
+            "the bound's exit carries the same marker as a lost fence"
+        );
+        // The walk never rebuilt: the competitor's last write stands.
+        let settled =
+            expect_ok(read_document(&loser, &document).await, "the rows").expect("projected");
+        assert_eq!(
+            settled.document.compiler, OLD_COMPILER,
+            "zero losses means zero rebuilds by this call"
+        );
+    }
+
+    /// A competing writer that moves only `index_ready` — same version, same commit, same
+    /// compiler — is a change the complete-cursor decision read must see: the walk reclassifies
+    /// instead of answering current off its snapshot, and the repair is the reindex §3.4 names.
+    #[tokio::test]
+    async fn a_competitor_moving_only_index_ready_is_reindexed_not_answered() {
+        let temp = TempDir::with_prefix("catchup-stamp-ready").expect("a temporary root");
+        let store = store_on(&temp.path().join("knowledge.git")).await;
+        let document = document();
+        publish(&store, &document, 1, 1).await;
+        let shared = temp.path().join("authority.sqlite3");
+        let winner = pool_on(&shared).await;
+        let loser = pool_on(&shared).await;
+        expect_ok(
+            catch_up(&winner, store.as_ref(), &document).await,
+            "project v1",
+        );
+
+        let (to_test, mut at_seam) = tokio::sync::mpsc::unbounded_channel();
+        let release = arm(&loser, &to_test);
+        let (walked, _) = tokio::join!(catch_up(&loser, store.as_ref(), &document), async {
+            // Pass 1: the walk reads a current cursor; the competitor un-readies it inside the
+            // window, so the decision read differs in `index_ready` alone.
+            next_seam(&mut at_seam).await;
+            sqlx::query(
+                "UPDATE projection_cursors SET index_ready = 0 \
+                 WHERE collection = ?1 AND entry_id = ?2",
+            )
+            .bind(COLLECTION)
+            .bind(ENTRY)
+            .execute(winner.as_ref())
+            .await
+            .expect("the index readiness moved");
+            drop(release);
+        });
+
+        let outcome = expect_ok(walked, "the readiness move is reclassified");
+        assert_eq!(
+            outcome,
+            CatchUpOutcome::Reindexed,
+            "a moved readiness is repaired by the reindex, never answered current"
+        );
+        let settled =
+            expect_ok(read_document(&loser, &document).await, "the rows").expect("projected");
+        assert_eq!(
+            settled.cursor.as_ref().map(|cursor| cursor.index_ready),
+            Some(true),
+            "the repair leaves the cursor ready"
+        );
+    }
+
+    /// The interleaving that separates the rebuild's decision read from the `Plan::None` one.
+    /// This call rebuilds v1; a competitor puts v1 back onto the old compiler, which the walk's
+    /// `Plan::None` decision read sees and reclassifies; and inside the *mismatch* decision window
+    /// the competitor moves the document to v2 on the active compiler. Deciding the mismatch on
+    /// the pass-start snapshot would refuse a document whose cursor had already moved to the
+    /// active compiler; deciding on the fresh read reclassifies and the walk answers success.
+    #[tokio::test]
+    async fn a_rebuild_back_then_a_move_to_the_active_version_recovers() {
+        let temp = TempDir::with_prefix("catchup-stamp-recover").expect("a temporary root");
+        let store = store_on(&temp.path().join("knowledge.git")).await;
+        let document = document();
+        publish(&store, &document, 1, 1).await;
+        let shared = temp.path().join("authority.sqlite3");
+        let winner = pool_on(&shared).await;
+        let loser = pool_on(&shared).await;
+        seed_older_compiler(&winner, store.as_ref(), &document, 1).await;
+
+        let (to_test, mut at_seam) = tokio::sync::mpsc::unbounded_channel();
+        let mut release = arm(&loser, &to_test);
+        let walked = {
+            let (walked, _) = tokio::join!(catch_up(&loser, store.as_ref(), &document), async {
+                // Pass 1: this call rebuilds v1 onto the active compiler.
+                next_seam(&mut at_seam).await;
+                release = arm(&loser, &to_test);
+
+                // Pass 2's decision window: the competitor puts v1 back onto the old compiler, and
+                // the walk's `Plan::None` decision read sees the move and reclassifies.
+                next_seam(&mut at_seam).await;
+                let fence = expect_ok(read_cursor(&winner, &document).await, "the cursor")
+                    .expect("a cursor")
+                    .fence();
+                assert_eq!(fence.compiler, VERSION, "the rebuild landed first");
+                apply_at_compiler(
+                    store.as_ref(),
+                    &winner,
+                    &document,
+                    1,
+                    OLD_COMPILER,
+                    Some(&fence),
+                )
+                .await;
+                release = arm(&loser, &to_test);
+
+                // Pass 3's mismatch decision window: the cursor reads v1 on the old compiler, and
+                // the competitor moves the document to v2 on the active compiler — publishing the
+                // version first, so the head the next pass classifies against carries it.
+                next_seam(&mut at_seam).await;
+                publish(&store, &document, 2, 2).await;
+                let fence = expect_ok(read_cursor(&winner, &document).await, "the cursor")
+                    .expect("a cursor")
+                    .fence();
+                assert_eq!(
+                    fence.compiler, OLD_COMPILER,
+                    "the rebuild-back is what reads"
+                );
+                apply_at_compiler(store.as_ref(), &winner, &document, 2, VERSION, Some(&fence))
+                    .await;
+                // Released with no seam armed behind it: the walk classifies v2 as current and
+                // answers, unseamed. The release is the assignment — the sender it held drops
+                // here, and the scope cannot drop it for the walk before the join completes.
+                release = tokio::sync::mpsc::unbounded_channel().0;
+            });
+            walked
+        };
+
+        let outcome = expect_ok(walked, "the recovery answers success, not a refusal");
+        assert_eq!(
+            outcome,
+            CatchUpOutcome::Rebuilt,
+            "no version advanced by this call"
+        );
+        let settled =
+            expect_ok(read_document(&loser, &document).await, "the rows").expect("projected");
+        assert_eq!(
+            settled.document.version, 2,
+            "the walk carried the competitor's move"
+        );
+        assert_eq!(settled.document.compiler, VERSION);
+    }
+
+    /// Rebuild, then lose a fence: the rebuild's pass does not consume the §2.1 retry, so the walk
+    /// still re-plans and finishes. Order matters — the counters must not starve each other.
+    #[tokio::test]
+    async fn a_rebuild_then_a_lost_fence_still_finishes() {
+        let temp = TempDir::with_prefix("catchup-stamp-then-lose").expect("a temporary root");
+        let store = store_on(&temp.path().join("knowledge.git")).await;
+        let document = document();
+        publish(&store, &document, 1, 3).await;
+        let shared = temp.path().join("authority.sqlite3");
+        let winner = pool_on(&shared).await;
+        let loser = pool_on(&shared).await;
+        seed_older_compiler(&winner, store.as_ref(), &document, 1).await;
+
+        let (to_test, mut at_seam) = tokio::sync::mpsc::unbounded_channel();
+        let walked = {
+            let mut release = arm(&loser, &to_test);
+            let (walked, _) = tokio::join!(catch_up(&loser, store.as_ref(), &document), async {
+                // Pass 1: the rebuild's pass. Park the walk on the cursor it wrote.
+                next_seam(&mut at_seam).await;
+                release = arm(&loser, &to_test);
+                // Pass 2: the rebuild has landed; the winner takes v2 before the loser's step
+                // does, then releases the walk to lose that fence and re-plan.
+                next_seam(&mut at_seam).await;
+                let fence = expect_ok(read_cursor(&winner, &document).await, "the cursor")
+                    .expect("a cursor")
+                    .fence();
+                assert_eq!(fence.compiler, VERSION, "the rebuild already landed");
+                apply_version(store.as_ref(), &winner, &document, 2, Some(&fence)).await;
+                release = tokio::sync::mpsc::unbounded_channel().0;
+            });
+            walked
+        };
+
+        let outcome = expect_ok(walked, "rebuilt, then lost, then finished");
+        assert_eq!(
+            outcome,
+            CatchUpOutcome::Applied {
+                advanced: vec![(document.clone(), 3)],
+            },
+            "the rebuild spent its own pass and the retry still applied v3"
+        );
+        let settled =
+            expect_ok(read_document(&loser, &document).await, "the rows").expect("projected");
+        assert_eq!(settled.document.version, 3);
+        assert_eq!(settled.document.compiler, VERSION);
+    }
+
+    /// Lose a fence, then rebuild: the retry's pass can still carry the compiler rebuild, and the
+    /// walk finishes at the active version.
+    #[tokio::test]
+    async fn a_lost_fence_then_a_rebuild_still_finishes() {
+        let temp = TempDir::with_prefix("catchup-lose-then-stamp").expect("a temporary root");
+        let store = store_on(&temp.path().join("knowledge.git")).await;
+        let document = document();
+        publish(&store, &document, 1, 1).await;
+        let shared = temp.path().join("authority.sqlite3");
+        let winner = pool_on(&shared).await;
+        let loser = pool_on(&shared).await;
+        // v1 is projected at the active compiler and the head is two versions on, so the loser's
+        // first pass is a plain walk — the pass that will lose its fence.
+        expect_ok(
+            catch_up(&winner, store.as_ref(), &document).await,
+            "project v1",
+        );
+        publish(&store, &document, 2, 3).await;
+
+        let (to_test, mut at_seam) = tokio::sync::mpsc::unbounded_channel();
+        let walked = {
+            let mut release = arm(&loser, &to_test);
+            let (walked, _) = tokio::join!(catch_up(&loser, store.as_ref(), &document), async {
+                // Pass 1: the walk's step is about to lose its fence — the winner rebuilds v1
+                // onto the old compiler, so the loser's next pass sees a compiler mismatch, not
+                // a step. No seam is armed for the walk's later passes: it rebuilds on the next
+                // one and walks to the head on the one after.
+                next_seam(&mut at_seam).await;
+                let fence = expect_ok(read_cursor(&winner, &document).await, "the cursor")
+                    .expect("a cursor")
+                    .fence();
+                apply_at_compiler(
+                    store.as_ref(),
+                    &winner,
+                    &document,
+                    1,
+                    OLD_COMPILER,
+                    Some(&fence),
+                )
+                .await;
+                release = tokio::sync::mpsc::unbounded_channel().0;
+            });
+            walked
+        };
+
+        let outcome = expect_ok(walked, "lost, then rebuilt, then finished");
+        assert_eq!(
+            outcome,
+            CatchUpOutcome::Applied {
+                advanced: vec![(document.clone(), 2), (document.clone(), 3)],
+            },
+            "the retry's pass carried the rebuild and then the walk"
+        );
+        let settled =
+            expect_ok(read_document(&loser, &document).await, "the rows").expect("projected");
+        assert_eq!(settled.document.compiler, VERSION);
+        assert_eq!(settled.document.version, 3, "no version was lost either");
+    }
+
     /// A document with no head writes nothing: the store's `NotFound` is the empty chain, the
     /// classification answers nothing to project, and no row appears.
     #[tokio::test]
@@ -1234,5 +1888,464 @@ mod tests {
         document: &DocumentRef,
     ) -> SpokeResult<Option<projection::Cursor>> {
         projection::read_cursor(pool, &document.collection, &document.entry_id).await
+    }
+
+    /// The compiler version a previous release wrote, so a fixture can build the state §3.2
+    /// detects without a second compiler binary.
+    const OLD_COMPILER: &str = "canonical-knowledge/1";
+
+    async fn commit_of(store: &GitDocumentStore, document: &DocumentRef, version: u64) -> String {
+        DocumentStore::changes(store, document)
+            .await
+            .expect("the chain")
+            .into_iter()
+            .find(|entry| entry.version == version)
+            .map(|entry| entry.commit.0)
+            .expect("the version is on the chain")
+    }
+
+    /// The section id the previous compiler emitted, and the index token it produced: neither can
+    /// be produced by the active compiler from the same bytes, so their survival after a rebuild is
+    /// a surviving row from the old compiler's build.
+    const OLD_SECTION: &str = "old-compiler-section";
+    const OLD_TOKEN: &str = "legacytoken";
+    const FOREIGN_DIGEST: &str = "55555555555555555555555555555555";
+
+    /// The durable state an older release leaves: `version` projected at its real commit, its
+    /// content rows compiled under the previous compiler's vocabulary, and both its document row and
+    /// its cursor naming that compiler.
+    ///
+    /// The content is not a relabelled active-version build: §3.2's guarantee is that no row of the
+    /// document survives from the foreign build, so the fixture must carry rows a rebuild has to
+    /// remove — section ids and an index token the active compiler would never emit.
+    async fn seed_older_compiler(
+        pool: &SqlitePool,
+        store: &GitDocumentStore,
+        document: &DocumentRef,
+        version: u64,
+    ) {
+        let bytes = store
+            .blob(&DocumentVersion {
+                document: document.clone(),
+                version,
+            })
+            .await
+            .expect("the version's bytes");
+        let compiled = CanonicalCompiler
+            .compile(&bytes)
+            .expect("the canonical compiler never refuses bytes");
+        let step = Step {
+            version,
+            commit: commit_of(store, document, version).await,
+        };
+        let mut rows = rows(document, &step, &bytes, &compiled);
+        rows.document.compiler = OLD_COMPILER.to_owned();
+        rows.document.span_digest = FOREIGN_DIGEST.to_owned();
+        for (position, section) in rows.sections.iter_mut().enumerate() {
+            section.section_id = format!("{OLD_SECTION}-{position}");
+            section.kind = "legacy-kind".to_owned();
+            section.fingerprint = FOREIGN_DIGEST.to_owned();
+        }
+        rows.section_index = rows
+            .sections
+            .iter()
+            .enumerate()
+            .map(|(position, section)| SectionIndexRow {
+                section_id: section.section_id.clone(),
+                text: format!("the previous compiler's own reading {position}"),
+                tokens: format!(r#"{{"{OLD_TOKEN}":[{position}]}}"#),
+            })
+            .collect();
+        rows.document_index = Some(DocumentIndexRow {
+            title: "the previous compiler's card".to_owned(),
+            summary: "written by a compiler that no longer runs".to_owned(),
+            tokens: format!(r#"{{"{OLD_TOKEN}":[0]}}"#),
+        });
+        expect_ok(
+            projection::replace_document(pool, None, &rows).await,
+            "the previous release's projection",
+        );
+        // A row the active compiler could never produce, so the rebuild's replacement — not a
+        // primary-key collision — is what has to remove it.
+        sqlx::query(
+            "INSERT INTO sections (collection, entry_id, section_id, kind, byte_start, byte_end, \
+             title, span_digest, fingerprint) \
+             VALUES (?1, ?2, 'planted-legacy', 'legacy-kind', 0, 1, 'planted', ?3, ?3)",
+        )
+        .bind(&document.collection)
+        .bind(&document.entry_id)
+        .bind(FOREIGN_DIGEST)
+        .execute(pool)
+        .await
+        .expect("the planted row written");
+        sqlx::query(
+            "INSERT INTO section_index (collection, entry_id, section_id, text, tokens) \
+             VALUES (?1, ?2, 'planted-legacy', 'the previous compiler', ?3)",
+        )
+        .bind(&document.collection)
+        .bind(&document.entry_id)
+        .bind(format!(r#"{{"{OLD_TOKEN}":[9]}}"#))
+        .execute(pool)
+        .await
+        .expect("the planted index row written");
+        // The embedding the previous compiler's provider wrote: one f32, under its own identity.
+        sqlx::query(
+            "INSERT INTO vectors (collection, entry_id, section_id, provider, model, \
+             model_version, dimensions, embedding) \
+             VALUES (?1, ?2, 'planted-legacy', 'legacy-provider', 'legacy-model', '1', 1, ?3)",
+        )
+        .bind(&document.collection)
+        .bind(&document.entry_id)
+        .bind(0f32.to_le_bytes().to_vec())
+        .execute(pool)
+        .await
+        .expect("the planted vector row written");
+        stamp(pool, OLD_COMPILER).await;
+    }
+
+    /// Every section id, index token and span digest the previous compiler left behind, so a test
+    /// can assert that none of them survived the rebuild.
+    async fn foreign_rows_left(pool: &SqlitePool, document: &DocumentRef) -> Vec<String> {
+        let mut left = Vec::new();
+        for (select, what) in [
+            (
+                "SELECT section_id FROM sections WHERE collection = ?1 AND entry_id = ?2",
+                "section",
+            ),
+            (
+                "SELECT kind FROM sections WHERE collection = ?1 AND entry_id = ?2",
+                "kind",
+            ),
+            (
+                "SELECT fingerprint FROM sections WHERE collection = ?1 AND entry_id = ?2",
+                "fingerprint",
+            ),
+            (
+                "SELECT span_digest FROM documents WHERE collection = ?1 AND entry_id = ?2",
+                "document digest",
+            ),
+            (
+                "SELECT text FROM section_index WHERE collection = ?1 AND entry_id = ?2",
+                "index text",
+            ),
+            (
+                "SELECT tokens FROM section_index WHERE collection = ?1 AND entry_id = ?2",
+                "section tokens",
+            ),
+            (
+                "SELECT title FROM document_index WHERE collection = ?1 AND entry_id = ?2",
+                "document title",
+            ),
+            (
+                "SELECT tokens FROM document_index WHERE collection = ?1 AND entry_id = ?2",
+                "document tokens",
+            ),
+            (
+                "SELECT section_id FROM vectors WHERE collection = ?1 AND entry_id = ?2",
+                "vector",
+            ),
+            (
+                "SELECT provider FROM vectors WHERE collection = ?1 AND entry_id = ?2",
+                "vector provider",
+            ),
+        ] {
+            let values: Vec<String> = sqlx::query_scalar(select)
+                .bind(&document.collection)
+                .bind(&document.entry_id)
+                .fetch_all(pool)
+                .await
+                .expect("the derived rows read");
+            for value in values {
+                if value.starts_with(OLD_SECTION)
+                    || value == "planted-legacy"
+                    || value == "legacy-provider"
+                    || value == "legacy-kind"
+                    || value == FOREIGN_DIGEST
+                    || value.contains(OLD_TOKEN)
+                    || value.starts_with("the previous compiler's")
+                {
+                    left.push(format!("{what}: {value}"));
+                }
+            }
+        }
+        left
+    }
+
+    /// Write `projection_meta` the way a previous release left it.
+    async fn stamp(pool: &SqlitePool, compiler: &str) {
+        sqlx::query(
+            "INSERT INTO projection_meta (key, value, updated_at) \
+             VALUES ('compiler', ?1, 'now') \
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = 'now'",
+        )
+        .bind(compiler)
+        .execute(pool)
+        .await
+        .expect("the stamp written");
+    }
+
+    async fn stamp_value(pool: &SqlitePool) -> Option<String> {
+        sqlx::query_scalar("SELECT value FROM projection_meta WHERE key = 'compiler'")
+            .fetch_optional(pool)
+            .await
+            .expect("the stamp read")
+    }
+
+    /// Record every write of the stamp and of the `documents` row, so "rebuilt exactly once, and
+    /// before any step" is observed as an order rather than inferred from a final value two
+    /// different orders would leave identical.
+    async fn log_writes(pool: &SqlitePool) {
+        for statement in [
+            "CREATE TABLE write_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, what TEXT NOT NULL)",
+            "CREATE TRIGGER log_stamp_insert AFTER INSERT ON projection_meta \
+             BEGIN INSERT INTO write_log (what) VALUES ('stamp:' || NEW.value); END",
+            "CREATE TRIGGER log_stamp_update AFTER UPDATE ON projection_meta \
+             BEGIN INSERT INTO write_log (what) VALUES ('stamp:' || NEW.value); END",
+            "CREATE TRIGGER log_document_insert AFTER INSERT ON documents \
+             BEGIN INSERT INTO write_log (what) VALUES ('documents'); END",
+        ] {
+            sqlx::query(statement)
+                .execute(pool)
+                .await
+                .expect("the write log armed");
+        }
+    }
+
+    async fn writes(pool: &SqlitePool) -> Vec<String> {
+        sqlx::query_scalar("SELECT what FROM write_log ORDER BY seq")
+            .fetch_all(pool)
+            .await
+            .expect("the write log read")
+    }
+
+    /// Refuse every write to the named tables for the duration of a statement, so "not written" is
+    /// observed as an abort rather than as an unchanged value (the reindex test's shape).
+    async fn guard(pool: &SqlitePool, tables: &[&str]) {
+        for table in tables {
+            for (name, event) in [
+                (format!("{table}_guard_delete"), "BEFORE DELETE ON"),
+                (format!("{table}_guard_insert"), "BEFORE INSERT ON"),
+                (format!("{table}_guard_update"), "BEFORE UPDATE ON"),
+            ] {
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "CREATE TRIGGER {name} {event} {table} \
+                     BEGIN SELECT RAISE(ABORT, 'a write reached `{table}`'); END;"
+                )))
+                .execute(pool)
+                .await
+                .expect("the write guard armed");
+            }
+        }
+    }
+
+    async fn unguard(pool: &SqlitePool, tables: &[&str]) {
+        for table in tables {
+            for suffix in ["delete", "insert", "update"] {
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "DROP TRIGGER {table}_guard_{suffix}"
+                )))
+                .execute(pool)
+                .await
+                .expect("the write guard disarmed");
+            }
+        }
+    }
+
+    /// A lagging document whose cursor names another compiler is rebuilt at its cursor before its
+    /// next step: one stamp write, the step applied on top of the rebuild, and no derived row left
+    /// from the foreign build (§3.2, compass D13).
+    ///
+    /// Two mutations this refuses. Skipping the rebuild applies v2 straight onto the old-compiler
+    /// cursor, so the write log reads `["documents", "stamp:…/2"]` — one row replacement, and the
+    /// stamp moves only because the mutant's step is itself a compiler change. Replacing the stamp
+    /// without replacing the rows is refused by the caller, which reports that the cursor still
+    /// names the old compiler at the version and commit it rebuilt.
+    #[tokio::test]
+    async fn an_older_compiler_is_rebuilt_before_the_next_step() {
+        let temp = TempDir::with_prefix("catchup-stamp").expect("a temporary root");
+        let store = store_on(&temp.path().join("knowledge.git")).await;
+        let pool = pool_on(&temp.path().join("authority.sqlite3")).await;
+        let document = document();
+        publish(&store, &document, 1, 2).await;
+        seed_older_compiler(&pool, store.as_ref(), &document, 1).await;
+        assert_eq!(
+            stamp_value(&pool).await.as_deref(),
+            Some(OLD_COMPILER),
+            "before the rebuild the stamp names the previous version"
+        );
+        assert!(
+            !foreign_rows_left(&pool, &document).await.is_empty(),
+            "the fixture carries rows only the previous compiler produced"
+        );
+        log_writes(&pool).await;
+
+        let outcome = expect_ok(catch_up(&pool, store.as_ref(), &document).await, "catch up");
+        assert_eq!(
+            outcome,
+            CatchUpOutcome::Applied {
+                advanced: vec![(document.clone(), 2)],
+            },
+            "the rebuild is a precondition, not a step: only v2 advanced"
+        );
+        assert_eq!(
+            writes(&pool).await,
+            vec![
+                "documents".to_string(),
+                format!("stamp:{VERSION}"),
+                "documents".to_string(),
+            ],
+            "one write of `documents` per commit, and the stamp moves on the first: the rebuild's \
+             row replacement precedes the step's, and no stamp write accompanies the step"
+        );
+        assert_eq!(
+            stamp_value(&pool).await.as_deref(),
+            Some(VERSION),
+            "after the rebuild the stamp names the active version"
+        );
+
+        let stored =
+            expect_ok(read_document(&pool, &document).await, "the rows").expect("projected");
+        assert_eq!(
+            stored.document.compiler, VERSION,
+            "`documents` carries the active version"
+        );
+        assert_eq!(
+            stored
+                .cursor
+                .as_ref()
+                .map(|cursor| cursor.compiler.as_str()),
+            Some(VERSION),
+            "the cursor carries the active version"
+        );
+        for (select, table) in [
+            ("SELECT DISTINCT compiler FROM documents", "documents"),
+            (
+                "SELECT DISTINCT compiler_version FROM projection_cursors",
+                "projection_cursors",
+            ),
+        ] {
+            let versions: Vec<String> = sqlx::query_scalar(select)
+                .fetch_all(pool.as_ref())
+                .await
+                .expect("the distinct versions");
+            assert_eq!(
+                versions,
+                vec![VERSION.to_owned()],
+                "no row of `{table}` carries a second compiler version"
+            );
+        }
+
+        // §3.2's structural guarantee: the rebuild replaces every row kind of the document rather
+        // than annotating them, so nothing the previous compiler wrote is still reachable.
+        assert_eq!(
+            foreign_rows_left(&pool, &document).await,
+            Vec::<String>::new(),
+            "no section, digest or index row of the foreign build survived the rebuild"
+        );
+
+        // The walk's result equals a replay from root at the active version.
+        let fresh = pool_on(&temp.path().join("replay.sqlite3")).await;
+        expect_ok(catch_up(&fresh, store.as_ref(), &document).await, "replay");
+        assert_eq!(
+            stored,
+            expect_ok(read_document(&fresh, &document).await, "the replay").expect("projected"),
+            "one version's rows, whether rebuilt and walked or replayed"
+        );
+    }
+
+    /// A cursor already at its head with another compiler is rebuilt in place: the derived rows are
+    /// replaced at that same version and commit, and no version advances.
+    ///
+    /// This is the observation "writing the stamp without rebuilding" fails, though not on the row
+    /// assertion: the caller sees a cursor still naming the old compiler at the version and commit
+    /// it just rebuilt and answers the §2.1 provider failure, so the `catch_up` call is refused
+    /// before any row is compared.
+    #[tokio::test]
+    async fn a_head_version_cursor_with_an_older_compiler_is_rebuilt_in_place() {
+        let temp = TempDir::with_prefix("catchup-stamp-head").expect("a temporary root");
+        let store = store_on(&temp.path().join("knowledge.git")).await;
+        let pool = pool_on(&temp.path().join("authority.sqlite3")).await;
+        let document = document();
+        publish(&store, &document, 1, 1).await;
+        seed_older_compiler(&pool, store.as_ref(), &document, 1).await;
+        log_writes(&pool).await;
+
+        let outcome = expect_ok(catch_up(&pool, store.as_ref(), &document).await, "rebuild");
+        assert_eq!(outcome, CatchUpOutcome::Rebuilt, "no version advanced");
+        let rebuilt =
+            expect_ok(read_document(&pool, &document).await, "the rows").expect("projected");
+        assert_eq!(
+            rebuilt.document.version, 1,
+            "the rebuild stays at the cursor"
+        );
+        assert_eq!(
+            rebuilt.document.compiler, VERSION,
+            "the rows were replaced, not just annotated"
+        );
+        assert_eq!(
+            writes(&pool).await,
+            vec!["documents".to_string(), format!("stamp:{VERSION}")],
+            "one rebuild: one row replacement and one stamp write"
+        );
+        assert_eq!(
+            foreign_rows_left(&pool, &document).await,
+            Vec::<String>::new(),
+            "the in-place rebuild replaced the rows: nothing the previous compiler wrote survived"
+        );
+
+        // A document already at the active version is never rebuilt: every write to the derived
+        // rows and to the stamp aborts, and the invocation still answers current.
+        guard(&pool, &["documents", "sections", "projection_meta"]).await;
+        let outcome = expect_ok(catch_up(&pool, store.as_ref(), &document).await, "current");
+        assert_eq!(
+            outcome,
+            CatchUpOutcome::Current,
+            "no compiler mismatch, no rebuild"
+        );
+        unguard(&pool, &["documents", "sections", "projection_meta"]).await;
+    }
+
+    /// An interrupted rebuild rolls back: the cursor still names the old compiler and every row is
+    /// as it was, and the next access rebuilds again. That is §6's existing lag window, not a new
+    /// crash window (compass D13).
+    #[tokio::test]
+    async fn an_interrupted_rebuild_leaves_the_cursor_and_is_retried() {
+        let temp = TempDir::with_prefix("catchup-stamp-interrupted").expect("a temporary root");
+        let store = store_on(&temp.path().join("knowledge.git")).await;
+        let pool = pool_on(&temp.path().join("authority.sqlite3")).await;
+        let document = document();
+        publish(&store, &document, 1, 1).await;
+        seed_older_compiler(&pool, store.as_ref(), &document, 1).await;
+        let before = expect_ok(read_document(&pool, &document).await, "before").expect("projected");
+
+        // The rebuild writes `sections` after it advances the fence, so aborting there is a failure
+        // inside the rebuild's transaction — the crash window §6's second row names.
+        guard(&pool, &["sections"]).await;
+        let rejected = expect_rejected(catch_up(&pool, store.as_ref(), &document).await, "aborted");
+        assert_eq!(
+            rejected.code,
+            SpokeRejectCode::InternalError,
+            "a failed rebuild is a storage failure, not a refusal"
+        );
+        unguard(&pool, &["sections"]).await;
+
+        assert_eq!(
+            Some(before),
+            expect_ok(read_document(&pool, &document).await, "after the abort"),
+            "the interrupted rebuild rolled back to the rows and cursor it found"
+        );
+        assert_eq!(
+            stamp_value(&pool).await.as_deref(),
+            Some(OLD_COMPILER),
+            "the stamp did not move with the rolled-back transaction"
+        );
+
+        let outcome = expect_ok(catch_up(&pool, store.as_ref(), &document).await, "retry");
+        assert_eq!(outcome, CatchUpOutcome::Rebuilt, "the next access rebuilds");
+        assert_eq!(
+            stamp_value(&pool).await.as_deref(),
+            Some(VERSION),
+            "the retried rebuild stamped the active version"
+        );
     }
 }
