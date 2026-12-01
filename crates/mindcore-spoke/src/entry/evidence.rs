@@ -27,7 +27,7 @@
 use std::collections::BTreeMap;
 
 use mindcore_knowledge::compiler;
-use mindcore_knowledge::store::GitDocumentStore;
+use mindcore_knowledge::store::{GitDocumentStore, OperationId};
 use mindcore_spi::knowledge::{
     DocumentRef, DocumentStore, DocumentVersion, KnowledgeError, LineageKind, LineageRecord,
 };
@@ -51,7 +51,9 @@ pub const SECTION_MODIFIED: &str = "section_modified";
 /// `document_modified`: a whole-document anchor's digest differs from the one the owner read.
 ///
 /// The drift table classifies sections; a whole-document anchor has none, and a finding still has to
-/// name what changed. This is that name, stored with the empty section id the key requires.
+/// name what changed (§3.2). This is that name, stored with the empty section id the key requires. A
+/// consumer that switches on finding kind must accept it, so the kinds this module emits are listed as
+/// the `FINDING_KINDS` table and a case asserts every one of them is accepted.
 pub const DOCUMENT_MODIFIED: &str = "document_modified";
 
 /// `section_deleted`: the anchored section is gone from the head.
@@ -63,12 +65,31 @@ pub const SECTION_SPLIT: &str = "section_split";
 /// `lineage_target_unpublished`: a declared successor the target document cannot show.
 pub const LINEAGE_TARGET_UNPUBLISHED: &str = "lineage_target_unpublished";
 
+/// Every finding kind this computation emits.
+///
+/// A consumer that switches on the kind must accept all of them; `document_modified` is the one not in
+/// the drift ADR's table, because the table classifies sections and a whole-document anchor has none.
+pub const FINDING_KINDS: [&str; 5] = [
+    SECTION_MODIFIED,
+    DOCUMENT_MODIFIED,
+    SECTION_DELETED,
+    SECTION_SPLIT,
+    LINEAGE_TARGET_UNPUBLISHED,
+];
+
 /// Every finding one document's anchors produce at the active compiler version.
 ///
 /// Rows name `document` as the document the finding is about, at the head version it is classified
 /// against: a new version is a new key and therefore a new review item, while the version an anchor
-/// cites travels in the computed detail. `lineage` carries every retained record the caller found;
-/// only the bindings whose source document is `document` are read.
+/// cites travels in the computed detail. `lineage` carries candidate retained records; only the ones
+/// whose source document is `document` are read.
+///
+/// **A declaration counts only when its operation settled.** A lineage record is retained even for an
+/// operation that never decided (`store/lineage.rs`), so a discarded write's record still exists and
+/// says nothing about what was published — honouring it would let an abandoned `Delete(alpha)` mark a
+/// later, unrelated removal `intentional`. The filter is the store's settled set
+/// (`GitDocumentStore::settled_outcome`), read here rather than by the caller so a caller cannot
+/// forget it.
 ///
 /// One row per finding: every successor of a declared change is a member of that row's `successors`,
 /// and every unpublished target is a member of one `lineage_target_unpublished` row, because the
@@ -94,7 +115,8 @@ pub async fn evidence_for(
 
     // The declared changes, grouped by the section they replace. A section named by two kinds is a
     // desync of the record, not a cue to pick one.
-    let declared = ok!(declarations(lineage, document, &mut shapes, &at_head).await);
+    let settled = ok!(settled_records(store, lineage).await);
+    let declared = ok!(declarations(&settled, document, &mut shapes, &at_head).await);
 
     let mut rows = Vec::new();
     for anchor in &anchors {
@@ -295,6 +317,46 @@ async fn head_of(
     }
 }
 
+/// The retained records whose operation settled, in input order.
+///
+/// A record whose operation is still undecided — or was discarded and will never decide — declares
+/// nothing: it describes an intention, not a publication. `settled_outcome` answers `Some` only after
+/// the batch settled, so this one read is the whole filter.
+async fn settled_records(
+    store: &GitDocumentStore,
+    lineage: &[LineageRecord],
+) -> SpokeResult<Vec<LineageRecord>> {
+    let mut settled = Vec::with_capacity(lineage.len());
+    for record in lineage {
+        let operation = match OperationId::bare(&record.operation_id) {
+            Ok(operation) => operation,
+            Err(error) => {
+                return corrupt(
+                    "lineage record",
+                    &format!(
+                        "{} is not a usable operation id: {error}",
+                        record.operation_id
+                    ),
+                )
+            }
+        };
+        match store.settled_outcome(&operation) {
+            Ok(Some(_)) => settled.push(record.clone()),
+            Ok(None) => {}
+            Err(error) => {
+                return store_refusal(
+                    &format!(
+                        "the settlement of operation {} could not be read",
+                        record.operation_id
+                    ),
+                    &error,
+                )
+            }
+        }
+    }
+    SpokeResult::Ok(settled)
+}
+
 /// Every declared change of `document`'s sections, keyed by the section it replaces.
 ///
 /// A move or a split resolves against its **target** document's published head — never against a
@@ -351,6 +413,8 @@ async fn declarations(
         }
     }
 
+    // One section is one declaration: two records declaring different kinds for it are a desync the
+    // classification cannot resolve, and the duplicate is already refused at the write.
     let mut declared: BTreeMap<String, Declaration> = BTreeMap::new();
     for (from_section, kind) in kinds {
         declared.insert(

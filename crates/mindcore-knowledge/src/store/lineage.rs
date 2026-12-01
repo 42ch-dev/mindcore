@@ -10,7 +10,9 @@
 //!
 //! The ref is deleted never. A record written for an operation that never decides
 //! is retained too: it is one small object, and no attempt is recorded on it to
-//! make collection possible.
+//! make collection possible. Such a record declares nothing, because it never
+//! described a publication: the declaration a reader honours is the one whose
+//! operation settled (`settled_outcome`), which is the filter `evidence_for` applies.
 //!
 //! Task 3 adds the guard that a decided operation id may not acquire a record
 //! afterwards; nothing here can decide a batch yet.
@@ -102,6 +104,68 @@ impl StoredRecord {
     }
 }
 
+/// Refuses a record whose bindings do not satisfy their kind's rule (§3.5).
+///
+/// The rule is the writer's to enforce: a reader may not infer a kind from the binding's shape, and a
+/// stored record is permanent — it is never deleted, so a wrong binding persisted now is wrong for
+/// the store's life and a decided operation cannot be corrected. Every violation is `InvalidDocument`
+/// naming the section, so the refusal is a caller error rather than a store fault.
+fn validate_shape(record: &LineageRecord) -> Result<(), KnowledgeError> {
+    let invalid = |detail: String| KnowledgeError::InvalidDocument(detail);
+    let mut seen = std::collections::BTreeSet::new();
+    for binding in &record.bindings {
+        if binding.from_section.is_empty() {
+            return Err(invalid(format!(
+                "lineage record {} has a binding with an empty from_section",
+                record.operation_id
+            )));
+        }
+        match (binding.kind, &binding.target) {
+            (LineageKind::Move | LineageKind::Split, None) => {
+                return Err(invalid(format!(
+                    "lineage record {} declares {} of section {} with no target document",
+                    record.operation_id,
+                    binding.kind.as_str(),
+                    binding.from_section
+                )))
+            }
+            (LineageKind::Rename | LineageKind::Delete, Some(_)) => {
+                return Err(invalid(format!(
+                    "lineage record {} declares {} of section {} with a target document; only a \
+                     move and a split name one",
+                    record.operation_id,
+                    binding.kind.as_str(),
+                    binding.from_section
+                )))
+            }
+            (LineageKind::Delete, None) if !binding.to_section.is_empty() => {
+                return Err(invalid(format!(
+                    "lineage record {} declares a delete of section {} with a successor",
+                    record.operation_id, binding.from_section
+                )))
+            }
+            _ => {}
+        }
+        // One section is named by one declaration and a split names each successor once: a second
+        // binding naming the same section is either a repeated successor or two declarations of one
+        // section, and both make the classification ambiguous.
+        let named = (
+            binding.document.collection.as_str(),
+            binding.document.entry_id.as_str(),
+            binding.from_section.as_str(),
+            binding.to_section.as_str(),
+        );
+        if !seen.insert(named) {
+            return Err(invalid(format!(
+                "lineage record {} declares section {} to {} twice; a split is one binding per \
+                 successor and no section carries two declarations",
+                record.operation_id, binding.from_section, binding.to_section
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// `write_lineage`: an identical record is idempotent, a different one conflicts.
 pub async fn write(repo: &Repo, record: &LineageRecord) -> Result<(), KnowledgeError> {
     // The decision check and the record's own ref create must be one step. A batch
@@ -124,6 +188,10 @@ async fn write_fenced(
     record: &LineageRecord,
     operation: &refs::OperationId,
 ) -> Result<(), KnowledgeError> {
+    // The shape is proved here, before the blob exists and before a batch can consume
+    // the record: a record is never deleted, so a wrong binding persisted now is wrong
+    // for the store's life and a decided operation cannot be corrected.
+    validate_shape(record)?;
     // The point a race test needs: after the decision read, before the record's ref
     // is created. It sits outside the fence, so removing the fence does not remove the
     // hook a test synchronises on — the hook stays reachable and the failure becomes
@@ -328,5 +396,177 @@ mod tests {
                 "the refusal names the kind, got {error}"
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod shape_tests {
+    use mindcore_spi::knowledge::{DocumentStore, StageRequest};
+
+    use super::super::GitDocumentStore;
+    use super::*;
+
+    fn binding(kind: LineageKind, from: &str, to: &str, target: Option<&str>) -> LineageBinding {
+        LineageBinding {
+            document: DocumentRef {
+                collection: "mind_wren".to_owned(),
+                entry_id: "spec.source".to_owned(),
+            },
+            from_section: from.to_owned(),
+            to_section: to.to_owned(),
+            kind,
+            target: target.map(|entry_id| DocumentRef {
+                collection: "mind_wren".to_owned(),
+                entry_id: entry_id.to_owned(),
+            }),
+        }
+    }
+
+    fn record(bindings: Vec<LineageBinding>) -> LineageRecord {
+        LineageRecord {
+            operation_id: "op-shape".to_owned(),
+            bindings,
+        }
+    }
+
+    fn refusal(bindings: Vec<LineageBinding>) -> String {
+        match validate_shape(&record(bindings)) {
+            Ok(()) => panic!("the shape must be refused"),
+            Err(KnowledgeError::InvalidDocument(message)) => message,
+            Err(other) => panic!("an illegal shape is a caller error, got {other}"),
+        }
+    }
+
+    /// Every legal shape passes and every illegal one is refused, at the write and not at the read.
+    ///
+    /// Mutation: drop the `Move | Split, None` arm and a move with no target is persisted, where no
+    /// later correction is possible because a record is never deleted.
+    #[test]
+    fn the_writer_refuses_a_binding_that_contradicts_its_kind() {
+        assert_eq!(
+            validate_shape(&record(vec![
+                binding(LineageKind::Rename, "alpha", "beta", None),
+                binding(LineageKind::Move, "moved", "beta", Some("spec.target")),
+                binding(LineageKind::Split, "split", "one", Some("spec.north")),
+                binding(LineageKind::Split, "split", "two", Some("spec.south")),
+                binding(LineageKind::Delete, "gone", "", None),
+            ])),
+            Ok(()),
+            "every legal shape of the four kinds passes"
+        );
+
+        let no_target = refusal(vec![binding(LineageKind::Move, "alpha", "beta", None)]);
+        assert!(no_target.contains("with no target document"), "{no_target}");
+        let split_targetless = refusal(vec![binding(LineageKind::Split, "alpha", "one", None)]);
+        assert!(
+            split_targetless.contains("with no target document"),
+            "{split_targetless}"
+        );
+        let rename_with_target = refusal(vec![binding(
+            LineageKind::Rename,
+            "alpha",
+            "beta",
+            Some("spec.x"),
+        )]);
+        assert!(
+            rename_with_target.contains("only a"),
+            "{rename_with_target}"
+        );
+        let delete_with_target = refusal(vec![binding(
+            LineageKind::Delete,
+            "alpha",
+            "beta",
+            Some("spec.x"),
+        )]);
+        assert!(
+            delete_with_target.contains("only a"),
+            "{delete_with_target}"
+        );
+        let delete_with_successor =
+            refusal(vec![binding(LineageKind::Delete, "alpha", "beta", None)]);
+        assert!(
+            delete_with_successor.contains("with a successor"),
+            "{delete_with_successor}"
+        );
+        let empty_from = refusal(vec![binding(LineageKind::Rename, "", "beta", None)]);
+        assert!(empty_from.contains("empty from_section"), "{empty_from}");
+        let twice = refusal(vec![
+            binding(LineageKind::Rename, "alpha", "beta", None),
+            binding(LineageKind::Rename, "alpha", "beta", None),
+        ]);
+        assert!(twice.contains("twice"), "{twice}");
+        let repeated_split_successor = refusal(vec![
+            binding(LineageKind::Split, "alpha", "one", Some("spec.north")),
+            binding(LineageKind::Split, "alpha", "one", Some("spec.north")),
+        ]);
+        assert!(
+            repeated_split_successor.contains("twice"),
+            "{repeated_split_successor}"
+        );
+    }
+
+    /// The refusal happens before anything is stored: no blob, no ref, and a batch that names the
+    /// record never decides.
+    ///
+    /// Mutation: validate in `read_of` only and this write succeeds, leaving a permanent wrong
+    /// record that a decided operation can never correct.
+    #[tokio::test]
+    async fn an_illegal_record_is_refused_before_the_blob_is_written() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = GitDocumentStore::init(dir.path()).expect("bare repository");
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let document = DocumentRef {
+            collection: "mind_wren".to_owned(),
+            entry_id: "spec.source".to_owned(),
+        };
+        let candidate = store
+            .stage(StageRequest {
+                document: &document,
+                path: "docs/spec.source",
+                bytes: b"# S\n",
+                expected_base: None,
+                attempt: &attempt,
+            })
+            .await
+            .expect("stage");
+
+        let illegal = record(vec![binding(LineageKind::Move, "alpha", "beta", None)]);
+        match store.write_lineage(&illegal).await {
+            Err(KnowledgeError::InvalidDocument(message)) => {
+                assert!(message.contains("no target document"), "{message}")
+            }
+            other => panic!("the write must refuse the shape, got {other:?}"),
+        }
+        assert_eq!(
+            store.lineage("op-shape").await.expect("lineage read"),
+            None,
+            "nothing was stored"
+        );
+
+        match store
+            .publish_batch(
+                "op-shape",
+                &attempt,
+                std::slice::from_ref(&candidate),
+                Some(&illegal),
+                false,
+            )
+            .await
+        {
+            Err(KnowledgeError::InvalidDocument(message)) => {
+                assert!(message.contains("no target document"), "{message}")
+            }
+            other => panic!("the batch must refuse the shape, got {other:?}"),
+        }
+        assert!(
+            !store
+                .has_batch(&refs::OperationId::bare("op-shape").expect("a bare id"))
+                .expect("decision"),
+            "no decision ref was created"
+        );
+        assert!(
+            store.head(&document).await.expect("head").is_none(),
+            "no head moved"
+        );
     }
 }

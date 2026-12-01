@@ -603,10 +603,59 @@ fn movement(kind: LineageKind, from: &str, target: &DocumentRef, to: &str) -> Li
     }
 }
 
-fn record(operation_id: &str, bindings: Vec<LineageBinding>) -> LineageRecord {
-    LineageRecord {
+/// A declaration whose operation settled, built through the store's own path.
+///
+/// The record is written, then a batch under the same operation id decides and settles — a dummy
+/// document is its target, so the source document's history is untouched. That is the only shape a
+/// declaration can take: an unsettled record declares nothing.
+async fn settled(
+    fixture: &Fixture,
+    operation_id: &str,
+    bindings: Vec<LineageBinding>,
+) -> LineageRecord {
+    let record = LineageRecord {
         operation_id: operation_id.to_string(),
         bindings,
+    };
+    fixture
+        .store
+        .write_lineage(&record)
+        .await
+        .expect("the lineage record");
+    let attempt = fixture.store.begin_attempt().await.expect("a live attempt");
+    let target = other("spec.elsewhere");
+    let candidate = fixture
+        .store
+        .stage(StageRequest {
+            document: &target,
+            path: "docs/spec.elsewhere",
+            bytes: b"---\ncanonical_path: docs/spec.elsewhere\nsummary: Elsewhere\n---\n\n\
+                     # Elsewhere\n\n## Body {#body kind=note}\n\nelsewhere\n",
+            expected_base: None,
+            attempt: &attempt,
+        })
+        .await
+        .expect("the staged target");
+    fixture
+        .store
+        .publish_batch(
+            operation_id,
+            &attempt,
+            std::slice::from_ref(&candidate),
+            Some(&record),
+            false,
+        )
+        .await
+        .expect("the deciding batch");
+    expect_ok(settled_operations(fixture), "the settlement");
+    record
+}
+
+/// Settles every decided batch this store holds, the way the daemon's pass does.
+fn settled_operations(fixture: &Fixture) -> SpokeResult<Vec<String>> {
+    match fixture.store.settle_pending() {
+        Ok(operations) => SpokeResult::Ok(operations.into_iter().map(|op| op.key()).collect()),
+        Err(error) => panic!("the settlement pass: {error}"),
     }
 }
 
@@ -653,11 +702,8 @@ async fn a_rename_is_a_deletion_with_its_successor() {
     )
     .await;
 
-    let rows = rows_with(
-        &fixture,
-        &[record("op-rename", vec![rename("alpha", "gamma")])],
-    )
-    .await;
+    let declared = settled(&fixture, "op-rename", vec![rename("alpha", "gamma")]).await;
+    let rows = rows_with(&fixture, &[declared]).await;
     assert_eq!(
         shape(&rows),
         vec![expected("fact", "ke_renamed", "alpha", SECTION_DELETED)]
@@ -667,6 +713,47 @@ async fn a_rename_is_a_deletion_with_its_successor() {
         rows[0].evidence["auto_repairable"],
         json!(true),
         "the successor carries the body the owner cited"
+    );
+    assert_eq!(rows[0].evidence["intentional"], json!(false));
+}
+
+/// A rename whose successor carries a different body is named but not `auto_repairable`: the owner
+/// read text that section no longer holds, so a reviewer must decide.
+///
+/// Mutation: return `auto_repairable: true` for every rename and the `false` below becomes `true`; the
+/// equal-fingerprint case alone cannot see that, so both cases are here.
+#[tokio::test]
+async fn a_rename_with_a_changed_body_is_not_auto_repairable() {
+    let fixture = fixture().await;
+    publish(&fixture, &bytes("alpha body", "beta body")).await;
+    publish(
+        &fixture,
+        b"---\ncanonical_path: docs/spec.source\nsummary: Evidence fixture\n---\n\n\
+          # Evidence Fixture\n\n## Gamma {#gamma kind=note}\n\nrewritten body\n",
+    )
+    .await;
+    insert_entry(
+        &fixture.pool,
+        "ke_edited",
+        &entry_payload("ke_edited", &anchor(1, Some("alpha")), false),
+    )
+    .await;
+
+    let declared = settled(&fixture, "op-rename-edit", vec![rename("alpha", "gamma")]).await;
+    let rows = rows_with(&fixture, &[declared]).await;
+    assert_eq!(
+        shape(&rows),
+        vec![expected("fact", "ke_edited", "alpha", SECTION_DELETED)]
+    );
+    assert_eq!(
+        successors(&rows[0]),
+        vec!["spec.source/gamma"],
+        "the successor is still named"
+    );
+    assert_eq!(
+        rows[0].evidence["auto_repairable"],
+        json!(false),
+        "a body the owner never read is not a repair"
     );
     assert_eq!(rows[0].evidence["intentional"], json!(false));
 }
@@ -700,7 +787,8 @@ async fn a_declared_delete_is_intentional_and_an_undeclared_removal_is_not() {
     assert_eq!(undeclared[0].evidence["intentional"], json!(false));
     assert_eq!(successors(&undeclared[0]), Vec::<String>::new());
 
-    let declared = rows_with(&fixture, &[record("op-delete", vec![delete("alpha")])]).await;
+    let declared = settled(&fixture, "op-delete", vec![delete("alpha")]).await;
+    let declared = rows_with(&fixture, &[declared]).await;
     assert_eq!(
         shape(&declared),
         vec![expected("fact", "ke_deleted", "alpha", SECTION_DELETED)],
@@ -737,17 +825,16 @@ async fn a_split_is_one_section_split_row_with_every_successor() {
     )
     .await;
 
-    let rows = rows_with(
+    let declared = settled(
         &fixture,
-        &[record(
-            "op-split",
-            vec![
-                movement(LineageKind::Split, "alpha", &document(), "one"),
-                movement(LineageKind::Split, "alpha", &document(), "two"),
-            ],
-        )],
+        "op-split",
+        vec![
+            movement(LineageKind::Split, "alpha", &document(), "one"),
+            movement(LineageKind::Split, "alpha", &document(), "two"),
+        ],
     )
     .await;
+    let rows = rows_with(&fixture, &[declared]).await;
     assert_eq!(
         shape(&rows),
         vec![expected("fact", "ke_split", "alpha", SECTION_SPLIT)],
@@ -790,10 +877,12 @@ async fn a_move_resolves_against_its_target_document() {
     )
     .await;
     let target = other("spec.target");
-    let moved = record(
+    let moved = settled(
+        &fixture,
         "op-move",
         vec![movement(LineageKind::Move, "alpha", &target, "beta")],
-    );
+    )
+    .await;
 
     // The target has no head yet: the successor is declared and unpublished.
     let late = rows_with(&fixture, std::slice::from_ref(&moved)).await;
@@ -847,11 +936,14 @@ async fn a_move_resolves_against_its_target_document() {
     );
 }
 
-/// Two unpublished targets are one `lineage_target_unpublished` row whose evidence lists both, so a
-/// replace cannot collide on the key.
+/// Two unpublished targets are one `lineage_target_unpublished` row whose evidence lists both.
 ///
-/// Mutation: emit one row per unpublished target and `replace_evidence` refuses the duplicate key (the
-/// `expect_result` below fails) and the row count is three.
+/// This case proves the **aggregation**: the row count and the membership. The collision it prevents
+/// is proved separately by `a_duplicated_key_is_refused_by_the_replace`, which feeds the statement
+/// layer a duplicated key on purpose — the two together are the claim, and neither alone is.
+///
+/// Mutation: emit one row per unpublished target and this case sees three rows, two of them sharing a
+/// key.
 #[tokio::test]
 async fn two_unpublished_targets_are_one_row_and_replace_cleanly() {
     let fixture = fixture().await;
@@ -869,24 +961,23 @@ async fn two_unpublished_targets_are_one_row_and_replace_cleanly() {
     )
     .await;
 
-    let rows = rows_with(
+    let declared = settled(
         &fixture,
-        &[record(
-            "op-late-split",
-            vec![
-                movement(LineageKind::Split, "alpha", &other("spec.north"), "one"),
-                movement(LineageKind::Split, "alpha", &other("spec.south"), "two"),
-            ],
-        )],
+        "op-late-split",
+        vec![
+            movement(LineageKind::Split, "alpha", &other("spec.north"), "one"),
+            movement(LineageKind::Split, "alpha", &other("spec.south"), "two"),
+        ],
     )
     .await;
+    let rows = rows_with(&fixture, &[declared]).await;
     assert_eq!(
         shape(&rows),
         vec![
             expected("fact", "ke_split", "alpha", LINEAGE_TARGET_UNPUBLISHED),
             expected("fact", "ke_split", "alpha", SECTION_SPLIT),
         ],
-        "three findings would need two identical keys"
+        "one row for the split and one for both missing targets"
     );
     let unpublished = rows
         .iter()
@@ -907,6 +998,44 @@ async fn two_unpublished_targets_are_one_row_and_replace_cleanly() {
         "the stored items",
     );
     assert_eq!(items.len(), rows.len());
+}
+
+/// The statement layer itself refuses a duplicated key, which is what the one-row-per-finding rule
+/// exists to prevent: two rows of one kind for one section collide on the join key.
+///
+/// Mutation: emit one row per unpublished target and the computation reaches exactly this refusal, so
+/// the aggregation is the fix and this case is its evidence.
+#[tokio::test]
+async fn a_duplicated_key_is_refused_by_the_replace() {
+    let fixture = fixture().await;
+    publish(&fixture, &bytes("alpha body", "beta body")).await;
+    publish(&fixture, &bytes("alpha body, revised", "beta body")).await;
+    insert_entry(
+        &fixture.pool,
+        "ke_dupe",
+        &entry_payload("ke_dupe", &anchor(1, Some("alpha")), false),
+    )
+    .await;
+
+    let rows = rows_with(&fixture, &[]).await;
+    assert_eq!(rows.len(), 1, "the computation emits one row here");
+    let duplicated = vec![rows[0].clone(), rows[0].clone()];
+    match replace_evidence(&fixture.pool, COLLECTION, DOC, &duplicated).await {
+        SpokeResult::Reject(reject) => assert_eq!(
+            reject.code,
+            spoke_operations::SpokeRejectCode::InternalError,
+            "a second row with the same key violates the primary key"
+        ),
+        SpokeResult::Ok(()) => panic!("a duplicated key must not be written"),
+    }
+    let items = expect_ok(
+        read_review_items(&fixture.pool, COLLECTION, DOC).await,
+        "the stored items",
+    );
+    assert!(
+        items.is_empty(),
+        "the refused replace wrote nothing, so the document has no evidence at all"
+    );
 }
 
 /// A binding whose shape contradicts its kind refuses the computation: it is a desync of the record,
@@ -930,27 +1059,108 @@ async fn a_binding_that_contradicts_its_kind_is_refused() {
         &entry_payload("ke_owner", &anchor(1, Some("alpha")), false),
     )
     .await;
-    let shapeless = LineageBinding {
-        document: document(),
-        from_section: "alpha".to_string(),
-        to_section: "beta".to_string(),
-        kind: LineageKind::Move,
-        target: None,
+    // The writer refuses this shape, so a desync can only arrive as a record whose content disagrees
+    // with what was stored for its operation — another build's record, or a corrupted read. The
+    // operation must be settled for the filter below to admit it, which is the point: a settled
+    // operation whose bindings contradict their kind is refused, never guessed at.
+    let legal = settled(&fixture, "op-settled", vec![rename("alpha", "beta")]).await;
+    let desync = LineageRecord {
+        operation_id: legal.operation_id.clone(),
+        bindings: vec![LineageBinding {
+            document: document(),
+            from_section: "alpha".to_string(),
+            to_section: "beta".to_string(),
+            kind: LineageKind::Move,
+            target: None,
+        }],
     };
-    match evidence_for(
-        &fixture.pool,
-        &fixture.store,
-        &document(),
-        &[record("op-desync", vec![shapeless])],
-    )
-    .await
-    {
+    match evidence_for(&fixture.pool, &fixture.store, &document(), &[desync]).await {
         SpokeResult::Reject(reject) => assert_eq!(
             reject.code,
             spoke_operations::SpokeRejectCode::InternalError
         ),
         SpokeResult::Ok(rows) => panic!("a shapeless move must refuse, got {rows:?}"),
     }
+}
+
+/// A record whose operation never settled declares nothing, and the same record declares once its
+/// operation settles — that is the whole difference between an intention and a publication.
+///
+/// Mutation: drop the `settled_outcome` filter and the first phase's removal turns `intentional`.
+#[tokio::test]
+async fn an_unsettled_records_declaration_counts_for_nothing() {
+    let fixture = fixture().await;
+    publish(&fixture, &bytes("alpha body", "beta body")).await;
+    publish(
+        &fixture,
+        b"---\ncanonical_path: docs/spec.source\nsummary: Evidence fixture\n---\n\n\
+          # Evidence Fixture\n\n## Beta {#beta kind=note}\n\nbeta body\n",
+    )
+    .await;
+    insert_entry(
+        &fixture.pool,
+        "ke_owner",
+        &entry_payload("ke_owner", &anchor(1, Some("alpha")), false),
+    )
+    .await;
+
+    // Retained for an operation this store never decided: the record exists, the declaration does
+    // not.
+    let intention = LineageRecord {
+        operation_id: "op-discarded".to_string(),
+        bindings: vec![delete("alpha")],
+    };
+    fixture
+        .store
+        .write_lineage(&intention)
+        .await
+        .expect("the retained record");
+    let undeclared = rows_with(&fixture, std::slice::from_ref(&intention)).await;
+    assert_eq!(
+        shape(&undeclared),
+        vec![expected("fact", "ke_owner", "alpha", SECTION_DELETED)],
+        "an undecided operation's delete is not a declaration"
+    );
+    assert_eq!(
+        undeclared[0].evidence["intentional"],
+        json!(false),
+        "a discarded write cannot make a later removal intentional"
+    );
+
+    // The same record, now the one its operation published with: it declares.
+    let attempt = fixture.store.begin_attempt().await.expect("a live attempt");
+    let target = other("spec.elsewhere");
+    let candidate = fixture
+        .store
+        .stage(StageRequest {
+            document: &target,
+            path: "docs/spec.elsewhere",
+            bytes: b"---\ncanonical_path: docs/spec.elsewhere\nsummary: Elsewhere\n---\n\n\
+                     # Elsewhere\n\n## Body {#body kind=note}\n\nelsewhere\n",
+            expected_base: None,
+            attempt: &attempt,
+        })
+        .await
+        .expect("the staged target");
+    fixture
+        .store
+        .publish_batch(
+            "op-discarded",
+            &attempt,
+            std::slice::from_ref(&candidate),
+            Some(&intention),
+            false,
+        )
+        .await
+        .expect("the deciding batch");
+    expect_ok(settled_operations(&fixture), "the settlement");
+
+    let declared = rows_with(&fixture, &[intention]).await;
+    assert_eq!(
+        declared[0].evidence["intentional"],
+        json!(true),
+        "the settled operation's record is the declaration"
+    );
 }
 
 /// An anchor citing a version the document never had is a fault, not "no drift": the computation
@@ -1040,6 +1250,90 @@ async fn a_whole_document_anchor_carries_the_empty_section_id() {
         rows[0].compiler_version,
         mindcore_knowledge::VERSION,
         "evidence is stamped with the compiler that produced it"
+    );
+}
+
+/// Every kind the computation emits is accepted by a consumer that switches on kind, and each one
+/// reaches a stored review item — `document_modified` included, which §3.2 defines outside the drift
+/// ADR's table.
+///
+/// Mutation: emit a kind absent from `FINDING_KINDS` and the exhaustiveness loop below stops covering
+/// the table; drop `document_modified` from it and the document-level case's assertion fails.
+#[tokio::test]
+async fn every_emitted_kind_is_accepted_by_a_consumer() {
+    use mindcore_spoke::entry::evidence::FINDING_KINDS;
+
+    fn describe(kind: &str) -> &'static str {
+        // The shape a consumer's switch takes: an unlisted kind is not routable.
+        if FINDING_KINDS.contains(&kind) {
+            "routable"
+        } else {
+            "unknown"
+        }
+    }
+
+    assert_eq!(
+        FINDING_KINDS,
+        [
+            SECTION_MODIFIED,
+            DOCUMENT_MODIFIED,
+            SECTION_DELETED,
+            SECTION_SPLIT,
+            LINEAGE_TARGET_UNPUBLISHED,
+        ],
+        "every emitted kind is listed"
+    );
+    assert_eq!(describe(DOCUMENT_MODIFIED), "routable");
+
+    // Each kind is producible and storable, so the table is not a list of names without producers.
+    let fixture = fixture().await;
+    publish(&fixture, &bytes("alpha body", "beta body")).await;
+    publish(
+        &fixture,
+        b"---\ncanonical_path: docs/spec.source\nsummary: Evidence fixture\n---\n\n\
+          # Evidence Fixture\n\n## Beta {#beta kind=note}\n\nbeta body\n",
+    )
+    .await;
+    insert_entry(
+        &fixture.pool,
+        "ke_whole",
+        &entry_payload("ke_whole", &anchor(1, None), false),
+    )
+    .await;
+    insert_entry(
+        &fixture.pool,
+        "ke_gone",
+        &entry_payload("ke_gone", &anchor(1, Some("alpha")), false),
+    )
+    .await;
+    let declared = settled(&fixture, "op-kinds", vec![delete("alpha")]).await;
+    let rows = rows_with(&fixture, &[declared]).await;
+    let produced: Vec<&str> = rows
+        .iter()
+        .map(|row| row.key.finding_kind.as_str())
+        .collect();
+    assert!(
+        produced.contains(&DOCUMENT_MODIFIED),
+        "the document-level anchor produces document_modified"
+    );
+    assert!(produced.contains(&SECTION_DELETED));
+    for kind in &produced {
+        assert_eq!(describe(kind), "routable", "{kind} is listed");
+    }
+    expect_ok(
+        replace_evidence(&fixture.pool, COLLECTION, DOC, &rows).await,
+        "a document-level finding stores under the empty section id",
+    );
+    let stored = expect_ok(
+        read_review_items(&fixture.pool, COLLECTION, DOC).await,
+        "the stored items",
+    );
+    assert!(
+        stored
+            .iter()
+            .any(|item| item.evidence.key.finding_kind == DOCUMENT_MODIFIED
+                && item.evidence.key.section_id.is_empty()),
+        "the document-level row round-trips with its empty section id"
     );
 }
 
