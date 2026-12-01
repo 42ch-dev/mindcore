@@ -39,7 +39,7 @@ use mindcore_sqlite::derived_views::{
 };
 use mindcore_sqlite::projection;
 use serde_json::{json, Value};
-use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
+use spoke_operations::{spoke_reject, SpokeReject, SpokeRejectCode, SpokeResult};
 use sqlx::{Row, SqlitePool};
 
 macro_rules! ok {
@@ -439,20 +439,33 @@ where
     SpokeResult::Ok(rebuilt)
 }
 
+/// What one source's ensure pass answered.
+///
+/// The refusal is kept **beside** the records rather than replacing them, because an ensure can
+/// refuse after one or more targets already advanced: those advances are committed, and the caller
+/// that collected them still owes the union refresh. Only the index read itself rejects the call.
+pub struct Ensure {
+    /// The retained records the recompute takes as its other input.
+    pub records: Vec<Retained>,
+    /// The ensure that refused, if one did. The targets after it were not attempted.
+    pub refused: Option<SpokeReject>,
+}
+
 /// The ensure half of §5.2's second path: rebuild the inbound index from the store's retained
 /// records, then run the caller's `ensure` — its call into the core catch-up seam — for every
 /// target the source's bindings name.
 ///
 /// Answers the retained records the recompute takes as its other input, so a caller that ensures
-/// and then rebuilds reads them once. The versions each ensure applies are the caller's to
-/// collect (its `ensure` closure sees them) and turn into one refresh over every source bound to
-/// those targets — §5.2's first path, off the advance this read itself caused.
+/// and then rebuilds reads them once, and the versions each ensure applies land in the caller's
+/// own tally (its `ensure` closure sees them) to become one refresh over every source bound to
+/// those targets — §5.2's first path, off the advance this read itself caused. A refusal ends the
+/// walk and is returned with the records (see [`Ensure`]).
 pub async fn ensure_targets<F, Fut>(
     pool: &SqlitePool,
     store: &GitDocumentStore,
     source: &DocumentRef,
     ensure: F,
-) -> SpokeResult<Vec<Retained>>
+) -> SpokeResult<Ensure>
 where
     F: Fn(&DocumentRef) -> Fut,
     Fut: Future<Output = SpokeResult<()>>,
@@ -468,10 +481,14 @@ where
             });
         }
     }
+    let mut refused = None;
     for target in &targets {
-        ok!(ensure(target).await);
+        if let SpokeResult::Reject(reject) = ensure(target).await {
+            refused = Some(reject);
+            break;
+        }
     }
-    SpokeResult::Ok(records)
+    SpokeResult::Ok(Ensure { records, refused })
 }
 
 /// One source document's findings, after ensuring every target its bindings name is at its head.
@@ -480,6 +497,11 @@ where
 /// the same derived index, each one is handed to `ensure` — the caller's call into the core catch-up
 /// seam — before the recompute, and the source's findings are then refreshed from its projection.
 /// A read therefore sees the successor a target's own projection would have produced.
+///
+/// An ensure's refusal is answered **after** the recompute, never instead of it: the targets it
+/// walked are committed, and the source's findings are the patch that advance owes. The served
+/// face, which also owes every *other* bound source a refresh, collects the same advances itself
+/// through its own closure and runs the union refresh before it refuses.
 pub async fn read_findings<F, Fut, G, Sh>(
     pool: &SqlitePool,
     store: &GitDocumentStore,
@@ -493,8 +515,14 @@ where
     G: Fn(&DocumentRef, u64) -> Sh,
     Sh: Future<Output = SpokeResult<ProjectedShape>>,
 {
-    let records = ok!(ensure_targets(pool, store, source, ensure).await);
-    refresh_source(pool, store, source, &records, &shape_of).await
+    let ensured = ok!(ensure_targets(pool, store, source, ensure).await);
+    match refresh_source(pool, store, source, &ensured.records, &shape_of).await {
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        SpokeResult::Ok(rebuilt) => match ensured.refused {
+            Some(refused) => SpokeResult::Reject(refused),
+            None => SpokeResult::Ok(rebuilt),
+        },
+    }
 }
 
 /// The one recompute both §5.2 paths run: re-resolve a source's declared successors against the
@@ -945,9 +973,10 @@ impl<'a> Shapes<'a> {
                 .await
             {
                 Ok(bytes) => bytes,
-                // The cited version is not in the chain (or the document has none): that is the
-                // anchor's own classification gap, not a storage failure — the marker lets
-                // `evidence_for` name the anchor instead of aborting the rebuild.
+                // The store answers `NotFound` only when the version is not on the document's
+                // chain; a chain that names a commit whose object is missing is a storage fault
+                // and arrives as `ProviderFailed`, refused below. So this branch is exactly one
+                // anchor's classification gap — named by `evidence_for`, never a rebuild abort.
                 Err(KnowledgeError::NotFound(_)) => return missing_version(document, version),
                 Err(error) => {
                     return store_refusal(

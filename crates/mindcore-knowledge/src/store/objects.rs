@@ -858,12 +858,22 @@ pub fn parents(repo: &gix::Repository, commit: ObjectId) -> Result<Vec<ObjectId>
 ///
 /// A chain walk needs both facts for every step; asking for them separately loads each commit
 /// twice, which is the cost the bounded readers exist to avoid.
+///
+/// **A missing commit object is a fault here, never an absent version.** The walk arrived at this
+/// id from a ref or a parent link, so the chain names it: the version exists and its object does
+/// not. Reporting `NotFound` would let every caller that maps that variant onto "the document does
+/// not have this version" answer a broken store as a citation the history never carried.
 pub fn version_and_parent(
     repo: &gix::Repository,
     commit: ObjectId,
 ) -> Result<(Trailers, Option<ObjectId>), KnowledgeError> {
     reads::trailers();
-    let object = commit_object(repo, commit)?;
+    let object = commit_object(repo, commit).map_err(|error| match error {
+        KnowledgeError::NotFound(_) => KnowledgeError::ProviderFailed(format!(
+            "the chain names commit {commit}, whose object is missing"
+        )),
+        error => error,
+    })?;
     let parent = object.parent_ids().next().map(|id| id.detach());
     let message = object.message_raw().map_err(provider_failed)?;
     Ok((trailers_of(commit, message)?, parent))

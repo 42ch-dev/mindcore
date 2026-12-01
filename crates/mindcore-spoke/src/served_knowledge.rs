@@ -272,12 +272,12 @@ impl MindKnowledgePort {
                 // §5.2's second path: this read is a by-id read of a source, so every bound
                 // target is ensured through the core catch-up, the source's rebuild classifies
                 // first, and only then the union of everything this read advanced is refreshed.
-                let mut advanced = match self.projected(&admitted, &collection, entry_id).await {
+                let advanced = match self.projected(&admitted, &collection, entry_id).await {
                     SpokeResult::Ok(advanced) => advanced,
                     SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
                 };
                 if let SpokeResult::Reject(reject) = self
-                    .findings(&admitted, &collection, entry_id, &mut advanced)
+                    .findings(&admitted, &collection, entry_id, advanced)
                     .await
                 {
                     return SpokeResult::Reject(reject);
@@ -395,9 +395,9 @@ impl MindKnowledgePort {
     /// §5.2's second path: the served by-id read of a source recomputes its findings through the
     /// full rebuild, after ensuring every bound target through the core catch-up.
     ///
-    /// `advanced` is the walk's own advance, and every version an ensure applies lands here too:
-    /// one list — the union this read owes a refresh for. The order is by dependency: the
-    /// source's rebuild runs first (every legal anchor classifies, and the shapes it uses are
+    /// `advanced` is the walk's own advance, and every version an ensure applies lands in the
+    /// tally too: one list — the union this read owes a refresh for. The order is by dependency:
+    /// the source's rebuild runs first (every legal anchor classifies, and the shapes it uses are
     /// stored), then one refresh patches every source bound to the advanced targets, self
     /// included. A target whose cursor is off its chain refuses the read — the same
     /// `projection_desync` the single walk answers — and an anchor that still cannot be
@@ -407,12 +407,18 @@ impl MindKnowledgePort {
     /// target's advance is committed whether or not the rebuild succeeds, and the other sources
     /// bound to that target must be patched before this read gives up — otherwise the retry
     /// would find the target `Current` and never refresh them.
+    ///
+    /// **Nothing here drops a refresh's own failure.** A refresh that refuses after the advance is
+    /// committed answers with its own refusal, because that is the failure an operator can repair
+    /// (`evidence_unclassifiable` names the anchors; a source read or a rebuild restores them) and
+    /// the ensure's is the refusal the retry must replay. Only then does the ensure's own refusal,
+    /// if one ended the walk, become the answer.
     async fn findings(
         &self,
         admitted: &Admitted,
         collection: &str,
         entry_id: &str,
-        advanced: &mut Vec<(DocumentRef, u64)>,
+        advanced: Vec<(DocumentRef, u64)>,
     ) -> SpokeResult<()> {
         let store = match self.tenant_store(admitted).await {
             SpokeResult::Ok(store) => store,
@@ -454,30 +460,35 @@ impl MindKnowledgePort {
             let document = document.clone();
             async move { evidence::projected_shape(&pool, &document, version).await }
         };
-        let records = match evidence::ensure_targets(&pool, store.as_ref(), &source, ensure).await {
-            SpokeResult::Ok(records) => records,
+        let ensured = match evidence::ensure_targets(&pool, store.as_ref(), &source, ensure).await {
+            SpokeResult::Ok(ensured) => ensured,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        advanced.extend(std::mem::take(
+        // The tally is taken whatever happened to the walk: every advance in it is committed, and
+        // the refresh below is the only thing that pays for them.
+        let mut ensured_advances = advanced;
+        ensured_advances.extend(std::mem::take(
             &mut *advanced_tally.lock().expect("the ensured advance tally"),
         ));
         // The rebuild first — its stored shapes are what the refresh reads — then the union
         // refresh, on every exit path past this point: an ensured advance is committed whatever
-        // this read answers.
-        let ensured = std::mem::take(advanced);
-        match evidence::rebuild(&pool, store.as_ref(), &source, &records).await {
-            SpokeResult::Ok(rebuild) => {
-                if let Some(reject) = unclassifiable(rebuild.unclassifiable.iter()) {
-                    let _ = refresh_union(&pool, store.as_ref(), &ensured, shape_of).await;
-                    return SpokeResult::Reject(reject);
-                }
-            }
-            SpokeResult::Reject(reject) => {
-                let _ = refresh_union(&pool, store.as_ref(), &ensured, shape_of).await;
-                return SpokeResult::Reject(reject);
-            }
+        // this read answers, and only the refresh can repair the sources bound to it.
+        let rebuilt = evidence::rebuild(&pool, store.as_ref(), &source, &ensured.records).await;
+        let rebuild_refusal = match rebuilt {
+            SpokeResult::Ok(rebuild) => unclassifiable(rebuild.unclassifiable.iter()),
+            SpokeResult::Reject(reject) => Some(reject),
+        };
+        match refresh_union(&pool, store.as_ref(), &ensured_advances, shape_of).await {
+            // The refresh's own failure is reported, never masked by the refusal it was paying
+            // for: its named anchors are the state an operator repairs, and the ensure's refusal
+            // replays on the next read of this source.
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            SpokeResult::Ok(()) => {}
         }
-        refresh_union(&pool, store.as_ref(), &ensured, shape_of).await
+        match rebuild_refusal.or(ensured.refused) {
+            Some(reject) => SpokeResult::Reject(reject),
+            None => SpokeResult::Ok(()),
+        }
     }
 
     /// The search discipline of §5.2: refresh the collection's head inventory, adopt every head

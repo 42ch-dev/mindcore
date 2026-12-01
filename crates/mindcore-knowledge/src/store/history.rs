@@ -259,6 +259,10 @@ pub async fn head(
 }
 
 /// One version's document bytes, the tombstone version included.
+///
+/// `NotFound` from here means exactly one thing: the version is not on the document's chain. A
+/// chain that names a commit whose object is missing is a storage fault, raised by the walk in
+/// [`version_at`] — so a caller may read this answer as "that citation never existed".
 pub async fn blob(repo: &Repo, version: &DocumentVersion) -> Result<Vec<u8>, KnowledgeError> {
     let record = version_at(repo, &version.document, version.version)?;
     objects::read_document(&repo.local(), record.commit)
@@ -724,6 +728,56 @@ mod tests {
             store.collections().expect("collections"),
             vec!["mind:Other".to_owned(), "mind:contract".to_owned()],
             "each collection once, decoded, in collection order"
+        );
+    }
+
+    /// A chain that names a commit whose object is missing is storage corruption, not a version
+    /// the document never had. The two answers must differ, because the evidence layer reports the
+    /// second as an anchor's classification gap and must refuse the first.
+    ///
+    /// Mutation: let the walk's `NotFound` through, and `blob(v1)` answers "not on the chain" for a
+    /// version the chain demonstrably names.
+    #[tokio::test]
+    async fn a_chain_naming_a_missing_object_is_a_fault_not_an_absent_version() {
+        let (dir, store) = store().await;
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let document = entry("corrupt");
+        let first = stage_bytes(&store, &attempt, &document, None, b"# One\n").await;
+        store.publish(&attempt, &first).await.expect("v1");
+        let second = stage_bytes(&store, &attempt, &document, Some(1), b"# Two\n").await;
+        store.publish(&attempt, &second).await.expect("v2");
+
+        // Every version still resolves while the objects are there.
+        let v1 = DocumentVersion {
+            document: document.clone(),
+            version: 1,
+        };
+        assert_eq!(store.blob(&v1).await.expect("v1 bytes"), b"# One\n");
+
+        // Drop v1's commit object, leaving the head ref and its parent link naming it.
+        let hex = first.commit.0.clone();
+        let loose = dir.path().join("objects").join(&hex[..2]).join(&hex[2..]);
+        std::fs::remove_file(&loose).expect("remove the commit object");
+
+        assert!(
+            matches!(
+                store.blob(&v1).await,
+                Err(KnowledgeError::ProviderFailed(_))
+            ),
+            "the chain names v1's commit, so its absence is a fault"
+        );
+        // A version the chain does not carry stays the other answer — and v2's own walk still
+        // reaches v1's parent link, so this is the same walk answering both ways.
+        assert_eq!(
+            store
+                .blob(&DocumentVersion {
+                    document: document.clone(),
+                    version: 9,
+                })
+                .await
+                .map(|_| ()),
+            Err(KnowledgeError::NotFound("version 9".to_owned())),
+            "a version above the head is absent, never a fault"
         );
     }
 }

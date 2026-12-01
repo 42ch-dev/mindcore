@@ -2649,6 +2649,96 @@ async fn a_source_read_ensures_each_bound_target_before_it_recomputes() {
     );
 }
 
+/// An ensure that refuses is answered **after** the recompute, never instead of it: the target it
+/// advanced is committed, so the source's findings are the patch that advance owes, and only then
+/// is the refusal returned.
+///
+/// Mutation: return the ensure's refusal before `refresh_source`, and the source's stored rows
+/// still read `lineage_target_unpublished` after the target published.
+#[tokio::test]
+async fn an_ensure_refusal_still_recomputes_the_source_before_it_is_answered() {
+    let fixture = fixture().await;
+    let target = moved_out(&fixture).await;
+    let mut projection = Projection::default();
+    projection.record(&fixture, &document(), 2).await;
+    let records = expect_ok(retained(&fixture.store), "the retained records");
+    expect_ok(
+        rebuild(&fixture.pool, &fixture.store, &document(), &records).await,
+        "the source's first projection",
+    );
+
+    let body: &[u8] = b"---\ncanonical_path: docs/spec.target\nsummary: Target\n---\n\n\
+                        # Target\n\n## Beta {#beta kind=note}\n\nshared body\n";
+    let refused = read_findings(
+        &fixture.pool,
+        &fixture.store,
+        &document(),
+        {
+            let store = Arc::clone(&fixture.store);
+            move |ensured| {
+                let ensured = ensured.clone();
+                let store = Arc::clone(&store);
+                async move {
+                    // The seam's advance, then the seam's refusal: a target that is now at its
+                    // head, and a walk that could not finish.
+                    let attempt = store.begin_attempt().await.expect("an attempt");
+                    let candidate = store
+                        .stage(StageRequest {
+                            document: &ensured,
+                            path: &format!("docs/{}", ensured.entry_id),
+                            bytes: body,
+                            expected_base: None,
+                            attempt: &attempt,
+                        })
+                        .await
+                        .expect("the staged target");
+                    store
+                        .publish(&attempt, &candidate)
+                        .await
+                        .expect("the published target");
+                    spoke_operations::spoke_reject(
+                        spoke_operations::SpokeRejectCode::InternalError,
+                        "the walk refused after the advance",
+                        None,
+                    )
+                }
+            }
+        },
+        shape_of(&projection),
+    )
+    .await;
+
+    match refused {
+        SpokeResult::Reject(reject) => {
+            assert_eq!(reject.message, "the walk refused after the advance")
+        }
+        SpokeResult::Ok(_) => panic!("the ensure's refusal must be answered"),
+    }
+    assert_eq!(
+        fixture
+            .store
+            .head(&target)
+            .await
+            .expect("the target head")
+            .map(|head| head.version),
+        Some(1),
+        "the advance the refusal followed is committed"
+    );
+    let stored = details(&fixture.pool, &document()).await;
+    assert!(
+        stored
+            .iter()
+            .all(|(kind, _)| kind != "lineage_target_unpublished"),
+        "the recompute ran before the refusal: {stored:?}"
+    );
+    assert!(
+        stored.iter().any(|(kind, detail)| {
+            kind == "section_deleted" && detail["successors"][0]["entry_id"] == json!("spec.target")
+        }),
+        "the published successor is in the recomputed finding: {stored:?}"
+    );
+}
+
 /// A compiler-only rebuild advances no version, so it is not in the advanced list and the refresh
 /// **writes no index row**.
 ///

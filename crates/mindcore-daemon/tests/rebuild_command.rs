@@ -369,49 +369,56 @@ mod binary {
     }
 }
 
-/// The `rebuild` subcommand names every anchor its evidence pass could not classify on stderr
+/// The `rebuild` subcommand names **every** anchor its evidence pass could not classify on stderr
 /// and exits 3 — D25's report reaching the operator, so an unattended rebuild cannot pass with
 /// part of the derived set unanswered.
 ///
-/// Mutation: exit `SUCCESS` on unclassifiable anchors, or drop the naming, and the assertions
-/// below fail.
+/// Two anchors, unclassifiable for the two different reasons this pass has: one cites a section the
+/// cited version does not carry, the other cites a version the chain does not carry at all. Their
+/// owner ids, sections and versions differ, so a report that named only the first would fail below.
+///
+/// Mutation: exit `SUCCESS` on unclassifiable anchors, drop the naming, or report only one anchor,
+/// and the assertions below fail.
 #[tokio::test]
 async fn the_command_names_unclassifiable_anchors_and_exits_three() {
     let fixture = fixture().await;
-    // An owner anchored to a section the document's compiled v1 does not carry: the anchor no
-    // classification can admit.
     {
         let (pool, _store) = reopened(&fixture).await;
-        let payload = serde_json::json!({
-            "body": {"summary": "an anchored owner"},
-            "canonical_name": "ke_ghost name",
-            "entry_id": "ke_ghost",
-            "entry_type": "claim",
-            "extensions": {},
-            "modules": {},
-            "schema_version": 1,
-            "source_anchor": {
+        // (owner id, section, version): `ghost` is absent from v1's compiled document, and v9 is
+        // absent from the chain.
+        for (owner, section, version) in [("ke_ghost", "ghost", 1), ("ke_lost", "rule", 9)] {
+            let payload = serde_json::json!({
+                "body": {"summary": "an anchored owner"},
+                "canonical_name": format!("{owner} name"),
+                "entry_id": owner,
+                "entry_type": "claim",
+                "extensions": {},
+                "modules": {},
                 "schema_version": 1,
-                "source_id": "docs/spec.a.md",
-                "extensions": {"mindcore": {"document_anchor": {
-                    "collection": COLLECTION,
-                    "entry_id": "spec.a",
-                    "version": 1,
-                    "section": "ghost",
-                }}},
-            },
-            "status": "confirmed",
-        });
-        sqlx::query(
-            "INSERT INTO knowledge_entries (collection, entry_id, revision, payload, created_at, \
-             updated_at) VALUES (?, 'ke_ghost', 1, ?, '2026-12-01T00:00:00Z', \
-             '2026-12-01T00:00:00Z')",
-        )
-        .bind(COLLECTION)
-        .bind(payload.to_string())
-        .execute(&pool)
-        .await
-        .expect("the owner row");
+                "source_anchor": {
+                    "schema_version": 1,
+                    "source_id": "docs/spec.a.md",
+                    "extensions": {"mindcore": {"document_anchor": {
+                        "collection": COLLECTION,
+                        "entry_id": "spec.a",
+                        "version": version,
+                        "section": section,
+                    }}},
+                },
+                "status": "confirmed",
+            });
+            sqlx::query(
+                "INSERT INTO knowledge_entries (collection, entry_id, revision, payload, created_at, \
+                 updated_at) VALUES (?, ?, 1, ?, '2026-12-01T00:00:00Z', \
+                 '2026-12-01T00:00:00Z')",
+            )
+            .bind(COLLECTION)
+            .bind(owner)
+            .bind(payload.to_string())
+            .execute(&pool)
+            .await
+            .expect("the owner row");
+        }
         pool.close().await;
     }
 
@@ -434,6 +441,16 @@ async fn the_command_names_unclassifiable_anchors_and_exits_three() {
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("unclassifiable anchor"), "{stderr}");
-    assert!(stderr.contains("ghost"), "the section is named: {stderr}");
-    assert!(stderr.contains("ke_ghost"), "the owner is named: {stderr}");
+    for (owner, section, version) in [("ke_ghost", "ghost", 1), ("ke_lost", "rule", 9)] {
+        let named = stderr.lines().any(|line| {
+            line.contains("unclassifiable anchor")
+                && line.contains(owner)
+                && line.contains(section)
+                && line.ends_with(&format!("citing version {version}"))
+        });
+        assert!(
+            named,
+            "{owner} at section {section} citing v{version} is named: {stderr}"
+        );
+    }
 }
