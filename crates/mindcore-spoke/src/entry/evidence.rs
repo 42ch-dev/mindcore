@@ -182,12 +182,12 @@ pub async fn evidence_for(
     store: &GitDocumentStore,
     document: &DocumentRef,
     lineage: &[Retained],
-) -> SpokeResult<Vec<Evidence>> {
+) -> SpokeResult<Computed> {
     let Some(head) = ok!(head_of(store, document).await) else {
-        return SpokeResult::Ok(Vec::new());
+        return SpokeResult::Ok(Computed::default());
     };
     if head.deleted {
-        return SpokeResult::Ok(Vec::new());
+        return SpokeResult::Ok(Computed::default());
     }
     let anchors = ok!(anchors(pool, document).await);
     // The full recompute is the one path allowed to compile its own document: it is the projection.
@@ -201,14 +201,27 @@ pub async fn evidence_for(
     // desync of the record, not a cue to pick one.
     let settled: Vec<&Retained> = ok!(settled_records(store, lineage).await);
     let declared = ok!(declarations(&settled, document, &mut shapes, &at_head).await);
-    SpokeResult::Ok(findings_of(
+    let (rows, unclassifiable) = findings_of(
         document,
         head.version,
         &anchors,
         &shapes,
         &at_head,
         &declared,
-    ))
+    );
+    SpokeResult::Ok(Computed {
+        rows,
+        unclassifiable,
+    })
+}
+
+/// What one full recompute produced, and what it could not classify.
+#[derive(Debug, Default)]
+pub struct Computed {
+    /// The findings the anchors support, before any store write.
+    pub rows: Vec<Evidence>,
+    /// Anchors whose cited shape the document's history does not carry at the piece they need.
+    pub unclassifiable: Vec<Unclassifiable>,
 }
 
 /// One rebuild's answer: the recomputed findings with their decisions joined, and the decisions no
@@ -252,9 +265,17 @@ pub async fn rebuild(
     document: &DocumentRef,
     lineage: &[Retained],
 ) -> SpokeResult<Rebuild> {
-    let rows = ok!(evidence_for(pool, store, document, lineage).await);
-    ok!(replace_evidence(pool, &document.collection, &document.entry_id, &rows).await);
-    join_decisions(pool, document).await
+    let computed = ok!(evidence_for(pool, store, document, lineage).await);
+    ok!(replace_evidence(
+        pool,
+        &document.collection,
+        &document.entry_id,
+        &computed.rows,
+    )
+    .await);
+    let mut rebuild = ok!(join_decisions(pool, document).await);
+    rebuild.unclassifiable = computed.unclassifiable;
+    SpokeResult::Ok(rebuild)
 }
 
 /// Every retained lineage record, each with the ref name the enumeration found it at (§5.1).
@@ -464,42 +485,30 @@ where
     for (version, shape) in cited {
         shapes.cited(version, shape);
     }
-    let all = ok!(anchors(pool, source).await);
-    let mut anchors = Vec::with_capacity(all.len());
-    let mut unclassifiable = Vec::new();
-    for anchor in all {
-        // A version's existence is not the shape an anchor needs: a section anchor needs that
-        // section's fingerprint, and a whole-document anchor needs the version's digest. A version
-        // holding only some of the sections makes the anchor unclassifiable, not silently findingless
-        // (`None` from `classify` would drop it from both the rows and the report). Never compiled.
-        let classifiable = match anchor.section.as_deref() {
-            Some(section) => shapes.source_fingerprint(anchor.version, section).is_some(),
-            None => shapes.source_digest(anchor.version).is_some(),
-        };
-        if classifiable {
-            anchors.push(anchor);
-        } else {
-            unclassifiable.push(Unclassifiable {
-                owner_kind: anchor.owner().kind().to_string(),
-                owner_identity: anchor.owner().identity(),
-                section_id: anchor.section_id(),
-                version: anchor.version,
-            });
-        }
-    }
+    let anchors = ok!(anchors(pool, source).await);
     let at_head = shapes
         .source_shape(head.version)
         .expect("the projection supplied the head's shape above");
     let settled: Vec<&Retained> = ok!(settled_records(store, records).await);
     let declared = ok!(declarations(&settled, source, &mut shapes, &at_head).await);
-    let rows = findings_of(source, head.version, &anchors, &shapes, &at_head, &declared);
+    let (rows, unclassifiable) =
+        findings_of(source, head.version, &anchors, &shapes, &at_head, &declared);
     ok!(replace_evidence(pool, &source.collection, &source.entry_id, &rows).await);
     let mut rebuild = ok!(join_decisions(pool, source).await);
     rebuild.unclassifiable = unclassifiable;
     SpokeResult::Ok(rebuild)
 }
 
-/// The findings a source's anchors produce against the shape it is now classified at.
+/// The findings a source's anchors produce against the shape they are now classified at, and the
+/// anchors it could not classify.
+///
+/// **Admission is here, not at the caller.** A version's existence is not the shape an anchor needs:
+/// a section anchor needs that section's fingerprint at its cited version, a whole-document anchor
+/// needs that version's digest. An anchor whose piece is absent is returned in the second half —
+/// never silently findingless — so no caller (a refresh or a full rebuild) can skip the check.
+///
+/// This function reads no source bytes: both lookups go through `Shapes`, which serves the source
+/// from the projection and the `cited_*` columns and reports rather than compiles.
 fn findings_of(
     document: &DocumentRef,
     version: u64,
@@ -507,12 +516,11 @@ fn findings_of(
     shapes: &Shapes<'_>,
     at_head: &Compiled,
     declared: &BTreeMap<String, Declaration>,
-) -> Vec<Evidence> {
+) -> (Vec<Evidence>, Vec<Unclassifiable>) {
     let mut rows = Vec::new();
+    let mut unclassifiable = Vec::new();
     for anchor in anchors {
-        // The very piece this anchor needs: its section's fingerprint, or the version's digest. The
-        // caller admitted the anchor on this value, so an absent one here is a contract break rather
-        // than a missing input.
+        // The very piece this anchor needs: its section's fingerprint, or the version's digest.
         let cited = match anchor.section.as_deref() {
             Some(section) => Cited {
                 version: Some(anchor.version),
@@ -525,6 +533,19 @@ fn findings_of(
                 digest: shapes.source_digest(anchor.version),
             },
         };
+        let needed = match anchor.section.as_deref() {
+            Some(_) => cited.fingerprint.is_some(),
+            None => cited.digest.is_some(),
+        };
+        if !needed {
+            unclassifiable.push(Unclassifiable {
+                owner_kind: anchor.owner().kind().to_string(),
+                owner_identity: anchor.owner().identity(),
+                section_id: anchor.section_id(),
+                version: anchor.version,
+            });
+            continue;
+        }
         for finding in classify(anchor, at_head, &cited, declared.get(&anchor.section_id())) {
             let owner = anchor.owner();
             rows.push(Evidence {
@@ -542,7 +563,7 @@ fn findings_of(
             });
         }
     }
-    rows
+    (rows, unclassifiable)
 }
 
 /// One document's stored findings with their decisions joined, plus the decisions no finding

@@ -250,6 +250,7 @@ async fn evidence(fixture: &Fixture) -> Vec<Evidence> {
         evidence_for(&fixture.pool, &fixture.store, &document(), &[]).await,
         "the evidence computation",
     )
+    .rows
 }
 
 /// `(owner kind, owner entry, section id, finding kind)` for each row, so a case reads as the set it
@@ -754,6 +755,7 @@ async fn rows_with_retained(fixture: &Fixture, lineage: &[Retained]) -> Vec<Evid
         evidence_for(&fixture.pool, &fixture.store, &document(), lineage).await,
         "the evidence computation",
     )
+    .rows
 }
 
 fn successors(row: &Evidence) -> Vec<String> {
@@ -1220,7 +1222,7 @@ async fn a_binding_that_contradicts_its_kind_is_refused() {
             reject.code,
             spoke_operations::SpokeRejectCode::InternalError
         ),
-        SpokeResult::Ok(rows) => panic!("a shapeless move must refuse, got {rows:?}"),
+        SpokeResult::Ok(computed) => panic!("a shapeless move must refuse, got {computed:?}"),
     }
 }
 
@@ -1330,7 +1332,7 @@ async fn an_anchor_citing_a_missing_version_is_an_error() {
             spoke_operations::SpokeRejectCode::InternalError,
             "a missing version is a fault the caller reports"
         ),
-        SpokeResult::Ok(rows) => panic!("a missing version must refuse, got {rows:?}"),
+        SpokeResult::Ok(computed) => panic!("a missing version must refuse, got {computed:?}"),
     }
 }
 
@@ -2638,7 +2640,7 @@ async fn a_source_read_ensures_each_bound_target_before_it_recomputes() {
 /// **writes no index row**.
 ///
 /// A rewrite of identical rows cannot be told from no write by comparing contents, so the write is
-/// observed: a `BEFORE DELETE` trigger on `lineage_inbound` appends a marker, and the refresh's index
+/// observed: an `AFTER DELETE` trigger on `lineage_inbound` appends a marker, and the refresh's index
 /// pass is a `DELETE FROM lineage_inbound`. The trigger records whether the pass ran, whatever the
 /// rows ended up holding.
 ///
@@ -3361,5 +3363,70 @@ async fn a_target_advance_deletes_and_rewrites_the_sources_evidence() {
         fixture.store.blob_reads_for(&document()),
         0,
         "the rewrite cost no source compile"
+    );
+}
+
+/// A **full rebuild** applies the same admission as a refresh: an anchor citing a section its cited
+/// version never carried is reported unclassifiable, and no finding is written for it.
+///
+/// This is the path a refresh cannot exercise — `evidence_for` compiles every cited version, so only
+/// the *piece* can be missing here, never the version. Without the admission, `classify` returns
+/// nothing, the rebuild replaces evidence, and the anchor's finding is silently swallowed while a
+/// decision on it reads as orphaned.
+///
+/// Mutation: hand every anchor to `classify` and the report is empty while the row disappears.
+#[tokio::test]
+async fn a_full_rebuild_reports_an_anchor_whose_version_lacks_its_section() {
+    let fixture = fixture().await;
+    // v1 carries only `alpha`; `beta` is introduced at v2.
+    publish(
+        &fixture,
+        b"---\ncanonical_path: docs/spec.source\nsummary: Evidence fixture\n---\n\n\
+          # Evidence Fixture\n\n## Alpha {#alpha kind=note}\n\nalpha body\n",
+    )
+    .await;
+    publish(&fixture, &bytes("alpha body", "beta body")).await;
+    // The owner cites v1 and anchors to `beta`, which v1 never had.
+    insert_entry(
+        &fixture.pool,
+        "ke_beta",
+        &entry_payload("ke_beta", &anchor(1, Some("beta")), false),
+    )
+    .await;
+
+    let rebuilt = expect_ok(
+        rebuild(
+            &fixture.pool,
+            &fixture.store,
+            &document(),
+            &expect_ok(retained(&fixture.store), "the retained records"),
+        )
+        .await,
+        "the full rebuild",
+    );
+    assert!(
+        rebuilt.items.is_empty(),
+        "no finding is produced for an anchor whose shape is missing: {:?}",
+        rebuilt.items
+    );
+    assert_eq!(
+        rebuilt.unclassifiable.len(),
+        1,
+        "the anchor is reported: {:?}",
+        rebuilt.unclassifiable
+    );
+    assert_eq!(rebuilt.unclassifiable[0].section_id, "beta");
+    assert_eq!(rebuilt.unclassifiable[0].version, 1);
+    assert_eq!(
+        rebuilt.unclassifiable[0].owner_identity,
+        json!([COLLECTION, "ke_beta"])
+    );
+    let stored = expect_ok(
+        read_review_items(&fixture.pool, COLLECTION, DOC).await,
+        "the stored rows",
+    );
+    assert!(
+        stored.is_empty(),
+        "the replace wrote nothing for the anchor: {stored:?}"
     );
 }
