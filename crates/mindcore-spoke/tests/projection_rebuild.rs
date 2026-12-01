@@ -1,0 +1,594 @@
+//! The rebuild path and the four crash windows: each window is built as the durable state it
+//! leaves, never by injecting a fault (`projection-engine.md` §6, the `receipt.rs` convention).
+//!
+//! | Window | Durable state this file builds | Repair asserted here |
+//! |---|---|---|
+//! | head moved, projection not run | head v2, cursor v1 | the next access catches up |
+//! | crash inside the projection transaction | a step written and rolled back | the next access retries |
+//! | first head published, no cursor row | head, no cursor | the next enumeration adopts |
+//! | external ref surgery | cursor commit unrelated to head | `Desync`, then the explicit rebuild |
+//!
+//! The negatives are the point of the file: the desync window asserts the refusal wrote nothing,
+//! every rebuild asserts the authoritative tables are byte-identical, and the desync window's
+//! repair is the only repair that is not automatic.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use mindcore_knowledge::store::GitDocumentStore;
+use mindcore_spi::knowledge::{DocumentRef, DocumentStore, StageRequest};
+use mindcore_spoke::entry::catchup::{catch_up, catch_up_collection, CatchUpOutcome};
+use mindcore_spoke::entry::rebuild;
+use mindcore_spoke::entry::TenantRepos;
+use mindcore_sqlite::projection::{self, StoredProjection};
+use mindcore_sqlite::{TenantAuthorities, TenantDb};
+use spoke_operations::SpokeResult;
+use sqlx::{AssertSqlSafe, Connection, SqlitePool};
+use tempfile::TempDir;
+
+const TENANT: &str = "acme";
+const COLLECTION: &str = "mind_wren";
+const SECOND_COLLECTION: &str = "mind_other";
+const DIGEST: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+struct Tenant {
+    _temp: TempDir,
+    authorities: Arc<TenantAuthorities>,
+    db: Arc<TenantDb>,
+    store: Arc<GitDocumentStore>,
+}
+
+fn expect_ok<T>(result: SpokeResult<T>, context: &str) -> T {
+    match result {
+        SpokeResult::Ok(value) => value,
+        SpokeResult::Reject(reject) => panic!("{context}: {reject:?}"),
+    }
+}
+
+fn document(collection: &str, entry_id: &str) -> DocumentRef {
+    DocumentRef {
+        collection: collection.to_owned(),
+        entry_id: entry_id.to_owned(),
+    }
+}
+
+async fn tenant() -> Tenant {
+    let temp = TempDir::new().expect("temporary root");
+    let authorities = Arc::new(expect_ok(
+        TenantAuthorities::open(temp.path().join("root")).await,
+        "the authority root",
+    ));
+    let repos = TenantRepos::new(Arc::clone(&authorities));
+    let db = expect_ok(authorities.for_tenant(TENANT).await, "the tenant database");
+    let store = expect_ok(repos.for_tenant(TENANT).await, "the tenant store");
+    Tenant {
+        _temp: temp,
+        authorities,
+        db,
+        store,
+    }
+}
+
+/// One canonical document's bytes whose `marker`-th revision carries distinct section and index
+/// inputs, so a row from the wrong version is visible in a value and not only in a count.
+fn bytes(entry_id: &str, marker: &str) -> Vec<u8> {
+    format!(
+        "---\ncanonical_path: docs/{entry_id}.md\nsummary: the {marker} revision\n---\n\n\
+         # {entry_id}\n\n## rule {{#rule kind=policy}}\n\nkeep {marker} days.\n"
+    )
+    .into_bytes()
+}
+
+/// Publish versions `first..=last` of `document`, each one marker further along.
+async fn publish(store: &GitDocumentStore, document: &DocumentRef, first: u64, last: u64) {
+    let attempt = store.begin_attempt().await.expect("an attempt");
+    for version in first..=last {
+        let staged = store
+            .stage(StageRequest {
+                document,
+                path: &format!("docs/{}.md", document.entry_id),
+                bytes: &bytes(&document.entry_id, &version.to_string()),
+                expected_base: if version == 1 {
+                    None
+                } else {
+                    Some(version - 1)
+                },
+                attempt: &attempt,
+            })
+            .await
+            .expect("a staged candidate");
+        store.publish(&attempt, &staged).await.expect("a head");
+    }
+}
+
+async fn stored(pool: &SqlitePool, document: &DocumentRef) -> Option<StoredProjection> {
+    expect_ok(
+        projection::read_document(pool, &document.collection, &document.entry_id).await,
+        "the projection read",
+    )
+}
+
+async fn cursor(pool: &SqlitePool, document: &DocumentRef) -> Option<projection::Cursor> {
+    expect_ok(
+        projection::read_cursor(pool, &document.collection, &document.entry_id).await,
+        "the cursor read",
+    )
+}
+
+/// One table's rows, each rendered as the storage class of every column and the exact bytes it
+/// holds, so "byte-identical" compares the values SQLite has and not a re-typed reading.
+async fn rows_of(pool: &SqlitePool, table: &str) -> Option<Vec<String>> {
+    let present: Option<String> =
+        sqlx::query_scalar("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?1")
+            .bind(table)
+            .fetch_optional(pool)
+            .await
+            .expect("the table listing");
+    present?;
+    let columns: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info(?1) ORDER BY cid")
+            .bind(table)
+            .fetch_all(pool)
+            .await
+            .expect("the table's columns");
+    let encoded = columns
+        .iter()
+        .map(|column| {
+            format!(
+                "typeof(\"{column}\") || ':' || hex(CAST(\"{column}\" AS BLOB)) || '/' || \
+                 hex(CAST(\"{column}\" AS TEXT))"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" || '|' || ");
+    let mut rows: Vec<String> =
+        sqlx::query_scalar(AssertSqlSafe(format!("SELECT {encoded} FROM \"{table}\"")))
+            .fetch_all(pool)
+            .await
+            .expect("the table's rows");
+    rows.sort();
+    Some(rows)
+}
+
+/// Every authoritative table this database holds, byte for byte.
+///
+/// `finding_review_decisions` belongs to the derived-views plan's migration (`0006`): the name is
+/// asked for and answered only when that migration has run (compass D17), so this proof is the
+/// same on a tenant that has `0005` alone.
+async fn authoritative(pool: &SqlitePool) -> BTreeMap<String, Vec<String>> {
+    let mut snapshot = BTreeMap::new();
+    for table in [
+        "finding_review_decisions",
+        "write_intents",
+        "memory_receipts",
+        "knowledge_claims",
+    ] {
+        if let Some(rows) = rows_of(pool, table).await {
+            snapshot.insert(table.to_owned(), rows);
+        }
+    }
+    snapshot
+}
+
+/// Seed one authoritative row of each shape a rebuild must never reach, skipping
+/// `finding_review_decisions` when this tenant predates `0006`.
+async fn seed_authoritative(pool: &SqlitePool) {
+    for statement in [
+        "INSERT INTO knowledge_claims (collection, entry_id, state, created_at, updated_at) \
+         VALUES ('mind_wren', 'spec.a', 'published', 'now', 'now')",
+        "INSERT INTO memory_receipts (receipt_id, space_id, requester_principal_id, op, \
+         idempotency_key, payload_digest, status, created_at) \
+         VALUES ('receipt-1', 'space-1', 'peer.acme', 'knowledge.entry.put', 'key-1', 'd', \
+         'pending', 'now')",
+    ] {
+        sqlx::query(statement)
+            .execute(pool)
+            .await
+            .expect("an authoritative row");
+    }
+    sqlx::query(
+        "INSERT INTO write_intents (principal_id, request_id, session_id, request_digest, tool, \
+         compiler, targets, dependencies, state, lease_expires_at, created_at, updated_at) \
+         VALUES ('p1', 'r1', 's1', ?1, 'knowledge-port', 'canonical-knowledge/2', \
+         '[{\"collection\":\"mind_wren\",\"entry_id\":\"spec.a\"}]', '[]', 'staging', 'later', \
+         'now', 'now')",
+    )
+    .bind(DIGEST)
+    .execute(pool)
+    .await
+    .expect("a write intent");
+    if rows_of(pool, "finding_review_decisions").await.is_some() {
+        sqlx::query(
+            "INSERT INTO finding_review_decisions \
+             (collection, entry_id, section_id, owner, decided_by, decision, created_at) \
+             VALUES ('mind_wren', 'spec.a', '', '[\"mind_wren\",\"spec.a\"]', 'peer.acme', \
+             'accept', 'now')",
+        )
+        .execute(pool)
+        .await
+        .expect("a review decision");
+    }
+}
+
+/// Window 1: the head moved and the projection did not run. The durable state is a head at v2
+/// with a cursor at v1, and the next access catches it up — no manual step.
+#[tokio::test]
+async fn a_head_that_moved_is_caught_up_by_the_next_access() {
+    let tenant = tenant().await;
+    let pool = tenant.db.pool.clone();
+    let document = document(COLLECTION, "spec.a");
+    publish(&tenant.store, &document, 1, 1).await;
+    expect_ok(
+        catch_up(&pool, tenant.store.as_ref(), &document).await,
+        "project v1",
+    );
+    publish(&tenant.store, &document, 2, 2).await;
+    let head = tenant
+        .store
+        .head(&document)
+        .await
+        .expect("the head read")
+        .expect("a head");
+    assert_eq!(
+        cursor(&pool, &document).await.map(|cursor| cursor.version),
+        Some(1),
+        "the durable state: the head moved and the projection did not"
+    );
+
+    let outcome = expect_ok(
+        catch_up(&pool, tenant.store.as_ref(), &document).await,
+        "the next access",
+    );
+    assert_eq!(
+        outcome,
+        CatchUpOutcome::Applied {
+            advanced: vec![(document.clone(), 2)],
+        },
+        "the next access catches up exactly the lag"
+    );
+    let caught_up = stored(&pool, &document).await.expect("projected");
+    assert_eq!(caught_up.document.version, head.version);
+    assert_eq!(
+        cursor(&pool, &document).await.map(|cursor| cursor.version),
+        Some(head.version),
+        "the cursor names the head the access caught up to"
+    );
+
+    // And the explicit path reproduces the same rows from the same chain. A rebuild that drops
+    // the set and does not replay answers `None` here.
+    let rebuilt = expect_ok(
+        rebuild::rebuild(&pool, tenant.store.as_ref()).await,
+        "the rebuild",
+    );
+    assert_eq!(rebuilt.dropped.len(), projection::DERIVED_SET.len());
+    assert_eq!(
+        stored(&pool, &document).await,
+        Some(caught_up),
+        "a rebuild replays every head, so it answers the rows the walk wrote"
+    );
+}
+
+/// Window 2: a crash inside the projection transaction. The durable state is a rollback — the
+/// step's row and cursor writes undone — built by performing those writes and rolling back, so
+/// it is the state a crash leaves and not a fault the production path must learn to answer.
+///
+/// A repair that wrote during this window would move the cursor past a head whose rows it does
+/// not hold; the assertion that the cursor is unchanged is what refuses it.
+#[tokio::test]
+async fn a_rolled_back_projection_transaction_leaves_the_cursor_and_is_retried() {
+    let tenant = tenant().await;
+    let pool = tenant.db.pool.clone();
+    let document = document(COLLECTION, "spec.a");
+    publish(&tenant.store, &document, 1, 1).await;
+    expect_ok(
+        catch_up(&pool, tenant.store.as_ref(), &document).await,
+        "project v1",
+    );
+    let before = stored(&pool, &document).await.expect("projected");
+
+    publish(&tenant.store, &document, 2, 2).await;
+    let mut conn = pool.acquire().await.expect("a connection");
+    let mut tx = conn.begin_with("BEGIN IMMEDIATE").await.expect("a step");
+    sqlx::query(
+        "UPDATE projection_cursors SET projected_version = 2, \
+         projected_commit = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' \
+         WHERE collection = ?1 AND entry_id = ?2",
+    )
+    .bind(COLLECTION)
+    .bind("spec.a")
+    .execute(&mut *tx)
+    .await
+    .expect("the step's cursor write");
+    sqlx::query("DELETE FROM sections WHERE collection = ?1 AND entry_id = ?2")
+        .bind(COLLECTION)
+        .bind("spec.a")
+        .execute(&mut *tx)
+        .await
+        .expect("the step's row write");
+    tx.rollback()
+        .await
+        .expect("the crash: the step never committed");
+    drop(conn);
+
+    assert_eq!(
+        stored(&pool, &document).await,
+        Some(before),
+        "the rollback left every derived row as the crashed step found it"
+    );
+    assert_eq!(
+        cursor(&pool, &document).await.map(|cursor| cursor.version),
+        Some(1),
+        "the cursor never moved"
+    );
+
+    let outcome = expect_ok(
+        catch_up(&pool, tenant.store.as_ref(), &document).await,
+        "the retry",
+    );
+    assert_eq!(
+        outcome,
+        CatchUpOutcome::Applied {
+            advanced: vec![(document.clone(), 2)],
+        },
+        "the next access retries the step the crash rolled back"
+    );
+    assert_eq!(
+        cursor(&pool, &document).await.map(|cursor| cursor.version),
+        Some(2)
+    );
+}
+
+/// Window 3: a first head published with no cursor row. The durable state is a head and nothing
+/// else, and the next enumeration adopts it — from the document's root, which the step list
+/// proves: a head-only replay would advance one version, the two-version chain two.
+#[tokio::test]
+async fn a_first_head_with_no_cursor_is_adopted_by_the_next_enumeration() {
+    let tenant = tenant().await;
+    let pool = tenant.db.pool.clone();
+    let document = document(COLLECTION, "spec.a");
+    publish(&tenant.store, &document, 1, 2).await;
+    assert!(
+        cursor(&pool, &document).await.is_none(),
+        "the fixture published a head with no projection row"
+    );
+
+    let outcome = expect_ok(
+        catch_up_collection(&pool, tenant.store.as_ref(), COLLECTION).await,
+        "the enumeration",
+    );
+    assert_eq!(outcome.enumerated, 1, "one head, one ref read");
+    assert_eq!(
+        outcome.documents,
+        vec![(
+            document.clone(),
+            CatchUpOutcome::Applied {
+                advanced: vec![(document.clone(), 1), (document.clone(), 2)],
+            },
+        )],
+        "a cursorless head is replayed from its root"
+    );
+    assert!(
+        cursor(&pool, &document)
+            .await
+            .is_some_and(|cursor| cursor.version == 2 && cursor.index_ready),
+        "the adoption left a ready cursor at the head"
+    );
+}
+
+/// Window 4: external ref surgery. The cursor names a commit the head's chain does not carry, so
+/// the next access refuses the document and writes nothing; repair is the explicit rebuild.
+///
+/// Two mutations this refuses. A repair that writes during the window changes the derived rows or
+/// the authoritative snapshot. A rebuild that drops an authoritative table instead of only the
+/// named derived set changes that same snapshot, so §5.3's exclusion is observed here rather than
+/// inferred from the constant.
+#[tokio::test]
+async fn a_desync_refuses_and_an_explicit_rebuild_repairs_it() {
+    let tenant = tenant().await;
+    let pool = tenant.db.pool.clone();
+    let document = document(COLLECTION, "spec.a");
+    publish(&tenant.store, &document, 1, 1).await;
+    expect_ok(
+        catch_up(&pool, tenant.store.as_ref(), &document).await,
+        "project v1",
+    );
+    seed_authoritative(&pool).await;
+
+    // Ref surgery: the cursor keeps the head's version and names a commit no chain carries.
+    let foreign = "f".repeat(40);
+    sqlx::query(
+        "UPDATE projection_cursors SET projected_commit = ?1 WHERE collection = ?2 AND entry_id = ?3",
+    )
+    .bind(&foreign)
+    .bind(COLLECTION)
+    .bind("spec.a")
+    .execute(&pool)
+    .await
+    .expect("the cursor rewritten");
+    let derived_before = stored(&pool, &document).await.expect("projected");
+    let authoritative_before = authoritative(&pool).await;
+    assert!(
+        authoritative_before.contains_key("write_intents"),
+        "the authoritative snapshot is populated, so its equality below is evidence"
+    );
+
+    let outcome = expect_ok(
+        catch_up(&pool, tenant.store.as_ref(), &document).await,
+        "the refusal",
+    );
+    let head_commit = derived_before.document.commit.clone();
+    assert_eq!(
+        outcome,
+        CatchUpOutcome::Desync {
+            cursor_commit: foreign.clone(),
+            head_commit: Some(head_commit.clone()),
+        },
+        "the refusal names the document's two commits"
+    );
+    assert_eq!(
+        stored(&pool, &document).await,
+        Some(derived_before),
+        "a desync refusal writes no derived row"
+    );
+    assert_eq!(
+        cursor(&pool, &document).await.map(|cursor| cursor.commit),
+        Some(foreign.clone()),
+        "a desync refusal never rewrites the cursor"
+    );
+    assert_eq!(
+        authoritative(&pool).await,
+        authoritative_before,
+        "a desync refusal writes no authoritative row"
+    );
+
+    let rebuilt = expect_ok(
+        rebuild::rebuild(&pool, tenant.store.as_ref()).await,
+        "the rebuild",
+    );
+    assert_eq!(
+        rebuilt.dropped,
+        projection::DERIVED_SET.to_vec(),
+        "every present derived name is dropped, and only those"
+    );
+    assert_eq!(
+        cursor(&pool, &document).await.map(|cursor| cursor.commit),
+        Some(head_commit),
+        "the rebuild's replay adopted the head, so the surgery left no cursor behind"
+    );
+    assert_eq!(
+        authoritative(&pool).await,
+        authoritative_before,
+        "the rebuild left every authoritative table byte-identical"
+    );
+}
+
+/// A rebuild reproduces identical section and index inputs per document at the same compiler
+/// version, across a sampled set spanning two collections and a multi-version chain.
+///
+/// A replay that started at the head, or that left the index rows at an older version, answers a
+/// different set here: the fixture's revisions differ in their section text and token positions.
+#[tokio::test]
+async fn a_rebuild_reproduces_the_section_and_index_inputs_of_a_sampled_set() {
+    let tenant = tenant().await;
+    let pool = tenant.db.pool.clone();
+    let sampled = [
+        document(COLLECTION, "spec.a"),
+        document(COLLECTION, "spec.b"),
+        document(SECOND_COLLECTION, "spec.c"),
+    ];
+    for document in &sampled {
+        publish(&tenant.store, document, 1, 1).await;
+    }
+    publish(&tenant.store, &sampled[1], 2, 3).await;
+
+    let outcome = expect_ok(
+        catch_up_collection(&pool, tenant.store.as_ref(), COLLECTION).await,
+        "project the first collection",
+    );
+    assert_eq!(outcome.enumerated, 2);
+    let outcome = expect_ok(
+        catch_up_collection(&pool, tenant.store.as_ref(), SECOND_COLLECTION).await,
+        "project the second collection",
+    );
+    assert_eq!(outcome.enumerated, 1);
+    let mut before = Vec::new();
+    for document in &sampled {
+        before.push(stored(&pool, document).await.expect("projected"));
+    }
+    assert!(
+        before[1].document.version == 3 && before[2].document.version == 1,
+        "the sample covers a three-version chain and a single-version document"
+    );
+
+    let rebuilt = expect_ok(
+        rebuild::rebuild(&pool, tenant.store.as_ref()).await,
+        "the rebuild",
+    );
+    assert_eq!(
+        rebuilt
+            .collections
+            .iter()
+            .map(|collection| (collection.enumerated, collection.documents.len()))
+            .collect::<Vec<_>>(),
+        vec![(1, 1), (2, 2)],
+        "the replay enumerates both collections, in collection order"
+    );
+
+    for (document, expected) in sampled.iter().zip(before) {
+        assert_eq!(
+            stored(&pool, document).await,
+            Some(expected),
+            "the rebuild reproduced {}/{}'s section and index inputs",
+            document.collection,
+            document.entry_id
+        );
+    }
+}
+
+/// Dropping the derived set leaves the authoritative tables byte-identical, on a database that
+/// names the derived-views plan's table only when `0006` has run.
+#[tokio::test]
+async fn a_rebuild_leaves_every_authoritative_table_byte_identical() {
+    let tenant = tenant().await;
+    let pool = tenant.db.pool.clone();
+    let document = document(COLLECTION, "spec.a");
+    publish(&tenant.store, &document, 1, 2).await;
+    expect_ok(
+        catch_up(&pool, tenant.store.as_ref(), &document).await,
+        "project",
+    );
+    seed_authoritative(&pool).await;
+    let before = authoritative(&pool).await;
+    assert!(
+        before.len() >= 3,
+        "the fixture seeded every authoritative shape this schema holds: {before:?}"
+    );
+
+    let dropped = expect_ok(projection::drop_derived(&pool).await, "the drop");
+    assert_eq!(
+        dropped,
+        projection::DERIVED_SET.to_vec(),
+        "the drop named exactly the derived tables this database holds"
+    );
+    assert_eq!(
+        authoritative(&pool).await,
+        before,
+        "the drop left every authoritative row byte-identical"
+    );
+    assert!(
+        stored(&pool, &document).await.is_none(),
+        "the derived rows are gone, so the equality above is the drop's own result"
+    );
+}
+
+/// The rebuild's own operator path exists, and its outcome names every collection it replayed:
+/// this is the shape the daemon's subcommand reads.
+#[tokio::test]
+async fn the_rebuild_outcome_names_every_collection_it_replayed() {
+    let tenant = tenant().await;
+    let pool = tenant.db.pool.clone();
+    for document in [
+        document(COLLECTION, "spec.a"),
+        document(SECOND_COLLECTION, "spec.b"),
+    ] {
+        publish(&tenant.store, &document, 1, 1).await;
+    }
+    let outcome = expect_ok(
+        rebuild::rebuild(&pool, tenant.store.as_ref()).await,
+        "the rebuild",
+    );
+    assert_eq!(outcome.dropped, projection::DERIVED_SET.to_vec());
+    assert_eq!(
+        outcome
+            .collections
+            .iter()
+            .map(|collection| (collection.enumerated, collection.documents.len()))
+            .collect::<Vec<_>>(),
+        vec![(1, 1), (1, 1)],
+        "both collections, one head each"
+    );
+    assert!(
+        tenant.authorities.tenant_names().is_ok(),
+        "the tenant set stays readable across the rebuild"
+    );
+}

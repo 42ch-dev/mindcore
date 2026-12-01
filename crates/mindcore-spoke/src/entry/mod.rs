@@ -8,6 +8,7 @@ pub mod deps;
 pub mod export;
 pub mod gate;
 pub mod intent;
+pub mod rebuild;
 pub mod receipt;
 pub mod routing;
 pub mod split;

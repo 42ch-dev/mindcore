@@ -637,6 +637,12 @@ impl GitDocumentStore {
         history::heads(self.repo(), collection)
     }
 
+    /// Every collection holding at least one head ref, in collection order: one ref listing and no
+    /// commit read, so a rebuild can name the collections whose heads it replays.
+    pub fn collections(&self) -> Result<Vec<String>, KnowledgeError> {
+        history::collections(self.repo())
+    }
+
     /// The retained settlement record for `operation_id`, or `None` while undecided.
     pub fn settled_outcome(
         &self,

@@ -12,22 +12,33 @@ use mindcore_daemon::config;
 use mindcore_daemon::lock::{self, StoreLock};
 use mindcore_daemon::serve;
 use mindcore_daemon::DaemonError;
+use spoke_operations::SpokeResult;
 
 const USAGE: &str = "\
 usage: mindcore-daemon --config <path>
        mindcore-daemon export --config <path> --tenant <id> --collection <collection> \
 --entry <id> --version <n> --out <dir>
+       mindcore-daemon rebuild --config <path> --tenant <id>
 
   --config <path>  the TOML config to read; it is read once, at start
   export           write one version's document.md and manifest.json into --out and exit
+  rebuild          drop the tenant's derived projection and replay every head, then exit
   --help           print this message
 ";
 
-/// What the arguments name: serve a store, or export one version and exit.
+/// What the arguments name: serve a store, export one version, or rebuild a tenant's projection.
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     Serve { config: PathBuf },
     Export(ExportArgs),
+    Rebuild(RebuildArgs),
+}
+
+/// One `rebuild` invocation's operands: the tenant whose derived projection is rebuilt.
+#[derive(Debug, PartialEq, Eq)]
+struct RebuildArgs {
+    config: PathBuf,
+    tenant: String,
 }
 
 /// One `export` invocation's operands (tenant-authority.md §5.1).
@@ -68,10 +79,17 @@ async fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
+        Ok(Some(Command::Rebuild(args))) => match rebuild(&args).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(message) => {
+                eprintln!("mindcore-daemon: {message}");
+                ExitCode::from(1)
+            }
+        },
     }
 }
 
-/// Parse the arguments: a leading `export` names the export subcommand, anything else the
+/// Parse the arguments: a leading `export` or `rebuild` names that subcommand, anything else the
 /// serving form.
 fn command(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Option<Command>, String> {
     let mut args = args.peekable();
@@ -81,6 +99,13 @@ fn command(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Option<Comm
     {
         args.next();
         return Ok(export_args(args)?.map(Command::Export));
+    }
+    if args
+        .peek()
+        .is_some_and(|first| first.to_str() == Some("rebuild"))
+    {
+        args.next();
+        return Ok(rebuild_args(args)?.map(Command::Rebuild));
     }
     Ok(config_path(args)?.map(|config| Command::Serve { config }))
 }
@@ -150,6 +175,92 @@ fn export_args(
     }))
 }
 
+/// The rebuild subcommand's work: drop the tenant's derived projection and replay every head.
+///
+/// It takes the store lock the serving daemon takes, because it writes the same tenant database a
+/// serving daemon projects into: a rebuild beside a live daemon would have two writers racing the
+/// same fences. Nothing of the config is read but `store_path`.
+async fn rebuild(args: &RebuildArgs) -> Result<(), String> {
+    let config = config::load(&args.config).map_err(|error| error.to_string())?;
+    let store_path =
+        lock::canonical_store_path(&config.store_path).map_err(|error| error.to_string())?;
+    let _lock = StoreLock::acquire(&store_path).map_err(|error| error.to_string())?;
+    let authorities = match mindcore_sqlite::TenantAuthorities::open(store_path).await {
+        SpokeResult::Ok(authorities) => std::sync::Arc::new(authorities),
+        SpokeResult::Reject(reject) => return Err(format!("{}: {}", reject.code, reject.message)),
+    };
+    let repos = mindcore_spoke::entry::TenantRepos::new(std::sync::Arc::clone(&authorities));
+    let pool = match authorities.for_tenant(&args.tenant).await {
+        SpokeResult::Ok(db) => db.pool.clone(),
+        SpokeResult::Reject(reject) => return Err(format!("{}: {}", reject.code, reject.message)),
+    };
+    let store = match repos.for_tenant(&args.tenant).await {
+        SpokeResult::Ok(store) => store,
+        SpokeResult::Reject(reject) => return Err(format!("{}: {}", reject.code, reject.message)),
+    };
+    let outcome = match mindcore_spoke::entry::rebuild::rebuild(&pool, store.as_ref()).await {
+        SpokeResult::Ok(outcome) => outcome,
+        SpokeResult::Reject(reject) => return Err(format!("{}: {}", reject.code, reject.message)),
+    };
+    let replayed: usize = outcome
+        .collections
+        .iter()
+        .map(|collection| collection.documents.len())
+        .sum();
+    let refused = outcome
+        .collections
+        .iter()
+        .flat_map(|collection| &collection.documents)
+        .filter(|(_, answer)| {
+            matches!(
+                answer,
+                mindcore_spoke::entry::catchup::CatchUpOutcome::Desync { .. }
+            )
+        })
+        .count();
+    println!(
+        "mindcore-daemon: rebuilt {} ({} derived tables dropped, {} documents replayed, {} \
+         refused)",
+        args.tenant,
+        outcome.dropped.len(),
+        replayed,
+        refused,
+    );
+    if refused > 0 {
+        return Err(format!(
+            "{refused} document(s) are still refused after the rebuild"
+        ));
+    }
+    Ok(())
+}
+
+/// The `rebuild` operands, each required exactly once.
+fn rebuild_args(
+    args: impl Iterator<Item = std::ffi::OsString>,
+) -> Result<Option<RebuildArgs>, String> {
+    let mut config = None;
+    let mut tenant = None;
+    let mut args = args;
+    while let Some(argument) = args.next() {
+        match argument.to_str() {
+            Some("--config") => set(&mut config, "--config", value("--config", &mut args)?)?,
+            Some("--tenant") => set(&mut tenant, "--tenant", value("--tenant", &mut args)?)?,
+            Some("--help" | "-h") => return Ok(None),
+            Some(other) => return Err(format!("unknown argument {other:?}")),
+            None => return Err(format!("unknown argument {:?}", argument.to_string_lossy())),
+        }
+    }
+    let text = |slot: Option<std::ffi::OsString>, flag: &str| -> Result<String, String> {
+        slot.ok_or_else(|| format!("{flag} is required"))?
+            .into_string()
+            .map_err(|_| format!("{flag} needs a UTF-8 value"))
+    };
+    Ok(Some(RebuildArgs {
+        config: PathBuf::from(config.ok_or_else(|| "--config is required".to_string())?),
+        tenant: text(tenant, "--tenant")?,
+    }))
+}
+
 /// Store `value` in `slot`, refusing a flag given twice.
 fn set(
     slot: &mut Option<std::ffi::OsString>,
@@ -209,7 +320,7 @@ fn config_path(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Option<
 
 #[cfg(test)]
 mod tests {
-    use super::{command, config_path, Command, ExportArgs};
+    use super::{command, config_path, Command, ExportArgs, RebuildArgs};
 
     /// `config_path` over `arguments`, as `main` calls it.
     fn parse(arguments: &[&str]) -> Result<Option<std::path::PathBuf>, String> {
@@ -392,6 +503,42 @@ mod tests {
         assert!(
             parse_command(&["--socket", "a.sock"]).is_err(),
             "the serving parser still refuses its own unknown arguments"
+        );
+    }
+
+    /// The `rebuild` operands reach the run intact, and `rebuild` never falls through to the
+    /// serving parser.
+    #[test]
+    fn the_rebuild_operands_answer_their_values() {
+        assert_eq!(
+            parse_command(&[
+                "rebuild",
+                "--config",
+                "/tmp/daemon.toml",
+                "--tenant",
+                "acme"
+            ])
+            .expect("the rebuild form"),
+            Some(Command::Rebuild(RebuildArgs {
+                config: "/tmp/daemon.toml".into(),
+                tenant: "acme".to_string(),
+            })),
+        );
+        assert_eq!(
+            parse_command(&["rebuild", "--help"]).expect("--help"),
+            None,
+            "--help exits 0 under rebuild too"
+        );
+        // `--config` alone is not the serving form either: a leading `rebuild` is its own
+        // subcommand, and its missing `--tenant` is a refusal rather than a daemon start.
+        assert!(
+            parse_command(&["rebuild", "--config", "a.toml"]).is_err(),
+            "a missing --tenant is refused"
+        );
+        assert!(
+            parse_command(&["rebuild", "--config", "a.toml", "--tenant", "acme", "--out", "o"])
+                .is_err(),
+            "an unknown flag is refused"
         );
     }
 }

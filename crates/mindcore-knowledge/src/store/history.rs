@@ -454,6 +454,32 @@ pub fn heads(repo: &Repo, collection: &str) -> Result<Vec<DocumentHead>, Knowled
     Ok(heads)
 }
 
+/// Every collection holding at least one head ref, in collection order.
+///
+/// The rebuild's replay side (§5.3) needs the collections before it can enumerate their heads:
+/// one listing of `refs/mindcore/docs/` answers every collection, and no head costs a commit read
+/// here — the per-head enumeration is [`heads`], run once per collection.
+pub fn collections(repo: &Repo) -> Result<Vec<String>, KnowledgeError> {
+    let prefix = format!("{}/docs/", refs::ROOT);
+    let mut names = Vec::new();
+    for (name, _) in repo.list_refs(&prefix)? {
+        let Some(relative) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        // The ref name is `<enc collection>/<enc entry id>/head`; only a head names a collection.
+        let Some((encoded, _)) = relative.split_once('/') else {
+            continue;
+        };
+        if encoded.is_empty() || !relative.ends_with("/head") {
+            continue;
+        }
+        names.push(String::from_utf8_lossy(&refs::dec(encoded)).into_owned());
+    }
+    names.sort();
+    names.dedup();
+    Ok(names)
+}
+
 /// A fence closes on its own marker, at least as long as the opening run, with
 /// nothing after it but whitespace. An unclosed fence therefore runs to EOF.
 fn is_closing_fence(trimmed: &str, marker: char, open_len: usize) -> bool {
@@ -665,5 +691,39 @@ mod tests {
 
         // A different collection is not enumerated.
         assert!(store.heads("mind:other").expect("heads").is_empty());
+    }
+
+    /// `collections` names each collection holding a head once, decodes its name, and ignores
+    /// refs that are not heads — the rebuild's replay needs the collections before it can
+    /// enumerate their heads (§5.3).
+    #[tokio::test]
+    async fn collections_answers_each_populated_collection_once() {
+        let (_dir, store) = store().await;
+        assert!(
+            store.collections().expect("collections").is_empty(),
+            "an empty store names no collection"
+        );
+
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let first = entry("a");
+        let second = entry("b");
+        let other = DocumentRef {
+            collection: "mind:Other".to_owned(),
+            entry_id: "c".to_owned(),
+        };
+        for (document, bytes) in [
+            (&first, b"# A\n".as_slice()),
+            (&second, b"# B\n".as_slice()),
+            (&other, b"# C\n".as_slice()),
+        ] {
+            let staged = stage_bytes(&store, &attempt, document, None, bytes).await;
+            store.publish(&attempt, &staged).await.expect("a head");
+        }
+        // A ref that is not a head belongs to no collection's inventory.
+        assert_eq!(
+            store.collections().expect("collections"),
+            vec!["mind:Other".to_owned(), "mind:contract".to_owned()],
+            "each collection once, decoded, in collection order"
+        );
     }
 }
