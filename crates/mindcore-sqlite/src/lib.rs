@@ -7,6 +7,7 @@ mod store;
 pub mod cognition;
 pub mod entry;
 pub mod minds;
+pub mod projection;
 pub mod tenants;
 pub mod vectors;
 
