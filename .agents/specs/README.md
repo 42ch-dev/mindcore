@@ -20,3 +20,9 @@ Current-state specifications of the Mindcore repository. Each page describes the
 | [`data/transfer-bundle-chunking.md`](data/transfer-bundle-chunking.md) | What an export bundle carries, how it is chunked and reassembled, and what import staging and activation accept |
 | [`testing/test-invariants.md`](testing/test-invariants.md) | Non-obvious fixture premises, observed-state discipline and timing windows the crate test suites depend on |
 | [`testing/eval-contract.md`](testing/eval-contract.md) | Evaluation corpus buckets, manifest and derivation rules, question schema, validator, metric formulas and the status-quo baseline |
+- [knowledge-projection-engine.md](architecture/knowledge-projection-engine.md) — the derived
+  projection set, the per-document cursor, idempotent apply, catch-up, the compiler stamp,
+  head-inventory adoption, read discipline and the rebuild path.
+- [knowledge-derived-views.md](architecture/knowledge-derived-views.md) — container derivation without
+  an independent identity, the cache identity and privilege separation, evidence and review
+  decisions, and the inbound lineage index.
