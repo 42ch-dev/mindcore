@@ -1,0 +1,527 @@
+//! Migration 0006 and the statement layer over it: the join key's totality, the two kinds of state,
+//! and the inbound and cache-identity rows.
+//!
+//! The key proofs go through the statements, because a key the layer cannot store is not a key this
+//! plan ships. The schema proofs insert raw rows where a `CHECK` is what refuses, so each case
+//! asserts the kind of refusal rather than a coincidence.
+
+use serde_json::json;
+use sqlx::{AssertSqlSafe, SqlitePool};
+use tempfile::TempDir;
+
+use mindcore_sqlite::derived_views::{
+    read_cache_identity, read_decisions, read_inbound, read_review_items, replace_evidence,
+    replace_inbound, write_cache_identity, write_decision, Binding, CacheIdentity, Decision,
+    DecisionStatus, Evidence, FindingKey, Owner,
+};
+use mindcore_sqlite::MindStore;
+use spoke_operations::SpokeResult;
+
+const COMPILER: &str = "canonical-knowledge/2";
+
+/// One authority database with the embedded set applied, and its directory kept alive.
+async fn store() -> (TempDir, SqlitePool) {
+    let temp = tempfile::TempDir::new().expect("a private temporary root");
+    let path = temp.path().join("authority.sqlite3");
+    let store = MindStore::open(&path).await.expect("open the authority");
+    (temp, store.pool())
+}
+
+/// One evidence row for `owner` with the key's remaining members fixed unless a case overrides them.
+fn evidence(owner: &Owner<'_>, section_id: &str, kind: &str, version: i64) -> Evidence {
+    Evidence {
+        key: FindingKey::new(owner, "c1", "spec.source", section_id, kind, version),
+        evidence: json!({"successors": [], "auto_repairable": false}),
+        compiler_version: COMPILER.to_string(),
+    }
+}
+
+fn decision(key: FindingKey, status: DecisionStatus) -> Decision {
+    Decision {
+        key,
+        status,
+        reviewer: "caller_wren".to_string(),
+        decided_at: "2026-12-01T10:00:00.000Z".to_string(),
+        note: Some("reviewed".to_string()),
+    }
+}
+
+/// The document owner and the section owner of one document meet the join key at its two section
+/// shapes: the empty string for the whole document, the compiled id for a section.
+#[tokio::test]
+async fn the_key_is_total_for_a_document_level_and_a_section_level_finding() {
+    let (_temp, pool) = store().await;
+    let document = Owner::Document {
+        collection: "c1",
+        entry_id: "spec.source",
+    };
+    let document_level = evidence(&document, "", "section_deleted", 3);
+    let fact = Owner::Fact {
+        collection: "c1",
+        entry_id: "spec.fact",
+    };
+    let section_level = evidence(&fact, "why", "section_modified", 3);
+    assert_eq!(document_level.key.section_id, "", "no NULL sentinel");
+    assert_eq!(section_level.key.section_id, "why");
+    replace_evidence(&pool, "c1", "spec.source", &[document_level, section_level])
+        .await
+        .expect_result("both keys are total and distinct");
+
+    let items = read_review_items(&pool, "c1", "spec.source")
+        .await
+        .expect_result("read the items");
+    assert_eq!(items.len(), 2, "one row per finding, not one per document");
+    let sections: Vec<&str> = items
+        .iter()
+        .map(|item| item.evidence.key.section_id.as_str())
+        .collect();
+    assert_eq!(sections, vec!["", "why"], "ordered by section id");
+}
+
+/// A NULL section id would be a second document-level key every time it is written, so the schema
+/// refuses it: the empty string is the sentinel, not a nullable member.
+#[tokio::test]
+async fn a_null_section_id_is_refused_by_the_schema() {
+    let (_temp, pool) = store().await;
+    let written = sqlx::query(
+        "INSERT INTO finding_evidence (\
+             collection, owner_kind, owner_identity, document_collection, document_entry_id, \
+             section_id, finding_kind, document_version, evidence, compiler_version\
+         ) VALUES ('c1', 'document', '[\"c1\",\"spec.source\"]', 'c1', 'spec.source', NULL, \
+                   'section_deleted', 3, '{}', 'canonical-knowledge/2')",
+    )
+    .execute(&pool)
+    .await;
+    let error = written.expect_err("a NULL section id is refused");
+    assert!(
+        error.to_string().contains("NOT NULL"),
+        "the refusal is the column's NOT NULL, got {error}"
+    );
+}
+
+/// A new document version is a new key, so a dismissed v3 item is not the v4 item and no decision is
+/// carried forward by name.
+#[tokio::test]
+async fn a_distinct_version_yields_a_distinct_review_item() {
+    let (_temp, pool) = store().await;
+    let anchored = Owner::Fact {
+        collection: "c1",
+        entry_id: "spec.fact",
+    };
+    let at_three = evidence(&anchored, "why", "section_modified", 3);
+    replace_evidence(&pool, "c1", "spec.source", std::slice::from_ref(&at_three))
+        .await
+        .expect_result("the v3 evidence");
+    write_decision(
+        &pool,
+        &decision(at_three.key.clone(), DecisionStatus::Dismissed),
+    )
+    .await
+    .expect_result("the v3 decision");
+
+    let at_four = evidence(&anchored, "why", "section_modified", 4);
+    assert_ne!(at_three.key, at_four.key, "the version is a key member");
+    replace_evidence(&pool, "c1", "spec.source", &[at_three, at_four])
+        .await
+        .expect_result("both versions are rows of their own");
+
+    let items = read_review_items(&pool, "c1", "spec.source")
+        .await
+        .expect_result("read the items");
+    assert_eq!(items.len(), 2, "a distinct version is a distinct row");
+    let decisions: Vec<Option<DecisionStatus>> = items
+        .iter()
+        .map(|item| item.decision.as_ref().map(|decision| decision.status))
+        .collect();
+    assert_eq!(
+        decisions,
+        vec![Some(DecisionStatus::Dismissed), None],
+        "the decision stays on v3 and v4 opens as a new review item"
+    );
+}
+
+/// Every owner kind of the spec's §3.3 table has one fixed identity shape, and each shape joins.
+#[tokio::test]
+async fn the_key_joins_for_every_owner_kind() {
+    let (_temp, pool) = store().await;
+    let fact = Owner::Fact {
+        collection: "c1",
+        entry_id: "spec.fact",
+    };
+    let adopted = Owner::AdoptedCopy {
+        collection: "c1",
+        entry_id: "spec.adopted",
+    };
+    let record = Owner::CognitionRecord {
+        collection: "c1",
+        entry_id: "spec.carrier",
+        record_id: "rec_1",
+    };
+    let document = Owner::Document {
+        collection: "c1",
+        entry_id: "spec.source",
+    };
+    // A `document` owner is a document-level finding by definition; every other kind is a section
+    // anchor and carries the compiled id.
+    let rows: Vec<Evidence> = [
+        (&document, ""),
+        (&fact, "why"),
+        (&adopted, "why"),
+        (&record, "why"),
+    ]
+    .into_iter()
+    .map(|(owner, section_id)| evidence(owner, section_id, "section_modified", 3))
+    .collect();
+    replace_evidence(&pool, "c1", "spec.source", &rows)
+        .await
+        .expect_result("every owner kind stores its own key");
+    for row in &rows {
+        write_decision(&pool, &decision(row.key.clone(), DecisionStatus::Accepted))
+            .await
+            .expect_result("every owner kind joins a decision");
+    }
+
+    let items = read_review_items(&pool, "c1", "spec.source")
+        .await
+        .expect_result("read the items");
+    assert_eq!(items.len(), 4, "one item per owner");
+    for item in &items {
+        assert!(
+            item.decision.is_some(),
+            "owner {} joined its decision",
+            item.evidence.key.owner_kind
+        );
+    }
+    let mut shapes: Vec<(String, usize)> = items
+        .iter()
+        .map(|item| {
+            (
+                item.evidence.key.owner_kind.clone(),
+                item.evidence
+                    .key
+                    .owner_identity
+                    .as_array()
+                    .map_or(0, Vec::len),
+            )
+        })
+        .collect();
+    shapes.sort();
+    assert_eq!(
+        shapes,
+        vec![
+            ("adopted_copy".to_string(), 2),
+            ("cognition_record".to_string(), 3),
+            ("document".to_string(), 2),
+            ("fact".to_string(), 2),
+        ],
+        "the three two-member kinds and the record's three-member identity all join"
+    );
+}
+
+/// Two document-level decisions on one document both need `section_id` to be a real value; the
+/// empty-string sentinel keeps them apart instead of letting the key collapse them into one row.
+#[tokio::test]
+async fn two_document_level_decisions_on_one_document_never_collide() {
+    let (_temp, pool) = store().await;
+    let document = Owner::Document {
+        collection: "c1",
+        entry_id: "spec.source",
+    };
+    let deleted = evidence(&document, "", "section_deleted", 3);
+    let unpublished = evidence(&document, "", "lineage_target_unpublished", 3);
+    replace_evidence(
+        &pool,
+        "c1",
+        "spec.source",
+        &[deleted.clone(), unpublished.clone()],
+    )
+    .await
+    .expect_result("two document-level findings");
+    write_decision(
+        &pool,
+        &decision(deleted.key.clone(), DecisionStatus::Dismissed),
+    )
+    .await
+    .expect_result("the first document-level decision");
+    write_decision(
+        &pool,
+        &decision(unpublished.key.clone(), DecisionStatus::Accepted),
+    )
+    .await
+    .expect_result("the second document-level decision");
+
+    let decisions = read_decisions(&pool, "c1", "spec.source")
+        .await
+        .expect_result("read the decisions");
+    assert_eq!(decisions.len(), 2, "the two decisions are two rows");
+    assert_eq!(
+        decisions
+            .iter()
+            .map(|decision| decision.key.finding_kind.as_str())
+            .collect::<Vec<_>>(),
+        vec!["lineage_target_unpublished", "section_deleted"]
+    );
+}
+
+/// `0006` is a separate migration from the core plan's `0005`: it applies on an authority that has
+/// run `0001`–`0004` only, because no foreign key of it names a projection table.
+#[tokio::test]
+async fn migration_0006_applies_to_a_database_at_0001_to_0004_only() {
+    let temp = tempfile::TempDir::new().expect("a private temporary root");
+    let path = temp.path().join("authority.sqlite3");
+    let embedded = sqlx::migrate!("./migrations");
+    let published = sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(
+            embedded
+                .migrations
+                .iter()
+                .filter(|m| m.version <= 4)
+                .cloned()
+                .collect(),
+        ),
+        ..embedded
+    };
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&path)
+                .create_if_missing(true)
+                .foreign_keys(true),
+        )
+        .await
+        .expect("open a raw pool on the authority file");
+    published.run(&pool).await.expect("apply 0001–0004");
+    pool.close().await;
+
+    let store = MindStore::open(&path)
+        .await
+        .expect("0006 applies with no 0005 applied");
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN \
+         ('finding_evidence', 'finding_review_decisions', 'lineage_inbound', 'container_cache_keys') \
+         ORDER BY name",
+    )
+    .fetch_all(&store.pool())
+    .await
+    .expect("read the applied tables");
+    assert_eq!(
+        tables,
+        vec![
+            "container_cache_keys".to_string(),
+            "finding_evidence".to_string(),
+            "finding_review_decisions".to_string(),
+            "lineage_inbound".to_string(),
+        ],
+        "every table of 0006 applied on a 0001–0004 database"
+    );
+    store.close().await;
+}
+
+/// The rebuild drops the derived set by name; a review decision is authoritative and survives
+/// byte-identical, and a recompute joins the same decision again.
+#[tokio::test]
+async fn the_derived_set_drop_never_names_a_decision_table() {
+    let (_temp, pool) = store().await;
+    let anchored = Owner::Fact {
+        collection: "c1",
+        entry_id: "spec.fact",
+    };
+    let row = evidence(&anchored, "why", "section_modified", 3);
+    replace_evidence(&pool, "c1", "spec.source", std::slice::from_ref(&row))
+        .await
+        .expect_result("the evidence");
+    write_decision(&pool, &decision(row.key.clone(), DecisionStatus::Dismissed))
+        .await
+        .expect_result("the decision");
+    write_cache_identity(
+        &pool,
+        &CacheIdentity {
+            identity: "id-1".to_string(),
+            path: "/spec".to_string(),
+            visible_children: json!([{"collection": "c1", "entry_id": "spec.source", "version": 3}]),
+            metadata: json!({"title": "Spec"}),
+            authorization_fingerprint: "fp-1".to_string(),
+            compiler_version: COMPILER.to_string(),
+        },
+    )
+    .await
+    .expect_result("the cache identity");
+    replace_inbound(
+        &pool,
+        "c1",
+        "spec.target",
+        &[Binding {
+            target_section_id: "why".to_string(),
+            binding_id: "op_1".to_string(),
+            source_collection: "c1".to_string(),
+            source_entry_id: "spec.source".to_string(),
+            finding_key: row.key.json(),
+        }],
+    )
+    .await
+    .expect_result("the inbound binding");
+
+    let before: (String, String, String, i64, String, String, String, String) = sqlx::query_as(
+        "SELECT collection, owner_kind, owner_identity, document_version, status, reviewer, \
+                decided_at, note FROM finding_review_decisions",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read the decision before the rebuild");
+
+    // The derived set, by name, intersected with what this database holds (`projection-engine.md`
+    // §5.3). `finding_review_decisions` is deliberately absent from it. The DDL is captured first so
+    // the replay can restore the same three tables, which is what a rebuild's 0006 replay does.
+    let ddl: Vec<String> = sqlx::query_scalar(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name IN \
+         ('finding_evidence', 'lineage_inbound', 'container_cache_keys')",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("capture the derived set's DDL");
+    for dropped in [
+        sqlx::query("DROP TABLE finding_evidence")
+            .execute(&pool)
+            .await,
+        sqlx::query("DROP TABLE lineage_inbound")
+            .execute(&pool)
+            .await,
+        sqlx::query("DROP TABLE container_cache_keys")
+            .execute(&pool)
+            .await,
+    ] {
+        dropped.expect("drop a derived table");
+    }
+    let remaining: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN \
+         ('finding_evidence', 'lineage_inbound', 'container_cache_keys')",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("re-read the derived tables");
+    assert!(
+        remaining.is_empty(),
+        "the derived set is gone: {remaining:?}"
+    );
+
+    let after: (String, String, String, i64, String, String, String, String) = sqlx::query_as(
+        "SELECT collection, owner_kind, owner_identity, document_version, status, reviewer, \
+                decided_at, note FROM finding_review_decisions",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("the decision survived the drop");
+    assert_eq!(before, after, "the decision is byte-identical");
+    let decisions = read_decisions(&pool, "c1", "spec.source")
+        .await
+        .expect_result("the decision still reads");
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(decisions[0].status, DecisionStatus::Dismissed);
+
+    for statement in &ddl {
+        sqlx::raw_sql(AssertSqlSafe(statement.clone()))
+            .execute(&pool)
+            .await
+            .expect("replay the derived set's own DDL");
+    }
+
+    // The recompute produces the same key, and the surviving decision joins it again.
+    replace_evidence(&pool, "c1", "spec.source", &[row])
+        .await
+        .expect_result("replay the evidence");
+    let items = read_review_items(&pool, "c1", "spec.source")
+        .await
+        .expect_result("read the joined item");
+    assert_eq!(items.len(), 1, "no duplicate review item");
+    assert_eq!(
+        items[0].decision.as_ref().map(|decision| decision.status),
+        Some(DecisionStatus::Dismissed),
+        "no decision reopened by the rebuild"
+    );
+}
+
+/// The cache identity is read back whole, and a different identity is a different row: a caller
+/// whose binding composes another identity misses the cached one.
+#[tokio::test]
+async fn a_container_cache_identity_round_trips_and_is_not_shared_across_identities() {
+    let (_temp, pool) = store().await;
+    let high = CacheIdentity {
+        identity: "fp-high".to_string(),
+        path: "/spec".to_string(),
+        visible_children: json!([{"collection": "c1", "entry_id": "spec.source", "version": 3}]),
+        metadata: json!({"title": "Spec", "constraints": []}),
+        authorization_fingerprint: "fp-high".to_string(),
+        compiler_version: COMPILER.to_string(),
+    };
+    write_cache_identity(&pool, &high)
+        .await
+        .expect_result("write the high-privilege identity");
+    assert_eq!(
+        read_cache_identity(&pool, "fp-high")
+            .await
+            .expect_result("read it back"),
+        Some(high)
+    );
+    assert_eq!(
+        read_cache_identity(&pool, "fp-low")
+            .await
+            .expect_result("a lower-privilege read"),
+        None,
+        "another identity shares no cached view"
+    );
+}
+
+/// The inbound index replaces one target document's bindings and reads them back in key order.
+#[tokio::test]
+async fn the_inbound_index_replaces_one_target_and_reads_it_back() {
+    let (_temp, pool) = store().await;
+    let binding = Binding {
+        target_section_id: "why".to_string(),
+        binding_id: "op_1".to_string(),
+        source_collection: "c1".to_string(),
+        source_entry_id: "spec.source".to_string(),
+        finding_key: json!([
+            "c1",
+            "document",
+            ["c1", "spec.source"],
+            ["c1", "spec.source"],
+            "",
+            "section_deleted",
+            3
+        ])
+        .to_string(),
+    };
+    replace_inbound(&pool, "c1", "spec.target", std::slice::from_ref(&binding))
+        .await
+        .expect_result("the binding");
+    assert_eq!(
+        read_inbound(&pool, "c1", "spec.target")
+            .await
+            .expect_result("read it back"),
+        vec![binding.clone()]
+    );
+
+    replace_inbound(&pool, "c1", "spec.target", &[binding])
+        .await
+        .expect_result("a replace is idempotent");
+    let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM lineage_inbound")
+        .fetch_one(&pool)
+        .await
+        .expect("count the bindings");
+    assert_eq!(rows, 1, "the replace drops the target's earlier rows");
+}
+
+/// `SpokeResult` carries no `Try`, so the tests unwrap it with a named context.
+trait ExpectResult<T> {
+    fn expect_result(self, context: &str) -> T;
+}
+
+impl<T: std::fmt::Debug> ExpectResult<T> for SpokeResult<T> {
+    fn expect_result(self, context: &str) -> T {
+        match self {
+            SpokeResult::Ok(value) => value,
+            SpokeResult::Reject(reject) => panic!("{context}: rejected with {reject:?}"),
+        }
+    }
+}
