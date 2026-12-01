@@ -12,9 +12,12 @@ use mindcore_spi::knowledge::{
     AttemptCredential, DocumentRef, DocumentStore, LineageBinding, LineageKind, LineageRecord,
     StageRequest,
 };
-use mindcore_spoke::entry::evidence::{evidence_for, FindingKind, Retained};
+use mindcore_spoke::entry::evidence::{evidence_for, rebuild, FindingKind, Retained};
 use mindcore_spoke::entry::TenantRepos;
-use mindcore_sqlite::derived_views::{read_review_items, replace_evidence, Evidence};
+use mindcore_sqlite::derived_views::{
+    drop_derived_views, read_decisions, read_review_items, replace_evidence, write_decision,
+    Decision, DecisionStatus, Evidence,
+};
 use mindcore_sqlite::TenantAuthorities;
 use serde_json::{json, Value};
 use spoke_operations::SpokeResult;
@@ -51,6 +54,39 @@ fn expect_ok<T>(result: SpokeResult<T>, context: &str) -> T {
         SpokeResult::Ok(value) => value,
         SpokeResult::Reject(reject) => panic!("{context}: {reject:?}"),
     }
+}
+
+/// Every row of the decision table in its stored form: every column, `decided_at` included.
+///
+/// The proof is at the row level, not the decoded level: a rebuild that rewrites a row a later read
+/// happens not to decode — or that only re-stamps the timestamp of an untouched decision — must fail
+/// here, and a comparison of decoded values would not see it.
+async fn decision_rows(
+    pool: &SqlitePool,
+) -> Vec<(
+    String,
+    String,
+    String,
+    String,
+    String,
+    String,
+    i64,
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+)> {
+    sqlx::query_as(
+        "SELECT collection, owner_kind, owner_identity, document_collection, document_entry_id, \
+                section_id, document_version, finding_kind, status, reviewer, decided_at, note \
+         FROM finding_review_decisions \
+         ORDER BY document_collection, document_entry_id, section_id, finding_kind, owner_kind, \
+                  owner_identity, document_version",
+    )
+    .fetch_all(pool)
+    .await
+    .expect("the decision rows in their stored form")
 }
 
 fn document() -> DocumentRef {
@@ -1498,15 +1534,9 @@ async fn every_emitted_kind_is_accepted_by_a_consumer() {
     assert!(produced.contains(&FindingKind::SectionDeleted.as_str()));
     assert_eq!(route(FindingKind::DocumentModified), "document");
     for kind in &produced {
-        let routed = match *kind {
-            "section_modified" => route(FindingKind::SectionModified),
-            "document_modified" => route(FindingKind::DocumentModified),
-            "section_deleted" => route(FindingKind::SectionDeleted),
-            "section_split" => route(FindingKind::SectionSplit),
-            "lineage_target_unpublished" => route(FindingKind::LineageTargetUnpublished),
-            other => panic!("{other} is emitted but has no variant"),
-        };
-        assert!(!routed.is_empty(), "{kind} is routed");
+        let parsed = FindingKind::parse(kind)
+            .unwrap_or_else(|| panic!("{kind} is emitted but FindingKind has no spelling for it"));
+        assert!(!route(parsed).is_empty(), "{kind} is routed");
     }
     expect_ok(
         replace_evidence(&fixture.pool, COLLECTION, DOC, &rows).await,
@@ -1631,4 +1661,266 @@ async fn an_anchor_written_through_the_port_round_trips_and_classifies() {
         "the round-tripped anchor classifies exactly as the fixture's did"
     );
     assert_eq!(rows[0].key.document_version, version as i64);
+}
+
+/// Dismiss and accept two findings, drop the whole derived set, rebuild: both decisions survive with
+/// no reopened item and no duplicate review row.
+///
+/// Mutation: let [`rebuild`] clear `finding_review_decisions` (or name it in the drop list) and both
+/// items come back with no decision; let it append rather than replace and the item count doubles.
+#[tokio::test]
+async fn a_rebuild_keeps_every_decision_joined_and_duplicates_nothing() {
+    let fixture = fixture().await;
+    let version = drifted(&fixture).await;
+    for owner in ["ke_dismissed", "ke_accepted"] {
+        insert_entry(
+            &fixture.pool,
+            owner,
+            &entry_payload(owner, &anchor(1, Some("alpha")), false),
+        )
+        .await;
+    }
+    let rows = evidence(&fixture).await;
+    assert_eq!(rows.len(), 2, "both owners drift on the edited section");
+
+    expect_ok(
+        replace_evidence(&fixture.pool, COLLECTION, DOC, &rows).await,
+        "the evidence",
+    );
+    let mut rows = rows;
+    rows.sort_by_key(|row| row.key.owner_identity.to_string());
+    for (row, status) in rows
+        .iter()
+        .zip([DecisionStatus::Dismissed, DecisionStatus::Accepted])
+    {
+        expect_ok(
+            write_decision(
+                &fixture.pool,
+                &Decision {
+                    key: row.key.clone(),
+                    status,
+                    reviewer: "caller_wren".to_string(),
+                    decided_at: "2026-12-01T10:00:00.000Z".to_string(),
+                    note: Some(format!("reviewed {}", row.key.owner_identity)),
+                },
+            )
+            .await,
+            "the decision",
+        );
+    }
+    let decided = expect_ok(
+        read_decisions(&fixture.pool, COLLECTION, DOC).await,
+        "the decisions before the rebuild",
+    );
+    assert_eq!(decided.len(), 2);
+    let rows_before = decision_rows(&fixture.pool).await;
+    assert_eq!(rows_before.len(), 2);
+
+    expect_ok(
+        drop_derived_views(&fixture.pool).await,
+        "drop the derived set",
+    );
+    let rebuilt = expect_ok(
+        rebuild(&fixture.pool, &fixture.store, &document(), &[]).await,
+        "the rebuild",
+    );
+
+    assert_eq!(rebuilt.items.len(), 2, "no duplicate review item");
+    let statuses: Vec<DecisionStatus> = rebuilt
+        .items
+        .iter()
+        .map(|item| {
+            item.decision
+                .as_ref()
+                .expect("a surviving decision joins the recomputed evidence")
+                .status
+        })
+        .collect();
+    assert!(
+        statuses.contains(&DecisionStatus::Dismissed)
+            && statuses.contains(&DecisionStatus::Accepted),
+        "both decisions are joined with the status a reviewer left: {statuses:?}"
+    );
+    for item in &rebuilt.items {
+        assert_eq!(
+            item.evidence.key.document_version, version as i64,
+            "the recompute produced the same head key"
+        );
+    }
+    assert!(rebuilt.orphaned.is_empty(), "nothing was orphaned");
+    assert_eq!(
+        decision_rows(&fixture.pool).await,
+        rows_before,
+        "every decision row is byte-identical, timestamp included"
+    );
+    assert_eq!(
+        expect_ok(
+            read_decisions(&fixture.pool, COLLECTION, DOC).await,
+            "the decisions after the rebuild"
+        ),
+        decided,
+        "every decision row is unchanged, not reopened"
+    );
+}
+
+/// A decision on a key the recompute no longer produces stays in its table and is reported orphaned:
+/// once because the owner went away, once because the document version advanced.
+///
+/// Mutation: delete orphaned decisions in [`rebuild`] (or carry them forward onto the new key) and
+/// the retained-row assertion or the "no decision on the new item" assertion fails.
+#[tokio::test]
+async fn a_decision_without_evidence_is_retained_and_reported_orphaned() {
+    let fixture = fixture().await;
+    publish(&fixture, &bytes("alpha body", "beta body")).await;
+    publish(&fixture, &bytes("alpha body, revised", "beta body")).await;
+    for owner in ["ke_version", "ke_owner"] {
+        insert_entry(
+            &fixture.pool,
+            owner,
+            &entry_payload(owner, &anchor(1, Some("alpha")), false),
+        )
+        .await;
+    }
+    let rows = evidence(&fixture).await;
+    expect_ok(
+        replace_evidence(&fixture.pool, COLLECTION, DOC, &rows).await,
+        "the evidence",
+    );
+    for row in &rows {
+        expect_ok(
+            write_decision(
+                &fixture.pool,
+                &Decision {
+                    key: row.key.clone(),
+                    status: DecisionStatus::Dismissed,
+                    reviewer: "caller_wren".to_string(),
+                    decided_at: "2026-12-01T10:00:00.000Z".to_string(),
+                    note: None,
+                },
+            )
+            .await,
+            "the v2 decision",
+        );
+    }
+    let decided = expect_ok(
+        read_decisions(&fixture.pool, COLLECTION, DOC).await,
+        "the decisions before the rebuild",
+    );
+    assert_eq!(decided.len(), 2);
+    let rows_before = decision_rows(&fixture.pool).await;
+
+    // One owner's anchor goes away, and the document moves to a new version: neither decision's key
+    // is produced by any later recompute.
+    write_anchor(&fixture.pool, "ke_owner", &unanchored_payload("ke_owner")).await;
+    publish(&fixture, &bytes("alpha body, revised again", "beta body")).await;
+
+    let rebuilt = expect_ok(
+        rebuild(&fixture.pool, &fixture.store, &document(), &[]).await,
+        "the rebuild",
+    );
+    assert_eq!(
+        rebuilt.items.len(),
+        1,
+        "one finding survives at the new version"
+    );
+    assert_eq!(
+        rebuilt.items[0].evidence.key.document_version, 3,
+        "the key names the new version"
+    );
+    assert!(
+        rebuilt.items[0].decision.is_none(),
+        "a decision is not carried forward to a new version's key"
+    );
+    assert_eq!(
+        rebuilt.orphaned.len(),
+        2,
+        "both old decisions are reported orphaned"
+    );
+    assert!(
+        rebuilt
+            .orphaned
+            .iter()
+            .all(|decision| decision.key.document_version == 2),
+        "every orphan still names the v2 key it was decided on"
+    );
+    assert_eq!(
+        expect_ok(
+            read_decisions(&fixture.pool, COLLECTION, DOC).await,
+            "the retained decisions"
+        ),
+        decided,
+        "an orphan is retained, never deleted"
+    );
+    assert_eq!(
+        decision_rows(&fixture.pool).await,
+        rows_before,
+        "the retained orphan is byte-identical, timestamp included"
+    );
+}
+
+/// A rebuild that runs twice changes no decision row: the join is read-only, so the second pass is
+/// the same answer.
+///
+/// Mutation: rebuild the decision rows from the joined items (re-stamping `decided_at`) and the
+/// row snapshot after the first pass differs from the one before it.
+#[tokio::test]
+async fn a_second_rebuild_changes_no_decision_row() {
+    let fixture = fixture().await;
+    drifted(&fixture).await;
+    insert_entry(
+        &fixture.pool,
+        "ke_stable",
+        &entry_payload("ke_stable", &anchor(1, Some("alpha")), false),
+    )
+    .await;
+    let rows = evidence(&fixture).await;
+    expect_ok(
+        replace_evidence(&fixture.pool, COLLECTION, DOC, &rows).await,
+        "the evidence",
+    );
+    expect_ok(
+        write_decision(
+            &fixture.pool,
+            &Decision {
+                key: rows[0].key.clone(),
+                status: DecisionStatus::Acknowledged,
+                reviewer: "caller_wren".to_string(),
+                decided_at: "2026-12-01T10:00:00.000Z".to_string(),
+                note: Some("kept".to_string()),
+            },
+        )
+        .await,
+        "the decision",
+    );
+
+    let before_first = decision_rows(&fixture.pool).await;
+    let first = expect_ok(
+        rebuild(&fixture.pool, &fixture.store, &document(), &[]).await,
+        "the first rebuild",
+    );
+    assert_eq!(first.items.len(), 1);
+    assert_eq!(
+        first.items[0]
+            .decision
+            .as_ref()
+            .map(|decision| decision.status),
+        Some(DecisionStatus::Acknowledged)
+    );
+    let after_first = decision_rows(&fixture.pool).await;
+    assert_eq!(
+        after_first, before_first,
+        "the first run wrote no decision row, timestamp included"
+    );
+
+    let second = expect_ok(
+        rebuild(&fixture.pool, &fixture.store, &document(), &[]).await,
+        "the second rebuild",
+    );
+    assert_eq!(second.items.len(), first.items.len(), "no duplicate item");
+    assert_eq!(second.orphaned, first.orphaned);
+    assert_eq!(
+        decision_rows(&fixture.pool).await,
+        before_first,
+        "the second run wrote nothing"
+    );
 }

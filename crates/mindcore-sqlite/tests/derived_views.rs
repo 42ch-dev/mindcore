@@ -155,6 +155,104 @@ async fn a_distinct_version_yields_a_distinct_review_item() {
     );
 }
 
+/// A decision whose key no evidence row carries is the difference between the two reads, and it stays
+/// in its table: the review listing does not show it and the decision read still returns it.
+///
+/// Mutation: make `read_review_items` drop a decision without evidence instead of leaving it out of the
+/// join, and the retained-decision assertion fails.
+#[tokio::test]
+async fn a_decision_without_evidence_is_absent_from_the_items_and_retained() {
+    let (_temp, pool) = store().await;
+    let anchored = Owner::Fact {
+        collection: "c1",
+        entry_id: "spec.fact",
+    };
+    let joined = evidence(&anchored, "why", "section_modified", 3);
+    replace_evidence(&pool, "c1", "spec.source", std::slice::from_ref(&joined))
+        .await
+        .expect_result("the evidence");
+    write_decision(
+        &pool,
+        &decision(joined.key.clone(), DecisionStatus::Dismissed),
+    )
+    .await
+    .expect_result("the joined decision");
+    let stale = evidence(&anchored, "why", "section_modified", 4);
+    write_decision(
+        &pool,
+        &decision(stale.key.clone(), DecisionStatus::Accepted),
+    )
+    .await
+    .expect_result("the decision on a key no evidence row carries");
+
+    let items = read_review_items(&pool, "c1", "spec.source")
+        .await
+        .expect_result("read the items");
+    let decisions = read_decisions(&pool, "c1", "spec.source")
+        .await
+        .expect_result("read every decision");
+    assert_eq!(items.len(), 1, "only the key with evidence is an item");
+    assert_eq!(decisions.len(), 2, "the orphan is retained, never deleted");
+    let unjoined: Vec<i64> = decisions
+        .iter()
+        .map(|decision| decision.key.document_version)
+        .filter(|version| {
+            !items
+                .iter()
+                .any(|item| item.evidence.key.document_version == *version)
+        })
+        .collect();
+    assert_eq!(unjoined, vec![4], "exactly the stale key is orphaned");
+}
+
+/// Both reads are scoped to one document, so another document's decision is neither an item here nor
+/// a decision here — an orphan report cannot reach across documents.
+///
+/// Mutation: drop either `document_entry_id` predicate and the other document's decision appears in
+/// one of the two reads.
+#[tokio::test]
+async fn both_reads_stay_inside_one_document() {
+    let (_temp, pool) = store().await;
+    let anchored = Owner::Fact {
+        collection: "c1",
+        entry_id: "spec.fact",
+    };
+    let elsewhere = Evidence {
+        key: FindingKey::new(&anchored, "c1", "spec.other", "why", "section_modified", 3),
+        evidence: json!({"successors": [], "auto_repairable": false}),
+        compiler_version: COMPILER.to_string(),
+    };
+    write_decision(
+        &pool,
+        &decision(elsewhere.key.clone(), DecisionStatus::Dismissed),
+    )
+    .await
+    .expect_result("another document's decision");
+
+    assert!(
+        read_decisions(&pool, "c1", "spec.source")
+            .await
+            .expect_result("this document's decisions")
+            .is_empty(),
+        "the other document's decision is not read here"
+    );
+    assert!(
+        read_review_items(&pool, "c1", "spec.source")
+            .await
+            .expect_result("this document's items")
+            .is_empty(),
+        "and it produces no item here"
+    );
+    assert_eq!(
+        read_decisions(&pool, "c1", "spec.other")
+            .await
+            .expect_result("the other document's decisions")
+            .len(),
+        1,
+        "it belongs to its own document"
+    );
+}
+
 /// Every owner kind of the spec's §3.3 table has one fixed identity shape, and each shape joins.
 #[tokio::test]
 async fn the_key_joins_for_every_owner_kind() {
@@ -475,31 +573,19 @@ async fn the_derived_set_drop_never_names_a_decision_table() {
     .await
     .expect("read the decision before the rebuild");
 
-    // The production DDL is captured first, so the replay restores the same tables a rebuild's
-    // 0006 replay creates.
-    let ddl: Vec<String> = sqlx::query_scalar(
-        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name IN \
-         ('finding_evidence', 'lineage_inbound', 'container_cache_keys')",
-    )
-    .fetch_all(&pool)
-    .await
-    .expect("capture the derived set's DDL");
-
     let dropped = drop_derived_views(&pool)
         .await
         .expect_result("drop the derived set by name");
     assert_eq!(dropped, 3, "every derived table was dropped by the list");
-    let remaining: Vec<String> = sqlx::query_scalar(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN \
-         ('finding_evidence', 'lineage_inbound', 'container_cache_keys')",
-    )
-    .fetch_all(&pool)
-    .await
-    .expect("re-read the derived tables");
-    assert!(
-        remaining.is_empty(),
-        "the derived set is gone: {remaining:?}"
-    );
+    // The tables outlive the drop: the migrator records 0006 as applied, so a table removal would
+    // leave the authority without its derived set for good.
+    for table in DERIVED_VIEW_TABLES {
+        let rows: i64 = sqlx::query_scalar(AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
+            .fetch_one(&pool)
+            .await
+            .expect("a table named by the drop list is still there");
+        assert_eq!(rows, 0, "{table} was named, so it must be empty");
+    }
 
     let after: (String, String, String, i64, String, String, String, String) = sqlx::query_as(
         "SELECT collection, owner_kind, owner_identity, document_version, status, reviewer, \
@@ -514,13 +600,6 @@ async fn the_derived_set_drop_never_names_a_decision_table() {
         .expect_result("the decision still reads");
     assert_eq!(decisions.len(), 1);
     assert_eq!(decisions[0].status, DecisionStatus::Dismissed);
-
-    for statement in &ddl {
-        sqlx::raw_sql(AssertSqlSafe(statement.clone()))
-            .execute(&pool)
-            .await
-            .expect("replay the derived set's own DDL");
-    }
 
     // The recompute produces the same key, and the surviving decision joins it again.
     replace_evidence(&pool, "c1", "spec.source", &[row])

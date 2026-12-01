@@ -31,7 +31,10 @@ use mindcore_knowledge::store::{GitDocumentStore, OperationId};
 use mindcore_spi::knowledge::{
     DocumentRef, DocumentStore, DocumentVersion, KnowledgeError, LineageKind, LineageRecord,
 };
-use mindcore_sqlite::derived_views::{Evidence, FindingKey, Owner};
+use mindcore_sqlite::derived_views::{
+    read_decisions, read_review_items, replace_evidence, Decision, Evidence, FindingKey, Owner,
+    ReviewItem,
+};
 use serde_json::{json, Value};
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
 use sqlx::{Row, SqlitePool};
@@ -69,6 +72,20 @@ pub enum FindingKind {
 }
 
 impl FindingKind {
+    /// Every variant, so [`FindingKind::parse`] needs no second list of spellings.
+    ///
+    /// This list is hand-maintained beside the enum, so a variant added without a line here is not
+    /// covered by `every_kind_has_one_spelling_and_it_round_trips` — the test iterates this list, not
+    /// the enum. What the exhaustive match in [`FindingKind::as_str`] does guarantee is the other
+    /// half: no variant can be added without a spelling.
+    const ALL: [Self; 5] = [
+        Self::SectionModified,
+        Self::DocumentModified,
+        Self::SectionDeleted,
+        Self::SectionSplit,
+        Self::LineageTargetUnpublished,
+    ];
+
     /// The `finding_kind` column value.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -78,6 +95,14 @@ impl FindingKind {
             Self::SectionSplit => "section_split",
             Self::LineageTargetUnpublished => "lineage_target_unpublished",
         }
+    }
+
+    /// The variant a stored `finding_kind` names, or `None` for a spelling this layer never writes.
+    ///
+    /// A consumer that holds a stored key routes through here instead of matching the text itself:
+    /// [`FindingKind::as_str`] is the one table, and this is its inverse.
+    pub fn parse(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.as_str() == text)
     }
 }
 
@@ -171,6 +196,48 @@ pub async fn evidence_for(
         }
     }
     SpokeResult::Ok(rows)
+}
+
+/// One rebuild's answer: the recomputed findings with their decisions joined, and the decisions no
+/// recomputed finding carries.
+pub struct Rebuild {
+    /// Every finding the rebuild produced, in key order, each carrying its decision when a reviewer
+    /// left one on that exact key.
+    pub items: Vec<ReviewItem>,
+    /// Decisions whose key no recomputed finding produced. Retained in their own table: the caller
+    /// reports them, never deletes them (§4.3).
+    pub orphaned: Vec<Decision>,
+}
+
+/// Rebuilds one document's derived rows and rejoins its decisions on the join key (§4.2).
+///
+/// The one survival path, so a test and an operator exercise the same call. The document's evidence
+/// is recomputed through [`evidence_for`] and replaced — the statement layer's delete-then-insert is
+/// the drop — and the decisions are never touched. A decision on a key the recompute still produces
+/// comes back joined and unchanged; one on a key it no longer produces — an advanced document
+/// version, or an owner that is gone — is reported in [`Rebuild::orphaned`] and left where it is.
+///
+/// Only this document's rows move: a whole-authority rebuild drops the derived set by name
+/// (`drop_derived_views`) and calls this for each document, so no authority is left with an empty
+/// derived set and no evidence to refill it.
+pub async fn rebuild(
+    pool: &SqlitePool,
+    store: &GitDocumentStore,
+    document: &DocumentRef,
+    lineage: &[Retained],
+) -> SpokeResult<Rebuild> {
+    let rows = ok!(evidence_for(pool, store, document, lineage).await);
+    ok!(replace_evidence(pool, &document.collection, &document.entry_id, &rows).await);
+    let items = ok!(read_review_items(pool, &document.collection, &document.entry_id).await);
+    let decisions = ok!(read_decisions(pool, &document.collection, &document.entry_id).await);
+    // Orphans are the decisions the join did not reach, compared by the key struct rather than by a
+    // second spelling of its members.
+    let joined: Vec<&FindingKey> = items.iter().map(|item| &item.evidence.key).collect();
+    let orphaned = decisions
+        .into_iter()
+        .filter(|decision| !joined.contains(&&decision.key))
+        .collect();
+    SpokeResult::Ok(Rebuild { items, orphaned })
 }
 
 /// One owner's anchor, as the owner's own row carries it.
@@ -820,6 +887,33 @@ mod tests {
                 .map(|(entry, section)| successor(entry, section, None))
                 .collect(),
         }
+    }
+
+    /// Every spelling round trips back to its variant, and an unknown text parses to `None`.
+    ///
+    /// Mutation: give two variants the same spelling in `as_str` and the second one's round trip
+    /// returns the first variant below. A changed-but-still-unique spelling is *not* a mutation this
+    /// test kills, because `parse` compares against the changed `as_str`; nor is a variant missing
+    /// from `ALL`, because this iterates `ALL` and not the enum.
+    #[test]
+    fn every_kind_has_one_spelling_and_it_round_trips() {
+        for kind in FindingKind::ALL {
+            assert_eq!(
+                FindingKind::parse(kind.as_str()),
+                Some(kind),
+                "{kind:?} does not round trip through its own spelling"
+            );
+        }
+        let spellings: Vec<&str> = FindingKind::ALL.iter().map(|kind| kind.as_str()).collect();
+        let mut unique = spellings.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(
+            unique.len(),
+            spellings.len(),
+            "two variants share a spelling: {spellings:?}"
+        );
+        assert_eq!(FindingKind::parse("section_move"), None, "an unknown text");
     }
 
     /// The four declared kinds and the undeclared removal are five distinct classifications, and a

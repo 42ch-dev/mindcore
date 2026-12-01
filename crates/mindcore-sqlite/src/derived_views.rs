@@ -247,12 +247,16 @@ pub const DERIVED_VIEW_TABLES: [&str; 3] = [
     "container_cache_keys",
 ];
 
-/// Drops every table of [`DERIVED_VIEW_TABLES`] this database holds.
+/// Drops every row of [`DERIVED_VIEW_TABLES`] this database holds.
 ///
 /// The names are intersected with `sqlite_master`, so the list may name a table an older authority
 /// does not hold yet and the drop stays safe (D17). The intersection is the whole guard: a name in
 /// the constant is dropped whether or not this layer wrote it, which is why the constant's contents
 /// are the contract.
+///
+/// The tables are emptied, not removed: the migrator records `0006` as applied, so a dropped table
+/// would never come back and the authority would lose its derived set for good. One transaction, so
+/// an interrupted rebuild leaves every derived row as it was rather than half a set.
 pub async fn drop_derived_views(pool: &SqlitePool) -> SpokeResult<usize> {
     let held = sqlx::query_scalar(
         "SELECT name FROM sqlite_master WHERE type = 'table' \
@@ -265,17 +269,22 @@ pub async fn drop_derived_views(pool: &SqlitePool) -> SpokeResult<usize> {
         Ok(held) => held,
         Err(error) => return storage("the derived tables could not be enumerated", &error),
     };
+    if held.is_empty() {
+        return SpokeResult::Ok(0);
+    }
+    let mut tx = ok!(begin(pool, "the derived set drop transaction").await);
     for name in &held {
-        let dropped = sqlx::raw_sql(AssertSqlSafe(format!("DROP TABLE {name}")))
-            .execute(pool)
+        let cleared = sqlx::query(AssertSqlSafe(format!("DELETE FROM \"{name}\"")))
+            .execute(&mut *tx)
             .await;
-        if let Err(error) = dropped {
+        if let Err(error) = cleared {
             return storage(
                 &format!("the derived table {name} could not be dropped"),
                 &error,
             );
         }
     }
+    ok!(commit(tx, "the derived set drop transaction").await);
     SpokeResult::Ok(held.len())
 }
 
