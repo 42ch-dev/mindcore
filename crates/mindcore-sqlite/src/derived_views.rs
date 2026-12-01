@@ -176,6 +176,8 @@ pub struct Evidence {
 /// finding.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Cited {
+    /// The version the anchor named, which the key's `document_version` is not.
+    pub version: Option<u64>,
     pub fingerprint: Option<String>,
     pub digest: Option<String>,
 }
@@ -357,8 +359,8 @@ pub async fn replace_evidence(
             "INSERT INTO finding_evidence (\
                  collection, owner_kind, owner_identity, document_collection, document_entry_id, \
                  section_id, finding_kind, document_version, evidence, compiler_version, \
-                 cited_fingerprint, cited_digest\
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 cited_version, cited_fingerprint, cited_digest\
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&row.key.collection)
         .bind(&row.key.owner_kind)
@@ -370,6 +372,7 @@ pub async fn replace_evidence(
         .bind(row.key.document_version)
         .bind(row.evidence.to_string())
         .bind(&row.compiler_version)
+        .bind(row.cited.version.map(|version| version as i64))
         .bind(&row.cited.fingerprint)
         .bind(&row.cited.digest)
         .execute(&mut *tx)
@@ -394,7 +397,8 @@ pub async fn read_review_items(
     let rows = sqlx::query(
         "SELECT e.collection, e.owner_kind, e.owner_identity, e.document_collection, \
                 e.document_entry_id, e.section_id, e.finding_kind, e.document_version, \
-                e.evidence, e.compiler_version, e.cited_fingerprint, e.cited_digest, \
+                e.evidence, e.compiler_version, e.cited_version, e.cited_fingerprint, \
+                e.cited_digest, \
                 d.status, d.reviewer, d.decided_at, d.note \
          FROM finding_evidence e \
          LEFT JOIN finding_review_decisions d \
@@ -447,6 +451,9 @@ pub async fn read_review_items(
                 evidence,
                 compiler_version: ok!(column(row, "compiler_version")),
                 cited: Cited {
+                    version: row
+                        .get::<Option<i64>, _>("cited_version")
+                        .map(|version| version as u64),
                     fingerprint: row.get("cited_fingerprint"),
                     digest: row.get("cited_digest"),
                 },

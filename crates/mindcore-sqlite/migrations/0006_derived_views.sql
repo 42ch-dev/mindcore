@@ -45,6 +45,11 @@ CREATE TABLE finding_evidence (
     -- anchored section, and the cited version's whole-document digest for a document-level anchor.
     -- One of the two is meaningful per row; both stay NULL when the cited version carries no such
     -- section.
+    -- `cited_version` is the version the anchor named, which the key's `document_version` is not: the
+    -- key names the source's head, and a finding is classified against the older version its owner
+    -- read. Storing the cited version is what lets a refresh read the cited shape instead of
+    -- compiling that version.
+    cited_version       INTEGER CHECK (cited_version IS NULL OR cited_version >= 1),
     cited_fingerprint   TEXT CHECK (cited_fingerprint IS NULL OR length(cited_fingerprint) = 32),
     cited_digest        TEXT CHECK (cited_digest IS NULL OR length(cited_digest) = 32),
     PRIMARY KEY (collection, owner_kind, owner_identity, document_collection, document_entry_id,

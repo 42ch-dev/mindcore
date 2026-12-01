@@ -111,13 +111,67 @@ impl FindingKind {
 /// The name, not the record's `operation_id` string, is what determines the operation's shape: a bare
 /// and a qualified operation encode to one and two ref segments (`refs::operation_of`), and a typed
 /// batch retains its record under the two-segment form. A caller that has only the record's string
-/// loses that distinction, so there is no way to build one of these without a ref: the ref
-/// enumeration in [`retained`] is the only constructor, and `settled_for_ref` is read from the name.
+/// loses that distinction, so the fields are private and [`Retained::new`] is the only way in: it
+/// takes a name the enumeration produced and refuses one whose segment count contradicts the
+/// record's operation spelling.
 #[derive(Clone, Debug)]
 pub struct Retained {
-    /// `refs/mindcore/lineage/<op>` as the enumeration found it.
-    pub reference: String,
-    pub record: LineageRecord,
+    reference: String,
+    record: LineageRecord,
+}
+
+impl Retained {
+    /// The record a lineage ref enumerates, refusing a name that cannot be that record's.
+    ///
+    /// The segment count is the operation's shape (`refs::operation_of`), so a one-segment name and
+    /// a principal-qualified spelling cannot be mixed: a caller that rebuilt a bare id out of a
+    /// qualified record's string lands exactly here, which is the trap this check exists for.
+    ///
+    /// A legacy bare id that itself contains `/` and ends in a 32-digit lowercase hex segment is
+    /// refused as if it were qualified. That ambiguity is `refs`' own — it resolves it the same way
+    /// and for the same reason, and no writer has produced such an id.
+    pub fn new(reference: String, record: LineageRecord) -> Result<Self, KnowledgeError> {
+        let prefix = "refs/mindcore/lineage/";
+        let suffix = reference
+            .strip_prefix(prefix)
+            .filter(|suffix| !suffix.is_empty())
+            .ok_or_else(|| {
+                KnowledgeError::InvalidDocument(format!("{reference} is not a lineage record ref"))
+            })?;
+        let qualified_name = suffix.split('/').count() == 2;
+        if qualified_name != is_qualified_spelling(&record.operation_id) {
+            return Err(KnowledgeError::InvalidDocument(format!(
+                "{reference} names {} operation but the record spells {}",
+                if qualified_name {
+                    "a qualified"
+                } else {
+                    "a bare"
+                },
+                record.operation_id
+            )));
+        }
+        Ok(Self { reference, record })
+    }
+
+    /// The ref name the enumeration found this record at.
+    pub fn reference(&self) -> &str {
+        &self.reference
+    }
+
+    /// The retained record.
+    pub fn record(&self) -> &LineageRecord {
+        &self.record
+    }
+}
+
+/// Whether an operation id is spelled the principal-qualified way: `…/<32 lowercase hex>`.
+fn is_qualified_spelling(operation_id: &str) -> bool {
+    operation_id.rsplit_once('/').is_some_and(|(_, digest)| {
+        digest.len() == 32
+            && digest
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    })
 }
 
 /// Every finding one document's anchors produce at the active compiler version.
@@ -152,7 +206,8 @@ pub async fn evidence_for(
         return SpokeResult::Ok(Vec::new());
     }
     let anchors = ok!(anchors(pool, document).await);
-    let mut shapes = Shapes::new(store);
+    // The full recompute is the one path allowed to compile its own document: it is the projection.
+    let mut shapes = Shapes::new(store, document);
     let at_head = ok!(shapes.at(document, head.version).await);
     for anchor in &anchors {
         ok!(shapes.at(document, anchor.version).await);
@@ -286,11 +341,16 @@ async fn write_index(
 /// `finding_evidence` — and the index, derived from the retained records — is written, and the
 /// finding keeps its key, which names the source's version and never the target's, so a joined
 /// review decision follows it.
-pub async fn refresh(
+pub async fn refresh<F, Fut>(
     pool: &SqlitePool,
     store: &GitDocumentStore,
     advanced: &[(DocumentRef, u64)],
-) -> SpokeResult<Vec<Rebuild>> {
+    shape_of: F,
+) -> SpokeResult<Vec<Rebuild>>
+where
+    F: Fn(&DocumentRef, u64) -> Fut,
+    Fut: std::future::Future<Output = SpokeResult<ProjectedShape>>,
+{
     // A compiler-only rebuild advances no version and is not in the list: it refreshes nothing and
     // leaves the inbound index exactly as it stands.
     if advanced.is_empty() {
@@ -314,7 +374,10 @@ pub async fn refresh(
     }
     let mut rebuilt = Vec::with_capacity(sources.len());
     for source in &sources {
-        rebuilt.push(ok!(refresh_source(pool, store, source, &records).await));
+        rebuilt.push(ok!(refresh_source(
+            pool, store, source, &records, &shape_of
+        )
+        .await));
     }
     SpokeResult::Ok(rebuilt)
 }
@@ -325,15 +388,18 @@ pub async fn refresh(
 /// the same derived index, each one is handed to `ensure` — the caller's call into the core catch-up
 /// seam — before the recompute, and the source's findings are then refreshed from its projection.
 /// A read therefore sees the successor a target's own projection would have produced.
-pub async fn read_findings<F, Fut>(
+pub async fn read_findings<F, Fut, G, Sh>(
     pool: &SqlitePool,
     store: &GitDocumentStore,
     source: &DocumentRef,
     ensure: F,
+    shape_of: G,
 ) -> SpokeResult<Rebuild>
 where
     F: Fn(&DocumentRef) -> Fut,
     Fut: std::future::Future<Output = SpokeResult<()>>,
+    G: Fn(&DocumentRef, u64) -> Sh,
+    Sh: std::future::Future<Output = SpokeResult<ProjectedShape>>,
 {
     let records = ok!(retained(store));
     let index = ok!(write_index(pool, store, &records).await);
@@ -349,7 +415,7 @@ where
     for target in &targets {
         ok!(ensure(target).await);
     }
-    refresh_source(pool, store, source, &records).await
+    refresh_source(pool, store, source, &records, &shape_of).await
 }
 
 /// The one recompute both §5.2 paths run: re-resolve a source's declared successors against the
@@ -366,157 +432,53 @@ where
 ///
 /// The key is updated in place — one kind member may move — so a joined decision follows it. A
 /// source the projection holds no rows for has nothing to patch, and a tombstoned head clears them.
-async fn refresh_source(
+async fn refresh_source<F, Fut>(
     pool: &SqlitePool,
     store: &GitDocumentStore,
     source: &DocumentRef,
     records: &[Retained],
-) -> SpokeResult<Rebuild> {
+    shape_of: &F,
+) -> SpokeResult<Rebuild>
+where
+    F: Fn(&DocumentRef, u64) -> Fut,
+    Fut: std::future::Future<Output = SpokeResult<ProjectedShape>>,
+{
     let head = ok!(head_of(store, source).await);
-    // A tombstoned head has no shape to classify against, so every finding of it is cleared.
-    if matches!(&head, Some(head) if head.deleted) {
+    // A head that is gone or tombstoned has no shape to classify against, so every finding of it is
+    // cleared: the document they described no longer exists.
+    let Some(head) = head.filter(|head| !head.deleted) else {
         ok!(replace_evidence(pool, &source.collection, &source.entry_id, &[]).await);
         return join_decisions(pool, source).await;
-    }
-    let stored = ok!(read_review_items(pool, &source.collection, &source.entry_id).await);
-    let settled: Vec<&Retained> = ok!(settled_records(store, records).await);
-    let mut patched = Vec::with_capacity(stored.len());
-    // One declaration produces its whole finding set at once, and several stored rows of one owner
-    // and section map to the same set — the deletion and its unpublished companion. The set is
-    // written once per owner and section, and the rows it covers are not carried through again.
-    let mut done: BTreeSet<(String, String, String)> = BTreeSet::new();
-    for item in stored {
-        let row = item.evidence;
-        let owner = (
-            row.key.owner_kind.clone(),
-            row.key.owner_identity.to_string(),
-            row.key.section_id.clone(),
-        );
-        // A row no declaration with a target reaches — `section_modified`, a document-level finding,
-        // a declared delete — cannot be changed by a target's advance and is carried through.
-        let Some(declared) = declared_change(&settled, source, &row.key.section_id)
-            .filter(|declared| declared.target.is_some())
-        else {
-            patched.push(row);
-            continue;
-        };
-        if done.insert(owner) {
-            patched.extend(ok!(patched_rows(store, &row, &declared).await));
+    };
+    // The shapes: the source's head from its projection, which is what makes this a recompute and
+    // not a recompile. A target equal to the source is answered from the same projected shape.
+    let projected = ok!(shape_of(source, head.version).await);
+    let mut shapes = Shapes::new(store, source).projected(head.version, projected);
+    let anchors = ok!(anchors(pool, source).await);
+    // Every cited version is already in the stored rows: each carries the shape it was classified
+    // against. A cited fingerprint the projection holds no row for falls back to the store below —
+    // the cited version, never the head, so the source is still not recompiled at its head.
+    let cited = ok!(cited_shapes(pool, source).await);
+    for anchor in &anchors {
+        if let Some(shape) = cited.get(&(anchor.section_id(), anchor.version)) {
+            shapes.cited(source, anchor.version, shape.clone());
+        } else {
+            ok!(shapes.at(source, anchor.version).await);
         }
     }
-    ok!(replace_evidence(pool, &source.collection, &source.entry_id, &patched).await);
+    let settled: Vec<&Retained> = ok!(settled_records(store, records).await);
+    let at_head = shapes.cached(source, head.version);
+    let declared = ok!(declarations(&settled, source, &mut shapes, &at_head).await);
+    let rows = findings_of(
+        source,
+        head.version,
+        &anchors,
+        &mut shapes,
+        &at_head,
+        &declared,
+    );
+    ok!(replace_evidence(pool, &source.collection, &source.entry_id, &rows).await);
     join_decisions(pool, source).await
-}
-
-/// One stored row's finding set for its declared successor, re-resolved against the target's head.
-///
-/// The set is what a declaration means at its current publication state (§3.4): a published move or
-/// split is one row carrying the successor, and an unpublished one is that row **plus** one
-/// `lineage_target_unpublished`. A refresh therefore rewrites the set rather than editing a row,
-/// which is how a target's publication removes the unpublished row and how its disappearance adds
-/// it back.
-///
-/// The target's shape is read from the store: a target's projection is not what the classification
-/// compares against, and it is the target's own advance that made it current. The source is never
-/// read.
-async fn patched_rows(
-    store: &GitDocumentStore,
-    row: &Evidence,
-    declared: &DeclaredChange,
-) -> SpokeResult<Vec<Evidence>> {
-    let target = declared
-        .target
-        .as_ref()
-        .expect("the caller admitted only a target-carrying declaration");
-    let published = match ok!(head_of(store, target).await) {
-        Some(head) if !head.deleted => match store
-            .blob(&DocumentVersion {
-                document: target.clone(),
-                version: head.version,
-            })
-            .await
-        {
-            Ok(bytes) => compiler::compile(&bytes)
-                .sections
-                .into_iter()
-                .find(|section| section.id == declared.to_section)
-                .map(|section| section.fingerprint),
-            Err(error) => {
-                return store_refusal(
-                    &format!(
-                        "version {} of {}:{} could not be read",
-                        head.version, target.collection, target.entry_id
-                    ),
-                    &error,
-                )
-            }
-        },
-        _ => None,
-    };
-    let successor = Successor {
-        document: target.clone(),
-        section: declared.to_section.clone(),
-        fingerprint: published.clone(),
-    };
-    let kind = match declared.kind {
-        LineageKind::Split => FindingKind::SectionSplit,
-        LineageKind::Move | LineageKind::Rename => FindingKind::SectionDeleted,
-        LineageKind::Delete => return SpokeResult::Ok(vec![row.clone()]),
-    };
-    let mut detail = row.evidence.clone();
-    detail["successors"] = match &published {
-        Some(_) => json!([successor.detail()]),
-        None => json!([]),
-    };
-    if kind == FindingKind::SectionDeleted {
-        detail["auto_repairable"] =
-            json!(published
-                .as_deref()
-                .is_some_and(|fingerprint| Some(fingerprint) == row.cited.fingerprint.as_deref()));
-    }
-    let mut rows = vec![Evidence {
-        key: row.key.rekind(kind.as_str()),
-        evidence: detail,
-        compiler_version: compiler::VERSION.to_string(),
-        cited: row.cited.clone(),
-    }];
-    if published.is_none() {
-        let mut unpublished = row.evidence.clone();
-        unpublished["targets"] = json!([successor.detail()]);
-        rows.push(Evidence {
-            key: row
-                .key
-                .rekind(FindingKind::LineageTargetUnpublished.as_str()),
-            evidence: unpublished,
-            compiler_version: compiler::VERSION.to_string(),
-            cited: row.cited.clone(),
-        });
-    }
-    SpokeResult::Ok(rows)
-}
-
-/// One declared change of `section` in `source`, from the settled records.
-fn declared_change(
-    settled: &[&Retained],
-    source: &DocumentRef,
-    section: &str,
-) -> Option<DeclaredChange> {
-    settled
-        .iter()
-        .flat_map(|retained| retained.record.bindings.iter())
-        .find(|binding| &binding.document == source && binding.from_section == section)
-        .map(|binding| DeclaredChange {
-            kind: binding.kind,
-            to_section: binding.to_section.clone(),
-            target: binding.target.clone(),
-        })
-}
-
-/// One declared change, as the patch needs it.
-struct DeclaredChange {
-    kind: LineageKind,
-    to_section: String,
-    target: Option<DocumentRef>,
 }
 
 /// The findings a source's anchors produce against the shape it is now classified at.
@@ -535,10 +497,12 @@ fn findings_of(
         // finding from the projection instead of compiling the source at either version (§5.2).
         let stored_cited = match anchor.section.as_deref() {
             Some(section) => Cited {
+                version: Some(anchor.version),
                 fingerprint: cited.fingerprints.get(section).cloned(),
                 digest: None,
             },
             None => Cited {
+                version: Some(anchor.version),
                 fingerprint: None,
                 digest: Some(cited.digest.clone()),
             },
@@ -643,24 +607,92 @@ struct Compiled {
     fingerprints: BTreeMap<String, String>,
 }
 
-/// The compiled shapes this computation needs, one entry per `(document, version)`.
+/// The shape a document's **projection** already holds at one version (§5.2).
 ///
-/// A version the chain does not have is an error, not an empty answer: an anchor citing it is a real
-/// fault, and reporting "no drift" would erase the owner's findings on the next replace.
+/// A refresh classifies a source from the rows its projection stored when it last advanced: the
+/// `sections` fingerprints and the `documents` span digest, which are the projection's own copy of
+/// what `compiler::compile` wrote. The projection tables are the core plan's, so the read is the
+/// caller's and reaches this module as `shape_of`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectedShape {
+    /// The whole-document digest the projection stored (`documents.span_digest`).
+    pub digest: String,
+    /// Each section's drift fingerprint, by section id (`sections.fingerprint`).
+    pub fingerprints: BTreeMap<String, String>,
+}
+
+/// The shapes this computation needs, one per document.
+///
+/// **The source's head is never compiled.** A refresh supplies it from the projection (`head`), and
+/// a target that happens to be the source — a split may name its own document — is therefore served
+/// from that same projected shape: a target's blob is read only when the target is another document
+/// and therefore has a shape the source's projection cannot hold. A cited version older than the head
+/// is still read from the store, because the projection holds one version per document; that read is
+/// the cited version, never the head.
 struct Shapes<'a> {
     store: &'a GitDocumentStore,
+    source: DocumentRef,
+    /// The source's head: its version and the shape the caller supplied. `None` means compile it,
+    /// which is the rebuild path — a full recompute is allowed to compile its own document.
+    source_head: Option<(u64, Compiled)>,
     cache: BTreeMap<(String, String, u64), Compiled>,
 }
 
 impl<'a> Shapes<'a> {
-    fn new(store: &'a GitDocumentStore) -> Self {
+    fn new(store: &'a GitDocumentStore, source: &DocumentRef) -> Self {
         Self {
             store,
+            source: source.clone(),
+            source_head: None,
             cache: BTreeMap::new(),
         }
     }
 
+    /// The same shapes with the source's head supplied, so the source is never compiled at it.
+    fn projected(mut self, version: u64, shape: ProjectedShape) -> Self {
+        self.source_head = Some((version, compiled_of(shape)));
+        self
+    }
+
+    /// One cited version of the source, taken from the row that was classified against it.
+    fn cited(&mut self, source: &DocumentRef, version: u64, shape: Compiled) {
+        self.cache.insert(
+            (source.collection.clone(), source.entry_id.clone(), version),
+            shape,
+        );
+    }
+
+    /// A document's head shape, or `None` when it has no live head.
+    ///
+    /// The source answers from `source_head` when the caller supplied one, so a target equal to the
+    /// source costs no blob read.
+    async fn head(&mut self, document: &DocumentRef) -> SpokeResult<Option<(u64, Compiled)>> {
+        if document == &self.source {
+            if let Some((version, shape)) = &self.source_head {
+                return SpokeResult::Ok(Some((*version, shape.clone())));
+            }
+        }
+        match head_of(self.store, document).await {
+            SpokeResult::Ok(Some(head)) if !head.deleted => {
+                let shape = self.at(document, head.version).await;
+                match shape {
+                    SpokeResult::Ok(shape) => SpokeResult::Ok(Some((head.version, shape))),
+                    SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+                }
+            }
+            SpokeResult::Ok(_) => SpokeResult::Ok(None),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
+    }
+
     async fn at(&mut self, document: &DocumentRef, version: u64) -> SpokeResult<Compiled> {
+        if document == &self.source {
+            if let Some((head_version, shape)) = &self.source_head {
+                if *head_version == version {
+                    return SpokeResult::Ok(shape.clone());
+                }
+            }
+        }
         let key = (
             document.collection.clone(),
             document.entry_id.clone(),
@@ -704,6 +736,13 @@ impl<'a> Shapes<'a> {
 
     /// A shape [`Shapes::at`] already loaded, so classification needs no second read.
     fn cached(&self, document: &DocumentRef, version: u64) -> Compiled {
+        if document == &self.source {
+            if let Some((head_version, shape)) = &self.source_head {
+                if *head_version == version {
+                    return shape.clone();
+                }
+            }
+        }
         self.cache
             .get(&(
                 document.collection.clone(),
@@ -712,6 +751,60 @@ impl<'a> Shapes<'a> {
             ))
             .expect("the caller loaded every version it classifies against")
             .clone()
+    }
+}
+
+/// The cited shapes the source's stored findings were classified against, by (section, version).
+///
+/// Each stored row carries what it was classified against, so a recompute reads the cited versions
+/// from the rows instead of compiling them. A section and version with no stored row is absent, and
+/// the caller reads that version from the store — the cited version, never the head.
+async fn cited_shapes(
+    pool: &SqlitePool,
+    document: &DocumentRef,
+) -> SpokeResult<BTreeMap<(String, u64), Compiled>> {
+    let rows = sqlx::query(
+        "SELECT section_id, cited_version, cited_fingerprint, cited_digest \
+         FROM finding_evidence \
+         WHERE document_collection = ? AND document_entry_id = ?",
+    )
+    .bind(&document.collection)
+    .bind(&document.entry_id)
+    .fetch_all(pool)
+    .await;
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(error) => return storage("the cited shapes could not be read", &error),
+    };
+    let mut found = BTreeMap::new();
+    for row in &rows {
+        let section: String = row.get("section_id");
+        let version: Option<i64> = row.get("cited_version");
+        let fingerprint: Option<String> = row.get("cited_fingerprint");
+        let digest: Option<String> = row.get("cited_digest");
+        // A section-level row stores its cited section's fingerprint; a document-level one stores
+        // the whole-document digest. Only the fingerprint matters to classification, which no
+        // longer re-derives a document-level finding from a cited shape.
+        if let (Some(fingerprint), Some(version)) = (fingerprint, version) {
+            found
+                .entry((section.clone(), version as u64))
+                .or_insert_with(|| Compiled {
+                    digest: String::new(),
+                    fingerprints: BTreeMap::new(),
+                })
+                .fingerprints
+                .insert(section, fingerprint);
+        }
+        let _ = digest;
+    }
+    SpokeResult::Ok(found)
+}
+
+/// One compiled shape as the same value a projection supplies.
+fn compiled_of(shape: ProjectedShape) -> Compiled {
+    Compiled {
+        digest: shape.digest,
+        fingerprints: shape.fingerprints,
     }
 }
 
@@ -869,16 +962,15 @@ async fn declarations(
                     .target
                     .clone()
                     .expect("the shape check above admitted only a target-carrying kind");
-                match ok!(head_of(shapes.store, &target).await) {
-                    Some(head) if !head.deleted => {
-                        let target_head = ok!(shapes.at(&target, head.version).await);
-                        Successor {
-                            section: binding.to_section.clone(),
-                            fingerprint: target_head.fingerprints.get(&binding.to_section).cloned(),
-                            document: target,
-                        }
-                    }
-                    _ => Successor {
+                // `Shapes::head` answers the source from its projection, so a split naming its own
+                // document costs no blob read and cannot recompile the source.
+                match ok!(shapes.head(&target).await) {
+                    Some((_, target_head)) => Successor {
+                        section: binding.to_section.clone(),
+                        fingerprint: target_head.fingerprints.get(&binding.to_section).cloned(),
+                        document: target,
+                    },
+                    None => Successor {
                         document: target,
                         section: binding.to_section.clone(),
                         fingerprint: None,

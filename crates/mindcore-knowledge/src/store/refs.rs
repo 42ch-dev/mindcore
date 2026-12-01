@@ -248,7 +248,14 @@ pub fn operation_of(name: &str, namespace: &str) -> Option<OperationId> {
     let first = segments.next().filter(|segment| !segment.is_empty())?;
     match segments.next() {
         Some(second) if !second.is_empty() => {
-            if segments.next().is_some() || !is_request_digest(second) {
+            // Both segments must be spelled the way the store writes them. A principal that is not
+            // its own canonical encoding would build a different ref on every later use, which is
+            // the refusal `ref_suffix` raises at the write — raised here too, so a listing never
+            // hands a caller an id the store would then reject.
+            if segments.next().is_some()
+                || !is_request_digest(second)
+                || enc("principal id", &dec(first)).ok()? != first
+            {
                 return None;
             }
             Some(OperationId::Qualified {
@@ -514,6 +521,33 @@ mod tests {
             operation_of("refs/mindcore/settled/op%20%201", "settled"),
             Some(OperationId::Bare("op  1".to_owned())),
             "an escape in uppercase hex is the canonical spelling"
+        );
+        // A qualified principal must be its own canonical encoding, as the write enforces. A
+        // non-canonical escape would enter a listing and fail only when a caller rebuilt its ref.
+        let digest = crate::digest::digest(b"req/1");
+        assert_eq!(
+            operation_of(
+                &format!("refs/mindcore/settled/peer%2eacme/{digest}"),
+                "settled"
+            ),
+            None,
+            "a non-canonical principal is not a qualified id"
+        );
+        assert_eq!(
+            operation_of(
+                &format!("refs/mindcore/settled/peer%2Facme/{digest}"),
+                "settled"
+            ),
+            Some(OperationId::Qualified {
+                principal: "peer%2Facme".to_owned(),
+                request_digest: digest.clone(),
+            }),
+            "a canonical escaped principal is admitted"
+        );
+        // Three segments are never an operation id.
+        assert_eq!(
+            operation_of(&format!("refs/mindcore/settled/a/b/{digest}"), "settled"),
+            None
         );
         // Two candidates of one document under one attempt never collide.
         let other =

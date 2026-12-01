@@ -50,6 +50,7 @@ fn evidence(owner: &Owner<'_>, section_id: &str, kind: &str, version: i64) -> Ev
         evidence: json!({"successors": [], "auto_repairable": false}),
         compiler_version: COMPILER.to_string(),
         cited: Cited {
+            version: Some(version as u64),
             fingerprint: Some("0".repeat(32)),
             digest: None,
         },

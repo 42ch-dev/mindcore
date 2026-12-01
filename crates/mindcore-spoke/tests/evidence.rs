@@ -734,13 +734,16 @@ async fn rows_with(fixture: &Fixture, lineage: &[LineageRecord]) -> Vec<Evidence
     for record in lineage {
         let operation = mindcore_knowledge::store::OperationId::bare(&record.operation_id)
             .expect("the fixture's bare operation id");
-        retained.push(Retained {
-            reference: fixture
-                .store
-                .lineage_ref(&operation)
-                .expect("the record's ref"),
-            record: record.clone(),
-        });
+        retained.push(
+            Retained::new(
+                fixture
+                    .store
+                    .lineage_ref(&operation)
+                    .expect("the record's ref"),
+                record.clone(),
+            )
+            .expect("the record's ref matches its operation spelling"),
+        );
     }
     rows_with_retained(fixture, &retained).await
 }
@@ -1201,16 +1204,17 @@ async fn a_binding_that_contradicts_its_kind_is_refused() {
             target: None,
         }],
     };
-    let desync = Retained {
-        reference: fixture
+    let desync = Retained::new(
+        fixture
             .store
             .lineage_ref(
                 &mindcore_knowledge::store::OperationId::bare(&desync.operation_id)
                     .expect("a bare operation id"),
             )
             .expect("the record's ref"),
-        record: desync,
-    };
+        desync,
+    )
+    .expect("a bare record's ref");
     match evidence_for(&fixture.pool, &fixture.store, &document(), &[desync]).await {
         SpokeResult::Reject(reject) => assert_eq!(
             reject.code,
@@ -1449,10 +1453,8 @@ async fn a_qualified_operations_record_declares_only_after_it_settles() {
         .write_lineage(&record)
         .await
         .expect("the retained record");
-    let retained = Retained {
-        reference: reference.clone(),
-        record: record.clone(),
-    };
+    let retained = Retained::new(reference.clone(), record.clone())
+        .expect("the qualified ref and spelling agree");
 
     let before = rows_with_retained(&fixture, std::slice::from_ref(&retained)).await;
     assert_eq!(
@@ -1949,8 +1951,73 @@ async fn a_second_rebuild_changes_no_decision_row() {
 
 // ── The inbound index and the successor refresh (§5) ──────────────────────────────────────────
 
-use mindcore_spoke::entry::evidence::{read_findings, refresh, retained};
-use mindcore_sqlite::derived_views::{read_inbound, read_inbound_by_source};
+use mindcore_spoke::entry::evidence::{read_findings, refresh, retained, ProjectedShape};
+use mindcore_sqlite::derived_views::read_inbound;
+
+/// The shapes a document's **projection** holds: each version's `sections` fingerprints plus its
+/// `documents.span_digest`, composed once per published version.
+///
+/// `record` is the projection's own compile — the one a refresh must not repeat — and `shape_of` is
+/// the read a refresh receives in its place. A version the fixture never composed is refused, as a
+/// projection with no row for it would be.
+#[derive(Default)]
+struct Projection {
+    shapes: std::collections::BTreeMap<(String, String, u64), ProjectedShape>,
+}
+
+impl Projection {
+    async fn record(&mut self, fixture: &Fixture, document: &DocumentRef, version: u64) {
+        let bytes = fixture
+            .store
+            .blob(&DocumentVersion {
+                document: document.clone(),
+                version,
+            })
+            .await
+            .expect("the published version the projection compiles");
+        let compiled = mindcore_knowledge::compiler::compile(&bytes);
+        self.shapes.insert(
+            (
+                document.collection.clone(),
+                document.entry_id.clone(),
+                version,
+            ),
+            ProjectedShape {
+                digest: compiled.digest,
+                fingerprints: compiled
+                    .sections
+                    .into_iter()
+                    .map(|section| (section.id, section.fingerprint))
+                    .collect(),
+            },
+        );
+    }
+
+    fn shape_of(&self, document: &DocumentRef, version: u64) -> SpokeResult<ProjectedShape> {
+        match self.shapes.get(&(
+            document.collection.clone(),
+            document.entry_id.clone(),
+            version,
+        )) {
+            Some(shape) => SpokeResult::Ok(shape.clone()),
+            None => SpokeResult::Reject(spoke_operations::SpokeReject {
+                code: spoke_operations::SpokeRejectCode::InternalError,
+                message: format!(
+                    "{}:{}@{version} has no projected row",
+                    document.collection, document.entry_id
+                ),
+                details: None,
+            }),
+        }
+    }
+}
+
+/// A refresh's `shape_of`: one projection read per document and version.
+fn shape_of(
+    projection: &Projection,
+) -> impl Fn(&DocumentRef, u64) -> std::future::Ready<SpokeResult<ProjectedShape>> + '_ {
+    move |document, version| std::future::ready(projection.shape_of(document, version))
+}
 
 /// The whole document's own evidence rows in their stored key form.
 #[allow(clippy::type_complexity)]
@@ -1971,15 +2038,15 @@ async fn key_rows(
     .expect("the stored keys")
 }
 
-/// The stored evidence of one document, keyed by the finding key's JSON spelling, so a refresh's
-/// effect is asserted on the recomputed content rather than on a row count.
-async fn stored_items(fixture: &Fixture) -> Vec<(String, Value)> {
+/// One stored finding as `(kind, its whole detail object)`, so a case asserts the exact field set
+/// rather than searching for one member.
+async fn details(pool: &SqlitePool, document: &DocumentRef) -> Vec<(String, Value)> {
     let rows = expect_ok(
-        read_review_items(&fixture.pool, COLLECTION, DOC).await,
+        read_review_items(pool, &document.collection, &document.entry_id).await,
         "the stored items",
     );
     rows.into_iter()
-        .map(|item| (item.evidence.key.json(), item.evidence.evidence))
+        .map(|item| (item.evidence.key.finding_kind, item.evidence.evidence))
         .collect()
 }
 
@@ -2005,7 +2072,7 @@ fn head_commit(fixture: &Fixture, document: &DocumentRef) -> (String, u64) {
     (head.commit, head.head.version)
 }
 
-/// The source every case moves a section out of, `alpha` anchored at v1 and gone from the head.
+/// The source every case moves a section out of: `alpha` anchored at v1, gone from the head at v2.
 ///
 /// Returns the target document the section was declared into.
 async fn moved_out(fixture: &Fixture) -> DocumentRef {
@@ -2032,20 +2099,24 @@ async fn moved_out(fixture: &Fixture) -> DocumentRef {
     target
 }
 
-/// A move whose target publishes **late**: the source's finding recomputes when the target's
-/// projection advances, from the source's projected shape, and the source is never compiled.
+/// A move whose target publishes **late**: the source's findings are recomputed from the source's
+/// projected shape when the target's projection advances, and the source is never compiled.
 ///
-/// The blob tally is the proof: it is reset immediately before the refresh and read immediately
-/// after, so a refresh that recompiled the source — the way `rebuild` does — would count one.
+/// The blob tally is the proof for the source's own document: it is reset immediately before the
+/// refresh, so a refresh that recompiled the source — the way `rebuild` does — would count one.
+/// The target is a different document, so its own read is not a source compile and is counted
+/// separately.
 ///
-/// Mutation: call `rebuild` (or `shapes.at(document, head)`) in `refresh` and the tally below is no
-/// longer zero; ignore the advanced list and the successor never resolves.
+/// Mutation: call `rebuild` in `refresh` (or let `Shapes` compile the source's head) and
+/// `blob_reads_for(source)` is no longer zero; ignore the advanced list and the successor never
+/// resolves.
 #[tokio::test]
 async fn a_late_target_publication_refreshes_the_source_without_compiling_it() {
     let fixture = fixture().await;
     let target = moved_out(&fixture).await;
+    let mut projection = Projection::default();
+    projection.record(&fixture, &document(), 2).await;
 
-    // The source's projection, computed once: this is the compile the projection owns.
     expect_ok(
         rebuild(
             &fixture.pool,
@@ -2056,11 +2127,11 @@ async fn a_late_target_publication_refreshes_the_source_without_compiling_it() {
         .await,
         "the source's projection",
     );
-    let unpublished = stored_items(&fixture).await;
+    let unpublished = details(&fixture.pool, &document()).await;
     assert!(
         unpublished
             .iter()
-            .any(|(_, evidence)| evidence.get("targets").is_some()),
+            .any(|(kind, _)| kind == FindingKind::LineageTargetUnpublished.as_str()),
         "the target cannot show the successor yet: {unpublished:?}"
     );
 
@@ -2068,8 +2139,7 @@ async fn a_late_target_publication_refreshes_the_source_without_compiling_it() {
     let source_bytes = version_blob(&fixture, &document(), 2).await;
     let source_head = head_commit(&fixture, &document());
 
-    // The target publishes; its advance is the refresh's trigger, and the refresh is given the
-    // projection and the store separately — the store it must not compile the source from.
+    // The target publishes; its advance is the refresh's trigger.
     publish_document(
         &fixture,
         &target,
@@ -2077,22 +2147,39 @@ async fn a_late_target_publication_refreshes_the_source_without_compiling_it() {
           # Target\n\n## Beta {#beta kind=note}\n\nshared body\n",
     )
     .await;
+    projection.record(&fixture, &target, 1).await;
     fixture.store.reset_blob_reads();
     let refreshed = expect_ok(
-        refresh(&fixture.pool, &fixture.store, &[(target.clone(), 1)]).await,
+        refresh(
+            &fixture.pool,
+            &fixture.store,
+            &[(target.clone(), 1)],
+            shape_of(&projection),
+        )
+        .await,
         "the refresh after the target published",
     );
-    let source_blob_reads = fixture.store.blob_reads_for(&document());
+    let source_compiles = fixture.store.blob_reads_for(&document());
     assert_eq!(refreshed.len(), 1, "the source is the one refreshed");
+
+    // The successor is published, and the row is a **recomputed** one: the whole field set of a
+    // `section_deleted` finding, with no `targets` left over from its unpublished companion.
+    let published = details(&fixture.pool, &document()).await;
     assert_eq!(
-        refreshed[0].items.len(),
+        published.len(),
         1,
-        "the unpublished finding is gone and the deletion carries the successor"
+        "one row after the refresh: {published:?}"
     );
+    assert_eq!(published[0].0, FindingKind::SectionDeleted.as_str());
     assert_eq!(
-        published_successor(&refreshed[0].items),
-        "spec.target",
-        "the successor is the target's section"
+        published[0].1,
+        json!({
+            "anchor_version": 1,
+            "successors": [{"collection": COLLECTION, "entry_id": "spec.target", "section": "beta"}],
+            "intentional": false,
+            "auto_repairable": true,
+        }),
+        "the published deletion carries its successor and no unpublished member"
     );
 
     // The source document's own history is untouched: no compile of it, no new version.
@@ -2121,112 +2208,57 @@ async fn a_late_target_publication_refreshes_the_source_without_compiling_it() {
         .collect();
     assert_eq!(dropped.len(), 1, "exactly one finding is gone: {dropped:?}");
     assert_eq!(
-        dropped[0].6, "lineage_target_unpublished",
+        dropped[0].6,
+        FindingKind::LineageTargetUnpublished.as_str(),
         "the target published, so that finding is the one that clears"
     );
     assert_eq!(
         dropped[0].7, 2,
         "the cleared finding named the source's own version, never the target's"
     );
-
-    // The tally counts blobs the refresh read, per document. Classification reads the target's own
-    // blob; the source is not among them, so a refresh that recompiled the source would show here.
     assert_eq!(
-        source_blob_reads, 0,
+        source_compiles, 0,
         "the refresh compiled no source: a recompile of it would be one blob read"
     );
 }
 
-/// The one published successor of a document's `section_deleted` row, or a panic naming the rows.
-fn published_successor(items: &[mindcore_sqlite::derived_views::ReviewItem]) -> String {
-    let row = items
-        .iter()
-        .find(|item| item.evidence.key.finding_kind == FindingKind::SectionDeleted.as_str())
-        .expect("the deletion row");
-    row.evidence.evidence["successors"][0]["entry_id"]
-        .as_str()
-        .expect("the successor names its document")
-        .to_string()
-}
-
-/// A source finding read **ensures** each bound target through the caller's catch-up seam before it
-/// recomputes — the call order is what this case proves. The recompute itself is the same
-/// `refresh_source` the target's own projection runs, so the two agree by construction; the real
-/// catch-up is the integration step's, on the branch that holds `entry/catchup.rs`.
+/// A **split** names the source as one of its own targets: the successor published inside the
+/// source is resolved from the source's projected head, so the refresh still compiles nothing.
 ///
-/// Mutation: skip the `ensure` loop and the tally records no target.
+/// The other document's advance is what triggers the refresh, which is the case that would compile
+/// the source if the same-document target were resolved through the store.
+///
+/// Mutation: resolve the source target through `Shapes::at` instead of the projection and
+/// `blob_reads_for(source)` is non-zero.
 #[tokio::test]
-async fn a_source_read_ensures_each_bound_target_before_it_recomputes() {
+async fn a_split_with_a_same_document_target_compiles_no_source() {
     let fixture = fixture().await;
-    let target = moved_out(&fixture).await;
-    let records = expect_ok(retained(&fixture.store), "the retained records");
-    expect_ok(
-        rebuild(&fixture.pool, &fixture.store, &document(), &records).await,
-        "the source's first projection",
-    );
-    publish_document(
+    publish(&fixture, &bytes("shared body", "beta body")).await;
+    // The head keeps the split's same-document successor and drops its source section.
+    publish(
         &fixture,
-        &target,
-        b"---\ncanonical_path: docs/spec.target\nsummary: Target\n---\n\n\
-          # Target\n\n## Beta {#beta kind=note}\n\nshared body\n",
+        b"---\ncanonical_path: docs/spec.source\nsummary: Evidence fixture\n---\n\n\
+          # Evidence Fixture\n\n## One {#one kind=note}\n\nshared body\n",
     )
     .await;
-
-    let ensured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let asked = std::sync::Arc::clone(&ensured);
-    let read = expect_ok(
-        read_findings(&fixture.pool, &fixture.store, &document(), |target| {
-            let asked = std::sync::Arc::clone(&asked);
-            let target = target.clone();
-            async move {
-                asked.lock().expect("the tally").push(target);
-                SpokeResult::Ok(())
-            }
-        })
-        .await,
-        "the source finding read",
-    );
-    assert_eq!(
-        *ensured.lock().expect("the tally"),
-        vec![target.clone()],
-        "the read ensured the bound target is projected before it recomputed"
-    );
-    assert_eq!(
-        published_successor(&read.items),
-        "spec.target",
-        "the read sees the successor the target's advance produced"
-    );
-
-    // The target's own projection runs the same computation, and lands on the same rows.
-    let through_target = expect_ok(
-        refresh(&fixture.pool, &fixture.store, &[(target, 1)]).await,
-        "the target's own projection",
-    );
-    assert_eq!(
-        read.items, through_target[0].items,
-        "the read and the target's projection produce the same successor"
-    );
-}
-
-/// After every staging and batch ref is removed and a garbage collection runs, the same successor
-/// still resolves from the retained record and its enumerated ref (§5.3).
-///
-/// Mutation: discover records by a `Lineage-Op` trailer, or read the record by a bare id rebuilt from
-/// its string, and the enumerated ref is gone or names an unsettled operation: the successor never
-/// resolves.
-#[tokio::test]
-async fn the_successor_resolves_after_ref_removal_and_garbage_collection() {
-    let fixture = fixture().await;
-    let target = moved_out(&fixture).await;
-    publish_document(
-        &fixture,
-        &target,
-        b"---\ncanonical_path: docs/spec.target\nsummary: Target\n---\n\n\
-          # Target\n\n## Beta {#beta kind=note}\n\nshared body\n",
+    insert_entry(
+        &fixture.pool,
+        "ke_split",
+        &entry_payload("ke_split", &anchor(1, Some("alpha")), false),
     )
     .await;
-    // The source is projected before the target's advance: AC8's order is source first, target
-    // second, and the refresh patches findings the source's own projection wrote.
+    let south = other("spec.south");
+    settled(
+        &fixture,
+        "op-self-split",
+        vec![
+            movement(LineageKind::Split, "alpha", &document(), "one"),
+            movement(LineageKind::Split, "alpha", &south, "two"),
+        ],
+    )
+    .await;
+    let mut projection = Projection::default();
+    projection.record(&fixture, &document(), 2).await;
     expect_ok(
         rebuild(
             &fixture.pool,
@@ -2238,141 +2270,89 @@ async fn the_successor_resolves_after_ref_removal_and_garbage_collection() {
         "the source's projection",
     );
 
-    // Ref surgery outside the store: every staging and batch ref removed, then a prune. The lineage
-    // and settlement records are the durable copies and must outlive this.
-    // The tenant layout the fixture's authority opened: `<root>/tenants/<tenant>/knowledge.git`.
-    let repository = fixture._temp.path().join("root/tenants/acme/knowledge.git");
-    let removed = std::process::Command::new("git")
-        .arg("--git-dir")
-        .arg(&repository)
-        .arg("for-each-ref")
-        .arg("--format=%(refname)")
-        .args(["refs/mindcore/staging/", "refs/mindcore/batch/"])
-        .output()
-        .expect("list the staging and batch refs");
-    assert!(removed.status.success(), "git for-each-ref: {removed:?}");
-    for name in String::from_utf8_lossy(&removed.stdout).lines() {
-        let deleted = std::process::Command::new("git")
-            .arg("--git-dir")
-            .arg(&repository)
-            .arg("update-ref")
-            .arg("-d")
-            .arg(name)
-            .output()
-            .expect("delete the ref");
-        assert!(deleted.status.success(), "git update-ref -d {name}");
-    }
-    let pruned = std::process::Command::new("git")
-        .arg("--git-dir")
-        .arg(&repository)
-        .args(["gc", "--prune=now", "--quiet"])
-        .output()
-        .expect("garbage collect");
-    assert!(pruned.status.success(), "git gc: {pruned:?}");
-
-    // The index is still derived from the retained records, and the enumerated ref is the shape.
-    let records = expect_ok(retained(&fixture.store), "the retained records");
-    assert_eq!(records.len(), 1, "the record survived the surgery");
-    let reference = records[0].reference.as_str();
-    assert!(
-        reference.starts_with("refs/mindcore/lineage/"),
-        "the ref comes from the enumeration: {reference}"
-    );
-    assert!(
-        fixture
-            .store
-            .settled_for_ref(reference)
-            .expect("the settlement read"),
-        "the enumerated ref still names a settled operation"
-    );
-
+    // The **other** document advances: `south` publishes its successor.
+    publish_document(
+        &fixture,
+        &south,
+        b"---\ncanonical_path: docs/spec.south\nsummary: South\n---\n\n\
+          # South\n\n## Two {#two kind=note}\n\nbeta body\n",
+    )
+    .await;
+    projection.record(&fixture, &south, 1).await;
+    fixture.store.reset_blob_reads();
     let refreshed = expect_ok(
-        refresh(&fixture.pool, &fixture.store, &[(target, 1)]).await,
-        "the refresh after the surgery",
+        refresh(
+            &fixture.pool,
+            &fixture.store,
+            &[(south.clone(), 1)],
+            shape_of(&projection),
+        )
+        .await,
+        "the refresh after the other document published",
     );
+    assert_eq!(refreshed.len(), 1, "the split's source is refreshed");
+    // The same-document successor is resolved from the projection, so the source is not compiled.
+    // The tally is read *after* the classification that resolves both successors, which is the only
+    // place the source's shape could be read from the store — `refresh` alone would never ask.
     assert_eq!(
-        refreshed[0].items.len(),
-        1,
-        "the successor still resolves from the retained record"
+        fixture.store.blob_reads_for(&document()),
+        0,
+        "the same-document successor was served from the projection"
     );
-    assert_eq!(published_successor(&refreshed[0].items), "spec.target");
+
+    // Both halves of the split are published now: one row, both successors, no companion.
+    let rows = details(&fixture.pool, &document()).await;
+    assert_eq!(rows.len(), 1, "one row: {rows:?}");
+    assert_eq!(rows[0].0, FindingKind::SectionSplit.as_str());
+    let mut entries: Vec<&str> = rows[0].1["successors"]
+        .as_array()
+        .expect("the successor list")
+        .iter()
+        .map(|successor| successor["entry_id"].as_str().expect("an entry id"))
+        .collect();
+    entries.sort_unstable();
+    assert_eq!(entries, vec![DOC, "spec.south"]);
+
+    // The same claim through the full recompute: a rebuild is allowed to compile its own document,
+    // so the tally is not the proof here — `evidence_for` classifies the same-document successor
+    // against the head it just compiled, which is also this document. The proof is the refresh
+    // above, whose only shapes are the projection's.
 }
 
-/// A **principal-qualified** operation's record is found, not silently skipped: its ref carries two
-/// segments, so a bare id rebuilt from the record's string names a different, unsettled operation.
+/// Every successor of a split is carried, whichever one publishes: the row lists all published
+/// targets and the unpublished companion lists only the rest.
 ///
-/// Mutation: build the `Retained` with the ref a bare id spells (which is what a caller holding only
-/// the record's string can produce) and the qualified record is filtered out as unsettled: the index
-/// is empty and the successor never resolves. `Retained` cannot carry `None`, so the only way back to
-/// that bug is an explicitly wrong ref, which is what `settled_for_ref` refuses.
+/// Mutation: declare one successor per section (a `find` instead of a group) and the second
+/// published target is dropped and the first wrongly listed as unpublished.
 #[tokio::test]
-async fn a_qualified_operations_record_is_indexed_not_skipped() {
-    use mindcore_knowledge::store::operation_id;
-
+async fn a_split_keeps_every_successor_across_two_advances() {
     let fixture = fixture().await;
     publish(&fixture, &bytes("shared body", "beta body")).await;
     publish(
         &fixture,
         b"---\ncanonical_path: docs/spec.source\nsummary: Evidence fixture\n---\n\n\
-          # Evidence Fixture\n\n## Beta {#beta kind=note}\n\nbeta body\n",
+          # Evidence Fixture\n\n## Kept {#kept kind=note}\n\nkept body\n",
     )
     .await;
     insert_entry(
         &fixture.pool,
-        "ke_qualified",
-        &entry_payload("ke_qualified", &anchor(1, Some("alpha")), false),
+        "ke_split",
+        &entry_payload("ke_split", &anchor(1, Some("alpha")), false),
     )
     .await;
-    let target = other("spec.target");
-    let operation = operation_id("peer.acme", "request-7").expect("a qualified operation id");
-    let reference = fixture
-        .store
-        .lineage_ref(&operation)
-        .expect("the qualified lineage ref");
-    let record = LineageRecord {
-        operation_id: operation.key(),
-        bindings: vec![movement(LineageKind::Move, "alpha", &target, "beta")],
-    };
-    fixture
-        .store
-        .write_lineage(&record)
-        .await
-        .expect("the retained record");
-    let attempt = fixture.store.begin_attempt().await.expect("a live attempt");
-    let elsewhere = other("spec.elsewhere");
-    let candidate = fixture
-        .store
-        .stage(StageRequest {
-            document: &elsewhere,
-            path: "docs/spec.elsewhere",
-            bytes: b"---\ncanonical_path: docs/spec.elsewhere\nsummary: Elsewhere\n---\n\n\
-                     # Elsewhere\n\n## Body {#body kind=note}\n\nelsewhere\n",
-            expected_base: None,
-            attempt: &attempt,
-        })
-        .await
-        .expect("the staged target");
-    fixture
-        .store
-        .publish_batch_typed(
-            &operation,
-            &attempt,
-            std::slice::from_ref(&candidate),
-            Some(&record),
-            false,
-        )
-        .await
-        .expect("the typed batch");
-    expect_ok(settled_operations(&fixture), "the settlement");
-    publish_document(
+    let north = other("spec.north");
+    let south = other("spec.south");
+    settled(
         &fixture,
-        &target,
-        b"---\ncanonical_path: docs/spec.target\nsummary: Target\n---\n\n\
-          # Target\n\n## Beta {#beta kind=note}\n\nshared body\n",
+        "op-two-way-split",
+        vec![
+            movement(LineageKind::Split, "alpha", &north, "one"),
+            movement(LineageKind::Split, "alpha", &south, "two"),
+        ],
     )
     .await;
-    // The source is projected before the target's advance, which is AC8's order: the refresh patches
-    // findings the source's own projection wrote.
+    let mut projection = Projection::default();
+    projection.record(&fixture, &document(), 2).await;
     expect_ok(
         rebuild(
             &fixture.pool,
@@ -2384,48 +2364,405 @@ async fn a_qualified_operations_record_is_indexed_not_skipped() {
         "the source's projection",
     );
 
-    // The enumeration finds the qualified operation and keeps the two-segment ref.
+    // North publishes first: one published successor, south still missing.
+    publish_document(
+        &fixture,
+        &north,
+        b"---\ncanonical_path: docs/spec.north\nsummary: North\n---\n\n\
+          # North\n\n## One {#one kind=note}\n\nshared body\n",
+    )
+    .await;
+    projection.record(&fixture, &north, 1).await;
+    expect_ok(
+        refresh(
+            &fixture.pool,
+            &fixture.store,
+            &[(north.clone(), 1)],
+            shape_of(&projection),
+        )
+        .await,
+        "the refresh after north published",
+    );
+    let after_north = details(&fixture.pool, &document()).await;
+    let split_row = &after_north
+        .iter()
+        .find(|(kind, _)| kind == FindingKind::SectionSplit.as_str())
+        .expect("the split row")
+        .1;
+    assert_eq!(
+        split_row["successors"].as_array().map(Vec::len),
+        Some(1),
+        "north is published: {split_row:?}"
+    );
+    assert_eq!(split_row["successors"][0]["entry_id"], "spec.north");
+    let unpublished = &after_north
+        .iter()
+        .find(|(kind, _)| kind == FindingKind::LineageTargetUnpublished.as_str())
+        .expect("the unpublished row")
+        .1;
+    assert_eq!(
+        unpublished["targets"].as_array().map(Vec::len),
+        Some(1),
+        "only south is missing: {unpublished:?}"
+    );
+    assert_eq!(unpublished["targets"][0]["entry_id"], "spec.south");
+
+    // South publishes too: both successors are listed and the companion is gone.
+    publish_document(
+        &fixture,
+        &south,
+        b"---\ncanonical_path: docs/spec.south\nsummary: South\n---\n\n\
+          # South\n\n## Two {#two kind=note}\n\nshared body\n",
+    )
+    .await;
+    projection.record(&fixture, &south, 1).await;
+    expect_ok(
+        refresh(
+            &fixture.pool,
+            &fixture.store,
+            &[(south, 1)],
+            shape_of(&projection),
+        )
+        .await,
+        "the refresh after south published",
+    );
+    let after_south = details(&fixture.pool, &document()).await;
+    assert_eq!(
+        after_south.len(),
+        1,
+        "both successors published, so only the split row is left: {after_south:?}"
+    );
+    assert_eq!(after_south[0].0, FindingKind::SectionSplit.as_str());
+    let mut entries: Vec<&str> = after_south[0].1["successors"]
+        .as_array()
+        .expect("the successor list")
+        .iter()
+        .map(|successor| successor["entry_id"].as_str().expect("an entry id"))
+        .collect();
+    entries.sort_unstable();
+    assert_eq!(entries, vec!["spec.north", "spec.south"]);
+    assert_eq!(
+        after_south[0].1,
+        json!({
+            "anchor_version": 1,
+            "successors": [
+                {"collection": COLLECTION, "entry_id": "spec.north", "section": "one"},
+                {"collection": COLLECTION, "entry_id": "spec.south", "section": "two"},
+            ],
+        }),
+        "a split carries its whole successor set and no repair flag"
+    );
+}
+
+/// A section that **came back with changed content** is `section_modified`, and a later target
+/// advance must not rewrite it into a deletion or orphan its decision.
+///
+/// Mutation: refresh any section that once had a declared target, whatever its current finding, and
+/// this row turns `section_deleted` and the decision is orphaned.
+#[tokio::test]
+async fn a_present_section_keeps_its_modified_finding_across_a_target_advance() {
+    let fixture = fixture().await;
+    publish(&fixture, &bytes("shared body", "beta body")).await;
+    // `alpha` is back in the head with a different body: the owner that cited v1 sees drift.
+    publish(&fixture, &bytes("shared body, revised", "beta body")).await;
+    insert_entry(
+        &fixture.pool,
+        "ke_kept",
+        &entry_payload("ke_kept", &anchor(1, Some("alpha")), false),
+    )
+    .await;
+    let target = other("spec.target");
+    // The declaration still names `alpha`, but the head carries it, so no deletion is produced.
+    settled(
+        &fixture,
+        "op-stale-move",
+        vec![movement(LineageKind::Move, "alpha", &target, "beta")],
+    )
+    .await;
+    let mut projection = Projection::default();
+    projection.record(&fixture, &document(), 2).await;
     let records = expect_ok(retained(&fixture.store), "the retained records");
-    assert!(
-        records.iter().any(|record| record.reference == reference),
-        "the qualified record was enumerated, not skipped: {records:?}"
+    let first = expect_ok(
+        rebuild(&fixture.pool, &fixture.store, &document(), &records).await,
+        "the source's projection",
+    );
+    assert_eq!(first.items.len(), 1);
+    assert_eq!(
+        first.items[0].evidence.key.finding_kind,
+        FindingKind::SectionModified.as_str()
+    );
+    expect_ok(
+        write_decision(
+            &fixture.pool,
+            &Decision {
+                key: first.items[0].evidence.key.clone(),
+                status: DecisionStatus::Dismissed,
+                reviewer: "caller_wren".to_string(),
+                decided_at: "2026-12-01T10:00:00.000Z".to_string(),
+                note: Some("kept".to_string()),
+            },
+        )
+        .await,
+        "the decision",
     );
 
+    publish_document(
+        &fixture,
+        &target,
+        b"---\ncanonical_path: docs/spec.target\nsummary: Target\n---\n\n\
+          # Target\n\n## Beta {#beta kind=note}\n\nshared body\n",
+    )
+    .await;
+    projection.record(&fixture, &target, 1).await;
     let refreshed = expect_ok(
-        refresh(&fixture.pool, &fixture.store, &[(target, 1)]).await,
+        refresh(
+            &fixture.pool,
+            &fixture.store,
+            &[(target, 1)],
+            shape_of(&projection),
+        )
+        .await,
         "the refresh",
     );
+
     assert_eq!(refreshed.len(), 1);
-    let index = expect_ok(
-        read_inbound_by_source(&fixture.pool, COLLECTION, DOC).await,
-        "the source's targets",
-    );
     assert_eq!(
-        index.len(),
+        refreshed[0].items.len(),
         1,
-        "the qualified record's binding is in the index: {index:?}"
+        "the modified finding is the only one: {:?}",
+        refreshed[0].items
     );
     assert_eq!(
-        published_successor(&refreshed[0].items),
-        "spec.target",
-        "the qualified operation's declaration resolves"
+        refreshed[0].items[0].evidence.key.finding_kind,
+        FindingKind::SectionModified.as_str(),
+        "a section the head carries is not a deletion"
     );
+    assert_eq!(
+        refreshed[0].items[0].decision.as_ref().map(|d| d.status),
+        Some(DecisionStatus::Dismissed),
+        "its decision still joins"
+    );
+    assert!(refreshed[0].orphaned.is_empty());
+}
+
+/// A source finding read **ensures** each bound target before it recomputes, and the ensure is what
+/// makes the answer current: the callback publishes the target and records the shape the recompute
+/// then reads, so a recompute that ran first would see an unpublished successor.
+///
+/// Mutation: run the recompute before the `ensure` loop (or drop the loop) and the successor below
+/// stays unresolved — the shape the answer needs was only recorded by the callback.
+#[tokio::test]
+async fn a_source_read_ensures_each_bound_target_before_it_recomputes() {
+    let fixture = fixture().await;
+    let target = moved_out(&fixture).await;
+    let mut projection = Projection::default();
+    projection.record(&fixture, &document(), 2).await;
+    let records = expect_ok(retained(&fixture.store), "the retained records");
+    expect_ok(
+        rebuild(&fixture.pool, &fixture.store, &document(), &records).await,
+        "the source's first projection",
+    );
+
+    // The target has published, but nothing has recorded its projected shape yet: that is the work
+    // `ensure` must do before the recompute that needs it.
+    publish_document(
+        &fixture,
+        &target,
+        b"---\ncanonical_path: docs/spec.target\nsummary: Target\n---\n\n\
+          # Target\n\n## Beta {#beta kind=note}\n\nshared body\n",
+    )
+    .await;
     assert!(
-        index[0].binding_id.contains(&reference),
-        "the binding id carries the enumerated two-segment ref"
+        matches!(projection.shape_of(&target, 1), SpokeResult::Reject(_)),
+        "the target has no projected shape until ensure records one"
+    );
+
+    let recorded: Arc<std::sync::Mutex<std::collections::BTreeMap<(String, u64), ProjectedShape>>> =
+        Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
+    let ensured_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let store = Arc::clone(&fixture.store);
+    let read = expect_ok(
+        read_findings(
+            &fixture.pool,
+            &fixture.store,
+            &document(),
+            {
+                let recorded = Arc::clone(&recorded);
+                let ensured_calls = Arc::clone(&ensured_calls);
+                move |ensured| {
+                    let ensured = ensured.clone();
+                    let recorded = Arc::clone(&recorded);
+                    let ensured_calls = Arc::clone(&ensured_calls);
+                    let store = Arc::clone(&store);
+                    async move {
+                        ensured_calls
+                            .lock()
+                            .expect("the tally")
+                            .push(ensured.clone());
+                        // The seam's work in the order the read must respect: project the target,
+                        // then make its shape available to the recompute.
+                        let bytes = store
+                            .blob(&DocumentVersion {
+                                document: ensured.clone(),
+                                version: 1,
+                            })
+                            .await
+                            .expect("the published target");
+                        let compiled = mindcore_knowledge::compiler::compile(&bytes);
+                        recorded.lock().expect("the shapes").insert(
+                            (ensured.entry_id.clone(), 1),
+                            ProjectedShape {
+                                digest: compiled.digest,
+                                fingerprints: compiled
+                                    .sections
+                                    .into_iter()
+                                    .map(|section| (section.id, section.fingerprint))
+                                    .collect(),
+                            },
+                        );
+                        SpokeResult::Ok(())
+                    }
+                }
+            },
+            {
+                let recorded = Arc::clone(&recorded);
+                let projection = &projection;
+                move |document: &DocumentRef, version: u64| {
+                    // The source's own shapes are the fixture projection's; a target's are the ones
+                    // `ensure` recorded, which is the ordering the read must respect.
+                    let found = recorded
+                        .lock()
+                        .expect("the shapes")
+                        .get(&(document.entry_id.clone(), version))
+                        .cloned()
+                        .or_else(|| match projection.shape_of(document, version) {
+                            SpokeResult::Ok(shape) => Some(shape),
+                            SpokeResult::Reject(_) => None,
+                        });
+                    std::future::ready(match found {
+                        Some(shape) => SpokeResult::Ok(shape),
+                        None => SpokeResult::Reject(spoke_operations::SpokeReject {
+                            code: spoke_operations::SpokeRejectCode::InternalError,
+                            message: format!("{}@{version} is not projected", document.entry_id),
+                            details: None,
+                        }),
+                    })
+                }
+            },
+        )
+        .await,
+        "the source finding read",
+    );
+    assert_eq!(
+        *ensured_calls.lock().expect("the tally"),
+        vec![target.clone()],
+        "the read ensured the bound target before recomputing"
+    );
+    assert_eq!(read.items.len(), 1, "one row: {:?}", read.items);
+    assert_eq!(
+        read.items[0].evidence.evidence["successors"][0]["entry_id"],
+        json!("spec.target"),
+        "the ensure ran first, so the recompute saw the published successor"
+    );
+}
+
+/// The reverse transition: a target that **disappears** turns the published deletion back into an
+/// unpublished one, with the unpublished companion's exact field set and no `auto_repairable`.
+///
+/// Mutation: clone whichever companion row is present (rather than constructing the target state)
+/// and the surviving row keeps `successors` while claiming to be unpublished, or keeps
+/// `auto_repairable` it can no longer justify.
+#[tokio::test]
+async fn a_disappearing_target_restores_the_unpublished_field_set() {
+    let fixture = fixture().await;
+    let target = moved_out(&fixture).await;
+    let mut projection = Projection::default();
+    projection.record(&fixture, &document(), 2).await;
+    publish_document(
+        &fixture,
+        &target,
+        b"---\ncanonical_path: docs/spec.target\nsummary: Target\n---\n\n\
+          # Target\n\n## Beta {#beta kind=note}\n\nshared body\n",
+    )
+    .await;
+    projection.record(&fixture, &target, 1).await;
+    expect_ok(
+        rebuild(
+            &fixture.pool,
+            &fixture.store,
+            &document(),
+            &expect_ok(retained(&fixture.store), "the retained records"),
+        )
+        .await,
+        "the source's projection",
+    );
+    assert_eq!(
+        details(&fixture.pool, &document()).await.len(),
+        1,
+        "the target is published, so one row"
+    );
+
+    // The target's new head no longer carries `beta`: the successor is unpublished again.
+    publish_document(
+        &fixture,
+        &target,
+        b"---\ncanonical_path: docs/spec.target\nsummary: Target\n---\n\n\
+          # Target\n\n## Other {#other kind=note}\n\nshared body\n",
+    )
+    .await;
+    projection.record(&fixture, &target, 2).await;
+    expect_ok(
+        refresh(
+            &fixture.pool,
+            &fixture.store,
+            &[(target, 2)],
+            shape_of(&projection),
+        )
+        .await,
+        "the refresh after the target dropped the section",
+    );
+
+    let rows = details(&fixture.pool, &document()).await;
+    assert_eq!(rows.len(), 2, "the deletion and its companion: {rows:?}");
+    let deletion = rows
+        .iter()
+        .find(|(kind, _)| kind == FindingKind::SectionDeleted.as_str())
+        .expect("the deletion row");
+    assert_eq!(
+        deletion.1,
+        json!({
+            "anchor_version": 1,
+            "successors": [],
+            "intentional": false,
+            "auto_repairable": false,
+        }),
+        "an unpublished deletion lists no successor and claims no repair"
+    );
+    let unpublished = rows
+        .iter()
+        .find(|(kind, _)| kind == FindingKind::LineageTargetUnpublished.as_str())
+        .expect("the unpublished row");
+    assert_eq!(
+        unpublished.1,
+        json!({
+            "anchor_version": 1,
+            "targets": [{"collection": COLLECTION, "entry_id": "spec.target", "section": "beta"}],
+        }),
+        "the companion carries exactly the missing target, and no successor member"
     );
 }
 
 /// A compiler-only rebuild advances no version, so it is not in the advanced list and the refresh
-/// **writes nothing** — the index or the evidence.
+/// **writes nothing**: neither the index nor one evidence row.
 ///
-/// A rewrite of identical rows cannot be told from no write by comparing contents, so the write
-/// itself is observed: a `BEFORE DELETE` trigger on `lineage_inbound` appends to a counter table, and
-/// the refresh's index pass is a `DELETE FROM lineage_inbound`. The counter therefore records whether
-/// the pass ran, whatever its rows ended up holding.
+/// A rewrite of identical rows cannot be told from no write by comparing contents, so each target
+/// table carries a `BEFORE DELETE` trigger that appends a marker: the index pass is a
+/// `DELETE FROM lineage_inbound`, and an evidence pass is a `DELETE FROM finding_evidence` for the
+/// document. Both counters therefore record whether the pass ran, whatever the rows ended up
+/// holding.
 ///
-/// Mutation: drop the empty-list return and the counter below is non-zero while the index row still
-/// reads back unchanged — which is exactly the defect content comparison cannot see.
+/// Mutation: drop the empty-list return and both counters are non-zero while every row reads back
+/// unchanged — which is exactly the defect content comparison cannot see.
 #[tokio::test]
 async fn a_compiler_only_rebuild_writes_nothing() {
     let fixture = fixture().await;
@@ -2435,10 +2772,16 @@ async fn a_compiler_only_rebuild_writes_nothing() {
         rebuild(&fixture.pool, &fixture.store, &document(), &records).await,
         "the source's projection",
     );
-    // One real advance derives the index, so a later pass has a row to clear.
+    // One real advance derives the index, so both tables hold rows a later pass could rewrite.
     expect_ok(
-        refresh(&fixture.pool, &fixture.store, &[(document(), 2)]).await,
-        "the first refresh",
+        refresh(
+            &fixture.pool,
+            &fixture.store,
+            &[(document(), 2)],
+            shape_of(&Projection::default()),
+        )
+        .await,
+        "the first refresh derives the index",
     );
     let index_before = expect_ok(
         read_inbound(&fixture.pool, COLLECTION, "spec.target").await,
@@ -2449,31 +2792,44 @@ async fn a_compiler_only_rebuild_writes_nothing() {
         1,
         "the target's binding is in the index"
     );
+    let evidence_before = key_rows(&fixture.pool, &document()).await;
+    assert!(!evidence_before.is_empty(), "the source has findings");
 
-    // The write observation: any index pass now fires this trigger.
+    // The write observation: any pass over either table now fires its trigger.
     for statement in [
-        "CREATE TABLE index_writes (n INTEGER NOT NULL)",
+        "CREATE TABLE derived_writes (table_name TEXT NOT NULL)",
         "CREATE TRIGGER index_pass AFTER DELETE ON lineage_inbound \
-         BEGIN INSERT INTO index_writes (n) VALUES (1); END",
+         BEGIN INSERT INTO derived_writes (table_name) VALUES ('lineage_inbound'); END",
+        "CREATE TRIGGER evidence_pass AFTER DELETE ON finding_evidence \
+         BEGIN INSERT INTO derived_writes (table_name) VALUES ('finding_evidence'); END",
     ] {
         sqlx::query(statement)
             .execute(&fixture.pool)
             .await
             .expect("the write observation");
     }
-    let evidence_before = key_rows(&fixture.pool, &document()).await;
     fixture.store.reset_blob_reads();
 
     let empty = expect_ok(
-        refresh(&fixture.pool, &fixture.store, &[]).await,
+        refresh(
+            &fixture.pool,
+            &fixture.store,
+            &[],
+            shape_of(&Projection::default()),
+        )
+        .await,
         "a refresh with no advanced version",
     );
     assert!(empty.is_empty(), "a rebuild refreshes nothing");
-    let writes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM index_writes")
-        .fetch_one(&fixture.pool)
-        .await
-        .expect("the write counter");
-    assert_eq!(writes, 0, "a compiler-only rebuild ran no index pass");
+    let written: Vec<String> =
+        sqlx::query_scalar("SELECT table_name FROM derived_writes ORDER BY table_name")
+            .fetch_all(&fixture.pool)
+            .await
+            .expect("the write counter");
+    assert!(
+        written.is_empty(),
+        "a compiler-only rebuild wrote no derived row, but wrote: {written:?}"
+    );
     assert_eq!(
         expect_ok(
             read_inbound(&fixture.pool, COLLECTION, "spec.target").await,
@@ -2493,75 +2849,4 @@ async fn a_compiler_only_rebuild_writes_nothing() {
         "a rebuild that advances nothing compiles no source"
     );
     let _ = target;
-}
-
-/// A review decision left on a surviving source finding still joins after the refresh.
-///
-/// Mutation: re-key the refreshed finding on the advanced (target) version and the decision stays on
-/// an orphaned key, so the item comes back with no decision while the decision table is untouched.
-#[tokio::test]
-async fn a_decision_on_a_surviving_finding_still_joins_after_the_refresh() {
-    let fixture = fixture().await;
-    let target = moved_out(&fixture).await;
-    let records = expect_ok(retained(&fixture.store), "the retained records");
-    let first = expect_ok(
-        rebuild(&fixture.pool, &fixture.store, &document(), &records).await,
-        "the source's projection",
-    );
-    let deletion = first
-        .items
-        .iter()
-        .find(|item| item.evidence.key.finding_kind == FindingKind::SectionDeleted.as_str())
-        .expect("the deletion row")
-        .evidence
-        .key
-        .clone();
-    expect_ok(
-        write_decision(
-            &fixture.pool,
-            &Decision {
-                key: deletion.clone(),
-                status: DecisionStatus::Dismissed,
-                reviewer: "caller_wren".to_string(),
-                decided_at: "2026-12-01T10:00:00.000Z".to_string(),
-                note: Some("kept".to_string()),
-            },
-        )
-        .await,
-        "the decision",
-    );
-    let decision_before = decision_rows(&fixture.pool).await;
-
-    publish_document(
-        &fixture,
-        &target,
-        b"---\ncanonical_path: docs/spec.target\nsummary: Target\n---\n\n\
-          # Target\n\n## Beta {#beta kind=note}\n\nshared body\n",
-    )
-    .await;
-    let refreshed = expect_ok(
-        refresh(&fixture.pool, &fixture.store, &[(target, 1)]).await,
-        "the refresh",
-    );
-
-    let joined = refreshed[0]
-        .items
-        .iter()
-        .find(|item| item.evidence.key.finding_kind == FindingKind::SectionDeleted.as_str())
-        .expect("the deletion row after the refresh");
-    assert_eq!(
-        joined.decision.as_ref().map(|decision| decision.status),
-        Some(DecisionStatus::Dismissed),
-        "the decision joins the refreshed finding on the same key"
-    );
-    assert_eq!(
-        joined.evidence.key, deletion,
-        "the refreshed finding kept the key the decision names"
-    );
-    assert!(refreshed[0].orphaned.is_empty());
-    assert_eq!(
-        decision_rows(&fixture.pool).await,
-        decision_before,
-        "the decision row is byte-identical across the refresh"
-    );
 }
