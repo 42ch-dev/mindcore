@@ -5,14 +5,16 @@
 //! plan ships. The schema proofs insert raw rows where a `CHECK` is what refuses, so each case
 //! asserts the kind of refusal rather than a coincidence.
 
+use std::path::Path;
+
 use serde_json::json;
 use sqlx::{AssertSqlSafe, SqlitePool};
 use tempfile::TempDir;
 
 use mindcore_sqlite::derived_views::{
-    read_cache_identity, read_decisions, read_inbound, read_review_items, replace_evidence,
-    replace_inbound, write_cache_identity, write_decision, Binding, CacheIdentity, Decision,
-    DecisionStatus, Evidence, FindingKey, Owner,
+    drop_derived_views, read_cache_identity, read_decisions, read_inbound, read_review_items,
+    replace_evidence, replace_inbound, write_cache_identity, write_decision, Binding,
+    CacheIdentity, Decision, DecisionStatus, Evidence, FindingKey, Owner, DERIVED_VIEW_TABLES,
 };
 use mindcore_sqlite::MindStore;
 use spoke_operations::SpokeResult;
@@ -25,6 +27,19 @@ async fn store() -> (TempDir, SqlitePool) {
     let path = temp.path().join("authority.sqlite3");
     let store = MindStore::open(&path).await.expect("open the authority");
     (temp, store.pool())
+}
+
+/// A pool on the same file without the migrator, so a test can apply the files it names.
+async fn raw_pool(path: &Path) -> SqlitePool {
+    sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(path)
+                .create_if_missing(true),
+        )
+        .await
+        .expect("open a raw pool on the authority file")
 }
 
 /// One evidence row for `owner` with the key's remaining members fixed unless a case overrides them.
@@ -218,6 +233,65 @@ async fn the_key_joins_for_every_owner_kind() {
     );
 }
 
+/// Every refusal D14 fixes is enforced by both tables: one identity shape per owner kind, and the
+/// empty-string section sentinel for a document-level finding.
+///
+/// A `CHECK` is the only thing standing between two spellings of one key; dropping either one leaves
+/// the join silently partial, so each shape is asserted against both tables.
+#[tokio::test]
+async fn both_key_tables_refuse_a_mismatched_owner_shape_and_a_document_section() {
+    let (_temp, pool) = store().await;
+    // (owner kind, owner identity, section id) for each case D14 forbids.
+    let refusals: [(&str, &str, &str); 3] = [
+        // A record's identity is three members; a two-member array cannot name one record.
+        ("cognition_record", r#"["c1","spec.carrier"]"#, "why"),
+        // A Fact's identity is two members; a third would be a record, not an entry.
+        ("fact", r#"["c1","spec.fact","rec_1"]"#, "why"),
+        // A document owner is a document-level finding, which carries no section.
+        ("document", r#"["c1","spec.source"]"#, "why"),
+    ];
+    for (kind, identity, section) in refusals {
+        for table in ["finding_evidence", "finding_review_decisions"] {
+            let written = if table == "finding_evidence" {
+                sqlx::query(
+                    "INSERT INTO finding_evidence (\
+                         collection, owner_kind, owner_identity, document_collection, \
+                         document_entry_id, section_id, finding_kind, document_version, evidence, \
+                         compiler_version\
+                     ) VALUES ('c1', ?1, ?2, 'c1', 'spec.source', ?3, 'section_modified', 3, '{}', \
+                               'canonical-knowledge/2')",
+                )
+                .bind(kind)
+                .bind(identity)
+                .bind(section)
+                .execute(&pool)
+                .await
+            } else {
+                sqlx::query(
+                    "INSERT INTO finding_review_decisions (\
+                         collection, owner_kind, owner_identity, document_collection, \
+                         document_entry_id, section_id, finding_kind, document_version, status, \
+                         reviewer, decided_at, note\
+                     ) VALUES ('c1', ?1, ?2, 'c1', 'spec.source', ?3, 'section_modified', 3, \
+                               'dismissed', 'caller_wren', '2026-12-01T10:00:00.000Z', NULL)",
+                )
+                .bind(kind)
+                .bind(identity)
+                .bind(section)
+                .execute(&pool)
+                .await
+            };
+            let error = written
+                .err()
+                .unwrap_or_else(|| panic!("{table} accepted a {kind} row it must refuse"));
+            assert!(
+                error.to_string().contains("CHECK constraint failed"),
+                "{table} refused a {kind} row for another reason: {error}"
+            );
+        }
+    }
+}
+
 /// Two document-level decisions on one document both need `section_id` to be a real value; the
 /// empty-string sentinel keeps them apart instead of letting the key collapse them into one row.
 #[tokio::test]
@@ -264,45 +338,54 @@ async fn two_document_level_decisions_on_one_document_never_collide() {
 }
 
 /// `0006` is a separate migration from the core plan's `0005`: it applies on an authority that has
-/// run `0001`–`0004` only, because no foreign key of it names a projection table.
+/// run `0001`–`0004` only, and it names no projection row by foreign key.
+///
+/// `MindStore::open` is deliberately absent: it would run `0005` too once that file lands, so the
+/// test could no longer tell whether `0006` applied on its own.
 #[tokio::test]
 async fn migration_0006_applies_to_a_database_at_0001_to_0004_only() {
     let temp = tempfile::TempDir::new().expect("a private temporary root");
     let path = temp.path().join("authority.sqlite3");
     let embedded = sqlx::migrate!("./migrations");
-    let published = sqlx::migrate::Migrator {
+    let subset = |keep: &dyn Fn(i64) -> bool, ignore_missing: bool| sqlx::migrate::Migrator {
         migrations: std::borrow::Cow::Owned(
             embedded
                 .migrations
                 .iter()
-                .filter(|m| m.version <= 4)
+                .filter(|m| keep(m.version))
                 .cloned()
                 .collect(),
         ),
-        ..embedded
+        ignore_missing,
+        locking: embedded.locking,
+        no_tx: embedded.no_tx,
+        table_name: embedded.table_name.clone(),
+        create_schemas: embedded.create_schemas.clone(),
     };
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(
-            sqlx::sqlite::SqliteConnectOptions::new()
-                .filename(&path)
-                .create_if_missing(true)
-                .foreign_keys(true),
-        )
-        .await
-        .expect("open a raw pool on the authority file");
-    published.run(&pool).await.expect("apply 0001–0004");
-    pool.close().await;
+    let up_to_four = subset(&|version| version <= 4, false);
+    let pool = raw_pool(&path).await;
+    up_to_four.run(&pool).await.expect("apply 0001–0004");
+    let applied: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&pool)
+            .await
+            .expect("read the applied versions");
+    assert_eq!(applied, vec![1, 2, 3, 4], "only 0001–0004 are applied");
 
-    let store = MindStore::open(&path)
+    // The authority already records 0001–0004, which this subset does not carry: applying `0006`
+    // alone is exactly what an older database does when only the appended file is new.
+    let only_six = subset(&|version| version == 6, true);
+    only_six
+        .run(&pool)
         .await
-        .expect("0006 applies with no 0005 applied");
+        .expect("0006 applies on a 0001–0004 authority");
+
     let tables: Vec<String> = sqlx::query_scalar(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN \
          ('finding_evidence', 'finding_review_decisions', 'lineage_inbound', 'container_cache_keys') \
          ORDER BY name",
     )
-    .fetch_all(&store.pool())
+    .fetch_all(&pool)
     .await
     .expect("read the applied tables");
     assert_eq!(
@@ -313,15 +396,37 @@ async fn migration_0006_applies_to_a_database_at_0001_to_0004_only() {
             "finding_review_decisions".to_string(),
             "lineage_inbound".to_string(),
         ],
-        "every table of 0006 applied on a 0001–0004 database"
+        "every table of 0006 applied, and 0005 was never run"
     );
-    store.close().await;
+
+    // D17: no column of `0006` refers to a projection row. A foreign key into `0005` would make
+    // this migration depend on that file and stop the two halves landing independently.
+    for table in &tables {
+        let references: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT \"table\" FROM pragma_foreign_key_list('{table}')"
+        )))
+        .fetch_all(&pool)
+        .await
+        .expect("read the table's foreign keys");
+        assert!(
+            references.is_empty(),
+            "{table} names a foreign key: {references:?}"
+        );
+    }
+    pool.close().await;
 }
 
-/// The rebuild drops the derived set by name; a review decision is authoritative and survives
-/// byte-identical, and a recompute joins the same decision again.
+/// The rebuild drops the derived set by name through the production list; a review decision is
+/// authoritative and survives byte-identical, and a recompute joins the same decision again.
 #[tokio::test]
 async fn the_derived_set_drop_never_names_a_decision_table() {
+    // The name is asserted on the constant's contents: a comment cannot keep a rebuild from
+    // dropping an authoritative table, and a name is the whole guard.
+    assert!(
+        !DERIVED_VIEW_TABLES.contains(&"finding_review_decisions"),
+        "the authoritative decision table is in the drop list: {DERIVED_VIEW_TABLES:?}"
+    );
+
     let (_temp, pool) = store().await;
     let anchored = Owner::Fact {
         collection: "c1",
@@ -370,9 +475,8 @@ async fn the_derived_set_drop_never_names_a_decision_table() {
     .await
     .expect("read the decision before the rebuild");
 
-    // The derived set, by name, intersected with what this database holds (`projection-engine.md`
-    // §5.3). `finding_review_decisions` is deliberately absent from it. The DDL is captured first so
-    // the replay can restore the same three tables, which is what a rebuild's 0006 replay does.
+    // The production DDL is captured first, so the replay restores the same tables a rebuild's
+    // 0006 replay creates.
     let ddl: Vec<String> = sqlx::query_scalar(
         "SELECT sql FROM sqlite_master WHERE type = 'table' AND name IN \
          ('finding_evidence', 'lineage_inbound', 'container_cache_keys')",
@@ -380,19 +484,11 @@ async fn the_derived_set_drop_never_names_a_decision_table() {
     .fetch_all(&pool)
     .await
     .expect("capture the derived set's DDL");
-    for dropped in [
-        sqlx::query("DROP TABLE finding_evidence")
-            .execute(&pool)
-            .await,
-        sqlx::query("DROP TABLE lineage_inbound")
-            .execute(&pool)
-            .await,
-        sqlx::query("DROP TABLE container_cache_keys")
-            .execute(&pool)
-            .await,
-    ] {
-        dropped.expect("drop a derived table");
-    }
+
+    let dropped = drop_derived_views(&pool)
+        .await
+        .expect_result("drop the derived set by name");
+    assert_eq!(dropped, 3, "every derived table was dropped by the list");
     let remaining: Vec<String> = sqlx::query_scalar(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN \
          ('finding_evidence', 'lineage_inbound', 'container_cache_keys')",

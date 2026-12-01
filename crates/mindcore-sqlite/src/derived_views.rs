@@ -12,7 +12,7 @@
 use serde_json::{json, Value};
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
 use sqlx::sqlite::Sqlite;
-use sqlx::{Row, SqlitePool};
+use sqlx::{AssertSqlSafe, Row, SqlitePool};
 
 /// An anchor's owner, one fixed identity shape per kind (`derived-views-and-review.md` §3.3).
 ///
@@ -234,6 +234,49 @@ macro_rules! ok {
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         }
     };
+}
+
+/// The derived tables this plan owns, dropped by name on a rebuild (`projection-engine.md` §5.3).
+///
+/// `finding_review_decisions` is authoritative and deliberately absent: a human decision is not a
+/// function of any bytes, so no rebuild drops it, reopens it or loses it. Adding a derived table
+/// means adding its name here in the same change.
+pub const DERIVED_VIEW_TABLES: [&str; 3] = [
+    "finding_evidence",
+    "lineage_inbound",
+    "container_cache_keys",
+];
+
+/// Drops every table of [`DERIVED_VIEW_TABLES`] this database holds.
+///
+/// The names are intersected with `sqlite_master`, so the list may name a table an older authority
+/// does not hold yet and the drop stays safe (D17). The intersection is the whole guard: a name in
+/// the constant is dropped whether or not this layer wrote it, which is why the constant's contents
+/// are the contract.
+pub async fn drop_derived_views(pool: &SqlitePool) -> SpokeResult<usize> {
+    let held = sqlx::query_scalar(
+        "SELECT name FROM sqlite_master WHERE type = 'table' \
+         AND name IN (SELECT value FROM json_each(?))",
+    )
+    .bind(json!(DERIVED_VIEW_TABLES).to_string())
+    .fetch_all(pool)
+    .await;
+    let held: Vec<String> = match held {
+        Ok(held) => held,
+        Err(error) => return storage("the derived tables could not be enumerated", &error),
+    };
+    for name in &held {
+        let dropped = sqlx::raw_sql(AssertSqlSafe(format!("DROP TABLE {name}")))
+            .execute(pool)
+            .await;
+        if let Err(error) = dropped {
+            return storage(
+                &format!("the derived table {name} could not be dropped"),
+                &error,
+            );
+        }
+    }
+    SpokeResult::Ok(held.len())
 }
 
 /// Replaces every evidence row of one document in one transaction.
