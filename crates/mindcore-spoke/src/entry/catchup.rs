@@ -15,10 +15,17 @@
 //! never the reason a leaf is created. And nothing here calls the derived plan (compass D16):
 //! [`CatchUpOutcome`] is the whole answer, and `Applied` carries every `(document, version)` the
 //! walk moved, which is the list the derived refresh hangs off.
+//!
+//! [`catch_up_collection`] is the collection-scope invocation of §4.1 and §5.2: it enumerates the
+//! collection's head refs once and drives one [`catch_up`] per head, so a head published before
+//! any cursor row existed is adopted by a replay from its root. The enumeration is counted
+//! separately from the replay it triggers (AC5): the count is the discovery cost a later
+//! measurement reports, and no instrumentation is needed to recover it.
 
 use std::collections::BTreeMap;
 
 use mindcore_knowledge::projection::{self as planner, Cursor as ClassifiedCursor, Plan, Step};
+use mindcore_knowledge::store::GitDocumentStore;
 use mindcore_knowledge::{CanonicalCompiler, VERSION};
 use mindcore_spi::knowledge::{
     ChangeEntry, Compilation, Compiler, DocumentRef, DocumentStore, DocumentVersion, KnowledgeError,
@@ -264,6 +271,56 @@ pub async fn catch_up(
     // Every pass was spent re-planning: a competing writer kept the document moving under the walk.
     // The §2.1 answer — the provider failure, marked — rather than a spin or a bare internal error.
     lost_twice(document)
+}
+
+/// What one collection-scope invocation did: its discovery cost and what each head's walk
+/// answered (§4.1, §5.2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CollectionOutcome {
+    /// Head refs this invocation enumerated — one ref per document (§4.1). This is the discovery
+    /// cost, exposed per invocation so it is reported apart from the replay it triggers (AC5).
+    pub enumerated: usize,
+    /// What each enumerated head's walk answered, in entry-id order.
+    pub documents: Vec<(DocumentRef, CatchUpOutcome)>,
+}
+
+/// Ensure a whole collection is projected: enumerate its head refs once, adopt every head with no
+/// cursor, and catch up every lagging one (§4.1, §5.2).
+///
+/// The enumeration is the discovery side and the per-document walk is the replay side; the two are
+/// counted apart, so a head published before any cursor row existed is found and replayed from its
+/// root (§4.1) without the caller instrumenting anything.
+///
+/// A document published after this enumeration is not lost: the next invocation enumerates it, and
+/// a read that names it catches it up directly (§4.2). A `Desync` is carried in `documents` rather
+/// than aborting the collection — §2.2 refuses one document, not the invocation — while a storage
+/// refusal propagates, because a listing that failed is not an empty collection.
+pub async fn catch_up_collection(
+    pool: &SqlitePool,
+    store: &GitDocumentStore,
+    collection: &str,
+) -> SpokeResult<CollectionOutcome> {
+    let heads = match store.heads(collection) {
+        Ok(heads) => heads,
+        Err(error) => {
+            return spoke_reject(
+                SpokeRejectCode::InternalError,
+                format!("the head inventory of {collection} could not be listed: {error}"),
+                None,
+            );
+        }
+    };
+    let mut documents = Vec::with_capacity(heads.len());
+    for head in &heads {
+        match catch_up(pool, store, &head.document).await {
+            SpokeResult::Ok(outcome) => documents.push((head.document.clone(), outcome)),
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        }
+    }
+    SpokeResult::Ok(CollectionOutcome {
+        enumerated: heads.len(),
+        documents,
+    })
 }
 
 /// Whether `stored` is still the cursor as it reads *now*: the complete cursor — version, commit,
@@ -1873,6 +1930,150 @@ mod tests {
             Some(before),
             expect_ok(read_document(&pool, &document).await, "after"),
             "no compile, no write"
+        );
+    }
+
+    /// A head published before any cursor row existed is adopted by the next enumeration: the
+    /// collection invocation finds it and replays its whole chain from the root (§4.1, AC5).
+    ///
+    /// The observation is the step list, not only the final version: an adoption that started at
+    /// the head would answer one advanced version, and the two-version chain answers two.
+    #[tokio::test]
+    async fn a_head_with_no_cursor_is_adopted_from_its_root_by_the_next_enumeration() {
+        let temp = TempDir::with_prefix("catchup-adopt").expect("a temporary root");
+        let store = store_on(&temp.path().join("knowledge.git")).await;
+        let pool = pool_on(&temp.path().join("authority.sqlite3")).await;
+        let document = document();
+        publish(&store, &document, 1, 2).await;
+        assert!(
+            expect_ok(read_cursor(&pool, &document).await, "the cursor").is_none(),
+            "the fixture publishes with no projection row"
+        );
+
+        let outcome = expect_ok(
+            catch_up_collection(&pool, store.as_ref(), COLLECTION).await,
+            "the enumeration",
+        );
+        assert_eq!(outcome.enumerated, 1, "one head, one ref read");
+        assert_eq!(
+            outcome.documents,
+            vec![(
+                document.clone(),
+                CatchUpOutcome::Applied {
+                    advanced: vec![(document.clone(), 1), (document.clone(), 2)],
+                },
+            )],
+            "a cursorless head is replayed from its root, not from its head"
+        );
+        let cursor = expect_ok(read_cursor(&pool, &document).await, "the cursor")
+            .expect("the adoption wrote a cursor");
+        assert_eq!(cursor.version, 2, "the cursor names the head it adopted");
+        assert!(cursor.index_ready, "the adoption wrote the index rows too");
+    }
+
+    /// A document published after an enumeration is found by the next one and is never lost
+    /// silently (§4.2): the first invocation cannot see it, the second enumerates and adopts it,
+    /// and the document already projected answers current.
+    #[tokio::test]
+    async fn a_document_published_after_an_enumeration_is_found_by_the_next_one() {
+        let temp = TempDir::with_prefix("catchup-window").expect("a temporary root");
+        let store = store_on(&temp.path().join("knowledge.git")).await;
+        let pool = pool_on(&temp.path().join("authority.sqlite3")).await;
+        let first = document();
+        publish(&store, &first, 1, 1).await;
+
+        let before = expect_ok(
+            catch_up_collection(&pool, store.as_ref(), COLLECTION).await,
+            "the enumeration that precedes the publication",
+        );
+        assert_eq!(before.enumerated, 1);
+
+        // Published strictly after that enumeration, so this invocation's listing could not carry
+        // it. The durable state is the §6 window "first head published, no cursor row".
+        let second = DocumentRef {
+            collection: COLLECTION.to_owned(),
+            entry_id: "spec.b".to_owned(),
+        };
+        publish(&store, &second, 1, 1).await;
+        assert!(
+            expect_ok(read_cursor(&pool, &second).await, "the unenumerated cursor").is_none(),
+            "the missed enumeration projected nothing, and nothing failed either"
+        );
+
+        let after = expect_ok(
+            catch_up_collection(&pool, store.as_ref(), COLLECTION).await,
+            "the next enumeration",
+        );
+        assert_eq!(after.enumerated, 2, "both heads are in the inventory");
+        assert_eq!(
+            after.documents,
+            vec![
+                (first.clone(), CatchUpOutcome::Current,),
+                (
+                    second.clone(),
+                    CatchUpOutcome::Applied {
+                        advanced: vec![(second.clone(), 1)],
+                    },
+                ),
+            ],
+            "the late document is adopted, the projected one is not rewritten"
+        );
+        assert!(
+            expect_ok(read_cursor(&pool, &second).await, "the adopted cursor")
+                .is_some_and(|cursor| cursor.version == 1),
+            "the document found by the next enumeration is projected"
+        );
+    }
+
+    /// The count is the enumeration, not the replay: three heads answer three even when only one
+    /// of them needed a write. A counter taken from the walk would answer one, and the discovery
+    /// cost AC5 reports would be the replay cost it must be measured apart from.
+    #[tokio::test]
+    async fn the_enumerated_count_is_the_head_inventory_not_the_walk() {
+        let temp = TempDir::with_prefix("catchup-count").expect("a temporary root");
+        let store = store_on(&temp.path().join("knowledge.git")).await;
+        let pool = pool_on(&temp.path().join("authority.sqlite3")).await;
+        let current = document();
+        let lagging = DocumentRef {
+            collection: COLLECTION.to_owned(),
+            entry_id: "spec.b".to_owned(),
+        };
+        let waiting = DocumentRef {
+            collection: COLLECTION.to_owned(),
+            entry_id: "spec.c".to_owned(),
+        };
+        for document in [&current, &lagging, &waiting] {
+            publish(&store, document, 1, 1).await;
+        }
+        // One head projected to its head, one behind its head, one with no cursor at all.
+        expect_ok(catch_up(&pool, store.as_ref(), &current).await, "current");
+        expect_ok(catch_up(&pool, store.as_ref(), &lagging).await, "lag one");
+        publish(&store, &lagging, 2, 2).await;
+
+        let outcome = expect_ok(
+            catch_up_collection(&pool, store.as_ref(), COLLECTION).await,
+            "the enumeration",
+        );
+        assert_eq!(
+            outcome.enumerated, 3,
+            "one enumeration read per head, whatever each walk decided"
+        );
+        assert_eq!(
+            outcome
+                .documents
+                .iter()
+                .map(|(_, outcome)| outcome.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                CatchUpOutcome::Current,
+                CatchUpOutcome::Applied {
+                    advanced: vec![(lagging.clone(), 2)],
+                },
+                CatchUpOutcome::Applied {
+                    advanced: vec![(waiting.clone(), 1)],
+                },
+            ],
+            "each head was decided on its own cursor"
         );
     }
 
