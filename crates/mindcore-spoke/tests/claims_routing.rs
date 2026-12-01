@@ -1665,7 +1665,10 @@ async fn expected_commit(pool: &SqlitePool, collection: &str) -> String {
 ///
 /// The sibling `SplitKnowledgePort` proof does not cover this wiring: the port owns the pair here,
 /// and both read paths must refuse — the by-id read before it answers, the collection read before
-/// it ranks — with no row written into either authority.
+/// it ranks. The other root's repository holds a head for the same key, so a guard that let the
+/// projection through would write the foreign chain into the *selected* tenant's database (the
+/// pool a projection always uses) and that is what the two cursor assertions below rule out. No
+/// cursor means no rows: the §2.1 fence runs first, and rows are never written under a lost fence.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_repository_cache_over_another_root_refuses_both_read_paths() {
     let harness = Harness::open().await;
@@ -1679,12 +1682,42 @@ async fn a_repository_cache_over_another_root_refuses_both_read_paths() {
             SpokeResult::Reject(reject) => panic!("the other root: {reject:?}"),
         },
     );
-    let routed = Arc::new(RoutedKnowledgeStore::new(Arc::clone(&harness.authorities)));
-    let mismatched = MindKnowledgePort::new(
-        Arc::clone(&harness.authorities),
-        Arc::new(TenantRepos::new(foreign)),
-        routed,
+    // The other root's own database, read after the reads: the guard refuses before it projects
+    // anywhere, so this is the half of the claim the selected tenant's cursor cannot show.
+    let foreign_pool = match foreign.for_tenant(TENANT).await {
+        SpokeResult::Ok(db) => db.pool.clone(),
+        SpokeResult::Reject(reject) => panic!("the other root's tenant: {reject:?}"),
+    };
+    // The other root's repository holds a head for the same key, so a port that projected through
+    // it would be visible here rather than merely opening an empty repository and writing nothing.
+    let foreign_repos = Arc::new(TenantRepos::new(Arc::clone(&foreign)));
+    let foreign_store = expect_ok(
+        foreign_repos.for_tenant(TENANT).await,
+        "the other root's store",
     );
+    let document = DocumentRef {
+        collection: harness.collection(),
+        entry_id: ENTRY.to_string(),
+    };
+    let attempt = foreign_store.begin_attempt().await.expect("an attempt");
+    let candidate = foreign_store
+        .stage(StageRequest {
+            document: &document,
+            path: "docs/spec.policy",
+            bytes: revision("foreign").as_bytes(),
+            expected_base: None,
+            attempt: &attempt,
+        })
+        .await
+        .expect("the foreign stage");
+    foreign_store
+        .publish(&attempt, &candidate)
+        .await
+        .expect("the foreign head");
+
+    let routed = Arc::new(RoutedKnowledgeStore::new(Arc::clone(&harness.authorities)));
+    let mismatched =
+        MindKnowledgePort::new(Arc::clone(&harness.authorities), foreign_repos, routed);
 
     let collection = harness.collection();
     let by_id = expect_refused(
@@ -1712,12 +1745,17 @@ async fn a_repository_cache_over_another_root_refuses_both_read_paths() {
         listed.message
     );
 
-    let cursor = expect_ok(
-        mindcore_sqlite::projection::read_cursor(&harness.pool, &collection, ENTRY).await,
-        "the cursor",
-    );
-    assert!(
-        cursor.is_none(),
-        "neither read path projected into the selected tenant"
-    );
+    // A cross-root projection writes the foreign chain into this tenant's pool, so this is the
+    // assertion the guard exists for; the cache's own root is checked beside it so the claim
+    // covers both databases rather than only the one the reads selected.
+    for (root, pool) in [
+        ("the selected tenant", &harness.pool),
+        ("the cache's root", &foreign_pool),
+    ] {
+        let cursor = expect_ok(
+            mindcore_sqlite::projection::read_cursor(pool, &collection, ENTRY).await,
+            "the cursor",
+        );
+        assert!(cursor.is_none(), "neither read path projected into {root}");
+    }
 }
