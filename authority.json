@@ -1,10 +1,28 @@
 {
   "version": 1,
   "repoKey": "github.com/42ch-dev/mindcore",
-  "generation": 1,
-  "mode": "local",
+  "generation": 2,
+  "mode": "remote",
   "phase": "active",
-  "projects": [],
-  "previous": null,
-  "cutover": null
+  "projects": [{
+    "localProjectId": "mindcore",
+    "provider": "linear",
+    "workspaceId": "19b8c59d-80e4-4dad-9e12-0669f0678592",
+    "teamId": "1a50cfda-a6f6-4715-a936-a61a5a6de651",
+    "projectId": "dfbd85c8-16f6-4346-bc4f-b94c6df0f77e",
+    "journalIssueId": "840160d7-e238-465d-a36c-d1bea4d0b5f7",
+    "writerId": "4db3f52f-6993-46c2-9484-66b30e7c4e61"
+  }],
+  "previous": {
+    "selectorCommit": "03a013348a22bcbf203e725d150382b1c99d9377",
+    "generation": 1,
+    "mode": "local"
+  },
+  "cutover": {
+    "operator": "Bohao Tang",
+    "reviewedAt": "2026-12-01T16:22:05Z",
+    "sourceFenced": true,
+    "pendingOperationIds": [],
+    "verifiedTargetDigest": "03e03aafd518f2cdd2c82f012204873bb0a99f81a81966a1a47c6f0fbe289cdc"
+  }
 }
