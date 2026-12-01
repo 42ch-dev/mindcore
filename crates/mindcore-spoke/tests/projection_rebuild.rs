@@ -170,9 +170,33 @@ async fn authoritative(pool: &SqlitePool) -> BTreeMap<String, Vec<String>> {
     snapshot
 }
 
-/// Seed one authoritative row of each shape a rebuild must never reach, skipping
-/// `finding_review_decisions` when this tenant predates `0006`.
+/// Seed one authoritative row of each shape a rebuild must never reach.
+///
+/// The derived-views plan's `finding_review_decisions` (`0006`) is created here when its
+/// migration has not landed, so this branch proves the decision table survives a rebuild with
+/// rows in it rather than skipping its own claim.
+///
+/// shortcut: the fixture's columns stand in for the migration's; when `0006` lands, re-check the
+/// insert against the real shape.
 async fn seed_authoritative(pool: &SqlitePool) {
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS finding_review_decisions (\
+         collection TEXT NOT NULL, entry_id TEXT NOT NULL, section_id TEXT NOT NULL, \
+         owner TEXT NOT NULL, decided_by TEXT NOT NULL, decision TEXT NOT NULL, \
+         created_at TEXT NOT NULL)",
+    )
+    .execute(pool)
+    .await
+    .expect("the decision table");
+    sqlx::query(
+        "INSERT INTO finding_review_decisions \
+         (collection, entry_id, section_id, owner, decided_by, decision, created_at) \
+         VALUES ('mind_wren', 'spec.a', '', '[\"mind_wren\",\"spec.a\"]', 'peer.acme', \
+         'accept', 'now')",
+    )
+    .execute(pool)
+    .await
+    .expect("a review decision");
     for statement in [
         "INSERT INTO knowledge_claims (collection, entry_id, state, created_at, updated_at) \
          VALUES ('mind_wren', 'spec.a', 'published', 'now', 'now')",
@@ -197,17 +221,68 @@ async fn seed_authoritative(pool: &SqlitePool) {
     .execute(pool)
     .await
     .expect("a write intent");
-    if rows_of(pool, "finding_review_decisions").await.is_some() {
-        sqlx::query(
-            "INSERT INTO finding_review_decisions \
-             (collection, entry_id, section_id, owner, decided_by, decision, created_at) \
-             VALUES ('mind_wren', 'spec.a', '', '[\"mind_wren\",\"spec.a\"]', 'peer.acme', \
-             'accept', 'now')",
-        )
+}
+
+/// Log every write to the derived and authoritative tables while `run` is awaited, and refuse a
+/// log entry: an equality of before and after snapshots cannot tell a write of equal values from
+/// no write at all, which is the only evidence "writes nothing" accepts.
+async fn with_writes_refused<T>(pool: &SqlitePool, run: impl std::future::Future<Output = T>) -> T {
+    sqlx::query("CREATE TABLE write_log (what TEXT NOT NULL)")
         .execute(pool)
         .await
-        .expect("a review decision");
+        .expect("the write log");
+    let watched = [
+        projection::DERIVED_SET.to_vec(),
+        [
+            "finding_review_decisions",
+            "write_intents",
+            "memory_receipts",
+            "knowledge_claims",
+        ]
+        .to_vec(),
+    ]
+    .concat();
+    for table in &watched {
+        for (name, event) in [
+            (format!("{table}_write_log_delete"), "BEFORE DELETE ON"),
+            (format!("{table}_write_log_insert"), "BEFORE INSERT ON"),
+            (format!("{table}_write_log_update"), "BEFORE UPDATE ON"),
+        ] {
+            sqlx::query(AssertSqlSafe(format!(
+                "CREATE TRIGGER {name} {event} \"{table}\" \
+                 BEGIN INSERT INTO write_log (what) VALUES ('{table}'); END;"
+            )))
+            .execute(pool)
+            .await
+            .expect("a write watcher");
+        }
     }
+
+    let answer = run.await;
+
+    let writes: Vec<String> = sqlx::query_scalar("SELECT what FROM write_log ORDER BY rowid")
+        .fetch_all(pool)
+        .await
+        .expect("the write log read");
+    for table in &watched {
+        for suffix in ["delete", "insert", "update"] {
+            sqlx::query(AssertSqlSafe(format!(
+                "DROP TRIGGER \"{table}_write_log_{suffix}\""
+            )))
+            .execute(pool)
+            .await
+            .expect("the write watcher removed");
+        }
+    }
+    sqlx::query("DROP TABLE write_log")
+        .execute(pool)
+        .await
+        .expect("the write log removed");
+    assert!(
+        writes.is_empty(),
+        "a write reached the tables this window refuses to touch: {writes:?}"
+    );
+    answer
 }
 
 /// Window 1: the head moved and the projection did not run. The durable state is a head at v2
@@ -412,10 +487,13 @@ async fn a_desync_refuses_and_an_explicit_rebuild_repairs_it() {
         "the authoritative snapshot is populated, so its equality below is evidence"
     );
 
-    let outcome = expect_ok(
-        catch_up(&pool, tenant.store.as_ref(), &document).await,
-        "the refusal",
-    );
+    let outcome = with_writes_refused(&pool, async {
+        expect_ok(
+            catch_up(&pool, tenant.store.as_ref(), &document).await,
+            "the refusal",
+        )
+    })
+    .await;
     let head_commit = derived_before.document.commit.clone();
     assert_eq!(
         outcome,
@@ -512,6 +590,41 @@ async fn a_rebuild_reproduces_the_section_and_index_inputs_of_a_sampled_set() {
             .collect::<Vec<_>>(),
         vec![(1, 1), (2, 2)],
         "the replay enumerates both collections, in collection order"
+    );
+    // The replay starts at each document's root: the three-version chain advances all three
+    // versions, which a head-only replay would answer as one.
+    // `collections` is in collection order, so the alphabetical `mind_other` comes first.
+    assert_eq!(
+        rebuilt.collections[0].documents,
+        vec![(
+            sampled[2].clone(),
+            CatchUpOutcome::Applied {
+                advanced: vec![(sampled[2].clone(), 1)],
+            },
+        )],
+        "every head is adopted from its own root"
+    );
+    assert_eq!(
+        rebuilt.collections[1].documents,
+        vec![
+            (
+                sampled[0].clone(),
+                CatchUpOutcome::Applied {
+                    advanced: vec![(sampled[0].clone(), 1)],
+                },
+            ),
+            (
+                sampled[1].clone(),
+                CatchUpOutcome::Applied {
+                    advanced: vec![
+                        (sampled[1].clone(), 1),
+                        (sampled[1].clone(), 2),
+                        (sampled[1].clone(), 3),
+                    ],
+                },
+            ),
+        ],
+        "the three-version chain advances all three versions, which a head-only replay would answer as one"
     );
 
     for (document, expected) in sampled.iter().zip(before) {

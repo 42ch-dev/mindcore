@@ -12,7 +12,6 @@ use mindcore_daemon::config;
 use mindcore_daemon::lock::{self, StoreLock};
 use mindcore_daemon::serve;
 use mindcore_daemon::DaemonError;
-use spoke_operations::SpokeResult;
 
 const USAGE: &str = "\
 usage: mindcore-daemon --config <path>
@@ -79,13 +78,21 @@ async fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         },
-        Ok(Some(Command::Rebuild(args))) => match rebuild(&args).await {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(message) => {
-                eprintln!("mindcore-daemon: {message}");
-                ExitCode::from(1)
+        Ok(Some(Command::Rebuild(args))) => {
+            match mindcore_daemon::rebuild::rebuild(&args.config, &args.tenant).await {
+                Ok(report) => {
+                    println!(
+                    "mindcore-daemon: rebuilt {} ({} derived tables dropped, {} documents replayed)",
+                    args.tenant, report.dropped, report.replayed,
+                );
+                    ExitCode::SUCCESS
+                }
+                Err(error) => {
+                    eprintln!("mindcore-daemon: {error}");
+                    ExitCode::from(error.exit_code())
+                }
             }
-        },
+        }
     }
 }
 
@@ -173,65 +180,6 @@ fn export_args(
             .map_err(|_| "--version needs a number".to_string())?,
         out: path(out, "--out")?,
     }))
-}
-
-/// The rebuild subcommand's work: drop the tenant's derived projection and replay every head.
-///
-/// It takes the store lock the serving daemon takes, because it writes the same tenant database a
-/// serving daemon projects into: a rebuild beside a live daemon would have two writers racing the
-/// same fences. Nothing of the config is read but `store_path`.
-async fn rebuild(args: &RebuildArgs) -> Result<(), String> {
-    let config = config::load(&args.config).map_err(|error| error.to_string())?;
-    let store_path =
-        lock::canonical_store_path(&config.store_path).map_err(|error| error.to_string())?;
-    let _lock = StoreLock::acquire(&store_path).map_err(|error| error.to_string())?;
-    let authorities = match mindcore_sqlite::TenantAuthorities::open(store_path).await {
-        SpokeResult::Ok(authorities) => std::sync::Arc::new(authorities),
-        SpokeResult::Reject(reject) => return Err(format!("{}: {}", reject.code, reject.message)),
-    };
-    let repos = mindcore_spoke::entry::TenantRepos::new(std::sync::Arc::clone(&authorities));
-    let pool = match authorities.for_tenant(&args.tenant).await {
-        SpokeResult::Ok(db) => db.pool.clone(),
-        SpokeResult::Reject(reject) => return Err(format!("{}: {}", reject.code, reject.message)),
-    };
-    let store = match repos.for_tenant(&args.tenant).await {
-        SpokeResult::Ok(store) => store,
-        SpokeResult::Reject(reject) => return Err(format!("{}: {}", reject.code, reject.message)),
-    };
-    let outcome = match mindcore_spoke::entry::rebuild::rebuild(&pool, store.as_ref()).await {
-        SpokeResult::Ok(outcome) => outcome,
-        SpokeResult::Reject(reject) => return Err(format!("{}: {}", reject.code, reject.message)),
-    };
-    let replayed: usize = outcome
-        .collections
-        .iter()
-        .map(|collection| collection.documents.len())
-        .sum();
-    let refused = outcome
-        .collections
-        .iter()
-        .flat_map(|collection| &collection.documents)
-        .filter(|(_, answer)| {
-            matches!(
-                answer,
-                mindcore_spoke::entry::catchup::CatchUpOutcome::Desync { .. }
-            )
-        })
-        .count();
-    println!(
-        "mindcore-daemon: rebuilt {} ({} derived tables dropped, {} documents replayed, {} \
-         refused)",
-        args.tenant,
-        outcome.dropped.len(),
-        replayed,
-        refused,
-    );
-    if refused > 0 {
-        return Err(format!(
-            "{refused} document(s) are still refused after the rebuild"
-        ));
-    }
-    Ok(())
 }
 
 /// The `rebuild` operands, each required exactly once.

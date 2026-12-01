@@ -6,6 +6,7 @@
 
 pub mod config;
 pub mod lock;
+pub mod rebuild;
 pub mod serve;
 pub mod transport;
 
