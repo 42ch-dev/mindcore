@@ -27,11 +27,19 @@ pub struct Report {
 
 /// Rebuild `tenant` under the authority root `config_path` names, and answer what it did.
 ///
-/// A tenant the root does not already hold is refused before anything is created; a lock another
-/// process holds is refused as [`DaemonError::LockHeld`], and every other refusal is
-/// [`DaemonError::Store`].
+/// The tenant's existence is the command's first check, judged from the config's raw root path
+/// before the lock is taken or anything is opened: `for_tenant` creates a tenant on demand, so a
+/// misspelled tenant must be refused before the lock's file or the root's directories exist, or
+/// the refusal would leave files behind and its message would be untrue. A lock another process
+/// holds is refused as [`DaemonError::LockHeld`]; every other refusal is [`DaemonError::Store`].
 pub async fn rebuild(config_path: &Path, tenant: &str) -> Result<Report, DaemonError> {
     let config = crate::config::load(config_path)?;
+    if !TenantAuthorities::tenant_exists_at(&config.store_path, tenant) {
+        return Err(DaemonError::Store(format!(
+            "tenant {tenant} was not found under this authority root; nothing was created or \
+             rebuilt"
+        )));
+    }
     let store_path = lock::canonical_store_path(&config.store_path)?;
     let _lock = StoreLock::acquire(&store_path)?;
     let authorities = Arc::new(match TenantAuthorities::open(store_path).await {
@@ -43,12 +51,6 @@ pub async fn rebuild(config_path: &Path, tenant: &str) -> Result<Report, DaemonE
             )))
         }
     });
-    if !authorities.tenant_exists(tenant) {
-        return Err(DaemonError::Store(format!(
-            "tenant {tenant} was not found under this authority root; nothing was created or \
-             rebuilt"
-        )));
-    }
     let repos = TenantRepos::new(Arc::clone(&authorities));
     let pool = match authorities.for_tenant(tenant).await {
         SpokeResult::Ok(db) => db.pool.clone(),

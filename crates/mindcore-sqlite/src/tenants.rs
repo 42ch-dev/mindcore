@@ -325,15 +325,15 @@ impl TenantAuthorities {
         SpokeResult::Ok(names)
     }
 
-    /// Whether `tenant` is a tenant this root already holds: its directory and its migrated
-    /// authority database both exist.
+    /// Whether `root` already holds `tenant`'s authority database, judged from paths alone.
     ///
     /// [`for_tenant`](Self::for_tenant) creates a tenant on demand, so an operator path that
-    /// names a tenant asks this first: a misspelled tenant is refused instead of materialized as
-    /// a fresh database and repository and reported as a successful rebuild of nothing. The
+    /// names a tenant asks this first — from the caller's raw root path, before the root's lock
+    /// file or `tenants` directory exist: a misspelled tenant is refused instead of materialized
+    /// as a fresh database and repository and reported as a successful rebuild of nothing. The
     /// check reads paths only and creates nothing.
-    pub fn tenant_exists(&self, tenant: &str) -> bool {
-        is_tenant_token(tenant) && self.tenants.join(tenant).join(AUTHORITY_DB).is_file()
+    pub fn tenant_exists_at(root: &Path, tenant: &str) -> bool {
+        is_tenant_token(tenant) && root.join(TENANTS).join(tenant).join(AUTHORITY_DB).is_file()
     }
 }
 

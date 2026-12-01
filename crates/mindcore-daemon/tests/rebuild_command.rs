@@ -184,6 +184,52 @@ async fn a_misspelled_tenant_is_refused_and_creates_nothing() {
     assert_eq!(report.replayed, 1);
 }
 
+/// The same typo against a root that does not exist yet: the check is the command's first act,
+/// judged from the config's raw path, so even the root's `lock` file and `tenants` directory —
+/// which the lock and the authority open would create — are never written.
+#[tokio::test]
+async fn a_misspelled_tenant_against_an_absent_root_creates_nothing() {
+    let temp = tempfile::TempDir::new().expect("temporary root");
+    let absent_root = temp.path().join("nowhere");
+    let config = temp.path().join("daemon.toml");
+    let seed = temp.path().join("daemon.seed");
+    std::fs::write(&seed, "0".repeat(64)).expect("the seed file");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&seed, std::fs::Permissions::from_mode(0o600))
+            .expect("the seed file's mode");
+    }
+    std::fs::create_dir_all(temp.path().join("journal")).expect("the journal root");
+    std::fs::write(
+        &config,
+        format!(
+            "store_path = \"{}\"\nsocket_path = \"{}\"\nhost_id = \"host-rebuild\"\n\n\
+             [identity]\nseed_file = \"{}\"\n\n[journal]\ndir = \"{}\"\n",
+            absent_root.display(),
+            temp.path().join("unused.sock").display(),
+            seed.display(),
+            temp.path().join("journal").display(),
+        ),
+    )
+    .expect("the config file");
+
+    let error = rebuild::rebuild(&config, TYPO)
+        .await
+        .expect_err("the misspelled tenant is refused");
+    let DaemonError::Store(message) = &error else {
+        panic!("expected a store refusal, got {error:?}");
+    };
+    assert!(
+        message.contains(TYPO) && message.contains("not found"),
+        "{message}"
+    );
+    assert!(
+        !absent_root.exists(),
+        "the authority root itself was never created: {absent_root:?}"
+    );
+}
+
 /// A lock another process holds refuses the command with the held-lock exit code, and releases
 /// the command to run once the lock does.
 #[tokio::test]
@@ -237,4 +283,88 @@ async fn a_database_the_command_cannot_open_fails_as_a_store_error() {
         matches!(error, DaemonError::Store(_)),
         "the unopenable database is a storage refusal: {error:?}"
     );
+}
+
+/// The binary's exit codes, run as an operator runs them: success 0, a held lock 2, every other
+/// refusal 1. The library tests above pin the refusals; this one pins the mapping that turns
+/// them into the process's exit code.
+mod binary {
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    use mindcore_daemon::lock::{self, StoreLock};
+
+    /// Runs `rebuild` exactly as an operator types it, and answers the exit code.
+    fn run(config: &Path, tenant: &str) -> i32 {
+        Command::new(env!("CARGO_BIN_EXE_mindcore-daemon"))
+            .arg("rebuild")
+            .arg("--config")
+            .arg(config)
+            .arg("--tenant")
+            .arg(tenant)
+            .output()
+            .expect("start the rebuild command")
+            .status
+            .code()
+            .expect("the command was not killed by a signal")
+    }
+
+    fn config(root: &Path) -> PathBuf {
+        let config = root.parent().unwrap().join("binary.toml");
+        std::fs::write(
+            &config,
+            format!(
+                "store_path = \"{}\"\nsocket_path = \"{}\"\nhost_id = \"host-binary\"\n\n\
+                 [identity]\nseed_file = \"{}\"\n\n[journal]\ndir = \"{}\"\n",
+                root.display(),
+                root.parent().unwrap().join("unused.sock").display(),
+                root.parent().unwrap().join("binary.seed").display(),
+                root.parent().unwrap().join("journal").display(),
+            ),
+        )
+        .expect("the config file");
+        config
+    }
+
+    #[tokio::test]
+    async fn the_exit_codes_follow_the_refusals() {
+        let temp = tempfile::TempDir::new().expect("temporary root");
+        let root = temp.path().join("root");
+        let authorities = std::sync::Arc::new(
+            match mindcore_sqlite::TenantAuthorities::open(root.clone()).await {
+                spoke_operations::SpokeResult::Ok(authorities) => authorities,
+                spoke_operations::SpokeResult::Reject(_) => panic!("the authority root"),
+            },
+        );
+        let repos = mindcore_spoke::entry::TenantRepos::new(std::sync::Arc::clone(&authorities));
+        match repos.for_tenant("acme").await {
+            spoke_operations::SpokeResult::Ok(_) => {}
+            spoke_operations::SpokeResult::Reject(_) => panic!("the tenant store"),
+        }
+        drop(repos);
+        drop(authorities);
+
+        let seed = temp.path().join("binary.seed");
+        std::fs::write(&seed, "0".repeat(64)).expect("the seed file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&seed, std::fs::Permissions::from_mode(0o600))
+                .expect("the seed file's mode");
+        }
+        std::fs::create_dir_all(temp.path().join("journal")).expect("the journal root");
+        let config = config(&lock::canonical_store_path(&root).expect("the canonical root"));
+
+        // A misspelled tenant: refused before anything is created, exit 1.
+        assert_eq!(run(&config, "acm"), 1, "a store refusal exits 1");
+
+        // A lock another process holds: the held-lock exit code, 2.
+        let canonical = mindcore_daemon::lock::canonical_store_path(&root).expect("canonical");
+        let lock = StoreLock::acquire(&canonical).expect("the test holds the lock");
+        assert_eq!(run(&config, "acme"), 2, "a held lock exits 2");
+        drop(lock);
+
+        // The plain rebuild of a tenant the root holds: success.
+        assert_eq!(run(&config, "acme"), 0, "a rebuild exits 0");
+    }
 }
