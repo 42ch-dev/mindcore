@@ -274,7 +274,15 @@ const PUBLISHED_CHECKSUMS: [(i64, &str); 6] = [
 /// version — the edit an authority that already applied it cannot survive.
 #[test]
 fn the_published_migrations_are_byte_identical() {
-    let embedded = sqlx::migrate!("./migrations");
+    assert_published_bytes(&sqlx::migrate!("./migrations"));
+}
+
+/// The pinned comparison, callable from any test that builds a database from published bytes.
+///
+/// The upgrade test constructs its "old" set from the embedded migrations, so it must call this
+/// first: otherwise an edit to `0001`–`0006` would silently define a new "old" database and the
+/// test could pass while a real authority fails to open.
+fn assert_published_bytes(embedded: &sqlx::migrate::Migrator) {
     for (version, published) in PUBLISHED_CHECKSUMS {
         let live = embedded
             .migrations
@@ -307,9 +315,11 @@ async fn a_database_that_applied_0006_takes_0007() {
     let temp = tempfile::tempdir().expect("private temporary root");
     let path = temp.path().join("mindcore.db");
 
-    // The set as it stood before this iteration: everything through `0006`, nothing after. Its
-    // bytes are pinned above, so this can only ever be the published `0006`.
+    // The set as it stood before this iteration: everything through `0006`, nothing after. Check
+    // the pin here, not only in its own test — Rust does not order tests, and an edited `0006`
+    // would otherwise define a new "old" database that reopens cleanly.
     let embedded = sqlx::migrate!("./migrations");
+    assert_published_bytes(&embedded);
     let published = sqlx::migrate::Migrator {
         migrations: std::borrow::Cow::Owned(
             embedded
