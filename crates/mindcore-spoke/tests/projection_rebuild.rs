@@ -20,6 +20,7 @@ use mindcore_spi::knowledge::{DocumentRef, DocumentStore, StageRequest};
 use mindcore_spoke::entry::catchup::{catch_up, catch_up_collection, CatchUpOutcome};
 use mindcore_spoke::entry::rebuild;
 use mindcore_spoke::entry::TenantRepos;
+use mindcore_sqlite::derived_views::{read_review_items, write_decision, Decision, DecisionStatus};
 use mindcore_sqlite::projection::{self, StoredProjection};
 use mindcore_sqlite::{TenantAuthorities, TenantDb};
 use spoke_operations::SpokeResult;
@@ -172,27 +173,16 @@ async fn authoritative(pool: &SqlitePool) -> BTreeMap<String, Vec<String>> {
 
 /// Seed one authoritative row of each shape a rebuild must never reach.
 ///
-/// The derived-views plan's `finding_review_decisions` (`0006`) is created here when its
-/// migration has not landed, so this branch proves the decision table survives a rebuild with
-/// rows in it rather than skipping its own claim.
-///
-/// shortcut: the fixture's columns stand in for the migration's; when `0006` lands, re-check the
-/// insert against the real shape.
+/// `finding_review_decisions` is the derived-views plan's authoritative table (`0006`), written
+/// here in the migration's own shape, so the proof is the same on every tenant: the decision
+/// survives a rebuild with its row in it rather than skipping the claim.
 async fn seed_authoritative(pool: &SqlitePool) {
     sqlx::query(
-        "CREATE TABLE IF NOT EXISTS finding_review_decisions (\
-         collection TEXT NOT NULL, entry_id TEXT NOT NULL, section_id TEXT NOT NULL, \
-         owner TEXT NOT NULL, decided_by TEXT NOT NULL, decision TEXT NOT NULL, \
-         created_at TEXT NOT NULL)",
-    )
-    .execute(pool)
-    .await
-    .expect("the decision table");
-    sqlx::query(
         "INSERT INTO finding_review_decisions \
-         (collection, entry_id, section_id, owner, decided_by, decision, created_at) \
-         VALUES ('mind_wren', 'spec.a', '', '[\"mind_wren\",\"spec.a\"]', 'peer.acme', \
-         'accept', 'now')",
+         (collection, owner_kind, owner_identity, document_collection, document_entry_id, \
+          section_id, finding_kind, document_version, status, reviewer, decided_at) \
+         VALUES ('mind_wren', 'document', '[\"mind_wren\",\"spec.a\"]', 'mind_wren', 'spec.a', \
+                 '', 'section_deleted', 1, 'accepted', 'peer.acme', 'now')",
     )
     .execute(pool)
     .await
@@ -704,4 +694,356 @@ async fn the_rebuild_outcome_names_every_collection_it_replayed() {
         tenant.authorities.tenant_names().is_ok(),
         "the tenant set stays readable across the rebuild"
     );
+}
+
+// ── The derived half of the rebuild: the findings come back and the decision still joins ──────
+
+/// One fact owner anchored to the document's `rule` at `version`, as the evidence computation
+/// reads it.
+async fn insert_anchor(pool: &SqlitePool, entry_id: &str, version: u64) {
+    let payload = serde_json::json!({
+        "body": {"summary": "an anchored owner"},
+        "canonical_name": "ke_a name",
+        "entry_id": "ke_a",
+        "entry_type": "claim",
+        "extensions": {},
+        "modules": {},
+        "schema_version": 1,
+        "source_anchor": {
+            "schema_version": 1,
+            "source_id": &format!("docs/{entry_id}.md"),
+            "extensions": {"mindcore": {"document_anchor": {
+                "collection": COLLECTION,
+                "entry_id": entry_id,
+                "version": version,
+                "section": "rule",
+            }}},
+        },
+        "status": "confirmed",
+    });
+    sqlx::query(
+        "INSERT INTO knowledge_entries (collection, entry_id, revision, payload, created_at, \
+         updated_at) VALUES (?, 'ke_a', 1, ?, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+    )
+    .bind(COLLECTION)
+    .bind(payload.to_string())
+    .execute(pool)
+    .await
+    .expect("the owner row");
+}
+
+/// A whole-authority rebuild restores the derived half too: the drop empties `finding_evidence`
+/// — the `cited_*` shapes with it — the replay restores the projection, and the evidence pass
+/// recomputes the findings from the owners' own rows, so the review decision a human left joins
+/// the recomputed key again, byte-identical.
+///
+/// Mutation: remove the evidence pass from `rebuild` and the findings stay empty after it.
+#[tokio::test]
+async fn a_full_rebuild_restores_the_findings_and_the_decision_still_joins() {
+    let t = tenant().await;
+    let doc = document(COLLECTION, "spec.a");
+    // v2 rewrites `rule`'s body, so the seed's finding is the modified section at the v1 key.
+    publish(&t.store, &doc, 1, 2).await;
+    insert_anchor(&t.db.pool, "spec.a", 1).await;
+    let records = expect_ok(
+        mindcore_spoke::entry::evidence::retained(&t.store),
+        "the retained records",
+    );
+    let seeded = expect_ok(
+        mindcore_spoke::entry::evidence::rebuild(&t.db.pool, &t.store, &doc, &records).await,
+        "the findings' first computation",
+    );
+    assert_eq!(
+        seeded.items.len(),
+        1,
+        "the seed classified the anchored rule: {:?}",
+        seeded.items
+    );
+    expect_ok(
+        write_decision(
+            &t.db.pool,
+            &Decision {
+                key: seeded.items[0].evidence.key.clone(),
+                status: DecisionStatus::Accepted,
+                reviewer: "peer.acme".to_string(),
+                decided_at: "2026-12-01T10:00:00.000Z".to_string(),
+                note: None,
+            },
+        )
+        .await,
+        "the review decision",
+    );
+    let decisions_before = rows_of(&t.db.pool, "finding_review_decisions")
+        .await
+        .expect("the decision table");
+
+    expect_ok(rebuild::rebuild(&t.db.pool, &t.store).await, "the rebuild");
+
+    // The findings are back, on the same key, and the decision joins them as it was.
+    let items = expect_ok(
+        read_review_items(&t.db.pool, COLLECTION, "spec.a").await,
+        "the rebuilt findings",
+    );
+    assert_eq!(items.len(), 1, "the seed's key recomputed: {items:?}");
+    assert_eq!(
+        items[0].evidence.key, seeded.items[0].evidence.key,
+        "the recompute produced the same key"
+    );
+    assert_eq!(
+        items[0].decision.as_ref().map(|decision| decision.status),
+        Some(DecisionStatus::Accepted),
+        "the decision joined the recomputed key"
+    );
+    let decisions_after = rows_of(&t.db.pool, "finding_review_decisions")
+        .await
+        .expect("the decision table");
+    assert_eq!(
+        decisions_after, decisions_before,
+        "the decision is byte-identical across the rebuild"
+    );
+}
+
+/// A rebuild whose evidence pass cannot classify an anchor **reports** the anchor on the outcome
+/// (D25): the owner, the section it cites and the version — the names an operator works from.
+///
+/// The anchor here cites a section the document's compiled v1 does not carry, so the classification
+/// has no fingerprint to admit it and the rebuild answers with the anchor named.
+///
+/// Mutation: drop the collection of `unclassifiable` in the evidence pass and the outcome's list
+/// is empty while an anchor went unclassified.
+#[tokio::test]
+async fn a_rebuild_reports_the_anchors_it_cannot_classify() {
+    let t = tenant().await;
+    let doc = document(COLLECTION, "spec.a");
+    publish(&t.store, &doc, 1, 1).await;
+    // An owner anchored to a section the cited version does not carry: no shape can admit it.
+    let payload = serde_json::json!({
+        "body": {"summary": "an anchored owner"},
+        "canonical_name": "ke_ghost name",
+        "entry_id": "ke_ghost",
+        "entry_type": "claim",
+        "extensions": {},
+        "modules": {},
+        "schema_version": 1,
+        "source_anchor": {
+            "schema_version": 1,
+            "source_id": "docs/spec.a.md",
+            "extensions": {"mindcore": {"document_anchor": {
+                "collection": COLLECTION,
+                "entry_id": "spec.a",
+                "version": 1,
+                "section": "ghost",
+            }}},
+        },
+        "status": "confirmed",
+    });
+    sqlx::query(
+        "INSERT INTO knowledge_entries (collection, entry_id, revision, payload, created_at, \
+         updated_at) VALUES (?, 'ke_ghost', 1, ?, '2026-12-01T00:00:00Z', \
+         '2026-12-01T00:00:00Z')",
+    )
+    .bind(COLLECTION)
+    .bind(payload.to_string())
+    .execute(&t.db.pool)
+    .await
+    .expect("the owner row");
+
+    let outcome = expect_ok(rebuild::rebuild(&t.db.pool, &t.store).await, "the rebuild");
+
+    assert_eq!(
+        outcome.unclassifiable.len(),
+        1,
+        "{:?}",
+        outcome.unclassifiable
+    );
+    assert_eq!(outcome.unclassifiable[0].section_id, "ghost");
+    assert_eq!(outcome.unclassifiable[0].version, 1);
+    assert_eq!(
+        outcome.unclassifiable[0].owner_identity,
+        serde_json::json!([COLLECTION, "ke_ghost"]),
+        "the owner is named"
+    );
+}
+
+/// A pending row names a **target**; a refresh uses it to recompute that target's bound
+/// **sources**. So a target's debt is discharged when every source bound to it classified, never
+/// by the target's own pass being clean — the two differ exactly when the source is what carries
+/// the unclassifiable anchor.
+///
+/// Here `spec.target` classifies cleanly while `spec.source`, which declares a move into it,
+/// carries an anchor no version can admit. The target's row must survive: clearing it would leave
+/// that source's gap with nothing to retrigger it, because the next read finds the target
+/// `Current`.
+///
+/// Driven through the real entry point, `rebuild::rebuild`, because the bug was a discharge list
+/// built from the wrong set of documents.
+///
+/// Mutation: discharge by the replayed document's own classification, and the target's row is gone
+/// after the rebuild.
+#[tokio::test]
+async fn a_rebuild_keeps_a_targets_obligation_while_a_bound_source_has_a_gap() {
+    let t = tenant().await;
+    let target = document(COLLECTION, "spec.target");
+    let source = document(COLLECTION, "spec.source");
+    publish(&t.store, &target, 1, 1).await;
+    publish(&t.store, &source, 1, 1).await;
+    // The source declares a move of its `alpha` into the target's `beta`.
+    settled_move(&t, &source, &target).await;
+    // A clean source bound to the same target, so the case cannot pass by "no source at all".
+    let clean = document(COLLECTION, "spec.clean");
+    publish(&t.store, &clean, 1, 1).await;
+    settled_move(&t, &clean, &target).await;
+    // `spec.source`'s owner anchors to a section no version carries: its pass reports a gap, the
+    // target's own pass does not.
+    let payload = serde_json::json!({
+        "body": {"summary": "an anchored owner"},
+        "canonical_name": "ke_ghost name",
+        "entry_id": "ke_ghost",
+        "entry_type": "claim",
+        "extensions": {},
+        "modules": {},
+        "schema_version": 1,
+        "source_anchor": {
+            "schema_version": 1,
+            "source_id": "docs/spec.source.md",
+            "extensions": {"mindcore": {"document_anchor": {
+                "collection": COLLECTION,
+                "entry_id": "spec.source",
+                "version": 1,
+                "section": "ghost",
+            }}},
+        },
+        "status": "confirmed",
+    });
+    sqlx::query(
+        "INSERT INTO knowledge_entries (collection, entry_id, revision, payload, created_at, \
+         updated_at) VALUES (?, 'ke_ghost', 1, ?, '2026-12-01T00:00:00Z', \
+         '2026-12-01T00:00:00Z')",
+    )
+    .bind(COLLECTION)
+    .bind(payload.to_string())
+    .execute(&t.db.pool)
+    .await
+    .expect("the owner row");
+
+    let outcome = expect_ok(rebuild::rebuild(&t.db.pool, &t.store).await, "the rebuild");
+    assert_eq!(
+        outcome.unclassifiable.len(),
+        1,
+        "the rebuild reported the source's gap: {:?}",
+        outcome.unclassifiable
+    );
+    assert_eq!(
+        outcome.unclassifiable[0].owner_identity,
+        serde_json::json!([COLLECTION, "ke_ghost"]),
+        "the gap is the source's anchor"
+    );
+
+    let pending = expect_ok(
+        projection::read_pending_refreshes(&t.db.pool).await,
+        "the pending rows after the rebuild",
+    );
+    assert!(
+        pending
+            .iter()
+            .any(|(collection, entry_id, _)| collection == COLLECTION && entry_id == "spec.target"),
+        "the target whose bound source has a gap keeps its obligation: {pending:?}"
+    );
+    assert!(
+        !pending
+            .iter()
+            .any(|(collection, entry_id, _)| collection == COLLECTION && entry_id == "spec.clean"),
+        "the clean source's own advance was discharged: {pending:?}"
+    );
+
+    // And the retry the row exists for: a later read of the target drains it, and the source's
+    // gap is reported again rather than silently dropped.
+    let retry = catch_up(&t.db.pool, t.store.as_ref(), &target).await;
+    expect_ok(retry, "the retry's walk");
+    let refreshed = mindcore_spoke::entry::evidence::refresh(
+        &t.db.pool,
+        t.store.as_ref(),
+        &[],
+        |document, version| {
+            let pool = t.db.pool.clone();
+            let document = document.clone();
+            async move {
+                mindcore_spoke::entry::evidence::projected_shape(&pool, &document, version).await
+            }
+        },
+    )
+    .await;
+    let rebuilt = expect_ok(refreshed, "the retry's refresh");
+    assert!(
+        rebuilt
+            .iter()
+            .flat_map(|source| source.unclassifiable.iter())
+            .any(|anchor| anchor.owner_identity == serde_json::json!([COLLECTION, "ke_ghost"])),
+        "the retry reports the source's gap again"
+    );
+    assert!(
+        expect_ok(
+            projection::read_pending_refreshes(&t.db.pool).await,
+            "the pending rows after the retry",
+        )
+        .iter()
+        .any(|(collection, entry_id, _)| collection == COLLECTION && entry_id == "spec.target"),
+        "a gap leaves the target's row owed, exactly as before the rebuild"
+    );
+}
+
+/// One settled move of `source`'s `alpha` into `target`'s `beta`, the way the store's own path
+/// settles a declaration: record, deciding batch, settlement pass.
+async fn settled_move(t: &Tenant, source: &DocumentRef, target: &DocumentRef) {
+    use mindcore_spi::knowledge::{LineageBinding, LineageKind, LineageRecord};
+
+    // One operation id per source: the record's ref is keyed by it, so a second source needs its
+    // own.
+    let operation = format!("op-rebuild-{}", source.entry_id);
+    let record = LineageRecord {
+        operation_id: operation.clone(),
+        bindings: vec![LineageBinding {
+            document: source.clone(),
+            from_section: "alpha".to_string(),
+            to_section: "beta".to_string(),
+            kind: LineageKind::Move,
+            target: Some(target.clone()),
+        }],
+    };
+    t.store
+        .write_lineage(&record)
+        .await
+        .expect("the lineage record");
+    let attempt = t.store.begin_attempt().await.expect("an attempt");
+    // A batch needs a target to advance; advance one per operation so a second settlement is not
+    // a second create.
+    let elsewhere = document(COLLECTION, &format!("elsewhere-{}", source.entry_id));
+    let base = t
+        .store
+        .head(&elsewhere)
+        .await
+        .expect("the head")
+        .map(|head| head.version);
+    let staged = t
+        .store
+        .stage(StageRequest {
+            document: &elsewhere,
+            path: &format!("docs/{}.md", elsewhere.entry_id),
+            bytes: &bytes(&elsewhere.entry_id, "1"),
+            expected_base: base,
+            attempt: &attempt,
+        })
+        .await
+        .expect("the staged batch target");
+    t.store
+        .publish_batch(
+            &operation,
+            &attempt,
+            std::slice::from_ref(&staged),
+            Some(&record),
+            false,
+        )
+        .await
+        .expect("the deciding batch");
+    t.store.settle_pending().expect("the settlement pass");
 }

@@ -131,7 +131,7 @@ async fn the_command_rebuilds_a_tenant_the_root_holds() {
     let report = rebuild::rebuild(&fixture.config, TENANT)
         .await
         .expect("the rebuild succeeds");
-    assert_eq!(report.dropped, 7, "every present derived table is dropped");
+    assert_eq!(report.dropped, 12, "every present derived table is dropped");
     assert_eq!(report.replayed, 1, "the tenant's one document is replayed");
 
     let (pool, _store) = reopened(&fixture).await;
@@ -366,5 +366,112 @@ mod binary {
 
         // The plain rebuild of a tenant the root holds: success.
         assert_eq!(run(&config, "acme"), 0, "a rebuild exits 0");
+    }
+}
+
+/// The `rebuild` subcommand names **every** anchor its evidence pass could not classify on stderr
+/// and exits 3 — D25's report reaching the operator, so an unattended rebuild cannot pass with
+/// part of the derived set unanswered.
+///
+/// Two anchors, unclassifiable for the two different reasons this pass has: one cites a section the
+/// cited version does not carry, the other cites a version the chain does not carry at all. Their
+/// owner ids, sections and versions differ, so a report that named only the first would fail below.
+///
+/// Each named anchor also carries the repair that applies to it: `ke_ghost` cites a section its
+/// version does not carry and `ke_lost` a version the chain does not carry, so **both** are invalid
+/// references — no read and no rebuild supplies them — and the report says so rather than promising
+/// a recovery that cannot happen.
+///
+/// Mutation: exit `SUCCESS` on unclassifiable anchors, drop the naming, report only one anchor, or
+/// promise a rebuild for an invalid reference, and the assertions below fail.
+#[tokio::test]
+async fn the_command_names_unclassifiable_anchors_and_exits_three() {
+    let fixture = fixture().await;
+    {
+        let (pool, _store) = reopened(&fixture).await;
+        // (owner id, section, version): `ghost` is absent from v1's compiled document, and v9 is
+        // absent from the chain.
+        for (owner, section, version) in [("ke_ghost", "ghost", 1), ("ke_lost", "rule", 9)] {
+            let payload = serde_json::json!({
+                "body": {"summary": "an anchored owner"},
+                "canonical_name": format!("{owner} name"),
+                "entry_id": owner,
+                "entry_type": "claim",
+                "extensions": {},
+                "modules": {},
+                "schema_version": 1,
+                "source_anchor": {
+                    "schema_version": 1,
+                    "source_id": "docs/spec.a.md",
+                    "extensions": {"mindcore": {"document_anchor": {
+                        "collection": COLLECTION,
+                        "entry_id": "spec.a",
+                        "version": version,
+                        "section": section,
+                    }}},
+                },
+                "status": "confirmed",
+            });
+            sqlx::query(
+                "INSERT INTO knowledge_entries (collection, entry_id, revision, payload, created_at, \
+                 updated_at) VALUES (?, ?, 1, ?, '2026-12-01T00:00:00Z', \
+                 '2026-12-01T00:00:00Z')",
+            )
+            .bind(COLLECTION)
+            .bind(owner)
+            .bind(payload.to_string())
+            .execute(&pool)
+            .await
+            .expect("the owner row");
+        }
+        pool.close().await;
+    }
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_mindcore-daemon"))
+        .args([
+            "rebuild",
+            "--config",
+            fixture.config.to_str().expect("the config path"),
+            "--tenant",
+            TENANT,
+        ])
+        .output()
+        .expect("the rebuild binary runs");
+
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "exit 3 on unclassifiable anchors, got {}",
+        output.status
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("unclassifiable anchor"), "{stderr}");
+    for (owner, section, version) in [("ke_ghost", "ghost", 1), ("ke_lost", "rule", 9)] {
+        let line = stderr
+            .lines()
+            .find(|line| {
+                line.contains("unclassifiable anchor")
+                    && line.contains(owner)
+                    && line.contains(section)
+                    && line.contains(&format!("citing version {version}"))
+            })
+            .unwrap_or_else(|| {
+                panic!("{owner} at section {section} citing v{version} is named: {stderr}")
+            });
+        assert!(
+            line.contains("invalid reference"),
+            "the line names the gap as invalid: {line}"
+        );
+        // The line must not also offer the repair that cannot work. A message that named both
+        // would pass a mere `contains` and send the operator round the loop this split exists to
+        // end.
+        assert!(
+            !line.contains("recoverable"),
+            "the invalid line does not also promise a recovery: {line}"
+        );
+        assert!(
+            !line.contains("rebuild"),
+            "the invalid line does not promise a rebuild: {line}"
+        );
     }
 }

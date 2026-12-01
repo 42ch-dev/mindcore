@@ -12,17 +12,20 @@ use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
-use serde_json::json;
+use serde_json::{json, Value};
 use tempfile::TempDir;
 
 use mindcore_base::boundary::CallerId;
 use mindcore_base::ids::MindId;
 use mindcore_knowledge::store::{Attribution, GitDocumentStore};
-use mindcore_spi::knowledge::{DocumentRef, DocumentStore, StageRequest};
+use mindcore_spi::knowledge::{
+    DocumentRef, DocumentStore, LineageBinding, LineageKind, LineageRecord, StageRequest,
+};
 use mindcore_spoke::entry::intent::{self, Admission};
 use mindcore_spoke::entry::sweep::{self, Release};
 use mindcore_spoke::entry::TenantRepos;
 use mindcore_spoke::MindKnowledgePort;
+use mindcore_sqlite::derived_views::read_review_items;
 use mindcore_sqlite::entry::{
     publish_claim, read_claim, read_intent, AdmittedTarget, ClaimState, ClaimTarget, IntentState,
     NewIntent, ReceiptState, TargetOperation, CLAIM_RESERVED,
@@ -51,6 +54,22 @@ const BYTES: &str = "---\ncanonical_path: docs/spec.policy\nsummary: Retention p
 /// A second version's bytes, so the head commit's card differs from its ancestor's.
 const SECOND_BYTES: &str =
     "---\ncanonical_path: docs/spec.policy\nsummary: Amended retention\n---\n\n\
+# Retention\n\n## rule {#rule kind=policy}\n\nKeep thirty days.\n";
+
+/// The move's target document id: the source's `alpha` is declared into its `beta`.
+const TARGET: &str = "spec.target";
+
+/// The target's bytes, carrying the successor section the move names.
+const TARGET_BYTES: &[u8] = b"---\ncanonical_path: docs/spec.target\nsummary: Target\n---\n\n\
+# Target\n\n## Beta {#beta kind=note}\n\nshared body\n";
+
+/// The source's v1 bytes: the anchored `alpha` and an unchanged `rule`.
+const SOURCE_V1: &[u8] = b"---\ncanonical_path: docs/spec.policy\nsummary: Retention policy\n---\n\n\
+# Retention\n\n## Alpha {#alpha kind=note}\n\nshared body\n\n## rule {#rule kind=policy}\n\nKeep thirty days.\n";
+
+/// The source's v2 bytes: `alpha` is gone, so its finding is the one a target advance changes.
+const SOURCE_V2: &[u8] =
+    b"---\ncanonical_path: docs/spec.policy\nsummary: Amended retention\n---\n\n\
 # Retention\n\n## rule {#rule kind=policy}\n\nKeep thirty days.\n";
 
 struct Harness {
@@ -306,6 +325,234 @@ impl Harness {
         .await;
         expect_refused(admitted, "the second create")
     }
+
+    /// Publishes the next version of a named document with these bytes, straight through the
+    /// store: the claim the reads repair was already reserved by [`Harness::reserve`] when the
+    /// document is the read one.
+    async fn publish_named(&self, entry_id: &str, bytes: &[u8]) {
+        let store = self.store().await;
+        let document = DocumentRef {
+            collection: self.collection(),
+            entry_id: entry_id.to_string(),
+        };
+        let attempt = store.begin_attempt().await.expect("the attempt");
+        let base = store
+            .head(&document)
+            .await
+            .expect("the head")
+            .map(|head| head.version);
+        let candidate = store
+            .stage(StageRequest {
+                document: &document,
+                path: &format!("docs/{entry_id}"),
+                bytes,
+                expected_base: base,
+                attempt: &attempt,
+            })
+            .await
+            .expect("the staged document");
+        store
+            .publish(&attempt, &candidate)
+            .await
+            .expect("the published document");
+    }
+
+    /// Reserves and publishes the move's target through the seam, so a by-id read of it takes the
+    /// served face's file branch: a claim in state `reserved` with a head existing is that read.
+    async fn reserve_and_publish_target(&self) {
+        let targets = [AdmittedTarget {
+            collection: &self.collection(),
+            entry_id: TARGET,
+            operation: TargetOperation::Create,
+        }];
+        let digest = "2".repeat(64);
+        let admitted = intent::admit(
+            &self.pool,
+            &NewIntent {
+                principal_id: WRITER,
+                request_id: "req-routing-target",
+                session_id: SESSION,
+                request_digest: &digest,
+                tool: "knowledge-port",
+                compiler: "canonical-knowledge/2",
+                targets: &targets,
+                dependencies: &[],
+                lease_expires_at: LEASE,
+            },
+        )
+        .await;
+        assert!(
+            matches!(admitted, SpokeResult::Ok(Admission::Fresh)),
+            "the target's reservation: {admitted:?}"
+        );
+        let store = self.store().await;
+        let target = DocumentRef {
+            collection: self.collection(),
+            entry_id: TARGET.to_string(),
+        };
+        let attempt = store.begin_attempt().await.expect("the attempt");
+        let candidate = store
+            .stage(StageRequest {
+                document: &target,
+                path: "docs/spec.target",
+                bytes: TARGET_BYTES,
+                expected_base: None,
+                attempt: &attempt,
+            })
+            .await
+            .expect("the staged target");
+        store
+            .publish(&attempt, &candidate)
+            .await
+            .expect("the published target");
+    }
+
+    /// Writes the settled move record — the named source's `alpha` into `target_entry`'s `beta` —
+    /// the way the store's own path settles a declaration: record, deciding batch, settlement
+    /// pass. A binding may name the source as its own target.
+    async fn settle_move_from(&self, source_entry: &str, target_entry: &str, operation_id: &str) {
+        let store = self.store().await;
+        let record = LineageRecord {
+            operation_id: operation_id.to_string(),
+            bindings: vec![LineageBinding {
+                document: DocumentRef {
+                    collection: self.collection(),
+                    entry_id: source_entry.to_string(),
+                },
+                from_section: "alpha".to_string(),
+                to_section: "beta".to_string(),
+                kind: LineageKind::Move,
+                target: Some(DocumentRef {
+                    collection: self.collection(),
+                    entry_id: target_entry.to_string(),
+                }),
+            }],
+        };
+        store
+            .write_lineage(&record)
+            .await
+            .expect("the lineage record");
+        let attempt = store.begin_attempt().await.expect("the attempt");
+        let elsewhere = DocumentRef {
+            collection: self.collection(),
+            entry_id: "spec.elsewhere".to_string(),
+        };
+        // The batch target advances rather than re-creates: a second settled record for another
+        // source reuses the same batch document at its next version.
+        let base = store
+            .head(&elsewhere)
+            .await
+            .expect("the head")
+            .map(|head| head.version);
+        let candidate = store
+            .stage(StageRequest {
+                document: &elsewhere,
+                path: "docs/spec.elsewhere",
+                bytes: b"---\ncanonical_path: docs/spec.elsewhere\nsummary: Elsewhere\n---\n\n\
+                          # Elsewhere\n\n## Body {#body kind=note}\n\nelsewhere\n",
+                expected_base: base,
+                attempt: &attempt,
+            })
+            .await
+            .expect("the staged batch target");
+        store
+            .publish_batch(
+                operation_id,
+                &attempt,
+                std::slice::from_ref(&candidate),
+                Some(&record),
+                false,
+            )
+            .await
+            .expect("the deciding batch");
+        store.settle_pending().expect("the settlement pass");
+    }
+
+    /// Inserts one fact owner anchored to a named document's `alpha` at `version`, the row the
+    /// finding read classifies from.
+    async fn insert_anchor(&self, owner_id: &str, anchored: &str, version: u64) {
+        let anchor = json!({
+            "collection": self.collection(),
+            "entry_id": anchored,
+            "version": version,
+            "section": "alpha",
+        });
+        let payload = json!({
+            "body": {"summary": "an anchored owner"},
+            "canonical_name": format!("{owner_id} name"),
+            "entry_id": owner_id,
+            "entry_type": "claim",
+            "extensions": {},
+            "modules": {},
+            "schema_version": 1,
+            "source_anchor": {
+                "schema_version": 1,
+                "source_id": &format!("docs/{anchored}"),
+                "extensions": {"mindcore": {"document_anchor": anchor}},
+            },
+            "status": "confirmed",
+        });
+        sqlx::query(
+            "INSERT INTO knowledge_entries (collection, entry_id, revision, payload, created_at, \
+             updated_at) VALUES (?, ?, 1, ?, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+        )
+        .bind(self.collection())
+        .bind(owner_id)
+        .bind(payload.to_string())
+        .execute(&self.pool)
+        .await
+        .expect("the owner row");
+    }
+
+    /// One by-id read of the move's target through the served face.
+    async fn read_target(&self) -> SpokeResult<KnowledgeEntry> {
+        self.port
+            .get_scoped_knowledge_entry(&bound_scope(WRITER), TARGET)
+            .await
+    }
+}
+
+/// The source's whole stored projection, compared whole so "the refresh rewrote nothing here" is
+/// a value equality over every column of its document and section rows.
+async fn source_projection(
+    pool: &SqlitePool,
+    collection: &str,
+) -> mindcore_sqlite::projection::StoredProjection {
+    expect_ok(
+        mindcore_sqlite::projection::read_document(pool, collection, ENTRY).await,
+        "the projection read",
+    )
+    .expect("the source is projected")
+}
+
+/// Whether a successor into [`TARGET`] has been resolved into the source's stored findings.
+fn names_the_successor(items: &[(String, Value)]) -> bool {
+    items.iter().any(|(kind, detail)| {
+        kind == "section_deleted" && detail["successors"][0]["entry_id"] == json!(TARGET)
+    })
+}
+
+fn source_document(collection: &str, entry_id: &str) -> DocumentRef {
+    DocumentRef {
+        collection: collection.to_string(),
+        entry_id: entry_id.to_string(),
+    }
+}
+
+/// The stored findings of one document, as `(kind, detail)` pairs.
+async fn stored_findings(
+    pool: &SqlitePool,
+    collection: &str,
+    entry_id: &str,
+) -> Vec<(String, Value)> {
+    let items = expect_ok(
+        read_review_items(pool, collection, entry_id).await,
+        "the stored findings",
+    );
+    items
+        .into_iter()
+        .map(|item| (item.evidence.key.finding_kind, item.evidence.evidence))
+        .collect()
 }
 
 async fn seed_grant(pool: &SqlitePool, principal: &str, capabilities: &[&str]) {
@@ -1758,4 +2005,1004 @@ async fn a_repository_cache_over_another_root_refuses_both_read_paths() {
         );
         assert!(cursor.is_none(), "neither read path projected into {root}");
     }
+}
+
+// ── §5.2 wiring: the served by-id read hangs the derived refresh off the walk and ensures the ──
+// ── bound targets through the core catch-up before it recomputes                            ──
+
+/// The target's by-id read walks its projection forward (§5.1), and that advance is the derived
+/// refresh's trigger (compass D16, §5.2): the source finding is patched from the target's chain
+/// while the source's own projection — every section row included — stays byte-identical.
+///
+/// Mutation: remove the refresh hung off `Applied` in `projected`, and the source finding stays
+/// the unpublished one the first read wrote.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_real_catch_up_refreshes_the_source_finding_and_keeps_its_rows() {
+    let harness = Harness::open().await;
+    harness.reserve(WRITER, REQUEST).await;
+    harness.publish_named(ENTRY, SOURCE_V1).await;
+    // The anchored `alpha` is gone from the head, so the finding's classification needs the
+    // target's chain: exactly the input a target advance changes.
+    harness.publish_named(ENTRY, SOURCE_V2).await;
+    harness
+        .settle_move_from(ENTRY, TARGET, "op-wiring-move")
+        .await;
+    harness.insert_anchor("ke_moved", ENTRY, 1).await;
+    let collection = harness.collection();
+
+    expect_ok(harness.read().await, "the first read projects the source");
+    let unpublished = stored_findings(&harness.pool, &collection, ENTRY).await;
+    assert!(
+        !names_the_successor(&unpublished),
+        "the successor is unpublished before the target moves: {unpublished:?}"
+    );
+    let source_before = source_projection(&harness.pool, &collection).await;
+
+    harness.reserve_and_publish_target().await;
+    expect_ok(
+        harness.read_target().await,
+        "the target's read is the walk that refreshes the source",
+    );
+
+    let refreshed = stored_findings(&harness.pool, &collection, ENTRY).await;
+    assert!(
+        names_the_successor(&refreshed),
+        "the refresh resolved the successor from the target's chain: {refreshed:?}"
+    );
+    assert_eq!(
+        source_projection(&harness.pool, &collection).await,
+        source_before,
+        "the refresh never rewrote the source's projection"
+    );
+}
+
+/// The by-id read of a source runs the core catch-up for every bound target before it recomputes
+/// (§5.2): the ensure is what projects the published-but-unprojected target, and the recompute
+/// that follows resolves the successor from the projection the ensure wrote.
+///
+/// Mutation: remove the `findings` call in the by-id read, and the target is never ensured — its
+/// projection row stays absent and the successor never resolves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_by_id_read_ensures_each_bound_target_before_it_recomputes() {
+    let harness = Harness::open().await;
+    harness.reserve(WRITER, REQUEST).await;
+    harness.publish_named(ENTRY, SOURCE_V1).await;
+    harness.publish_named(ENTRY, SOURCE_V2).await;
+    // The target is published but projected by nobody: only the ensure can catch it up.
+    harness
+        .settle_move_from(ENTRY, TARGET, "op-wiring-move")
+        .await;
+    harness.reserve_and_publish_target().await;
+    harness.insert_anchor("ke_moved", ENTRY, 1).await;
+    let collection = harness.collection();
+
+    let target_before = expect_ok(
+        mindcore_sqlite::projection::read_document(&harness.pool, &collection, TARGET).await,
+        "the target's projection read",
+    );
+    assert!(
+        target_before.is_none(),
+        "nothing has projected the target yet"
+    );
+
+    expect_ok(harness.read().await, "the by-id read of the source");
+
+    let target_after = expect_ok(
+        mindcore_sqlite::projection::read_document(&harness.pool, &collection, TARGET).await,
+        "the target's projection read",
+    )
+    .expect("the read ensured the bound target");
+    assert_eq!(
+        target_after.document.version, 1,
+        "the ensure ran the walk, so the target is projected at its head"
+    );
+    let items = stored_findings(&harness.pool, &collection, ENTRY).await;
+    assert!(
+        names_the_successor(&items),
+        "the ensure ran before the recompute, so the successor resolved: {items:?}"
+    );
+}
+
+/// A rebuild-at-cursor is the walk's precondition, not a step (§3.2): it advances no version, so
+/// the refresh does not run behind its read — no source finding is rewritten, no row moves.
+///
+/// The first read applies the target for real, and the refresh genuinely runs (it is what writes
+/// the successor into the source finding), so removing the refresh fails this case on the first
+/// assertion already. The rebuild is then staged by rewinding the target's cursor to another
+/// compiler at the head version, and a per-row trigger records any later rewrite of the source's
+/// stored findings — the only visible difference a misplaced refresh could leave.
+///
+/// Mutation: hang the refresh on every walk outcome instead of `Applied`'s advance, and the
+/// rebuild path rewrites the source finding and the trigger names it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rebuild_at_cursor_triggers_no_refresh() {
+    let harness = Harness::open().await;
+    harness.reserve(WRITER, REQUEST).await;
+    harness.publish_named(ENTRY, SOURCE_V1).await;
+    harness.publish_named(ENTRY, SOURCE_V2).await;
+    harness
+        .settle_move_from(ENTRY, TARGET, "op-wiring-move")
+        .await;
+    harness.insert_anchor("ke_moved", ENTRY, 1).await;
+    // Seeded before the target exists: the stored successors are empty until a refresh runs.
+    let collection = harness.collection();
+
+    expect_ok(harness.read().await, "the source's first projection");
+    // The target publishes after the source's last recompute, so only the walk's refresh —
+    // triggered by the target's own advance — can resolve the successor into the stored finding.
+    harness.reserve_and_publish_target().await;
+    expect_ok(
+        harness.read_target().await,
+        "the target applies and the refresh runs",
+    );
+    let refreshed = stored_findings(&harness.pool, &collection, ENTRY).await;
+    assert!(
+        names_the_successor(&refreshed),
+        "the apply's refresh wrote the successor: {refreshed:?}"
+    );
+    let source_before = source_projection(&harness.pool, &collection).await;
+
+    // The target's advance is discharged by the refresh that resolved it. An obligation left
+    // behind here would be a genuine debt and the read below would rightly drain it, so state it.
+    assert!(
+        expect_ok(
+            mindcore_sqlite::projection::read_pending_refreshes(&harness.pool).await,
+            "the pending rows after the apply",
+        )
+        .is_empty(),
+        "the apply's refresh discharged the target's obligation"
+    );
+    // But a failed pass's row is exactly what a later read should drain, so prove the shape of the
+    // rule here too: drain it before staging the rebuild, and the rebuild read has nothing owed.
+    // (The stale-row case — a row nobody discharged — is what this case's trigger would then see.)
+
+    // Any later rewrite of the source's stored findings is recorded, row by row.
+    sqlx::query("CREATE TABLE finding_deletes (entry_id TEXT NOT NULL)")
+        .execute(&harness.pool)
+        .await
+        .expect("the deletion log");
+    sqlx::query(
+        "CREATE TRIGGER finding_delete_log AFTER DELETE ON finding_evidence \
+         BEGIN INSERT INTO finding_deletes (entry_id) VALUES (OLD.document_entry_id); END",
+    )
+    .execute(&harness.pool)
+    .await
+    .expect("the deletion trigger");
+
+    // The rebuild's staging: the target's cursor names another compiler at the head version.
+    sqlx::query(
+        "UPDATE projection_cursors SET compiler_version = 'canonical-knowledge/1' \
+         WHERE collection = ? AND entry_id = ?",
+    )
+    .bind(&collection)
+    .bind(TARGET)
+    .execute(&harness.pool)
+    .await
+    .expect("the cursor rewind");
+
+    expect_ok(harness.read_target().await, "the rebuild-at-cursor read");
+
+    let deletions: Vec<String> =
+        sqlx::query_scalar("SELECT entry_id FROM finding_deletes ORDER BY entry_id")
+            .fetch_all(&harness.pool)
+            .await
+            .expect("the deletion log");
+    assert!(
+        !deletions.iter().any(|entry| entry == ENTRY),
+        "a rebuild-at-cursor refreshed the source's findings: {deletions:?}"
+    );
+    assert_eq!(
+        source_projection(&harness.pool, &collection).await,
+        source_before,
+        "the source's projection is untouched by the rebuild of another document"
+    );
+}
+
+// ── The five integration-review fixes, as served-face behavior ─────────────────────────────────
+
+/// A bound target whose cursor is off its chain is a desync, not a success: the ensure answers
+/// the same `projection_desync` the read's own walk answers, and the source read refuses instead
+/// of recomputing against a target whose projection disagrees with its head.
+///
+/// Mutation: map every `Ok(_)` of the ensure to success and the read answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ensured_target_that_is_desynced_refuses_the_source_read() {
+    let harness = Harness::open().await;
+    harness.reserve(WRITER, REQUEST).await;
+    harness.publish_named(ENTRY, SOURCE_V1).await;
+    harness.publish_named(ENTRY, SOURCE_V2).await;
+    harness
+        .settle_move_from(ENTRY, TARGET, "op-wiring-move")
+        .await;
+    harness.insert_anchor("ke_moved", ENTRY, 1).await;
+    // The source is projected first, so the target's read is the only walk this case stages.
+    expect_ok(harness.read().await, "project the source");
+    harness.reserve_and_publish_target().await;
+    expect_ok(harness.read_target().await, "project the target");
+    let collection = harness.collection();
+
+    // The desync: the target's cursor names a commit its head chain does not carry.
+    sqlx::query(
+        "UPDATE projection_cursors SET projected_commit = ? \
+         WHERE collection = ? AND entry_id = ?",
+    )
+    .bind("0".repeat(40))
+    .bind(&collection)
+    .bind(TARGET)
+    .execute(&harness.pool)
+    .await
+    .expect("the cursor corruption");
+
+    let refused = expect_refused(harness.read().await, "the source read");
+    assert_eq!(reason(&refused), Some("projection_desync"));
+}
+
+/// The ensure that advances a shared target is the first path's trigger too: the versions it
+/// applied are collected and one refresh runs over them before the recompute, so every other
+/// source bound to that target is patched without anyone reading it first.
+///
+/// The other source here has published nothing since its seed, so nothing else could refresh it:
+/// only the ensure's own advance can.
+///
+/// Mutation: drop the `advanced` collection, or the refresh over it, and the other source's
+/// finding stays the unpublished one its seed wrote.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ensure_that_advances_a_shared_target_refreshes_the_other_source() {
+    let harness = Harness::open().await;
+    let collection = harness.collection();
+    let other = "spec.other";
+    harness.reserve(WRITER, REQUEST).await;
+    harness.publish_named(ENTRY, SOURCE_V1).await;
+    harness.publish_named(ENTRY, SOURCE_V2).await;
+    harness.settle_move_from(ENTRY, TARGET, "op-wiring-a").await;
+    harness.insert_anchor("ke_a", ENTRY, 1).await;
+    harness.publish_named(other, SOURCE_V1).await;
+    harness.publish_named(other, SOURCE_V2).await;
+    harness.settle_move_from(other, TARGET, "op-wiring-b").await;
+    harness.insert_anchor("ke_b", other, 1).await;
+    harness.reserve_and_publish_target().await;
+    // Both sources are projected and calibrated by their own first walk — `spec.other` has no
+    // claim, so its calibration is the same rebuild a served read would run. Their cited shapes
+    // are in place before the target publishes, so the only refresh this read can owe the other
+    // source is the one the ensure's own advance triggers.
+    {
+        let store = harness.store().await;
+        let records = expect_ok(
+            mindcore_spoke::entry::evidence::retained(store.as_ref()),
+            "the retained records",
+        );
+        for document in [ENTRY, other] {
+            expect_ok(
+                mindcore_spoke::entry::catchup::catch_up(
+                    &harness.pool,
+                    store.as_ref(),
+                    &source_document(&collection, document),
+                )
+                .await,
+                &format!("project {document}"),
+            );
+            expect_ok(
+                mindcore_spoke::entry::evidence::rebuild(
+                    &harness.pool,
+                    store.as_ref(),
+                    &source_document(&collection, document),
+                    &records,
+                )
+                .await,
+                &format!("calibrate {document}"),
+            );
+        }
+    }
+
+    expect_ok(harness.read().await, "the read of the first source");
+
+    // The other source was not the read one; only the ensure's refresh could have patched it.
+    let other_findings = stored_findings(&harness.pool, &collection, other).await;
+    assert!(
+        names_the_successor(&other_findings),
+        "the shared target's advance refreshed the other source: {other_findings:?}"
+    );
+
+    // The failure case: a second shared target publishes while an anchor the rebuild cannot
+    // classify (its cited version is off the chain) is on the source. The ensure commits the
+    // advance, the rebuild refuses — and the union refresh still runs **before** the refusal,
+    // so the other source learns the new target without anyone reading it.
+    harness.publish_named("spec.target2", TARGET_BYTES).await;
+    harness
+        .settle_move_from(ENTRY, "spec.target2", "op-wiring-a2")
+        .await;
+    harness
+        .settle_move_from(other, "spec.target2", "op-wiring-b2")
+        .await;
+    harness.insert_anchor("ke_ghost", ENTRY, 999).await;
+
+    let ghost = expect_refused(harness.read().await, "the read with the ghost anchor");
+    assert_eq!(reason(&ghost), Some("evidence_unclassifiable"));
+
+    let other_after = stored_findings(&harness.pool, &collection, other).await;
+    assert!(
+        other_after.iter().any(|(kind, detail)| {
+            kind == "section_deleted"
+                && detail["successors"].as_array().is_some_and(|successors| {
+                    successors
+                        .iter()
+                        .any(|successor| successor["entry_id"] == json!("spec.target2"))
+                })
+        }),
+        "the ensured advance refreshed the other source before the refusal: {other_after:?}"
+    );
+}
+
+/// A refresh that cannot classify — the affected source has no projection at the version its
+/// head names — refuses the read that caused it, and the chain back to an answer is real: the
+/// source's own read projects it and recomputes, and the next target read answers.
+///
+/// Mutation: swallow the refresh's refusal in `projected` and the first read answers instead of
+/// refusing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refresh_that_cannot_classify_refuses_and_a_source_read_repairs() {
+    let harness = Harness::open().await;
+    harness.reserve(WRITER, REQUEST).await;
+    harness.publish_named(ENTRY, SOURCE_V1).await;
+    harness.publish_named(ENTRY, SOURCE_V2).await;
+    harness
+        .settle_move_from(ENTRY, TARGET, "op-wiring-move")
+        .await;
+    harness.insert_anchor("ke_moved", ENTRY, 1).await;
+    // The target publishes while the source has no projection at all: the refresh's shape read
+    // cannot classify, because the projection does not hold the version the head names.
+    harness.reserve_and_publish_target().await;
+
+    let refused = expect_refused(harness.read_target().await, "the target read");
+    assert_eq!(refused.code, SpokeRejectCode::InternalError);
+    assert!(
+        refused.message.contains("no projected rows"),
+        "the refusal names the missing shape: {}",
+        refused.message
+    );
+
+    // The source's own read projects it and recomputes its findings from the target's chain.
+    expect_ok(harness.read().await, "the source read repairs the shape");
+    // The next target read answers: the advance is `Current`, and the findings are current too.
+    expect_ok(harness.read_target().await, "the target read again");
+
+    let collection = harness.collection();
+    let repaired = stored_findings(&harness.pool, &collection, ENTRY).await;
+    assert!(
+        names_the_successor(&repaired),
+        "the source read recomputed the successor: {repaired:?}"
+    );
+}
+
+/// The served source read runs the full rebuild: an anchor that never produced a finding — no
+/// stored cited shape, no calibration pass — still classifies, its finding is written, and the
+/// shape it used is stored for the refreshes that follow.
+///
+/// Mutation: serve the recompute as a patch from the stored rows instead, and the anchor has no
+/// shape to classify against — the read refuses with `evidence_unclassifiable`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_source_read_classifies_an_anchor_that_was_never_calibrated() {
+    let harness = Harness::open().await;
+    harness.reserve(WRITER, REQUEST).await;
+    harness.publish_named(ENTRY, SOURCE_V1).await;
+    harness.publish_named(ENTRY, SOURCE_V2).await;
+    harness
+        .settle_move_from(ENTRY, TARGET, "op-wiring-move")
+        .await;
+    harness.insert_anchor("ke_moved", ENTRY, 1).await;
+    // No calibration: nothing has classified this anchor, and no cited shape is stored.
+    harness.reserve_and_publish_target().await;
+
+    expect_ok(harness.read().await, "the first source read");
+
+    // The anchor classified on the rebuild path — the projection compiled the cited version —
+    // and the successor resolved against the target's chain.
+    let collection = harness.collection();
+    let findings = stored_findings(&harness.pool, &collection, ENTRY).await;
+    assert!(
+        names_the_successor(&findings),
+        "the never-calibrated anchor classified: {findings:?}"
+    );
+}
+
+/// A binding that names the source as its own target is no deadlock: the walk no longer
+/// refreshes inline, so the source's rebuild classifies first — storing the cited shapes — and
+/// the union refresh that follows reads them. The first read answers.
+///
+/// Mutation: hang the refresh back off `projected`, before any rebuild, and the first read
+/// refuses with `evidence_unclassifiable`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_self_referential_binding_survives_the_first_source_read() {
+    let harness = Harness::open().await;
+    harness.reserve(WRITER, REQUEST).await;
+    harness.publish_named(ENTRY, SOURCE_V1).await;
+    harness.publish_named(ENTRY, SOURCE_V2).await;
+    // The source binds `alpha` into its own `beta`: walking the source advances the source.
+    harness
+        .settle_move_from(ENTRY, ENTRY, "op-wiring-self")
+        .await;
+    harness.insert_anchor("ke_moved", ENTRY, 1).await;
+
+    expect_ok(harness.read().await, "the first source read");
+
+    let collection = harness.collection();
+    let findings = stored_findings(&harness.pool, &collection, ENTRY).await;
+    assert!(
+        !findings.is_empty(),
+        "the rebuild classified the anchored source: {findings:?}"
+    );
+}
+
+/// An ensure that refuses **after** another target advanced still owes that advance's refresh: the
+/// advance is committed, so every source bound to it is patched before the read refuses. Without
+/// that, the retry finds the target `Current` and the other source stays on the predecessor's
+/// finding forever.
+///
+/// Mutation: answer the ensure's refusal by discarding the advances collected so far, and the other
+/// source keeps the unpublished successor its calibration wrote.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ensure_refusal_after_an_advance_still_refreshes_the_other_source() {
+    let harness = Harness::open().await;
+    let collection = harness.collection();
+    let other = "spec.other";
+    let second = "spec.target2";
+    harness.reserve(WRITER, REQUEST).await;
+    harness.publish_named(ENTRY, SOURCE_V1).await;
+    harness.publish_named(ENTRY, SOURCE_V2).await;
+    // Two targets, and the source binding both: `spec.target` sorts first, so its ensure advances
+    // before the second one's refuses.
+    harness
+        .settle_move_from(ENTRY, TARGET, "op-partial-a")
+        .await;
+    harness
+        .settle_move_from(ENTRY, second, "op-partial-b")
+        .await;
+    harness.insert_anchor("ke_a", ENTRY, 1).await;
+    harness.publish_named(other, SOURCE_V1).await;
+    harness.publish_named(other, SOURCE_V2).await;
+    harness
+        .settle_move_from(other, TARGET, "op-partial-c")
+        .await;
+    harness.insert_anchor("ke_b", other, 1).await;
+    // Neither target is published yet, so both sources' calibration finds the successor
+    // unpublished — the state only a target advance can change.
+    {
+        let store = harness.store().await;
+        let records = expect_ok(
+            mindcore_spoke::entry::evidence::retained(store.as_ref()),
+            "the retained records",
+        );
+        for document in [ENTRY, other] {
+            let source = source_document(&collection, document);
+            expect_ok(
+                mindcore_spoke::entry::catchup::catch_up(&harness.pool, store.as_ref(), &source)
+                    .await,
+                &format!("project {document}"),
+            );
+            expect_ok(
+                mindcore_spoke::entry::evidence::rebuild(
+                    &harness.pool,
+                    store.as_ref(),
+                    &source,
+                    &records,
+                )
+                .await,
+                &format!("calibrate {document}"),
+            );
+        }
+    }
+    // The first target publishes: its ensure advances, and that advance is the refresh `other`
+    // needs. The second is projected first (so a cursor exists to corrupt) and then desynced.
+    harness.reserve_and_publish_target().await;
+    harness.publish_named(second, TARGET_BYTES).await;
+    {
+        let store = harness.store().await;
+        expect_ok(
+            mindcore_spoke::entry::catchup::catch_up(
+                &harness.pool,
+                store.as_ref(),
+                &source_document(&collection, second),
+            )
+            .await,
+            "project the second target",
+        );
+    }
+    sqlx::query(
+        "UPDATE projection_cursors SET projected_commit = ? \
+         WHERE collection = ? AND entry_id = ?",
+    )
+    .bind("0".repeat(40))
+    .bind(&collection)
+    .bind(second)
+    .execute(&harness.pool)
+    .await
+    .expect("the cursor corruption");
+
+    let refused = expect_refused(
+        harness.read().await,
+        "the read with a desynced second target",
+    );
+    assert_eq!(reason(&refused), Some("projection_desync"));
+
+    let patched = stored_findings(&harness.pool, &collection, other).await;
+    assert!(
+        names_the_successor(&patched),
+        "the first target's advance refreshed the other source: {patched:?}"
+    );
+    assert!(
+        !patched
+            .iter()
+            .any(|(kind, _)| kind == "lineage_target_unpublished"),
+        "the successor is published now: {patched:?}"
+    );
+}
+
+/// An ensure-index failure after the source's own walk advanced still leaves the advance's
+/// obligation behind. The walk commits the cursor and the pending row in one transaction; the
+/// caller's index read then fails, and the in-memory tally it never reached is irrelevant — the
+/// row is what a later access finds.
+///
+/// Mutation: keep the obligation in the caller's `Vec` only, and this read loses the source's
+/// advance for good: the cursor reads `Current`, and nothing ever refreshes the sources bound to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ensure_index_failure_after_a_walk_advance_leaves_the_obligation() {
+    let harness = Harness::open().await;
+    let collection = harness.collection();
+    let other = "spec.other";
+    harness.reserve(WRITER, REQUEST).await;
+    harness.publish_named(ENTRY, SOURCE_V1).await;
+    harness.publish_named(ENTRY, SOURCE_V2).await;
+    harness.settle_move_from(ENTRY, TARGET, "op-index-a").await;
+    harness.insert_anchor("ke_a", ENTRY, 1).await;
+    harness.publish_named(other, SOURCE_V1).await;
+    harness.publish_named(other, SOURCE_V2).await;
+    harness.settle_move_from(other, TARGET, "op-index-b").await;
+    harness.insert_anchor("ke_b", other, 1).await;
+    {
+        let store = harness.store().await;
+        let records = expect_ok(
+            mindcore_spoke::entry::evidence::retained(store.as_ref()),
+            "the retained records",
+        );
+        for document in [ENTRY, other] {
+            let source = source_document(&collection, document);
+            expect_ok(
+                mindcore_spoke::entry::catchup::catch_up(&harness.pool, store.as_ref(), &source)
+                    .await,
+                &format!("project {document}"),
+            );
+            expect_ok(
+                mindcore_spoke::entry::evidence::rebuild(
+                    &harness.pool,
+                    store.as_ref(),
+                    &source,
+                    &records,
+                )
+                .await,
+                &format!("calibrate {document}"),
+            );
+        }
+    }
+    harness.reserve_and_publish_target().await;
+    // The source's own walk has nothing left to advance, so give it a new version to apply, and
+    // make the index read the served read performs fail.
+    sqlx::query(
+        "CREATE TRIGGER refuse_index BEFORE INSERT ON lineage_inbound \
+         BEGIN SELECT RAISE(ABORT, 'the index write is refused'); END",
+    )
+    .execute(&harness.pool)
+    .await
+    .expect("the failing index write");
+    harness.publish_named(ENTRY, SOURCE_V2).await;
+
+    expect_refused(harness.read().await, "the read whose index write fails");
+
+    let owed = expect_ok(
+        mindcore_sqlite::projection::read_pending_refreshes(&harness.pool).await,
+        "the pending rows",
+    );
+    assert!(
+        owed.contains(&(collection.clone(), ENTRY.to_owned(), 3)),
+        "the walk's advance is still owed after the caller's index read failed: {owed:?}"
+    );
+
+    // The repair: the index writes again, the next read refreshes, and the row is discharged.
+    sqlx::query("DROP TRIGGER refuse_index")
+        .execute(&harness.pool)
+        .await
+        .expect("the index writes again");
+    expect_ok(harness.read().await, "the read after the repair");
+    assert!(
+        expect_ok(
+            mindcore_sqlite::projection::read_pending_refreshes(&harness.pool).await,
+            "the pending rows after the repair",
+        )
+        .is_empty(),
+        "the successful pass discharged the obligation"
+    );
+}
+
+/// A failed pass leaves the obligation, and the **next read that advances nothing** still drains
+/// it. This is the sequence the durable table exists for: the failed read committed the target's
+/// advance, so the retry's walk answers `Current` — an in-memory tally would have nothing to
+/// refresh, and the sources bound to that target would stay stale forever.
+///
+/// Mutation: return early on an empty `advanced` in `findings` or `refresh_union`, and the retry
+/// reports success with the other source still on its unpublished successor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retry_that_advances_nothing_still_drains_the_obligation() {
+    let harness = Harness::open().await;
+    let collection = harness.collection();
+    let other = "spec.other";
+    harness.reserve(WRITER, REQUEST).await;
+    harness.publish_named(ENTRY, SOURCE_V1).await;
+    harness.publish_named(ENTRY, SOURCE_V2).await;
+    harness.settle_move_from(ENTRY, TARGET, "op-drain-a").await;
+    harness.insert_anchor("ke_a", ENTRY, 1).await;
+    harness.publish_named(other, SOURCE_V1).await;
+    harness.publish_named(other, SOURCE_V2).await;
+    harness.settle_move_from(other, TARGET, "op-drain-b").await;
+    harness.insert_anchor("ke_b", other, 1).await;
+    {
+        let store = harness.store().await;
+        let records = expect_ok(
+            mindcore_spoke::entry::evidence::retained(store.as_ref()),
+            "the retained records",
+        );
+        for document in [ENTRY, other] {
+            let source = source_document(&collection, document);
+            expect_ok(
+                mindcore_spoke::entry::catchup::catch_up(&harness.pool, store.as_ref(), &source)
+                    .await,
+                &format!("project {document}"),
+            );
+            expect_ok(
+                mindcore_spoke::entry::evidence::rebuild(
+                    &harness.pool,
+                    store.as_ref(),
+                    &source,
+                    &records,
+                )
+                .await,
+                &format!("calibrate {document}"),
+            );
+        }
+    }
+    harness.reserve_and_publish_target().await;
+
+    // The failing pass: the source read refuses because its own rebuild reports an anchor it
+    // cannot classify, while the target's walk has already committed the advance.
+    harness.insert_anchor("ke_ghost", ENTRY, 999).await;
+    let first = expect_refused(harness.read().await, "the read that fails");
+    assert_eq!(reason(&first), Some("evidence_unclassifiable"));
+    let owed = expect_ok(
+        mindcore_sqlite::projection::read_pending_refreshes(&harness.pool).await,
+        "the pending rows after the failure",
+    );
+    assert!(
+        owed.contains(&(collection.clone(), TARGET.to_owned(), 1)),
+        "the failed pass left the target's obligation: {owed:?}"
+    );
+
+    // The repair the refusal names for the recoverable shape; the invalid anchor is dropped, so
+    // the next read can finish.
+    sqlx::query("DELETE FROM knowledge_entries WHERE entry_id = 'ke_ghost'")
+        .execute(&harness.pool)
+        .await
+        .expect("drop the invalid anchor");
+
+    // The retry: its walk finds every head `Current`, so it advances nothing at all.
+    expect_ok(harness.read().await, "the retry");
+
+    let drained = stored_findings(&harness.pool, &collection, other).await;
+    assert!(
+        names_the_successor(&drained),
+        "the retry drained the obligation the failed pass left: {drained:?}"
+    );
+    assert!(
+        !drained
+            .iter()
+            .any(|(kind, _)| kind == "lineage_target_unpublished"),
+        "the successor is published now: {drained:?}"
+    );
+    assert!(
+        expect_ok(
+            mindcore_sqlite::projection::read_pending_refreshes(&harness.pool).await,
+            "the pending rows after the retry",
+        )
+        .is_empty(),
+        "the successful retry discharged the obligation"
+    );
+}
+
+/// The collection path drains a leftover obligation with **no new advance at all**.
+///
+/// `list_scoped_knowledge_entries` reaches `ensured`, whose walk adopts and reindexes rather than
+/// advancing: after a failed pass the collection is already at its heads, so `advanced` is empty
+/// on every document and only the pending table remembers the debt. An early return on an empty
+/// advance in `ensured` would leave the other source stale with nothing left to retrigger it.
+///
+/// Mutation: restore `if advanced.is_empty() { return Ok(()) }` in `ensured`, and the other
+/// source keeps its unpublished successor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_collection_read_with_no_new_advance_drains_the_obligation() {
+    let harness = Harness::open().await;
+    let collection = harness.collection();
+    let other = "spec.other";
+    harness.reserve(WRITER, REQUEST).await;
+    harness.publish_named(ENTRY, SOURCE_V1).await;
+    harness.publish_named(ENTRY, SOURCE_V2).await;
+    harness
+        .settle_move_from(ENTRY, TARGET, "op-collection-a")
+        .await;
+    harness.insert_anchor("ke_a", ENTRY, 1).await;
+    harness.publish_named(other, SOURCE_V1).await;
+    harness.publish_named(other, SOURCE_V2).await;
+    harness
+        .settle_move_from(other, TARGET, "op-collection-b")
+        .await;
+    harness.insert_anchor("ke_b", other, 1).await;
+    {
+        let store = harness.store().await;
+        let records = expect_ok(
+            mindcore_spoke::entry::evidence::retained(store.as_ref()),
+            "the retained records",
+        );
+        for document in [ENTRY, other] {
+            let source = source_document(&collection, document);
+            expect_ok(
+                mindcore_spoke::entry::catchup::catch_up(&harness.pool, store.as_ref(), &source)
+                    .await,
+                &format!("project {document}"),
+            );
+            expect_ok(
+                mindcore_spoke::entry::evidence::rebuild(
+                    &harness.pool,
+                    store.as_ref(),
+                    &source,
+                    &records,
+                )
+                .await,
+                &format!("calibrate {document}"),
+            );
+        }
+        // Every head the collection walk will enumerate is projected, so the collection read below
+        // advances nothing at all — which is the whole point of the case.
+        expect_ok(
+            mindcore_spoke::entry::catchup::catch_up_collection(
+                &harness.pool,
+                store.as_ref(),
+                &collection,
+            )
+            .await,
+            "project the collection",
+        );
+    }
+    harness.reserve_and_publish_target().await;
+
+    // A failing pass, so a row is left owed: the source read refuses on its ghost anchor.
+    harness.insert_anchor("ke_ghost", ENTRY, 999).await;
+    let refused = expect_refused(harness.read().await, "the read that fails");
+    assert_eq!(reason(&refused), Some("evidence_unclassifiable"));
+    let owed = expect_ok(
+        mindcore_sqlite::projection::read_pending_refreshes(&harness.pool).await,
+        "the pending rows after the failure",
+    );
+    assert!(
+        owed.contains(&(collection.clone(), TARGET.to_owned(), 1)),
+        "the failed pass left the target's obligation: {owed:?}"
+    );
+    // The failing anchor goes away, so the collection read can finish.
+    sqlx::query("DELETE FROM knowledge_entries WHERE entry_id = 'ke_ghost'")
+        .execute(&harness.pool)
+        .await
+        .expect("drop the invalid anchor");
+
+    // The collection read: every head is already at its cursor, so it advances nothing and only
+    // the pending row can tell it what it owes.
+    expect_ok(
+        harness
+            .port
+            .list_scoped_knowledge_entries(&bound_scope(WRITER))
+            .await,
+        "the collection read",
+    );
+
+    let drained = stored_findings(&harness.pool, &collection, other).await;
+    assert!(
+        names_the_successor(&drained),
+        "the collection read drained the obligation: {drained:?}"
+    );
+    assert!(
+        expect_ok(
+            mindcore_sqlite::projection::read_pending_refreshes(&harness.pool).await,
+            "the pending rows after the collection read",
+        )
+        .is_empty(),
+        "the collection read discharged the obligation"
+    );
+}
+
+/// The other gap kind reaches the served refusal too, with the repair that applies: an anchor
+/// citing a section the **partial** cited shape has no entry for is recoverable — the projection
+/// compiled only the sections some anchor already cited — so the message offers the read that
+/// supplies it and does not tell the operator to re-anchor a correct citation.
+///
+/// Mutation: classify every shape in hand as complete, and this refusal says `invalid_reference`
+/// and promises no repair.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recoverable_gap_names_the_read_that_supplies_it() {
+    let harness = Harness::open().await;
+    let collection = harness.collection();
+    harness.reserve(WRITER, REQUEST).await;
+    harness.publish_named(ENTRY, SOURCE_V1).await;
+    harness.publish_named(ENTRY, SOURCE_V2).await;
+    harness
+        .settle_move_from(ENTRY, TARGET, "op-recoverable-a")
+        .await;
+    // `ke_moved` cites v1's `alpha`: it classifies on the source's first read, so the cited shape
+    // for v1 holds `alpha` and nothing else — a partial shape by construction.
+    harness.insert_anchor("ke_moved", ENTRY, 1).await;
+    expect_ok(harness.read().await, "the source's first projection");
+    // `ke_rule` cites the same v1 with `rule`, which v1 does carry and no anchor has cited yet.
+    sqlx::query(
+        "INSERT INTO knowledge_entries (collection, entry_id, revision, payload, created_at, \
+         updated_at) SELECT collection, 'ke_rule', revision, \
+         json_set(payload, '$.source_anchor.extensions.mindcore.document_anchor.section', 'rule'), \
+         created_at, updated_at FROM knowledge_entries WHERE entry_id = 'ke_moved'",
+    )
+    .execute(&harness.pool)
+    .await
+    .expect("the second anchor");
+    // The target publishes: its advance triggers the refresh, which reads v1's partial shape.
+    harness.reserve_and_publish_target().await;
+
+    let refused = expect_refused(harness.read_target().await, "the target read");
+    assert_eq!(reason(&refused), Some("evidence_unclassifiable"));
+    let named = refused
+        .details
+        .as_ref()
+        .and_then(|details| details.get("unclassifiable"))
+        .and_then(|value| value.as_array())
+        .expect("the anchors are named")
+        .clone();
+    assert_eq!(named.len(), 1, "{named:?}");
+    assert_eq!(named[0]["gap"], json!("recoverable"), "{named:?}");
+    assert!(
+        refused
+            .message
+            .contains("a source read or a rebuild restores"),
+        "the refusal names the repair that applies: {}",
+        refused.message
+    );
+    assert!(
+        !refused.message.contains("re-anchor"),
+        "and does not call a correct citation invalid: {}",
+        refused.message
+    );
+    let _ = collection;
+}
+
+/// The refusal for an anchor whose citation never existed does **not** promise a repair that
+/// cannot work. `ke_ghost` names a section the cited version does not carry, so no source read and
+/// no rebuild can classify it: the refusal names the anchor, says the reference must be corrected,
+/// and its `gap` says `invalid_reference` — the distinction an operator acts on.
+///
+/// Mutation: report every gap with the recoverable repair, and this case's message promises a
+/// rebuild for an anchor a rebuild cannot fix.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_invalid_reference_names_itself_and_does_not_promise_a_repair() {
+    let harness = Harness::open().await;
+    harness.reserve(WRITER, REQUEST).await;
+    harness.publish_named(ENTRY, SOURCE_V1).await;
+    harness.publish_named(ENTRY, SOURCE_V2).await;
+    harness.insert_anchor("ke_ghost", ENTRY, 1).await;
+    // Cite a section v1 does not carry: the version exists, the section never did.
+    sqlx::query(
+        "UPDATE knowledge_entries SET payload = json_set(payload, \
+         '$.source_anchor.extensions.mindcore.document_anchor.section', 'neverseen') \
+         WHERE collection = ? AND entry_id = 'ke_ghost'",
+    )
+    .bind(harness.collection())
+    .execute(&harness.pool)
+    .await
+    .expect("the unclassifiable anchor");
+
+    let refused = expect_refused(harness.read().await, "the read with a ghost section");
+    assert_eq!(reason(&refused), Some("evidence_unclassifiable"));
+    let named = refused
+        .details
+        .as_ref()
+        .and_then(|details| details.get("unclassifiable"))
+        .and_then(|value| value.as_array())
+        .expect("the anchors are named")
+        .clone();
+    assert_eq!(named.len(), 1, "{named:?}");
+    assert_eq!(named[0]["gap"], json!("invalid_reference"), "{named:?}");
+    assert!(
+        refused.message.contains("re-anchor"),
+        "the refusal names the repair that applies: {}",
+        refused.message
+    );
+    assert!(
+        !refused.message.contains("a rebuild restores"),
+        "and does not promise the one that cannot: {}",
+        refused.message
+    );
+}
+
+/// A refresh that refuses on a path that already committed an advance is **reported**, not
+/// swallowed: its refusal names the state an operator repairs, and the rebuild's own refusal
+/// replays on the next read. Here the source's rebuild refuses (an anchor citing v999) while the
+/// union refresh refuses too (a source bound to the advanced target has no projection): the read
+/// must answer the refresh's cause, not the one that heals by itself.
+///
+/// The recovery path is the one the refusal names: recompute that unprojected source, and the next
+/// read reports only the anchor gap its own document carries.
+///
+/// Mutation: `let _ =` the refresh on the rebuild-refusal branches, and the read answers
+/// `evidence_unclassifiable` while the other source's projection is still missing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refresh_that_fails_after_an_advance_is_reported() {
+    let harness = Harness::open().await;
+    let collection = harness.collection();
+    let other = "spec.other";
+    harness.reserve(WRITER, REQUEST).await;
+    harness.publish_named(ENTRY, SOURCE_V1).await;
+    harness.publish_named(ENTRY, SOURCE_V2).await;
+    harness
+        .settle_move_from(ENTRY, TARGET, "op-failing-a")
+        .await;
+    harness.insert_anchor("ke_moved", ENTRY, 1).await;
+    // The anchor no rebuild can classify: the source's own pass refuses.
+    harness.insert_anchor("ke_ghost", ENTRY, 999).await;
+    // A second source bound to the same target, never projected: the refresh cannot classify it.
+    harness.publish_named(other, SOURCE_V1).await;
+    harness.publish_named(other, SOURCE_V2).await;
+    harness
+        .settle_move_from(other, TARGET, "op-failing-b")
+        .await;
+    harness.insert_anchor("ke_b", other, 1).await;
+    harness.reserve_and_publish_target().await;
+
+    let refused = expect_refused(harness.read().await, "the read with both failures");
+    assert_ne!(
+        reason(&refused),
+        Some("evidence_unclassifiable"),
+        "the refresh's own failure is not masked by the rebuild's: {refused:?}"
+    );
+    assert!(
+        refused.message.contains("no projected rows"),
+        "the refusal names the unprojected source: {refused:?}"
+    );
+
+    // The recovery the refusal names: project and recompute that source.
+    {
+        let store = harness.store().await;
+        let records = expect_ok(
+            mindcore_spoke::entry::evidence::retained(store.as_ref()),
+            "the retained records",
+        );
+        let source = source_document(&collection, other);
+        expect_ok(
+            mindcore_spoke::entry::catchup::catch_up(&harness.pool, store.as_ref(), &source).await,
+            "project the other source",
+        );
+        expect_ok(
+            mindcore_spoke::entry::evidence::rebuild(
+                &harness.pool,
+                store.as_ref(),
+                &source,
+                &records,
+            )
+            .await,
+            "recompute the other source",
+        );
+    }
+    let again = expect_refused(harness.read().await, "the read after the repair");
+    assert_eq!(
+        reason(&again),
+        Some("evidence_unclassifiable"),
+        "only the document's own anchor gap is left: {again:?}"
+    );
 }

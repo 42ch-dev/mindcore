@@ -17,12 +17,15 @@ use crate::lock::{self, StoreLock};
 use crate::DaemonError;
 
 /// What one rebuild of one tenant did.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct Report {
     /// The derived tables the tenant's database held and the rebuild emptied.
     pub dropped: usize,
     /// The documents the replay projected, one entry per version its cursor moved to.
     pub replayed: usize,
+    /// The anchors the evidence pass could not classify — owner kind, identity, section and
+    /// cited version — reported to the operator, never silently dropped (D25).
+    pub unclassifiable: Vec<mindcore_spoke::entry::evidence::Unclassifiable>,
 }
 
 /// Rebuild `tenant` under the authority root `config_path` names, and answer what it did.
@@ -86,5 +89,6 @@ pub async fn rebuild(config_path: &Path, tenant: &str) -> Result<Report, DaemonE
             .iter()
             .map(|collection| collection.documents.len())
             .sum(),
+        unclassifiable: outcome.unclassifiable,
     })
 }

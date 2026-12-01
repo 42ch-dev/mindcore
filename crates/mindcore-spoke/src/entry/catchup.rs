@@ -1416,6 +1416,132 @@ mod tests {
         assert_eq!(before, after, "the refusal wrote nothing");
     }
 
+    /// A walk that commits a step and then refuses the next one leaves the advance behind — and
+    /// the obligation to refresh it, in the same commit that advanced the cursor. Nothing in the
+    /// call stack survives the refusal, so this row is the only thing a later access can find.
+    ///
+    /// Mutation: record the pending row outside `replace_document`'s transaction, or not at all,
+    /// and the target advanced while no refresh is ever owed.
+    #[tokio::test]
+    async fn a_partial_walk_that_refuses_still_records_its_advance() {
+        let temp = TempDir::with_prefix("catchup-partial").expect("a temporary root");
+        let pool = pool_on(&temp.path().join("authority.sqlite3")).await;
+        let document = document();
+
+        let id = |name: &str| format!("{name}{}", "0".repeat(40 - name.len()));
+        let commits = [id("a1"), id("a2"), id("a3")];
+        let v1 = Step {
+            version: 1,
+            commit: commits[0].clone(),
+        };
+        let bytes_v1 = bytes("1");
+        let compiled_v1 = CanonicalCompiler
+            .compile(&bytes_v1)
+            .expect("the canonical compiler never refuses bytes");
+        expect_ok(
+            projection::replace_document(
+                &pool,
+                None,
+                &rows(&document, &v1, &bytes_v1, &compiled_v1),
+            )
+            .await,
+            "seed v1",
+        );
+        // v1's own seed owes a refresh nobody ran; clear it so the assertion below can only see the
+        // row this walk records.
+        expect_ok(
+            projection::clear_refreshes(&pool, &[(COLLECTION.to_owned(), ENTRY.to_owned(), 1)])
+                .await,
+            "clear the seed's obligation",
+        );
+
+        // Two steps are planned; the second one's bytes cannot be read, so the walk refuses after
+        // the first has committed.
+        let scripted = Scripted {
+            chain: vec![
+                change(1, &commits[0]),
+                change(2, &commits[1]),
+                change(3, &commits[2]),
+            ],
+            blobs: BTreeMap::from([(1, bytes_v1), (2, bytes("2"))]),
+            resolved: BTreeMap::from([(2, commits[1].clone()), (3, commits[2].clone())]),
+        };
+        expect_rejected(
+            catch_up(&pool, &scripted, &document).await,
+            "the refused second step",
+        );
+
+        let cursor =
+            expect_ok(read_cursor(&pool, &document).await, "the cursor").expect("v2 committed");
+        assert_eq!(cursor.version, 2, "the first step's advance stands");
+        assert_eq!(
+            expect_ok(
+                projection::read_pending_refreshes(&pool).await,
+                "the pending rows"
+            ),
+            vec![(COLLECTION.to_owned(), ENTRY.to_owned(), 2)],
+            "the refused walk left the advance's refresh owed"
+        );
+    }
+
+    /// The obligation and the advance are one commit: a failing obligation write rolls the cursor
+    /// back with it, so an advance can never exist without the debt that funds its refresh.
+    ///
+    /// A trigger refuses the pending-table write, and the step's own transaction is what unwinds:
+    /// the cursor must still read the version it read before.
+    ///
+    /// Mutation: move `record_refresh` outside `replace_document`'s transaction (or after its
+    /// commit), and the cursor advances while the obligation write fails.
+    #[tokio::test]
+    async fn a_failing_obligation_write_rolls_the_advance_back() {
+        let temp = TempDir::with_prefix("catchup-obligation").expect("a temporary root");
+        let store = store_on(&temp.path().join("knowledge.git")).await;
+        let pool = pool_on(&temp.path().join("authority.sqlite3")).await;
+        let document = document();
+        publish(&store, &document, 1, 2).await;
+
+        // The obligation table refuses every write this step attempts.
+        sqlx::query(
+            "CREATE TRIGGER refuse_pending BEFORE INSERT ON projection_refresh_pending \
+             BEGIN SELECT RAISE(ABORT, 'the obligation write is refused'); END",
+        )
+        .execute(pool.as_ref())
+        .await
+        .expect("the failing obligation write");
+
+        expect_rejected(catch_up(&pool, store.as_ref(), &document).await, "the walk");
+
+        assert!(
+            expect_ok(read_cursor(&pool, &document).await, "the cursor read").is_none(),
+            "the cursor did not commit without its obligation"
+        );
+        assert!(
+            expect_ok(read_document(&pool, &document).await, "the projection read").is_none(),
+            "no projection row was written either"
+        );
+
+        // With the trigger gone the same walk commits both together.
+        sqlx::query("DROP TRIGGER refuse_pending")
+            .execute(pool.as_ref())
+            .await
+            .expect("the obligation writes again");
+        expect_ok(catch_up(&pool, store.as_ref(), &document).await, "the walk");
+        assert_eq!(
+            expect_ok(read_cursor(&pool, &document).await, "the cursor read")
+                .map(|cursor| cursor.version),
+            Some(2),
+            "the cursor advanced once the obligation could be recorded"
+        );
+        assert!(
+            expect_ok(
+                projection::read_pending_refreshes(&pool).await,
+                "the pending rows",
+            )
+            .contains(&(COLLECTION.to_owned(), ENTRY.to_owned(), 2)),
+            "the advance's obligation is recorded in the same commit"
+        );
+    }
+
     /// Write one version's rows under a named compiler, the way a competing older build would:
     /// its own compile, applied through the fence another writer left.
     #[allow(clippy::too_many_arguments)]

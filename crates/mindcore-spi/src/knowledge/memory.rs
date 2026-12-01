@@ -762,7 +762,7 @@ mod tests {
     use std::hash::{Hash, Hasher};
 
     use super::*;
-    use crate::knowledge::{Compilation, LineageBinding, Section};
+    use crate::knowledge::{Compilation, LineageBinding, LineageKind, Section};
 
     /// Test fixture, not a product compiler: ATX headings split the sections,
     /// the span digest hashes the span bytes, the fingerprint hashes the body
@@ -860,6 +860,8 @@ mod tests {
                 document: document("alpha"),
                 from_section: "Alpha".to_owned(),
                 to_section: to_section.to_owned(),
+                kind: LineageKind::Rename,
+                target: None,
             }],
         }
     }

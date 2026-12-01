@@ -17,6 +17,7 @@ use async_trait::async_trait;
 use chrono::Utc;
 use sqlx::{Sqlite, Transaction};
 use std::collections::HashMap;
+use std::future::Future;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -31,13 +32,14 @@ use mindcore_sqlite::{
 };
 use spoke_operations::{
     filter_knowledge_entries_by_scope, spoke_reject, GrantRequirement, ScopedKnowledgePort,
-    SpokeRejectCode, SpokeResult,
+    SpokeReject, SpokeRejectCode, SpokeResult,
 };
 use spoke_schemas::knowledge_entry::{KnowledgeEntryBody, KnowledgeEntryCanonicalName};
 use spoke_schemas::{KnowledgeEntry, Scope};
 
 use crate::admission;
 use crate::entry::catchup::{self, CatchUpOutcome};
+use crate::entry::evidence::{self, Gap, Unclassifiable};
 use crate::entry::routing::{self, Reading};
 use crate::entry::TenantRepos;
 use crate::{KNOWLEDGE_READ, KNOWLEDGE_WRITE};
@@ -266,8 +268,17 @@ impl MindKnowledgePort {
                 // scope filter, so a read that refuses to serve leaves no projection behind, and a
                 // projection that cannot be ensured refuses the read (§2.2) instead of answering a
                 // body the projection disagrees with.
-                if let SpokeResult::Reject(reject) =
-                    self.projected(&admitted, &collection, entry_id).await
+                //
+                // §5.2's second path: this read is a by-id read of a source, so every bound
+                // target is ensured through the core catch-up, the source's rebuild classifies
+                // first, and only then the union of everything this read advanced is refreshed.
+                let advanced = match self.projected(&admitted, &collection, entry_id).await {
+                    SpokeResult::Ok(advanced) => advanced,
+                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                };
+                if let SpokeResult::Reject(reject) = self
+                    .findings(&admitted, &collection, entry_id, advanced)
+                    .await
                 {
                     return SpokeResult::Reject(reject);
                 }
@@ -354,24 +365,129 @@ impl MindKnowledgePort {
     /// swallowed: the served bytes are authoritative for the body, not for the projection, and a
     /// persistent refusal, a lost fence or a `desync` does not heal on retry. Lag alone is not a
     /// failure — the walk applies it here — so only what could not be ensured surfaces.
+    ///
+    /// The walk answers every `(document, version)` it advanced, and refreshes nothing itself:
+    /// the advance is the derived refresh's trigger (compass D16, §5.2), but the refresh hangs
+    /// off the whole read — after the source's own rebuild has classified it — so a binding that
+    /// names the source as its own target never refreshes against shapes nobody stored yet.
     async fn projected(
         &self,
         admitted: &Admitted,
         collection: &str,
         entry_id: &str,
-    ) -> SpokeResult<()> {
+    ) -> SpokeResult<Vec<(DocumentRef, u64)>> {
         let store = match self.tenant_store(admitted).await {
             SpokeResult::Ok(store) => store,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         let document = document(collection, entry_id);
         match catchup::catch_up(&admitted.authority.pool, store.as_ref(), &document).await {
+            SpokeResult::Ok(CatchUpOutcome::Applied { advanced }) => SpokeResult::Ok(advanced),
             SpokeResult::Ok(CatchUpOutcome::Desync {
                 cursor_commit,
                 head_commit,
             }) => desync(collection, entry_id, &cursor_commit, head_commit.as_deref()),
-            SpokeResult::Ok(_) => SpokeResult::Ok(()),
+            SpokeResult::Ok(_) => SpokeResult::Ok(Vec::new()),
             SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
+    }
+
+    /// §5.2's second path: the served by-id read of a source recomputes its findings through the
+    /// full rebuild, after ensuring every bound target through the core catch-up.
+    ///
+    /// `advanced` is the walk's own advance, and every version an ensure applies lands in the
+    /// tally too: one list — the union this read owes a refresh for. The order is by dependency:
+    /// the source's rebuild runs first (every legal anchor classifies, and the shapes it uses are
+    /// stored), then one refresh patches every source bound to the advanced targets, self
+    /// included. A target whose cursor is off its chain refuses the read — the same
+    /// `projection_desync` the single walk answers — and an anchor that still cannot be
+    /// classified refuses it with the anchor named (D25).
+    ///
+    /// Once an ensure has advanced anything, the refresh runs on **every** exit path: the
+    /// target's advance is committed whether or not the rebuild succeeds, and the other sources
+    /// bound to that target must be patched before this read gives up — otherwise the retry
+    /// would find the target `Current` and never refresh them.
+    ///
+    /// **Nothing here drops a refresh's own failure.** A refresh that refuses after the advance is
+    /// committed answers with its own refusal, because that is the failure an operator can repair
+    /// (`evidence_unclassifiable` names the anchors; a source read or a rebuild restores them) and
+    /// the ensure's is the refusal the retry must replay. Only then does the ensure's own refusal,
+    /// if one ended the walk, become the answer.
+    async fn findings(
+        &self,
+        admitted: &Admitted,
+        collection: &str,
+        entry_id: &str,
+        advanced: Vec<(DocumentRef, u64)>,
+    ) -> SpokeResult<()> {
+        let store = match self.tenant_store(admitted).await {
+            SpokeResult::Ok(store) => store,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let source = document(collection, entry_id);
+        let pool = admitted.authority.pool.clone();
+        let advanced_tally = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ensure = |target: &DocumentRef| {
+            let store = Arc::clone(&store);
+            let pool = pool.clone();
+            let target = target.clone();
+            let advanced = Arc::clone(&advanced_tally);
+            async move {
+                match catchup::catch_up(&pool, store.as_ref(), &target).await {
+                    SpokeResult::Ok(CatchUpOutcome::Applied { advanced: moved }) => {
+                        advanced
+                            .lock()
+                            .expect("the ensured advance tally")
+                            .extend(moved);
+                        SpokeResult::Ok(())
+                    }
+                    SpokeResult::Ok(CatchUpOutcome::Desync {
+                        cursor_commit,
+                        head_commit,
+                    }) => desync(
+                        &target.collection,
+                        &target.entry_id,
+                        &cursor_commit,
+                        head_commit.as_deref(),
+                    ),
+                    SpokeResult::Ok(_) => SpokeResult::Ok(()),
+                    SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+                }
+            }
+        };
+        let shape_of = |document: &DocumentRef, version: u64| {
+            let pool = pool.clone();
+            let document = document.clone();
+            async move { evidence::projected_shape(&pool, &document, version).await }
+        };
+        let ensured = match evidence::ensure_targets(&pool, store.as_ref(), &source, ensure).await {
+            SpokeResult::Ok(ensured) => ensured,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        // The tally is taken whatever happened to the walk: every advance in it is committed, and
+        // the refresh below is the only thing that pays for them.
+        let mut ensured_advances = advanced;
+        ensured_advances.extend(std::mem::take(
+            &mut *advanced_tally.lock().expect("the ensured advance tally"),
+        ));
+        // The rebuild first — its stored shapes are what the refresh reads — then the union
+        // refresh, on every exit path past this point: an ensured advance is committed whatever
+        // this read answers, and only the refresh can repair the sources bound to it.
+        let rebuilt = evidence::rebuild(&pool, store.as_ref(), &source, &ensured.records).await;
+        let rebuild_refusal = match rebuilt {
+            SpokeResult::Ok(rebuild) => unclassifiable(rebuild.unclassifiable.iter()),
+            SpokeResult::Reject(reject) => Some(reject),
+        };
+        match refresh_union(&pool, store.as_ref(), &ensured_advances, shape_of).await {
+            // The refresh's own failure is reported, never masked by the refusal it was paying
+            // for: its named anchors are the state an operator repairs, and the ensure's refusal
+            // replays on the next read of this source.
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            SpokeResult::Ok(()) => {}
+        }
+        match rebuild_refusal.or(ensured.refused) {
+            Some(reject) => SpokeResult::Reject(reject),
+            None => SpokeResult::Ok(()),
         }
     }
 
@@ -399,21 +515,54 @@ impl MindKnowledgePort {
             SpokeResult::Ok(outcome) => outcome,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
+        // Every version the collection's walk advanced is the refresh's trigger (compass D16):
+        // one call for the whole walk, so the sources of every moved target are recomputed once.
+        let mut advanced = Vec::new();
         for (document, answer) in &outcome.documents {
-            if let CatchUpOutcome::Desync {
-                cursor_commit,
-                head_commit,
-            } = answer
-            {
-                return desync(
-                    &document.collection,
-                    &document.entry_id,
+            match answer {
+                CatchUpOutcome::Applied { advanced: moved } => advanced.extend(moved.clone()),
+                CatchUpOutcome::Desync {
                     cursor_commit,
-                    head_commit.as_deref(),
-                );
+                    head_commit,
+                } => {
+                    return desync(
+                        &document.collection,
+                        &document.entry_id,
+                        cursor_commit,
+                        head_commit.as_deref(),
+                    )
+                }
+                CatchUpOutcome::Current | CatchUpOutcome::Rebuilt | CatchUpOutcome::Reindexed => {}
             }
         }
-        SpokeResult::Ok(())
+        // No early return on an empty `advanced`: the collection's walk is not the whole
+        // obligation. A pass that failed after committing an advance left a row in
+        // `projection_refresh_pending`, and only a refresh that reads the table discharges it —
+        // this walk finding every head `Current` means no *new* advance, never no debt.
+        match evidence::refresh(
+            &admitted.authority.pool,
+            store.as_ref(),
+            &advanced,
+            |document, version| {
+                let pool = admitted.authority.pool.clone();
+                let document = document.clone();
+                async move { evidence::projected_shape(&pool, &document, version).await }
+            },
+        )
+        .await
+        {
+            SpokeResult::Ok(rebuilt) => {
+                match unclassifiable(
+                    rebuilt
+                        .iter()
+                        .flat_map(|rebuilt| rebuilt.unclassifiable.iter()),
+                ) {
+                    Some(reject) => SpokeResult::Reject(reject),
+                    None => SpokeResult::Ok(()),
+                }
+            }
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
     }
 
     /// The I2 repair that follows a served head: `reserved → published`, in its own transaction.
@@ -609,6 +758,110 @@ fn desync<T>(
         ),
         Some(details),
     )
+}
+
+/// The refusal a read answers when a refresh could not classify an anchor: every anchor it named,
+/// with the owner, the section, the version it needed a shape for, and the repair that applies to
+/// it (§5.2, D25).
+///
+/// **The two gaps are reported apart, because only one of them is repaired by this system.** A
+/// recoverable gap is a shape the projection or the rows lack for a version the chain does carry —
+/// a source read or a tenant rebuild restores it. An invalid reference names a version the chain
+/// never carried, or a section that version never had: no read and no rebuild changes that, so the
+/// refusal says the anchor must be re-anchored or its content restored. Promising a rebuild for it
+/// would send an operator round a loop that cannot terminate.
+fn unclassifiable<'a, I>(anchors: I) -> Option<SpokeReject>
+where
+    I: Iterator<Item = &'a Unclassifiable>,
+{
+    let named: Vec<_> = anchors.collect();
+    if named.is_empty() {
+        return None;
+    }
+    let mut details = serde_json::Map::new();
+    details.insert(
+        "reason".to_owned(),
+        serde_json::Value::String("evidence_unclassifiable".to_owned()),
+    );
+    details.insert(
+        "unclassifiable".to_owned(),
+        serde_json::Value::Array(
+            named
+                .iter()
+                .map(|anchor| {
+                    serde_json::json!({
+                        "owner_kind": anchor.owner_kind,
+                        "owner_identity": anchor.owner_identity,
+                        "section_id": anchor.section_id,
+                        "version": anchor.version,
+                        "gap": match anchor.gap {
+                            Gap::Recoverable => "recoverable",
+                            Gap::InvalidReference => "invalid_reference",
+                        },
+                    })
+                })
+                .collect(),
+        ),
+    );
+    let recoverable = named.iter().filter(|a| a.gap == Gap::Recoverable).count();
+    let invalid = named.len() - recoverable;
+    let mut repair = String::new();
+    if recoverable > 0 {
+        repair.push_str("a source read or a rebuild restores the recoverable shape(s)");
+    }
+    if invalid > 0 {
+        if !repair.is_empty() {
+            repair.push_str("; ");
+        }
+        repair.push_str(
+            "the invalid reference(s) name a version or a section the history does not carry, \
+             which no read or rebuild can supply: re-anchor the owner or restore that content",
+        );
+    }
+    let reject = match spoke_reject::<()>(
+        SpokeRejectCode::InternalError,
+        format!(
+            "{} stored finding{} could not be classified: {repair}",
+            named.len(),
+            if named.len() == 1 { "" } else { "s" },
+        ),
+        Some(details),
+    ) {
+        SpokeResult::Reject(reject) => reject,
+        SpokeResult::Ok(()) => unreachable!("spoke_reject always refuses"),
+    };
+    Some(reject)
+}
+
+/// One refresh over the union of everything a read advanced — the walk and the ensures alike —
+/// with the anchors it could not classify reported (D25). An empty list is no refresh at all.
+async fn refresh_union<G, Sh>(
+    pool: &sqlx::SqlitePool,
+    store: &mindcore_knowledge::store::GitDocumentStore,
+    advanced: &[(DocumentRef, u64)],
+    shape_of: G,
+) -> SpokeResult<()>
+where
+    G: Fn(&DocumentRef, u64) -> Sh,
+    Sh: Future<Output = SpokeResult<evidence::ProjectedShape>>,
+{
+    // No early return on an empty `advanced`: this call's advances are not the whole obligation.
+    // A previous pass may have left a row in `projection_refresh_pending`, and it is only ever
+    // discharged by a refresh that reads the table — an empty list here means "nothing new by this
+    // read", never "nothing owed".
+    match evidence::refresh(pool, store, advanced, shape_of).await {
+        SpokeResult::Ok(rebuilt) => {
+            match unclassifiable(
+                rebuilt
+                    .iter()
+                    .flat_map(|rebuilt| rebuilt.unclassifiable.iter()),
+            ) {
+                Some(reject) => SpokeResult::Reject(reject),
+                None => SpokeResult::Ok(()),
+            }
+        }
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
 }
 
 /// One absent document: the answer a missing row gives on this face, so a read cannot tell a

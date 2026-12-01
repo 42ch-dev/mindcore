@@ -197,11 +197,59 @@ pub struct LineageRecord {
     pub bindings: Vec<LineageBinding>,
 }
 
+/// The declared identity change a [`LineageBinding`] records.
+///
+/// The drift classification cannot be recovered from `(from_section, to_section)` alone: a split and
+/// a move differ only in how many successors there are and where they live, and a declared delete is
+/// indistinguishable from an undeclared removal without the declaration (`derived-views-and-review.md`
+/// §3.4). A reader never infers the kind from the binding's shape; a binding whose shape contradicts
+/// its kind is a desync of the record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineageKind {
+    /// An id replaced inside the source document, with an equal or changed body.
+    Rename,
+    /// A section relocated to another document.
+    Move,
+    /// A section replaced by two or more successors, in one or more documents.
+    Split,
+    /// A declared removal, which is intentional rather than inferred.
+    Delete,
+}
+
+impl LineageKind {
+    /// The stored spelling: the `kind` member of a retained record's binding.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Rename => "rename",
+            Self::Move => "move",
+            Self::Split => "split",
+            Self::Delete => "delete",
+        }
+    }
+
+    /// The kind a stored `kind` member names, or `None` for a spelling this seam does not write.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "rename" => Some(Self::Rename),
+            "move" => Some(Self::Move),
+            "split" => Some(Self::Split),
+            "delete" => Some(Self::Delete),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LineageBinding {
+    /// The source document: the one that had the section.
     pub document: DocumentRef,
     pub from_section: String,
+    /// One successor; a split contributes one binding per successor, all sharing `from_section`.
     pub to_section: String,
+    pub kind: LineageKind,
+    /// The successor's document: `Some` only for a [`LineageKind::Move`] or [`LineageKind::Split`].
+    /// A rename and a delete name the source document, so they carry `None`.
+    pub target: Option<DocumentRef>,
 }
 
 /// One entry of a document's change log.

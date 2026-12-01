@@ -5,6 +5,7 @@ mod repository;
 mod store;
 
 pub mod cognition;
+pub mod derived_views;
 pub mod entry;
 pub mod minds;
 pub mod projection;
