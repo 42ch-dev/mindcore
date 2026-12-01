@@ -172,27 +172,16 @@ async fn authoritative(pool: &SqlitePool) -> BTreeMap<String, Vec<String>> {
 
 /// Seed one authoritative row of each shape a rebuild must never reach.
 ///
-/// The derived-views plan's `finding_review_decisions` (`0006`) is created here when its
-/// migration has not landed, so this branch proves the decision table survives a rebuild with
-/// rows in it rather than skipping its own claim.
-///
-/// shortcut: the fixture's columns stand in for the migration's; when `0006` lands, re-check the
-/// insert against the real shape.
+/// `finding_review_decisions` is the derived-views plan's authoritative table (`0006`), written
+/// here in the migration's own shape, so the proof is the same on every tenant: the decision
+/// survives a rebuild with its row in it rather than skipping the claim.
 async fn seed_authoritative(pool: &SqlitePool) {
     sqlx::query(
-        "CREATE TABLE IF NOT EXISTS finding_review_decisions (\
-         collection TEXT NOT NULL, entry_id TEXT NOT NULL, section_id TEXT NOT NULL, \
-         owner TEXT NOT NULL, decided_by TEXT NOT NULL, decision TEXT NOT NULL, \
-         created_at TEXT NOT NULL)",
-    )
-    .execute(pool)
-    .await
-    .expect("the decision table");
-    sqlx::query(
         "INSERT INTO finding_review_decisions \
-         (collection, entry_id, section_id, owner, decided_by, decision, created_at) \
-         VALUES ('mind_wren', 'spec.a', '', '[\"mind_wren\",\"spec.a\"]', 'peer.acme', \
-         'accept', 'now')",
+         (collection, owner_kind, owner_identity, document_collection, document_entry_id, \
+          section_id, finding_kind, document_version, status, reviewer, decided_at) \
+         VALUES ('mind_wren', 'document', '[\"mind_wren\",\"spec.a\"]', 'mind_wren', 'spec.a', \
+                 '', 'section_deleted', 1, 'accepted', 'peer.acme', 'now')",
     )
     .execute(pool)
     .await

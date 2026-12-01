@@ -15,9 +15,10 @@ use mindcore_spi::knowledge::{
 use mindcore_spoke::entry::evidence::{evidence_for, rebuild, FindingKind, Retained};
 use mindcore_spoke::entry::TenantRepos;
 use mindcore_sqlite::derived_views::{
-    drop_derived_views, read_decisions, read_review_items, replace_evidence, write_decision,
-    Decision, DecisionStatus, Evidence,
+    read_decisions, read_review_items, replace_evidence, write_decision, Decision, DecisionStatus,
+    Evidence,
 };
+use mindcore_sqlite::projection::drop_derived;
 use mindcore_sqlite::TenantAuthorities;
 use serde_json::{json, Value};
 use spoke_operations::SpokeResult;
@@ -1742,10 +1743,7 @@ async fn a_rebuild_keeps_every_decision_joined_and_duplicates_nothing() {
     let rows_before = decision_rows(&fixture.pool).await;
     assert_eq!(rows_before.len(), 2);
 
-    expect_ok(
-        drop_derived_views(&fixture.pool).await,
-        "drop the derived set",
-    );
+    expect_ok(drop_derived(&fixture.pool).await, "drop the derived set");
     let rebuilt = expect_ok(
         rebuild(&fixture.pool, &fixture.store, &document(), &[]).await,
         "the rebuild",

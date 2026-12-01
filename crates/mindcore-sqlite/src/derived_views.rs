@@ -3,8 +3,11 @@
 //!
 //! Three of the four tables are derived and dropped by name on a rebuild (`finding_evidence`,
 //! `lineage_inbound`, `container_cache_keys`); `finding_review_decisions` is authoritative and no
-//! rebuild touches it. Evidence and a decision meet on one seven-member key, [`FindingKey`], so a
-//! recompute replaces the evidence row and leaves the decision joined to it (`D14`).
+//! rebuild touches it. The one drop list is [`crate::projection::DERIVED_SET`], which carries all
+//! ten names; this module owns no drop of its own.
+//!
+//! Evidence and a decision meet on one seven-member key, [`FindingKey`], so a recompute replaces
+//! the evidence row and leaves the decision joined to it (`D14`).
 //!
 //! Every statement takes the tenant's pool: the tables carry no tenant column, because the database
 //! file is the tenant.
@@ -12,7 +15,7 @@
 use serde_json::{json, Value};
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
 use sqlx::sqlite::Sqlite;
-use sqlx::{AssertSqlSafe, Row, SqlitePool};
+use sqlx::{Row, SqlitePool};
 
 /// An anchor's owner, one fixed identity shape per kind (`derived-views-and-review.md` §3.3).
 ///
@@ -266,58 +269,6 @@ macro_rules! ok {
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         }
     };
-}
-
-/// The derived tables this plan owns, dropped by name on a rebuild (`projection-engine.md` §5.3).
-///
-/// `finding_review_decisions` is authoritative and deliberately absent: a human decision is not a
-/// function of any bytes, so no rebuild drops it, reopens it or loses it. Adding a derived table
-/// means adding its name here in the same change.
-pub const DERIVED_VIEW_TABLES: [&str; 3] = [
-    "finding_evidence",
-    "lineage_inbound",
-    "container_cache_keys",
-];
-
-/// Drops every row of [`DERIVED_VIEW_TABLES`] this database holds.
-///
-/// The names are intersected with `sqlite_master`, so the list may name a table an older authority
-/// does not hold yet and the drop stays safe (D17). The intersection is the whole guard: a name in
-/// the constant is dropped whether or not this layer wrote it, which is why the constant's contents
-/// are the contract.
-///
-/// The tables are emptied, not removed: the migrator records `0006` as applied, so a dropped table
-/// would never come back and the authority would lose its derived set for good. One transaction, so
-/// an interrupted rebuild leaves every derived row as it was rather than half a set.
-pub async fn drop_derived_views(pool: &SqlitePool) -> SpokeResult<usize> {
-    let held = sqlx::query_scalar(
-        "SELECT name FROM sqlite_master WHERE type = 'table' \
-         AND name IN (SELECT value FROM json_each(?))",
-    )
-    .bind(json!(DERIVED_VIEW_TABLES).to_string())
-    .fetch_all(pool)
-    .await;
-    let held: Vec<String> = match held {
-        Ok(held) => held,
-        Err(error) => return storage("the derived tables could not be enumerated", &error),
-    };
-    if held.is_empty() {
-        return SpokeResult::Ok(0);
-    }
-    let mut tx = ok!(begin(pool, "the derived set drop transaction").await);
-    for name in &held {
-        let cleared = sqlx::query(AssertSqlSafe(format!("DELETE FROM \"{name}\"")))
-            .execute(&mut *tx)
-            .await;
-        if let Err(error) = cleared {
-            return storage(
-                &format!("the derived table {name} could not be dropped"),
-                &error,
-            );
-        }
-    }
-    ok!(commit(tx, "the derived set drop transaction").await);
-    SpokeResult::Ok(held.len())
 }
 
 /// Replaces every evidence row of one document in one transaction.

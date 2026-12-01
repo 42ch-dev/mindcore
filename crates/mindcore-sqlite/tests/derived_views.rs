@@ -12,11 +12,11 @@ use sqlx::{AssertSqlSafe, SqlitePool};
 use tempfile::TempDir;
 
 use mindcore_sqlite::derived_views::{
-    drop_derived_views, read_cache_identity, read_decisions, read_inbound, read_inbound_by_source,
-    read_review_items, replace_evidence, replace_inbound, write_cache_identity, write_decision,
-    CacheIdentity, Cited, Decision, DecisionStatus, Evidence, FindingKey, Inbound, Owner,
-    DERIVED_VIEW_TABLES,
+    read_cache_identity, read_decisions, read_inbound, read_inbound_by_source, read_review_items,
+    replace_evidence, replace_inbound, write_cache_identity, write_decision, CacheIdentity, Cited,
+    Decision, DecisionStatus, Evidence, FindingKey, Inbound, Owner,
 };
+use mindcore_sqlite::projection::{drop_derived, DERIVED_SET};
 use mindcore_sqlite::MindStore;
 use spoke_operations::SpokeResult;
 
@@ -41,6 +41,27 @@ async fn raw_pool(path: &Path) -> SqlitePool {
         )
         .await
         .expect("open a raw pool on the authority file")
+}
+
+/// The embedded migrator restricted to the versions `keep` accepts, so a test applies a subset the
+/// way an authority that has not caught up to every file would have.
+fn subset_migrator(keep: &dyn Fn(i64) -> bool, ignore_missing: bool) -> sqlx::migrate::Migrator {
+    let embedded = sqlx::migrate!("./migrations");
+    sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(
+            embedded
+                .migrations
+                .iter()
+                .filter(|migration| keep(migration.version))
+                .cloned()
+                .collect(),
+        ),
+        ignore_missing,
+        locking: embedded.locking,
+        no_tx: embedded.no_tx,
+        table_name: embedded.table_name.clone(),
+        create_schemas: embedded.create_schemas.clone(),
+    }
 }
 
 /// One evidence row for `owner` with the key's remaining members fixed unless a case overrides them.
@@ -451,23 +472,7 @@ async fn two_document_level_decisions_on_one_document_never_collide() {
 async fn migration_0006_applies_to_a_database_at_0001_to_0004_only() {
     let temp = tempfile::TempDir::new().expect("a private temporary root");
     let path = temp.path().join("authority.sqlite3");
-    let embedded = sqlx::migrate!("./migrations");
-    let subset = |keep: &dyn Fn(i64) -> bool, ignore_missing: bool| sqlx::migrate::Migrator {
-        migrations: std::borrow::Cow::Owned(
-            embedded
-                .migrations
-                .iter()
-                .filter(|m| keep(m.version))
-                .cloned()
-                .collect(),
-        ),
-        ignore_missing,
-        locking: embedded.locking,
-        no_tx: embedded.no_tx,
-        table_name: embedded.table_name.clone(),
-        create_schemas: embedded.create_schemas.clone(),
-    };
-    let up_to_four = subset(&|version| version <= 4, false);
+    let up_to_four = subset_migrator(&|version| version <= 4, false);
     let pool = raw_pool(&path).await;
     up_to_four.run(&pool).await.expect("apply 0001–0004");
     let applied: Vec<i64> =
@@ -479,7 +484,7 @@ async fn migration_0006_applies_to_a_database_at_0001_to_0004_only() {
 
     // The authority already records 0001–0004, which this subset does not carry: applying `0006`
     // alone is exactly what an older database does when only the appended file is new.
-    let only_six = subset(&|version| version == 6, true);
+    let only_six = subset_migrator(&|version| version == 6, true);
     only_six
         .run(&pool)
         .await
@@ -521,15 +526,22 @@ async fn migration_0006_applies_to_a_database_at_0001_to_0004_only() {
     pool.close().await;
 }
 
-/// The rebuild drops the derived set by name through the production list; a review decision is
-/// authoritative and survives byte-identical, and a recompute joins the same decision again.
+/// The rebuild's one drop list is `projection::DERIVED_SET`, and its contents are the contract:
+/// the authoritative decision table is not in it, the drop clears every name the two migrations
+/// hold — the projection's seven and the derived views' three — and a review decision survives
+/// byte-identical and joins the recomputed key again.
 #[tokio::test]
 async fn the_derived_set_drop_never_names_a_decision_table() {
     // The name is asserted on the constant's contents: a comment cannot keep a rebuild from
     // dropping an authoritative table, and a name is the whole guard.
     assert!(
-        !DERIVED_VIEW_TABLES.contains(&"finding_review_decisions"),
-        "the authoritative decision table is in the drop list: {DERIVED_VIEW_TABLES:?}"
+        !DERIVED_SET.contains(&"finding_review_decisions"),
+        "the authoritative decision table is in the drop list: {DERIVED_SET:?}"
+    );
+    assert_eq!(
+        DERIVED_SET.len(),
+        10,
+        "the projection's seven names, then the derived views' three: {DERIVED_SET:?}"
     );
 
     let (_temp, pool) = store().await;
@@ -570,6 +582,16 @@ async fn the_derived_set_drop_never_names_a_decision_table() {
     )
     .await
     .expect_result("the inbound binding");
+    // One core projection row, so the drop is proved to clear the core set's tables too.
+    sqlx::query(
+        "INSERT INTO documents (collection, entry_id, path, version, commit_sha, compiler, \
+         section_count, span_digest) VALUES ('c1', 'spec.source', 'docs/spec.source', 3, \
+         '0000000000000000000000000000000000000000', 'canonical-knowledge/2', 1, ?)",
+    )
+    .bind("0".repeat(32))
+    .execute(&pool)
+    .await
+    .expect("the projected document row");
 
     let before: (String, String, String, i64, String, String, String, String) = sqlx::query_as(
         "SELECT collection, owner_kind, owner_identity, document_version, status, reviewer, \
@@ -579,18 +601,22 @@ async fn the_derived_set_drop_never_names_a_decision_table() {
     .await
     .expect("read the decision before the rebuild");
 
-    let dropped = drop_derived_views(&pool)
+    let dropped = drop_derived(&pool)
         .await
         .expect_result("drop the derived set by name");
-    assert_eq!(dropped, 3, "every derived table was dropped by the list");
-    // The tables outlive the drop: the migrator records 0006 as applied, so a table removal would
-    // leave the authority without its derived set for good.
-    for table in DERIVED_VIEW_TABLES {
-        let rows: i64 = sqlx::query_scalar(AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
+    assert_eq!(
+        dropped.len(),
+        10,
+        "every derived table was dropped by the list"
+    );
+    // The tables outlive the drop: the migrator records both migrations as applied, so a table
+    // removal would leave the authority without its derived set for good.
+    for name in DERIVED_SET {
+        let rows: i64 = sqlx::query_scalar(AssertSqlSafe(format!("SELECT COUNT(*) FROM {name}")))
             .fetch_one(&pool)
             .await
             .expect("a table named by the drop list is still there");
-        assert_eq!(rows, 0, "{table} was named, so it must be empty");
+        assert_eq!(rows, 0, "{name} was named, so it must be empty");
     }
 
     let after: (String, String, String, i64, String, String, String, String) = sqlx::query_as(
@@ -620,6 +646,48 @@ async fn the_derived_set_drop_never_names_a_decision_table() {
         Some(DecisionStatus::Dismissed),
         "no decision reopened by the rebuild"
     );
+}
+
+/// `0006` rides behind the projection's seven names: on a tenant that has run `0005` only, the
+/// drop intersects the list with `sqlite_master` and answers just the core names (D17) — the
+/// derived views' names are skipped rather than refused.
+#[tokio::test]
+async fn the_drop_without_0006_names_only_the_core_seven() {
+    let temp = tempfile::TempDir::new().expect("a private temporary root");
+    let path = temp.path().join("authority.sqlite3");
+    let pool = raw_pool(&path).await;
+    subset_migrator(&|version| version <= 5, false)
+        .run(&pool)
+        .await
+        .expect("apply 0001–0005");
+    sqlx::query(
+        "INSERT INTO documents (collection, entry_id, path, version, commit_sha, compiler, \
+         section_count, span_digest) VALUES ('c1', 'spec.source', 'docs/spec.source', 1, \
+         '0000000000000000000000000000000000000000', 'canonical-knowledge/2', 1, ?)",
+    )
+    .bind("0".repeat(32))
+    .execute(&pool)
+    .await
+    .expect("the projected document row");
+
+    let dropped = drop_derived(&pool)
+        .await
+        .expect_result("drop the core derived set");
+    assert_eq!(
+        dropped,
+        DERIVED_SET
+            .iter()
+            .take(7)
+            .map(|name| (*name).to_string())
+            .collect::<Vec<_>>(),
+        "only the core names, because only they exist here"
+    );
+    let documents: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM documents")
+        .fetch_one(&pool)
+        .await
+        .expect("read the documents count");
+    assert_eq!(documents, 0, "the core set was emptied by the same drop");
+    pool.close().await;
 }
 
 /// The cache identity is read back whole, and a different identity is a different row: a caller

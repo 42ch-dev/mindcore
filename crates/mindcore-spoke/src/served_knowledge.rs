@@ -38,6 +38,7 @@ use spoke_schemas::{KnowledgeEntry, Scope};
 
 use crate::admission;
 use crate::entry::catchup::{self, CatchUpOutcome};
+use crate::entry::evidence;
 use crate::entry::routing::{self, Reading};
 use crate::entry::TenantRepos;
 use crate::{KNOWLEDGE_READ, KNOWLEDGE_WRITE};
@@ -271,6 +272,13 @@ impl MindKnowledgePort {
                 {
                     return SpokeResult::Reject(reject);
                 }
+                // §5.2's second path: this read is a by-id read of a source, so every bound
+                // target is ensured through the core catch-up before the findings recompute.
+                if let SpokeResult::Reject(reject) =
+                    self.findings(&admitted, &collection, entry_id).await
+                {
+                    return SpokeResult::Reject(reject);
+                }
                 // Routing is not ownership: only a head this reservation's own request published
                 // is evidence for repairing the claim, so an external head is served and left
                 // alone — the sweeper still owes that reservation its `NeedsDecision`.
@@ -366,6 +374,26 @@ impl MindKnowledgePort {
         };
         let document = document(collection, entry_id);
         match catchup::catch_up(&admitted.authority.pool, store.as_ref(), &document).await {
+            SpokeResult::Ok(CatchUpOutcome::Applied { advanced }) => {
+                // The walk's advance is the derived refresh's trigger (compass D16, §5.2): the
+                // call sits here, where the pool and the store are one tenant's, and the core seam
+                // stays derived-free. A rebuild-at-cursor advanced nothing and is answered below.
+                match evidence::refresh(
+                    &admitted.authority.pool,
+                    store.as_ref(),
+                    &advanced,
+                    |document, version| {
+                        let pool = admitted.authority.pool.clone();
+                        let document = document.clone();
+                        async move { evidence::projected_shape(&pool, &document, version).await }
+                    },
+                )
+                .await
+                {
+                    SpokeResult::Ok(_) => SpokeResult::Ok(()),
+                    SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+                }
+            }
             SpokeResult::Ok(CatchUpOutcome::Desync {
                 cursor_commit,
                 head_commit,
@@ -373,6 +401,48 @@ impl MindKnowledgePort {
             SpokeResult::Ok(_) => SpokeResult::Ok(()),
             SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
         }
+    }
+
+    /// §5.2's second path: the served by-id read of a source recomputes its findings after
+    /// ensuring every bound target through the core catch-up.
+    ///
+    /// The ensure is the walk itself, one target at a time, so the recompute sees each successor
+    /// at the projection the walk just wrote; the recompute then serves the source from its own
+    /// projection and its stored `cited_*` shapes and never compiles it.
+    async fn findings(
+        &self,
+        admitted: &Admitted,
+        collection: &str,
+        entry_id: &str,
+    ) -> SpokeResult<()> {
+        let store = match self.tenant_store(admitted).await {
+            SpokeResult::Ok(store) => store,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let source = document(collection, entry_id);
+        let pool = admitted.authority.pool.clone();
+        let ensure = |target: &DocumentRef| {
+            let store = Arc::clone(&store);
+            let pool = pool.clone();
+            let target = target.clone();
+            async move {
+                match catchup::catch_up(&pool, store.as_ref(), &target).await {
+                    SpokeResult::Ok(_) => SpokeResult::Ok(()),
+                    SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+                }
+            }
+        };
+        let shape_of = |document: &DocumentRef, version: u64| {
+            let pool = pool.clone();
+            let document = document.clone();
+            async move { evidence::projected_shape(&pool, &document, version).await }
+        };
+        if let SpokeResult::Reject(reject) =
+            evidence::read_findings(&pool, store.as_ref(), &source, ensure, shape_of).await
+        {
+            return SpokeResult::Reject(reject);
+        }
+        SpokeResult::Ok(())
     }
 
     /// The search discipline of §5.2: refresh the collection's head inventory, adopt every head
@@ -399,21 +469,44 @@ impl MindKnowledgePort {
             SpokeResult::Ok(outcome) => outcome,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
+        // Every version the collection's walk advanced is the refresh's trigger (compass D16):
+        // one call for the whole walk, so the sources of every moved target are recomputed once.
+        let mut advanced = Vec::new();
         for (document, answer) in &outcome.documents {
-            if let CatchUpOutcome::Desync {
-                cursor_commit,
-                head_commit,
-            } = answer
-            {
-                return desync(
-                    &document.collection,
-                    &document.entry_id,
+            match answer {
+                CatchUpOutcome::Applied { advanced: moved } => advanced.extend(moved.clone()),
+                CatchUpOutcome::Desync {
                     cursor_commit,
-                    head_commit.as_deref(),
-                );
+                    head_commit,
+                } => {
+                    return desync(
+                        &document.collection,
+                        &document.entry_id,
+                        cursor_commit,
+                        head_commit.as_deref(),
+                    )
+                }
+                CatchUpOutcome::Current | CatchUpOutcome::Rebuilt | CatchUpOutcome::Reindexed => {}
             }
         }
-        SpokeResult::Ok(())
+        if advanced.is_empty() {
+            return SpokeResult::Ok(());
+        }
+        match evidence::refresh(
+            &admitted.authority.pool,
+            store.as_ref(),
+            &advanced,
+            |document, version| {
+                let pool = admitted.authority.pool.clone();
+                let document = document.clone();
+                async move { evidence::projected_shape(&pool, &document, version).await }
+            },
+        )
+        .await
+        {
+            SpokeResult::Ok(_) => SpokeResult::Ok(()),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
     }
 
     /// The I2 repair that follows a served head: `reserved → published`, in its own transaction.

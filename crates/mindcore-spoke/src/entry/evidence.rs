@@ -35,6 +35,7 @@ use mindcore_sqlite::derived_views::{
     read_decisions, read_review_items, replace_evidence, replace_inbound, Cited, Decision,
     Evidence, FindingKey, Inbound, Owner, ReviewItem,
 };
+use mindcore_sqlite::projection;
 use serde_json::{json, Value};
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
 use sqlx::{Row, SqlitePool};
@@ -257,8 +258,8 @@ pub struct Unclassifiable {
 /// version, or an owner that is gone — is reported in [`Rebuild::orphaned`] and left where it is.
 ///
 /// Only this document's rows move: a whole-authority rebuild drops the derived set by name
-/// (`drop_derived_views`) and calls this for each document, so no authority is left with an empty
-/// derived set and no evidence to refill it.
+/// (`projection::drop_derived`) and calls this for each document, so no authority is left with an
+/// empty derived set and no evidence to refill it.
 pub async fn rebuild(
     pool: &SqlitePool,
     store: &GitDocumentStore,
@@ -662,6 +663,40 @@ pub struct ProjectedShape {
     pub digest: String,
     /// Each section's drift fingerprint, by section id (`sections.fingerprint`).
     pub fingerprints: BTreeMap<String, String>,
+}
+
+/// The projection's stored shape for one document at one version, as the caller of a refresh or a
+/// by-id finding read supplies it.
+///
+/// The projection holds exactly one version — the one its cursor names — so a version other than
+/// that one is refused here, exactly as a projection with no row would be: the caller catches the
+/// document up before it recomputes, so a stale request names a version the walk never wrote and
+/// is refused rather than silently classified at the wrong shape.
+pub async fn projected_shape(
+    pool: &SqlitePool,
+    document: &DocumentRef,
+    version: u64,
+) -> SpokeResult<ProjectedShape> {
+    let stored =
+        ok!(projection::read_document(pool, &document.collection, &document.entry_id).await);
+    let Some(stored) = stored.filter(|stored| stored.document.version == version) else {
+        return spoke_reject(
+            SpokeRejectCode::InternalError,
+            format!(
+                "{}:{} has no projected rows at version {version}",
+                document.collection, document.entry_id
+            ),
+            None,
+        );
+    };
+    SpokeResult::Ok(ProjectedShape {
+        digest: stored.document.span_digest,
+        fingerprints: stored
+            .sections
+            .into_iter()
+            .map(|section| (section.section_id, section.fingerprint))
+            .collect(),
+    })
 }
 
 /// The shapes this computation needs, and where each one comes from.

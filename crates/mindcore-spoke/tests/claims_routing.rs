@@ -12,17 +12,20 @@ use std::collections::HashMap;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
-use serde_json::json;
+use serde_json::{json, Value};
 use tempfile::TempDir;
 
 use mindcore_base::boundary::CallerId;
 use mindcore_base::ids::MindId;
 use mindcore_knowledge::store::{Attribution, GitDocumentStore};
-use mindcore_spi::knowledge::{DocumentRef, DocumentStore, StageRequest};
+use mindcore_spi::knowledge::{
+    DocumentRef, DocumentStore, LineageBinding, LineageKind, LineageRecord, StageRequest,
+};
 use mindcore_spoke::entry::intent::{self, Admission};
 use mindcore_spoke::entry::sweep::{self, Release};
 use mindcore_spoke::entry::TenantRepos;
 use mindcore_spoke::MindKnowledgePort;
+use mindcore_sqlite::derived_views::read_review_items;
 use mindcore_sqlite::entry::{
     publish_claim, read_claim, read_intent, AdmittedTarget, ClaimState, ClaimTarget, IntentState,
     NewIntent, ReceiptState, TargetOperation, CLAIM_RESERVED,
@@ -51,6 +54,22 @@ const BYTES: &str = "---\ncanonical_path: docs/spec.policy\nsummary: Retention p
 /// A second version's bytes, so the head commit's card differs from its ancestor's.
 const SECOND_BYTES: &str =
     "---\ncanonical_path: docs/spec.policy\nsummary: Amended retention\n---\n\n\
+# Retention\n\n## rule {#rule kind=policy}\n\nKeep thirty days.\n";
+
+/// The move's target document id: the source's `alpha` is declared into its `beta`.
+const TARGET: &str = "spec.target";
+
+/// The target's bytes, carrying the successor section the move names.
+const TARGET_BYTES: &[u8] = b"---\ncanonical_path: docs/spec.target\nsummary: Target\n---\n\n\
+# Target\n\n## Beta {#beta kind=note}\n\nshared body\n";
+
+/// The source's v1 bytes: the anchored `alpha` and an unchanged `rule`.
+const SOURCE_V1: &[u8] = b"---\ncanonical_path: docs/spec.policy\nsummary: Retention policy\n---\n\n\
+# Retention\n\n## Alpha {#alpha kind=note}\n\nshared body\n\n## rule {#rule kind=policy}\n\nKeep thirty days.\n";
+
+/// The source's v2 bytes: `alpha` is gone, so its finding is the one a target advance changes.
+const SOURCE_V2: &[u8] =
+    b"---\ncanonical_path: docs/spec.policy\nsummary: Amended retention\n---\n\n\
 # Retention\n\n## rule {#rule kind=policy}\n\nKeep thirty days.\n";
 
 struct Harness {
@@ -306,6 +325,248 @@ impl Harness {
         .await;
         expect_refused(admitted, "the second create")
     }
+
+    /// Publishes the next version of the source document with these bytes, straight through the
+    /// store: the claim the reads repair was already reserved by [`Harness::reserve`].
+    async fn publish_source(&self, bytes: &[u8]) {
+        let store = self.store().await;
+        let document = DocumentRef {
+            collection: self.collection(),
+            entry_id: ENTRY.to_string(),
+        };
+        let attempt = store.begin_attempt().await.expect("the attempt");
+        let base = store
+            .head(&document)
+            .await
+            .expect("the head")
+            .map(|head| head.version);
+        let candidate = store
+            .stage(StageRequest {
+                document: &document,
+                path: "docs/spec.policy",
+                bytes,
+                expected_base: base,
+                attempt: &attempt,
+            })
+            .await
+            .expect("the staged source");
+        store
+            .publish(&attempt, &candidate)
+            .await
+            .expect("the published source");
+    }
+
+    /// Reserves and publishes the move's target through the seam, so a by-id read of it takes the
+    /// served face's file branch: a claim in state `reserved` with a head existing is that read.
+    async fn reserve_and_publish_target(&self) {
+        let targets = [AdmittedTarget {
+            collection: &self.collection(),
+            entry_id: TARGET,
+            operation: TargetOperation::Create,
+        }];
+        let digest = "2".repeat(64);
+        let admitted = intent::admit(
+            &self.pool,
+            &NewIntent {
+                principal_id: WRITER,
+                request_id: "req-routing-target",
+                session_id: SESSION,
+                request_digest: &digest,
+                tool: "knowledge-port",
+                compiler: "canonical-knowledge/2",
+                targets: &targets,
+                dependencies: &[],
+                lease_expires_at: LEASE,
+            },
+        )
+        .await;
+        assert!(
+            matches!(admitted, SpokeResult::Ok(Admission::Fresh)),
+            "the target's reservation: {admitted:?}"
+        );
+        let store = self.store().await;
+        let target = DocumentRef {
+            collection: self.collection(),
+            entry_id: TARGET.to_string(),
+        };
+        let attempt = store.begin_attempt().await.expect("the attempt");
+        let candidate = store
+            .stage(StageRequest {
+                document: &target,
+                path: "docs/spec.target",
+                bytes: TARGET_BYTES,
+                expected_base: None,
+                attempt: &attempt,
+            })
+            .await
+            .expect("the staged target");
+        store
+            .publish(&attempt, &candidate)
+            .await
+            .expect("the published target");
+    }
+
+    /// Writes the settled move record — the source's `alpha` into the target's `beta` — the way
+    /// the store's own path settles a declaration: record, deciding batch, settlement pass.
+    async fn settle_move(&self) {
+        let store = self.store().await;
+        let record = LineageRecord {
+            operation_id: "op-wiring-move".to_string(),
+            bindings: vec![LineageBinding {
+                document: DocumentRef {
+                    collection: self.collection(),
+                    entry_id: ENTRY.to_string(),
+                },
+                from_section: "alpha".to_string(),
+                to_section: "beta".to_string(),
+                kind: LineageKind::Move,
+                target: Some(DocumentRef {
+                    collection: self.collection(),
+                    entry_id: TARGET.to_string(),
+                }),
+            }],
+        };
+        store
+            .write_lineage(&record)
+            .await
+            .expect("the lineage record");
+        let attempt = store.begin_attempt().await.expect("the attempt");
+        let elsewhere = DocumentRef {
+            collection: self.collection(),
+            entry_id: "spec.elsewhere".to_string(),
+        };
+        let candidate = store
+            .stage(StageRequest {
+                document: &elsewhere,
+                path: "docs/spec.elsewhere",
+                bytes: b"---\ncanonical_path: docs/spec.elsewhere\nsummary: Elsewhere\n---\n\n\
+                          # Elsewhere\n\n## Body {#body kind=note}\n\nelsewhere\n",
+                expected_base: None,
+                attempt: &attempt,
+            })
+            .await
+            .expect("the staged batch target");
+        store
+            .publish_batch(
+                "op-wiring-move",
+                &attempt,
+                std::slice::from_ref(&candidate),
+                Some(&record),
+                false,
+            )
+            .await
+            .expect("the deciding batch");
+        store.settle_pending().expect("the settlement pass");
+    }
+
+    /// Inserts one fact owner anchored to the source's `alpha` at v1, the row the finding read
+    /// classifies from.
+    async fn insert_anchor(&self) {
+        let anchor = json!({
+            "collection": self.collection(),
+            "entry_id": ENTRY,
+            "version": 1,
+            "section": "alpha",
+        });
+        let payload = json!({
+            "body": {"summary": "an anchored owner"},
+            "canonical_name": "ke_moved name",
+            "entry_id": "ke_moved",
+            "entry_type": "claim",
+            "extensions": {},
+            "modules": {},
+            "schema_version": 1,
+            "source_anchor": {
+                "schema_version": 1,
+                "source_id": "docs/spec.policy",
+                "extensions": {"mindcore": {"document_anchor": anchor}},
+            },
+            "status": "confirmed",
+        });
+        sqlx::query(
+            "INSERT INTO knowledge_entries (collection, entry_id, revision, payload, created_at, \
+             updated_at) VALUES (?, 'ke_moved', 1, ?, '2026-12-01T00:00:00Z', \
+             '2026-12-01T00:00:00Z')",
+        )
+        .bind(self.collection())
+        .bind(payload.to_string())
+        .execute(&self.pool)
+        .await
+        .expect("the owner row");
+    }
+
+    /// One by-id read of the move's target through the served face.
+    async fn read_target(&self) -> SpokeResult<KnowledgeEntry> {
+        self.port
+            .get_scoped_knowledge_entry(&bound_scope(WRITER), TARGET)
+            .await
+    }
+}
+
+/// `(finding kind, its whole detail object)` for the source's stored findings, so a case asserts
+/// the exact detail rather than searching for one member.
+async fn source_findings(pool: &SqlitePool, collection: &str) -> Vec<(String, Value)> {
+    let items = expect_ok(
+        read_review_items(pool, collection, ENTRY).await,
+        "the stored findings",
+    );
+    items
+        .into_iter()
+        .map(|item| (item.evidence.key.finding_kind, item.evidence.evidence))
+        .collect()
+}
+
+/// The source's whole stored projection, compared whole so "the refresh rewrote nothing here" is
+/// a value equality over every column of its document and section rows.
+async fn source_projection(
+    pool: &SqlitePool,
+    collection: &str,
+) -> mindcore_sqlite::projection::StoredProjection {
+    expect_ok(
+        mindcore_sqlite::projection::read_document(pool, collection, ENTRY).await,
+        "the projection read",
+    )
+    .expect("the source is projected")
+}
+
+/// Whether a successor into [`TARGET`] has been resolved into the source's stored findings.
+fn names_the_successor(items: &[(String, Value)]) -> bool {
+    items.iter().any(|(kind, detail)| {
+        kind == "section_deleted" && detail["successors"][0]["entry_id"] == json!(TARGET)
+    })
+}
+
+fn source_document(collection: &str) -> DocumentRef {
+    DocumentRef {
+        collection: collection.to_string(),
+        entry_id: ENTRY.to_string(),
+    }
+}
+
+/// The findings' first computation, through the projection's own path: it is what stores the
+/// `cited_*` shapes a later refresh patches from (§5.2, D25). A refresh never compiles, so a
+/// fixture without this calibration has no shape for its anchors and recomputes nothing.
+async fn seed_findings(harness: &Harness) {
+    let store = harness.store().await;
+    let records = expect_ok(
+        mindcore_spoke::entry::evidence::retained(store.as_ref()),
+        "the retained records",
+    );
+    let seeded = expect_ok(
+        mindcore_spoke::entry::evidence::rebuild(
+            &harness.pool,
+            store.as_ref(),
+            &source_document(&harness.collection()),
+            &records,
+        )
+        .await,
+        "the findings' first computation",
+    );
+    assert!(
+        !seeded.items.is_empty(),
+        "the seed wrote the findings: {:?}",
+        seeded.items
+    );
 }
 
 async fn seed_grant(pool: &SqlitePool, principal: &str, capabilities: &[&str]) {
@@ -1758,4 +2019,178 @@ async fn a_repository_cache_over_another_root_refuses_both_read_paths() {
         );
         assert!(cursor.is_none(), "neither read path projected into {root}");
     }
+}
+
+// ── §5.2 wiring: the served by-id read hangs the derived refresh off the walk and ensures the ──
+// ── bound targets through the core catch-up before it recomputes                            ──
+
+/// The target's by-id read walks its projection forward (§5.1), and that advance is the derived
+/// refresh's trigger (compass D16, §5.2): the source finding is patched from the target's chain
+/// while the source's own projection — every section row included — stays byte-identical.
+///
+/// Mutation: remove the refresh hung off `Applied` in `projected`, and the source finding stays
+/// the unpublished one the first read wrote.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_real_catch_up_refreshes_the_source_finding_and_keeps_its_rows() {
+    let harness = Harness::open().await;
+    harness.reserve(WRITER, REQUEST).await;
+    harness.publish_source(SOURCE_V1).await;
+    // The anchored `alpha` is gone from the head, so the finding's classification needs the
+    // target's chain: exactly the input a target advance changes.
+    harness.publish_source(SOURCE_V2).await;
+    harness.settle_move().await;
+    harness.insert_anchor().await;
+    seed_findings(&harness).await;
+    let collection = harness.collection();
+
+    expect_ok(harness.read().await, "the first read projects the source");
+    let unpublished = source_findings(&harness.pool, &collection).await;
+    assert!(
+        !names_the_successor(&unpublished),
+        "the successor is unpublished before the target moves: {unpublished:?}"
+    );
+    let source_before = source_projection(&harness.pool, &collection).await;
+
+    harness.reserve_and_publish_target().await;
+    expect_ok(
+        harness.read_target().await,
+        "the target's read is the walk that refreshes the source",
+    );
+
+    let refreshed = source_findings(&harness.pool, &collection).await;
+    assert!(
+        names_the_successor(&refreshed),
+        "the refresh resolved the successor from the target's chain: {refreshed:?}"
+    );
+    assert_eq!(
+        source_projection(&harness.pool, &collection).await,
+        source_before,
+        "the refresh never rewrote the source's projection"
+    );
+}
+
+/// The by-id read of a source runs the core catch-up for every bound target before it recomputes
+/// (§5.2): the ensure is what projects the published-but-unprojected target, and the recompute
+/// that follows resolves the successor from the projection the ensure wrote.
+///
+/// Mutation: remove the `findings` call in the by-id read, and the target is never ensured — its
+/// projection row stays absent and the successor never resolves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_by_id_read_ensures_each_bound_target_before_it_recomputes() {
+    let harness = Harness::open().await;
+    harness.reserve(WRITER, REQUEST).await;
+    harness.publish_source(SOURCE_V1).await;
+    harness.publish_source(SOURCE_V2).await;
+    // The target is published but projected by nobody: only the ensure can catch it up.
+    harness.settle_move().await;
+    harness.reserve_and_publish_target().await;
+    harness.insert_anchor().await;
+    seed_findings(&harness).await;
+    let collection = harness.collection();
+
+    let target_before = expect_ok(
+        mindcore_sqlite::projection::read_document(&harness.pool, &collection, TARGET).await,
+        "the target's projection read",
+    );
+    assert!(
+        target_before.is_none(),
+        "nothing has projected the target yet"
+    );
+
+    expect_ok(harness.read().await, "the by-id read of the source");
+
+    let target_after = expect_ok(
+        mindcore_sqlite::projection::read_document(&harness.pool, &collection, TARGET).await,
+        "the target's projection read",
+    )
+    .expect("the read ensured the bound target");
+    assert_eq!(
+        target_after.document.version, 1,
+        "the ensure ran the walk, so the target is projected at its head"
+    );
+    let items = source_findings(&harness.pool, &collection).await;
+    assert!(
+        names_the_successor(&items),
+        "the ensure ran before the recompute, so the successor resolved: {items:?}"
+    );
+}
+
+/// A rebuild-at-cursor is the walk's precondition, not a step (§3.2): it advances no version, so
+/// the refresh does not run behind its read — no source finding is rewritten, no row moves.
+///
+/// The first read applies the target for real, and the refresh genuinely runs (it is what writes
+/// the successor into the source finding), so removing the refresh fails this case on the first
+/// assertion already. The rebuild is then staged by rewinding the target's cursor to another
+/// compiler at the head version, and a per-row trigger records any later rewrite of the source's
+/// stored findings — the only visible difference a misplaced refresh could leave.
+///
+/// Mutation: hang the refresh on every walk outcome instead of `Applied`'s advance, and the
+/// rebuild path rewrites the source finding and the trigger names it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rebuild_at_cursor_triggers_no_refresh() {
+    let harness = Harness::open().await;
+    harness.reserve(WRITER, REQUEST).await;
+    harness.publish_source(SOURCE_V1).await;
+    harness.publish_source(SOURCE_V2).await;
+    harness.settle_move().await;
+    harness.insert_anchor().await;
+    // Seeded before the target exists: the stored successors are empty until a refresh runs.
+    seed_findings(&harness).await;
+    let collection = harness.collection();
+
+    expect_ok(harness.read().await, "the source's first projection");
+    // The target publishes after the source's last recompute, so only the walk's refresh —
+    // triggered by the target's own advance — can resolve the successor into the stored finding.
+    harness.reserve_and_publish_target().await;
+    expect_ok(
+        harness.read_target().await,
+        "the target applies and the refresh runs",
+    );
+    let refreshed = source_findings(&harness.pool, &collection).await;
+    assert!(
+        names_the_successor(&refreshed),
+        "the apply's refresh wrote the successor: {refreshed:?}"
+    );
+    let source_before = source_projection(&harness.pool, &collection).await;
+
+    // Any later rewrite of the source's stored findings is recorded, row by row.
+    sqlx::query("CREATE TABLE finding_deletes (entry_id TEXT NOT NULL)")
+        .execute(&harness.pool)
+        .await
+        .expect("the deletion log");
+    sqlx::query(
+        "CREATE TRIGGER finding_delete_log AFTER DELETE ON finding_evidence \
+         BEGIN INSERT INTO finding_deletes (entry_id) VALUES (OLD.document_entry_id); END",
+    )
+    .execute(&harness.pool)
+    .await
+    .expect("the deletion trigger");
+
+    // The rebuild's staging: the target's cursor names another compiler at the head version.
+    sqlx::query(
+        "UPDATE projection_cursors SET compiler_version = 'canonical-knowledge/1' \
+         WHERE collection = ? AND entry_id = ?",
+    )
+    .bind(&collection)
+    .bind(TARGET)
+    .execute(&harness.pool)
+    .await
+    .expect("the cursor rewind");
+
+    expect_ok(harness.read_target().await, "the rebuild-at-cursor read");
+
+    let deletions: Vec<String> =
+        sqlx::query_scalar("SELECT entry_id FROM finding_deletes ORDER BY entry_id")
+            .fetch_all(&harness.pool)
+            .await
+            .expect("the deletion log");
+    assert!(
+        !deletions.iter().any(|entry| entry == ENTRY),
+        "a rebuild-at-cursor refreshed the source's findings: {deletions:?}"
+    );
+    assert_eq!(
+        source_projection(&harness.pool, &collection).await,
+        source_before,
+        "the source's projection is untouched by the rebuild of another document"
+    );
 }
