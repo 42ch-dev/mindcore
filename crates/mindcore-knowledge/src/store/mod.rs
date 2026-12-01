@@ -54,7 +54,7 @@ pub use objects::reads;
 #[cfg(test)]
 use objects::ReadTally;
 pub use objects::{read_attribution, Attribution, Dependency};
-pub use refs::{operation_id, OperationId};
+pub use refs::{enc_for_test, operation_id, operation_of, OperationId};
 
 pub use recovery::SettledRecord;
 pub use stage::AttemptState;

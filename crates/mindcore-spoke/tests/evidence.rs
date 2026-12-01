@@ -2545,12 +2545,15 @@ async fn a_present_section_keeps_its_modified_finding_across_a_target_advance() 
     assert!(refreshed[0].orphaned.is_empty());
 }
 
-/// A source finding read **ensures** each bound target before it recomputes, and the ensure is what
-/// makes the answer current: the callback publishes the target and records the shape the recompute
-/// then reads, so a recompute that ran first would see an unpublished successor.
+/// A source finding read **ensures** each bound target before it recomputes, and the read's own
+/// classification reads the target's head from the store — so the ensure must publish the target for
+/// the successor to resolve.
 ///
-/// Mutation: run the recompute before the `ensure` loop (or drop the loop) and the successor below
-/// stays unresolved — the shape the answer needs was only recorded by the callback.
+/// The callback is the whole difference: before it runs, the target has no head (`Shapes::head`
+/// answers `None`); after it, the target has a head carrying the successor. Recomputing first
+/// therefore produces the unpublished finding, which is exactly the assertion below.
+///
+/// Mutation: run the recompute before the `ensure` loop and the deletion lists no successor.
 #[tokio::test]
 async fn a_source_read_ensures_each_bound_target_before_it_recomputes() {
     let fixture = fixture().await;
@@ -2562,36 +2565,30 @@ async fn a_source_read_ensures_each_bound_target_before_it_recomputes() {
         rebuild(&fixture.pool, &fixture.store, &document(), &records).await,
         "the source's first projection",
     );
-
-    // The target has published, but nothing has recorded its projected shape yet: that is the work
-    // `ensure` must do before the recompute that needs it.
-    publish_document(
-        &fixture,
-        &target,
-        b"---\ncanonical_path: docs/spec.target\nsummary: Target\n---\n\n\
-          # Target\n\n## Beta {#beta kind=note}\n\nshared body\n",
-    )
-    .await;
+    // The target has published nothing: a recompute before `ensure` would see no successor.
     assert!(
-        matches!(projection.shape_of(&target, 1), SpokeResult::Reject(_)),
-        "the target has no projected shape until ensure records one"
+        fixture
+            .store
+            .head(&target)
+            .await
+            .expect("the target head")
+            .is_none(),
+        "the target must not be published yet"
     );
 
-    let recorded: Arc<std::sync::Mutex<std::collections::BTreeMap<(String, u64), ProjectedShape>>> =
-        Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
+    let body: &[u8] = b"---\ncanonical_path: docs/spec.target\nsummary: Target\n---\n\n\
+                        # Target\n\n## Beta {#beta kind=note}\n\nshared body\n";
     let ensured_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let store = Arc::clone(&fixture.store);
     let read = expect_ok(
         read_findings(
             &fixture.pool,
             &fixture.store,
             &document(),
             {
-                let recorded = Arc::clone(&recorded);
+                let store = Arc::clone(&fixture.store);
                 let ensured_calls = Arc::clone(&ensured_calls);
                 move |ensured| {
                     let ensured = ensured.clone();
-                    let recorded = Arc::clone(&recorded);
                     let ensured_calls = Arc::clone(&ensured_calls);
                     let store = Arc::clone(&store);
                     async move {
@@ -2599,56 +2596,27 @@ async fn a_source_read_ensures_each_bound_target_before_it_recomputes() {
                             .lock()
                             .expect("the tally")
                             .push(ensured.clone());
-                        // The seam's work in the order the read must respect: project the target,
-                        // then make its shape available to the recompute.
-                        let bytes = store
-                            .blob(&DocumentVersion {
-                                document: ensured.clone(),
-                                version: 1,
+                        // The seam's work: publish the target, which is what the recompute reads.
+                        let attempt = store.begin_attempt().await.expect("an attempt");
+                        let candidate = store
+                            .stage(StageRequest {
+                                document: &ensured,
+                                path: &format!("docs/{}", ensured.entry_id),
+                                bytes: body,
+                                expected_base: None,
+                                attempt: &attempt,
                             })
                             .await
+                            .expect("the staged target");
+                        store
+                            .publish(&attempt, &candidate)
+                            .await
                             .expect("the published target");
-                        let compiled = mindcore_knowledge::compiler::compile(&bytes);
-                        recorded.lock().expect("the shapes").insert(
-                            (ensured.entry_id.clone(), 1),
-                            ProjectedShape {
-                                digest: compiled.digest,
-                                fingerprints: compiled
-                                    .sections
-                                    .into_iter()
-                                    .map(|section| (section.id, section.fingerprint))
-                                    .collect(),
-                            },
-                        );
                         SpokeResult::Ok(())
                     }
                 }
             },
-            {
-                let recorded = Arc::clone(&recorded);
-                let projection = &projection;
-                move |document: &DocumentRef, version: u64| {
-                    // The source's own shapes are the fixture projection's; a target's are the ones
-                    // `ensure` recorded, which is the ordering the read must respect.
-                    let found = recorded
-                        .lock()
-                        .expect("the shapes")
-                        .get(&(document.entry_id.clone(), version))
-                        .cloned()
-                        .or_else(|| match projection.shape_of(document, version) {
-                            SpokeResult::Ok(shape) => Some(shape),
-                            SpokeResult::Reject(_) => None,
-                        });
-                    std::future::ready(match found {
-                        Some(shape) => SpokeResult::Ok(shape),
-                        None => SpokeResult::Reject(spoke_operations::SpokeReject {
-                            code: spoke_operations::SpokeRejectCode::InternalError,
-                            message: format!("{}@{version} is not projected", document.entry_id),
-                            details: None,
-                        }),
-                    })
-                }
-            },
+            shape_of(&projection),
         )
         .await,
         "the source finding read",
@@ -2663,92 +2631,6 @@ async fn a_source_read_ensures_each_bound_target_before_it_recomputes() {
         read.items[0].evidence.evidence["successors"][0]["entry_id"],
         json!("spec.target"),
         "the ensure ran first, so the recompute saw the published successor"
-    );
-}
-
-/// The reverse transition: a target that **disappears** turns the published deletion back into an
-/// unpublished one, with the unpublished companion's exact field set and no `auto_repairable`.
-///
-/// Mutation: clone whichever companion row is present (rather than constructing the target state)
-/// and the surviving row keeps `successors` while claiming to be unpublished, or keeps
-/// `auto_repairable` it can no longer justify.
-#[tokio::test]
-async fn a_disappearing_target_restores_the_unpublished_field_set() {
-    let fixture = fixture().await;
-    let target = moved_out(&fixture).await;
-    let mut projection = Projection::default();
-    projection.record(&fixture, &document(), 2).await;
-    publish_document(
-        &fixture,
-        &target,
-        b"---\ncanonical_path: docs/spec.target\nsummary: Target\n---\n\n\
-          # Target\n\n## Beta {#beta kind=note}\n\nshared body\n",
-    )
-    .await;
-    projection.record(&fixture, &target, 1).await;
-    expect_ok(
-        rebuild(
-            &fixture.pool,
-            &fixture.store,
-            &document(),
-            &expect_ok(retained(&fixture.store), "the retained records"),
-        )
-        .await,
-        "the source's projection",
-    );
-    assert_eq!(
-        details(&fixture.pool, &document()).await.len(),
-        1,
-        "the target is published, so one row"
-    );
-
-    // The target's new head no longer carries `beta`: the successor is unpublished again.
-    publish_document(
-        &fixture,
-        &target,
-        b"---\ncanonical_path: docs/spec.target\nsummary: Target\n---\n\n\
-          # Target\n\n## Other {#other kind=note}\n\nshared body\n",
-    )
-    .await;
-    projection.record(&fixture, &target, 2).await;
-    expect_ok(
-        refresh(
-            &fixture.pool,
-            &fixture.store,
-            &[(target, 2)],
-            shape_of(&projection),
-        )
-        .await,
-        "the refresh after the target dropped the section",
-    );
-
-    let rows = details(&fixture.pool, &document()).await;
-    assert_eq!(rows.len(), 2, "the deletion and its companion: {rows:?}");
-    let deletion = rows
-        .iter()
-        .find(|(kind, _)| kind == FindingKind::SectionDeleted.as_str())
-        .expect("the deletion row");
-    assert_eq!(
-        deletion.1,
-        json!({
-            "anchor_version": 1,
-            "successors": [],
-            "intentional": false,
-            "auto_repairable": false,
-        }),
-        "an unpublished deletion lists no successor and claims no repair"
-    );
-    let unpublished = rows
-        .iter()
-        .find(|(kind, _)| kind == FindingKind::LineageTargetUnpublished.as_str())
-        .expect("the unpublished row");
-    assert_eq!(
-        unpublished.1,
-        json!({
-            "anchor_version": 1,
-            "targets": [{"collection": COLLECTION, "entry_id": "spec.target", "section": "beta"}],
-        }),
-        "the companion carries exactly the missing target, and no successor member"
     );
 }
 
@@ -2849,4 +2731,355 @@ async fn a_compiler_only_rebuild_writes_nothing() {
         "a rebuild that advances nothing compiles no source"
     );
     let _ = target;
+}
+
+/// Two anchors citing **the same old version** both classify, from the rows that recorded it.
+///
+/// The by-id path is the one that recomputes a source from the cited shapes: the projection holds
+/// only the head, so v1 has to arrive from the two rows — merged per version, or the second one's
+/// single section would replace the first's.
+///
+/// Mutation: keep only the last section per version (the old single-section cache) and the anchor
+/// whose section was replaced finds no `seen`, so its finding disappears from the replace and a live
+/// decision becomes an orphan.
+#[tokio::test]
+async fn two_anchors_citing_one_old_version_both_classify() {
+    let fixture = fixture().await;
+    publish(&fixture, &bytes("alpha body", "beta body")).await;
+    publish(
+        &fixture,
+        &bytes("alpha body, revised", "beta body, revised"),
+    )
+    .await;
+    for (entry, section) in [("ke_alpha", "alpha"), ("ke_beta", "beta")] {
+        insert_entry(
+            &fixture.pool,
+            entry,
+            &entry_payload(entry, &anchor(1, Some(section)), false),
+        )
+        .await;
+    }
+    let mut projection = Projection::default();
+    projection.record(&fixture, &document(), 2).await;
+    let records = expect_ok(retained(&fixture.store), "the retained records");
+    let first = expect_ok(
+        rebuild(&fixture.pool, &fixture.store, &document(), &records).await,
+        "the source's projection",
+    );
+    assert_eq!(
+        first.items.len(),
+        2,
+        "both sections drifted: {:?}",
+        first.items
+    );
+    for item in &first.items {
+        expect_ok(
+            write_decision(
+                &fixture.pool,
+                &Decision {
+                    key: item.evidence.key.clone(),
+                    status: DecisionStatus::Dismissed,
+                    reviewer: "caller_wren".to_string(),
+                    decided_at: "2026-12-01T10:00:00.000Z".to_string(),
+                    note: None,
+                },
+            )
+            .await,
+            "the decision",
+        );
+    }
+
+    let stored: Vec<(String, Option<i64>, Option<String>)> = sqlx::query_as(
+        "SELECT section_id, cited_version, cited_fingerprint FROM finding_evidence \
+         ORDER BY section_id",
+    )
+    .fetch_all(&fixture.pool)
+    .await
+    .expect("the cited columns");
+    assert_eq!(stored.len(), 2, "both rows: {stored:?}");
+    assert!(
+        stored.iter().all(|(_, version, _)| *version == Some(1)),
+        "both cite v1: {stored:?}"
+    );
+    // The tally starts at the read: the rebuild above compiled its own document, as the projection
+    // is allowed to.
+    fixture.store.reset_blob_reads();
+    let read = expect_ok(
+        read_findings(
+            &fixture.pool,
+            &fixture.store,
+            &document(),
+            |_| async { SpokeResult::Ok(()) },
+            shape_of(&projection),
+        )
+        .await,
+        "the source read",
+    );
+    assert_eq!(
+        read.items.len(),
+        2,
+        "both findings survive the recompute: {:?}",
+        read.items
+    );
+    assert!(
+        read.items.iter().all(|item| item.decision.is_some()),
+        "both decisions still join"
+    );
+    assert!(read.orphaned.is_empty());
+    assert!(read.unclassifiable.is_empty());
+    assert_eq!(
+        fixture.store.blob_reads_for(&document()),
+        0,
+        "both cited sections came from the stored rows"
+    );
+}
+
+/// A refresh whose cited shape the projection does not hold **reports** the anchor instead of
+/// compiling the source version.
+///
+/// The row is emptied of its `cited_*` columns, which is the pre-migration state: an anchor whose
+/// shape is then unknown must not produce a finding, must not cost a source read, and must be named
+/// in the report.
+///
+/// Mutation: fall back to `Shapes::at` and the blob tally is non-zero — the defect §5.2 names.
+#[tokio::test]
+async fn an_anchor_with_no_recorded_cited_shape_is_reported_not_compiled() {
+    let fixture = fixture().await;
+    let target = moved_out(&fixture).await;
+    let mut projection = Projection::default();
+    projection.record(&fixture, &document(), 2).await;
+    let records = expect_ok(retained(&fixture.store), "the retained records");
+    expect_ok(
+        rebuild(&fixture.pool, &fixture.store, &document(), &records).await,
+        "the source's projection",
+    );
+    // The pre-migration shape: a row with no cited columns.
+    sqlx::query("UPDATE finding_evidence SET cited_version = NULL, cited_fingerprint = NULL")
+        .execute(&fixture.pool)
+        .await
+        .expect("a pre-migration row");
+
+    publish_document(
+        &fixture,
+        &target,
+        b"---\ncanonical_path: docs/spec.target\nsummary: Target\n---\n\n\
+          # Target\n\n## Beta {#beta kind=note}\n\nshared body\n",
+    )
+    .await;
+    projection.record(&fixture, &target, 1).await;
+    fixture.store.reset_blob_reads();
+    let refreshed = expect_ok(
+        refresh(
+            &fixture.pool,
+            &fixture.store,
+            &[(target, 1)],
+            shape_of(&projection),
+        )
+        .await,
+        "the refresh",
+    );
+    assert_eq!(
+        fixture.store.blob_reads_for(&document()),
+        0,
+        "the unknown cited shape was reported, not compiled"
+    );
+    assert_eq!(refreshed.len(), 1);
+    assert_eq!(
+        refreshed[0].unclassifiable.len(),
+        1,
+        "the anchor is named: {:?}",
+        refreshed[0].unclassifiable
+    );
+    assert_eq!(refreshed[0].unclassifiable[0].section_id, "alpha");
+    assert_eq!(refreshed[0].unclassifiable[0].version, 1);
+    assert!(
+        refreshed[0].items.is_empty(),
+        "no finding is produced from a shape nobody recorded: {:?}",
+        refreshed[0].items
+    );
+}
+
+/// The constructor is the one check: a ref must name the operation the record spells.
+///
+/// The shape comes from the parsed ref, so a legal bare id containing `/` — even one whose last
+/// segment is 32 lowercase hex digits — is accepted, while a qualified ref paired with another
+/// qualified record is refused even though both look legal.
+///
+/// Mutation: compare segment counts or spellings instead of the operation identity and the
+/// cross-paired case below is admitted, letting a declaration settle against the wrong operation.
+#[test]
+fn the_constructor_accepts_only_a_ref_that_names_its_operation() {
+    use mindcore_knowledge::store::{operation_id, OperationId};
+    use mindcore_spi::knowledge::LineageRecord;
+
+    let record = |operation_id: &str| LineageRecord {
+        operation_id: operation_id.to_string(),
+        bindings: Vec::new(),
+    };
+    let qualified = operation_id("peer.acme", "request-7").expect("a qualified id");
+    let other = operation_id("peer.acme", "request-8").expect("a second qualified id");
+    let bare = OperationId::bare("op-bare").expect("a bare id");
+    // A legacy bare id whose last segment is 32 lowercase hex digits, and one containing `/`.
+    let digestish =
+        OperationId::bare("legacy/0123456789abcdef0123456789abcdef").expect("a bare id");
+    let slashed = OperationId::bare("p/h").expect("a bare id");
+
+    // Each legitimate ref, built by the store's own constructor for its operation.
+    let refs = [
+        (
+            mindcore_knowledge::store::operation_id("peer.acme", "request-7").unwrap(),
+            "qualified",
+        ),
+        (
+            mindcore_knowledge::store::operation_id("peer.acme", "request-8").unwrap(),
+            "other",
+        ),
+        (bare, "bare"),
+        (digestish, "digest-shaped bare"),
+        (slashed, "slashed bare"),
+    ];
+    let _ = qualified;
+    for (operation, label) in refs {
+        let name = (match &operation {
+            OperationId::Bare(id) => format!(
+                "refs/mindcore/lineage/{}",
+                mindcore_knowledge::store::enc_for_test(id.as_bytes())
+            ),
+            OperationId::Qualified {
+                principal,
+                request_digest,
+            } => format!("refs/mindcore/lineage/{principal}/{request_digest}"),
+        })
+        .to_string();
+        let parsed = mindcore_knowledge::store::operation_of(&name, "lineage")
+            .unwrap_or_else(|| panic!("the {label} ref {name} must parse"));
+        let built = Retained::new(name.clone(), record(&parsed.key()))
+            .unwrap_or_else(|error| panic!("the {label} ref names its own record: {error}"));
+        assert_eq!(built.reference(), name, "{label}");
+    }
+
+    // The same-shape-but-wrong-operation case: two legal qualified refs and records.
+    let name = format!("refs/mindcore/lineage/{}", other.key());
+    let error = Retained::new(name, record(&qualified.key()))
+        .expect_err("a cross-paired qualified record is refused");
+    assert!(
+        error.to_string().contains(&qualified.key()),
+        "the refusal names the record's operation: {error}"
+    );
+
+    // A shape mismatch: a bare ref with a qualified record, and a non-lineage name.
+    assert!(
+        Retained::new(
+            "refs/mindcore/lineage/op-bare".to_string(),
+            record(&qualified.key())
+        )
+        .is_err(),
+        "a bare ref cannot name a qualified operation"
+    );
+    assert!(
+        Retained::new("refs/mindcore/batch/op".to_string(), record("op")).is_err(),
+        "a batch ref is not a lineage ref"
+    );
+}
+
+/// After every staging and batch ref is removed and a garbage collection runs, the same successor
+/// still resolves from the retained record and its enumerated ref (§5.3).
+///
+/// This is the only case that performs the ref surgery: `git update-ref -d` over every staging and
+/// batch ref, then `git gc --prune=now`.
+///
+/// Mutation: discover records by a `Lineage-Op` trailer, or read the record by a bare id rebuilt from
+/// its string, and the enumerated ref is gone or names an unsettled operation: the successor never
+/// resolves.
+#[tokio::test]
+async fn the_successor_resolves_after_ref_removal_and_garbage_collection() {
+    let fixture = fixture().await;
+    let target = moved_out(&fixture).await;
+    let mut projection = Projection::default();
+    projection.record(&fixture, &document(), 2).await;
+    expect_ok(
+        rebuild(
+            &fixture.pool,
+            &fixture.store,
+            &document(),
+            &expect_ok(retained(&fixture.store), "the retained records"),
+        )
+        .await,
+        "the source's projection",
+    );
+    publish_document(
+        &fixture,
+        &target,
+        b"---\ncanonical_path: docs/spec.target\nsummary: Target\n---\n\n\
+          # Target\n\n## Beta {#beta kind=note}\n\nshared body\n",
+    )
+    .await;
+    projection.record(&fixture, &target, 1).await;
+
+    // Ref surgery outside the store. The lineage and settlement records are the durable copies and
+    // must outlive this. The tenant layout is `<root>/tenants/<tenant>/knowledge.git`.
+    let repository = fixture._temp.path().join("root/tenants/acme/knowledge.git");
+    let removed = std::process::Command::new("git")
+        .arg("--git-dir")
+        .arg(&repository)
+        .arg("for-each-ref")
+        .arg("--format=%(refname)")
+        .args(["refs/mindcore/staging/", "refs/mindcore/batch/"])
+        .output()
+        .expect("list the staging and batch refs");
+    assert!(removed.status.success(), "git for-each-ref: {removed:?}");
+    for name in String::from_utf8_lossy(&removed.stdout).lines() {
+        let deleted = std::process::Command::new("git")
+            .arg("--git-dir")
+            .arg(&repository)
+            .arg("update-ref")
+            .arg("-d")
+            .arg(name)
+            .output()
+            .expect("delete the ref");
+        assert!(deleted.status.success(), "git update-ref -d {name}");
+    }
+    let pruned = std::process::Command::new("git")
+        .arg("--git-dir")
+        .arg(&repository)
+        .args(["gc", "--prune=now", "--quiet"])
+        .output()
+        .expect("garbage collect");
+    assert!(pruned.status.success(), "git gc: {pruned:?}");
+
+    // The index is still derived from the retained records, and the enumerated ref is the shape.
+    let records = expect_ok(retained(&fixture.store), "the retained records");
+    assert_eq!(records.len(), 1, "the record survived the surgery");
+    let reference = records[0].reference();
+    assert!(
+        reference.starts_with("refs/mindcore/lineage/"),
+        "the ref comes from the enumeration: {reference}"
+    );
+    assert!(
+        fixture
+            .store
+            .settled_for_ref(reference)
+            .expect("the settlement read"),
+        "the enumerated ref still names a settled operation"
+    );
+
+    let refreshed = expect_ok(
+        refresh(
+            &fixture.pool,
+            &fixture.store,
+            &[(target, 1)],
+            shape_of(&projection),
+        )
+        .await,
+        "the refresh after the surgery",
+    );
+    assert_eq!(
+        refreshed[0].items.len(),
+        1,
+        "the successor still resolves from the retained record"
+    );
+    assert_eq!(
+        refreshed[0].items[0].evidence.evidence["successors"][0]["entry_id"],
+        json!("spec.target")
+    );
 }

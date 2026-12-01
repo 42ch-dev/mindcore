@@ -311,6 +311,14 @@ pub fn settled(operation_id: &str) -> Result<String, KnowledgeError> {
     settled_of(&OperationId::bare(operation_id)?)
 }
 
+/// The ref-component encoding, for a consumer that must spell a bare ref itself.
+///
+/// `cfg(test)`-free because `mindcore-spoke`'s tests build refs across the crate boundary; it is
+/// the encoder the store's own constructors use, so its output is canonical by construction.
+pub fn enc_for_test(value: &[u8]) -> String {
+    enc("operation id", value).unwrap_or_default()
+}
+
 fn checked(name: String) -> Result<String, KnowledgeError> {
     assert!(name.len() <= MAX_REF, "constructed ref exceeds {MAX_REF}");
     Ok(name)
