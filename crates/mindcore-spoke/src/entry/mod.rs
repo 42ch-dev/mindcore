@@ -3,6 +3,7 @@
 
 pub mod activation;
 pub mod authority;
+pub mod container;
 pub mod deps;
 pub mod evidence;
 pub mod export;
