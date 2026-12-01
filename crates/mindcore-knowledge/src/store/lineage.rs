@@ -343,15 +343,48 @@ async fn read_of(
     repo: &Repo,
     operation: &refs::OperationId,
 ) -> Result<Option<LineageRecord>, KnowledgeError> {
-    let name = refs::lineage_of(operation)?;
-    let Some(commit) = repo.read_ref(&name)? else {
+    Ok(read_of_ref(repo, &refs::lineage_of(operation)?)?.map(|(_, record)| record))
+}
+
+/// The record one already-enumerated ref holds, with the name it was found at.
+///
+/// The name comes from a listing and is never rebuilt from the record's string: a bare and a
+/// qualified operation spell one and two ref segments, and `OperationId::bare` on a qualified
+/// record's `operation_id` names a different operation — one that never settled.
+fn read_of_ref(repo: &Repo, name: &str) -> Result<Option<(String, LineageRecord)>, KnowledgeError> {
+    let Some(commit) = repo.read_ref(name)? else {
         return Ok(None);
     };
-    let bytes = objects::read_record_bytes(&repo.local(), &name, commit)?;
+    let bytes = objects::read_record_bytes(&repo.local(), name, commit)?;
     let stored: StoredRecord = serde_json::from_slice(&bytes).map_err(|error| {
-        KnowledgeError::ProviderFailed(format!("lineage record {}: {error}", operation.key()))
+        KnowledgeError::ProviderFailed(format!("lineage record {name}: {error}"))
     })?;
-    Ok(Some(stored.into_record()?))
+    Ok(Some((name.to_string(), stored.into_record()?)))
+}
+
+/// Every retained lineage record, each with the ref name the enumeration found it at.
+///
+/// Discovery is this listing and not a commit trailer (compass D20): the write gate composes no
+/// `Lineage-Op` line, and the record is the copy that survives reference surgery and garbage
+/// collection. The name travels with the record because the operation's shape — bare or
+/// principal-qualified — is the ref's segment count, which the record's `operation_id` string no
+/// longer carries.
+pub fn retained(repo: &Repo) -> Result<Vec<(String, LineageRecord)>, KnowledgeError> {
+    let mut found = Vec::new();
+    for (name, _) in repo.list_refs(&format!("{}/lineage/", refs::ROOT))? {
+        // A name this build cannot shape is not a record it can classify, and skipping it silently
+        // would drop a qualified operation's declarations. The namespace holds only records this
+        // store wrote, so a name it cannot shape is a desync.
+        if refs::operation_of(&name, "lineage").is_none() {
+            return Err(KnowledgeError::ProviderFailed(format!(
+                "{name} is not a lineage record this store writes"
+            )));
+        }
+        if let Some(record) = read_of_ref(repo, &name)? {
+            found.push(record);
+        }
+    }
+    Ok(found)
 }
 
 #[cfg(test)]
@@ -454,6 +487,63 @@ mod tests {
                 "the refusal names the kind, got {error}"
             ),
         }
+    }
+
+    /// The enumeration lists every retained record with the ref it lives at, and a
+    /// principal-qualified operation keeps its two-segment name — the record's own string cannot
+    /// recover it.
+    ///
+    /// Mutation: rebuild the name from `record.operation_id` and the qualified row reads as a
+    /// one-segment ref naming an operation that never settled.
+    #[tokio::test]
+    async fn the_enumeration_names_each_record_by_its_own_ref() {
+        let dir = tempfile::tempdir().expect("a private temporary root");
+        let repo = Repo::init(dir.path()).expect("a bare repository");
+        let mut deletion = binding(LineageKind::Delete, None);
+        deletion.to_section = String::new();
+        let bare = LineageRecord {
+            operation_id: "op-bare".to_owned(),
+            bindings: vec![deletion],
+        };
+        write(&repo, &bare).await.expect("the bare record");
+
+        // The qualified record is placed through the typed path: its ref is the two-segment one the
+        // batch composes, which `write`'s bare spelling cannot produce.
+        let operation = refs::operation_id("peer.acme", "request-7").expect("a qualified id");
+        let qualified = LineageRecord {
+            operation_id: operation.key(),
+            bindings: vec![binding(LineageKind::Move, Some(document("spec.target")))],
+        };
+        write_fenced(&repo, &qualified, &operation)
+            .await
+            .expect("the qualified record");
+
+        let bare_ref =
+            refs::lineage_of(&refs::OperationId::bare("op-bare").expect("a bare id")).expect("ref");
+        let qualified_ref = refs::lineage_of(&operation).expect("ref");
+        assert_eq!(
+            qualified_ref.matches('/').count(),
+            "refs/mindcore/lineage/".matches('/').count() + 1,
+            "the qualified ref carries two operation segments"
+        );
+
+        let found = retained(&repo).expect("the enumeration");
+        assert_eq!(
+            found,
+            vec![(bare_ref, bare), (qualified_ref.clone(), qualified.clone()),],
+            "each record is named by the ref the enumeration found it at"
+        );
+        for (name, _) in &found {
+            assert!(
+                refs::operation_of(name, "lineage").is_some(),
+                "{name} is a lineage ref"
+            );
+        }
+        assert!(
+            found.iter().any(|(name, record)| name == &qualified_ref
+                && record.operation_id == qualified.operation_id),
+            "the qualified record is in the enumeration under its own ref"
+        );
     }
 }
 

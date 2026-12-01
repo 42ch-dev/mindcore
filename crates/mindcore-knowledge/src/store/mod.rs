@@ -669,6 +669,16 @@ impl GitDocumentStore {
         Ok(recovery::settled_outcome(self.repo(), &operation)?.is_some())
     }
 
+    /// Every retained lineage record, each with the ref name the enumeration found it at.
+    ///
+    /// The discovery path compass D20 fixes: the namespace listing, never a commit trailer. The ref
+    /// name travels with the record because the bare/qualified shape is the ref's segment count and
+    /// the record's string cannot recover it — a caller that rebuilt an id from the record drops a
+    /// qualified operation's declarations silently.
+    pub fn retained_lineage(&self) -> Result<Vec<(String, LineageRecord)>, KnowledgeError> {
+        lineage::retained(self.repo())
+    }
+
     /// `document`'s head commit and the attribution it carries; `None` when no head exists.
     ///
     /// One ref read, then the commit's trailers and its `Write-*` lines. A commit composed without

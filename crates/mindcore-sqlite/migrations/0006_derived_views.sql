@@ -80,10 +80,13 @@ CREATE TABLE finding_review_decisions (
 ) WITHOUT ROWID;
 
 -- ── Inbound lineage index (derived) ──
--- From the retained lineage records: one row per binding whose target section is here, so a target
--- projection finds the source findings it must refresh. `finding_key` is the source finding's key
--- as one canonical JSON array — the same seven members, with the owner's own array nested at
--- position three — because the key is what the refresh and the review join name.
+-- From the retained lineage records: one row per move or split binding whose target section is
+-- here, so a target projection finds the source findings it must refresh. No finding key is stored:
+-- a record names no anchor owner and no version, and one binding produces several findings of
+-- different kinds (`section_deleted` and `lineage_target_unpublished`, a split's `section_split`),
+-- so a single key column would be an invented or a lossy value. The refresh recomputes the source
+-- document's findings from the record and the target's chain, and the review decision joins on the
+-- recomputed key (`derived-views-and-review.md` §3.4, §5.2).
 CREATE TABLE lineage_inbound (
     target_collection TEXT NOT NULL CHECK (length(target_collection) > 0),
     target_entry_id   TEXT NOT NULL CHECK (length(target_entry_id) > 0),
@@ -91,9 +94,6 @@ CREATE TABLE lineage_inbound (
     binding_id        TEXT NOT NULL CHECK (length(binding_id) > 0),
     source_collection TEXT NOT NULL CHECK (length(source_collection) > 0),
     source_entry_id   TEXT NOT NULL CHECK (length(source_entry_id) > 0),
-    finding_key       TEXT NOT NULL
-                      CHECK (json_valid(finding_key) AND json_type(finding_key) = 'array'
-                             AND json_array_length(finding_key) = 7),
     PRIMARY KEY (target_collection, target_entry_id, target_section_id, binding_id)
 ) WITHOUT ROWID;
 

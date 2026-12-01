@@ -12,9 +12,10 @@ use sqlx::{AssertSqlSafe, SqlitePool};
 use tempfile::TempDir;
 
 use mindcore_sqlite::derived_views::{
-    drop_derived_views, read_cache_identity, read_decisions, read_inbound, read_review_items,
-    replace_evidence, replace_inbound, write_cache_identity, write_decision, Binding,
-    CacheIdentity, Decision, DecisionStatus, Evidence, FindingKey, Owner, DERIVED_VIEW_TABLES,
+    drop_derived_views, read_cache_identity, read_decisions, read_inbound, read_inbound_by_source,
+    read_review_items, replace_evidence, replace_inbound, write_cache_identity, write_decision,
+    CacheIdentity, Decision, DecisionStatus, Evidence, FindingKey, Inbound, Owner,
+    DERIVED_VIEW_TABLES,
 };
 use mindcore_sqlite::MindStore;
 use spoke_operations::SpokeResult;
@@ -552,14 +553,13 @@ async fn the_derived_set_drop_never_names_a_decision_table() {
     .expect_result("the cache identity");
     replace_inbound(
         &pool,
-        "c1",
-        "spec.target",
-        &[Binding {
+        &[Inbound {
+            target_collection: "c1".to_string(),
+            target_entry_id: "spec.target".to_string(),
             target_section_id: "why".to_string(),
             binding_id: "op_1".to_string(),
             source_collection: "c1".to_string(),
             source_entry_id: "spec.source".to_string(),
-            finding_key: row.key.json(),
         }],
     )
     .await
@@ -647,27 +647,20 @@ async fn a_container_cache_identity_round_trips_and_is_not_shared_across_identit
     );
 }
 
-/// The inbound index replaces one target document's bindings and reads them back in key order.
+/// The inbound index replaces the whole index and is read back per target and per source: a target
+/// projection finds the sources to refresh, and a source read finds the targets to ensure.
 #[tokio::test]
-async fn the_inbound_index_replaces_one_target_and_reads_it_back() {
+async fn the_inbound_index_replaces_it_and_reads_both_ways() {
     let (_temp, pool) = store().await;
-    let binding = Binding {
+    let binding = Inbound {
+        target_collection: "c1".to_string(),
+        target_entry_id: "spec.target".to_string(),
         target_section_id: "why".to_string(),
         binding_id: "op_1".to_string(),
         source_collection: "c1".to_string(),
         source_entry_id: "spec.source".to_string(),
-        finding_key: json!([
-            "c1",
-            "document",
-            ["c1", "spec.source"],
-            ["c1", "spec.source"],
-            "",
-            "section_deleted",
-            3
-        ])
-        .to_string(),
     };
-    replace_inbound(&pool, "c1", "spec.target", std::slice::from_ref(&binding))
+    replace_inbound(&pool, std::slice::from_ref(&binding))
         .await
         .expect_result("the binding");
     assert_eq!(
@@ -676,15 +669,56 @@ async fn the_inbound_index_replaces_one_target_and_reads_it_back() {
             .expect_result("read it back"),
         vec![binding.clone()]
     );
+    assert_eq!(
+        read_inbound_by_source(&pool, "c1", "spec.source")
+            .await
+            .expect_result("the source's targets"),
+        vec![binding.clone()]
+    );
+    assert_eq!(
+        read_inbound(&pool, "c1", "spec.other")
+            .await
+            .expect_result("a target with no binding"),
+        Vec::new()
+    );
 
-    replace_inbound(&pool, "c1", "spec.target", &[binding])
+    // The index is a function of the retained records, so a pass replaces it rather than merging.
+    replace_inbound(&pool, &[])
         .await
-        .expect_result("a replace is idempotent");
+        .expect_result("an empty index is a legal answer");
     let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM lineage_inbound")
         .fetch_one(&pool)
         .await
         .expect("count the bindings");
-    assert_eq!(rows, 1, "the replace drops the target's earlier rows");
+    assert_eq!(rows, 0, "the replace clears the earlier index");
+}
+
+/// One `lineage_inbound` row carries no finding key: the key is what a refresh recomputes from the
+/// record, the source's version and the owner's anchor, and a binding produces several findings of
+/// several kinds, so no single stored key could name them.
+///
+/// Mutation: add a `finding_key` column back and this column list gains a member no writer of this
+/// layer can fill from a record.
+#[tokio::test]
+async fn an_inbound_row_names_no_finding_key() {
+    let (_temp, pool) = store().await;
+    let columns: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('lineage_inbound')")
+            .fetch_all(&pool)
+            .await
+            .expect("the inbound columns");
+    assert_eq!(
+        columns,
+        vec![
+            "target_collection",
+            "target_entry_id",
+            "target_section_id",
+            "binding_id",
+            "source_collection",
+            "source_entry_id",
+        ],
+        "the index names the target, the binding and the source; the key is recomputed"
+    );
 }
 
 /// `SpokeResult` carries no `Try`, so the tests unwrap it with a named context.

@@ -24,7 +24,7 @@
 //! is the caller's transaction. No database transaction is open while the store is read, and no clock
 //! is consulted: evidence is a function of bytes and rows, never of "now".
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use mindcore_knowledge::compiler;
 use mindcore_knowledge::store::{GitDocumentStore, OperationId};
@@ -32,8 +32,8 @@ use mindcore_spi::knowledge::{
     DocumentRef, DocumentStore, DocumentVersion, KnowledgeError, LineageKind, LineageRecord,
 };
 use mindcore_sqlite::derived_views::{
-    read_decisions, read_review_items, replace_evidence, Decision, Evidence, FindingKey, Owner,
-    ReviewItem,
+    read_decisions, read_review_items, replace_evidence, replace_inbound, Decision, Evidence,
+    FindingKey, Inbound, Owner, ReviewItem,
 };
 use serde_json::{json, Value};
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
@@ -238,6 +238,157 @@ pub async fn rebuild(
         .filter(|decision| !joined.contains(&&decision.key))
         .collect();
     SpokeResult::Ok(Rebuild { items, orphaned })
+}
+
+/// Every retained lineage record, each with the ref name the enumeration found it at (§5.1).
+///
+/// Discovery is the namespace listing, never a commit trailer (compass D20). The name is carried
+/// through: `settled_for_ref` recovers the bare/qualified shape from the ref's segment count, so a
+/// record passed with `reference: None` loses a principal-qualified operation's declarations.
+pub fn retained(store: &GitDocumentStore) -> SpokeResult<Vec<Retained>> {
+    match store.retained_lineage() {
+        Ok(records) => SpokeResult::Ok(
+            records
+                .into_iter()
+                .map(|(reference, record)| Retained {
+                    reference: Some(reference),
+                    record,
+                })
+                .collect(),
+        ),
+        Err(error) => store_refusal("the retained lineage records could not be listed", &error),
+    }
+}
+
+/// The inbound rows a set of settled records declares: one per move or split binding (§5.1).
+///
+/// A rename and a delete keep their successor inside the source document, so only a target-carrying
+/// kind has an inbound row. `binding_id` is the enumerated ref plus the binding's source section:
+/// one operation may carry bindings for several source documents, and the primary key names only the
+/// target, so the id is what keeps two of them apart.
+fn index_of(records: &[&Retained]) -> Vec<Inbound> {
+    let mut rows = Vec::new();
+    for retained in records {
+        let reference = retained
+            .reference
+            .as_deref()
+            .unwrap_or(&retained.record.operation_id);
+        for binding in &retained.record.bindings {
+            let Some(target) = binding.target.as_ref() else {
+                continue;
+            };
+            rows.push(Inbound {
+                target_collection: target.collection.clone(),
+                target_entry_id: target.entry_id.clone(),
+                target_section_id: binding.to_section.clone(),
+                binding_id: json!([
+                    reference,
+                    binding.document.collection,
+                    binding.document.entry_id,
+                    binding.from_section,
+                ])
+                .to_string(),
+                source_collection: binding.document.collection.clone(),
+                source_entry_id: binding.document.entry_id.clone(),
+            });
+        }
+    }
+    rows
+}
+
+/// The derived index rebuilt from the store's retained records.
+///
+/// shortcut: every refresh and every finding read re-derives the index from the store — one ref
+/// listing plus one record read per retained operation — because a rebuild empties
+/// `lineage_inbound` and no per-document replay repopulates a global index; an index-only read
+/// would answer "no targets" after a rebuild and leave a stale successor. Upgrade to a cursor on the
+/// listing when record counts make the listing measurable (S12).
+async fn write_index(
+    pool: &SqlitePool,
+    store: &GitDocumentStore,
+    records: &[Retained],
+) -> SpokeResult<Vec<Inbound>> {
+    let settled = ok!(settled_records(store, records).await);
+    let rows = index_of(&settled);
+    ok!(replace_inbound(pool, &rows).await);
+    SpokeResult::Ok(rows)
+}
+
+/// Refreshes the source findings of every document whose projection advanced (§5.2).
+///
+/// This is the half the core seam hangs off its outcome: `CatchUpOutcome::Applied { advanced }`
+/// names each `(document, version)` the walk moved, this call turns that list into a refresh, and a
+/// rebuild-at-cursor advances no version so it appears here as an empty list and refreshes nothing.
+/// The call site itself is the integration step's — `entry/catchup.rs` is the core plan's file.
+///
+/// Both the index and the affected sources are recomputed from the retained records and each
+/// source's own chain and anchors. Nothing is recompiled and no document is rewritten: the refresh
+/// writes `lineage_inbound` and `finding_evidence` only, and the source's finding keeps its key
+/// because the key names the source's version, never the target's.
+pub async fn refresh(
+    pool: &SqlitePool,
+    store: &GitDocumentStore,
+    advanced: &[(DocumentRef, u64)],
+) -> SpokeResult<Vec<Rebuild>> {
+    // A compiler-only rebuild advances no version and is not in the list: it refreshes nothing and
+    // leaves the inbound index exactly as it stands.
+    if advanced.is_empty() {
+        return SpokeResult::Ok(Vec::new());
+    }
+    let records = ok!(retained(store));
+    let index = ok!(write_index(pool, store, &records).await);
+    let moved: BTreeSet<&DocumentRef> = advanced.iter().map(|(document, _)| document).collect();
+    let mut sources: BTreeSet<DocumentRef> = BTreeSet::new();
+    for row in &index {
+        let target = DocumentRef {
+            collection: row.target_collection.clone(),
+            entry_id: row.target_entry_id.clone(),
+        };
+        if moved.contains(&target) {
+            sources.insert(DocumentRef {
+                collection: row.source_collection.clone(),
+                entry_id: row.source_entry_id.clone(),
+            });
+        }
+    }
+    let mut rebuilt = Vec::with_capacity(sources.len());
+    for source in &sources {
+        rebuilt.push(ok!(rebuild(pool, store, source, &records).await));
+    }
+    SpokeResult::Ok(rebuilt)
+}
+
+/// One source document's findings, after ensuring every target its bindings name is at its head.
+///
+/// The second §5.2 path, and the same computation as [`refresh`]: the target documents are named by
+/// the same derived index, each one is handed to `ensure` — the caller's call into the core catch-up
+/// seam — before the recompute, and the source's findings are then rebuilt from its chain and its
+/// anchors. A read therefore sees the successor a target's own projection would have produced.
+pub async fn read_findings<F, Fut>(
+    pool: &SqlitePool,
+    store: &GitDocumentStore,
+    source: &DocumentRef,
+    ensure: F,
+) -> SpokeResult<Rebuild>
+where
+    F: Fn(&DocumentRef) -> Fut,
+    Fut: std::future::Future<Output = SpokeResult<()>>,
+{
+    let records = ok!(retained(store));
+    let index = ok!(write_index(pool, store, &records).await);
+    let mut targets: BTreeSet<DocumentRef> = BTreeSet::new();
+    for row in &index {
+        if row.source_collection == source.collection && row.source_entry_id == source.entry_id {
+            targets.insert(DocumentRef {
+                collection: row.target_collection.clone(),
+                entry_id: row.target_entry_id.clone(),
+            });
+        }
+    }
+    for target in &targets {
+        ok!(ensure(target).await);
+    }
+    rebuild(pool, store, source, &records).await
 }
 
 /// One owner's anchor, as the owner's own row carries it.

@@ -200,15 +200,20 @@ pub struct ReviewItem {
     pub decision: Option<Decision>,
 }
 
-/// One inbound lineage binding: the target section that is here, and the source finding a target
-/// projection must refresh.
+/// One inbound lineage binding: the target section a declared successor lands in, and the source
+/// document whose findings a target projection must refresh.
+///
+/// The row names no finding key: a record names no anchor owner and no version, and one binding
+/// produces several findings of different kinds, so the key is what the refresh recomputes rather
+/// than an input it stores (§3.4, §5.2).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Binding {
+pub struct Inbound {
+    pub target_collection: String,
+    pub target_entry_id: String,
     pub target_section_id: String,
     pub binding_id: String,
     pub source_collection: String,
     pub source_entry_id: String,
-    pub finding_key: String,
 }
 
 /// One container cache identity: the path, the visible child set and their versions, the
@@ -492,38 +497,29 @@ pub async fn read_decisions(
     SpokeResult::Ok(decisions)
 }
 
-/// Replaces every inbound binding of one target document in one transaction.
-pub async fn replace_inbound(
-    pool: &SqlitePool,
-    target_collection: &str,
-    target_entry_id: &str,
-    rows: &[Binding],
-) -> SpokeResult<()> {
+/// The whole inbound index in one transaction: the index is a function of the retained records, so
+/// a pass replaces it rather than merging into it.
+pub async fn replace_inbound(pool: &SqlitePool, rows: &[Inbound]) -> SpokeResult<()> {
     let mut tx = ok!(begin(pool, "the inbound index replace transaction").await);
-    let cleared = sqlx::query(
-        "DELETE FROM lineage_inbound WHERE target_collection = ? AND target_entry_id = ?",
-    )
-    .bind(target_collection)
-    .bind(target_entry_id)
-    .execute(&mut *tx)
-    .await;
+    let cleared = sqlx::query("DELETE FROM lineage_inbound")
+        .execute(&mut *tx)
+        .await;
     if let Err(error) = cleared {
-        return storage("the target's inbound bindings could not be cleared", &error);
+        return storage("the inbound index could not be cleared", &error);
     }
     for row in rows {
         let inserted = sqlx::query(
             "INSERT INTO lineage_inbound (\
                  target_collection, target_entry_id, target_section_id, binding_id, \
-                 source_collection, source_entry_id, finding_key\
-             ) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                 source_collection, source_entry_id\
+             ) VALUES (?, ?, ?, ?, ?, ?)",
         )
-        .bind(target_collection)
-        .bind(target_entry_id)
+        .bind(&row.target_collection)
+        .bind(&row.target_entry_id)
         .bind(&row.target_section_id)
         .bind(&row.binding_id)
         .bind(&row.source_collection)
         .bind(&row.source_entry_id)
-        .bind(&row.finding_key)
         .execute(&mut *tx)
         .await;
         if let Err(error) = inserted {
@@ -539,28 +535,66 @@ pub async fn read_inbound(
     pool: &SqlitePool,
     target_collection: &str,
     target_entry_id: &str,
-) -> SpokeResult<Vec<Binding>> {
-    let rows = sqlx::query(
-        "SELECT target_section_id, binding_id, source_collection, source_entry_id, finding_key \
-         FROM lineage_inbound WHERE target_collection = ? AND target_entry_id = ? \
-         ORDER BY target_section_id, binding_id",
+) -> SpokeResult<Vec<Inbound>> {
+    read_inbound_rows(pool, INBOUND_ROWS, target_collection, target_entry_id).await
+}
+
+/// Every inbound binding whose source document is this one: the targets a finding read ensures.
+pub async fn read_inbound_by_source(
+    pool: &SqlitePool,
+    source_collection: &str,
+    source_entry_id: &str,
+) -> SpokeResult<Vec<Inbound>> {
+    read_inbound_rows(
+        pool,
+        INBOUND_ROWS_BY_SOURCE,
+        source_collection,
+        source_entry_id,
     )
-    .bind(target_collection)
-    .bind(target_entry_id)
-    .fetch_all(pool)
-    .await;
+    .await
+}
+
+/// One target document's inbound bindings.
+const INBOUND_ROWS: &str = "SELECT target_collection, target_entry_id, target_section_id, \
+                                   binding_id, source_collection, source_entry_id \
+                            FROM lineage_inbound \
+                            WHERE target_collection = ? AND target_entry_id = ? \
+                            ORDER BY target_section_id, binding_id";
+
+/// One source document's inbound bindings, so a finding read can ensure every bound target.
+const INBOUND_ROWS_BY_SOURCE: &str = "SELECT target_collection, target_entry_id, \
+                                             target_section_id, binding_id, source_collection, \
+                                             source_entry_id \
+                                      FROM lineage_inbound \
+                                      WHERE source_collection = ? AND source_entry_id = ? \
+                                      ORDER BY target_collection, target_entry_id, \
+                                               target_section_id, binding_id";
+
+/// Runs one of the two inbound reads and decodes its rows.
+async fn read_inbound_rows(
+    pool: &SqlitePool,
+    sql: &'static str,
+    first: &str,
+    second: &str,
+) -> SpokeResult<Vec<Inbound>> {
+    let rows = sqlx::query(sql)
+        .bind(first)
+        .bind(second)
+        .fetch_all(pool)
+        .await;
     let rows = match rows {
         Ok(rows) => rows,
         Err(error) => return storage("the inbound bindings could not be read", &error),
     };
     SpokeResult::Ok(
         rows.iter()
-            .map(|row| Binding {
-                target_section_id: row.get(0),
-                binding_id: row.get(1),
-                source_collection: row.get(2),
-                source_entry_id: row.get(3),
-                finding_key: row.get(4),
+            .map(|row| Inbound {
+                target_collection: row.get(0),
+                target_entry_id: row.get(1),
+                target_section_id: row.get(2),
+                binding_id: row.get(3),
+                source_collection: row.get(4),
+                source_entry_id: row.get(5),
             })
             .collect(),
     )
