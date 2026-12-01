@@ -621,6 +621,36 @@ async fn write_rows(conn: &mut SqliteConnection, rows: &ProjectionRows) -> Spoke
         }
     }
 
+    for vector in &rows.vectors {
+        let written = sqlx::query(
+            "INSERT INTO vectors \
+             (collection, entry_id, section_id, provider, model, model_version, dimensions, \
+              embedding) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&document.collection)
+        .bind(&document.entry_id)
+        .bind(&vector.section_id)
+        .bind(&vector.provider)
+        .bind(&vector.model)
+        .bind(&vector.model_version)
+        .bind(ok!(stored_integer(vector.dimensions, "dimensions")))
+        .bind(&vector.embedding)
+        .execute(&mut *conn)
+        .await;
+        if let Err(error) = written {
+            return storage("a projected vector row could not be written", &error);
+        }
+    }
+    write_index(conn, rows).await
+}
+
+/// Write one document's index rows, inside the caller's transaction.
+///
+/// Both the step and the reindex share this half; a document index the step could not compute
+/// writes no row, which is what the cursor's `index_ready` records.
+async fn write_index(conn: &mut SqliteConnection, rows: &ProjectionRows) -> SpokeResult<()> {
+    let document = &rows.document;
     if let Some(index) = &rows.document_index {
         let written = sqlx::query(
             "INSERT INTO document_index (collection, entry_id, title, summary, tokens) \
@@ -654,29 +684,78 @@ async fn write_rows(conn: &mut SqliteConnection, rows: &ProjectionRows) -> Spoke
             return storage("a section index row could not be written", &error);
         }
     }
+    SpokeResult::Ok(())
+}
 
-    for vector in &rows.vectors {
-        let written = sqlx::query(
-            "INSERT INTO vectors \
-             (collection, entry_id, section_id, provider, model, model_version, dimensions, \
-              embedding) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        )
-        .bind(&document.collection)
-        .bind(&document.entry_id)
-        .bind(&vector.section_id)
-        .bind(&vector.provider)
-        .bind(&vector.model)
-        .bind(&vector.model_version)
-        .bind(ok!(stored_integer(vector.dimensions, "dimensions")))
-        .bind(&vector.embedding)
-        .execute(&mut *conn)
-        .await;
-        if let Err(error) = written {
-            return storage("a projected vector row could not be written", &error);
+/// Replace one document's index rows in one transaction, gated on its cursor's fence.
+///
+/// The reindex step (§3.4): the content rows the cursor names are already correct, so only
+/// `document_index` and `section_index` are rewritten — `documents`, `sections` and `vectors` are
+/// never written here. `rows` still carries the stored content set, because readiness is coverage
+/// of the sections the step that wrote them covered, not of the index rows this one writes; and
+/// the fence still runs first, so an apply that landed in the meantime wins and this commits
+/// nothing.
+pub async fn replace_index(
+    pool: &SqlitePool,
+    predecessor: Option<&CursorFence>,
+    rows: &ProjectionRows,
+) -> SpokeResult<bool> {
+    let document = &rows.document;
+    let next = Cursor {
+        version: document.version,
+        commit: document.commit.clone(),
+        compiler: document.compiler.clone(),
+        index_ready: index_ready(rows),
+    };
+    let mut tx = match pool.begin_with("BEGIN IMMEDIATE").await {
+        Ok(tx) => tx,
+        Err(error) => return storage("the reindex transaction could not be started", &error),
+    };
+
+    let held = match advance_cursor(
+        &mut tx,
+        (&document.collection, &document.entry_id),
+        predecessor,
+        &next,
+    )
+    .await
+    {
+        SpokeResult::Ok(held) => held,
+        SpokeResult::Reject(reject) => return rollback(tx, Some(reject)).await,
+    };
+    if !held {
+        return rollback(tx, None).await;
+    }
+    for statement in [
+        "DELETE FROM document_index WHERE collection = ?1 AND entry_id = ?2",
+        "DELETE FROM section_index WHERE collection = ?1 AND entry_id = ?2",
+    ] {
+        if let Err(error) = sqlx::query(statement)
+            .bind(&document.collection)
+            .bind(&document.entry_id)
+            .execute(&mut *tx)
+            .await
+        {
+            return rollback(
+                tx,
+                Some(SpokeReject {
+                    code: SpokeRejectCode::InternalError,
+                    message: format!(
+                        "the document's previous index rows could not be cleared: {error}"
+                    ),
+                    details: None,
+                }),
+            )
+            .await;
         }
     }
-    SpokeResult::Ok(())
+    if let SpokeResult::Reject(reject) = write_index(&mut tx, rows).await {
+        return rollback(tx, Some(reject)).await;
+    }
+    match tx.commit().await {
+        Ok(()) => SpokeResult::Ok(true),
+        Err(error) => storage("the reindex transaction could not be committed", &error),
+    }
 }
 
 /// Drop the derived set by name, answering the names this database held.
@@ -924,6 +1003,104 @@ mod tests {
                 .expect("a cursor")
                 .index_ready,
             "a partially covered step is not index-ready"
+        );
+    }
+
+    /// The reindex repairs the index rows of the content set the cursor already names, and leaves
+    /// every content row byte-identical — even rows no compilation would produce again.
+    #[tokio::test]
+    async fn a_reindex_rewrites_the_index_rows_and_no_content_row() {
+        let temp = tempfile::TempDir::with_prefix("projection-reindex").expect("a temporary root");
+        let pool = pool_on(&temp.path().join("authority.sqlite3")).await;
+
+        let mut partial = rows(1, COMMIT_1);
+        partial.document_index = None;
+        partial.section_index.clear();
+        expect_ok(replace_document(&pool, None, &partial).await, "apply");
+
+        // Every content table, every event: a same-value UPDATE is a write, and only a trigger
+        // can see one.
+        for (name, event, table) in [
+            ("content_guard_delete", "BEFORE DELETE ON", "documents"),
+            ("content_guard_insert", "BEFORE INSERT ON", "documents"),
+            ("content_guard_update", "BEFORE UPDATE ON", "documents"),
+            ("sections_guard_delete", "BEFORE DELETE ON", "sections"),
+            ("sections_guard_insert", "BEFORE INSERT ON", "sections"),
+            ("sections_guard_update", "BEFORE UPDATE ON", "sections"),
+            ("vectors_guard_delete", "BEFORE DELETE ON", "vectors"),
+            ("vectors_guard_insert", "BEFORE INSERT ON", "vectors"),
+            ("vectors_guard_update", "BEFORE UPDATE ON", "vectors"),
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "CREATE TRIGGER {name} {event} {table} BEGIN SELECT RAISE(ABORT, 'a reindex wrote {table}'); END;"
+            )))
+            .execute(&pool)
+            .await
+            .expect("the content-row guard armed");
+        }
+
+        // The reindex carries the stored content set through and repairs the index half only, so
+        // readiness is coverage of the sections the stored step wrote.
+        let mut reindex = partial.clone();
+        reindex.document_index = rows(1, COMMIT_1).document_index;
+        reindex.section_index = rows(1, COMMIT_1).section_index;
+        assert!(
+            expect_ok(
+                replace_index(
+                    &pool,
+                    Some(&CursorFence {
+                        version: 1,
+                        commit: COMMIT_1.to_string(),
+                        compiler: COMPILER.to_string(),
+                    }),
+                    &reindex,
+                )
+                .await,
+                "reindex",
+            ),
+            "the fence holds for the cursor's own triple"
+        );
+
+        let after = expect_ok(read_document(&pool, "c1", "spec.a").await, "after")
+            .expect("the document is projected");
+        assert_eq!(after.document, partial.document);
+        assert_eq!(after.sections, partial.sections);
+        assert_eq!(after.document_index, rows(1, COMMIT_1).document_index);
+        let cursor = after.cursor.expect("a cursor");
+        assert!(cursor.index_ready, "the repair leaves the cursor ready");
+    }
+
+    /// A reindex whose fence was lost commits nothing: the index rows stay as the competing
+    /// writer left them.
+    #[tokio::test]
+    async fn a_reindex_under_a_lost_fence_writes_nothing() {
+        let temp =
+            tempfile::TempDir::with_prefix("projection-reindex-lost").expect("a temporary root");
+        let pool = pool_on(&temp.path().join("authority.sqlite3")).await;
+
+        let mut partial = rows(1, COMMIT_1);
+        partial.document_index = None;
+        partial.section_index.clear();
+        expect_ok(replace_document(&pool, None, &partial).await, "apply");
+        let before = expect_ok(read_document(&pool, "c1", "spec.a").await, "before")
+            .expect("the document is projected");
+
+        let stale = CursorFence {
+            version: 1,
+            commit: COMMIT_2.to_string(),
+            compiler: COMPILER.to_string(),
+        };
+        assert!(
+            !expect_ok(
+                replace_index(&pool, Some(&stale), &rows(1, COMMIT_1)).await,
+                "lost fence"
+            ),
+            "the fence refuses a predecessor that is not the cursor"
+        );
+        assert_eq!(
+            Some(before),
+            expect_ok(read_document(&pool, "c1", "spec.a").await, "after"),
+            "a lost fence writes nothing"
         );
     }
 

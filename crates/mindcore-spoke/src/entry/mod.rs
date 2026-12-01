@@ -3,6 +3,7 @@
 
 pub mod activation;
 pub mod authority;
+pub mod catchup;
 pub mod deps;
 pub mod export;
 pub mod gate;

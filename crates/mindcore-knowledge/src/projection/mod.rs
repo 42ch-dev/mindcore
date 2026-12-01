@@ -10,6 +10,10 @@
 //! Classification reads the chain's **commit** column — the entry at the cursor's version must
 //! carry the cursor's exact commit — and the caller passes the one `DocumentStore::changes` read
 //! it already holds, which §3 then reuses as the walk's step list.
+//!
+//! [`plan`] turns one classification plus that same chain into the ordered steps a catch-up
+//! applies (§3.1). It is pure like [`classify`]: it names versions and commits, never a pool, a
+//! clock or a compiled row, so the caller keeps every store read outside its apply transaction.
 
 use mindcore_spi::knowledge::ChangeEntry;
 
@@ -64,6 +68,16 @@ pub enum Classification {
 /// table's order, and ancestry is a fact of the commit column: the chain entry at the cursor's
 /// version must carry the cursor's exact commit, so a same-version different-commit cursor is
 /// [`Classification::Desync`] where a version-resolved `log` would have answered a range.
+///
+/// # No head
+///
+/// `DocumentStore::changes` answers `KnowledgeError::NotFound` for a document with no head and an
+/// empty chain for nothing else (`crates/mindcore-knowledge/src/store/history.rs:268-275`), so
+/// **exactly** `NotFound` is the caller's "no head" answer and becomes the empty chain this
+/// function reads. Every other store refusal is returned unchanged, never mapped to a chain: a
+/// read that failed is not evidence that the document is absent, and a `ProviderFailed` passed
+/// through as `[]` would classify a live document as [`Classification::Nothing`] and let a
+/// catch-up skip it silently.
 pub fn classify(cursor: Option<&Cursor>, chain: &[ChangeEntry]) -> Classification {
     let Some(head) = chain.last() else {
         return match cursor {
@@ -105,6 +119,75 @@ fn refusal(cursor: &Cursor, head: Option<&ChangeEntry>) -> Classification {
     Classification::Desync {
         cursor_commit: cursor.commit.clone(),
         head_commit: head.map(|entry| entry.commit.0.clone()),
+    }
+}
+
+/// One step a catch-up applies: the version whose derived rows it writes and the commit that
+/// carries it (§3.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Step {
+    pub version: u64,
+    pub commit: String,
+}
+
+/// What a catch-up does with one document, once its classification and chain are read (§3.1, §3.4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Plan {
+    /// No write: the cursor already names the head, or the document exists at neither side.
+    None,
+    /// Rewrite the head version's index rows only, from its already-compiled content (§3.4). The
+    /// content rows the cursor names are never written by this plan.
+    Reindex { version: u64, commit: String },
+    /// Apply these steps oldest first; one transaction each, with the walk's store reads outside
+    /// it. Every row that reaches this variant is behind the head, so the list is never empty.
+    Steps(Vec<Step>),
+    /// Refuse the document; repair is the explicit rebuild in §5.3.
+    Refused {
+        cursor_commit: String,
+        head_commit: Option<String>,
+    },
+}
+
+/// The ordered steps a catch-up applies, from one classification and the chain it read (§3.1).
+///
+/// The walk is bounded by the lag: a cursor at its head answers [`Plan::None`], so a catch-up
+/// with no lag performs no compile and no write, and a `Lag` answers only the entries the cursor
+/// has not reached. [`Classification::Adoption`] walks the whole chain — a cursorless document is
+/// replayed from its root — and [`Classification::Reindex`] answers the single index-only step.
+/// [`Classification::Desync`] is carried through as [`Plan::Refused`]: the walk must be able to
+/// see a refusal and write nothing, which is why the plan is total over the classification.
+pub fn plan(cursor: Option<&Cursor>, chain: &[ChangeEntry]) -> Plan {
+    match classify(cursor, chain) {
+        Classification::Nothing | Classification::Current => Plan::None,
+        Classification::Reindex => match chain.last() {
+            Some(head) => Plan::Reindex {
+                version: head.version,
+                commit: head.commit.0.clone(),
+            },
+            None => Plan::None,
+        },
+        Classification::Adoption => Plan::Steps(chain.iter().map(step).collect()),
+        Classification::Lag => Plan::Steps(
+            chain
+                .iter()
+                .filter(|entry| cursor.is_some_and(|cursor| entry.version > cursor.version))
+                .map(step)
+                .collect(),
+        ),
+        Classification::Desync {
+            cursor_commit,
+            head_commit,
+        } => Plan::Refused {
+            cursor_commit,
+            head_commit,
+        },
+    }
+}
+
+fn step(entry: &ChangeEntry) -> Step {
+    Step {
+        version: entry.version,
+        commit: entry.commit.0.clone(),
     }
 }
 
@@ -251,6 +334,94 @@ mod tests {
                 head_commit: Some("b".to_owned()),
             },
             "a version the chain does not reach is desync"
+        );
+    }
+
+    /// The plan is total over the classification: every row the walk can act on names its steps,
+    /// and every refusal names nothing to write.
+    #[test]
+    fn a_current_or_absent_document_plans_no_step() {
+        let chain = chain();
+        assert_eq!(plan(Some(&cursor(2, "b", true)), &chain), Plan::None);
+        assert_eq!(plan(None, &[]), Plan::None);
+    }
+
+    #[test]
+    fn a_lag_plan_bounded_by_the_cursor_reaches_the_head() {
+        // Three versions, the cursor at the first: the walk is exactly the lag, so the applied
+        // list is the tail, never the entry the cursor already covers.
+        let chain = vec![
+            ChangeEntry {
+                version: 1,
+                commit: CommitRef("a".to_owned()),
+                deleted: false,
+            },
+            ChangeEntry {
+                version: 2,
+                commit: CommitRef("b".to_owned()),
+                deleted: false,
+            },
+            ChangeEntry {
+                version: 3,
+                commit: CommitRef("c".to_owned()),
+                deleted: false,
+            },
+        ];
+        assert_eq!(
+            plan(Some(&cursor(1, "a", true)), &chain),
+            Plan::Steps(vec![
+                Step {
+                    version: 2,
+                    commit: "b".to_owned()
+                },
+                Step {
+                    version: 3,
+                    commit: "c".to_owned()
+                },
+            ]),
+        );
+    }
+
+    #[test]
+    fn an_adopted_document_plans_the_whole_chain_from_its_root() {
+        let chain = chain();
+        assert_eq!(
+            plan(None, &chain),
+            Plan::Steps(vec![
+                Step {
+                    version: 1,
+                    commit: "a".to_owned()
+                },
+                Step {
+                    version: 2,
+                    commit: "b".to_owned()
+                },
+            ]),
+        );
+    }
+
+    #[test]
+    fn a_reindex_plan_names_the_head_and_no_content_step() {
+        let chain = chain();
+        assert_eq!(
+            plan(Some(&cursor(2, "b", false)), &chain),
+            Plan::Reindex {
+                version: 2,
+                commit: "b".to_owned()
+            },
+            "index_ready false at the head is the one index-only step (compass D18)"
+        );
+    }
+
+    #[test]
+    fn a_desync_plan_carries_the_refusal_and_no_steps() {
+        let chain = chain();
+        assert_eq!(
+            plan(Some(&cursor(1, "x", true)), &chain),
+            Plan::Refused {
+                cursor_commit: "x".to_owned(),
+                head_commit: Some("b".to_owned()),
+            },
         );
     }
 
