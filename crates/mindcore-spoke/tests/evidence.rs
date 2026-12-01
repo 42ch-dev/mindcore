@@ -2635,26 +2635,30 @@ async fn a_source_read_ensures_each_bound_target_before_it_recomputes() {
 }
 
 /// A compiler-only rebuild advances no version, so it is not in the advanced list and the refresh
-/// **writes nothing**: neither the index nor one evidence row.
+/// **writes no index row**.
 ///
-/// A rewrite of identical rows cannot be told from no write by comparing contents, so each target
-/// table carries a `BEFORE DELETE` trigger that appends a marker: the index pass is a
-/// `DELETE FROM lineage_inbound`, and an evidence pass is a `DELETE FROM finding_evidence` for the
-/// document. Both counters therefore record whether the pass ran, whatever the rows ended up
-/// holding.
+/// A rewrite of identical rows cannot be told from no write by comparing contents, so the write is
+/// observed: a `BEFORE DELETE` trigger on `lineage_inbound` appends a marker, and the refresh's index
+/// pass is a `DELETE FROM lineage_inbound`. The trigger records whether the pass ran, whatever the
+/// rows ended up holding.
 ///
-/// Mutation: drop the empty-list return and both counters are non-zero while every row reads back
-/// unchanged — which is exactly the defect content comparison cannot see.
+/// **The evidence half is not observed here, and cannot be.** With an empty `advanced` list no source
+/// document is discovered (the affected set comes from the index, whose targets are the only movers),
+/// so the evidence recompute never runs on this path. The claim is therefore about the index alone;
+/// `a_late_target_publication_refreshes_the_source_without_compiling_it` is the case that reaches an
+/// evidence delete, and there the rows genuinely change.
+///
+/// Mutation: drop the empty-list return and the index trigger fires.
 #[tokio::test]
-async fn a_compiler_only_rebuild_writes_nothing() {
+async fn a_compiler_only_rebuild_writes_no_index_row() {
     let fixture = fixture().await;
-    let target = moved_out(&fixture).await;
+    moved_out(&fixture).await;
     let records = expect_ok(retained(&fixture.store), "the retained records");
     expect_ok(
         rebuild(&fixture.pool, &fixture.store, &document(), &records).await,
         "the source's projection",
     );
-    // One real advance derives the index, so both tables hold rows a later pass could rewrite.
+    // One real advance derives the index, so a later pass has a row to clear.
     expect_ok(
         refresh(
             &fixture.pool,
@@ -2674,16 +2678,12 @@ async fn a_compiler_only_rebuild_writes_nothing() {
         1,
         "the target's binding is in the index"
     );
-    let evidence_before = key_rows(&fixture.pool, &document()).await;
-    assert!(!evidence_before.is_empty(), "the source has findings");
 
-    // The write observation: any pass over either table now fires its trigger.
+    // The write observation: any index pass now fires this trigger.
     for statement in [
-        "CREATE TABLE derived_writes (table_name TEXT NOT NULL)",
+        "CREATE TABLE index_writes (n INTEGER NOT NULL)",
         "CREATE TRIGGER index_pass AFTER DELETE ON lineage_inbound \
-         BEGIN INSERT INTO derived_writes (table_name) VALUES ('lineage_inbound'); END",
-        "CREATE TRIGGER evidence_pass AFTER DELETE ON finding_evidence \
-         BEGIN INSERT INTO derived_writes (table_name) VALUES ('finding_evidence'); END",
+         BEGIN INSERT INTO index_writes (n) VALUES (1); END",
     ] {
         sqlx::query(statement)
             .execute(&fixture.pool)
@@ -2703,15 +2703,11 @@ async fn a_compiler_only_rebuild_writes_nothing() {
         "a refresh with no advanced version",
     );
     assert!(empty.is_empty(), "a rebuild refreshes nothing");
-    let written: Vec<String> =
-        sqlx::query_scalar("SELECT table_name FROM derived_writes ORDER BY table_name")
-            .fetch_all(&fixture.pool)
-            .await
-            .expect("the write counter");
-    assert!(
-        written.is_empty(),
-        "a compiler-only rebuild wrote no derived row, but wrote: {written:?}"
-    );
+    let writes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM index_writes")
+        .fetch_one(&fixture.pool)
+        .await
+        .expect("the write counter");
+    assert_eq!(writes, 0, "a compiler-only rebuild ran no index pass");
     assert_eq!(
         expect_ok(
             read_inbound(&fixture.pool, COLLECTION, "spec.target").await,
@@ -2721,16 +2717,10 @@ async fn a_compiler_only_rebuild_writes_nothing() {
         "the target's inbound row still reads back"
     );
     assert_eq!(
-        key_rows(&fixture.pool, &document()).await,
-        evidence_before,
-        "the source's finding rows are untouched"
-    );
-    assert_eq!(
         fixture.store.blob_reads_for(&document()),
         0,
         "a rebuild that advances nothing compiles no source"
     );
-    let _ = target;
 }
 
 /// Two anchors citing **the same old version** both classify, from the rows that recorded it.
@@ -3094,5 +3084,282 @@ async fn the_successor_resolves_after_ref_removal_and_garbage_collection() {
     assert_eq!(
         refreshed[0].items[0].evidence.evidence["successors"][0]["entry_id"],
         json!("spec.target")
+    );
+}
+
+/// A version holding only **part** of the sections an anchor set needs: the anchor whose section is
+/// absent is reported, not silently findingless.
+///
+/// The stored rows for v1 are trimmed to `alpha`'s fingerprint only, so `beta`'s anchor has a
+/// version that exists and no shape for itself. `classify` would return nothing, dropping it from
+/// both `items` and `unclassifiable`; the per-anchor check is what puts it in the report.
+///
+/// Mutation: test only that the version exists and `beta`'s anchor vanishes from both lists.
+#[tokio::test]
+async fn an_anchor_whose_section_the_version_lacks_is_reported() {
+    let fixture = fixture().await;
+    publish(&fixture, &bytes("alpha body", "beta body")).await;
+    publish(
+        &fixture,
+        &bytes("alpha body, revised", "beta body, revised"),
+    )
+    .await;
+    for (entry, section) in [("ke_alpha", "alpha"), ("ke_beta", "beta")] {
+        insert_entry(
+            &fixture.pool,
+            entry,
+            &entry_payload(entry, &anchor(1, Some(section)), false),
+        )
+        .await;
+    }
+    let mut projection = Projection::default();
+    projection.record(&fixture, &document(), 2).await;
+    let records = expect_ok(retained(&fixture.store), "the retained records");
+    expect_ok(
+        rebuild(&fixture.pool, &fixture.store, &document(), &records).await,
+        "the source's projection",
+    );
+    // Drop v1's `beta` citation: the version still exists, its `beta` fingerprint does not.
+    sqlx::query("DELETE FROM finding_evidence WHERE section_id = 'beta'")
+        .execute(&fixture.pool)
+        .await
+        .expect("trim the cited version");
+
+    // The rebuild above compiled its own document, as the projection may; the tally starts here.
+    fixture.store.reset_blob_reads();
+    let read = expect_ok(
+        read_findings(
+            &fixture.pool,
+            &fixture.store,
+            &document(),
+            |_| async { SpokeResult::Ok(()) },
+            shape_of(&projection),
+        )
+        .await,
+        "the source read",
+    );
+    assert_eq!(
+        read.items.len(),
+        1,
+        "only alpha classifies: {:?}",
+        read.items
+    );
+    assert_eq!(read.items[0].evidence.key.section_id, "alpha");
+    assert_eq!(
+        read.unclassifiable.len(),
+        1,
+        "beta is reported: {:?}",
+        read.unclassifiable
+    );
+    assert_eq!(read.unclassifiable[0].section_id, "beta");
+    assert_eq!(read.unclassifiable[0].version, 1);
+    assert_eq!(fixture.store.blob_reads_for(&document()), 0);
+}
+
+/// A **whole-document** anchor citing a version whose rows stored only section fingerprints: the
+/// digest is absent, so the anchor is reported rather than compared against an empty string.
+///
+/// Mutation: treat the empty digest as the cited one and the head's digest differs, fabricating a
+/// `document_modified` for a document the owner never read.
+#[tokio::test]
+async fn a_whole_document_anchor_without_a_cited_digest_is_reported() {
+    let fixture = fixture().await;
+    publish(&fixture, &bytes("alpha body", "beta body")).await;
+    publish(&fixture, &bytes("alpha body, revised", "beta body")).await;
+    insert_entry(
+        &fixture.pool,
+        "ke_whole",
+        &entry_payload("ke_whole", &anchor(1, None), false),
+    )
+    .await;
+    let mut projection = Projection::default();
+    projection.record(&fixture, &document(), 2).await;
+    let records = expect_ok(retained(&fixture.store), "the retained records");
+    expect_ok(
+        rebuild(&fixture.pool, &fixture.store, &document(), &records).await,
+        "the source's projection",
+    );
+    // Rewrite the row as a section-level one: its digest goes, its fingerprint stays.
+    sqlx::query("UPDATE finding_evidence SET cited_digest = NULL, cited_fingerprint = ?")
+        .bind("0".repeat(32))
+        .execute(&fixture.pool)
+        .await
+        .expect("a section-level row for a whole-document anchor");
+
+    fixture.store.reset_blob_reads();
+    let read = expect_ok(
+        read_findings(
+            &fixture.pool,
+            &fixture.store,
+            &document(),
+            |_| async { SpokeResult::Ok(()) },
+            shape_of(&projection),
+        )
+        .await,
+        "the source read",
+    );
+    assert!(
+        read.items.is_empty(),
+        "no document_modified is fabricated: {:?}",
+        read.items
+    );
+    assert_eq!(read.unclassifiable.len(), 1, "{:?}", read.unclassifiable);
+    assert_eq!(read.unclassifiable[0].section_id, "");
+    assert_eq!(read.unclassifiable[0].version, 1);
+    assert_eq!(fixture.store.blob_reads_for(&document()), 0);
+}
+
+/// The reverse transition: a successor that **disappears** turns the published deletion back into an
+/// unpublished one, with the companion's exact field set and no `auto_repairable` left claiming a
+/// repair the row cannot justify.
+///
+/// Mutation: clone whichever companion row is present instead of constructing the new state, and the
+/// surviving row keeps `successors` while claiming to be unpublished.
+#[tokio::test]
+async fn a_disappearing_target_restores_the_unpublished_field_set() {
+    let fixture = fixture().await;
+    let target = moved_out(&fixture).await;
+    let mut projection = Projection::default();
+    projection.record(&fixture, &document(), 2).await;
+    publish_document(
+        &fixture,
+        &target,
+        b"---\ncanonical_path: docs/spec.target\nsummary: Target\n---\n\n\
+          # Target\n\n## Beta {#beta kind=note}\n\nshared body\n",
+    )
+    .await;
+    projection.record(&fixture, &target, 1).await;
+    expect_ok(
+        rebuild(
+            &fixture.pool,
+            &fixture.store,
+            &document(),
+            &expect_ok(retained(&fixture.store), "the retained records"),
+        )
+        .await,
+        "the source's projection",
+    );
+    assert_eq!(
+        details(&fixture.pool, &document()).await.len(),
+        1,
+        "the target is published, so one row"
+    );
+
+    // The target's new head no longer carries `beta`: the successor is unpublished again.
+    publish_document(
+        &fixture,
+        &target,
+        b"---\ncanonical_path: docs/spec.target\nsummary: Target\n---\n\n\
+          # Target\n\n## Other {#other kind=note}\n\nshared body\n",
+    )
+    .await;
+    projection.record(&fixture, &target, 2).await;
+    expect_ok(
+        refresh(
+            &fixture.pool,
+            &fixture.store,
+            &[(target, 2)],
+            shape_of(&projection),
+        )
+        .await,
+        "the refresh after the target dropped the section",
+    );
+
+    let rows = details(&fixture.pool, &document()).await;
+    assert_eq!(rows.len(), 2, "the deletion and its companion: {rows:?}");
+    let deletion = rows
+        .iter()
+        .find(|(kind, _)| kind == FindingKind::SectionDeleted.as_str())
+        .expect("the deletion row");
+    assert_eq!(
+        deletion.1,
+        json!({
+            "anchor_version": 1,
+            "successors": [],
+            "intentional": false,
+            "auto_repairable": false,
+        }),
+        "an unpublished deletion lists no successor and claims no repair"
+    );
+    let unpublished = rows
+        .iter()
+        .find(|(kind, _)| kind == FindingKind::LineageTargetUnpublished.as_str())
+        .expect("the unpublished row");
+    assert_eq!(
+        unpublished.1,
+        json!({
+            "anchor_version": 1,
+            "targets": [{"collection": COLLECTION, "entry_id": "spec.target", "section": "beta"}],
+        }),
+        "the companion carries exactly the missing target, and no successor member"
+    );
+}
+
+/// The evidence half's trigger **is** reachable, by the path that actually reaches a source: a
+/// target's advance names the source, and the recompute deletes and rewrites its rows.
+///
+/// This is the negative the compiler-only case cannot supply. The trigger fires here, so the claim
+/// "a refresh rewrites this source's evidence" is observed rather than inferred from row contents.
+#[tokio::test]
+async fn a_target_advance_deletes_and_rewrites_the_sources_evidence() {
+    let fixture = fixture().await;
+    let target = moved_out(&fixture).await;
+    let mut projection = Projection::default();
+    projection.record(&fixture, &document(), 2).await;
+    expect_ok(
+        rebuild(
+            &fixture.pool,
+            &fixture.store,
+            &document(),
+            &expect_ok(retained(&fixture.store), "the retained records"),
+        )
+        .await,
+        "the source's projection",
+    );
+
+    for statement in [
+        "CREATE TABLE evidence_writes (n INTEGER NOT NULL)",
+        "CREATE TRIGGER evidence_pass AFTER DELETE ON finding_evidence \
+         BEGIN INSERT INTO evidence_writes (n) VALUES (1); END",
+    ] {
+        sqlx::query(statement)
+            .execute(&fixture.pool)
+            .await
+            .expect("the write observation");
+    }
+
+    publish_document(
+        &fixture,
+        &target,
+        b"---\ncanonical_path: docs/spec.target\nsummary: Target\n---\n\n\
+          # Target\n\n## Beta {#beta kind=note}\n\nshared body\n",
+    )
+    .await;
+    projection.record(&fixture, &target, 1).await;
+    // The tally starts at the refresh: the rebuild above compiled its own document.
+    fixture.store.reset_blob_reads();
+    expect_ok(
+        refresh(
+            &fixture.pool,
+            &fixture.store,
+            &[(target, 1)],
+            shape_of(&projection),
+        )
+        .await,
+        "the refresh",
+    );
+
+    let writes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM evidence_writes")
+        .fetch_one(&fixture.pool)
+        .await
+        .expect("the write counter");
+    assert!(
+        writes > 0,
+        "the refresh rewrote the source's evidence, and the trigger saw the delete"
+    );
+    assert_eq!(
+        fixture.store.blob_reads_for(&document()),
+        0,
+        "the rewrite cost no source compile"
     );
 }

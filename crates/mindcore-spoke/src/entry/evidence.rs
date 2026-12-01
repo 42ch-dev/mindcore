@@ -468,17 +468,23 @@ where
     let mut anchors = Vec::with_capacity(all.len());
     let mut unclassifiable = Vec::new();
     for anchor in all {
-        match shapes.source_shape(anchor.version) {
-            Some(_) => anchors.push(anchor),
-            // A whole-document anchor needs the cited digest, which only a section-level stored row
-            // carries; a section anchor needs its fingerprint. Either way the shape is missing and
-            // the finding is not produced — never compiled.
-            None => unclassifiable.push(Unclassifiable {
+        // A version's existence is not the shape an anchor needs: a section anchor needs that
+        // section's fingerprint, and a whole-document anchor needs the version's digest. A version
+        // holding only some of the sections makes the anchor unclassifiable, not silently findingless
+        // (`None` from `classify` would drop it from both the rows and the report). Never compiled.
+        let classifiable = match anchor.section.as_deref() {
+            Some(section) => shapes.source_fingerprint(anchor.version, section).is_some(),
+            None => shapes.source_digest(anchor.version).is_some(),
+        };
+        if classifiable {
+            anchors.push(anchor);
+        } else {
+            unclassifiable.push(Unclassifiable {
                 owner_kind: anchor.owner().kind().to_string(),
                 owner_identity: anchor.owner().identity(),
                 section_id: anchor.section_id(),
                 version: anchor.version,
-            }),
+            });
         }
     }
     let at_head = shapes
@@ -504,21 +510,19 @@ fn findings_of(
 ) -> Vec<Evidence> {
     let mut rows = Vec::new();
     for anchor in anchors {
-        let Some(cited) = shapes.source_shape(anchor.version) else {
-            continue;
-        };
-        // The shape this row is classified against, stored with it so a later refresh recomputes the
-        // finding from the projection instead of compiling the source at either version (§5.2).
-        let stored_cited = match anchor.section.as_deref() {
+        // The very piece this anchor needs: its section's fingerprint, or the version's digest. The
+        // caller admitted the anchor on this value, so an absent one here is a contract break rather
+        // than a missing input.
+        let cited = match anchor.section.as_deref() {
             Some(section) => Cited {
                 version: Some(anchor.version),
-                fingerprint: cited.fingerprints.get(section).cloned(),
+                fingerprint: shapes.source_fingerprint(anchor.version, section),
                 digest: None,
             },
             None => Cited {
                 version: Some(anchor.version),
                 fingerprint: None,
-                digest: Some(cited.digest.clone()),
+                digest: shapes.source_digest(anchor.version),
             },
         };
         for finding in classify(anchor, at_head, &cited, declared.get(&anchor.section_id())) {
@@ -534,7 +538,7 @@ fn findings_of(
                 ),
                 evidence: finding.detail,
                 compiler_version: compiler::VERSION.to_string(),
-                cited: stored_cited.clone(),
+                cited: cited.clone(),
             });
         }
     }
@@ -734,6 +738,23 @@ impl<'a> Shapes<'a> {
                 version,
             ))
             .cloned()
+    }
+
+    /// One cited section's fingerprint at `version`, or `None` when nothing recorded it.
+    fn source_fingerprint(&self, version: u64, section: &str) -> Option<String> {
+        self.source_shape(version)
+            .and_then(|shape| shape.fingerprints.get(section).cloned())
+    }
+
+    /// One cited version's whole-document digest, or `None` when nothing recorded it.
+    ///
+    /// A version whose stored rows are all section-level carries fingerprints and no digest, so a
+    /// whole-document anchor citing it is unclassifiable rather than compared against an empty
+    /// string — which would fabricate a `document_modified`.
+    fn source_digest(&self, version: u64) -> Option<String> {
+        self.source_shape(version)
+            .map(|shape| shape.digest)
+            .filter(|digest| !digest.is_empty())
     }
 
     /// A document's head shape, or `None` when it has no live head.
@@ -1061,11 +1082,14 @@ async fn declarations(
 fn classify(
     anchor: &Anchor,
     at_head: &Compiled,
-    cited: &Compiled,
+    cited: &Cited,
     declared: Option<&Declaration>,
 ) -> Vec<Finding> {
     let Some(section) = anchor.section.as_deref() else {
-        return if at_head.digest == cited.digest {
+        let Some(seen) = cited.digest.as_deref() else {
+            return Vec::new();
+        };
+        return if at_head.digest == seen {
             Vec::new()
         } else {
             vec![Finding::new(
@@ -1075,9 +1099,9 @@ fn classify(
             )]
         };
     };
-    // Only the version the owner actually read can show drift; a version that never carried the
-    // section is a fault the compile step already refused.
-    let Some(seen) = cited.fingerprints.get(section) else {
+    // Only the version the owner actually read can show drift, and that version's fingerprint is
+    // what admitted the anchor.
+    let Some(seen) = cited.fingerprint.as_deref() else {
         return Vec::new();
     };
     match at_head.fingerprints.get(section) {
