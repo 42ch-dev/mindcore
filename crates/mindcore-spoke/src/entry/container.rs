@@ -423,7 +423,8 @@ mod tests {
         assert_ne!(
             Derivation::of("spec", &[first, moved]),
             derived,
-            "a changed child version changes the derivation and its summary"
+            "a changed child version changes the derivation (its summary line is asserted directly \
+             by `a_child_version_change_changes_the_derived_summary`)"
         );
     }
 }

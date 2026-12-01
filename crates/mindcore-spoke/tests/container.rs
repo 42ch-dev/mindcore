@@ -59,8 +59,11 @@ fn bytes(path: &str, kind: &str, body: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-/// Publishes the next version of `entry_id` at `path`, so a case controls each version's bytes.
-async fn publish(fixture: &Fixture, entry_id: &str, path: &str, bytes: &[u8]) -> u64 {
+/// Publishes the next version of `entry_id`, staged at the storage tree path `storage_path` and
+/// carrying `bytes`, which declare the document's canonical path. The two spellings need not agree:
+/// the store does not compile, so a case can stage a version whose declared path differs from its
+/// tree path and prove which one the derivation reads.
+async fn publish(fixture: &Fixture, entry_id: &str, storage_path: &str, bytes: &[u8]) -> u64 {
     let attempt = fixture.store.begin_attempt().await.expect("a live attempt");
     let expected_base = fixture
         .store
@@ -72,7 +75,7 @@ async fn publish(fixture: &Fixture, entry_id: &str, path: &str, bytes: &[u8]) ->
         .store
         .stage(StageRequest {
             document: &document(entry_id),
-            path,
+            path: storage_path,
             bytes,
             expected_base,
             attempt: &attempt,
@@ -188,11 +191,128 @@ async fn a_child_that_moves_out_of_the_path_leaves_the_set() {
     )
     .await;
     let after = derive_over(&fixture, &[(document("spec.alpha"), v2)]).await;
-    // Mutation: deriving from the entry id instead of the declared path would still find the child.
+    // Mutation: selecting by entry id — which still reads spec.alpha — would keep the child in
+    // spec's set and fail the emptiness assertion here. The storage tree path is exercised by
+    // `a_moved_child_rebuilds_its_new_container_from_the_heads`, which stages one that differs.
     assert!(
         after.children.is_empty(),
         "the moved version declares another container's child: {}",
         after.summary
+    );
+}
+
+/// The gate's scenario, end to end: two children declare one kind, one child moves, the heads are
+/// re-read fresh from the store, and the derivation answers again — the moved child gone from its
+/// old container and present under its new one with the same declaration, with nothing stored to
+/// recreate.
+///
+/// The move stages a storage tree path that differs from the declared canonical path, so a
+/// derivation that reads either spelling instead of the version's declared metadata fails here.
+#[tokio::test]
+async fn a_moved_child_rebuilds_its_new_container_from_the_heads() {
+    let fixture = fixture().await;
+    let alpha = publish(
+        &fixture,
+        "spec.alpha",
+        "spec/spec.alpha",
+        &bytes("spec/spec.alpha", "policy", "alpha"),
+    )
+    .await;
+    let beta = publish(
+        &fixture,
+        "spec.beta",
+        "spec/spec.beta",
+        &bytes("spec/spec.beta", "policy", "beta"),
+    )
+    .await;
+    let before = derive_over(
+        &fixture,
+        &[
+            (document("spec.alpha"), alpha),
+            (document("spec.beta"), beta),
+        ],
+    )
+    .await;
+    assert_eq!(
+        before.constraints,
+        vec![Constraint::Agreed {
+            key: "kind".to_string(),
+            value: "policy".to_string(),
+            documents: vec![document("spec.alpha"), document("spec.beta")],
+        }],
+        "both children declare one constraint"
+    );
+
+    // The move: version 2 is staged at a tree path outside `spec` while its bytes declare
+    // `other/spec.alpha` — a folder move with no folder descriptor anywhere.
+    let moved = publish(
+        &fixture,
+        "spec.alpha",
+        "moved-tree/spec.alpha",
+        &bytes("other/spec.alpha", "policy", "alpha"),
+    )
+    .await;
+
+    // Rebuild from the heads: the head inventory is read fresh and no version handle from the
+    // derivation above survives into this call.
+    let heads: Vec<DocumentVersion> = fixture
+        .store
+        .heads(COLLECTION)
+        .expect("the head inventory")
+        .into_iter()
+        .filter(|head| !head.deleted)
+        .map(|head| DocumentVersion {
+            document: head.document,
+            version: head.version,
+        })
+        .collect();
+
+    let spec_after = expect_ok(
+        derive(&fixture.store, "spec", &heads).await,
+        "the rebuilt spec container",
+    );
+    assert_eq!(spec_after.metadata.path, "spec");
+    assert_eq!(
+        spec_after
+            .children
+            .iter()
+            .map(|child| (child.document.entry_id.as_str(), child.version))
+            .collect::<Vec<_>>(),
+        [("spec.beta", beta)],
+        "the moved child left spec and the child that stayed is still there"
+    );
+    assert_eq!(
+        spec_after.constraints,
+        vec![Constraint::Agreed {
+            key: "kind".to_string(),
+            value: "policy".to_string(),
+            documents: vec![document("spec.beta")],
+        }],
+        "spec's constraint is rebuilt from the staying child's declaration alone"
+    );
+
+    let other_after = expect_ok(
+        derive(&fixture.store, "other", &heads).await,
+        "the rebuilt other container",
+    );
+    assert_eq!(other_after.metadata.path, "other");
+    assert_eq!(
+        other_after
+            .children
+            .iter()
+            .map(|child| (child.document.entry_id.as_str(), child.version))
+            .collect::<Vec<_>>(),
+        [("spec.alpha", moved)],
+        "the moved child is rebuilt under its new container at its new declared path"
+    );
+    assert_eq!(
+        other_after.constraints,
+        vec![Constraint::Agreed {
+            key: "kind".to_string(),
+            value: "policy".to_string(),
+            documents: vec![document("spec.alpha")],
+        }],
+        "the moved child carries its declaration into its new container"
     );
 }
 
@@ -314,4 +434,80 @@ async fn deriving_twice_over_the_same_heads_answers_the_same() {
     let second = derive_over(&fixture, &named).await;
     assert_eq!(first, second);
     assert_eq!(first.constraints, second.constraints);
+}
+
+/// A version the store does not hold refuses the derivation instead of answering a quietly smaller
+/// set.
+#[tokio::test]
+async fn an_unknown_version_refuses_rather_than_narrowing_the_set() {
+    let fixture = fixture().await;
+    let alpha = publish(
+        &fixture,
+        "spec.alpha",
+        "spec/spec.alpha",
+        &bytes("spec/spec.alpha", "policy", "alpha"),
+    )
+    .await;
+    let named = vec![
+        DocumentVersion {
+            document: document("spec.alpha"),
+            version: alpha,
+        },
+        // A version that was never published: a silent skip would derive a set the caller did not
+        // name and present it as the container.
+        DocumentVersion {
+            document: document("spec.beta"),
+            version: alpha + 99,
+        },
+    ];
+    let derived = derive(&fixture.store, CONTAINER, &named).await;
+    assert!(
+        matches!(derived, SpokeResult::Reject(_)),
+        "a missing version is a refusal, not a one-child answer: {derived:?}"
+    );
+}
+
+/// A document whose bytes declare no path belongs to no container.
+#[tokio::test]
+async fn a_child_with_no_declared_path_belongs_to_no_container() {
+    let fixture = fixture().await;
+    let alpha = publish(
+        &fixture,
+        "spec.alpha",
+        "spec/spec.alpha",
+        &bytes("spec/spec.alpha", "policy", "alpha"),
+    )
+    .await;
+    // The store does not compile, so a head without a metadata block can exist here; the derivation
+    // reads no path from it and places it nowhere.
+    let loose = publish(
+        &fixture,
+        "loose.leaf",
+        "loose/loose.leaf",
+        b"# No card\n\nBody.\n",
+    )
+    .await;
+    let derived = derive_over(
+        &fixture,
+        &[
+            (document("spec.alpha"), alpha),
+            (document("loose.leaf"), loose),
+        ],
+    )
+    .await;
+    assert_eq!(
+        derived
+            .children
+            .iter()
+            .map(|child| child.document.entry_id.as_str())
+            .collect::<Vec<_>>(),
+        ["spec.alpha"],
+        "the pathless document is under no container, not silently under this one"
+    );
+    assert_eq!(
+        derived.summary,
+        format!(
+            "spec: 1 document(s); versions spec.alpha@{alpha}; kinds policy=1; tags audit retention"
+        )
+    );
 }
