@@ -55,6 +55,7 @@ const SECOND_BYTES: &str =
 
 struct Harness {
     dir: TempDir,
+    authorities: Arc<TenantAuthorities>,
     repos: Arc<TenantRepos>,
     pool: SqlitePool,
     port: MindKnowledgePort,
@@ -108,6 +109,7 @@ impl Harness {
         let port = MindKnowledgePort::new(Arc::clone(&authorities), Arc::clone(&repos), routed);
         Self {
             dir,
+            authorities,
             repos,
             pool: mind_store.pool().clone(),
             port,
@@ -1277,6 +1279,16 @@ async fn a_served_document_is_filtered_by_the_effective_scope_before_it_is_retur
         Some(ClaimState::Reserved),
         "the refused read repaired nothing: a filtering read is not a publication witness"
     );
+    // The projection is the read discipline's mutation, so it is the other half of "mutated
+    // nothing": a refused read must not have projected the document it declined to serve.
+    let after_refusal = expect_ok(
+        mindcore_sqlite::projection::read_cursor(&harness.pool, &harness.collection(), ENTRY).await,
+        "the cursor after the refused read",
+    );
+    assert!(
+        after_refusal.is_none(),
+        "a read that refused to serve left no projection behind"
+    );
 
     // The same document under a scope that names its type is served, and repairs the claim.
     let admitting = scope_with_entry_types(&["spec"]);
@@ -1289,6 +1301,14 @@ async fn a_served_document_is_filtered_by_the_effective_scope_before_it_is_retur
         harness.claim().await.map(|claim| claim.state),
         Some(ClaimState::Published),
         "the served read repaired the claim"
+    );
+    let after_serving = expect_ok(
+        mindcore_sqlite::projection::read_cursor(&harness.pool, &harness.collection(), ENTRY).await,
+        "the cursor after the served read",
+    );
+    assert!(
+        after_serving.is_some(),
+        "the served read projected the document"
     );
 }
 
@@ -1538,5 +1558,166 @@ async fn a_published_claim_with_no_head_answers_absent_without_initialising_a_re
     assert!(
         !harness.repository().exists(),
         "a `published` claim with no head never initialises a repository"
+    );
+}
+
+/// §2.2 through the served face: a cursor naming work the head's chain does not contain refuses the
+/// by-id read, and the refusal names the document and both commits.
+///
+/// The by-id read's bytes are authoritative for the body, not for the projection: a desync does not
+/// heal on retry, so answering the body would serve a document the projection disagrees with
+/// forever. The mutation this catches is the read that discards the seam's `Desync`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_desynced_document_refuses_the_by_id_read() {
+    let harness = Harness::open().await;
+    harness.reserve(WRITER, REQUEST).await;
+    harness.publish_head().await;
+    expect_ok(harness.read().await, "project v1");
+    let collection = harness.collection();
+    let head = projected_rows(&harness.pool, &collection)
+        .await
+        .document
+        .commit;
+    let foreign = "f".repeat(40);
+    sqlx::query(
+        "UPDATE projection_cursors SET projected_commit = ? \
+         WHERE collection = ? AND entry_id = ?",
+    )
+    .bind(&foreign)
+    .bind(&collection)
+    .bind(ENTRY)
+    .execute(&harness.pool)
+    .await
+    .expect("the cursor surgery §2.2 refuses");
+
+    let refused = expect_refused(harness.read().await, "the desynced by-id read");
+    assert_eq!(
+        refused.code,
+        SpokeRejectCode::InternalError,
+        "a desynced projection is a refusal, not a body served beside it"
+    );
+    assert!(
+        refused.message.contains(&foreign) && refused.message.contains(&head),
+        "the refusal names both commits: {}",
+        refused.message
+    );
+    assert_eq!(
+        reason(&refused),
+        Some("projection_desync"),
+        "the marker distinguishes corruption from a torn page"
+    );
+    assert_eq!(
+        expected_commit(&harness.pool, &collection).await,
+        foreign,
+        "a refusal rewrites nothing: the explicit rebuild in §5.3 is the repair"
+    );
+}
+
+/// §5.2's other half: `catch_up_collection` carries a `Desync` inside its successful answer, so the
+/// collection read has to read it — a document off its head chain must not leave the read
+/// succeeding with its stale rows rankable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_desynced_document_refuses_the_collection_read() {
+    let harness = Harness::open().await;
+    harness.reserve(WRITER, REQUEST).await;
+    harness.publish_head().await;
+    expect_ok(harness.read().await, "project v1");
+    let collection = harness.collection();
+    let foreign = "f".repeat(40);
+    sqlx::query(
+        "UPDATE projection_cursors SET projected_commit = ? \
+         WHERE collection = ? AND entry_id = ?",
+    )
+    .bind(&foreign)
+    .bind(&collection)
+    .bind(ENTRY)
+    .execute(&harness.pool)
+    .await
+    .expect("the cursor surgery §2.2 refuses");
+
+    let refused = expect_refused(
+        harness
+            .port
+            .list_scoped_knowledge_entries(&bound_scope(WRITER))
+            .await,
+        "the desynced collection read",
+    );
+    assert_eq!(
+        refused.code,
+        SpokeRejectCode::InternalError,
+        "a desync inside the collection outcome is not a vacuous success"
+    );
+    assert_eq!(reason(&refused), Some("projection_desync"));
+}
+
+/// The cursor's commit as the projection holds it, for the "nothing was rewritten" assertion.
+async fn expected_commit(pool: &SqlitePool, collection: &str) -> String {
+    expect_ok(
+        mindcore_sqlite::projection::read_cursor(pool, collection, ENTRY).await,
+        "the cursor",
+    )
+    .expect("the cursor the refusal left in place")
+    .commit
+}
+
+/// QC1-R2-01 on this end: a port built over one authority root and another root's document-store
+/// cache refuses rather than projecting one tenant's chain into the other's database.
+///
+/// The sibling `SplitKnowledgePort` proof does not cover this wiring: the port owns the pair here,
+/// and both read paths must refuse — the by-id read before it answers, the collection read before
+/// it ranks — with no row written into either authority.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_repository_cache_over_another_root_refuses_both_read_paths() {
+    let harness = Harness::open().await;
+    harness.reserve(WRITER, REQUEST).await;
+    harness.publish_head().await;
+
+    let foreign_dir = TempDir::new().expect("the other root's parent");
+    let foreign = Arc::new(
+        match TenantAuthorities::open(foreign_dir.path().join("authority")).await {
+            SpokeResult::Ok(authorities) => authorities,
+            SpokeResult::Reject(reject) => panic!("the other root: {reject:?}"),
+        },
+    );
+    let routed = Arc::new(RoutedKnowledgeStore::new(Arc::clone(&harness.authorities)));
+    let mismatched = MindKnowledgePort::new(
+        Arc::clone(&harness.authorities),
+        Arc::new(TenantRepos::new(foreign)),
+        routed,
+    );
+
+    let collection = harness.collection();
+    let by_id = expect_refused(
+        mismatched
+            .get_scoped_knowledge_entry(&bound_scope(WRITER), ENTRY)
+            .await,
+        "the mismatched by-id read",
+    );
+    assert_eq!(by_id.code, SpokeRejectCode::InternalError);
+    assert!(
+        by_id.message.contains("another authority root"),
+        "the refusal names the composition fault: {}",
+        by_id.message
+    );
+    let listed = expect_refused(
+        mismatched
+            .list_scoped_knowledge_entries(&bound_scope(WRITER))
+            .await,
+        "the mismatched collection read",
+    );
+    assert_eq!(listed.code, SpokeRejectCode::InternalError);
+    assert!(
+        listed.message.contains("another authority root"),
+        "the collection read refuses the same composition: {}",
+        listed.message
+    );
+
+    let cursor = expect_ok(
+        mindcore_sqlite::projection::read_cursor(&harness.pool, &collection, ENTRY).await,
+        "the cursor",
+    );
+    assert!(
+        cursor.is_none(),
+        "neither read path projected into the selected tenant"
     );
 }

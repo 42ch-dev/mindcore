@@ -37,7 +37,7 @@ use spoke_schemas::knowledge_entry::{KnowledgeEntryBody, KnowledgeEntryCanonical
 use spoke_schemas::{KnowledgeEntry, Scope};
 
 use crate::admission;
-use crate::entry::catchup;
+use crate::entry::catchup::{self, CatchUpOutcome};
 use crate::entry::routing::{self, Reading};
 use crate::entry::TenantRepos;
 use crate::{KNOWLEDGE_READ, KNOWLEDGE_WRITE};
@@ -263,8 +263,14 @@ impl MindKnowledgePort {
                 }
                 // The read discipline (§5.1): the document this read names is projected to the head
                 // it just served, through the tenant's warmed store (compass D11). It runs past the
-                // scope filter, so a read that refuses to serve leaves no projection behind.
-                self.projected(&admitted, &collection, entry_id).await;
+                // scope filter, so a read that refuses to serve leaves no projection behind, and a
+                // projection that cannot be ensured refuses the read (§2.2) instead of answering a
+                // body the projection disagrees with.
+                if let SpokeResult::Reject(reject) =
+                    self.projected(&admitted, &collection, entry_id).await
+                {
+                    return SpokeResult::Reject(reject);
+                }
                 // Routing is not ownership: only a head this reservation's own request published
                 // is evidence for repairing the claim, so an external head is served and left
                 // alone — the sweeper still owes that reservation its `NeedsDecision`.
@@ -344,35 +350,70 @@ impl MindKnowledgePort {
     /// served, through the tenant's warmed store (compass D11).
     ///
     /// The head is already known here, so this is the one place a repository may be named for a
-    /// read: an id no head names never reaches it, and an absent leaf is never opened. The answer
-    /// itself came from the store's bytes, so nothing here fails the read: the projection is
-    /// disposable and the next access retries it.
-    async fn projected(&self, admitted: &Admitted, collection: &str, entry_id: &str) {
+    /// read: an id no head names never reaches it, and an absent leaf is never opened. Nothing is
+    /// swallowed: the served bytes are authoritative for the body, not for the projection, and a
+    /// persistent refusal, a lost fence or a `desync` does not heal on retry. Lag alone is not a
+    /// failure — the walk applies it here — so only what could not be ensured surfaces.
+    async fn projected(
+        &self,
+        admitted: &Admitted,
+        collection: &str,
+        entry_id: &str,
+    ) -> SpokeResult<()> {
         let store = match self.tenant_store(admitted).await {
             SpokeResult::Ok(store) => store,
-            SpokeResult::Reject(_) => return,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         let document = document(collection, entry_id);
-        let _ = catchup::catch_up(&admitted.authority.pool, store.as_ref(), &document).await;
+        match catchup::catch_up(&admitted.authority.pool, store.as_ref(), &document).await {
+            SpokeResult::Ok(CatchUpOutcome::Desync {
+                cursor_commit,
+                head_commit,
+            }) => desync(collection, entry_id, &cursor_commit, head_commit.as_deref()),
+            SpokeResult::Ok(_) => SpokeResult::Ok(()),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
     }
 
     /// The search discipline of §5.2: refresh the collection's head inventory, adopt every head
     /// with no cursor and ensure every lagging or unready document before anything ranks it.
     ///
-    /// Unlike the by-id read this one **propagates** a refusal: ranking reads the projection, so a
-    /// document this call could not bring to its head must not be ranked as current. A collection
-    /// with no head is an empty inventory, not a failure.
+    /// A `Desync` is carried inside the seam's successful answer, one document at a time (§2.2), so
+    /// the caller has to read it: a document whose projection is off its head chain must not leave
+    /// the read succeeding, or its stale rows rank under the current identity. Refusing the read is
+    /// the whole answer here — this face has no ranking surface yet to exclude one document from —
+    /// and it names the document and both commits. A collection with no head is an empty
+    /// inventory, not a failure.
     async fn ensured(&self, admitted: &Admitted, collection: &str) -> SpokeResult<()> {
         let store = match self.tenant_store(admitted).await {
             SpokeResult::Ok(store) => store,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        match catchup::catch_up_collection(&admitted.authority.pool, store.as_ref(), collection)
-            .await
+        let outcome = match catchup::catch_up_collection(
+            &admitted.authority.pool,
+            store.as_ref(),
+            collection,
+        )
+        .await
         {
-            SpokeResult::Ok(_) => SpokeResult::Ok(()),
-            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+            SpokeResult::Ok(outcome) => outcome,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        for (document, answer) in &outcome.documents {
+            if let CatchUpOutcome::Desync {
+                cursor_commit,
+                head_commit,
+            } = answer
+            {
+                return desync(
+                    &document.collection,
+                    &document.entry_id,
+                    cursor_commit,
+                    head_commit.as_deref(),
+                );
+            }
         }
+        SpokeResult::Ok(())
     }
 
     /// The I2 repair that follows a served head: `reserved → published`, in its own transaction.
@@ -542,6 +583,33 @@ async fn served_document(head: &ServedHead, entry_id: &str) -> SpokeResult<Knowl
 /// The wire label of a document (`tenant-authority.md` §3.2), and the compiler this face reads
 /// bytes with — the same version the write gate pinned into the commit's attribution.
 const DOCUMENT_TYPE: &str = "spec";
+
+/// The §2.2 refusal: the cursor names work the head's chain does not contain.
+///
+/// It names the document and both commits, and carries a marker so a caller can tell this
+/// corruption from a torn page without parsing the message. Repair is the explicit rebuild in
+/// §5.3; a refusal never rewrites the cursor and never resets a head.
+fn desync<T>(
+    collection: &str,
+    entry_id: &str,
+    cursor_commit: &str,
+    head_commit: Option<&str>,
+) -> SpokeResult<T> {
+    let mut details = serde_json::Map::new();
+    details.insert(
+        "reason".to_owned(),
+        serde_json::Value::String("projection_desync".to_owned()),
+    );
+    spoke_reject(
+        SpokeRejectCode::InternalError,
+        format!(
+            "the projection of {collection}/{entry_id} is desynced: its cursor names {cursor_commit} \
+             and its head names {}",
+            head_commit.unwrap_or("no commit")
+        ),
+        Some(details),
+    )
+}
 
 /// One absent document: the answer a missing row gives on this face, so a read cannot tell a
 /// reservation apart from an id that never existed.
