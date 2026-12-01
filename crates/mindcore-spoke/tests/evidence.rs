@@ -12,10 +12,7 @@ use mindcore_spi::knowledge::{
     AttemptCredential, DocumentRef, DocumentStore, LineageBinding, LineageKind, LineageRecord,
     StageRequest,
 };
-use mindcore_spoke::entry::evidence::{
-    evidence_for, Retained, DOCUMENT_MODIFIED, LINEAGE_TARGET_UNPUBLISHED, SECTION_DELETED,
-    SECTION_MODIFIED, SECTION_SPLIT,
-};
+use mindcore_spoke::entry::evidence::{evidence_for, FindingKind, Retained};
 use mindcore_spoke::entry::TenantRepos;
 use mindcore_sqlite::derived_views::{read_review_items, replace_evidence, Evidence};
 use mindcore_sqlite::TenantAuthorities;
@@ -244,13 +241,13 @@ fn expected(
     kind: &str,
     entry: &str,
     section: &str,
-    finding: &str,
+    finding: FindingKind,
 ) -> (String, String, String, String) {
     (
         kind.to_string(),
         entry.to_string(),
         section.to_string(),
-        finding.to_string(),
+        finding.as_str().to_string(),
     )
 }
 
@@ -280,7 +277,12 @@ async fn an_added_anchor_yields_one_new_row_and_leaves_the_other_keys_unchanged(
     let before = evidence(&fixture).await;
     assert_eq!(
         shape(&before),
-        vec![expected("fact", "ke_first", "alpha", SECTION_MODIFIED)],
+        vec![expected(
+            "fact",
+            "ke_first",
+            "alpha",
+            FindingKind::SectionModified
+        )],
         "the edited section drifts for its one anchored owner"
     );
     assert_eq!(
@@ -299,8 +301,8 @@ async fn an_added_anchor_yields_one_new_row_and_leaves_the_other_keys_unchanged(
     assert_eq!(
         shape(&after),
         vec![
-            expected("fact", "ke_first", "alpha", SECTION_MODIFIED),
-            expected("fact", "ke_second", "alpha", SECTION_MODIFIED),
+            expected("fact", "ke_first", "alpha", FindingKind::SectionModified),
+            expected("fact", "ke_second", "alpha", FindingKind::SectionModified),
         ],
         "the added anchor is the only difference in the finding set"
     );
@@ -360,8 +362,8 @@ async fn removing_the_anchor_removes_exactly_that_row() {
     assert_eq!(
         shape(&evidence(&fixture).await),
         vec![
-            expected("fact", "ke_kept", "alpha", SECTION_MODIFIED),
-            expected("fact", "ke_removed", "beta", SECTION_MODIFIED),
+            expected("fact", "ke_kept", "alpha", FindingKind::SectionModified),
+            expected("fact", "ke_removed", "beta", FindingKind::SectionModified),
         ],
         "the row moved with its anchor to its current target"
     );
@@ -375,7 +377,12 @@ async fn removing_the_anchor_removes_exactly_that_row() {
     .await;
     assert_eq!(
         shape(&evidence(&fixture).await),
-        vec![expected("fact", "ke_kept", "alpha", SECTION_MODIFIED)],
+        vec![expected(
+            "fact",
+            "ke_kept",
+            "alpha",
+            FindingKind::SectionModified
+        )],
         "the removed anchor leaves no row behind"
     );
 }
@@ -398,7 +405,12 @@ async fn re_anchoring_names_the_new_target_and_never_the_old() {
     .await;
     assert_eq!(
         shape(&evidence(&fixture).await),
-        vec![expected("fact", "ke_moving", "alpha", SECTION_MODIFIED)]
+        vec![expected(
+            "fact",
+            "ke_moving",
+            "alpha",
+            FindingKind::SectionModified
+        )]
     );
 
     write_anchor(
@@ -410,7 +422,12 @@ async fn re_anchoring_names_the_new_target_and_never_the_old() {
     let after = evidence(&fixture).await;
     assert_eq!(
         shape(&after),
-        vec![expected("fact", "ke_moving", "beta", SECTION_MODIFIED)],
+        vec![expected(
+            "fact",
+            "ke_moving",
+            "beta",
+            FindingKind::SectionModified
+        )],
         "the row follows the anchor to its current target"
     );
     assert!(
@@ -451,8 +468,13 @@ async fn a_tombstoned_record_produces_no_evidence() {
     assert_eq!(
         shape(&evidence(&fixture).await),
         vec![
-            expected("cognition_record", "ke_carrier", "alpha", SECTION_MODIFIED),
-            expected("fact", "ke_kept", "alpha", SECTION_MODIFIED),
+            expected(
+                "cognition_record",
+                "ke_carrier",
+                "alpha",
+                FindingKind::SectionModified
+            ),
+            expected("fact", "ke_kept", "alpha", FindingKind::SectionModified),
         ],
         "a live carrier's record drifts like any other owner"
     );
@@ -487,7 +509,12 @@ async fn a_tombstoned_record_produces_no_evidence() {
 
     assert_eq!(
         shape(&evidence(&fixture).await),
-        vec![expected("fact", "ke_kept", "alpha", SECTION_MODIFIED)],
+        vec![expected(
+            "fact",
+            "ke_kept",
+            "alpha",
+            FindingKind::SectionModified
+        )],
         "neither the tombstoned carrier's record nor the retired fact yields evidence, \
          and their own rows are untouched"
     );
@@ -511,7 +538,12 @@ async fn mutating_the_anchor_row_changes_the_evidence_set_with_the_history_uncha
     let cites_v1 = evidence(&fixture).await;
     assert_eq!(
         shape(&cites_v1),
-        vec![expected("fact", "ke_reader", "alpha", SECTION_MODIFIED)],
+        vec![expected(
+            "fact",
+            "ke_reader",
+            "alpha",
+            FindingKind::SectionModified
+        )],
         "the owner read v1's body, and the head's differs"
     );
     assert_eq!(cites_v1[0].evidence["anchor_version"], json!(1));
@@ -712,7 +744,12 @@ async fn a_rename_is_a_deletion_with_its_successor() {
     let rows = rows_with(&fixture, &[declared]).await;
     assert_eq!(
         shape(&rows),
-        vec![expected("fact", "ke_renamed", "alpha", SECTION_DELETED)]
+        vec![expected(
+            "fact",
+            "ke_renamed",
+            "alpha",
+            FindingKind::SectionDeleted
+        )]
     );
     assert_eq!(successors(&rows[0]), vec!["spec.source/gamma"]);
     assert_eq!(
@@ -749,7 +786,12 @@ async fn a_rename_with_a_changed_body_is_not_auto_repairable() {
     let rows = rows_with(&fixture, &[declared]).await;
     assert_eq!(
         shape(&rows),
-        vec![expected("fact", "ke_edited", "alpha", SECTION_DELETED)]
+        vec![expected(
+            "fact",
+            "ke_edited",
+            "alpha",
+            FindingKind::SectionDeleted
+        )]
     );
     assert_eq!(
         successors(&rows[0]),
@@ -788,7 +830,12 @@ async fn a_declared_delete_is_intentional_and_an_undeclared_removal_is_not() {
     let undeclared = rows_with(&fixture, &[]).await;
     assert_eq!(
         shape(&undeclared),
-        vec![expected("fact", "ke_deleted", "alpha", SECTION_DELETED)]
+        vec![expected(
+            "fact",
+            "ke_deleted",
+            "alpha",
+            FindingKind::SectionDeleted
+        )]
     );
     assert_eq!(undeclared[0].evidence["intentional"], json!(false));
     assert_eq!(successors(&undeclared[0]), Vec::<String>::new());
@@ -797,7 +844,12 @@ async fn a_declared_delete_is_intentional_and_an_undeclared_removal_is_not() {
     let declared = rows_with(&fixture, &[declared]).await;
     assert_eq!(
         shape(&declared),
-        vec![expected("fact", "ke_deleted", "alpha", SECTION_DELETED)],
+        vec![expected(
+            "fact",
+            "ke_deleted",
+            "alpha",
+            FindingKind::SectionDeleted
+        )],
         "a declared delete is a deletion, never a split"
     );
     assert_eq!(
@@ -843,7 +895,12 @@ async fn a_split_is_one_section_split_row_with_every_successor() {
     let rows = rows_with(&fixture, &[declared]).await;
     assert_eq!(
         shape(&rows),
-        vec![expected("fact", "ke_split", "alpha", SECTION_SPLIT)],
+        vec![expected(
+            "fact",
+            "ke_split",
+            "alpha",
+            FindingKind::SectionSplit
+        )],
         "one row for the whole declaration"
     );
     assert_eq!(
@@ -895,13 +952,18 @@ async fn a_move_resolves_against_its_target_document() {
     assert_eq!(
         shape(&late),
         vec![
-            expected("fact", "ke_moved", "alpha", LINEAGE_TARGET_UNPUBLISHED),
-            expected("fact", "ke_moved", "alpha", SECTION_DELETED),
+            expected(
+                "fact",
+                "ke_moved",
+                "alpha",
+                FindingKind::LineageTargetUnpublished
+            ),
+            expected("fact", "ke_moved", "alpha", FindingKind::SectionDeleted),
         ]
     );
     let deletion = late
         .iter()
-        .find(|row| row.key.finding_kind == SECTION_DELETED)
+        .find(|row| row.key.finding_kind == FindingKind::SectionDeleted.as_str())
         .expect("the deletion");
     assert_eq!(
         successors(deletion),
@@ -910,7 +972,7 @@ async fn a_move_resolves_against_its_target_document() {
     );
     let unpublished = late
         .iter()
-        .find(|row| row.key.finding_kind == LINEAGE_TARGET_UNPUBLISHED)
+        .find(|row| row.key.finding_kind == FindingKind::LineageTargetUnpublished.as_str())
         .expect("the unpublished row");
     assert_eq!(
         unpublished.evidence["targets"][0]["entry_id"],
@@ -928,7 +990,12 @@ async fn a_move_resolves_against_its_target_document() {
     let published = rows_with(&fixture, &[moved]).await;
     assert_eq!(
         shape(&published),
-        vec![expected("fact", "ke_moved", "alpha", SECTION_DELETED)]
+        vec![expected(
+            "fact",
+            "ke_moved",
+            "alpha",
+            FindingKind::SectionDeleted
+        )]
     );
     assert_eq!(
         successors(&published[0]),
@@ -980,14 +1047,19 @@ async fn two_unpublished_targets_are_one_row_and_replace_cleanly() {
     assert_eq!(
         shape(&rows),
         vec![
-            expected("fact", "ke_split", "alpha", LINEAGE_TARGET_UNPUBLISHED),
-            expected("fact", "ke_split", "alpha", SECTION_SPLIT),
+            expected(
+                "fact",
+                "ke_split",
+                "alpha",
+                FindingKind::LineageTargetUnpublished
+            ),
+            expected("fact", "ke_split", "alpha", FindingKind::SectionSplit),
         ],
         "one row for the split and one for both missing targets"
     );
     let unpublished = rows
         .iter()
-        .find(|row| row.key.finding_kind == LINEAGE_TARGET_UNPUBLISHED)
+        .find(|row| row.key.finding_kind == FindingKind::LineageTargetUnpublished.as_str())
         .expect("the unpublished row");
     assert_eq!(
         unpublished.evidence["targets"].as_array().map(Vec::len),
@@ -1125,7 +1197,12 @@ async fn an_unsettled_records_declaration_counts_for_nothing() {
     let undeclared = rows_with(&fixture, std::slice::from_ref(&intention)).await;
     assert_eq!(
         shape(&undeclared),
-        vec![expected("fact", "ke_owner", "alpha", SECTION_DELETED)],
+        vec![expected(
+            "fact",
+            "ke_owner",
+            "alpha",
+            FindingKind::SectionDeleted
+        )],
         "an undecided operation's delete is not a declaration"
     );
     assert_eq!(
@@ -1220,8 +1297,13 @@ async fn an_adopted_copy_and_a_fact_are_distinct_owners_of_one_section() {
     assert_eq!(
         shape(&rows),
         vec![
-            expected("adopted_copy", "ke_copy", "alpha", SECTION_MODIFIED),
-            expected("fact", "ke_fact", "alpha", SECTION_MODIFIED),
+            expected(
+                "adopted_copy",
+                "ke_copy",
+                "alpha",
+                FindingKind::SectionModified
+            ),
+            expected("fact", "ke_fact", "alpha", FindingKind::SectionModified),
         ]
     );
     expect_ok(
@@ -1250,7 +1332,12 @@ async fn a_whole_document_anchor_carries_the_empty_section_id() {
     let rows = evidence(&fixture).await;
     assert_eq!(
         shape(&rows),
-        vec![expected("fact", "ke_whole", "", DOCUMENT_MODIFIED)]
+        vec![expected(
+            "fact",
+            "ke_whole",
+            "",
+            FindingKind::DocumentModified
+        )]
     );
     assert_eq!(rows[0].key.document_version, version as i64);
     assert_eq!(
@@ -1358,47 +1445,24 @@ async fn a_qualified_operations_record_declares_only_after_it_settles() {
     );
 }
 
-/// Every kind the computation emits is accepted by a consumer that switches on kind, and each one
+/// Every kind the computation emits is accepted by a consumer that switches on the kind, and each one
 /// reaches a stored review item — `document_modified` included, which §3.2 defines outside the drift
 /// ADR's table.
 ///
-/// Mutation: emit a kind absent from `FINDING_KINDS` and the exhaustiveness loop below stops covering
-/// the table; drop `document_modified` from it and the document-level case's assertion fails.
+/// The switch is exhaustive over the enum and carries no wildcard: a new variant is a compile error
+/// here, which is the whole point of the enum over a list of strings.
 #[tokio::test]
 async fn every_emitted_kind_is_accepted_by_a_consumer() {
-    use mindcore_spoke::entry::evidence::FINDING_KINDS;
-
-    /// A consumer's own switch over the kinds it knows, written without the producer's list: a new
-    /// emitted kind that nobody added here is `"unknown"`, which is the failure this case exists to
-    /// catch.
-    fn describe(kind: &str) -> &'static str {
+    /// A consumer's own routing, exhaustive by construction.
+    fn route(kind: FindingKind) -> &'static str {
         match kind {
-            SECTION_MODIFIED => "modified",
-            DOCUMENT_MODIFIED => "document",
-            SECTION_DELETED => "deleted",
-            SECTION_SPLIT => "split",
-            LINEAGE_TARGET_UNPUBLISHED => "unpublished",
-            _ => "unknown",
+            FindingKind::SectionModified => "modified",
+            FindingKind::DocumentModified => "document",
+            FindingKind::SectionDeleted => "deleted",
+            FindingKind::SectionSplit => "split",
+            FindingKind::LineageTargetUnpublished => "unpublished",
         }
     }
-
-    // The producer's list is the independent one: every name it exports must be routable here, which
-    // is what a shared list could never prove.
-    for kind in FINDING_KINDS {
-        assert_ne!(describe(kind), "unknown", "{kind} has no consumer route");
-    }
-    assert_eq!(
-        FINDING_KINDS.len(),
-        [
-            SECTION_MODIFIED,
-            DOCUMENT_MODIFIED,
-            SECTION_DELETED,
-            SECTION_SPLIT,
-            LINEAGE_TARGET_UNPUBLISHED,
-        ]
-        .len(),
-        "the switch below covers every exported kind, and the cases produce each one"
-    );
 
     // Each kind is producible and storable, so the table is not a list of names without producers.
     let fixture = fixture().await;
@@ -1428,12 +1492,21 @@ async fn every_emitted_kind_is_accepted_by_a_consumer() {
         .map(|row| row.key.finding_kind.as_str())
         .collect();
     assert!(
-        produced.contains(&DOCUMENT_MODIFIED),
+        produced.contains(&FindingKind::DocumentModified.as_str()),
         "the document-level anchor produces document_modified"
     );
-    assert!(produced.contains(&SECTION_DELETED));
+    assert!(produced.contains(&FindingKind::SectionDeleted.as_str()));
+    assert_eq!(route(FindingKind::DocumentModified), "document");
     for kind in &produced {
-        assert_ne!(describe(kind), "unknown", "{kind} is routed");
+        let routed = match *kind {
+            "section_modified" => route(FindingKind::SectionModified),
+            "document_modified" => route(FindingKind::DocumentModified),
+            "section_deleted" => route(FindingKind::SectionDeleted),
+            "section_split" => route(FindingKind::SectionSplit),
+            "lineage_target_unpublished" => route(FindingKind::LineageTargetUnpublished),
+            other => panic!("{other} is emitted but has no variant"),
+        };
+        assert!(!routed.is_empty(), "{kind} is routed");
     }
     expect_ok(
         replace_evidence(&fixture.pool, COLLECTION, DOC, &rows).await,
@@ -1444,10 +1517,9 @@ async fn every_emitted_kind_is_accepted_by_a_consumer() {
         "the stored items",
     );
     assert!(
-        stored
-            .iter()
-            .any(|item| item.evidence.key.finding_kind == DOCUMENT_MODIFIED
-                && item.evidence.key.section_id.is_empty()),
+        stored.iter().any(|item| item.evidence.key.finding_kind
+            == FindingKind::DocumentModified.as_str()
+            && item.evidence.key.section_id.is_empty()),
         "the document-level row round-trips with its empty section id"
     );
 }
@@ -1550,7 +1622,12 @@ async fn an_anchor_written_through_the_port_round_trips_and_classifies() {
     let rows = rows_with(&fixture, &[]).await;
     assert_eq!(
         shape(&rows),
-        vec![expected("fact", "ke_wire", "alpha", SECTION_MODIFIED)],
+        vec![expected(
+            "fact",
+            "ke_wire",
+            "alpha",
+            FindingKind::SectionModified
+        )],
         "the round-tripped anchor classifies exactly as the fixture's did"
     );
     assert_eq!(rows[0].key.document_version, version as i64);

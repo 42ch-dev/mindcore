@@ -569,8 +569,10 @@ mod shape_tests {
     /// One section carries one kind: a rename and a delete for `alpha` is one section with two
     /// declarations, which no reader could classify.
     ///
-    /// Mutation: key the kind map on `(section, to_section)` as before and both rows persist, so the
-    /// refusal below becomes `Ok`.
+    /// Mutation: key the kind map on `(section, to_section)` as before. The record is then refused by
+    /// the **arity** rule instead — `alpha` carries two bindings for a rename, which a rename may not —
+    /// so this case still fails, but on the message: the "one section carries one kind" clause is
+    /// what the assertion names, and that is what disappears.
     #[test]
     fn two_kinds_for_one_section_are_refused() {
         let mixed = refusal(vec![

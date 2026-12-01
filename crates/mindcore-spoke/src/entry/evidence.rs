@@ -45,37 +45,41 @@ macro_rules! ok {
     };
 }
 
-/// `section_modified`: the anchored section's body differs from the version the owner cited.
-pub const SECTION_MODIFIED: &str = "section_modified";
-
-/// `document_modified`: a whole-document anchor's digest differs from the one the owner read.
+/// The drift classification's kind: what a finding names changed.
 ///
-/// The drift table classifies sections; a whole-document anchor has none, and a finding still has to
-/// name what changed (§3.2). This is that name, stored with the empty section id the key requires. A
-/// consumer that switches on finding kind must accept it, so the kinds this module emits are listed as
-/// the `FINDING_KINDS` table and a case asserts every one of them is accepted.
-pub const DOCUMENT_MODIFIED: &str = "document_modified";
+/// The database column stays a string (`as_str`), because the join key is compared as text across
+/// tables; the enum is what makes the set exhaustive, so a new variant is a compile error in every
+/// `match` that has not handled it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FindingKind {
+    /// The anchored section's body differs from the version the owner cited.
+    SectionModified,
+    /// A whole-document anchor's digest differs from the one the owner read.
+    ///
+    /// The drift table classifies sections; a whole-document anchor has none, and a finding still has
+    /// to name what changed (§3.2). This is that name, stored with the empty section id the key
+    /// requires.
+    DocumentModified,
+    /// The anchored section is gone from the head.
+    SectionDeleted,
+    /// The anchored section was declared split into its successors.
+    SectionSplit,
+    /// A declared successor the target document cannot show.
+    LineageTargetUnpublished,
+}
 
-/// `section_deleted`: the anchored section is gone from the head.
-pub const SECTION_DELETED: &str = "section_deleted";
-
-/// `section_split`: the anchored section was declared split into its successors.
-pub const SECTION_SPLIT: &str = "section_split";
-
-/// `lineage_target_unpublished`: a declared successor the target document cannot show.
-pub const LINEAGE_TARGET_UNPUBLISHED: &str = "lineage_target_unpublished";
-
-/// Every finding kind this computation emits.
-///
-/// A consumer that switches on the kind must accept all of them; `document_modified` is the one not in
-/// the drift ADR's table, because the table classifies sections and a whole-document anchor has none.
-pub const FINDING_KINDS: [&str; 5] = [
-    SECTION_MODIFIED,
-    DOCUMENT_MODIFIED,
-    SECTION_DELETED,
-    SECTION_SPLIT,
-    LINEAGE_TARGET_UNPUBLISHED,
-];
+impl FindingKind {
+    /// The `finding_kind` column value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::SectionModified => "section_modified",
+            Self::DocumentModified => "document_modified",
+            Self::SectionDeleted => "section_deleted",
+            Self::SectionSplit => "section_split",
+            Self::LineageTargetUnpublished => "lineage_target_unpublished",
+        }
+    }
+}
 
 /// One retained lineage record with the ref name its operation lives at.
 ///
@@ -86,7 +90,9 @@ pub const FINDING_KINDS: [&str; 5] = [
 /// caller legitimately holds a bare operation.
 #[derive(Clone, Debug)]
 pub struct Retained {
-    /// `refs/mindcore/lineage/<op>`, or `None` when the caller has no ref name.
+    /// `refs/mindcore/lineage/<op>`, or `None` when the caller has no ref name. `None` reconstructs a
+    /// **bare** operation id, so a caller holding a record for a principal-qualified operation and
+    /// passing `None` loses that operation's declarations silently: pass `Some` from the enumeration.
     pub reference: Option<String>,
     pub record: LineageRecord,
 }
@@ -113,7 +119,10 @@ impl Retained {
 /// says nothing about what was published — honouring it would let an abandoned `Delete(alpha)` mark a
 /// later, unrelated removal `intentional`. The filter is the store's settled set, read here rather
 /// than by the caller so a caller cannot forget it — and read from the record's **ref name**, because
-/// a qualified operation's spelling cannot be recovered from its `operation_id` string.
+/// a qualified operation's spelling cannot be recovered from its `operation_id` string. A
+/// [`Retained`] with `reference: None` therefore reconstructs a bare operation id: a record for a
+/// principal-qualified operation passed that way loses its declarations silently, which is why an
+/// enumerating caller passes `Some`.
 ///
 /// One row per finding: every successor of a declared change is a member of that row's `successors`,
 /// and every unpublished target is a member of one `lineage_target_unpublished` row, because the
@@ -153,7 +162,7 @@ pub async fn evidence_for(
                     &document.collection,
                     &document.entry_id,
                     &finding.section_id,
-                    finding.kind,
+                    finding.kind.as_str(),
                     head.version as i64,
                 ),
                 evidence: finding.detail,
@@ -209,13 +218,13 @@ enum AnchorKind {
 
 /// One finding, before it becomes a key.
 struct Finding {
-    kind: &'static str,
+    kind: FindingKind,
     section_id: String,
     detail: Value,
 }
 
 impl Finding {
-    fn new(kind: &'static str, section_id: &str, detail: Value) -> Self {
+    fn new(kind: FindingKind, section_id: &str, detail: Value) -> Self {
         Self {
             kind,
             section_id: section_id.to_string(),
@@ -517,7 +526,7 @@ fn classify(
             Vec::new()
         } else {
             vec![Finding::new(
-                DOCUMENT_MODIFIED,
+                FindingKind::DocumentModified,
                 "",
                 json!({"anchor_version": anchor.version}),
             )]
@@ -531,7 +540,7 @@ fn classify(
     match at_head.fingerprints.get(section) {
         Some(current) if current == seen => Vec::new(),
         Some(_) => vec![Finding::new(
-            SECTION_MODIFIED,
+            FindingKind::SectionModified,
             section,
             json!({"anchor_version": anchor.version}),
         )],
@@ -554,7 +563,7 @@ fn deleted(
 ) -> Vec<Finding> {
     let mut findings = Vec::new();
     let (kind, intentional, repairable, successors) = match declared {
-        None => (SECTION_DELETED, false, false, Vec::new()),
+        None => (FindingKind::SectionDeleted, false, false, Vec::new()),
         Some(declaration) => {
             let successors: Vec<Value> = declaration
                 .published
@@ -562,9 +571,9 @@ fn deleted(
                 .map(Successor::detail)
                 .collect();
             match declaration.kind {
-                LineageKind::Delete => (SECTION_DELETED, true, false, successors),
+                LineageKind::Delete => (FindingKind::SectionDeleted, true, false, successors),
                 LineageKind::Rename => (
-                    SECTION_DELETED,
+                    FindingKind::SectionDeleted,
                     false,
                     declaration.published.len() == 1
                         && declaration.published[0].fingerprint.as_deref() == Some(seen),
@@ -573,13 +582,13 @@ fn deleted(
                 // A move's successor lives in another document; `auto_repairable` is still a
                 // fingerprint comparison, never a property of the kind.
                 LineageKind::Move => (
-                    SECTION_DELETED,
+                    FindingKind::SectionDeleted,
                     false,
                     declaration.published.len() == 1
                         && declaration.published[0].fingerprint.as_deref() == Some(seen),
                     successors,
                 ),
-                LineageKind::Split => (SECTION_SPLIT, false, false, successors),
+                LineageKind::Split => (FindingKind::SectionSplit, false, false, successors),
             }
         }
     };
@@ -587,7 +596,7 @@ fn deleted(
         "anchor_version": anchor.version,
         "successors": successors,
     });
-    if kind == SECTION_DELETED {
+    if kind == FindingKind::SectionDeleted {
         detail["intentional"] = json!(intentional);
         detail["auto_repairable"] = json!(repairable);
     }
@@ -600,7 +609,7 @@ fn deleted(
                 .map(Successor::detail)
                 .collect();
             findings.push(Finding::new(
-                LINEAGE_TARGET_UNPUBLISHED,
+                FindingKind::LineageTargetUnpublished,
                 section,
                 json!({"anchor_version": anchor.version, "targets": targets}),
             ));
@@ -825,27 +834,32 @@ mod tests {
         // (kind, expected finding kind, `intentional` when the kind carries it, successors)
         type Case = (
             LineageKind,
-            &'static str,
+            FindingKind,
             Option<bool>,
             &'static [(&'static str, &'static str, &'static str)],
         );
         let cases: Vec<Case> = vec![
-            (LineageKind::Delete, SECTION_DELETED, Some(true), &[]),
+            (
+                LineageKind::Delete,
+                FindingKind::SectionDeleted,
+                Some(true),
+                &[],
+            ),
             (
                 LineageKind::Rename,
-                SECTION_DELETED,
+                FindingKind::SectionDeleted,
                 Some(false),
                 &[("c1", "kept", "other")],
             ),
             (
                 LineageKind::Move,
-                SECTION_DELETED,
+                FindingKind::SectionDeleted,
                 Some(false),
                 &[("c2", "kept", "seen")],
             ),
             (
                 LineageKind::Split,
-                SECTION_SPLIT,
+                FindingKind::SectionSplit,
                 None,
                 &[("c1", "kept", "other")],
             ),
@@ -875,7 +889,7 @@ mod tests {
 
         let undeclared = deleted(&anchor(Some("gone"), 1), "gone", "seen", None);
         assert_eq!(undeclared.len(), 1);
-        assert_eq!(undeclared[0].kind, SECTION_DELETED);
+        assert_eq!(undeclared[0].kind, FindingKind::SectionDeleted);
         assert_eq!(undeclared[0].detail["intentional"], json!(false));
         assert_eq!(undeclared[0].detail["successors"], json!([]));
 
@@ -888,7 +902,7 @@ mod tests {
         // differs is listed but is not repairable.
         let drifted = declaration(LineageKind::Move, &[("c2", "kept", "other")], &[]);
         let row = deleted(&anchor(Some("gone"), 1), "gone", "seen", Some(&drifted));
-        assert_eq!(row[0].kind, SECTION_DELETED);
+        assert_eq!(row[0].kind, FindingKind::SectionDeleted);
         assert_eq!(row[0].detail["successors"][0]["entry_id"], json!("c2"));
         assert_eq!(row[0].detail["auto_repairable"], json!(false));
         assert!(
@@ -907,7 +921,7 @@ mod tests {
         assert_eq!(findings.len(), 2, "one split row and one unpublished row");
         let unpublished = findings
             .iter()
-            .find(|finding| finding.kind == LINEAGE_TARGET_UNPUBLISHED)
+            .find(|finding| finding.kind == FindingKind::LineageTargetUnpublished)
             .expect("the unpublished row");
         assert_eq!(
             unpublished.detail["targets"].as_array().map(Vec::len),
