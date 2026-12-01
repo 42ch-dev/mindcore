@@ -4,6 +4,7 @@
 pub mod activation;
 pub mod authority;
 pub mod deps;
+pub mod evidence;
 pub mod export;
 pub mod gate;
 pub mod intent;
