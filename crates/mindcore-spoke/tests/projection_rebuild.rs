@@ -20,6 +20,7 @@ use mindcore_spi::knowledge::{DocumentRef, DocumentStore, StageRequest};
 use mindcore_spoke::entry::catchup::{catch_up, catch_up_collection, CatchUpOutcome};
 use mindcore_spoke::entry::rebuild;
 use mindcore_spoke::entry::TenantRepos;
+use mindcore_sqlite::derived_views::{read_review_items, write_decision, Decision, DecisionStatus};
 use mindcore_sqlite::projection::{self, StoredProjection};
 use mindcore_sqlite::{TenantAuthorities, TenantDb};
 use spoke_operations::SpokeResult;
@@ -692,5 +693,112 @@ async fn the_rebuild_outcome_names_every_collection_it_replayed() {
     assert!(
         tenant.authorities.tenant_names().is_ok(),
         "the tenant set stays readable across the rebuild"
+    );
+}
+
+// ── The derived half of the rebuild: the findings come back and the decision still joins ──────
+
+/// One fact owner anchored to the document's `rule` at `version`, as the evidence computation
+/// reads it.
+async fn insert_anchor(pool: &SqlitePool, entry_id: &str, version: u64) {
+    let payload = serde_json::json!({
+        "body": {"summary": "an anchored owner"},
+        "canonical_name": "ke_a name",
+        "entry_id": "ke_a",
+        "entry_type": "claim",
+        "extensions": {},
+        "modules": {},
+        "schema_version": 1,
+        "source_anchor": {
+            "schema_version": 1,
+            "source_id": &format!("docs/{entry_id}.md"),
+            "extensions": {"mindcore": {"document_anchor": {
+                "collection": COLLECTION,
+                "entry_id": entry_id,
+                "version": version,
+                "section": "rule",
+            }}},
+        },
+        "status": "confirmed",
+    });
+    sqlx::query(
+        "INSERT INTO knowledge_entries (collection, entry_id, revision, payload, created_at, \
+         updated_at) VALUES (?, 'ke_a', 1, ?, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')",
+    )
+    .bind(COLLECTION)
+    .bind(payload.to_string())
+    .execute(pool)
+    .await
+    .expect("the owner row");
+}
+
+/// A whole-authority rebuild restores the derived half too: the drop empties `finding_evidence`
+/// — the `cited_*` shapes with it — the replay restores the projection, and the evidence pass
+/// recomputes the findings from the owners' own rows, so the review decision a human left joins
+/// the recomputed key again, byte-identical.
+///
+/// Mutation: remove the evidence pass from `rebuild` and the findings stay empty after it.
+#[tokio::test]
+async fn a_full_rebuild_restores_the_findings_and_the_decision_still_joins() {
+    let t = tenant().await;
+    let doc = document(COLLECTION, "spec.a");
+    // v2 rewrites `rule`'s body, so the seed's finding is the modified section at the v1 key.
+    publish(&t.store, &doc, 1, 2).await;
+    insert_anchor(&t.db.pool, "spec.a", 1).await;
+    let records = expect_ok(
+        mindcore_spoke::entry::evidence::retained(&t.store),
+        "the retained records",
+    );
+    let seeded = expect_ok(
+        mindcore_spoke::entry::evidence::rebuild(&t.db.pool, &t.store, &doc, &records).await,
+        "the findings' first computation",
+    );
+    assert_eq!(
+        seeded.items.len(),
+        1,
+        "the seed classified the anchored rule: {:?}",
+        seeded.items
+    );
+    expect_ok(
+        write_decision(
+            &t.db.pool,
+            &Decision {
+                key: seeded.items[0].evidence.key.clone(),
+                status: DecisionStatus::Accepted,
+                reviewer: "peer.acme".to_string(),
+                decided_at: "2026-12-01T10:00:00.000Z".to_string(),
+                note: None,
+            },
+        )
+        .await,
+        "the review decision",
+    );
+    let decisions_before = rows_of(&t.db.pool, "finding_review_decisions")
+        .await
+        .expect("the decision table");
+
+    expect_ok(rebuild::rebuild(&t.db.pool, &t.store).await, "the rebuild");
+
+    // The findings are back, on the same key, and the decision joins them as it was.
+    let items = expect_ok(
+        read_review_items(&t.db.pool, COLLECTION, "spec.a").await,
+        "the rebuilt findings",
+    );
+    assert_eq!(items.len(), 1, "the seed's key recomputed: {items:?}");
+    assert_eq!(
+        items[0].evidence.key, seeded.items[0].evidence.key,
+        "the recompute produced the same key"
+    );
+    assert_eq!(
+        items[0].decision.as_ref().map(|decision| decision.status),
+        Some(DecisionStatus::Accepted),
+        "the decision joined the recomputed key"
+    );
+    let decisions_after = rows_of(&t.db.pool, "finding_review_decisions")
+        .await
+        .expect("the decision table");
+    assert_eq!(
+        decisions_after, decisions_before,
+        "the decision is byte-identical across the rebuild"
     );
 }

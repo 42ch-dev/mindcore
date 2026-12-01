@@ -31,14 +31,14 @@ use mindcore_sqlite::{
 };
 use spoke_operations::{
     filter_knowledge_entries_by_scope, spoke_reject, GrantRequirement, ScopedKnowledgePort,
-    SpokeRejectCode, SpokeResult,
+    SpokeReject, SpokeRejectCode, SpokeResult,
 };
 use spoke_schemas::knowledge_entry::{KnowledgeEntryBody, KnowledgeEntryCanonicalName};
 use spoke_schemas::{KnowledgeEntry, Scope};
 
 use crate::admission;
 use crate::entry::catchup::{self, CatchUpOutcome};
-use crate::entry::evidence;
+use crate::entry::evidence::{self, Unclassifiable};
 use crate::entry::routing::{self, Reading};
 use crate::entry::TenantRepos;
 use crate::{KNOWLEDGE_READ, KNOWLEDGE_WRITE};
@@ -378,6 +378,8 @@ impl MindKnowledgePort {
                 // The walk's advance is the derived refresh's trigger (compass D16, §5.2): the
                 // call sits here, where the pool and the store are one tenant's, and the core seam
                 // stays derived-free. A rebuild-at-cursor advanced nothing and is answered below.
+                // A refresh that cannot classify an anchor — a missing cited shape — refuses the
+                // read with the anchor named: D25's report, never a silently short answer.
                 match evidence::refresh(
                     &admitted.authority.pool,
                     store.as_ref(),
@@ -390,7 +392,16 @@ impl MindKnowledgePort {
                 )
                 .await
                 {
-                    SpokeResult::Ok(_) => SpokeResult::Ok(()),
+                    SpokeResult::Ok(rebuilt) => {
+                        match unclassifiable(
+                            rebuilt
+                                .iter()
+                                .flat_map(|rebuilt| rebuilt.unclassifiable.iter()),
+                        ) {
+                            Some(reject) => SpokeResult::Reject(reject),
+                            None => SpokeResult::Ok(()),
+                        }
+                    }
                     SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
                 }
             }
@@ -407,8 +418,12 @@ impl MindKnowledgePort {
     /// ensuring every bound target through the core catch-up.
     ///
     /// The ensure is the walk itself, one target at a time, so the recompute sees each successor
-    /// at the projection the walk just wrote; the recompute then serves the source from its own
-    /// projection and its stored `cited_*` shapes and never compiles it.
+    /// at the projection the walk just wrote. Every version an ensure applied is collected, and
+    /// one refresh runs over the union before the recompute: a target this read advanced may be
+    /// bound to other sources too, and they are entitled to the same patch without anyone having
+    /// to read them first (§5.2's first path, off the same advance). A target whose cursor is off
+    /// its chain refuses the read — the same `projection_desync` the single walk answers — and
+    /// an anchor the recompute cannot classify refuses it with the anchor named (D25).
     async fn findings(
         &self,
         admitted: &Admitted,
@@ -421,12 +436,30 @@ impl MindKnowledgePort {
         };
         let source = document(collection, entry_id);
         let pool = admitted.authority.pool.clone();
+        let advanced = Arc::new(std::sync::Mutex::new(Vec::new()));
         let ensure = |target: &DocumentRef| {
             let store = Arc::clone(&store);
             let pool = pool.clone();
             let target = target.clone();
+            let advanced = Arc::clone(&advanced);
             async move {
                 match catchup::catch_up(&pool, store.as_ref(), &target).await {
+                    SpokeResult::Ok(CatchUpOutcome::Applied { advanced: moved }) => {
+                        advanced
+                            .lock()
+                            .expect("the ensured advance tally")
+                            .extend(moved);
+                        SpokeResult::Ok(())
+                    }
+                    SpokeResult::Ok(CatchUpOutcome::Desync {
+                        cursor_commit,
+                        head_commit,
+                    }) => desync(
+                        &target.collection,
+                        &target.entry_id,
+                        &cursor_commit,
+                        head_commit.as_deref(),
+                    ),
                     SpokeResult::Ok(_) => SpokeResult::Ok(()),
                     SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
                 }
@@ -437,12 +470,35 @@ impl MindKnowledgePort {
             let document = document.clone();
             async move { evidence::projected_shape(&pool, &document, version).await }
         };
-        if let SpokeResult::Reject(reject) =
-            evidence::read_findings(&pool, store.as_ref(), &source, ensure, shape_of).await
-        {
-            return SpokeResult::Reject(reject);
+        // The recompute runs first and the ensure collects what it applied: this read's own
+        // successors resolve against the target's head either way, and the walk's advance is
+        // then turned into one refresh for every *other* source bound to those targets — the
+        // first path's trigger, off the advance this read itself caused.
+        match evidence::read_findings(&pool, store.as_ref(), &source, ensure, shape_of).await {
+            SpokeResult::Ok(rebuild) => {
+                if let Some(reject) = unclassifiable(rebuild.unclassifiable.iter()) {
+                    return SpokeResult::Reject(reject);
+                }
+            }
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         }
-        SpokeResult::Ok(())
+        let advanced = std::mem::take(&mut *advanced.lock().expect("the ensured advance tally"));
+        if advanced.is_empty() {
+            return SpokeResult::Ok(());
+        }
+        match evidence::refresh(&pool, store.as_ref(), &advanced, shape_of).await {
+            SpokeResult::Ok(rebuilt) => {
+                if let Some(reject) = unclassifiable(
+                    rebuilt
+                        .iter()
+                        .flat_map(|rebuilt| rebuilt.unclassifiable.iter()),
+                ) {
+                    return SpokeResult::Reject(reject);
+                }
+                SpokeResult::Ok(())
+            }
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
     }
 
     /// The search discipline of §5.2: refresh the collection's head inventory, adopt every head
@@ -504,7 +560,16 @@ impl MindKnowledgePort {
         )
         .await
         {
-            SpokeResult::Ok(_) => SpokeResult::Ok(()),
+            SpokeResult::Ok(rebuilt) => {
+                match unclassifiable(
+                    rebuilt
+                        .iter()
+                        .flat_map(|rebuilt| rebuilt.unclassifiable.iter()),
+                ) {
+                    Some(reject) => SpokeResult::Reject(reject),
+                    None => SpokeResult::Ok(()),
+                }
+            }
             SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
         }
     }
@@ -702,6 +767,60 @@ fn desync<T>(
         ),
         Some(details),
     )
+}
+
+/// The refusal a read answers when a refresh could not classify an anchor: every anchor it named,
+/// with the owner, the section and the version it needed a shape for (§5.2, D25).
+///
+/// The answer would otherwise be silently short — one finding fewer, and no reader the wiser —
+/// and the classification inputs are derived state a source read or a rebuild can restore. That
+/// refusal is D25's report reaching the caller, and the same repair path as every other derived
+/// gap: the named anchor's owner is re-read, or the operator rebuilds.
+fn unclassifiable<'a, I>(anchors: I) -> Option<SpokeReject>
+where
+    I: Iterator<Item = &'a Unclassifiable>,
+{
+    let named: Vec<_> = anchors.collect();
+    if named.is_empty() {
+        return None;
+    }
+    let mut details = serde_json::Map::new();
+    details.insert(
+        "reason".to_owned(),
+        serde_json::Value::String("evidence_unclassifiable".to_owned()),
+    );
+    details.insert(
+        "unclassifiable".to_owned(),
+        serde_json::Value::Array(
+            named
+                .iter()
+                .map(|anchor| {
+                    serde_json::json!({
+                        "owner_kind": anchor.owner_kind,
+                        "owner_identity": anchor.owner_identity,
+                        "section_id": anchor.section_id,
+                        "version": anchor.version,
+                    })
+                })
+                .collect(),
+        ),
+    );
+    let reject = match spoke_reject::<()>(
+        SpokeRejectCode::InternalError,
+        format!(
+            "{} stored finding{} could not be classified: the cited shape the anchor{} need{} \
+             is not in the projection or the rows; a source read or a rebuild restores it",
+            named.len(),
+            if named.len() == 1 { "" } else { "s" },
+            if named.len() == 1 { " names" } else { "s name" },
+            if named.len() == 1 { "s" } else { "" },
+        ),
+        Some(details),
+    ) {
+        SpokeResult::Reject(reject) => reject,
+        SpokeResult::Ok(()) => unreachable!("spoke_reject always refuses"),
+    };
+    Some(reject)
 }
 
 /// One absent document: the answer a missing row gives on this face, so a read cannot tell a

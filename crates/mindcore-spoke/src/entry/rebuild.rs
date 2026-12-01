@@ -18,6 +18,7 @@ use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
 use sqlx::SqlitePool;
 
 use super::catchup::{catch_up_collection, CollectionOutcome};
+use super::evidence;
 
 /// What one rebuild did: the derived tables it emptied and what each collection's replay
 /// answered.
@@ -35,6 +36,14 @@ pub struct RebuildOutcome {
 /// collection-scope invocation a search runs (§4.1, §5.2), so a rebuilt row is the row the walk
 /// would have written at the active compiler version — invariant 1's "a function of the chain"
 /// is what makes the two agree.
+///
+/// The replay restores only the projection's half of the dropped set: `finding_evidence` is
+/// dropped with the rest, its `cited_*` shapes with it, so the walk alone leaves every document
+/// findingless and nothing a later refresh reads. The evidence pass that follows recomputes each
+/// document's findings from the owners' own rows and the targets' replayed chains
+/// (`evidence::rebuild`), which is what puts the derived set back and rejoins every surviving
+/// review decision. A refusal there propagates: half a rebuilt authority is not an answer, and
+/// the drop-and-replay is repeatable.
 pub async fn rebuild(pool: &SqlitePool, store: &GitDocumentStore) -> SpokeResult<RebuildOutcome> {
     let dropped = match projection::drop_derived(pool).await {
         SpokeResult::Ok(dropped) => dropped,
@@ -50,10 +59,22 @@ pub async fn rebuild(pool: &SqlitePool, store: &GitDocumentStore) -> SpokeResult
             )
         }
     };
+    let retained = match evidence::retained(store) {
+        SpokeResult::Ok(retained) => retained,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
     let mut replayed = Vec::with_capacity(collections.len());
     for collection in &collections {
         match catch_up_collection(pool, store, collection).await {
-            SpokeResult::Ok(outcome) => replayed.push(outcome),
+            SpokeResult::Ok(outcome) => {
+                for (document, _) in &outcome.documents {
+                    match evidence::rebuild(pool, store, document, &retained).await {
+                        SpokeResult::Ok(_) => {}
+                        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                    }
+                }
+                replayed.push(outcome);
+            }
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         }
     }
