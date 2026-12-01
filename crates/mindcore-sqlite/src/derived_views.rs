@@ -271,6 +271,88 @@ macro_rules! ok {
     };
 }
 
+/// One stored cited shape: the fingerprint or digest a classification used, at one version and
+/// for one section (`section_id` empty for a whole-document anchor's digest).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CitedShape {
+    pub cited_version: u64,
+    pub section_id: String,
+    pub fingerprint: Option<String>,
+    pub digest: Option<String>,
+}
+
+/// Upserts the shape every anchor was classified against (`derived-views-and-review.md` §5.2).
+///
+/// The shape table is the recompute's independent input: replacing a document's findings deletes
+/// the rows a no-drift pass produced, and a shape that lived only on such a row would die with
+/// it, leaving the anchor it had just classified unclassifiable. Writing here — keyed by the
+/// document, the cited section and the cited version, upserting on conflict — keeps the input a
+/// function of what was classified, never of what survived. Only the derived-set drop removes
+/// shapes.
+pub async fn write_cited_shapes(
+    pool: &SqlitePool,
+    document_collection: &str,
+    document_entry_id: &str,
+    shapes: &[CitedShape],
+) -> SpokeResult<()> {
+    let mut tx = ok!(begin(pool, "the cited shape write transaction").await);
+    for shape in shapes {
+        let written = sqlx::query(
+            "INSERT INTO anchor_cited_shapes \
+             (collection, entry_id, section_id, cited_version, fingerprint, digest) \
+             VALUES (?, ?, ?, ?, ?, ?) \
+             ON CONFLICT (collection, entry_id, section_id, cited_version) \
+             DO UPDATE SET fingerprint = excluded.fingerprint, digest = excluded.digest",
+        )
+        .bind(document_collection)
+        .bind(document_entry_id)
+        .bind(&shape.section_id)
+        .bind(ok!(stored_integer(shape.cited_version, "cited_version")))
+        .bind(&shape.fingerprint)
+        .bind(&shape.digest)
+        .execute(&mut *tx)
+        .await;
+        if let Err(error) = written {
+            return storage("a cited shape could not be written", &error);
+        }
+    }
+    ok!(commit(tx, "the cited shape write transaction").await);
+    SpokeResult::Ok(())
+}
+
+/// Every stored cited shape of one document, ascending by version then section.
+pub async fn read_cited_shapes(
+    pool: &SqlitePool,
+    document_collection: &str,
+    document_entry_id: &str,
+) -> SpokeResult<Vec<CitedShape>> {
+    let rows = sqlx::query(
+        "SELECT cited_version, section_id, fingerprint, digest \
+         FROM anchor_cited_shapes \
+         WHERE collection = ? AND entry_id = ? \
+         ORDER BY cited_version, section_id",
+    )
+    .bind(document_collection)
+    .bind(document_entry_id)
+    .fetch_all(pool)
+    .await;
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(error) => return storage("the cited shapes could not be read", &error),
+    };
+    let mut shapes = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let version: i64 = row.get("cited_version");
+        shapes.push(CitedShape {
+            cited_version: ok!(non_negative(version, "cited_version")),
+            section_id: row.get("section_id"),
+            fingerprint: row.get("fingerprint"),
+            digest: row.get("digest"),
+        });
+    }
+    SpokeResult::Ok(shapes)
+}
+
 /// Replaces every evidence row of one document in one transaction.
 ///
 /// Delete-then-insert is the recompute: a finding this pass no longer produces leaves no row, and a
@@ -682,6 +764,23 @@ fn column(row: &sqlx::sqlite::SqliteRow, name: &str) -> SpokeResult<String> {
         Ok(Some(value)) => SpokeResult::Ok(value),
         Ok(None) => corrupt(name, "it is NULL"),
         Err(error) => storage(&format!("the {name} column could not be read"), &error),
+    }
+}
+
+/// A `u64` the schema stores as a non-negative `INTEGER`: the cast only fails on a row no
+/// statement here wrote.
+fn non_negative(stored: i64, column: &str) -> SpokeResult<u64> {
+    match u64::try_from(stored) {
+        Ok(value) => SpokeResult::Ok(value),
+        Err(_) => corrupt(column, &stored.to_string()),
+    }
+}
+
+/// A `u64` the schema stores as a non-negative `INTEGER`: above `i64::MAX` no row can hold it.
+fn stored_integer(value: u64, column: &str) -> SpokeResult<i64> {
+    match i64::try_from(value) {
+        Ok(stored) => SpokeResult::Ok(stored),
+        Err(_) => corrupt(column, &value.to_string()),
     }
 }
 

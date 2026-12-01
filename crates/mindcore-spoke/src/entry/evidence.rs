@@ -25,6 +25,7 @@
 //! is consulted: evidence is a function of bytes and rows, never of "now".
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
 
 use mindcore_knowledge::compiler;
 use mindcore_knowledge::store::GitDocumentStore;
@@ -32,8 +33,9 @@ use mindcore_spi::knowledge::{
     DocumentRef, DocumentStore, DocumentVersion, KnowledgeError, LineageKind, LineageRecord,
 };
 use mindcore_sqlite::derived_views::{
-    read_decisions, read_review_items, replace_evidence, replace_inbound, Cited, Decision,
-    Evidence, FindingKey, Inbound, Owner, ReviewItem,
+    read_cited_shapes, read_decisions, read_review_items, replace_evidence, replace_inbound,
+    write_cited_shapes, Cited, CitedShape, Decision, Evidence, FindingKey, Inbound, Owner,
+    ReviewItem,
 };
 use mindcore_sqlite::projection;
 use serde_json::{json, Value};
@@ -202,7 +204,7 @@ pub async fn evidence_for(
     // desync of the record, not a cue to pick one.
     let settled: Vec<&Retained> = ok!(settled_records(store, lineage).await);
     let declared = ok!(declarations(&settled, document, &mut shapes, &at_head).await);
-    let (rows, unclassifiable) = findings_of(
+    let (rows, unclassifiable, cited) = findings_of(
         document,
         head.version,
         &anchors,
@@ -213,6 +215,7 @@ pub async fn evidence_for(
     SpokeResult::Ok(Computed {
         rows,
         unclassifiable,
+        cited,
     })
 }
 
@@ -223,6 +226,8 @@ pub struct Computed {
     pub rows: Vec<Evidence>,
     /// Anchors whose cited shape the document's history does not carry at the piece they need.
     pub unclassifiable: Vec<Unclassifiable>,
+    /// The shape every classifiable anchor cites — the refresh's independent input.
+    pub cited: Vec<CitedShape>,
 }
 
 /// One rebuild's answer: the recomputed findings with their decisions joined, and the decisions no
@@ -272,6 +277,16 @@ pub async fn rebuild(
         &document.collection,
         &document.entry_id,
         &computed.rows,
+    )
+    .await);
+    // The shapes the classification used are the refresh's input, stored independently of the
+    // rows above: a no-drift pass deletes rows and keeps the shapes — one per anchor it could
+    // classify, whether or not any finding survived.
+    ok!(write_cited_shapes(
+        pool,
+        &document.collection,
+        &document.entry_id,
+        &computed.cited,
     )
     .await);
     let mut rebuild = ok!(join_decisions(pool, document).await);
@@ -375,7 +390,7 @@ pub async fn refresh<F, Fut>(
 ) -> SpokeResult<Vec<Rebuild>>
 where
     F: Fn(&DocumentRef, u64) -> Fut,
-    Fut: std::future::Future<Output = SpokeResult<ProjectedShape>>,
+    Fut: Future<Output = SpokeResult<ProjectedShape>>,
 {
     // A compiler-only rebuild advances no version and is not in the list: it refreshes nothing and
     // leaves the inbound index exactly as it stands.
@@ -408,24 +423,23 @@ where
     SpokeResult::Ok(rebuilt)
 }
 
-/// One source document's findings, after ensuring every target its bindings name is at its head.
+/// The ensure half of §5.2's second path: rebuild the inbound index from the store's retained
+/// records, then run the caller's `ensure` — its call into the core catch-up seam — for every
+/// target the source's bindings name.
 ///
-/// The second §5.2 path, and the same computation as [`refresh`]: the target documents are named by
-/// the same derived index, each one is handed to `ensure` — the caller's call into the core catch-up
-/// seam — before the recompute, and the source's findings are then refreshed from its projection.
-/// A read therefore sees the successor a target's own projection would have produced.
-pub async fn read_findings<F, Fut, G, Sh>(
+/// Answers the retained records the recompute takes as its other input, so a caller that ensures
+/// and then rebuilds reads them once. The versions each ensure applies are the caller's to
+/// collect (its `ensure` closure sees them) and turn into one refresh over every source bound to
+/// those targets — §5.2's first path, off the advance this read itself caused.
+pub async fn ensure_targets<F, Fut>(
     pool: &SqlitePool,
     store: &GitDocumentStore,
     source: &DocumentRef,
     ensure: F,
-    shape_of: G,
-) -> SpokeResult<Rebuild>
+) -> SpokeResult<Vec<Retained>>
 where
     F: Fn(&DocumentRef) -> Fut,
-    Fut: std::future::Future<Output = SpokeResult<()>>,
-    G: Fn(&DocumentRef, u64) -> Sh,
-    Sh: std::future::Future<Output = SpokeResult<ProjectedShape>>,
+    Fut: Future<Output = SpokeResult<()>>,
 {
     let records = ok!(retained(store));
     let index = ok!(write_index(pool, store, &records).await);
@@ -441,6 +455,29 @@ where
     for target in &targets {
         ok!(ensure(target).await);
     }
+    SpokeResult::Ok(records)
+}
+
+/// One source document's findings, after ensuring every target its bindings name is at its head.
+///
+/// The second §5.2 path, and the same computation as [`refresh`]: the target documents are named by
+/// the same derived index, each one is handed to `ensure` — the caller's call into the core catch-up
+/// seam — before the recompute, and the source's findings are then refreshed from its projection.
+/// A read therefore sees the successor a target's own projection would have produced.
+pub async fn read_findings<F, Fut, G, Sh>(
+    pool: &SqlitePool,
+    store: &GitDocumentStore,
+    source: &DocumentRef,
+    ensure: F,
+    shape_of: G,
+) -> SpokeResult<Rebuild>
+where
+    F: Fn(&DocumentRef) -> Fut,
+    Fut: Future<Output = SpokeResult<()>>,
+    G: Fn(&DocumentRef, u64) -> Sh,
+    Sh: Future<Output = SpokeResult<ProjectedShape>>,
+{
+    let records = ok!(ensure_targets(pool, store, source, ensure).await);
     refresh_source(pool, store, source, &records, &shape_of).await
 }
 
@@ -467,7 +504,7 @@ async fn refresh_source<F, Fut>(
 ) -> SpokeResult<Rebuild>
 where
     F: Fn(&DocumentRef, u64) -> Fut,
-    Fut: std::future::Future<Output = SpokeResult<ProjectedShape>>,
+    Fut: Future<Output = SpokeResult<ProjectedShape>>,
 {
     let head = ok!(head_of(store, source).await);
     // A head that is gone or tombstoned has no shape to classify against, so every finding of it is
@@ -492,9 +529,13 @@ where
         .expect("the projection supplied the head's shape above");
     let settled: Vec<&Retained> = ok!(settled_records(store, records).await);
     let declared = ok!(declarations(&settled, source, &mut shapes, &at_head).await);
-    let (rows, unclassifiable) =
+    let (rows, unclassifiable, cited) =
         findings_of(source, head.version, &anchors, &shapes, &at_head, &declared);
     ok!(replace_evidence(pool, &source.collection, &source.entry_id, &rows).await);
+    // The shapes this pass classified against outlive the rows it wrote — one per anchor it
+    // could classify — so a later pass reads them from the shape table, whether or not any
+    // finding survived this one.
+    ok!(write_cited_shapes(pool, &source.collection, &source.entry_id, &cited).await);
     let mut rebuild = ok!(join_decisions(pool, source).await);
     rebuild.unclassifiable = unclassifiable;
     SpokeResult::Ok(rebuild)
@@ -517,9 +558,12 @@ fn findings_of(
     shapes: &Shapes<'_>,
     at_head: &Compiled,
     declared: &BTreeMap<String, Declaration>,
-) -> (Vec<Evidence>, Vec<Unclassifiable>) {
+) -> (Vec<Evidence>, Vec<Unclassifiable>, Vec<CitedShape>) {
     let mut rows = Vec::new();
     let mut unclassifiable = Vec::new();
+    // The shape every classifiable anchor cites, collected whether or not the anchor drifts: a
+    // no-drift pass writes no finding row, and the shape must outlive the rows.
+    let mut cited_shapes = Vec::new();
     for anchor in anchors {
         // The very piece this anchor needs: its section's fingerprint, or the version's digest.
         let cited = match anchor.section.as_deref() {
@@ -538,6 +582,14 @@ fn findings_of(
             Some(_) => cited.fingerprint.is_some(),
             None => cited.digest.is_some(),
         };
+        if needed {
+            cited_shapes.push(CitedShape {
+                cited_version: anchor.version,
+                section_id: anchor.section_id(),
+                fingerprint: cited.fingerprint.clone(),
+                digest: cited.digest.clone(),
+            });
+        }
         if !needed {
             unclassifiable.push(Unclassifiable {
                 owner_kind: anchor.owner().kind().to_string(),
@@ -564,7 +616,7 @@ fn findings_of(
             });
         }
     }
-    (rows, unclassifiable)
+    (rows, unclassifiable, cited_shapes)
 }
 
 /// One document's stored findings with their decisions joined, plus the decisions no finding
@@ -904,41 +956,27 @@ impl<'a> Shapes<'a> {
 /// citing the same old version contribute two sections to one shape, which is what keeps the second
 /// from replacing the first.
 ///
-/// A row written before `cited_version` existed contributes nothing; it is not a reason to read the
-/// source, and the anchor that needs it is reported unclassifiable instead.
+/// The shapes live in `anchor_cited_shapes`, written by every classification, so the recompute's
+/// input does not depend on what the previous pass wrote: a no-drift pass deletes the finding
+/// rows, and a shape stored only on a row would die with it.
 async fn cited_shapes(
     pool: &SqlitePool,
     document: &DocumentRef,
 ) -> SpokeResult<BTreeMap<u64, Compiled>> {
-    let rows = sqlx::query(
-        "SELECT section_id, cited_version, cited_fingerprint, cited_digest \
-         FROM finding_evidence \
-         WHERE document_collection = ? AND document_entry_id = ?",
-    )
-    .bind(&document.collection)
-    .bind(&document.entry_id)
-    .fetch_all(pool)
-    .await;
-    let rows = match rows {
-        Ok(rows) => rows,
-        Err(error) => return storage("the cited shapes could not be read", &error),
-    };
+    let rows = ok!(read_cited_shapes(pool, &document.collection, &document.entry_id).await);
     let mut found: BTreeMap<u64, Compiled> = BTreeMap::new();
-    for row in &rows {
-        let Some(version) = row.get::<Option<i64>, _>("cited_version") else {
-            continue;
-        };
-        let version = version as u64;
-        let shape = found.entry(version).or_insert_with(|| Compiled {
-            digest: String::new(),
-            fingerprints: BTreeMap::new(),
-        });
-        if let Some(digest) = row.get::<Option<String>, _>("cited_digest") {
-            shape.digest = digest;
+    for shape in rows {
+        let entry = found
+            .entry(shape.cited_version)
+            .or_insert_with(|| Compiled {
+                digest: String::new(),
+                fingerprints: BTreeMap::new(),
+            });
+        if let Some(digest) = shape.digest {
+            entry.digest = digest;
         }
-        if let Some(fingerprint) = row.get::<Option<String>, _>("cited_fingerprint") {
-            let section: String = row.get("section_id");
-            shape.fingerprints.insert(section, fingerprint);
+        if let Some(fingerprint) = shape.fingerprint {
+            entry.fingerprints.insert(shape.section_id, fingerprint);
         }
     }
     SpokeResult::Ok(found)

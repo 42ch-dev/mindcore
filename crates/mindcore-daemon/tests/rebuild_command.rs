@@ -131,7 +131,7 @@ async fn the_command_rebuilds_a_tenant_the_root_holds() {
     let report = rebuild::rebuild(&fixture.config, TENANT)
         .await
         .expect("the rebuild succeeds");
-    assert_eq!(report.dropped, 10, "every present derived table is dropped");
+    assert_eq!(report.dropped, 11, "every present derived table is dropped");
     assert_eq!(report.replayed, 1, "the tenant's one document is replayed");
 
     let (pool, _store) = reopened(&fixture).await;

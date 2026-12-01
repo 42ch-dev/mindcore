@@ -414,16 +414,17 @@ impl MindKnowledgePort {
         }
     }
 
-    /// §5.2's second path: the served by-id read of a source recomputes its findings after
-    /// ensuring every bound target through the core catch-up.
+    /// §5.2's second path: the served by-id read of a source recomputes its findings through the
+    /// full rebuild, after ensuring every bound target through the core catch-up.
     ///
-    /// The ensure is the walk itself, one target at a time, so the recompute sees each successor
-    /// at the projection the walk just wrote. Every version an ensure applied is collected, and
-    /// one refresh runs over the union before the recompute: a target this read advanced may be
-    /// bound to other sources too, and they are entitled to the same patch without anyone having
-    /// to read them first (§5.2's first path, off the same advance). A target whose cursor is off
-    /// its chain refuses the read — the same `projection_desync` the single walk answers — and
-    /// an anchor the recompute cannot classify refuses it with the anchor named (D25).
+    /// The ensure is the walk itself, one target at a time; every version an ensure applied is
+    /// collected, and one refresh runs over the union — a target this read advanced may be bound
+    /// to other sources too, and they are entitled to the same patch without anyone having to
+    /// read them first. The recompute is then the rebuild: every legal anchor classifies —
+    /// including one that never produced a finding — and the shapes it used are stored, so the
+    /// input never depends on what the previous pass wrote. A target whose cursor is off its
+    /// chain refuses the read — the same `projection_desync` the single walk answers — and an
+    /// anchor that still cannot be classified refuses it with the anchor named (D25).
     async fn findings(
         &self,
         admitted: &Admitted,
@@ -470,11 +471,14 @@ impl MindKnowledgePort {
             let document = document.clone();
             async move { evidence::projected_shape(&pool, &document, version).await }
         };
-        // The recompute runs first and the ensure collects what it applied: this read's own
-        // successors resolve against the target's head either way, and the walk's advance is
-        // then turned into one refresh for every *other* source bound to those targets — the
-        // first path's trigger, off the advance this read itself caused.
-        match evidence::read_findings(&pool, store.as_ref(), &source, ensure, shape_of).await {
+        let records = match evidence::ensure_targets(&pool, store.as_ref(), &source, ensure).await {
+            SpokeResult::Ok(records) => records,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        // The full rebuild, not a patch from the stored rows: every legal anchor classifies and
+        // stores the shape it used, whatever the previous passes left behind — which is what the
+        // refresh below then reads.
+        match evidence::rebuild(&pool, store.as_ref(), &source, &records).await {
             SpokeResult::Ok(rebuild) => {
                 if let Some(reject) = unclassifiable(rebuild.unclassifiable.iter()) {
                     return SpokeResult::Reject(reject);
@@ -486,6 +490,9 @@ impl MindKnowledgePort {
         if advanced.is_empty() {
             return SpokeResult::Ok(());
         }
+        // The advance this read caused is the first path's trigger as well: the other sources
+        // bound to these targets refresh here, once, from the same list — against the shapes the
+        // rebuild of this source just stored.
         match evidence::refresh(&pool, store.as_ref(), &advanced, shape_of).await {
             SpokeResult::Ok(rebuilt) => {
                 if let Some(reject) = unclassifiable(

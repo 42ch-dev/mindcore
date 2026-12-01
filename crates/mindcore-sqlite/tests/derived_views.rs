@@ -13,8 +13,9 @@ use tempfile::TempDir;
 
 use mindcore_sqlite::derived_views::{
     read_cache_identity, read_decisions, read_inbound, read_inbound_by_source, read_review_items,
-    replace_evidence, replace_inbound, write_cache_identity, write_decision, CacheIdentity, Cited,
-    Decision, DecisionStatus, Evidence, FindingKey, Inbound, Owner,
+    replace_evidence, replace_inbound, write_cache_identity, write_cited_shapes, write_decision,
+    CacheIdentity, Cited, CitedShape, Decision, DecisionStatus, Evidence, FindingKey, Inbound,
+    Owner,
 };
 use mindcore_sqlite::projection::{drop_derived, DERIVED_SET};
 use mindcore_sqlite::MindStore;
@@ -492,7 +493,8 @@ async fn migration_0006_applies_to_a_database_at_0001_to_0004_only() {
 
     let tables: Vec<String> = sqlx::query_scalar(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN \
-         ('finding_evidence', 'finding_review_decisions', 'lineage_inbound', 'container_cache_keys') \
+         ('finding_evidence', 'anchor_cited_shapes', 'finding_review_decisions', \
+          'lineage_inbound', 'container_cache_keys') \
          ORDER BY name",
     )
     .fetch_all(&pool)
@@ -501,6 +503,7 @@ async fn migration_0006_applies_to_a_database_at_0001_to_0004_only() {
     assert_eq!(
         tables,
         vec![
+            "anchor_cited_shapes".to_string(),
             "container_cache_keys".to_string(),
             "finding_evidence".to_string(),
             "finding_review_decisions".to_string(),
@@ -540,8 +543,8 @@ async fn the_derived_set_drop_never_names_a_decision_table() {
     );
     assert_eq!(
         DERIVED_SET.len(),
-        10,
-        "the projection's seven names, then the derived views' three: {DERIVED_SET:?}"
+        11,
+        "the projection's seven names, then the derived views' four: {DERIVED_SET:?}"
     );
 
     let (_temp, pool) = store().await;
@@ -582,6 +585,21 @@ async fn the_derived_set_drop_never_names_a_decision_table() {
     )
     .await
     .expect_result("the inbound binding");
+    // One cited shape, the refresh's independent input: it is cleared by the same drop and by
+    // nothing else.
+    write_cited_shapes(
+        &pool,
+        "c1",
+        "spec.source",
+        &[CitedShape {
+            cited_version: 3,
+            section_id: "why".to_string(),
+            fingerprint: Some("0".repeat(32)),
+            digest: None,
+        }],
+    )
+    .await
+    .expect_result("the cited shape");
     // One core projection row, so the drop is proved to clear the core set's tables too.
     sqlx::query(
         "INSERT INTO documents (collection, entry_id, path, version, commit_sha, compiler, \
@@ -606,7 +624,7 @@ async fn the_derived_set_drop_never_names_a_decision_table() {
         .expect_result("drop the derived set by name");
     assert_eq!(
         dropped.len(),
-        10,
+        11,
         "every derived table was dropped by the list"
     );
     // The tables outlive the drop: the migrator records both migrations as applied, so a table

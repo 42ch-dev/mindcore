@@ -802,3 +802,65 @@ async fn a_full_rebuild_restores_the_findings_and_the_decision_still_joins() {
         "the decision is byte-identical across the rebuild"
     );
 }
+
+/// A rebuild whose evidence pass cannot classify an anchor **reports** the anchor on the outcome
+/// (D25): the owner, the section it cites and the version — the names an operator works from.
+///
+/// The anchor here cites a section the document's compiled v1 does not carry, so the classification
+/// has no fingerprint to admit it and the rebuild answers with the anchor named.
+///
+/// Mutation: drop the collection of `unclassifiable` in the evidence pass and the outcome's list
+/// is empty while an anchor went unclassified.
+#[tokio::test]
+async fn a_rebuild_reports_the_anchors_it_cannot_classify() {
+    let t = tenant().await;
+    let doc = document(COLLECTION, "spec.a");
+    publish(&t.store, &doc, 1, 1).await;
+    // An owner anchored to a section the cited version does not carry: no shape can admit it.
+    let payload = serde_json::json!({
+        "body": {"summary": "an anchored owner"},
+        "canonical_name": "ke_ghost name",
+        "entry_id": "ke_ghost",
+        "entry_type": "claim",
+        "extensions": {},
+        "modules": {},
+        "schema_version": 1,
+        "source_anchor": {
+            "schema_version": 1,
+            "source_id": "docs/spec.a.md",
+            "extensions": {"mindcore": {"document_anchor": {
+                "collection": COLLECTION,
+                "entry_id": "spec.a",
+                "version": 1,
+                "section": "ghost",
+            }}},
+        },
+        "status": "confirmed",
+    });
+    sqlx::query(
+        "INSERT INTO knowledge_entries (collection, entry_id, revision, payload, created_at, \
+         updated_at) VALUES (?, 'ke_ghost', 1, ?, '2026-12-01T00:00:00Z', \
+         '2026-12-01T00:00:00Z')",
+    )
+    .bind(COLLECTION)
+    .bind(payload.to_string())
+    .execute(&t.db.pool)
+    .await
+    .expect("the owner row");
+
+    let outcome = expect_ok(rebuild::rebuild(&t.db.pool, &t.store).await, "the rebuild");
+
+    assert_eq!(
+        outcome.unclassifiable.len(),
+        1,
+        "{:?}",
+        outcome.unclassifiable
+    );
+    assert_eq!(outcome.unclassifiable[0].section_id, "ghost");
+    assert_eq!(outcome.unclassifiable[0].version, 1);
+    assert_eq!(
+        outcome.unclassifiable[0].owner_identity,
+        serde_json::json!([COLLECTION, "ke_ghost"]),
+        "the owner is named"
+    );
+}

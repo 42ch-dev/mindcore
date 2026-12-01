@@ -85,7 +85,24 @@ async fn main() -> ExitCode {
                     "mindcore-daemon: rebuilt {} ({} derived tables dropped, {} documents replayed)",
                     args.tenant, report.dropped, report.replayed,
                 );
-                    ExitCode::SUCCESS
+                    // D25's report reaches the operator: an anchor the evidence pass could not
+                    // classify is named, and the command exits non-zero so an unattended rebuild
+                    // cannot pass with part of the derived set unanswered.
+                    for anchor in &report.unclassifiable {
+                        eprintln!(
+                            "mindcore-daemon: unclassifiable anchor: owner {} {} section {:?} \
+                             citing version {}",
+                            anchor.owner_kind,
+                            anchor.owner_identity,
+                            anchor.section_id,
+                            anchor.version,
+                        );
+                    }
+                    if report.unclassifiable.is_empty() {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::from(3)
+                    }
                 }
                 Err(error) => {
                     eprintln!("mindcore-daemon: {error}");

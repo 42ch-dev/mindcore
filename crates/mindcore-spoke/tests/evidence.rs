@@ -2827,9 +2827,9 @@ async fn two_anchors_citing_one_old_version_both_classify() {
 /// A refresh whose cited shape the projection does not hold **reports** the anchor instead of
 /// compiling the source version.
 ///
-/// The row is emptied of its `cited_*` columns, which is the pre-migration state: an anchor whose
-/// shape is then unknown must not produce a finding, must not cost a source read, and must be named
-/// in the report.
+/// The shape table carries no row for the anchor, which is the never-classified state: an anchor
+/// whose shape is then unknown must not produce a finding, must not cost a source read, and must
+/// be named in the report.
 ///
 /// Mutation: fall back to `Shapes::at` and the blob tally is non-zero — the defect §5.2 names.
 #[tokio::test]
@@ -2843,11 +2843,13 @@ async fn an_anchor_with_no_recorded_cited_shape_is_reported_not_compiled() {
         rebuild(&fixture.pool, &fixture.store, &document(), &records).await,
         "the source's projection",
     );
-    // The pre-migration shape: a row with no cited columns.
-    sqlx::query("UPDATE finding_evidence SET cited_version = NULL, cited_fingerprint = NULL")
+    // The never-classified shape: no row for this document's anchors.
+    sqlx::query("DELETE FROM anchor_cited_shapes WHERE collection = ? AND entry_id = ?")
+        .bind(COLLECTION)
+        .bind(DOC)
         .execute(&fixture.pool)
         .await
-        .expect("a pre-migration row");
+        .expect("an anchor without a recorded shape");
 
     publish_document(
         &fixture,
@@ -3119,11 +3121,12 @@ async fn an_anchor_whose_section_the_version_lacks_is_reported() {
         rebuild(&fixture.pool, &fixture.store, &document(), &records).await,
         "the source's projection",
     );
-    // Drop v1's `beta` citation: the version still exists, its `beta` fingerprint does not.
-    sqlx::query("DELETE FROM finding_evidence WHERE section_id = 'beta'")
+    // The shape beta cites was never recorded: a missing finding row no longer takes a stored
+    // shape with it, so the absence is staged on the shape table itself.
+    sqlx::query("DELETE FROM anchor_cited_shapes WHERE section_id = 'beta'")
         .execute(&fixture.pool)
         .await
-        .expect("trim the cited version");
+        .expect("drop the cited shape");
 
     // The rebuild above compiled its own document, as the projection may; the tally starts here.
     fixture.store.reset_blob_reads();
@@ -3179,12 +3182,21 @@ async fn a_whole_document_anchor_without_a_cited_digest_is_reported() {
         rebuild(&fixture.pool, &fixture.store, &document(), &records).await,
         "the source's projection",
     );
-    // Rewrite the row as a section-level one: its digest goes, its fingerprint stays.
-    sqlx::query("UPDATE finding_evidence SET cited_digest = NULL, cited_fingerprint = ?")
-        .bind("0".repeat(32))
-        .execute(&fixture.pool)
-        .await
-        .expect("a section-level row for a whole-document anchor");
+    // The shape the whole-document anchor cites is a section-level one: its digest goes, its
+    // fingerprint stays.
+    sqlx::query(
+        "INSERT INTO anchor_cited_shapes \
+         (collection, entry_id, section_id, cited_version, fingerprint, digest) \
+         VALUES (?, ?, '', 1, ?, NULL) \
+         ON CONFLICT (collection, entry_id, section_id, cited_version) \
+         DO UPDATE SET fingerprint = excluded.fingerprint, digest = excluded.digest",
+    )
+    .bind(COLLECTION)
+    .bind(DOC)
+    .bind("0".repeat(32))
+    .execute(&fixture.pool)
+    .await
+    .expect("a section-level shape for a whole-document anchor");
 
     fixture.store.reset_blob_reads();
     let read = expect_ok(
@@ -3426,5 +3438,108 @@ async fn a_full_rebuild_reports_an_anchor_whose_version_lacks_its_section() {
     assert!(
         stored.is_empty(),
         "the replace wrote nothing for the anchor: {stored:?}"
+    );
+}
+
+/// The review's counter-example, now idempotent: an anchor cites v1, v2 changes the section and
+/// yields a finding, v3 restores v1's content. The recompute that finds no drift deletes the
+/// finding — and a shape that lived only on that row would die with it, leaving the second
+/// recompute unable to classify the anchor it had just classified.
+///
+/// The shapes live in `anchor_cited_shapes`, written by every classification whether or not a
+/// finding survives, so the second recompute is the same computation as the first: no drift, no
+/// finding, nothing reported.
+///
+/// Mutation: recover the cited shapes from the finding rows again, and the second refresh
+/// reports the anchor unclassifiable.
+#[tokio::test]
+async fn a_restored_head_keeps_the_shape_classifiable_across_recomputes() {
+    let fixture = fixture().await;
+    publish(&fixture, &bytes("shared body", "beta body")).await;
+    let records = expect_ok(retained(&fixture.store), "the retained records");
+    insert_entry(
+        &fixture.pool,
+        "ke_a",
+        &entry_payload("ke_a", &anchor(1, Some("alpha")), false),
+    )
+    .await;
+    // The first computation classifies the anchor at its v1 shape: no drift, no finding — and
+    // the shape is stored anyway.
+    let first = expect_ok(
+        rebuild(&fixture.pool, &fixture.store, &document(), &records).await,
+        "the first computation",
+    );
+    assert!(first.items.is_empty(), "no drift at the cited head yet");
+    assert!(
+        first.unclassifiable.is_empty(),
+        "{:?}",
+        first.unclassifiable
+    );
+    // The first computation compiled its own document, as the projection may; the tally starts
+    // here.
+    fixture.store.reset_blob_reads();
+
+    // v2 drifts: the recompute — the one a served read runs — produces the finding, classified
+    // against the stored v1 shape.
+    publish(&fixture, &bytes("changed body", "beta body")).await;
+    let mut projection = Projection::default();
+    projection.record(&fixture, &document(), 2).await;
+    let drifted = expect_ok(
+        read_findings(
+            &fixture.pool,
+            &fixture.store,
+            &document(),
+            |_| async { SpokeResult::Ok(()) },
+            shape_of(&projection),
+        )
+        .await,
+        "the recompute at v2",
+    );
+    assert_eq!(drifted.items.len(), 1, "the v2 drift is a finding");
+
+    // v3 restores v1's content: the recompute deletes the finding — and the shape it classified
+    // against is still there for the next pass. The publish itself reads the base blob, so the
+    // compile tally starts at the recompute.
+    publish(&fixture, &bytes("shared body", "beta body")).await;
+    projection.record(&fixture, &document(), 3).await;
+    fixture.store.reset_blob_reads();
+    let restored = expect_ok(
+        read_findings(
+            &fixture.pool,
+            &fixture.store,
+            &document(),
+            |_| async { SpokeResult::Ok(()) },
+            shape_of(&projection),
+        )
+        .await,
+        "the recompute at v3",
+    );
+    assert!(
+        restored.items.is_empty(),
+        "v3 matches the cited v1: no finding survives"
+    );
+
+    // The second recompute over the same head: the same answer, from the same stored shape.
+    let again = expect_ok(
+        read_findings(
+            &fixture.pool,
+            &fixture.store,
+            &document(),
+            |_| async { SpokeResult::Ok(()) },
+            shape_of(&projection),
+        )
+        .await,
+        "the recompute over the restored head",
+    );
+    assert!(again.items.is_empty(), "{:?}", again.items);
+    assert!(
+        again.unclassifiable.is_empty(),
+        "the shape survived the deleted finding: {:?}",
+        again.unclassifiable
+    );
+    assert_eq!(
+        fixture.store.blob_reads_for(&document()),
+        0,
+        "neither recompute compiled the source"
     );
 }

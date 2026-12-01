@@ -7,10 +7,10 @@
 -- by version number and does not require the sequence to be contiguous (`store.rs:11`). A document
 -- is named here only by `(document_collection, document_entry_id, document_version)`.
 --
--- Three of these tables are derived and dropped by name on a rebuild: `finding_evidence`,
--- `lineage_inbound`, `container_cache_keys`. `finding_review_decisions` is authoritative: a human
--- decision is not a function of any bytes, so no rebuild drops it, reopens it or loses it
--- (`derived-views-and-review.md` §1, §4.2).
+-- Four of these tables are derived and dropped by name on a rebuild: `finding_evidence`,
+-- `anchor_cited_shapes`, `lineage_inbound`, `container_cache_keys`. `finding_review_decisions` is
+-- authoritative: a human decision is not a function of any bytes, so no rebuild drops it, reopens
+-- it or loses it (`derived-views-and-review.md` §1, §4.2).
 
 -- ── Finding evidence (derived) ──
 -- One row per finding: the classification the projection recomputes at the active compiler
@@ -133,3 +133,23 @@ CREATE TABLE container_cache_keys (
 -- Every identity of one path, so a container's stale keys are evicted after a child catches up.
 CREATE INDEX idx_container_cache_keys_path
     ON container_cache_keys (path);
+
+-- ── Cited shapes (derived) ──
+-- The shape each anchor was classified against, stored independently of the finding row. A
+-- recompute that finds no drift deletes the finding, and a shape that lived only on that row
+-- would die with it: the next recompute could no longer classify the anchor it had just
+-- classified (an anchor citing v1, a finding at v2, v3 restoring v1's content). Keyed by the
+-- cited version and the section the anchor names — the empty section for a whole-document
+-- anchor's digest — every classification writes the shape it used and every refresh reads from
+-- here, so the recompute's input no longer depends on what the previous pass wrote. A row is
+-- removed only by the derived-set drop.
+CREATE TABLE anchor_cited_shapes (
+    collection    TEXT NOT NULL CHECK (length(collection) > 0),
+    entry_id      TEXT NOT NULL CHECK (length(entry_id) > 0),
+    section_id    TEXT NOT NULL,
+    cited_version INTEGER NOT NULL CHECK (cited_version >= 1),
+    fingerprint   TEXT CHECK (fingerprint IS NULL OR length(fingerprint) = 32),
+    digest        TEXT CHECK (digest IS NULL OR length(digest) = 32),
+    PRIMARY KEY (collection, entry_id, section_id, cited_version),
+    CHECK (fingerprint IS NOT NULL OR digest IS NOT NULL)
+) WITHOUT ROWID;

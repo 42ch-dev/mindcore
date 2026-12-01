@@ -28,6 +28,11 @@ pub struct RebuildOutcome {
     pub dropped: Vec<String>,
     /// One entry per collection the store's inventory named, in collection order.
     pub collections: Vec<CollectionOutcome>,
+    /// The anchors the evidence pass could not classify — owner kind, identity, section and
+    /// cited version — reported, never silently dropped (D25). Empty once every legal anchor has
+    /// been classified once; a non-empty list means an anchor cites a version the document's
+    /// history does not carry, and the names are what an operator works from.
+    pub unclassifiable: Vec<evidence::Unclassifiable>,
 }
 
 /// Drop the derived set by name, then replay every head from its root (§5.3).
@@ -64,12 +69,15 @@ pub async fn rebuild(pool: &SqlitePool, store: &GitDocumentStore) -> SpokeResult
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
     let mut replayed = Vec::with_capacity(collections.len());
+    let mut unclassifiable = Vec::new();
     for collection in &collections {
         match catch_up_collection(pool, store, collection).await {
             SpokeResult::Ok(outcome) => {
                 for (document, _) in &outcome.documents {
                     match evidence::rebuild(pool, store, document, &retained).await {
-                        SpokeResult::Ok(_) => {}
+                        SpokeResult::Ok(rebuilt) => {
+                            unclassifiable.extend(rebuilt.unclassifiable);
+                        }
                         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
                     }
                 }
@@ -81,5 +89,6 @@ pub async fn rebuild(pool: &SqlitePool, store: &GitDocumentStore) -> SpokeResult
     SpokeResult::Ok(RebuildOutcome {
         dropped,
         collections: replayed,
+        unclassifiable,
     })
 }

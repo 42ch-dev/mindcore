@@ -66,12 +66,12 @@ macro_rules! ok {
     };
 }
 
-/// The tables a rebuild drops, by name: the projection's seven, then the derived views' three.
+/// The tables a rebuild drops, by name: the projection's seven, then the derived views' four.
 ///
 /// A name may be listed before its migration lands: the drop enumerates `sqlite_master` and takes
 /// the intersection, so this list is safe on a tenant that has `0005` but not `0006` (compass D17).
-/// The derived-views plan appended its three names when `0006` landed; this is the one list a
-/// rebuild reads, and adding a derived table means adding its name here in the same change.
+/// The derived-views plan appended its names when `0006` landed; this is the one list a rebuild
+/// reads, and adding a derived table means adding its name here in the same change.
 pub const DERIVED_SET: &[&str] = &[
     "documents",
     "sections",
@@ -81,6 +81,7 @@ pub const DERIVED_SET: &[&str] = &[
     "projection_cursors",
     "projection_meta",
     "finding_evidence",
+    "anchor_cited_shapes",
     "lineage_inbound",
     "container_cache_keys",
 ];

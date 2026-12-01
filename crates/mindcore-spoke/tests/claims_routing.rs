@@ -538,32 +538,6 @@ fn source_document(collection: &str, entry_id: &str) -> DocumentRef {
     }
 }
 
-/// The findings' first computation, through the projection's own path: it is what stores the
-/// `cited_*` shapes a later refresh patches from (§5.2, D25). A refresh never compiles, so a
-/// fixture without this calibration has no shape for its anchors and recomputes nothing.
-async fn seed_findings(harness: &Harness, entry_id: &str) {
-    let store = harness.store().await;
-    let records = expect_ok(
-        mindcore_spoke::entry::evidence::retained(store.as_ref()),
-        "the retained records",
-    );
-    let seeded = expect_ok(
-        mindcore_spoke::entry::evidence::rebuild(
-            &harness.pool,
-            store.as_ref(),
-            &source_document(&harness.collection(), entry_id),
-            &records,
-        )
-        .await,
-        "the findings' first computation",
-    );
-    assert!(
-        !seeded.items.is_empty(),
-        "the seed wrote the findings: {:?}",
-        seeded.items
-    );
-}
-
 /// The stored findings of one document, as `(kind, detail)` pairs.
 async fn stored_findings(
     pool: &SqlitePool,
@@ -2051,7 +2025,6 @@ async fn a_real_catch_up_refreshes_the_source_finding_and_keeps_its_rows() {
     harness.publish_named(ENTRY, SOURCE_V2).await;
     harness.settle_move_from(ENTRY, "op-wiring-move").await;
     harness.insert_anchor("ke_moved", ENTRY, 1).await;
-    seed_findings(&harness, ENTRY).await;
     let collection = harness.collection();
 
     expect_ok(harness.read().await, "the first read projects the source");
@@ -2096,7 +2069,6 @@ async fn a_by_id_read_ensures_each_bound_target_before_it_recomputes() {
     harness.settle_move_from(ENTRY, "op-wiring-move").await;
     harness.reserve_and_publish_target().await;
     harness.insert_anchor("ke_moved", ENTRY, 1).await;
-    seed_findings(&harness, ENTRY).await;
     let collection = harness.collection();
 
     let target_before = expect_ok(
@@ -2146,7 +2118,6 @@ async fn a_rebuild_at_cursor_triggers_no_refresh() {
     harness.settle_move_from(ENTRY, "op-wiring-move").await;
     harness.insert_anchor("ke_moved", ENTRY, 1).await;
     // Seeded before the target exists: the stored successors are empty until a refresh runs.
-    seed_findings(&harness, ENTRY).await;
     let collection = harness.collection();
 
     expect_ok(harness.read().await, "the source's first projection");
@@ -2221,7 +2192,6 @@ async fn an_ensured_target_that_is_desynced_refuses_the_source_read() {
     harness.publish_named(ENTRY, SOURCE_V2).await;
     harness.settle_move_from(ENTRY, "op-wiring-move").await;
     harness.insert_anchor("ke_moved", ENTRY, 1).await;
-    seed_findings(&harness, ENTRY).await;
     // The source is projected first, so the target's read is the only walk this case stages.
     expect_ok(harness.read().await, "project the source");
     harness.reserve_and_publish_target().await;
@@ -2267,13 +2237,17 @@ async fn an_ensure_that_advances_a_shared_target_refreshes_the_other_source() {
     harness.publish_named(other, SOURCE_V2).await;
     harness.settle_move_from(other, "op-wiring-b").await;
     harness.insert_anchor("ke_b", other, 1).await;
-    seed_findings(&harness, ENTRY).await;
-    seed_findings(&harness, other).await;
     harness.reserve_and_publish_target().await;
-    // Both sources are projected by the walk directly, so the only refresh this read can owe
-    // the other source is the one the ensure's own advance triggers.
+    // Both sources are projected and calibrated by their own first walk — `spec.other` has no
+    // claim, so its calibration is the same rebuild a served read would run. Their cited shapes
+    // are in place before the target publishes, so the only refresh this read can owe the other
+    // source is the one the ensure's own advance triggers.
     {
         let store = harness.store().await;
+        let records = expect_ok(
+            mindcore_spoke::entry::evidence::retained(store.as_ref()),
+            "the retained records",
+        );
         for document in [ENTRY, other] {
             expect_ok(
                 mindcore_spoke::entry::catchup::catch_up(
@@ -2284,12 +2258,22 @@ async fn an_ensure_that_advances_a_shared_target_refreshes_the_other_source() {
                 .await,
                 &format!("project {document}"),
             );
+            expect_ok(
+                mindcore_spoke::entry::evidence::rebuild(
+                    &harness.pool,
+                    store.as_ref(),
+                    &source_document(&collection, document),
+                    &records,
+                )
+                .await,
+                &format!("calibrate {document}"),
+            );
         }
     }
 
     expect_ok(harness.read().await, "the read of the first source");
 
-    // The other source was never read; only the ensure's refresh could have patched it.
+    // The other source was not the read one; only the ensure's refresh could have patched it.
     let other_findings = stored_findings(&harness.pool, &collection, other).await;
     assert!(
         names_the_successor(&other_findings),
@@ -2311,7 +2295,6 @@ async fn a_refresh_that_cannot_classify_refuses_and_a_source_read_repairs() {
     harness.publish_named(ENTRY, SOURCE_V2).await;
     harness.settle_move_from(ENTRY, "op-wiring-move").await;
     harness.insert_anchor("ke_moved", ENTRY, 1).await;
-    seed_findings(&harness, ENTRY).await;
     // The target publishes while the source has no projection at all: the refresh's shape read
     // cannot classify, because the projection does not hold the version the head names.
     harness.reserve_and_publish_target().await;
@@ -2337,33 +2320,31 @@ async fn a_refresh_that_cannot_classify_refuses_and_a_source_read_repairs() {
     );
 }
 
-/// A read whose recompute cannot classify an anchor — no stored cited shape for the version its
-/// owner cites — refuses and names the anchor, instead of answering one finding short (D25).
+/// The served source read runs the full rebuild: an anchor that never produced a finding — no
+/// stored cited shape, no calibration pass — still classifies, its finding is written, and the
+/// shape it used is stored for the refreshes that follow.
 ///
-/// Mutation: discard `unclassifiable` at the served entry points and the read answers.
+/// Mutation: serve the recompute as a patch from the stored rows instead, and the anchor has no
+/// shape to classify against — the read refuses with `evidence_unclassifiable`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_read_with_a_missing_cited_shape_refuses_and_names_the_anchor() {
+async fn a_source_read_classifies_an_anchor_that_was_never_calibrated() {
     let harness = Harness::open().await;
     harness.reserve(WRITER, REQUEST).await;
     harness.publish_named(ENTRY, SOURCE_V1).await;
     harness.publish_named(ENTRY, SOURCE_V2).await;
     harness.settle_move_from(ENTRY, "op-wiring-move").await;
-    // No seed: nothing has stored the shape at v1 the anchor cites.
     harness.insert_anchor("ke_moved", ENTRY, 1).await;
+    // No calibration: nothing has classified this anchor, and no cited shape is stored.
+    harness.reserve_and_publish_target().await;
 
-    let refused = expect_refused(harness.read().await, "the read");
-    assert_eq!(reason(&refused), Some("evidence_unclassifiable"));
-    let named = refused
-        .details
-        .as_ref()
-        .expect("the refusal details")
-        .get("unclassifiable")
-        .expect("the named anchors");
-    assert_eq!(named[0]["section_id"], json!("alpha"));
-    assert_eq!(named[0]["version"], json!(1));
+    expect_ok(harness.read().await, "the first source read");
 
-    // The report names the repair: the findings' first computation restores the cited shapes,
-    // and the same read then answers.
-    seed_findings(&harness, ENTRY).await;
-    expect_ok(harness.read().await, "the read after the repair");
+    // The anchor classified on the rebuild path — the projection compiled the cited version —
+    // and the successor resolved against the target's chain.
+    let collection = harness.collection();
+    let findings = stored_findings(&harness.pool, &collection, ENTRY).await;
+    assert!(
+        names_the_successor(&findings),
+        "the never-calibrated anchor classified: {findings:?}"
+    );
 }
