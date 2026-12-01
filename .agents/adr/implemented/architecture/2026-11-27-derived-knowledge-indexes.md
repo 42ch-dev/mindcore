@@ -1,6 +1,6 @@
 # ADR: SQLite holds disposable projections with a cursor per document
 
-Status: proposed — no projection table, cursor or catch-up path exists; the shape is agreed and unimplemented
+Status: implemented — the projection, its cursor, catch-up, the compiler stamp, adoption, the derived views and the refresh obligation ship in iteration 021
 Date: 2026-11-27
 Scope: Which derived data SQLite may hold, which state must survive a rebuild, how a document with no cursor is discovered, and how a crash between a commit and its projection is repaired
 Related: `2026-11-27-per-document-versioning.md`, `2026-11-27-bare-git-knowledge-store.md`, `2026-11-27-canonical-knowledge-format.md`, `2026-11-27-hybrid-knowledge-index-strategy.md`, `2026-11-27-stable-section-identity-and-drift.md`
@@ -15,7 +15,7 @@ A second gap was not a crash window but a discovery window. A document's first h
 
 The researched design kept one cursor and one sequence per Mind. That is superseded: a per-Mind cursor advances when any document changes, so an unrelated write forces every reader of the Mind to catch up, and the cursor becomes the shared sequence that `2026-11-27-per-document-versioning.md` rejects.
 
-## Proposal
+## Decision
 
 Each tenant will have one SQLite authority database, selected before any Mind or collection lookup, holding derived projections and a named set of authoritative state. Per-document cursors, claims, receipts and projection state will live inside that tenant's database; no cursor, claim, grant, receipt or projection will be queried across tenants. The two kinds of state will never be confused.
 
@@ -46,7 +46,7 @@ Each tenant will have one SQLite authority database, selected before any Mind or
 - **A separate event log replayed into projections.** The commit chain already is the log; a second log would need its own ordering and reconciliation. Rejected.
 - **Treat review decisions as derived and re-derive them from evidence.** They cannot be: a human decision is not a function of the bytes. Rejected explicitly, which is why the authoritative set is named.
 
-## Acceptance criteria
+## Consequences
 
 - A commit followed by a read of that document will return the committed version, with the projection advanced by catch-up.
 - Applying the same `(version, commit)` twice will write once; a different commit at the same version will be refused as a desync.
