@@ -403,6 +403,24 @@ async fn write_index(
     SpokeResult::Ok(rows)
 }
 
+/// The sources bound to each target, per the inbound index rebuilt from the store's records.
+///
+/// A pending obligation names a **target**; what a refresh does is recompute that target's bound
+/// **sources**. So "is this target's debt discharged" is a question about those sources, not about
+/// the target's own classification — a caller that asked the target instead would clear the debt
+/// of a target whose source still has an unclassifiable anchor.
+///
+/// Every settled move or split binding contributes one row, so this is the same index the refresh
+/// derives; a caller that also needs the rows should pass them rather than rebuilding twice
+/// (`write_index` writes the table as a side effect, which a rebuild has just emptied).
+pub async fn inbound_index(
+    pool: &SqlitePool,
+    store: &GitDocumentStore,
+    records: &[Retained],
+) -> SpokeResult<Vec<Inbound>> {
+    write_index(pool, store, records).await
+}
+
 /// Refreshes the source findings of every document whose projection advanced (§5.2).
 ///
 /// **The obligation is read from the database, not from the caller.** Every step that advances a

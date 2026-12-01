@@ -2715,6 +2715,114 @@ async fn a_retry_that_advances_nothing_still_drains_the_obligation() {
     );
 }
 
+/// The collection path drains a leftover obligation with **no new advance at all**.
+///
+/// `list_scoped_knowledge_entries` reaches `ensured`, whose walk adopts and reindexes rather than
+/// advancing: after a failed pass the collection is already at its heads, so `advanced` is empty
+/// on every document and only the pending table remembers the debt. An early return on an empty
+/// advance in `ensured` would leave the other source stale with nothing left to retrigger it.
+///
+/// Mutation: restore `if advanced.is_empty() { return Ok(()) }` in `ensured`, and the other
+/// source keeps its unpublished successor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_collection_read_with_no_new_advance_drains_the_obligation() {
+    let harness = Harness::open().await;
+    let collection = harness.collection();
+    let other = "spec.other";
+    harness.reserve(WRITER, REQUEST).await;
+    harness.publish_named(ENTRY, SOURCE_V1).await;
+    harness.publish_named(ENTRY, SOURCE_V2).await;
+    harness
+        .settle_move_from(ENTRY, TARGET, "op-collection-a")
+        .await;
+    harness.insert_anchor("ke_a", ENTRY, 1).await;
+    harness.publish_named(other, SOURCE_V1).await;
+    harness.publish_named(other, SOURCE_V2).await;
+    harness
+        .settle_move_from(other, TARGET, "op-collection-b")
+        .await;
+    harness.insert_anchor("ke_b", other, 1).await;
+    {
+        let store = harness.store().await;
+        let records = expect_ok(
+            mindcore_spoke::entry::evidence::retained(store.as_ref()),
+            "the retained records",
+        );
+        for document in [ENTRY, other] {
+            let source = source_document(&collection, document);
+            expect_ok(
+                mindcore_spoke::entry::catchup::catch_up(&harness.pool, store.as_ref(), &source)
+                    .await,
+                &format!("project {document}"),
+            );
+            expect_ok(
+                mindcore_spoke::entry::evidence::rebuild(
+                    &harness.pool,
+                    store.as_ref(),
+                    &source,
+                    &records,
+                )
+                .await,
+                &format!("calibrate {document}"),
+            );
+        }
+        // Every head the collection walk will enumerate is projected, so the collection read below
+        // advances nothing at all — which is the whole point of the case.
+        expect_ok(
+            mindcore_spoke::entry::catchup::catch_up_collection(
+                &harness.pool,
+                store.as_ref(),
+                &collection,
+            )
+            .await,
+            "project the collection",
+        );
+    }
+    harness.reserve_and_publish_target().await;
+
+    // A failing pass, so a row is left owed: the source read refuses on its ghost anchor.
+    harness.insert_anchor("ke_ghost", ENTRY, 999).await;
+    let refused = expect_refused(harness.read().await, "the read that fails");
+    assert_eq!(reason(&refused), Some("evidence_unclassifiable"));
+    let owed = expect_ok(
+        mindcore_sqlite::projection::read_pending_refreshes(&harness.pool).await,
+        "the pending rows after the failure",
+    );
+    assert!(
+        owed.contains(&(collection.clone(), TARGET.to_owned(), 1)),
+        "the failed pass left the target's obligation: {owed:?}"
+    );
+    // The failing anchor goes away, so the collection read can finish.
+    sqlx::query("DELETE FROM knowledge_entries WHERE entry_id = 'ke_ghost'")
+        .execute(&harness.pool)
+        .await
+        .expect("drop the invalid anchor");
+
+    // The collection read: every head is already at its cursor, so it advances nothing and only
+    // the pending row can tell it what it owes.
+    expect_ok(
+        harness
+            .port
+            .list_scoped_knowledge_entries(&bound_scope(WRITER))
+            .await,
+        "the collection read",
+    );
+
+    let drained = stored_findings(&harness.pool, &collection, other).await;
+    assert!(
+        names_the_successor(&drained),
+        "the collection read drained the obligation: {drained:?}"
+    );
+    assert!(
+        expect_ok(
+            mindcore_sqlite::projection::read_pending_refreshes(&harness.pool).await,
+            "the pending rows after the collection read",
+        )
+        .is_empty(),
+        "the collection read discharged the obligation"
+    );
+}
+
 /// The other gap kind reaches the served refusal too, with the repair that applies: an anchor
 /// citing a section the **partial** cited shape has no entry for is recoverable — the projection
 /// compiled only the sections some anchor already cited — so the message offers the read that

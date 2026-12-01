@@ -234,20 +234,81 @@ async fn a_database_written_by_the_published_set_reopens_through_the_appended_fi
         .await;
 }
 
+/// The SHA-384 SQLx stores for each migration that shipped **before** `0007`, as the bytes stood
+/// when they were published.
+///
+/// This is the pin: a test that rebuilt the "old" set from today's files would record today's
+/// checksums and reopen against exactly the same ones, so editing an already-applied migration
+/// could never fail it. Comparing the live files against these constants is what makes that edit
+/// loud.
+const PUBLISHED_CHECKSUMS: [(i64, &str); 6] = [
+    (
+        1,
+        "997c56db510c01fccbe6dc4a615a52016cad89be6e3a510858b360d66fcf2cd0d2cba22bf9905c8ef9b9cf64c3377428",
+    ),
+    (
+        2,
+        "5f0ec910dda28a08dbb98b16e001d6fc37f0f2377bc0772b1d8d12f3f2352684d2963b622a79d6ac1cc69e962595609d",
+    ),
+    (
+        3,
+        "231d529c4601c550698188095df71d3a13ec1f36803bdaeac4b388c601797c13bb1879b33d5d0233d59d2d81801616b2",
+    ),
+    (
+        4,
+        "78c434f0bea11fd13d1884590adbf959e07aff080a5754d8dd17185f9af3bb8dd8e7c7383cd83af4a6fe0fed63332f10",
+    ),
+    (
+        5,
+        "a4a64cc3421799308fe40edc486755a2b04705b77818ebe21f6a27c26b67108aad15656ae8b91b76b1fe7f249ffb9820",
+    ),
+    (
+        6,
+        "1e94c2ac36016ce9fdac378b47855d5992b5b1dd5819171f3a998dc85e0d244472145df6e6a846d54a4df92b4a8bee86",
+    ),
+];
+
+/// Every migration up to `0006` still hashes to what was published.
+///
+/// Mutation: edit any of `0001`–`0006` (append a table, fix a typo) and this fails, naming the
+/// version — the edit an authority that already applied it cannot survive.
+#[test]
+fn the_published_migrations_are_byte_identical() {
+    let embedded = sqlx::migrate!("./migrations");
+    for (version, published) in PUBLISHED_CHECKSUMS {
+        let live = embedded
+            .migrations
+            .iter()
+            .find(|migration| migration.version == version)
+            .unwrap_or_else(|| panic!("migration {version} is in the embedded set"));
+        let hex = live.checksum.iter().fold(String::new(), |mut out, byte| {
+            use std::fmt::Write;
+            write!(out, "{byte:02x}").expect("a hex digit writes");
+            out
+        });
+        assert_eq!(
+            hex, published,
+            "migration {version}'s bytes changed after it was published; an authority that \
+             applied it cannot open. Add a new migration instead."
+        );
+    }
+}
+
 /// An authority that already applied `0006` opens and takes `0007`.
 ///
 /// SQLx records a migration's checksum and refuses the whole set when an applied file's bytes
 /// changed, so a table appended to an already-published `0006` would make this database
 /// unopenable — the failure this test exists to catch.
 ///
-/// Mutation: append the pending table to `0006` again, and the `MindStore::open` below fails with
-/// `VersionMismatch` instead of applying `0007`.
+/// Mutation: append the pending table to `0006` again, and either the pinned checksum above fails
+/// or the `MindStore::open` below refuses with `VersionMismatch`.
 #[tokio::test]
 async fn a_database_that_applied_0006_takes_0007() {
     let temp = tempfile::tempdir().expect("private temporary root");
     let path = temp.path().join("mindcore.db");
 
-    // The set as it stood before this iteration: everything through `0006`, nothing after.
+    // The set as it stood before this iteration: everything through `0006`, nothing after. Its
+    // bytes are pinned above, so this can only ever be the published `0006`.
     let embedded = sqlx::migrate!("./migrations");
     let published = sqlx::migrate::Migrator {
         migrations: std::borrow::Cow::Owned(

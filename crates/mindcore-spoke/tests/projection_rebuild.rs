@@ -865,23 +865,36 @@ async fn a_rebuild_reports_the_anchors_it_cannot_classify() {
     );
 }
 
-/// A rebuild discharges only what its own classification finished: a document whose evidence pass
-/// reported a gap keeps the obligation the replay recorded for it, so the next access retries —
-/// the same rule a refresh follows.
+/// A pending row names a **target**; a refresh uses it to recompute that target's bound
+/// **sources**. So a target's debt is discharged when every source bound to it classified, never
+/// by the target's own pass being clean — the two differ exactly when the source is what carries
+/// the unclassifiable anchor.
 ///
-/// Driven through the real entry point, `rebuild::rebuild`, because the bug this pins was a
-/// discharge list built from every replayed document regardless of what the pass said.
+/// Here `spec.target` classifies cleanly while `spec.source`, which declares a move into it,
+/// carries an anchor no version can admit. The target's row must survive: clearing it would leave
+/// that source's gap with nothing to retrigger it, because the next read finds the target
+/// `Current`.
 ///
-/// Mutation: discharge every replayed document (`outcome_documents` over the whole set), and the
-/// pending row for the unclassifiable document is gone after the rebuild.
+/// Driven through the real entry point, `rebuild::rebuild`, because the bug was a discharge list
+/// built from the wrong set of documents.
+///
+/// Mutation: discharge by the replayed document's own classification, and the target's row is gone
+/// after the rebuild.
 #[tokio::test]
-async fn a_rebuild_keeps_the_obligation_of_a_document_it_could_not_classify() {
+async fn a_rebuild_keeps_a_targets_obligation_while_a_bound_source_has_a_gap() {
     let t = tenant().await;
-    let doc = document(COLLECTION, "spec.a");
+    let target = document(COLLECTION, "spec.target");
+    let source = document(COLLECTION, "spec.source");
+    publish(&t.store, &target, 1, 1).await;
+    publish(&t.store, &source, 1, 1).await;
+    // The source declares a move of its `alpha` into the target's `beta`.
+    settled_move(&t, &source, &target).await;
+    // A clean source bound to the same target, so the case cannot pass by "no source at all".
     let clean = document(COLLECTION, "spec.clean");
-    publish(&t.store, &doc, 1, 1).await;
     publish(&t.store, &clean, 1, 1).await;
-    // `spec.a`'s owner anchors to a section no version carries: its evidence pass reports a gap.
+    settled_move(&t, &clean, &target).await;
+    // `spec.source`'s owner anchors to a section no version carries: its pass reports a gap, the
+    // target's own pass does not.
     let payload = serde_json::json!({
         "body": {"summary": "an anchored owner"},
         "canonical_name": "ke_ghost name",
@@ -892,10 +905,10 @@ async fn a_rebuild_keeps_the_obligation_of_a_document_it_could_not_classify() {
         "schema_version": 1,
         "source_anchor": {
             "schema_version": 1,
-            "source_id": "docs/spec.a.md",
+            "source_id": "docs/spec.source.md",
             "extensions": {"mindcore": {"document_anchor": {
                 "collection": COLLECTION,
-                "entry_id": "spec.a",
+                "entry_id": "spec.source",
                 "version": 1,
                 "section": "ghost",
             }}},
@@ -917,8 +930,13 @@ async fn a_rebuild_keeps_the_obligation_of_a_document_it_could_not_classify() {
     assert_eq!(
         outcome.unclassifiable.len(),
         1,
-        "the rebuild reported the gap it could not classify: {:?}",
+        "the rebuild reported the source's gap: {:?}",
         outcome.unclassifiable
+    );
+    assert_eq!(
+        outcome.unclassifiable[0].owner_identity,
+        serde_json::json!([COLLECTION, "ke_ghost"]),
+        "the gap is the source's anchor"
     );
 
     let pending = expect_ok(
@@ -926,11 +944,106 @@ async fn a_rebuild_keeps_the_obligation_of_a_document_it_could_not_classify() {
         "the pending rows after the rebuild",
     );
     assert!(
-        pending.contains(&(COLLECTION.to_owned(), "spec.a".to_owned(), 1)),
-        "the document that could not classify keeps its obligation: {pending:?}"
+        pending
+            .iter()
+            .any(|(collection, entry_id, _)| collection == COLLECTION && entry_id == "spec.target"),
+        "the target whose bound source has a gap keeps its obligation: {pending:?}"
     );
     assert!(
-        !pending.contains(&(COLLECTION.to_owned(), "spec.clean".to_owned(), 1)),
-        "the document that classified completely was discharged: {pending:?}"
+        !pending
+            .iter()
+            .any(|(collection, entry_id, _)| collection == COLLECTION && entry_id == "spec.clean"),
+        "the clean source's own advance was discharged: {pending:?}"
     );
+
+    // And the retry the row exists for: a later read of the target drains it, and the source's
+    // gap is reported again rather than silently dropped.
+    let retry = catch_up(&t.db.pool, t.store.as_ref(), &target).await;
+    expect_ok(retry, "the retry's walk");
+    let refreshed = mindcore_spoke::entry::evidence::refresh(
+        &t.db.pool,
+        t.store.as_ref(),
+        &[],
+        |document, version| {
+            let pool = t.db.pool.clone();
+            let document = document.clone();
+            async move {
+                mindcore_spoke::entry::evidence::projected_shape(&pool, &document, version).await
+            }
+        },
+    )
+    .await;
+    let rebuilt = expect_ok(refreshed, "the retry's refresh");
+    assert!(
+        rebuilt
+            .iter()
+            .flat_map(|source| source.unclassifiable.iter())
+            .any(|anchor| anchor.owner_identity == serde_json::json!([COLLECTION, "ke_ghost"])),
+        "the retry reports the source's gap again"
+    );
+    assert!(
+        expect_ok(
+            projection::read_pending_refreshes(&t.db.pool).await,
+            "the pending rows after the retry",
+        )
+        .iter()
+        .any(|(collection, entry_id, _)| collection == COLLECTION && entry_id == "spec.target"),
+        "a gap leaves the target's row owed, exactly as before the rebuild"
+    );
+}
+
+/// One settled move of `source`'s `alpha` into `target`'s `beta`, the way the store's own path
+/// settles a declaration: record, deciding batch, settlement pass.
+async fn settled_move(t: &Tenant, source: &DocumentRef, target: &DocumentRef) {
+    use mindcore_spi::knowledge::{LineageBinding, LineageKind, LineageRecord};
+
+    // One operation id per source: the record's ref is keyed by it, so a second source needs its
+    // own.
+    let operation = format!("op-rebuild-{}", source.entry_id);
+    let record = LineageRecord {
+        operation_id: operation.clone(),
+        bindings: vec![LineageBinding {
+            document: source.clone(),
+            from_section: "alpha".to_string(),
+            to_section: "beta".to_string(),
+            kind: LineageKind::Move,
+            target: Some(target.clone()),
+        }],
+    };
+    t.store
+        .write_lineage(&record)
+        .await
+        .expect("the lineage record");
+    let attempt = t.store.begin_attempt().await.expect("an attempt");
+    // A batch needs a target to advance; advance one per operation so a second settlement is not
+    // a second create.
+    let elsewhere = document(COLLECTION, &format!("elsewhere-{}", source.entry_id));
+    let base = t
+        .store
+        .head(&elsewhere)
+        .await
+        .expect("the head")
+        .map(|head| head.version);
+    let staged = t
+        .store
+        .stage(StageRequest {
+            document: &elsewhere,
+            path: &format!("docs/{}.md", elsewhere.entry_id),
+            bytes: &bytes(&elsewhere.entry_id, "1"),
+            expected_base: base,
+            attempt: &attempt,
+        })
+        .await
+        .expect("the staged batch target");
+    t.store
+        .publish_batch(
+            &operation,
+            &attempt,
+            std::slice::from_ref(&staged),
+            Some(&record),
+            false,
+        )
+        .await
+        .expect("the deciding batch");
+    t.store.settle_pending().expect("the settlement pass");
 }

@@ -12,6 +12,8 @@
 //! Because the drop takes the cursors with it, a rebuild also clears the `desync` window: the
 //! refusal is a cursor-only state, and a rebuild has none left to refuse.
 
+use std::collections::BTreeSet;
+
 use mindcore_knowledge::store::GitDocumentStore;
 use mindcore_sqlite::projection;
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
@@ -75,28 +77,31 @@ pub async fn rebuild(pool: &SqlitePool, store: &GitDocumentStore) -> SpokeResult
     };
     let mut replayed = Vec::with_capacity(collections.len());
     let mut unclassifiable = Vec::new();
-    // The documents whose classification came back complete. A document that reported a gap is
-    // not one of them: its evidence pass did not finish the job a refresh would have done, so the
-    // obligation the replay recorded for it is still owed.
-    let mut discharged: Vec<(String, String, u64)> = Vec::new();
+    // Every document whose evidence pass reported a gap, by document. This is what decides a
+    // pending target's discharge, because a refresh reaches a target's **sources** through it.
+    let mut gapped: BTreeSet<(String, String)> = BTreeSet::new();
+    // Every document the replay advanced, at the version the replay recorded.
+    let mut advanced: Vec<(String, String, u64)> = Vec::new();
     for collection in &collections {
         match catch_up_collection(pool, store, collection).await {
             SpokeResult::Ok(outcome) => {
                 for (document, answer) in &outcome.documents {
+                    if let CatchUpOutcome::Applied { advanced: moved } = answer {
+                        advanced.extend(moved.iter().map(|(document, version)| {
+                            (
+                                document.collection.clone(),
+                                document.entry_id.clone(),
+                                *version,
+                            )
+                        }));
+                    }
                     match evidence::rebuild(pool, store, document, &retained).await {
                         SpokeResult::Ok(rebuilt) => {
-                            if rebuilt.unclassifiable.is_empty() {
-                                if let CatchUpOutcome::Applied { advanced } = answer {
-                                    discharged.extend(advanced.iter().map(
-                                        |(document, version)| {
-                                            (
-                                                document.collection.clone(),
-                                                document.entry_id.clone(),
-                                                *version,
-                                            )
-                                        },
-                                    ));
-                                }
+                            if !rebuilt.unclassifiable.is_empty() {
+                                gapped.insert((
+                                    document.collection.clone(),
+                                    document.entry_id.clone(),
+                                ));
                             }
                             unclassifiable.extend(rebuilt.unclassifiable);
                         }
@@ -108,9 +113,28 @@ pub async fn rebuild(pool: &SqlitePool, store: &GitDocumentStore) -> SpokeResult
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         }
     }
-    // Only what classified completely is discharged, and at the exact version the replay recorded:
-    // a document that reported a gap keeps its row for the next access, exactly as a refresh that
-    // reported one does.
+    // A target's debt is discharged when **every source bound to it** classified cleanly, not when
+    // the target itself did. The two differ whenever a source's anchor is the thing that could not
+    // be classified: the target's own pass is clean, the refresh of that source is not, and
+    // clearing the target's row would then leave the source's gap with nothing protecting it —
+    // the next read would find the target `Current` and never retry.
+    let sources_of = match evidence::inbound_index(pool, store, &retained).await {
+        SpokeResult::Ok(index) => index,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    let discharged: Vec<(String, String, u64)> = advanced
+        .into_iter()
+        .filter(|(collection, entry_id, _)| {
+            sources_of
+                .iter()
+                .filter(|row| {
+                    row.target_collection == *collection && row.target_entry_id == *entry_id
+                })
+                .all(|row| {
+                    !gapped.contains(&(row.source_collection.clone(), row.source_entry_id.clone()))
+                })
+        })
+        .collect();
     match projection::clear_refreshes(pool, &discharged).await {
         SpokeResult::Ok(()) => {}
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
