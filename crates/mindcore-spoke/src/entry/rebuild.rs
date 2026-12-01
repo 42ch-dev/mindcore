@@ -13,6 +13,7 @@
 //! refusal is a cursor-only state, and a rebuild has none left to refuse.
 
 use mindcore_knowledge::store::GitDocumentStore;
+use mindcore_spi::knowledge::DocumentRef;
 use mindcore_sqlite::projection;
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
 use sqlx::SqlitePool;
@@ -49,6 +50,11 @@ pub struct RebuildOutcome {
 /// (`evidence::rebuild`), which is what puts the derived set back and rejoins every surviving
 /// review decision. A refusal there propagates: half a rebuilt authority is not an answer, and
 /// the drop-and-replay is repeatable.
+///
+/// The replay advances every cursor through the same transactions any other step uses, so it
+/// records the same refresh obligations. They are discharged here — the rebuild classifies every
+/// document itself, which is exactly what a refresh would have done — and a refusal leaves them
+/// for the next access, which is the same recovery every other path gets.
 pub async fn rebuild(pool: &SqlitePool, store: &GitDocumentStore) -> SpokeResult<RebuildOutcome> {
     let dropped = match projection::drop_derived(pool).await {
         SpokeResult::Ok(dropped) => dropped,
@@ -86,9 +92,32 @@ pub async fn rebuild(pool: &SqlitePool, store: &GitDocumentStore) -> SpokeResult
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         }
     }
+    // The replay's advances owed refreshes that the per-document classification above has already
+    // discharged; a refusal returned before this point left them, as it should.
+    let discharged: Vec<(String, String)> = outcome_documents(&replayed)
+        .into_iter()
+        .map(|document| (document.collection, document.entry_id))
+        .collect();
+    match projection::clear_refreshes(pool, &discharged).await {
+        SpokeResult::Ok(()) => {}
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    }
     SpokeResult::Ok(RebuildOutcome {
         dropped,
         collections: replayed,
         unclassifiable,
     })
+}
+
+/// Every document the replay reported, in replay order.
+fn outcome_documents(replayed: &[CollectionOutcome]) -> Vec<DocumentRef> {
+    replayed
+        .iter()
+        .flat_map(|collection| {
+            collection
+                .documents
+                .iter()
+                .map(|(document, _)| document.clone())
+        })
+        .collect()
 }

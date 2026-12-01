@@ -150,6 +150,20 @@ fn anchor(version: u64, section: Option<&str>) -> Value {
     anchor
 }
 
+/// One anchor object naming `entry_id`, at `version`, anchored to `section` (`None` = the whole
+/// document).
+fn anchor_of(entry_id: &str, version: u64, section: Option<&str>) -> Value {
+    let mut anchor = json!({
+        "collection": COLLECTION,
+        "entry_id": entry_id,
+        "version": version,
+    });
+    if let Some(section) = section {
+        anchor["section"] = json!(section);
+    }
+    anchor
+}
+
 /// A `knowledge_entries` payload carrying `anchor` at the one place a `SourceAnchor` can hold it.
 /// `adopted` adds the adoption anchor that makes the row an adopted copy rather than a fact.
 fn entry_payload(entry_id: &str, anchor: &Value, adopted: bool) -> String {
@@ -3409,6 +3423,192 @@ async fn a_disappearing_target_restores_the_unpublished_field_set() {
             "targets": [{"collection": COLLECTION, "entry_id": "spec.target", "section": "beta"}],
         }),
         "the companion carries exactly the missing target, and no successor member"
+    );
+}
+
+/// Three sources bound to one target, and the **first** of them cannot classify: the other two
+/// still refresh, because the obligation is one row per target and a source that reports a gap
+/// leaves its row for the next access rather than stopping the pass.
+///
+/// Mutation: stop the source loop at the first source that reports a gap, and the two sources
+/// after it keep the unpublished successor their calibration wrote — nothing else will retrigger
+/// them, because the target's cursor reads `Current` by then.
+#[tokio::test]
+async fn a_refresh_whose_first_source_refuses_still_refreshes_the_others() {
+    let fixture = fixture().await;
+    // The source and the move that empties its `alpha`.
+    publish(&fixture, &bytes("shared body", "beta body")).await;
+    publish(
+        &fixture,
+        b"---\ncanonical_path: docs/spec.source\nsummary: Evidence fixture\n---\n\n\
+          # Evidence Fixture\n\n## Beta {#beta kind=note}\n\nbeta body\n",
+    )
+    .await;
+    insert_entry(
+        &fixture.pool,
+        "ke_moved",
+        &entry_payload("ke_moved", &anchor(1, Some("alpha")), false),
+    )
+    .await;
+    let target = other("spec.target");
+    // Two more sources bound to the same target by the same settled record. `spec.aaa` sorts
+    // before this document and `spec.zzz` after, so the refusing source is refreshed first and one
+    // of the others is refreshed only if the pass goes on. Each has two versions — `alpha` is
+    // published and then dropped — so an anchor citing v1's `alpha` is a real deletion.
+    let mut bindings = vec![movement(LineageKind::Move, "alpha", &target, "beta")];
+    for entry_id in ["spec.aaa", "spec.zzz"] {
+        let source = other(entry_id);
+        for (summary, body) in [
+            ("first", format!("# {entry_id}\n\n## Alpha {{#alpha kind=note}}\n\n{entry_id} alpha\n\n## Beta {{#beta kind=note}}\n\n{entry_id} body\n")),
+            ("second", format!("# {entry_id}\n\n## Beta {{#beta kind=note}}\n\n{entry_id} body\n")),
+        ] {
+            publish_document(
+                &fixture,
+                &source,
+                format!(
+                    "---\ncanonical_path: docs/{entry_id}\nsummary: {entry_id} {summary}\n---\n\n{body}"
+                )
+                .as_bytes(),
+            )
+            .await;
+        }
+        // `spec.aaa`'s anchor names a section its version never carried — a version whose shape
+        // the projection holds — so the gap is an invalid reference that must not stop the pass.
+        // `spec.zzz`'s cites v1's `alpha`, which v2 dropped: a real deletion.
+        let (version, section) = if entry_id == "spec.aaa" {
+            (2, "neverseen")
+        } else {
+            (1, "alpha")
+        };
+        insert_entry(
+            &fixture.pool,
+            &format!("ke_{entry_id}"),
+            &entry_payload(
+                &format!("ke_{entry_id}"),
+                &anchor_of(entry_id, version, Some(section)),
+                false,
+            ),
+        )
+        .await;
+        bindings.push(LineageBinding {
+            document: source,
+            from_section: "alpha".to_string(),
+            to_section: "beta".to_string(),
+            kind: LineageKind::Move,
+            target: Some(target.clone()),
+        });
+    }
+    settled(&fixture, "op-move-three", bindings).await;
+
+    let mut projection = Projection::default();
+    projection.record(&fixture, &document(), 2).await;
+    for entry_id in ["spec.aaa", "spec.zzz"] {
+        projection.record(&fixture, &other(entry_id), 1).await;
+        projection.record(&fixture, &other(entry_id), 2).await;
+    }
+    let records = expect_ok(retained(&fixture.store), "the retained records");
+    for entry_id in ["spec.source", "spec.aaa", "spec.zzz"] {
+        let source = other(entry_id);
+        expect_ok(
+            rebuild(&fixture.pool, &fixture.store, &source, &records).await,
+            &format!("project {entry_id}"),
+        );
+    }
+
+    publish_document(
+        &fixture,
+        &target,
+        b"---\ncanonical_path: docs/spec.target\nsummary: Target\n---\n\n\
+          # Target\n\n## Beta {#beta kind=note}\n\nshared body\n",
+    )
+    .await;
+    projection.record(&fixture, &target, 1).await;
+    // The target's own walk is what commits its advance, and with it the refresh obligation. The
+    // refresh below is called with **no** caller-supplied advance at all: the row is the only
+    // thing that can tell it what it owes.
+    expect_ok(
+        mindcore_spoke::entry::catchup::catch_up(&fixture.pool, fixture.store.as_ref(), &target)
+            .await,
+        "the target's walk",
+    );
+
+    let rebuilt = expect_ok(
+        refresh(&fixture.pool, &fixture.store, &[], shape_of(&projection)).await,
+        "the refresh whose first source cannot classify",
+    );
+    assert_eq!(rebuilt.len(), 3, "all three bound sources were refreshed");
+    let reported: Vec<_> = rebuilt
+        .iter()
+        .flat_map(|source| source.unclassifiable.iter())
+        .collect();
+    assert_eq!(reported.len(), 1, "only the first source reports a gap");
+    assert_eq!(
+        reported[0].owner_identity,
+        json!([COLLECTION, "ke_spec.aaa"]),
+        "the gap names the first source's own anchor"
+    );
+    assert_eq!(
+        reported[0].gap,
+        mindcore_spoke::entry::evidence::Gap::InvalidReference,
+        "the first source's citation never existed, and the report says so"
+    );
+
+    // The sources after the refused one refreshed: their successors resolved.
+    for entry_id in ["spec.source", "spec.zzz"] {
+        let stored = details(&fixture.pool, &other(entry_id)).await;
+        assert!(
+            stored.iter().any(|(kind, detail)| kind == "section_deleted"
+                && detail["successors"][0]["entry_id"] == json!("spec.target")),
+            "{entry_id} refreshed before the pass ended: {stored:?}"
+        );
+    }
+    // And the obligation is still owed: the gap leaves the target's row in place.
+    assert_eq!(
+        expect_ok(
+            mindcore_sqlite::projection::read_pending_refreshes(&fixture.pool).await,
+            "the pending rows",
+        ),
+        vec![(COLLECTION.to_owned(), target.entry_id.clone(), 1)],
+        "a refresh that left a gap does not discharge the obligation"
+    );
+
+    // The invalid reference is not repaired by a rebuild — that is the whole point of calling it
+    // invalid — so the row stays owed and the next refresh reports it again rather than quietly
+    // discharging an obligation nobody can satisfy.
+    expect_ok(
+        refresh(&fixture.pool, &fixture.store, &[], shape_of(&projection)).await,
+        "a second refresh over the same invalid reference",
+    );
+    assert_eq!(
+        expect_ok(
+            mindcore_sqlite::projection::read_pending_refreshes(&fixture.pool).await,
+            "the pending rows before the repair",
+        ),
+        vec![(COLLECTION.to_owned(), target.entry_id.clone(), 1)],
+        "an unsatisfiable citation leaves its obligation owed"
+    );
+
+    // The named repair: re-anchor the owner on a section its version does carry.
+    sqlx::query(
+        "UPDATE knowledge_entries SET payload = json_set(payload, \
+         '$.source_anchor.extensions.mindcore.document_anchor.section', 'beta') \
+         WHERE collection = ? AND entry_id = 'ke_spec.aaa'",
+    )
+    .bind(COLLECTION)
+    .execute(&fixture.pool)
+    .await
+    .expect("the re-anchored owner");
+    expect_ok(
+        refresh(&fixture.pool, &fixture.store, &[], shape_of(&projection)).await,
+        "the refresh after the re-anchor",
+    );
+    assert!(
+        expect_ok(
+            mindcore_sqlite::projection::read_pending_refreshes(&fixture.pool).await,
+            "the pending rows after the repair",
+        )
+        .is_empty(),
+        "the re-anchored owner classifies, so the retry discharges the obligation"
     );
 }
 

@@ -39,7 +39,7 @@ use spoke_schemas::{KnowledgeEntry, Scope};
 
 use crate::admission;
 use crate::entry::catchup::{self, CatchUpOutcome};
-use crate::entry::evidence::{self, Unclassifiable};
+use crate::entry::evidence::{self, Gap, Unclassifiable};
 use crate::entry::routing::{self, Reading};
 use crate::entry::TenantRepos;
 use crate::{KNOWLEDGE_READ, KNOWLEDGE_WRITE};
@@ -760,12 +760,15 @@ fn desync<T>(
 }
 
 /// The refusal a read answers when a refresh could not classify an anchor: every anchor it named,
-/// with the owner, the section and the version it needed a shape for (§5.2, D25).
+/// with the owner, the section, the version it needed a shape for, and the repair that applies to
+/// it (§5.2, D25).
 ///
-/// The answer would otherwise be silently short — one finding fewer, and no reader the wiser —
-/// and the classification inputs are derived state a source read or a rebuild can restore. That
-/// refusal is D25's report reaching the caller, and the same repair path as every other derived
-/// gap: the named anchor's owner is re-read, or the operator rebuilds.
+/// **The two gaps are reported apart, because only one of them is repaired by this system.** A
+/// recoverable gap is a shape the projection or the rows lack for a version the chain does carry —
+/// a source read or a tenant rebuild restores it. An invalid reference names a version the chain
+/// never carried, or a section that version never had: no read and no rebuild changes that, so the
+/// refusal says the anchor must be re-anchored or its content restored. Promising a rebuild for it
+/// would send an operator round a loop that cannot terminate.
 fn unclassifiable<'a, I>(anchors: I) -> Option<SpokeReject>
 where
     I: Iterator<Item = &'a Unclassifiable>,
@@ -790,20 +793,36 @@ where
                         "owner_identity": anchor.owner_identity,
                         "section_id": anchor.section_id,
                         "version": anchor.version,
+                        "gap": match anchor.gap {
+                            Gap::Recoverable => "recoverable",
+                            Gap::InvalidReference => "invalid_reference",
+                        },
                     })
                 })
                 .collect(),
         ),
     );
+    let recoverable = named.iter().filter(|a| a.gap == Gap::Recoverable).count();
+    let invalid = named.len() - recoverable;
+    let mut repair = String::new();
+    if recoverable > 0 {
+        repair.push_str("a source read or a rebuild restores the recoverable shape(s)");
+    }
+    if invalid > 0 {
+        if !repair.is_empty() {
+            repair.push_str("; ");
+        }
+        repair.push_str(
+            "the invalid reference(s) name a version or a section the history does not carry, \
+             which no read or rebuild can supply: re-anchor the owner or restore that content",
+        );
+    }
     let reject = match spoke_reject::<()>(
         SpokeRejectCode::InternalError,
         format!(
-            "{} stored finding{} could not be classified: the cited shape the anchor{} need{} \
-             is not in the projection or the rows; a source read or a rebuild restores it",
+            "{} stored finding{} could not be classified: {repair}",
             named.len(),
             if named.len() == 1 { "" } else { "s" },
-            if named.len() == 1 { " names" } else { "s name" },
-            if named.len() == 1 { "s" } else { "" },
         ),
         Some(details),
     ) {

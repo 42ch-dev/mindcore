@@ -17,7 +17,7 @@ use mindcore_sqlite::derived_views::{
     CacheIdentity, Cited, CitedShape, Decision, DecisionStatus, Evidence, FindingKey, Inbound,
     Owner,
 };
-use mindcore_sqlite::projection::{drop_derived, DERIVED_SET};
+use mindcore_sqlite::projection::{drop_derived, record_refresh, DERIVED_SET};
 use mindcore_sqlite::MindStore;
 use spoke_operations::SpokeResult;
 
@@ -494,7 +494,7 @@ async fn migration_0006_applies_to_a_database_at_0001_to_0004_only() {
     let tables: Vec<String> = sqlx::query_scalar(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN \
          ('finding_evidence', 'anchor_cited_shapes', 'finding_review_decisions', \
-          'lineage_inbound', 'container_cache_keys') \
+          'lineage_inbound', 'container_cache_keys', 'projection_refresh_pending') \
          ORDER BY name",
     )
     .fetch_all(&pool)
@@ -508,6 +508,7 @@ async fn migration_0006_applies_to_a_database_at_0001_to_0004_only() {
             "finding_evidence".to_string(),
             "finding_review_decisions".to_string(),
             "lineage_inbound".to_string(),
+            "projection_refresh_pending".to_string(),
         ],
         "every table of 0006 applied, and 0005 was never run"
     );
@@ -543,8 +544,8 @@ async fn the_derived_set_drop_never_names_a_decision_table() {
     );
     assert_eq!(
         DERIVED_SET.len(),
-        11,
-        "the projection's seven names, then the derived views' four: {DERIVED_SET:?}"
+        12,
+        "the projection's seven names, then the derived views' five: {DERIVED_SET:?}"
     );
 
     let (_temp, pool) = store().await;
@@ -619,12 +620,22 @@ async fn the_derived_set_drop_never_names_a_decision_table() {
     .await
     .expect("read the decision before the rebuild");
 
+    // One pending refresh, so this table is proved cleared by the same drop: an obligation that
+    // outlived a rebuild would retry a refresh whose target the rebuild already classified.
+    record_refresh(
+        &mut pool.acquire().await.expect("a connection"),
+        ("c1", "spec.target"),
+        3,
+    )
+    .await
+    .expect_result("the pending refresh");
+
     let dropped = drop_derived(&pool)
         .await
         .expect_result("drop the derived set by name");
     assert_eq!(
         dropped.len(),
-        11,
+        12,
         "every derived table was dropped by the list"
     );
     // The tables outlive the drop: the migrator records both migrations as applied, so a table

@@ -12,6 +12,7 @@ use mindcore_daemon::config;
 use mindcore_daemon::lock::{self, StoreLock};
 use mindcore_daemon::serve;
 use mindcore_daemon::DaemonError;
+use mindcore_spoke::entry::evidence::Gap;
 
 const USAGE: &str = "\
 usage: mindcore-daemon --config <path>
@@ -89,9 +90,20 @@ async fn main() -> ExitCode {
                     // classify is named, and the command exits non-zero so an unattended rebuild
                     // cannot pass with part of the derived set unanswered.
                     for anchor in &report.unclassifiable {
+                        // The gap decides what the operator can do: a recoverable shape is
+                        // supplied by a source read, a rebuild or the next access; an invalid
+                        // reference is a citation no read can satisfy.
+                        let repair = match anchor.gap {
+                            Gap::Recoverable => {
+                                "recoverable by a source read, a rebuild or the next access"
+                            }
+                            Gap::InvalidReference => {
+                                "invalid reference: re-anchor the owner or restore that content"
+                            }
+                        };
                         eprintln!(
                             "mindcore-daemon: unclassifiable anchor: owner {} {} section {:?} \
-                             citing version {}",
+                             citing version {} ({repair})",
                             anchor.owner_kind,
                             anchor.owner_identity,
                             anchor.section_id,

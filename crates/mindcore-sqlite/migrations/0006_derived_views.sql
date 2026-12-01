@@ -153,3 +153,24 @@ CREATE TABLE anchor_cited_shapes (
     PRIMARY KEY (collection, entry_id, section_id, cited_version),
     CHECK (fingerprint IS NOT NULL OR digest IS NOT NULL)
 ) WITHOUT ROWID;
+
+-- ── Pending refresh obligations (derived) ──
+-- One row per advanced target whose derived refresh is still owed: the collection and entry id of
+-- the target, and the version whose advance caused it.
+--
+-- The obligation is durable because an advance is committed in `projection_cursors` long before
+-- anything refreshes the sources bound to it, and the walk that made it can end anywhere — a later
+-- step refusing, an index read failing in the caller, a refresh refusing on the first of several
+-- sources. A tally held in the call stack loses exactly those advances, and no later pass can see
+-- them: the cursor already reads `Current`, so nothing re-triggers the refresh. The row and the
+-- cursor advance are written in one transaction (`projection::advance_cursor`'s caller), which is
+-- the point where an advance becomes committed, so the two cannot disagree.
+--
+-- The row is deleted when the refresh of that target succeeds, and left behind when it refuses, so
+-- the next access retries a whole obligation rather than an in-memory remainder.
+CREATE TABLE projection_refresh_pending (
+    collection TEXT NOT NULL CHECK (length(collection) > 0),
+    entry_id   TEXT NOT NULL CHECK (length(entry_id) > 0),
+    version    INTEGER NOT NULL CHECK (version >= 1),
+    PRIMARY KEY (collection, entry_id)
+) WITHOUT ROWID;

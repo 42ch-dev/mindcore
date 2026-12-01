@@ -84,6 +84,7 @@ pub const DERIVED_SET: &[&str] = &[
     "anchor_cited_shapes",
     "lineage_inbound",
     "container_cache_keys",
+    "projection_refresh_pending",
 ];
 
 /// The one row per `(collection, entry)` at its projected version.
@@ -486,6 +487,89 @@ pub async fn advance_cursor(
     }
 }
 
+/// Record that `document`'s advance to `version` still owes a derived refresh, in the caller's
+/// transaction.
+///
+/// Called from inside the transaction that advanced the cursor, which is the only point an advance
+/// becomes committed: the row and the cursor therefore cannot disagree about whether the obligation
+/// exists. A second advance before the first refresh collapses onto the same key — the primary key
+/// admits one row per target — because the refresh reads the target's head, not a version, so the
+/// newest version is the only one worth naming.
+pub async fn record_refresh(
+    conn: &mut SqliteConnection,
+    document: (&str, &str),
+    version: u64,
+) -> SpokeResult<()> {
+    let (collection, entry_id) = document;
+    let version = ok!(stored_integer(version, "version"));
+    let written = sqlx::query(
+        "INSERT INTO projection_refresh_pending (collection, entry_id, version) VALUES (?, ?, ?) \
+         ON CONFLICT (collection, entry_id) DO UPDATE SET version = excluded.version",
+    )
+    .bind(collection)
+    .bind(entry_id)
+    .bind(version)
+    .execute(&mut *conn)
+    .await;
+    match written {
+        Ok(_) => SpokeResult::Ok(()),
+        Err(error) => storage("the pending refresh could not be recorded", &error),
+    }
+}
+
+/// Every target whose derived refresh is still owed, in key order.
+pub async fn read_pending_refreshes(pool: &SqlitePool) -> SpokeResult<Vec<(String, String, u64)>> {
+    let rows = sqlx::query(
+        "SELECT collection, entry_id, version FROM projection_refresh_pending \
+         ORDER BY collection, entry_id",
+    )
+    .fetch_all(pool)
+    .await;
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(error) => return storage("the pending refreshes could not be read", &error),
+    };
+    let mut pending = Vec::with_capacity(rows.len());
+    for row in rows {
+        pending.push((row.get(0), row.get(1), ok!(version(row.get::<i64, _>(2)))));
+    }
+    SpokeResult::Ok(pending)
+}
+
+/// Forget the obligations one refresh discharged, in its own transaction.
+///
+/// Only the targets whose refresh succeeded are named, so a refusal leaves its row behind and the
+/// next access retries it.
+pub async fn clear_refreshes(
+    pool: &SqlitePool,
+    discharged: &[(String, String)],
+) -> SpokeResult<()> {
+    if discharged.is_empty() {
+        return SpokeResult::Ok(());
+    }
+    let mut tx = match pool.begin_with("BEGIN IMMEDIATE").await {
+        Ok(tx) => tx,
+        Err(error) => return storage("the refresh transaction could not be started", &error),
+    };
+    for (collection, entry_id) in discharged {
+        if let Err(error) = sqlx::query(
+            "DELETE FROM projection_refresh_pending WHERE collection = ? AND entry_id = ?",
+        )
+        .bind(collection)
+        .bind(entry_id)
+        .execute(&mut *tx)
+        .await
+        {
+            let _ = tx.rollback().await;
+            return storage("a discharged refresh could not be cleared", &error);
+        }
+    }
+    match tx.commit().await {
+        Ok(()) => SpokeResult::Ok(()),
+        Err(error) => storage("the refresh transaction could not be committed", &error),
+    }
+}
+
 /// Replace one document's derived set in one transaction, gated on its cursor's fence.
 ///
 /// The fence runs first and its `rows_affected` decides the rest (compass D12): held, the set is
@@ -531,6 +615,17 @@ pub async fn replace_document(
         return rollback(tx, None).await;
     }
     if let SpokeResult::Reject(reject) = write_rows(&mut tx, rows).await {
+        return rollback(tx, Some(reject)).await;
+    }
+    // The advance and the refresh it owes commit together: a walk that dies after this point
+    // leaves an obligation some later access discharges, never an advance nobody knows about.
+    if let SpokeResult::Reject(reject) = record_refresh(
+        &mut tx,
+        (&document.collection, &document.entry_id),
+        document.version,
+    )
+    .await
+    {
         return rollback(tx, Some(reject)).await;
     }
     if predecessor.is_some_and(|fence| fence.compiler != next.compiler) {
@@ -784,6 +879,18 @@ pub async fn replace_index(
         }
     }
     if let SpokeResult::Reject(reject) = write_index(&mut tx, rows).await {
+        return rollback(tx, Some(reject)).await;
+    }
+    // A reindex advances no version, but it can be the first index a source's refresh needs, so
+    // the obligation is recorded here too — the refresh reads the target's head, and a reindexed
+    // target is a target another source must be able to read.
+    if let SpokeResult::Reject(reject) = record_refresh(
+        &mut tx,
+        (&document.collection, &document.entry_id),
+        document.version,
+    )
+    .await
+    {
         return rollback(tx, Some(reject)).await;
     }
     match tx.commit().await {

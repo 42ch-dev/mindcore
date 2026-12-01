@@ -131,7 +131,7 @@ async fn the_command_rebuilds_a_tenant_the_root_holds() {
     let report = rebuild::rebuild(&fixture.config, TENANT)
         .await
         .expect("the rebuild succeeds");
-    assert_eq!(report.dropped, 11, "every present derived table is dropped");
+    assert_eq!(report.dropped, 12, "every present derived table is dropped");
     assert_eq!(report.replayed, 1, "the tenant's one document is replayed");
 
     let (pool, _store) = reopened(&fixture).await;
@@ -377,8 +377,13 @@ mod binary {
 /// cited version does not carry, the other cites a version the chain does not carry at all. Their
 /// owner ids, sections and versions differ, so a report that named only the first would fail below.
 ///
-/// Mutation: exit `SUCCESS` on unclassifiable anchors, drop the naming, or report only one anchor,
-/// and the assertions below fail.
+/// Each named anchor also carries the repair that applies to it: `ke_ghost` cites a section its
+/// version does not carry and `ke_lost` a version the chain does not carry, so **both** are invalid
+/// references — no read and no rebuild supplies them — and the report says so rather than promising
+/// a recovery that cannot happen.
+///
+/// Mutation: exit `SUCCESS` on unclassifiable anchors, drop the naming, report only one anchor, or
+/// promise a rebuild for an invalid reference, and the assertions below fail.
 #[tokio::test]
 async fn the_command_names_unclassifiable_anchors_and_exits_three() {
     let fixture = fixture().await;
@@ -446,11 +451,13 @@ async fn the_command_names_unclassifiable_anchors_and_exits_three() {
             line.contains("unclassifiable anchor")
                 && line.contains(owner)
                 && line.contains(section)
-                && line.ends_with(&format!("citing version {version}"))
+                && line.contains(&format!("citing version {version}"))
+                && line.contains("invalid reference")
         });
         assert!(
             named,
-            "{owner} at section {section} citing v{version} is named: {stderr}"
+            "{owner} at section {section} citing v{version} is named as an invalid reference: \
+             {stderr}"
         );
     }
 }

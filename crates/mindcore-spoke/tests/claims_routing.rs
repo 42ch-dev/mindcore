@@ -2523,6 +2523,139 @@ async fn an_ensure_refusal_after_an_advance_still_refreshes_the_other_source() {
     );
 }
 
+/// An ensure-index failure after the source's own walk advanced still leaves the advance's
+/// obligation behind. The walk commits the cursor and the pending row in one transaction; the
+/// caller's index read then fails, and the in-memory tally it never reached is irrelevant — the
+/// row is what a later access finds.
+///
+/// Mutation: keep the obligation in the caller's `Vec` only, and this read loses the source's
+/// advance for good: the cursor reads `Current`, and nothing ever refreshes the sources bound to it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_ensure_index_failure_after_a_walk_advance_leaves_the_obligation() {
+    let harness = Harness::open().await;
+    let collection = harness.collection();
+    let other = "spec.other";
+    harness.reserve(WRITER, REQUEST).await;
+    harness.publish_named(ENTRY, SOURCE_V1).await;
+    harness.publish_named(ENTRY, SOURCE_V2).await;
+    harness.settle_move_from(ENTRY, TARGET, "op-index-a").await;
+    harness.insert_anchor("ke_a", ENTRY, 1).await;
+    harness.publish_named(other, SOURCE_V1).await;
+    harness.publish_named(other, SOURCE_V2).await;
+    harness.settle_move_from(other, TARGET, "op-index-b").await;
+    harness.insert_anchor("ke_b", other, 1).await;
+    {
+        let store = harness.store().await;
+        let records = expect_ok(
+            mindcore_spoke::entry::evidence::retained(store.as_ref()),
+            "the retained records",
+        );
+        for document in [ENTRY, other] {
+            let source = source_document(&collection, document);
+            expect_ok(
+                mindcore_spoke::entry::catchup::catch_up(&harness.pool, store.as_ref(), &source)
+                    .await,
+                &format!("project {document}"),
+            );
+            expect_ok(
+                mindcore_spoke::entry::evidence::rebuild(
+                    &harness.pool,
+                    store.as_ref(),
+                    &source,
+                    &records,
+                )
+                .await,
+                &format!("calibrate {document}"),
+            );
+        }
+    }
+    harness.reserve_and_publish_target().await;
+    // The source's own walk has nothing left to advance, so give it a new version to apply, and
+    // make the index read the served read performs fail.
+    sqlx::query(
+        "CREATE TRIGGER refuse_index BEFORE INSERT ON lineage_inbound \
+         BEGIN SELECT RAISE(ABORT, 'the index write is refused'); END",
+    )
+    .execute(&harness.pool)
+    .await
+    .expect("the failing index write");
+    harness.publish_named(ENTRY, SOURCE_V2).await;
+
+    expect_refused(harness.read().await, "the read whose index write fails");
+
+    let owed = expect_ok(
+        mindcore_sqlite::projection::read_pending_refreshes(&harness.pool).await,
+        "the pending rows",
+    );
+    assert!(
+        owed.contains(&(collection.clone(), ENTRY.to_owned(), 3)),
+        "the walk's advance is still owed after the caller's index read failed: {owed:?}"
+    );
+
+    // The repair: the index writes again, the next read refreshes, and the row is discharged.
+    sqlx::query("DROP TRIGGER refuse_index")
+        .execute(&harness.pool)
+        .await
+        .expect("the index writes again");
+    expect_ok(harness.read().await, "the read after the repair");
+    assert!(
+        expect_ok(
+            mindcore_sqlite::projection::read_pending_refreshes(&harness.pool).await,
+            "the pending rows after the repair",
+        )
+        .is_empty(),
+        "the successful pass discharged the obligation"
+    );
+}
+
+/// The refusal for an anchor whose citation never existed does **not** promise a repair that
+/// cannot work. `ke_ghost` names a section the cited version does not carry, so no source read and
+/// no rebuild can classify it: the refusal names the anchor, says the reference must be corrected,
+/// and its `gap` says `invalid_reference` — the distinction an operator acts on.
+///
+/// Mutation: report every gap with the recoverable repair, and this case's message promises a
+/// rebuild for an anchor a rebuild cannot fix.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_invalid_reference_names_itself_and_does_not_promise_a_repair() {
+    let harness = Harness::open().await;
+    harness.reserve(WRITER, REQUEST).await;
+    harness.publish_named(ENTRY, SOURCE_V1).await;
+    harness.publish_named(ENTRY, SOURCE_V2).await;
+    harness.insert_anchor("ke_ghost", ENTRY, 1).await;
+    // Cite a section v1 does not carry: the version exists, the section never did.
+    sqlx::query(
+        "UPDATE knowledge_entries SET payload = json_set(payload, \
+         '$.source_anchor.extensions.mindcore.document_anchor.section', 'neverseen') \
+         WHERE collection = ? AND entry_id = 'ke_ghost'",
+    )
+    .bind(harness.collection())
+    .execute(&harness.pool)
+    .await
+    .expect("the unclassifiable anchor");
+
+    let refused = expect_refused(harness.read().await, "the read with a ghost section");
+    assert_eq!(reason(&refused), Some("evidence_unclassifiable"));
+    let named = refused
+        .details
+        .as_ref()
+        .and_then(|details| details.get("unclassifiable"))
+        .and_then(|value| value.as_array())
+        .expect("the anchors are named")
+        .clone();
+    assert_eq!(named.len(), 1, "{named:?}");
+    assert_eq!(named[0]["gap"], json!("invalid_reference"), "{named:?}");
+    assert!(
+        refused.message.contains("re-anchor"),
+        "the refusal names the repair that applies: {}",
+        refused.message
+    );
+    assert!(
+        !refused.message.contains("a rebuild restores"),
+        "and does not promise the one that cannot: {}",
+        refused.message
+    );
+}
+
 /// A refresh that refuses on a path that already committed an advance is **reported**, not
 /// swallowed: its refusal names the state an operator repairs, and the rebuild's own refusal
 /// replays on the next read. Here the source's rebuild refuses (an anchor citing v999) while the

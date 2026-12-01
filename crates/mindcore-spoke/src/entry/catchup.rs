@@ -1416,6 +1416,73 @@ mod tests {
         assert_eq!(before, after, "the refusal wrote nothing");
     }
 
+    /// A walk that commits a step and then refuses the next one leaves the advance behind — and
+    /// the obligation to refresh it, in the same commit that advanced the cursor. Nothing in the
+    /// call stack survives the refusal, so this row is the only thing a later access can find.
+    ///
+    /// Mutation: record the pending row outside `replace_document`'s transaction, or not at all,
+    /// and the target advanced while no refresh is ever owed.
+    #[tokio::test]
+    async fn a_partial_walk_that_refuses_still_records_its_advance() {
+        let temp = TempDir::with_prefix("catchup-partial").expect("a temporary root");
+        let pool = pool_on(&temp.path().join("authority.sqlite3")).await;
+        let document = document();
+
+        let id = |name: &str| format!("{name}{}", "0".repeat(40 - name.len()));
+        let commits = [id("a1"), id("a2"), id("a3")];
+        let v1 = Step {
+            version: 1,
+            commit: commits[0].clone(),
+        };
+        let bytes_v1 = bytes("1");
+        let compiled_v1 = CanonicalCompiler
+            .compile(&bytes_v1)
+            .expect("the canonical compiler never refuses bytes");
+        expect_ok(
+            projection::replace_document(
+                &pool,
+                None,
+                &rows(&document, &v1, &bytes_v1, &compiled_v1),
+            )
+            .await,
+            "seed v1",
+        );
+        // v1's own seed owes a refresh nobody ran; clear it so the assertion below can only see the
+        // row this walk records.
+        expect_ok(
+            projection::clear_refreshes(&pool, &[(COLLECTION.to_owned(), ENTRY.to_owned())]).await,
+            "clear the seed's obligation",
+        );
+
+        // Two steps are planned; the second one's bytes cannot be read, so the walk refuses after
+        // the first has committed.
+        let scripted = Scripted {
+            chain: vec![
+                change(1, &commits[0]),
+                change(2, &commits[1]),
+                change(3, &commits[2]),
+            ],
+            blobs: BTreeMap::from([(1, bytes_v1), (2, bytes("2"))]),
+            resolved: BTreeMap::from([(2, commits[1].clone()), (3, commits[2].clone())]),
+        };
+        expect_rejected(
+            catch_up(&pool, &scripted, &document).await,
+            "the refused second step",
+        );
+
+        let cursor =
+            expect_ok(read_cursor(&pool, &document).await, "the cursor").expect("v2 committed");
+        assert_eq!(cursor.version, 2, "the first step's advance stands");
+        assert_eq!(
+            expect_ok(
+                projection::read_pending_refreshes(&pool).await,
+                "the pending rows"
+            ),
+            vec![(COLLECTION.to_owned(), ENTRY.to_owned(), 2)],
+            "the refused walk left the advance's refresh owed"
+        );
+    }
+
     /// Write one version's rows under a named compiler, the way a competing older build would:
     /// its own compile, applied through the fence another writer left.
     #[allow(clippy::too_many_arguments)]

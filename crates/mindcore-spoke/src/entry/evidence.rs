@@ -37,7 +37,7 @@ use mindcore_sqlite::derived_views::{
     write_cited_shapes, Cited, CitedShape, Decision, Evidence, FindingKey, Inbound, Owner,
     ReviewItem,
 };
-use mindcore_sqlite::projection;
+use mindcore_sqlite::projection::{self, clear_refreshes, read_pending_refreshes};
 use serde_json::{json, Value};
 use spoke_operations::{spoke_reject, SpokeReject, SpokeRejectCode, SpokeResult};
 use sqlx::{Row, SqlitePool};
@@ -209,6 +209,7 @@ pub async fn evidence_for(
                     owner_identity: anchor.owner().identity(),
                     section_id: anchor.section_id(),
                     version: anchor.version,
+                    gap: Gap::InvalidReference,
                 });
             }
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -261,13 +262,31 @@ pub struct Rebuild {
     pub unclassifiable: Vec<Unclassifiable>,
 }
 
-/// One anchor a refresh could not classify, with the shape it would have needed.
+/// One anchor a refresh could not classify, with the shape it would have needed, and whether
+/// anything this system does can supply that shape.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unclassifiable {
     pub owner_kind: String,
     pub owner_identity: Value,
     pub section_id: String,
     pub version: u64,
+    /// What an operator can do about it — the difference between "recompute and it heals" and
+    /// "that citation never existed".
+    pub gap: Gap,
+}
+
+/// Why an anchor could not be classified: the two answers need different repairs, and promising
+/// the wrong one is a lie a retry loop will follow forever.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gap {
+    /// The projection or the stored rows lack a shape the cited version does carry — the state a
+    /// first pass, a lost cited-shape row or an unprojected source leaves. Reading the source or
+    /// rebuilding the tenant restores it.
+    Recoverable,
+    /// The anchor's citation cannot be satisfied by any read: it names a version the document's
+    /// chain does not carry, or a section that version does not have. The reference must be
+    /// corrected, or the content restored, before the anchor can classify.
+    InvalidReference,
 }
 
 /// Rebuilds one document's derived rows and rejoins its decisions on the join key (§4.2).
@@ -386,11 +405,20 @@ async fn write_index(
 
 /// Refreshes the source findings of every document whose projection advanced (§5.2).
 ///
-/// This is the half the core seam hangs off its outcome: `CatchUpOutcome::Applied { advanced }`
-/// names each `(document, version)` the walk moved, this call turns that list into a refresh, and
-/// a rebuild-at-cursor advances no version so it appears here as an empty list and refreshes
-/// nothing. The call site itself is the integration step's — `entry/catchup.rs` is the core plan's
-/// file.
+/// **The obligation is read from the database, not from the caller.** Every step that advances a
+/// cursor records `projection_refresh_pending` in the same transaction as the advance, so the
+/// targets this pass owes a refresh are whatever that table names — not whatever a call stack
+/// happened to still be holding when it unwound. A walk that refuses on a later step, a caller
+/// whose ensure-index read fails, and a refresh that refuses on the first of three sources all
+/// leave the row behind, and the next access discharges it.
+///
+/// `advanced` is the targets *this* call advanced; a row for one of them is recorded by the step
+/// that committed it, so it needs no second write here. The union of both is what is refreshed:
+/// the rows (durable) and the caller's own advances (the same values, already committed, so the
+/// two agreeing is not a race).
+///
+/// The rows this pass discharged are deleted only after their sources refreshed, so a refusal
+/// leaves the row and the retry replays the whole obligation.
 ///
 /// **No source is compiled and no source is rewritten.** Each affected source's stored findings are
 /// patched from the successors the moved target's chain now shows, using the cited shape each row
@@ -408,14 +436,28 @@ where
     F: Fn(&DocumentRef, u64) -> Fut,
     Fut: Future<Output = SpokeResult<ProjectedShape>>,
 {
-    // A compiler-only rebuild advances no version and is not in the list: it refreshes nothing and
-    // leaves the inbound index exactly as it stands.
-    if advanced.is_empty() {
+    let pending = ok!(read_pending_refreshes(pool).await);
+    let mut owed: BTreeMap<DocumentRef, u64> = BTreeMap::new();
+    for (collection, entry_id, version) in pending {
+        owed.insert(
+            DocumentRef {
+                collection,
+                entry_id,
+            },
+            version,
+        );
+    }
+    for (document, version) in advanced {
+        owed.insert(document.clone(), *version);
+    }
+    // A compiler-only rebuild advances no version and owes nothing: the table is empty and the
+    // caller's list is empty, so this is the one pass that refreshes nothing.
+    if owed.is_empty() {
         return SpokeResult::Ok(Vec::new());
     }
     let records = ok!(retained(store));
     let index = ok!(write_index(pool, store, &records).await);
-    let moved: BTreeSet<&DocumentRef> = advanced.iter().map(|(document, _)| document).collect();
+    let moved: BTreeSet<&DocumentRef> = owed.keys().collect();
     let mut sources: BTreeSet<DocumentRef> = BTreeSet::new();
     for row in &index {
         let target = DocumentRef {
@@ -435,6 +477,20 @@ where
             pool, store, source, &records, &shape_of
         )
         .await));
+    }
+    // Only now, and only when every source classified. A source that refused above returned
+    // before this point, and a source that reported an anchor it could not classify is the same
+    // failure one layer down: either way the row stays, and the next access replays the whole
+    // obligation. An obligation whose pass could not classify one source is not discharged.
+    if rebuilt
+        .iter()
+        .all(|source| source.unclassifiable.is_empty())
+    {
+        let discharged: Vec<(String, String)> = owed
+            .into_keys()
+            .map(|document| (document.collection, document.entry_id))
+            .collect();
+        ok!(clear_refreshes(pool, &discharged).await);
     }
     SpokeResult::Ok(rebuilt)
 }
@@ -642,11 +698,21 @@ fn findings_of(
             });
         }
         if !needed {
+            // A version whose shape is in hand was compiled, so its section set is authoritative:
+            // a section this anchor names and that shape does not carry never existed, and no
+            // recompile will produce it. A shape nobody holds is the recoverable case — one read
+            // supplies it. A whole-document anchor's missing digest stays recoverable: a stored
+            // cited shape may carry a section's fingerprint and no digest at all.
+            let gap = match (anchor.section.is_some(), shapes.carries(anchor.version)) {
+                (true, true) => Gap::InvalidReference,
+                _ => Gap::Recoverable,
+            };
             unclassifiable.push(Unclassifiable {
                 owner_kind: anchor.owner().kind().to_string(),
                 owner_identity: anchor.owner().identity(),
                 section_id: anchor.section_id(),
                 version: anchor.version,
+                gap,
             });
             continue;
         }
@@ -897,6 +963,14 @@ impl<'a> Shapes<'a> {
                 version,
             ))
             .cloned()
+    }
+
+    /// Whether this version's compiled shape is known here at all, whatever piece an anchor needs.
+    ///
+    /// The difference between "we never looked at that version" and "we looked, and it has no such
+    /// section" is the whole gap classification: only the second is a citation that never existed.
+    fn carries(&self, version: u64) -> bool {
+        self.source_shape(version).is_some()
     }
 
     /// One cited section's fingerprint at `version`, or `None` when nothing recorded it.
