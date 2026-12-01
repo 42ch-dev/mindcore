@@ -37,7 +37,9 @@ use spoke_schemas::knowledge_entry::{KnowledgeEntryBody, KnowledgeEntryCanonical
 use spoke_schemas::{KnowledgeEntry, Scope};
 
 use crate::admission;
+use crate::entry::catchup::{self, CatchUpOutcome};
 use crate::entry::routing::{self, Reading};
+use crate::entry::TenantRepos;
 use crate::{KNOWLEDGE_READ, KNOWLEDGE_WRITE};
 
 /// The one answer every authorization failure of the served faces gives: Connect's own
@@ -112,20 +114,33 @@ pub async fn authorize_knowledge(
 /// either store is called (`tenant-authority.md` §4).
 pub struct MindKnowledgePort {
     authorities: Arc<TenantAuthorities>,
+    /// The tenant's warmed document store, for the read discipline's catch-up (compass D11). A
+    /// projection names one tenant twice — its pool from `authorities`, its chain from here — so
+    /// the pair is judged once, at construction, and a cache over another root leaves no store to
+    /// project through rather than two roots to read across (`entry/split.rs`, QC1-R2-01).
+    repos: Option<Arc<TenantRepos>>,
     store: Arc<dyn ScopedKnowledgePort + Send + Sync>,
 }
 
 impl MindKnowledgePort {
-    /// The port over a tenant cache and the storage port it wraps.
+    /// The port over a tenant cache, the tenant repository cache and the storage port it wraps.
     ///
     /// A read the claim routes to the file store is answered through a read-only view of that
     /// tenant's repository (`tenant-authority.md` §5.1): no recovery, no sentinel write, nothing
-    /// created, and no store lock taken beside a serving daemon.
+    /// created, and no store lock taken beside a serving daemon. The same read then projects the
+    /// document through the cached store (compass D11) — the view is a reader, not a projection
+    /// handle.
     pub fn new(
         authorities: Arc<TenantAuthorities>,
+        repos: Arc<TenantRepos>,
         store: Arc<dyn ScopedKnowledgePort + Send + Sync>,
     ) -> Self {
-        Self { authorities, store }
+        let repos = Arc::ptr_eq(&authorities, repos.authorities()).then_some(repos);
+        Self {
+            authorities,
+            repos,
+            store,
+        }
     }
 
     /// The tenant the binding selected, before any statement of any kind.
@@ -246,6 +261,16 @@ impl MindKnowledgePort {
                     SpokeResult::Ok(_) => {}
                     SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
                 }
+                // The read discipline (§5.1): the document this read names is projected to the head
+                // it just served, through the tenant's warmed store (compass D11). It runs past the
+                // scope filter, so a read that refuses to serve leaves no projection behind, and a
+                // projection that cannot be ensured refuses the read (§2.2) instead of answering a
+                // body the projection disagrees with.
+                if let SpokeResult::Reject(reject) =
+                    self.projected(&admitted, &collection, entry_id).await
+                {
+                    return SpokeResult::Reject(reject);
+                }
                 // Routing is not ownership: only a head this reservation's own request published
                 // is evidence for repairing the claim, so an external head is served and left
                 // alone — the sweeper still owes that reservation its `NeedsDecision`.
@@ -303,8 +328,95 @@ impl MindKnowledgePort {
         }
     }
 
-    /// The I2 repair that follows a served head: `reserved → published`, in its own transaction.
+    /// The tenant's warmed document store, opened once per tenant (compass D11).
     ///
+    /// The one refusal a mismatched composition gets, and the only one: a port whose two halves
+    /// name different roots would project one tenant's chain into another's database.
+    async fn tenant_store(
+        &self,
+        admitted: &Admitted,
+    ) -> SpokeResult<Arc<mindcore_knowledge::store::GitDocumentStore>> {
+        let Some(repos) = self.repos.as_ref() else {
+            return spoke_reject(
+                SpokeRejectCode::InternalError,
+                "the served face was built over a document-store cache of another authority root",
+                None,
+            );
+        };
+        repos.for_tenant(&admitted.authority.tenant).await
+    }
+
+    /// The read discipline of §5.1: project the document this read just served to the head it
+    /// served, through the tenant's warmed store (compass D11).
+    ///
+    /// The head is already known here, so this is the one place a repository may be named for a
+    /// read: an id no head names never reaches it, and an absent leaf is never opened. Nothing is
+    /// swallowed: the served bytes are authoritative for the body, not for the projection, and a
+    /// persistent refusal, a lost fence or a `desync` does not heal on retry. Lag alone is not a
+    /// failure — the walk applies it here — so only what could not be ensured surfaces.
+    async fn projected(
+        &self,
+        admitted: &Admitted,
+        collection: &str,
+        entry_id: &str,
+    ) -> SpokeResult<()> {
+        let store = match self.tenant_store(admitted).await {
+            SpokeResult::Ok(store) => store,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let document = document(collection, entry_id);
+        match catchup::catch_up(&admitted.authority.pool, store.as_ref(), &document).await {
+            SpokeResult::Ok(CatchUpOutcome::Desync {
+                cursor_commit,
+                head_commit,
+            }) => desync(collection, entry_id, &cursor_commit, head_commit.as_deref()),
+            SpokeResult::Ok(_) => SpokeResult::Ok(()),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
+    }
+
+    /// The search discipline of §5.2: refresh the collection's head inventory, adopt every head
+    /// with no cursor and ensure every lagging or unready document before anything ranks it.
+    ///
+    /// A `Desync` is carried inside the seam's successful answer, one document at a time (§2.2), so
+    /// the caller has to read it: a document whose projection is off its head chain must not leave
+    /// the read succeeding, or its stale rows rank under the current identity. Refusing the read is
+    /// the whole answer here — this face has no ranking surface yet to exclude one document from —
+    /// and it names the document and both commits. A collection with no head is an empty
+    /// inventory, not a failure.
+    async fn ensured(&self, admitted: &Admitted, collection: &str) -> SpokeResult<()> {
+        let store = match self.tenant_store(admitted).await {
+            SpokeResult::Ok(store) => store,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let outcome = match catchup::catch_up_collection(
+            &admitted.authority.pool,
+            store.as_ref(),
+            collection,
+        )
+        .await
+        {
+            SpokeResult::Ok(outcome) => outcome,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        for (document, answer) in &outcome.documents {
+            if let CatchUpOutcome::Desync {
+                cursor_commit,
+                head_commit,
+            } = answer
+            {
+                return desync(
+                    &document.collection,
+                    &document.entry_id,
+                    cursor_commit,
+                    head_commit.as_deref(),
+                );
+            }
+        }
+        SpokeResult::Ok(())
+    }
+
+    /// The I2 repair that follows a served head: `reserved → published`, in its own transaction.
     /// The proof is the head this read just observed, which is the strongest evidence there is;
     /// [`publish_claim`](mindcore_sqlite::entry::publish_claim) re-checks that the claim is still
     /// this request's own reservation, so a concurrent release or publish leaves it untouched and
@@ -472,6 +584,33 @@ async fn served_document(head: &ServedHead, entry_id: &str) -> SpokeResult<Knowl
 /// bytes with — the same version the write gate pinned into the commit's attribution.
 const DOCUMENT_TYPE: &str = "spec";
 
+/// The §2.2 refusal: the cursor names work the head's chain does not contain.
+///
+/// It names the document and both commits, and carries a marker so a caller can tell this
+/// corruption from a torn page without parsing the message. Repair is the explicit rebuild in
+/// §5.3; a refusal never rewrites the cursor and never resets a head.
+fn desync<T>(
+    collection: &str,
+    entry_id: &str,
+    cursor_commit: &str,
+    head_commit: Option<&str>,
+) -> SpokeResult<T> {
+    let mut details = serde_json::Map::new();
+    details.insert(
+        "reason".to_owned(),
+        serde_json::Value::String("projection_desync".to_owned()),
+    );
+    spoke_reject(
+        SpokeRejectCode::InternalError,
+        format!(
+            "the projection of {collection}/{entry_id} is desynced: its cursor names {cursor_commit} \
+             and its head names {}",
+            head_commit.unwrap_or("no commit")
+        ),
+        Some(details),
+    )
+}
+
 /// One absent document: the answer a missing row gives on this face, so a read cannot tell a
 /// reservation apart from an id that never existed.
 fn absent<T>(entry_id: &str) -> SpokeResult<T> {
@@ -516,15 +655,27 @@ impl ScopedKnowledgePort for MindKnowledgePort {
             .await
     }
 
-    /// The list is unchanged: it serves the registered collection's rows, and a document is not a
-    /// row, so no claim is consulted (§4, last paragraph).
+    /// The collection read: the registered collection's rows, after the projection has been
+    /// brought to the collection's heads (§5.2).
+    ///
+    /// This is the served face's one collection-scope read, so it is where the search discipline
+    /// attaches: the head inventory is refreshed and every lagging or unready document is ensured
+    /// before anything ranks the projection. A document is not a row, so no claim is consulted
+    /// (§4, last paragraph); what the list returns is unchanged, and what ranks against it is S7's.
     async fn list_scoped_knowledge_entries(
         &self,
         scope: &Scope,
     ) -> SpokeResult<Vec<KnowledgeEntry>> {
-        match self.authorize(scope, &[KNOWLEDGE_READ]).await {
-            SpokeResult::Ok(_) => {}
+        let admitted = match self.authorize(scope, &[KNOWLEDGE_READ]).await {
+            SpokeResult::Ok(admitted) => admitted,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let collection = match registered_collection(&admitted.authority, &scope.scope_id).await {
+            SpokeResult::Ok(collection) => collection,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        if let SpokeResult::Reject(reject) = self.ensured(&admitted, &collection).await {
+            return SpokeResult::Reject(reject);
         }
         self.store.list_scoped_knowledge_entries(scope).await
     }
@@ -582,7 +733,8 @@ mod tests {
             SpokeResult::Ok(authority) => authority,
             SpokeResult::Reject(reject) => panic!("acme: {reject:?}"),
         };
-        let port = MindKnowledgePort::new(Arc::clone(&authorities), Arc::new(UnusedStore));
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
+        let port = MindKnowledgePort::new(Arc::clone(&authorities), repos, Arc::new(UnusedStore));
         // The adapter is never asked to recover anything, so the probe leaves the leaf absent.
         let admitted = Admitted {
             principal: "p_wren".to_string(),
@@ -671,7 +823,8 @@ mod tests {
         // The configured leaf is a link at the instant the server resolves its tenant.
         std::os::unix::fs::symlink("store-a", &leaf).expect("the contained repository link");
 
-        let port = MindKnowledgePort::new(Arc::clone(&authorities), Arc::new(UnusedStore));
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
+        let port = MindKnowledgePort::new(Arc::clone(&authorities), repos, Arc::new(UnusedStore));
         let admitted = Admitted {
             principal: "p_wren".to_string(),
             authority: Arc::clone(&authority),

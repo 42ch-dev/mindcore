@@ -67,6 +67,13 @@
 //! single edit — is ungated in the umbrella crate. The per-feature rationale is
 //! repeated beside the declaration in `Cargo.toml`.
 //!
+//! # The projection classification
+//!
+//! [`projection`] classifies one document's cursor against its head — the six-row table of the
+//! projection spec's §2.2. Like the compile path it is pure of the clock and the pool, and it
+//! names no store either: the caller hands it the cursor and the chain it already read, and it
+//! answers what to do — adopt, catch up, reindex, or refuse a desync.
+//!
 //! # The grammar, and why the parser is pinned
 //!
 //! The dialect, its rule list and the digest definitions live in
@@ -88,6 +95,7 @@ mod digest;
 pub mod grammar;
 pub mod lineage;
 mod metadata;
+pub mod projection;
 pub mod store;
 pub mod validator;
 

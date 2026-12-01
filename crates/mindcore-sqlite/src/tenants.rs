@@ -42,6 +42,9 @@ use crate::store::{authority_options, MIGRATOR};
 /// The directory under the authority root that holds one directory per tenant.
 const TENANTS: &str = "tenants";
 
+/// A tenant's authority database, the leaf `for_tenant` creates and migrates on first use.
+const AUTHORITY_DB: &str = "authority.sqlite3";
+
 /// Longest tenant token, in bytes.
 const MAX_TENANT: usize = 63;
 
@@ -321,6 +324,17 @@ impl TenantAuthorities {
         }
         SpokeResult::Ok(names)
     }
+
+    /// Whether `root` already holds `tenant`'s authority database, judged from paths alone.
+    ///
+    /// [`for_tenant`](Self::for_tenant) creates a tenant on demand, so an operator path that
+    /// names a tenant asks this first — from the caller's raw root path, before the root's lock
+    /// file or `tenants` directory exist: a misspelled tenant is refused instead of materialized
+    /// as a fresh database and repository and reported as a successful rebuild of nothing. The
+    /// check reads paths only and creates nothing.
+    pub fn tenant_exists_at(root: &Path, tenant: &str) -> bool {
+        is_tenant_token(tenant) && root.join(TENANTS).join(tenant).join(AUTHORITY_DB).is_file()
+    }
 }
 
 /// What an in-crate test may observe about the open ordering: the registry is private, so the
@@ -429,7 +443,7 @@ async fn open_tenant(
     directory: &Path,
     authorities: &TenantAuthorities,
 ) -> SpokeResult<TenantDb> {
-    let path = match storage_leaf(directory, "authority.sqlite3") {
+    let path = match storage_leaf(directory, AUTHORITY_DB) {
         SpokeResult::Ok(path) => path,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };

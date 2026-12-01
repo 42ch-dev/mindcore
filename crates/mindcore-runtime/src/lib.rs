@@ -292,6 +292,7 @@ fn scoped_knowledge(
     let routed_store: Arc<dyn ScopedKnowledgePort + Send + Sync> = routed.clone();
     let store: Arc<dyn ScopedKnowledgePort + Send + Sync> = Arc::new(MindKnowledgePort::new(
         Arc::clone(tenants),
+        Arc::clone(repos),
         Arc::new(SplitKnowledgePort::new(
             Arc::clone(tenants),
             routed_store,

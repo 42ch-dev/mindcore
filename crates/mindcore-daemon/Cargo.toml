@@ -41,3 +41,8 @@ toml = { version = "1", default-features = false, features = ["parse", "serde", 
 ed25519-dalek = "3"
 tempfile = "3.27.0"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+# `tests/rebuild_command.rs` seeds a tenant through the same write path the daemon serves, and
+# reads the projection's rows through the statement layer; both are workspace crates.
+mindcore-knowledge = { path = "../mindcore-knowledge", version = "0.1.0" }
+mindcore-spi = { path = "../mindcore-spi", version = "0.1.0" }
+sqlx.workspace = true
