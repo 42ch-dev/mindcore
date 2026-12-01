@@ -104,8 +104,8 @@ impl Harness {
         .await;
         seed_grant(&mind_store.pool(), STRANGER, &["memory_recall"]).await;
         let routed = Arc::new(RoutedKnowledgeStore::new(Arc::clone(&authorities)));
-        let port = MindKnowledgePort::new(Arc::clone(&authorities), routed);
         let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
+        let port = MindKnowledgePort::new(Arc::clone(&authorities), Arc::clone(&repos), routed);
         Self {
             dir,
             repos,
@@ -1297,4 +1297,246 @@ fn scope_with_entry_types(entry_types: &[&str]) -> Scope {
     let mut scope = bound_scope(WRITER);
     scope.entry_types = Some(entry_types.iter().map(|value| value.to_string()).collect());
     scope
+}
+
+/// One canonical version whose card and section text both name `marker`, so a projection of the
+/// wrong version is visible in its summary and in its indexed section text.
+fn revision(marker: &str) -> String {
+    format!(
+        "---\ncanonical_path: docs/spec.policy\nsummary: the {marker} revision\n---\n\n\
+         # Retention\n\n## rule {{#rule kind=policy}}\n\nkeep {marker} days.\n"
+    )
+}
+
+/// One document's stored projection, read at one snapshot — what the read discipline wrote.
+async fn projected_rows(
+    pool: &SqlitePool,
+    collection: &str,
+) -> mindcore_sqlite::projection::StoredProjection {
+    expect_ok(
+        mindcore_sqlite::projection::read_document(pool, collection, ENTRY).await,
+        "the projection",
+    )
+    .expect("the document is projected")
+}
+
+/// §5.1: a served by-id read leaves the document's cursor at the head it served — the store's
+/// bytes are the answer, and the projection is brought to the same commit so it agrees with them.
+///
+/// The mutation this case catches is the read that answers without calling the seam: the cursor is
+/// then absent (nothing was ever projected) and the assertions below fail on that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_served_by_id_read_projects_the_document_to_the_head_it_served() {
+    let harness = Harness::open().await;
+    harness.reserve(WRITER, REQUEST).await;
+    harness.publish_head().await;
+    harness
+        .publish_update(WRITER, REQUEST, &revision("amended"))
+        .await;
+
+    let served = expect_ok(harness.read().await, "the by-id read");
+    assert_eq!(
+        served.revision,
+        Some(2),
+        "the answer still comes from the head's own bytes"
+    );
+
+    let collection = harness.collection();
+    let projected = projected_rows(&harness.pool, &collection).await;
+    let cursor = projected.cursor.as_ref().expect("the read projected");
+    assert_eq!(
+        cursor.version, 2,
+        "the cursor names the version the read served"
+    );
+    assert!(
+        cursor.index_ready,
+        "the projection is complete, not a content-only step"
+    );
+    assert_eq!(
+        projected.document.version, 2,
+        "the projected document row names the head's version"
+    );
+    assert_eq!(
+        projected
+            .document_index
+            .as_ref()
+            .map(|index| index.summary.as_str()),
+        Some("the amended revision"),
+        "the projection carries the head's card, not an ancestor's"
+    );
+}
+
+/// §5.2: a collection read refreshes the head inventory and catches every lagging document up
+/// before anything ranks it.
+///
+/// The document is projected at v1 by the by-id read, then moves to v2 with no projection row: the
+/// state a search would rank from an older version under the current identity. The search is the
+/// served face's collection read, so its own answer is the empty row list; what it must leave
+/// behind is the whole projection at v2.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_collection_read_catches_a_lagging_document_up_before_ranking() {
+    let harness = Harness::open().await;
+    harness.reserve(WRITER, REQUEST).await;
+    harness.publish_head().await;
+    expect_ok(harness.read().await, "project v1");
+
+    let collection = harness.collection();
+    let before = projected_rows(&harness.pool, &collection).await;
+    assert_eq!(
+        before.cursor.as_ref().map(|cursor| cursor.version),
+        Some(1),
+        "the lagging document starts at v1"
+    );
+
+    harness
+        .publish_update(WRITER, REQUEST, &revision("amended"))
+        .await;
+    expect_ok(
+        harness
+            .port
+            .list_scoped_knowledge_entries(&bound_scope(WRITER))
+            .await,
+        "the collection read",
+    );
+
+    let projected = projected_rows(&harness.pool, &collection).await;
+    assert_eq!(
+        projected.cursor.as_ref().map(|cursor| cursor.version),
+        Some(2),
+        "the collection read caught the lagging document up before ranking"
+    );
+    let indexed = projected
+        .section_index
+        .iter()
+        .map(|index| index.text.as_str())
+        .collect::<Vec<_>>();
+    assert!(
+        indexed
+            .iter()
+            .any(|text| text.contains("keep amended days.")),
+        "no indexed section is an older version's under the current identity: {indexed:?}"
+    );
+    assert_eq!(
+        projected
+            .document_index
+            .as_ref()
+            .map(|index| index.summary.as_str()),
+        Some("the amended revision"),
+        "the document-level index is the head's too"
+    );
+}
+
+/// §2.2/§3.4, through the served face: a cursor at the head with `index_ready` false is repaired
+/// before the document is served or the collection is ranked — never answered as current.
+///
+/// The durable state is the one a step with an incomplete index row set leaves; the mutation this
+/// case catches is the classification that reads the version and commit but not `index_ready`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unready_document_is_repaired_before_it_is_served_or_ranked() {
+    let harness = Harness::open().await;
+    harness.reserve(WRITER, REQUEST).await;
+    harness.publish_head().await;
+    expect_ok(harness.read().await, "project v1");
+    let collection = harness.collection();
+
+    // The repair is observed on both read paths: the by-id read answers the document, and the
+    // collection read ranks it.
+    for (path, read) in [("served", true), ("ranked", false)] {
+        unready(&harness.pool, &collection).await;
+        assert!(
+            !projected_rows(&harness.pool, &collection)
+                .await
+                .cursor
+                .expect("a cursor")
+                .index_ready,
+            "{path}: the state under test is an unready cursor"
+        );
+
+        if read {
+            expect_ok(
+                harness.read().await,
+                "the by-id read of an unready document",
+            );
+        } else {
+            expect_ok(
+                harness
+                    .port
+                    .list_scoped_knowledge_entries(&bound_scope(WRITER))
+                    .await,
+                "the collection read of an unready document",
+            );
+        }
+
+        let projected = projected_rows(&harness.pool, &collection).await;
+        assert!(
+            projected.cursor.expect("a cursor").index_ready,
+            "{path}: the access repaired the index rows"
+        );
+        assert!(
+            projected.document_index.is_some(),
+            "{path}: the document index was rewritten"
+        );
+        assert_eq!(
+            projected.section_index.len(),
+            projected.sections.len(),
+            "{path}: every stored section is indexed"
+        );
+    }
+}
+
+/// The durable state a step with an incomplete index row set leaves: the cursor names the head's
+/// version and commit, and neither index table holds a row.
+async fn unready(pool: &SqlitePool, collection: &str) {
+    for statement in [
+        "UPDATE projection_cursors SET index_ready = 0 WHERE collection = ? AND entry_id = ?",
+        "DELETE FROM document_index WHERE collection = ? AND entry_id = ?",
+        "DELETE FROM section_index WHERE collection = ? AND entry_id = ?",
+    ] {
+        sqlx::query(statement)
+            .bind(collection)
+            .bind(ENTRY)
+            .execute(pool)
+            .await
+            .expect("the unready state");
+    }
+}
+
+/// §5.1's boundary, on the route the read discipline is most likely to break: a `published` claim
+/// with no head is answered absent, and the read names no repository — so no leaf is created or
+/// recovered for a document that does not exist.
+///
+/// The mutation this catches is a read that projects before it resolves the route: it would open
+/// the store (and initialize the leaf) for an id with no head at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_published_claim_with_no_head_answers_absent_without_initialising_a_repository() {
+    let harness = Harness::open().await;
+    harness.reserve(WRITER, REQUEST).await;
+    expect_ok(
+        publish_claim(
+            &harness.pool,
+            WRITER,
+            REQUEST,
+            &ClaimTarget {
+                collection: &harness.collection(),
+                entry_id: ENTRY,
+            },
+        )
+        .await,
+        "publish the claim, so the id routes to the file store with no head at all",
+    );
+    assert!(
+        !harness.repository().exists(),
+        "the fixture has no repository, which is the state this case preserves"
+    );
+
+    let refused = expect_refused(harness.read().await, "the headless published read");
+    assert_eq!(
+        refused.code,
+        SpokeRejectCode::KnowledgeEntryNotFound,
+        "no head is no document, and it is answered as absent"
+    );
+    assert!(
+        !harness.repository().exists(),
+        "a `published` claim with no head never initialises a repository"
+    );
 }

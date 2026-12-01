@@ -17,6 +17,7 @@ use tempfile::TempDir;
 use mindcore_base::boundary::CallerId;
 use mindcore_base::cognition::CARRIER_NAMESPACE;
 use mindcore_base::ids::MindId;
+use mindcore_spoke::entry::TenantRepos;
 use mindcore_spoke::MindKnowledgePort;
 use mindcore_sqlite::minds::{knowledge_collection_of, CreateMind};
 use mindcore_sqlite::{
@@ -83,7 +84,8 @@ impl Harness {
         tx.commit().await.expect("commit mind");
 
         let routed = Arc::new(RoutedKnowledgeStore::new(Arc::clone(&tenants)));
-        let port = MindKnowledgePort::new(tenants, routed.clone());
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
+        let port = MindKnowledgePort::new(tenants, repos, routed.clone());
         Self {
             _dir: dir,
             pool: store.pool(),
