@@ -595,8 +595,8 @@ pub fn capabilities() -> mindcore_spi::knowledge::StoreCapabilities {
 #[cfg(test)]
 mod tests {
     use mindcore_spi::knowledge::{
-        DocumentRef, DocumentStore, LineageBinding, LineageRecord, PublishOutcome, StageRequest,
-        StagedCandidate, UnpublishedReason,
+        DocumentRef, DocumentStore, LineageBinding, LineageKind, LineageRecord, PublishOutcome,
+        StageRequest, StagedCandidate, UnpublishedReason,
     };
 
     use super::super::GitDocumentStore;
@@ -642,6 +642,8 @@ mod tests {
                 document: document.clone(),
                 from_section: "A".to_owned(),
                 to_section: "B".to_owned(),
+                kind: LineageKind::Rename,
+                target: None,
             }],
         }
     }

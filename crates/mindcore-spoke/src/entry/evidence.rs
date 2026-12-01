@@ -2,36 +2,35 @@
 //! (`derived-views-and-review.md` §3).
 //!
 //! Evidence is a function of three inputs and of nothing else: the document's history at the active
-//! compiler version, the retained lineage records the caller hands in, and the anchors the
-//! authoritative rows currently carry. An anchor is never copied into the projection — every
-//! computation reads it from the owner's own row, so adding, removing or re-anchoring one changes
-//! the evidence set while the document history stays fixed (§3.2). An owner whose row is retired
-//! yields no evidence at all.
+//! compiler version, the retained lineage records, and the anchors the authoritative rows currently
+//! carry. An anchor is never copied into the projection — every computation reads it from the owner's
+//! own row, so adding, removing or re-anchoring one changes the evidence set while the document
+//! history stays fixed (§3.2). An owner whose row is retired yields no evidence at all.
 //!
-//! **Anchor shape.** The protocol's `SourceAnchor` is closed (`additionalProperties: false`), so a
-//! document version or a section id can only ride its extension bag — the place
-//! `2026-11-27-spoke-knowledge-protocol-gaps.md` names for exactly that data. An anchor is therefore
-//! the object `{"collection", "entry_id", "version", "section"?}` under
-//! `extensions.mindcore.document_anchor`, carried at `payload.source_anchor.extensions.mindcore.
-//! document_anchor` on a `knowledge_entries` row and, since a cognition record has no
-//! `source_anchor`, at `payload.extensions.mindcore.document_anchor` on its own row. An absent
-//! `section` anchors the whole document.
+//! **The anchor shape** (§3.1, the shared contract): the object
+//! `{"collection", "entry_id", "version", "section"?}` under `extensions.mindcore.document_anchor`,
+//! carried at `payload.source_anchor.extensions.mindcore.document_anchor` on a `knowledge_entries`
+//! row — the protocol's `SourceAnchor` is closed, so its extension bag is the only place a document
+//! version can ride — and, since a cognition record has no `source_anchor`, at
+//! `payload.extensions.mindcore.document_anchor` on its own row. An absent `section` anchors the
+//! whole document.
 //!
-//! **Lineage is an input.** The retained records arrive as a parameter: a source commit's
-//! `Lineage-Op` trailer does not exist in this store yet, and the inbound index that discovers the
-//! records from a target (`derived-views-and-review.md` §5) is Task 6's. What this module owns is
-//! the computation the refresh and the target projection both call.
+//! **Classification is by declared kind** (§3.4), never inferred from the binding's shape. The kind
+//! lives on the retained record because `(from_section, to_section)` cannot distinguish a move from a
+//! split, nor a declared delete from an undeclared removal. A binding whose shape contradicts its
+//! kind is a desync of the record and refuses the whole computation rather than guessing.
 //!
 //! The answer is exactly what [`mindcore_sqlite::derived_views::replace_evidence`] takes; writing it
-//! is the caller's transaction. No database transaction is open while the store is read, and no
-//! clock is consulted: evidence is a function of bytes and rows, never of "now".
+//! is the caller's transaction. No database transaction is open while the store is read, and no clock
+//! is consulted: evidence is a function of bytes and rows, never of "now".
 
 use std::collections::BTreeMap;
 
 use mindcore_knowledge::compiler;
 use mindcore_knowledge::store::GitDocumentStore;
-use mindcore_spi::knowledge::LineageRecord;
-use mindcore_spi::knowledge::{DocumentRef, DocumentStore, DocumentVersion, KnowledgeError};
+use mindcore_spi::knowledge::{
+    DocumentRef, DocumentStore, DocumentVersion, KnowledgeError, LineageKind, LineageRecord,
+};
 use mindcore_sqlite::derived_views::{Evidence, FindingKey, Owner};
 use serde_json::{json, Value};
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
@@ -58,16 +57,22 @@ pub const DOCUMENT_MODIFIED: &str = "document_modified";
 /// `section_deleted`: the anchored section is gone from the head.
 pub const SECTION_DELETED: &str = "section_deleted";
 
-/// `lineage_target_unpublished`: a declared successor the head cannot show.
+/// `section_split`: the anchored section was declared split into its successors.
+pub const SECTION_SPLIT: &str = "section_split";
+
+/// `lineage_target_unpublished`: a declared successor the target document cannot show.
 pub const LINEAGE_TARGET_UNPUBLISHED: &str = "lineage_target_unpublished";
 
 /// Every finding one document's anchors produce at the active compiler version.
 ///
 /// Rows name `document` as the document the finding is about, at the head version it is classified
 /// against: a new version is a new key and therefore a new review item, while the version an anchor
-/// cites travels in the computed detail. `lineage` carries the retained records that name this
-/// document; a successor resolves only from them, so an undeclared restructure stays a bare
-/// deletion.
+/// cites travels in the computed detail. `lineage` carries every retained record the caller found;
+/// only the bindings whose source document is `document` are read.
+///
+/// One row per finding: every successor of a declared change is a member of that row's `successors`,
+/// and every unpublished target is a member of one `lineage_target_unpublished` row, because the
+/// finding kind and its section are the same for all of them and the join key admits one such row.
 pub async fn evidence_for(
     pool: &SqlitePool,
     store: &GitDocumentStore,
@@ -81,21 +86,20 @@ pub async fn evidence_for(
         return SpokeResult::Ok(Vec::new());
     }
     let anchors = ok!(anchors(pool, document).await);
-    let mut compiled = BTreeMap::new();
-    let Some(at_head) = ok!(compiled_at(store, document, head.version, &mut compiled).await) else {
-        return SpokeResult::Ok(Vec::new());
-    };
+    let mut shapes = Shapes::new(store);
+    let at_head = ok!(shapes.at(document, head.version).await);
     for anchor in &anchors {
-        if !compiled.contains_key(&anchor.version) {
-            ok!(compiled_at(store, document, anchor.version, &mut compiled).await);
-        }
+        ok!(shapes.at(document, anchor.version).await);
     }
+
+    // The declared changes, grouped by the section they replace. A section named by two kinds is a
+    // desync of the record, not a cue to pick one.
+    let declared = ok!(declarations(lineage, document, &mut shapes, &at_head).await);
+
     let mut rows = Vec::new();
     for anchor in &anchors {
-        let Some(cited) = compiled.get(&anchor.version).and_then(Option::as_ref) else {
-            continue;
-        };
-        for finding in classify(anchor, &at_head, cited, lineage, document) {
+        let cited = shapes.cached(document, anchor.version);
+        for finding in classify(anchor, &at_head, &cited, declared.get(&anchor.section_id())) {
             let owner = anchor.owner();
             rows.push(Evidence {
                 key: FindingKey::new(
@@ -126,13 +130,12 @@ struct Anchor {
     version: u64,
 }
 
-enum AnchorKind {
-    Fact,
-    AdoptedCopy,
-    CognitionRecord,
-}
-
 impl Anchor {
+    /// The section id the finding is keyed on: the empty string for a whole-document anchor.
+    fn section_id(&self) -> String {
+        self.section.clone().unwrap_or_default()
+    }
+
     fn owner(&self) -> Owner<'_> {
         match self.kind {
             AnchorKind::Fact => Owner::Fact {
@@ -150,6 +153,12 @@ impl Anchor {
             },
         }
     }
+}
+
+enum AnchorKind {
+    Fact,
+    AdoptedCopy,
+    CognitionRecord,
 }
 
 /// One finding, before it becomes a key.
@@ -176,6 +185,106 @@ struct Compiled {
     fingerprints: BTreeMap<String, String>,
 }
 
+/// The compiled shapes this computation needs, one entry per `(document, version)`.
+///
+/// A version the chain does not have is an error, not an empty answer: an anchor citing it is a real
+/// fault, and reporting "no drift" would erase the owner's findings on the next replace.
+struct Shapes<'a> {
+    store: &'a GitDocumentStore,
+    cache: BTreeMap<(String, String, u64), Compiled>,
+}
+
+impl<'a> Shapes<'a> {
+    fn new(store: &'a GitDocumentStore) -> Self {
+        Self {
+            store,
+            cache: BTreeMap::new(),
+        }
+    }
+
+    async fn at(&mut self, document: &DocumentRef, version: u64) -> SpokeResult<Compiled> {
+        let key = (
+            document.collection.clone(),
+            document.entry_id.clone(),
+            version,
+        );
+        if !self.cache.contains_key(&key) {
+            let bytes = match self
+                .store
+                .blob(&DocumentVersion {
+                    document: document.clone(),
+                    version,
+                })
+                .await
+            {
+                Ok(bytes) => bytes,
+                Err(error) => {
+                    return store_refusal(
+                        &format!(
+                            "version {version} of {}:{} could not be read",
+                            document.collection, document.entry_id
+                        ),
+                        &error,
+                    )
+                }
+            };
+            let compilation = compiler::compile(&bytes);
+            self.cache.insert(
+                key.clone(),
+                Compiled {
+                    digest: compilation.digest,
+                    fingerprints: compilation
+                        .sections
+                        .into_iter()
+                        .map(|section| (section.id, section.fingerprint))
+                        .collect(),
+                },
+            );
+        }
+        SpokeResult::Ok(self.cache.get(&key).expect("just inserted").clone())
+    }
+
+    /// A shape [`Shapes::at`] already loaded, so classification needs no second read.
+    fn cached(&self, document: &DocumentRef, version: u64) -> Compiled {
+        self.cache
+            .get(&(
+                document.collection.clone(),
+                document.entry_id.clone(),
+                version,
+            ))
+            .expect("the caller loaded every version it classifies against")
+            .clone()
+    }
+}
+
+/// One declared change of one section, with its successors resolved against the documents that are
+/// published.
+struct Declaration {
+    kind: LineageKind,
+    /// Successors the target document's head shows, in declaration order.
+    published: Vec<Successor>,
+    /// Successors the target document cannot show: no head, or no such section in it.
+    unpublished: Vec<Successor>,
+}
+
+/// One successor: its document, its section id, and the fingerprint the published document gives it.
+struct Successor {
+    document: DocumentRef,
+    section: String,
+    /// The published fingerprint, or `None` when the successor is unpublished.
+    fingerprint: Option<String>,
+}
+
+impl Successor {
+    fn detail(&self) -> Value {
+        json!({
+            "collection": self.document.collection,
+            "entry_id": self.document.entry_id,
+            "section": self.section,
+        })
+    }
+}
+
 async fn head_of(
     store: &GitDocumentStore,
     document: &DocumentRef,
@@ -186,50 +295,116 @@ async fn head_of(
     }
 }
 
-/// Compiles one version at the active compiler version, once per [`evidence_for`] call.
+/// Every declared change of `document`'s sections, keyed by the section it replaces.
 ///
-/// The map is local, not shared state, and a version the chain does not have caches as `None`: an
-/// anchor citing a version that never existed classifies nothing rather than failing the whole
-/// document's evidence.
-async fn compiled_at(
-    store: &GitDocumentStore,
+/// A move or a split resolves against its **target** document's published head — never against a
+/// same-named section of the source, which is a different section — and a target that has no head or
+/// whose head lacks the section is unpublished. A rename stays in the source, so it resolves against
+/// `at_head`.
+async fn declarations(
+    lineage: &[LineageRecord],
     document: &DocumentRef,
-    version: u64,
-    cache: &mut BTreeMap<u64, Option<Compiled>>,
-) -> SpokeResult<Option<Compiled>> {
-    if let Some(shape) = cache.get(&version) {
-        return SpokeResult::Ok(shape.clone());
+    shapes: &mut Shapes<'_>,
+    at_head: &Compiled,
+) -> SpokeResult<BTreeMap<String, Declaration>> {
+    let mut kinds: BTreeMap<String, LineageKind> = BTreeMap::new();
+    for binding in lineage.iter().flat_map(|record| record.bindings.iter()) {
+        if &binding.document != document {
+            continue;
+        }
+        match kinds.get(&binding.from_section) {
+            Some(kind) if *kind != binding.kind => {
+                return corrupt(
+                    "lineage record",
+                    &format!(
+                        "section {} is declared as both {} and {}",
+                        binding.from_section,
+                        kind.as_str(),
+                        binding.kind.as_str()
+                    ),
+                )
+            }
+            Some(_) => {}
+            None => {
+                kinds.insert(binding.from_section.clone(), binding.kind);
+            }
+        }
+        // §3.4: the writer proves the shape; a reader that has to guess is looking at a desync.
+        let shaped = match binding.kind {
+            LineageKind::Rename | LineageKind::Delete => binding.target.is_none(),
+            LineageKind::Move | LineageKind::Split => binding.target.is_some(),
+        };
+        if !shaped {
+            return corrupt(
+                "lineage record",
+                &format!(
+                    "section {} is declared as {} with {}target document",
+                    binding.from_section,
+                    binding.kind.as_str(),
+                    if binding.target.is_some() {
+                        "a "
+                    } else {
+                        "no "
+                    }
+                ),
+            );
+        }
     }
-    let bytes = match store
-        .blob(&DocumentVersion {
-            document: document.clone(),
-            version,
-        })
-        .await
-    {
-        Ok(bytes) => bytes,
-        Err(KnowledgeError::NotFound(_)) => {
-            cache.insert(version, None);
-            return SpokeResult::Ok(None);
+
+    let mut declared: BTreeMap<String, Declaration> = BTreeMap::new();
+    for (from_section, kind) in kinds {
+        declared.insert(
+            from_section.clone(),
+            Declaration {
+                kind,
+                published: Vec::new(),
+                unpublished: Vec::new(),
+            },
+        );
+    }
+    for binding in lineage.iter().flat_map(|record| record.bindings.iter()) {
+        if &binding.document != document {
+            continue;
         }
-        Err(error) => {
-            return store_refusal(
-                &format!("version {version} of the document could not be read"),
-                &error,
-            )
+        let successor = match binding.kind {
+            LineageKind::Delete => continue,
+            LineageKind::Rename => Successor {
+                document: document.clone(),
+                section: binding.to_section.clone(),
+                fingerprint: at_head.fingerprints.get(&binding.to_section).cloned(),
+            },
+            LineageKind::Move | LineageKind::Split => {
+                let target = binding
+                    .target
+                    .clone()
+                    .expect("the shape check above admitted only a target-carrying kind");
+                match ok!(head_of(shapes.store, &target).await) {
+                    Some(head) if !head.deleted => {
+                        let target_head = ok!(shapes.at(&target, head.version).await);
+                        Successor {
+                            section: binding.to_section.clone(),
+                            fingerprint: target_head.fingerprints.get(&binding.to_section).cloned(),
+                            document: target,
+                        }
+                    }
+                    _ => Successor {
+                        document: target,
+                        section: binding.to_section.clone(),
+                        fingerprint: None,
+                    },
+                }
+            }
+        };
+        let declaration = declared
+            .get_mut(&binding.from_section)
+            .expect("every section with a binding has a declaration");
+        if successor.fingerprint.is_some() {
+            declaration.published.push(successor);
+        } else {
+            declaration.unpublished.push(successor);
         }
-    };
-    let compilation = compiler::compile(&bytes);
-    let shape = Compiled {
-        digest: compilation.digest,
-        fingerprints: compilation
-            .sections
-            .into_iter()
-            .map(|section| (section.id, section.fingerprint))
-            .collect(),
-    };
-    cache.insert(version, Some(shape.clone()));
-    SpokeResult::Ok(Some(shape))
+    }
+    SpokeResult::Ok(declared)
 }
 
 /// The classification of one anchor.
@@ -237,8 +412,7 @@ fn classify(
     anchor: &Anchor,
     at_head: &Compiled,
     cited: &Compiled,
-    lineage: &[LineageRecord],
-    document: &DocumentRef,
+    declared: Option<&Declaration>,
 ) -> Vec<Finding> {
     let Some(section) = anchor.section.as_deref() else {
         return if at_head.digest == cited.digest {
@@ -251,8 +425,8 @@ fn classify(
             )]
         };
     };
-    // Only the version the owner actually read can show drift: a version that never carried the
-    // section is not a target this computation classifies.
+    // Only the version the owner actually read can show drift; a version that never carried the
+    // section is a fault the compile step already refused.
     let Some(seen) = cited.fingerprints.get(section) else {
         return Vec::new();
     };
@@ -263,55 +437,76 @@ fn classify(
             section,
             json!({"anchor_version": anchor.version}),
         )],
-        None => deleted(anchor, section, seen, at_head, lineage, document),
+        None => deleted(anchor, section, seen, declared),
     }
 }
 
-/// A section the anchored version carried and the head does not: one deletion, plus one
-/// `lineage_target_unpublished` per declared target the head cannot show.
+/// The findings of a section the head no longer carries, classified by its declaration.
 ///
-/// A successor the head *does* show makes the deletion `auto_repairable` only when its fingerprint
-/// equals the body the owner cited — the same rule the gate proves for a declared rename, so a
-/// re-anchor can never silently point a Fact at text it never described.
+/// Rename and Move are `section_deleted` with their successor attached; Split is `section_split`;
+/// Delete is `section_deleted` and `intentional`; an absence of any declaration is an undeclared
+/// removal, `section_deleted` with no successor. Every unpublished target joins one
+/// `lineage_target_unpublished` row, because the join key names the kind and the section and not the
+/// target.
 fn deleted(
     anchor: &Anchor,
     section: &str,
     seen: &str,
-    at_head: &Compiled,
-    lineage: &[LineageRecord],
-    document: &DocumentRef,
+    declared: Option<&Declaration>,
 ) -> Vec<Finding> {
-    let mut successors = Vec::new();
-    let mut unpublished = Vec::new();
-    let mut repairable = false;
-    for binding in lineage
-        .iter()
-        .flat_map(|record| record.bindings.iter())
-        .filter(|binding| &binding.document == document && binding.from_section == section)
-    {
-        match at_head.fingerprints.get(&binding.to_section) {
-            Some(fingerprint) => {
-                repairable |= fingerprint == seen;
-                successors.push(binding.to_section.clone());
+    let mut findings = Vec::new();
+    let (kind, intentional, repairable, successors) = match declared {
+        None => (SECTION_DELETED, false, false, Vec::new()),
+        Some(declaration) => {
+            let successors: Vec<Value> = declaration
+                .published
+                .iter()
+                .map(Successor::detail)
+                .collect();
+            match declaration.kind {
+                LineageKind::Delete => (SECTION_DELETED, true, false, successors),
+                LineageKind::Rename => (
+                    SECTION_DELETED,
+                    false,
+                    declaration.published.len() == 1
+                        && declaration.published[0].fingerprint.as_deref() == Some(seen),
+                    successors,
+                ),
+                // A move's successor lives in another document; `auto_repairable` is still a
+                // fingerprint comparison, never a property of the kind.
+                LineageKind::Move => (
+                    SECTION_DELETED,
+                    false,
+                    declaration.published.len() == 1
+                        && declaration.published[0].fingerprint.as_deref() == Some(seen),
+                    successors,
+                ),
+                LineageKind::Split => (SECTION_SPLIT, false, false, successors),
             }
-            None => unpublished.push(binding.to_section.clone()),
         }
+    };
+    let mut detail = json!({
+        "anchor_version": anchor.version,
+        "successors": successors,
+    });
+    if kind == SECTION_DELETED {
+        detail["intentional"] = json!(intentional);
+        detail["auto_repairable"] = json!(repairable);
     }
-    let mut findings = vec![Finding::new(
-        SECTION_DELETED,
-        section,
-        json!({
-            "anchor_version": anchor.version,
-            "successors": successors,
-            "auto_repairable": repairable,
-        }),
-    )];
-    for target in unpublished {
-        findings.push(Finding::new(
-            LINEAGE_TARGET_UNPUBLISHED,
-            section,
-            json!({"anchor_version": anchor.version, "target": target}),
-        ));
+    findings.push(Finding::new(kind, section, detail));
+    if let Some(declaration) = declared {
+        if !declaration.unpublished.is_empty() {
+            let targets: Vec<Value> = declaration
+                .unpublished
+                .iter()
+                .map(Successor::detail)
+                .collect();
+            findings.push(Finding::new(
+                LINEAGE_TARGET_UNPUBLISHED,
+                section,
+                json!({"anchor_version": anchor.version, "targets": targets}),
+            ));
+        }
     }
     findings
 }
@@ -320,8 +515,7 @@ fn deleted(
 ///
 /// The liveness predicate is the tombstone rule of both tables at once: a `knowledge_entries` row is
 /// retired by its `superseded_by` marker, and a cognition record retires with its carrier, which is
-/// that same marker. A retired owner therefore yields no anchor even though its row and payload
-/// stay.
+/// that same marker. A retired owner therefore yields no anchor even though its row and payload stay.
 async fn anchors(pool: &SqlitePool, document: &DocumentRef) -> SpokeResult<Vec<Anchor>> {
     let mut found = Vec::new();
 
@@ -468,4 +662,165 @@ fn corrupt<T>(column: &str, detail: &str) -> SpokeResult<T> {
         format!("stored {column} is not a value this layer writes: {detail}"),
         None,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn anchor(section: Option<&str>, version: u64) -> Anchor {
+        Anchor {
+            kind: AnchorKind::Fact,
+            collection: "c1".to_string(),
+            entry_id: "ke_one".to_string(),
+            record_id: None,
+            section: section.map(str::to_string),
+            version,
+        }
+    }
+
+    fn compiled(sections: &[(&str, &str)], digest: &str) -> Compiled {
+        Compiled {
+            digest: digest.to_string(),
+            fingerprints: sections
+                .iter()
+                .map(|(id, fingerprint)| (id.to_string(), fingerprint.to_string()))
+                .collect(),
+        }
+    }
+
+    fn declaration(
+        kind: LineageKind,
+        published: &[(&str, &str, &str)],
+        unpublished: &[(&str, &str)],
+    ) -> Declaration {
+        let successor = |entry: &str, section: &str, fingerprint: Option<&str>| Successor {
+            document: DocumentRef {
+                collection: "c1".to_string(),
+                entry_id: entry.to_string(),
+            },
+            section: section.to_string(),
+            fingerprint: fingerprint.map(str::to_string),
+        };
+        Declaration {
+            kind,
+            published: published
+                .iter()
+                .map(|(entry, section, fingerprint)| successor(entry, section, Some(fingerprint)))
+                .collect(),
+            unpublished: unpublished
+                .iter()
+                .map(|(entry, section)| successor(entry, section, None))
+                .collect(),
+        }
+    }
+
+    /// The four declared kinds and the undeclared removal are five distinct classifications, and a
+    /// split never reports as a deletion.
+    ///
+    /// Mutation: classify every declaration as `section_deleted` and the delete's `intentional` and
+    /// the split's kind both fail below.
+    #[test]
+    fn a_declaration_classifies_by_its_kind_not_its_shape() {
+        let head = compiled(&[("kept", "same")], "head");
+
+        // (kind, expected finding kind, `intentional` when the kind carries it, successors)
+        type Case = (
+            LineageKind,
+            &'static str,
+            Option<bool>,
+            &'static [(&'static str, &'static str, &'static str)],
+        );
+        let cases: Vec<Case> = vec![
+            (LineageKind::Delete, SECTION_DELETED, Some(true), &[]),
+            (
+                LineageKind::Rename,
+                SECTION_DELETED,
+                Some(false),
+                &[("c1", "kept", "other")],
+            ),
+            (
+                LineageKind::Move,
+                SECTION_DELETED,
+                Some(false),
+                &[("c2", "kept", "seen")],
+            ),
+            (
+                LineageKind::Split,
+                SECTION_SPLIT,
+                None,
+                &[("c1", "kept", "other")],
+            ),
+        ];
+        for (kind, expected_kind, intentional, successors) in cases {
+            let declared = declaration(kind, successors, &[]);
+            let findings = deleted(&anchor(Some("gone"), 1), "gone", "seen", Some(&declared));
+            let row = findings.first().expect("one row");
+            assert_eq!(row.kind, expected_kind, "{kind:?}");
+            match intentional {
+                Some(intentional) => {
+                    assert_eq!(row.detail["intentional"], json!(intentional), "{kind:?}")
+                }
+                // A split carries no single repair target and no intent flag: its whole shape is the
+                // set of successors.
+                None => assert!(
+                    row.detail.get("auto_repairable").is_none(),
+                    "{kind:?} carries no auto_repairable"
+                ),
+            }
+            assert_eq!(
+                row.detail["successors"].as_array().map(Vec::len),
+                Some(successors.len()),
+                "{kind:?} lists every published successor in one row"
+            );
+        }
+
+        let undeclared = deleted(&anchor(Some("gone"), 1), "gone", "seen", None);
+        assert_eq!(undeclared.len(), 1);
+        assert_eq!(undeclared[0].kind, SECTION_DELETED);
+        assert_eq!(undeclared[0].detail["intentional"], json!(false));
+        assert_eq!(undeclared[0].detail["successors"], json!([]));
+
+        // A rename whose successor still carries the cited body is the one repairable case.
+        let equal = declaration(LineageKind::Rename, &[("c1", "kept", "seen")], &[]);
+        let row = deleted(&anchor(Some("gone"), 1), "gone", "seen", Some(&equal));
+        assert_eq!(row[0].detail["auto_repairable"], json!(true));
+
+        // A move into another document compares the same fingerprint, so a successor whose body
+        // differs is listed but is not repairable.
+        let drifted = declaration(LineageKind::Move, &[("c2", "kept", "other")], &[]);
+        let row = deleted(&anchor(Some("gone"), 1), "gone", "seen", Some(&drifted));
+        assert_eq!(row[0].kind, SECTION_DELETED);
+        assert_eq!(row[0].detail["successors"][0]["entry_id"], json!("c2"));
+        assert_eq!(row[0].detail["auto_repairable"], json!(false));
+        assert!(
+            head.fingerprints.contains_key("kept"),
+            "the source head is not the document a move resolves against"
+        );
+    }
+
+    /// Every unpublished target joins one row, so two missing successors cannot collide on the key.
+    ///
+    /// Mutation: emit one row per unpublished target and this returns two rows with one key.
+    #[test]
+    fn unpublished_targets_aggregate_into_one_row() {
+        let declared = declaration(LineageKind::Split, &[], &[("c2", "one"), ("c3", "two")]);
+        let findings = deleted(&anchor(Some("gone"), 1), "gone", "seen", Some(&declared));
+        assert_eq!(findings.len(), 2, "one split row and one unpublished row");
+        let unpublished = findings
+            .iter()
+            .find(|finding| finding.kind == LINEAGE_TARGET_UNPUBLISHED)
+            .expect("the unpublished row");
+        assert_eq!(
+            unpublished.detail["targets"].as_array().map(Vec::len),
+            Some(2),
+            "both targets are members of the one row"
+        );
+        let mut kinds = findings.iter().map(|finding| finding.kind);
+        let first = kinds.next();
+        assert!(
+            kinds.all(|kind| Some(kind) != first),
+            "no two findings of one section share a kind, so their keys cannot collide"
+        );
+    }
 }

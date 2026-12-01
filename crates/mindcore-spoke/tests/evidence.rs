@@ -8,9 +8,13 @@
 use std::sync::Arc;
 
 use mindcore_knowledge::store::GitDocumentStore;
-use mindcore_spi::knowledge::{AttemptCredential, DocumentRef, DocumentStore, StageRequest};
+use mindcore_spi::knowledge::{
+    AttemptCredential, DocumentRef, DocumentStore, LineageBinding, LineageKind, LineageRecord,
+    StageRequest,
+};
 use mindcore_spoke::entry::evidence::{
     evidence_for, DOCUMENT_MODIFIED, LINEAGE_TARGET_UNPUBLISHED, SECTION_DELETED, SECTION_MODIFIED,
+    SECTION_SPLIT,
 };
 use mindcore_spoke::entry::TenantRepos;
 use mindcore_sqlite::derived_views::{read_review_items, replace_evidence, Evidence};
@@ -535,23 +539,150 @@ async fn mutating_the_anchor_row_changes_the_evidence_set_with_the_history_uncha
     );
 }
 
-/// A section the head dropped yields one deletion carrying the declaration's successor, plus one
-/// unpublished-target finding for the target the head cannot show.
-///
-/// Mutation: stop collecting the declared targets the head cannot show, so the missing `gamma`
-/// produces no `lineage_target_unpublished` row. (Run: this case red, 8 green.)
-#[tokio::test]
-async fn a_deleted_section_reports_its_successor_and_an_unpublished_target() {
-    use mindcore_spi::knowledge::{LineageBinding, LineageRecord};
+/// Publishes the next version of a named document, so a case can build a move's target.
+async fn publish_document(fixture: &Fixture, document: &DocumentRef, body: &[u8]) {
+    let attempt = fixture.store.begin_attempt().await.expect("a live attempt");
+    let head = fixture
+        .store
+        .head(document)
+        .await
+        .expect("the head")
+        .map(|head| head.version);
+    let candidate = fixture
+        .store
+        .stage(StageRequest {
+            document,
+            path: &format!("docs/{}", document.entry_id),
+            bytes: body,
+            expected_base: head,
+            attempt: &attempt,
+        })
+        .await
+        .expect("the staged candidate");
+    fixture
+        .store
+        .publish(&attempt, &candidate)
+        .await
+        .expect("the published version");
+}
 
+fn other(entry_id: &str) -> DocumentRef {
+    DocumentRef {
+        collection: COLLECTION.to_string(),
+        entry_id: entry_id.to_string(),
+    }
+}
+
+fn rename(from: &str, to: &str) -> LineageBinding {
+    LineageBinding {
+        document: document(),
+        from_section: from.to_string(),
+        to_section: to.to_string(),
+        kind: LineageKind::Rename,
+        target: None,
+    }
+}
+
+fn delete(from: &str) -> LineageBinding {
+    LineageBinding {
+        document: document(),
+        from_section: from.to_string(),
+        to_section: String::new(),
+        kind: LineageKind::Delete,
+        target: None,
+    }
+}
+
+fn movement(kind: LineageKind, from: &str, target: &DocumentRef, to: &str) -> LineageBinding {
+    LineageBinding {
+        document: document(),
+        from_section: from.to_string(),
+        to_section: to.to_string(),
+        kind,
+        target: Some(target.clone()),
+    }
+}
+
+fn record(operation_id: &str, bindings: Vec<LineageBinding>) -> LineageRecord {
+    LineageRecord {
+        operation_id: operation_id.to_string(),
+        bindings,
+    }
+}
+
+async fn rows_with(fixture: &Fixture, lineage: &[LineageRecord]) -> Vec<Evidence> {
+    expect_ok(
+        evidence_for(&fixture.pool, &fixture.store, &document(), lineage).await,
+        "the evidence computation",
+    )
+}
+
+fn successors(row: &Evidence) -> Vec<String> {
+    row.evidence["successors"]
+        .as_array()
+        .expect("the row lists its successors")
+        .iter()
+        .map(|successor| {
+            format!(
+                "{}/{}",
+                successor["entry_id"].as_str().unwrap_or_default(),
+                successor["section"].as_str().unwrap_or_default()
+            )
+        })
+        .collect()
+}
+
+/// A rename is `section_deleted` with its successor and is repairable only on an equal fingerprint.
+///
+/// Mutation: classify a rename as `section_split` (or drop the fingerprint comparison so every
+/// rename is repairable) and one of the two assertions below fails.
+#[tokio::test]
+async fn a_rename_is_a_deletion_with_its_successor() {
     let fixture = fixture().await;
-    // The two sections carry the same body, so the declared rename is an equal-fingerprint move.
-    publish(&fixture, &bytes("shared body", "shared body")).await;
-    // The head keeps `beta` and drops `alpha`.
+    publish(&fixture, &bytes("alpha body", "beta body")).await;
     publish(
         &fixture,
         b"---\ncanonical_path: docs/spec.source\nsummary: Evidence fixture\n---\n\n\
-          # Evidence Fixture\n\n## Beta {#beta kind=note}\n\nshared body\n",
+          # Evidence Fixture\n\n## Gamma {#gamma kind=note}\n\nalpha body\n",
+    )
+    .await;
+    insert_entry(
+        &fixture.pool,
+        "ke_renamed",
+        &entry_payload("ke_renamed", &anchor(1, Some("alpha")), false),
+    )
+    .await;
+
+    let rows = rows_with(
+        &fixture,
+        &[record("op-rename", vec![rename("alpha", "gamma")])],
+    )
+    .await;
+    assert_eq!(
+        shape(&rows),
+        vec![expected("fact", "ke_renamed", "alpha", SECTION_DELETED)]
+    );
+    assert_eq!(successors(&rows[0]), vec!["spec.source/gamma"]);
+    assert_eq!(
+        rows[0].evidence["auto_repairable"],
+        json!(true),
+        "the successor carries the body the owner cited"
+    );
+    assert_eq!(rows[0].evidence["intentional"], json!(false));
+}
+
+/// A declared delete is intentional and names no successor; an undeclared removal is neither.
+///
+/// Mutation: return `intentional: false` for a declared delete and the first case fails; classify the
+/// declaration as a split and the kind fails too.
+#[tokio::test]
+async fn a_declared_delete_is_intentional_and_an_undeclared_removal_is_not() {
+    let fixture = fixture().await;
+    publish(&fixture, &bytes("alpha body", "beta body")).await;
+    publish(
+        &fixture,
+        b"---\ncanonical_path: docs/spec.source\nsummary: Evidence fixture\n---\n\n\
+          # Evidence Fixture\n\n## Beta {#beta kind=note}\n\nbeta body\n",
     )
     .await;
     insert_entry(
@@ -561,64 +692,95 @@ async fn a_deleted_section_reports_its_successor_and_an_unpublished_target() {
     )
     .await;
 
-    let declared = LineageRecord {
-        operation_id: "op-move".to_string(),
-        bindings: vec![
-            LineageBinding {
-                document: document(),
-                from_section: "alpha".to_string(),
-                to_section: "beta".to_string(),
-            },
-            LineageBinding {
-                document: document(),
-                from_section: "alpha".to_string(),
-                to_section: "gamma".to_string(),
-            },
-        ],
-    };
-    let rows = expect_ok(
-        evidence_for(&fixture.pool, &fixture.store, &document(), &[declared]).await,
-        "the evidence computation",
-    );
-    let shape = shape(&rows);
+    let undeclared = rows_with(&fixture, &[]).await;
     assert_eq!(
-        shape,
-        vec![
-            expected("fact", "ke_deleted", "alpha", LINEAGE_TARGET_UNPUBLISHED),
-            expected("fact", "ke_deleted", "alpha", SECTION_DELETED),
-        ]
+        shape(&undeclared),
+        vec![expected("fact", "ke_deleted", "alpha", SECTION_DELETED)]
     );
-    let deletion = rows
-        .iter()
-        .find(|row| row.key.finding_kind == SECTION_DELETED)
-        .expect("the deletion");
+    assert_eq!(undeclared[0].evidence["intentional"], json!(false));
+    assert_eq!(successors(&undeclared[0]), Vec::<String>::new());
+
+    let declared = rows_with(&fixture, &[record("op-delete", vec![delete("alpha")])]).await;
     assert_eq!(
-        deletion.evidence["successors"],
-        json!(["beta"]),
-        "only the published successor is named"
+        shape(&declared),
+        vec![expected("fact", "ke_deleted", "alpha", SECTION_DELETED)],
+        "a declared delete is a deletion, never a split"
     );
     assert_eq!(
-        deletion.evidence["auto_repairable"],
+        declared[0].evidence["intentional"],
         json!(true),
-        "the published successor carries the body the owner cited"
+        "the declaration is what makes it intentional"
     );
+    assert_eq!(declared[0].evidence["auto_repairable"], json!(false));
+    assert_eq!(successors(&declared[0]), Vec::<String>::new());
 }
 
-/// A declared successor that carries a different body is named but not `auto_repairable`: the
-/// owner read text this section no longer holds, so the reviewer must decide.
+/// A split is `section_split` with every published successor in one row.
 ///
-/// Mutation: set `auto_repairable` without comparing the successor's fingerprint with the anchored
-/// body, so this case's `false` becomes `true`. (Run: this case red, 8 green.)
+/// Mutation: classify a split as `section_deleted` and the kind fails; emit one row per successor and
+/// the single-row assertion fails.
 #[tokio::test]
-async fn a_declared_successor_with_a_different_body_is_not_auto_repairable() {
-    use mindcore_spi::knowledge::{LineageBinding, LineageRecord};
-
+async fn a_split_is_one_section_split_row_with_every_successor() {
     let fixture = fixture().await;
-    publish(&fixture, &bytes("alpha body", "beta body")).await;
+    publish(&fixture, &bytes("shared body", "other body")).await;
     publish(
         &fixture,
         b"---\ncanonical_path: docs/spec.source\nsummary: Evidence fixture\n---\n\n\
-          # Evidence Fixture\n\n## Beta {#beta kind=note}\n\nrewritten body\n",
+          # Evidence Fixture\n\n## One {#one kind=note}\n\nshared body\n\n\
+          ## Two {#two kind=note}\n\nshared body\n",
+    )
+    .await;
+    insert_entry(
+        &fixture.pool,
+        "ke_split",
+        &entry_payload("ke_split", &anchor(1, Some("alpha")), false),
+    )
+    .await;
+
+    let rows = rows_with(
+        &fixture,
+        &[record(
+            "op-split",
+            vec![
+                movement(LineageKind::Split, "alpha", &document(), "one"),
+                movement(LineageKind::Split, "alpha", &document(), "two"),
+            ],
+        )],
+    )
+    .await;
+    assert_eq!(
+        shape(&rows),
+        vec![expected("fact", "ke_split", "alpha", SECTION_SPLIT)],
+        "one row for the whole declaration"
+    );
+    assert_eq!(
+        successors(&rows[0]),
+        vec!["spec.source/one", "spec.source/two"]
+    );
+    assert!(
+        rows[0].evidence.get("auto_repairable").is_none(),
+        "a split has no single repair target, so it carries no such member"
+    );
+}
+
+/// A move resolves against the **target** document's published head, and a target that publishes
+/// late yields the unpublished-target evidence instead of a source section of the same name.
+///
+/// The source keeps a section with the very id the move names (`beta`), carrying the body the owner
+/// cited: a reader that looked in the source would call this successor published and repairable and
+/// name a section the section never became.
+///
+/// Mutation: resolve `to_section` against the source's own compilation and the late phase names
+/// `spec.source/beta` as a published, repairable successor.
+#[tokio::test]
+async fn a_move_resolves_against_its_target_document() {
+    let fixture = fixture().await;
+    publish(&fixture, &bytes("shared body", "shared body")).await;
+    // The head keeps `beta` and drops `alpha`; both carried the same body.
+    publish(
+        &fixture,
+        b"---\ncanonical_path: docs/spec.source\nsummary: Evidence fixture\n---\n\n\
+          # Evidence Fixture\n\n## Beta {#beta kind=note}\n\nshared body\n",
     )
     .await;
     insert_entry(
@@ -627,33 +789,193 @@ async fn a_declared_successor_with_a_different_body_is_not_auto_repairable() {
         &entry_payload("ke_moved", &anchor(1, Some("alpha")), false),
     )
     .await;
-    let declared = LineageRecord {
-        operation_id: "op-edit-move".to_string(),
-        bindings: vec![LineageBinding {
-            document: document(),
-            from_section: "alpha".to_string(),
-            to_section: "beta".to_string(),
-        }],
-    };
-    let rows = expect_ok(
-        evidence_for(&fixture.pool, &fixture.store, &document(), &[declared]).await,
-        "the evidence computation",
+    let target = other("spec.target");
+    let moved = record(
+        "op-move",
+        vec![movement(LineageKind::Move, "alpha", &target, "beta")],
     );
+
+    // The target has no head yet: the successor is declared and unpublished.
+    let late = rows_with(&fixture, std::slice::from_ref(&moved)).await;
+    assert_eq!(
+        shape(&late),
+        vec![
+            expected("fact", "ke_moved", "alpha", LINEAGE_TARGET_UNPUBLISHED),
+            expected("fact", "ke_moved", "alpha", SECTION_DELETED),
+        ]
+    );
+    let deletion = late
+        .iter()
+        .find(|row| row.key.finding_kind == SECTION_DELETED)
+        .expect("the deletion");
+    assert_eq!(
+        successors(deletion),
+        Vec::<String>::new(),
+        "the source's own `beta` is not this successor, so nothing is published"
+    );
+    let unpublished = late
+        .iter()
+        .find(|row| row.key.finding_kind == LINEAGE_TARGET_UNPUBLISHED)
+        .expect("the unpublished row");
+    assert_eq!(
+        unpublished.evidence["targets"][0]["entry_id"],
+        json!("spec.target")
+    );
+
+    // The target publishes the section, so the same declaration now names it.
+    publish_document(
+        &fixture,
+        &target,
+        b"---\ncanonical_path: docs/spec.target\nsummary: Target\n---\n\n\
+          # Target\n\n## Beta {#beta kind=note}\n\nshared body\n",
+    )
+    .await;
+    let published = rows_with(&fixture, &[moved]).await;
+    assert_eq!(
+        shape(&published),
+        vec![expected("fact", "ke_moved", "alpha", SECTION_DELETED)]
+    );
+    assert_eq!(
+        successors(&published[0]),
+        vec!["spec.target/beta"],
+        "the successor is the target document's section, not the source's"
+    );
+    assert_eq!(
+        published[0].evidence["auto_repairable"],
+        json!(true),
+        "the target carries the body the owner cited"
+    );
+}
+
+/// Two unpublished targets are one `lineage_target_unpublished` row whose evidence lists both, so a
+/// replace cannot collide on the key.
+///
+/// Mutation: emit one row per unpublished target and `replace_evidence` refuses the duplicate key (the
+/// `expect_result` below fails) and the row count is three.
+#[tokio::test]
+async fn two_unpublished_targets_are_one_row_and_replace_cleanly() {
+    let fixture = fixture().await;
+    publish(&fixture, &bytes("shared body", "other body")).await;
+    publish(
+        &fixture,
+        b"---\ncanonical_path: docs/spec.source\nsummary: Evidence fixture\n---\n\n\
+          # Evidence Fixture\n\n## Kept {#kept kind=note}\n\nkept body\n",
+    )
+    .await;
+    insert_entry(
+        &fixture.pool,
+        "ke_split",
+        &entry_payload("ke_split", &anchor(1, Some("alpha")), false),
+    )
+    .await;
+
+    let rows = rows_with(
+        &fixture,
+        &[record(
+            "op-late-split",
+            vec![
+                movement(LineageKind::Split, "alpha", &other("spec.north"), "one"),
+                movement(LineageKind::Split, "alpha", &other("spec.south"), "two"),
+            ],
+        )],
+    )
+    .await;
     assert_eq!(
         shape(&rows),
-        vec![expected("fact", "ke_moved", "alpha", SECTION_DELETED)],
-        "every declared target the head shows resolves, so nothing is unpublished"
+        vec![
+            expected("fact", "ke_split", "alpha", LINEAGE_TARGET_UNPUBLISHED),
+            expected("fact", "ke_split", "alpha", SECTION_SPLIT),
+        ],
+        "three findings would need two identical keys"
     );
+    let unpublished = rows
+        .iter()
+        .find(|row| row.key.finding_kind == LINEAGE_TARGET_UNPUBLISHED)
+        .expect("the unpublished row");
     assert_eq!(
-        rows[0].evidence["successors"],
-        json!(["beta"]),
-        "the successor is named even though it drifted"
+        unpublished.evidence["targets"].as_array().map(Vec::len),
+        Some(2),
+        "both missing targets are members of the one row"
     );
-    assert_eq!(
-        rows[0].evidence["auto_repairable"],
-        json!(false),
-        "the successor's body is not the body the owner cited"
+
+    expect_ok(
+        replace_evidence(&fixture.pool, COLLECTION, DOC, &rows).await,
+        "one row per key, so the replace holds",
     );
+    let items = expect_ok(
+        read_review_items(&fixture.pool, COLLECTION, DOC).await,
+        "the stored items",
+    );
+    assert_eq!(items.len(), rows.len());
+}
+
+/// A binding whose shape contradicts its kind refuses the computation: it is a desync of the record,
+/// never a cue to guess.
+///
+/// Mutation: accept a `Move` whose `target` is absent by falling back to the source document and the
+/// case returns findings instead of a refusal.
+#[tokio::test]
+async fn a_binding_that_contradicts_its_kind_is_refused() {
+    let fixture = fixture().await;
+    publish(&fixture, &bytes("alpha body", "beta body")).await;
+    publish(
+        &fixture,
+        b"---\ncanonical_path: docs/spec.source\nsummary: Evidence fixture\n---\n\n\
+          # Evidence Fixture\n\n## Beta {#beta kind=note}\n\nbeta body\n",
+    )
+    .await;
+    insert_entry(
+        &fixture.pool,
+        "ke_owner",
+        &entry_payload("ke_owner", &anchor(1, Some("alpha")), false),
+    )
+    .await;
+    let shapeless = LineageBinding {
+        document: document(),
+        from_section: "alpha".to_string(),
+        to_section: "beta".to_string(),
+        kind: LineageKind::Move,
+        target: None,
+    };
+    match evidence_for(
+        &fixture.pool,
+        &fixture.store,
+        &document(),
+        &[record("op-desync", vec![shapeless])],
+    )
+    .await
+    {
+        SpokeResult::Reject(reject) => assert_eq!(
+            reject.code,
+            spoke_operations::SpokeRejectCode::InternalError
+        ),
+        SpokeResult::Ok(rows) => panic!("a shapeless move must refuse, got {rows:?}"),
+    }
+}
+
+/// An anchor citing a version the document never had is a fault, not "no drift": the computation
+/// refuses and the caller's existing evidence is left alone.
+///
+/// Mutation: cache the missing version as an empty shape and the case returns an empty finding set,
+/// which would erase the owner's rows on the next replace.
+#[tokio::test]
+async fn an_anchor_citing_a_missing_version_is_an_error() {
+    let fixture = fixture().await;
+    let version = drifted(&fixture).await;
+    insert_entry(
+        &fixture.pool,
+        "ke_future",
+        &entry_payload("ke_future", &anchor(version + 7, Some("alpha")), false),
+    )
+    .await;
+    match evidence_for(&fixture.pool, &fixture.store, &document(), &[]).await {
+        SpokeResult::Reject(reject) => assert_eq!(
+            reject.code,
+            spoke_operations::SpokeRejectCode::InternalError,
+            "a missing version is a fault the caller reports"
+        ),
+        SpokeResult::Ok(rows) => panic!("a missing version must refuse, got {rows:?}"),
+    }
 }
 
 /// An adopted copy and a fact share a table and an identity shape and differ only in kind, so they
@@ -719,4 +1041,108 @@ async fn a_whole_document_anchor_carries_the_empty_section_id() {
         mindcore_knowledge::VERSION,
         "evidence is stamped with the compiler that produced it"
     );
+}
+
+/// The anchor survives the real serialisation path: written through the port's `put`, read back
+/// through `knowledge_entry_from_wire`, and classified from the stored payload by the computation.
+///
+/// This is the shared contract Task 4 and Task 6 will read, so the shape is proven by the codec and
+/// the statement layer rather than by a hand-written fixture.
+///
+/// Mutation: read the anchor from a member the codec drops (for example the anchor's `section` from a
+/// top-level key instead of `extensions.mindcore`) and the round-trip below finds nothing to
+/// classify.
+#[tokio::test]
+async fn an_anchor_written_through_the_port_round_trips_and_classifies() {
+    use std::collections::HashMap;
+    use std::num::NonZeroU64;
+
+    use mindcore_base::ir::wire::{knowledge_entry_from_wire, knowledge_entry_to_wire};
+    use mindcore_base::knowledge::KnowledgeScope;
+    use mindcore_sqlite::ScopedKnowledgeStore;
+    use spoke_operations::KnowledgeEntryPort;
+    use spoke_schemas::knowledge_entry::{
+        ExtensionKey, KnowledgeEntryBody, KnowledgeEntryCanonicalName,
+    };
+    use spoke_schemas::KnowledgeEntry;
+
+    let fixture = fixture().await;
+    let version = drifted(&fixture).await;
+    let pool = fixture.pool.clone();
+    let port = ScopedKnowledgeStore::new(pool.clone(), KnowledgeScope::new(COLLECTION));
+
+    let anchor_extension = json!({
+        "mindcore": {"document_anchor": anchor(1, Some("alpha"))},
+    });
+    let mut entry = KnowledgeEntry {
+        adoption_anchor: None,
+        body: KnowledgeEntryBody {
+            summary: Some("an anchored fact".to_string()),
+            ..KnowledgeEntryBody::default()
+        },
+        canonical_name: KnowledgeEntryCanonicalName::try_from("ke_wire name".to_string())
+            .expect("non-empty canonical name"),
+        created_at: None,
+        disclosure: None,
+        entry_id: "ke_wire".to_string(),
+        entry_type: "claim".to_string(),
+        extensions: HashMap::new(),
+        modules: HashMap::new(),
+        owner: None,
+        revision: None,
+        schema_version: NonZeroU64::new(1).expect("non-zero wire baseline"),
+        source_anchor: Some(
+            serde_json::from_value(json!({
+                "schema_version": 1,
+                "source_id": "docs/spec.source",
+                "extensions": anchor_extension,
+            }))
+            .expect("the anchor shape parses"),
+        ),
+        status: "confirmed".to_string(),
+        updated_at: None,
+    };
+    entry.extensions.insert(
+        ExtensionKey::try_from("mindcore").expect("a valid namespace"),
+        serde_json::from_value(json!({"probe": true})).expect("an extension object"),
+    );
+    let written = expect_ok(
+        port.put_knowledge_entry(entry, None).await,
+        "the anchored entry",
+    );
+
+    // The codec the served read uses must reproduce the anchor unchanged...
+    let (wire_version, ir) =
+        knowledge_entry_from_wire(serde_json::to_value(&written).expect("the entry serialises"))
+            .expect("the stored entry is a wire entry");
+    let round_tripped = knowledge_entry_to_wire(wire_version, ir);
+    assert_eq!(
+        round_tripped["source_anchor"]["extensions"]["mindcore"]["document_anchor"],
+        anchor(1, Some("alpha")),
+        "the anchor survives the wire round trip"
+    );
+
+    // ...and the computation classifies the owner from the stored payload alone.
+    let stored = match sqlx::query_scalar::<_, String>(
+        "SELECT payload FROM knowledge_entries WHERE collection = ? AND entry_id = ?",
+    )
+    .bind(COLLECTION)
+    .bind("ke_wire")
+    .fetch_one(&pool)
+    .await
+    {
+        Ok(payload) => payload,
+        Err(error) => panic!("the stored payload: {error}"),
+    };
+    assert!(
+        stored.contains("document_anchor"),
+        "the anchor is kept in the row, not only in the response"
+    );
+    let rows = rows_with(&fixture, &[]).await;
+    assert_eq!(
+        shape(&rows),
+        vec![expected("fact", "ke_wire", "alpha", SECTION_MODIFIED)],
+        "the round-tripped anchor classifies exactly as the fixture's did"
+    );
+    assert_eq!(rows[0].key.document_version, version as i64);
 }

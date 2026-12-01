@@ -1,10 +1,12 @@
 //! The retained lineage record at `lineage/<op>`.
 //!
 //! One JSON blob in one record commit: the seam's `LineageRecord`, serialised as
-//! `{"operation_id", "bindings": [{"document": {"collection", "entry_id"},
-//! "from_section", "to_section"}]}`. The record commit uses the fixed identity and
-//! timestamp zero, so the same record content yields the same object id and a
-//! retried write is idempotent.
+//! `{"operation_id", "bindings": [{"document": {"collection", "entry_id"}, "from_section",
+//! "to_section", "kind", "target"?}]}`. `kind` is required and `target` is written only for a move
+//! or a split: §3.4 forbids a reader to recover the kind from the binding's shape, so a record
+//! without one is refused rather than guessed. The record commit uses the fixed identity and
+//! timestamp zero, so the same record content yields the same object id and a retried write is
+//! idempotent.
 //!
 //! The ref is deleted never. A record written for an operation that never decides
 //! is retained too: it is one small object, and no attempt is recorded on it to
@@ -13,7 +15,9 @@
 //! Task 3 adds the guard that a decided operation id may not acquire a record
 //! afterwards; nothing here can decide a batch yet.
 
-use mindcore_spi::knowledge::{DocumentRef, KnowledgeError, LineageBinding, LineageRecord};
+use mindcore_spi::knowledge::{
+    DocumentRef, KnowledgeError, LineageBinding, LineageKind, LineageRecord,
+};
 use serde::{Deserialize, Serialize};
 
 use super::objects;
@@ -30,6 +34,12 @@ struct StoredBinding {
     document: StoredDocument,
     from_section: String,
     to_section: String,
+    /// Required: a record written before this member existed cannot be classified, and §3.4 forbids
+    /// inferring a kind from the binding's shape.
+    kind: String,
+    /// Present only for a move or a split.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target: Option<StoredDocument>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -52,27 +62,43 @@ impl StoredRecord {
                     },
                     from_section: binding.from_section.clone(),
                     to_section: binding.to_section.clone(),
+                    kind: binding.kind.as_str().to_string(),
+                    target: binding.target.as_ref().map(|target| StoredDocument {
+                        collection: target.collection.clone(),
+                        entry_id: target.entry_id.clone(),
+                    }),
                 })
                 .collect(),
         }
     }
 
-    fn into_record(self) -> LineageRecord {
-        LineageRecord {
-            operation_id: self.operation_id,
-            bindings: self
-                .bindings
-                .into_iter()
-                .map(|binding| LineageBinding {
-                    document: DocumentRef {
-                        collection: binding.document.collection,
-                        entry_id: binding.document.entry_id,
-                    },
-                    from_section: binding.from_section,
-                    to_section: binding.to_section,
-                })
-                .collect(),
+    fn into_record(self) -> Result<LineageRecord, KnowledgeError> {
+        let mut bindings = Vec::with_capacity(self.bindings.len());
+        for binding in self.bindings {
+            let Some(kind) = LineageKind::parse(&binding.kind) else {
+                return Err(KnowledgeError::ProviderFailed(format!(
+                    "lineage record {} names the kind {:?}, which this build does not write",
+                    self.operation_id, binding.kind
+                )));
+            };
+            bindings.push(LineageBinding {
+                document: DocumentRef {
+                    collection: binding.document.collection,
+                    entry_id: binding.document.entry_id,
+                },
+                from_section: binding.from_section,
+                to_section: binding.to_section,
+                kind,
+                target: binding.target.map(|target| DocumentRef {
+                    collection: target.collection,
+                    entry_id: target.entry_id,
+                }),
+            });
         }
+        Ok(LineageRecord {
+            operation_id: self.operation_id,
+            bindings,
+        })
     }
 }
 
@@ -199,5 +225,108 @@ async fn read_of(
     let stored: StoredRecord = serde_json::from_slice(&bytes).map_err(|error| {
         KnowledgeError::ProviderFailed(format!("lineage record {}: {error}", operation.key()))
     })?;
-    Ok(Some(stored.into_record()))
+    Ok(Some(stored.into_record()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn binding(kind: LineageKind, target: Option<DocumentRef>) -> LineageBinding {
+        LineageBinding {
+            document: DocumentRef {
+                collection: "mind_wren".to_owned(),
+                entry_id: "spec.source".to_owned(),
+            },
+            from_section: "alpha".to_owned(),
+            to_section: "beta".to_owned(),
+            kind,
+            target,
+        }
+    }
+
+    fn document(entry_id: &str) -> DocumentRef {
+        DocumentRef {
+            collection: "mind_wren".to_owned(),
+            entry_id: entry_id.to_owned(),
+        }
+    }
+
+    /// Every kind and both `target` shapes survive the stored form, because the reader may not
+    /// recover either from `(from_section, to_section)`.
+    ///
+    /// Mutation: drop `kind` from `StoredBinding` and the deserialised record carries no declaration
+    /// at all; drop `target` and the move above resolves against the wrong document.
+    #[test]
+    fn the_stored_form_keeps_the_kind_and_the_target() {
+        let record = LineageRecord {
+            operation_id: "op-round-trip".to_owned(),
+            bindings: vec![
+                binding(LineageKind::Rename, None),
+                binding(LineageKind::Move, Some(document("spec.target"))),
+                binding(LineageKind::Split, Some(document("spec.split"))),
+                binding(LineageKind::Delete, None),
+            ],
+        };
+        let stored = StoredRecord::of(&record);
+        let json = serde_json::to_value(&stored).expect("the record serialises");
+        assert_eq!(json["bindings"][0]["kind"], "rename");
+        assert!(
+            json["bindings"][0].get("target").is_none(),
+            "a rename names no target"
+        );
+        assert_eq!(json["bindings"][1]["kind"], "move");
+        assert_eq!(json["bindings"][1]["target"]["entry_id"], "spec.target");
+        let decoded: StoredRecord = serde_json::from_value(json).expect("the record decodes");
+        assert_eq!(decoded.into_record().expect("a stored kind"), record);
+    }
+
+    /// A record written before this member existed is a desync, not a cue to guess a kind.
+    ///
+    /// Mutation: add `#[serde(default)]` to `StoredBinding::kind` and this decode succeeds with a
+    /// fabricated classification.
+    #[test]
+    fn a_record_without_a_kind_is_refused_rather_than_guessed() {
+        let legacy = serde_json::json!({
+            "operation_id": "op-legacy",
+            "bindings": [{
+                "document": {"collection": "mind_wren", "entry_id": "spec.source"},
+                "from_section": "alpha",
+                "to_section": "beta",
+            }],
+        });
+        let error = match serde_json::from_value::<StoredRecord>(legacy) {
+            Ok(_) => panic!("a binding without a kind is refused"),
+            Err(error) => error,
+        };
+        assert!(
+            error.to_string().contains("kind"),
+            "the refusal names the missing member, got {error}"
+        );
+    }
+
+    /// A kind this build does not write refuses the whole record instead of dropping the binding,
+    /// which would silently erase the declaration the classification depends on.
+    ///
+    /// Mutation: skip an unparsable binding and the record reads back with fewer declarations.
+    #[test]
+    fn an_unknown_kind_refuses_the_record() {
+        let future = serde_json::json!({
+            "operation_id": "op-future",
+            "bindings": [{
+                "document": {"collection": "mind_wren", "entry_id": "spec.source"},
+                "from_section": "alpha",
+                "to_section": "beta",
+                "kind": "merge",
+            }],
+        });
+        let stored: StoredRecord = serde_json::from_value(future).expect("the shape decodes");
+        match stored.into_record() {
+            Ok(record) => panic!("an unknown kind must refuse, got {record:?}"),
+            Err(error) => assert!(
+                error.to_string().contains("merge"),
+                "the refusal names the kind, got {error}"
+            ),
+        }
+    }
 }

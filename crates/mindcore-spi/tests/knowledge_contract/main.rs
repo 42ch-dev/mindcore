@@ -25,8 +25,8 @@ use mindcore_spi::knowledge::{MemoryDocumentStore, MemoryReadBinding, ReadOnlyDo
 use mindcore_spi::{
     AttemptCredential, BatchCredential, BatchOutcome, ChangeEntry, Compilation, Compiler,
     DocumentDiff, DocumentHead, DocumentRef, DocumentStore, DocumentVersion, KnowledgeError,
-    LineageBinding, LineageRecord, PublishOutcome, ReadBinding, ReadScope, Section, StageRequest,
-    StagedCandidate, StoreCapabilities,
+    LineageBinding, LineageKind, LineageRecord, PublishOutcome, ReadBinding, ReadScope, Section,
+    StageRequest, StagedCandidate, StoreCapabilities,
 };
 
 /// The capability name every write method of a non-publishing provider refuses with.
@@ -107,6 +107,8 @@ fn binding_record(operation_id: &str, document: &DocumentRef) -> LineageRecord {
             document: document.clone(),
             from_section: "Alpha".to_owned(),
             to_section: "Beta".to_owned(),
+            kind: LineageKind::Rename,
+            target: None,
         }],
     }
 }
