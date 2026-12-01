@@ -248,6 +248,10 @@ pub fn operation_of(name: &str, namespace: &str) -> Option<OperationId> {
     let first = segments.next().filter(|segment| !segment.is_empty())?;
     match segments.next() {
         Some(second) if !second.is_empty() => {
+            // Both segments must be spelled the way the store writes them. A principal that is not
+            // its own canonical encoding would build a different ref on every later use, which is
+            // the refusal `ref_suffix` raises at the write — raised here too, so a listing never
+            // hands a caller an id the store would then reject.
             if segments.next().is_some()
                 || !is_request_digest(second)
                 || enc("principal id", &dec(first)).ok()? != first
@@ -260,9 +264,17 @@ pub fn operation_of(name: &str, namespace: &str) -> Option<OperationId> {
             })
         }
         Some(_) => None,
-        None => Some(OperationId::Bare(
-            String::from_utf8_lossy(&dec(first)).into_owned(),
-        )),
+        // One segment is a bare id, and its spelling must be the one `enc` writes. `dec` is total
+        // and `from_utf8_lossy` replaces invalid bytes, so without this check two different refs —
+        // one canonical, one a non-canonical escape or an invalid byte sequence — would decode to
+        // one operation id, and a settlement lookup for the id would rebuild the canonical ref and
+        // miss the record actually stored here.
+        None => {
+            let decoded = dec(first);
+            let id = std::str::from_utf8(&decoded).ok()?;
+            (enc("operation id", decoded.as_slice()).ok()? == first)
+                .then(|| OperationId::Bare(id.to_owned()))
+        }
     }
 }
 
@@ -484,6 +496,58 @@ mod tests {
         assert_eq!(
             operation_of("refs/mindcore/settled/op%201", "settled"),
             Some(OperationId::Bare("op 1".to_owned()))
+        );
+        // A bare segment must be spelled the way `enc` writes it. A non-canonical escape and an
+        // invalid byte sequence both decode to a plausible id, and accepting either would resolve a
+        // settlement lookup to the canonical ref and miss the record actually stored here. A bare id
+        // may also contain `/` once escaped, which is what keeps the segment count the shape.
+        for name in [
+            "refs/mindcore/settled/op%2f1",
+            "refs/mindcore/settled/op%FF",
+            "refs/mindcore/settled/op\u{0}",
+        ] {
+            assert_eq!(
+                operation_of(name, "settled"),
+                None,
+                "{name} is not canonical"
+            );
+        }
+        assert_eq!(
+            operation_of("refs/mindcore/settled/p%2Fh", "settled"),
+            Some(OperationId::Bare("p/h".to_owned())),
+            "an escaped `/` is a bare id, not two segments"
+        );
+        assert_eq!(
+            operation_of("refs/mindcore/settled/op%20%201", "settled"),
+            Some(OperationId::Bare("op  1".to_owned())),
+            "an escape in uppercase hex is the canonical spelling"
+        );
+        // A qualified principal must be its own canonical encoding, as the write enforces. A
+        // non-canonical escape would enter a listing and fail only when a caller rebuilt its ref.
+        let digest = crate::digest::digest(b"req/1");
+        assert_eq!(
+            operation_of(
+                &format!("refs/mindcore/settled/peer%2eacme/{digest}"),
+                "settled"
+            ),
+            None,
+            "a non-canonical principal is not a qualified id"
+        );
+        assert_eq!(
+            operation_of(
+                &format!("refs/mindcore/settled/peer%2Facme/{digest}"),
+                "settled"
+            ),
+            Some(OperationId::Qualified {
+                principal: "peer%2Facme".to_owned(),
+                request_digest: digest.clone(),
+            }),
+            "a canonical escaped principal is admitted"
+        );
+        // Three segments are never an operation id.
+        assert_eq!(
+            operation_of(&format!("refs/mindcore/settled/a/b/{digest}"), "settled"),
+            None
         );
         // Two candidates of one document under one attempt never collide.
         let other =

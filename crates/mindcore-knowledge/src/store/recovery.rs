@@ -983,7 +983,7 @@ impl BatchTarget {
 #[cfg(test)]
 mod tests {
     use mindcore_spi::knowledge::{
-        AttemptCredential, DocumentRef, DocumentStore, LineageBinding, LineageRecord,
+        AttemptCredential, DocumentRef, DocumentStore, LineageBinding, LineageKind, LineageRecord,
         PublishOutcome, StageRequest, StagedCandidate,
     };
 
@@ -1037,6 +1037,8 @@ mod tests {
                 document: document.clone(),
                 from_section: "A".to_owned(),
                 to_section: "B".to_owned(),
+                kind: LineageKind::Rename,
+                target: None,
             }],
         }
     }
@@ -1392,11 +1394,15 @@ mod tests {
                         document: left.clone(),
                         from_section: "alpha".to_owned(),
                         to_section: "delta".to_owned(),
+                        kind: LineageKind::Move,
+                        target: Some(right.clone()),
                     },
                     LineageBinding {
                         document: right.clone(),
                         from_section: "beta".to_owned(),
                         to_section: "gamma".to_owned(),
+                        kind: LineageKind::Move,
+                        target: Some(left.clone()),
                     },
                 ],
             };
@@ -2803,6 +2809,8 @@ mod tests {
                 document: document.clone(),
                 from_section: "A".to_owned(),
                 to_section: "B".to_owned(),
+                kind: LineageKind::Rename,
+                target: None,
             }],
         };
         store.write_lineage(&lineage).await.expect("lineage");

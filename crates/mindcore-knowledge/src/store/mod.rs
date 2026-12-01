@@ -54,7 +54,7 @@ pub use objects::reads;
 #[cfg(test)]
 use objects::ReadTally;
 pub use objects::{read_attribution, Attribution, Dependency};
-pub use refs::{operation_id, OperationId};
+pub use refs::{operation_id, operation_of, OperationId};
 
 pub use recovery::SettledRecord;
 pub use stage::AttemptState;
@@ -399,6 +399,10 @@ pub struct GitDocumentStore {
     /// input. It lives on the store so the tally is per-tenant and dies with the handle, instead of
     /// one process-global map keyed by path.
     ancestry_queries: Arc<std::sync::atomic::AtomicUsize>,
+    /// Document blobs this store has handed out, per document: diagnostic state a test reads to
+    /// prove a path compiled nothing, never a decision input. Per handle for the same reason as the
+    /// tally above. A lock is affordable here because a blob read is one object read, not a hot path.
+    blob_reads: Arc<std::sync::Mutex<std::collections::BTreeMap<(String, String), usize>>>,
 }
 
 /// A document's head commit and the write attribution that commit carries.
@@ -455,6 +459,7 @@ impl GitDocumentStore {
         let store = Self {
             repo: Arc::new(Repo::init(path)?),
             ancestry_queries: Arc::default(),
+            blob_reads: Arc::default(),
         };
         recovery::recover(store.repo())?;
         Ok(store)
@@ -473,6 +478,7 @@ impl GitDocumentStore {
         Ok(Self {
             repo: Arc::new(Repo::open(path)?),
             ancestry_queries: Arc::default(),
+            blob_reads: Arc::default(),
         })
     }
 
@@ -631,6 +637,26 @@ impl GitDocumentStore {
             .store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Document blobs this store has handed out for `document`, so a test can prove a path never
+    /// compiled that document.
+    ///
+    /// `#[doc(hidden)]`: diagnostic state for tests, not a consumer-facing operation.
+    #[doc(hidden)]
+    pub fn blob_reads_for(&self, document: &DocumentRef) -> usize {
+        self.blob_reads
+            .lock()
+            .expect("the blob tally")
+            .get(&(document.collection.clone(), document.entry_id.clone()))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Clear the blob tally (diagnostic, `#[doc(hidden)]` for the same reason).
+    #[doc(hidden)]
+    pub fn reset_blob_reads(&self) {
+        self.blob_reads.lock().expect("the blob tally").clear();
+    }
+
     /// Every head in one collection: one ref listing plus one commit read per head, with no
     /// blob read and no chain walk.
     pub fn heads(&self, collection: &str) -> Result<Vec<DocumentHead>, KnowledgeError> {
@@ -649,6 +675,40 @@ impl GitDocumentStore {
         operation: &OperationId,
     ) -> Result<Option<recovery::SettledRecord>, KnowledgeError> {
         recovery::settled_outcome(self.repo(), operation)
+    }
+
+    /// The ref name a lineage record for `operation` lives at.
+    ///
+    /// A bare and a qualified operation encode to one and two ref segments respectively, so a caller
+    /// that enumerates the namespace gets the name and never has to spell the id itself.
+    pub fn lineage_ref(&self, operation: &OperationId) -> Result<String, KnowledgeError> {
+        refs::lineage_of(operation)
+    }
+
+    /// Whether the lineage record at `lineage_ref` belongs to a settled operation.
+    ///
+    /// The operation's shape comes from the **ref name's segment count**, never from a decoded string
+    /// (`refs::operation_of`): a typed batch retains its record under a two-segment qualified ref, and
+    /// rebuilding a bare id from the record's `operation_id` would name a different, unsettled
+    /// operation — or no operation at all. This inherent method is the concrete provider's, beside
+    /// the `019` D9 precedent: the frozen seam is not revised for it.
+    pub fn settled_for_ref(&self, lineage_ref: &str) -> Result<bool, KnowledgeError> {
+        let Some(operation) = refs::operation_of(lineage_ref, "lineage") else {
+            return Err(KnowledgeError::InvalidDocument(format!(
+                "{lineage_ref} is not a lineage record ref"
+            )));
+        };
+        Ok(recovery::settled_outcome(self.repo(), &operation)?.is_some())
+    }
+
+    /// Every retained lineage record, each with the ref name the enumeration found it at.
+    ///
+    /// The discovery path compass D20 fixes: the namespace listing, never a commit trailer. The ref
+    /// name travels with the record because the bare/qualified shape is the ref's segment count and
+    /// the record's string cannot recover it — a caller that rebuilt an id from the record drops a
+    /// qualified operation's declarations silently.
+    pub fn retained_lineage(&self) -> Result<Vec<(String, LineageRecord)>, KnowledgeError> {
+        lineage::retained(self.repo())
     }
 
     /// `document`'s head commit and the attribution it carries; `None` when no head exists.
@@ -732,7 +792,17 @@ impl DocumentStore for GitDocumentStore {
     }
 
     async fn blob(&self, version: &DocumentVersion) -> Result<Vec<u8>, KnowledgeError> {
-        history::blob(&self.repo, version).await
+        let bytes = history::blob(&self.repo, version).await?;
+        *self
+            .blob_reads
+            .lock()
+            .expect("the blob tally")
+            .entry((
+                version.document.collection.clone(),
+                version.document.entry_id.clone(),
+            ))
+            .or_insert(0) += 1;
+        Ok(bytes)
     }
 
     async fn stage(&self, request: StageRequest<'_>) -> Result<StagedCandidate, KnowledgeError> {
