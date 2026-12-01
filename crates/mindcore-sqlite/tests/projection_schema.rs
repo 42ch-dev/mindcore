@@ -5,12 +5,13 @@
 //! tables, and an authoritative row beneath a rebuild — instead of injecting a fault
 //! (`projection-engine.md` §6).
 
-use sqlx::{Row, SqlitePool};
+use sqlx::{AssertSqlSafe, Connection, Row, SqlitePool};
 use tempfile::TempDir;
 
 use mindcore_sqlite::projection::{
-    drop_derived, read_document, replace_document, CursorFence, DocumentIndexRow, DocumentRow,
-    ProjectionRows, SectionRow, VectorRow, DERIVED_SET,
+    drop_derived, read_cursor, read_document, read_document_in, replace_document, Cursor,
+    CursorFence, DocumentIndexRow, DocumentRow, ProjectionRows, SectionIndexRow, SectionRow,
+    VectorRow, DERIVED_SET,
 };
 use mindcore_sqlite::MindStore;
 use spoke_operations::SpokeResult;
@@ -47,7 +48,7 @@ fn projection(version: u64, commit: &str) -> ProjectionRows {
             span_digest: "22222222222222222222222222222222".to_string(),
         },
         sections: vec![SectionRow {
-            section_id: "intro".to_string(),
+            section_id: format!("s{version}"),
             kind: "definition".to_string(),
             byte_start: 10,
             byte_end: 40,
@@ -60,9 +61,13 @@ fn projection(version: u64, commit: &str) -> ProjectionRows {
             summary: "the a document".to_string(),
             tokens: r#"{"a":[0],"spec":[1]}"#.to_string(),
         }),
-        section_index: vec![],
+        section_index: vec![SectionIndexRow {
+            section_id: format!("s{version}"),
+            text: "the intro".to_string(),
+            tokens: r#"{"intro":[0],"the":[1]}"#.to_string(),
+        }],
         vectors: vec![VectorRow {
-            section_id: "intro".to_string(),
+            section_id: format!("s{version}"),
             provider: "p".to_string(),
             model: "m".to_string(),
             model_version: "1".to_string(),
@@ -176,6 +181,23 @@ async fn the_seven_derived_tables_carry_the_declared_columns() {
             .any(|name| name == "idx_projection_cursors_fence"),
         "the fence index exists: {indexed:?}"
     );
+    let fence_columns: Vec<String> = sqlx::query(
+        "SELECT name FROM pragma_index_info('idx_projection_cursors_fence') ORDER BY seqno",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("read the fence index's columns")
+    .iter()
+    .map(|row| row.get::<String, _>(0))
+    .collect();
+    assert_eq!(
+        fence_columns,
+        vec![
+            "projected_version".to_string(),
+            "projected_commit".to_string()
+        ],
+        "the index covers the fence's version and commit, in that order"
+    );
 }
 
 #[tokio::test]
@@ -253,6 +275,59 @@ async fn the_fence_holds_once_and_the_second_call_writes_nothing() {
         },
         "the lost fence left the cursor on the winner's triple"
     );
+
+    // Every member of the triple is compared: a fence that differed only in its commit, or only in
+    // its compiler, must lose too. Each carries a version the cursor already reads and a document
+    // the step would otherwise overwrite, so only the compared member can refuse it.
+    let cases = [
+        (
+            "a same-version different-commit predecessor",
+            CursorFence {
+                version: 2,
+                commit: COMMIT_1.to_string(),
+                compiler: COMPILER.to_string(),
+            },
+        ),
+        (
+            "a same-version same-commit different-compiler predecessor",
+            CursorFence {
+                version: 2,
+                commit: COMMIT_2.to_string(),
+                compiler: "canonical-knowledge/1".to_string(),
+            },
+        ),
+    ];
+    for (label, stale) in cases {
+        let mut overwrite = projection(9, COMMIT_1);
+        overwrite.sections[0].section_id = "overwrote".to_string();
+        assert!(
+            !expect_ok(
+                replace_document(&pool, Some(&stale), &overwrite).await,
+                label
+            ),
+            "{label} must not hold the fence"
+        );
+        let unchanged = expect_ok(read_document(&pool, "c1", "spec.a").await, "read")
+            .expect("the document is still projected");
+        assert_eq!(
+            unchanged.document.version, 2,
+            "{label}: no document row moved"
+        );
+        assert_eq!(
+            unchanged
+                .sections
+                .iter()
+                .map(|section| section.section_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["s2"],
+            "{label}: no section row moved"
+        );
+        assert_eq!(
+            unchanged.cursor.expect("a cursor").compiler,
+            COMPILER,
+            "{label}: the cursor did not move"
+        );
+    }
 }
 
 #[tokio::test]
@@ -264,7 +339,6 @@ async fn replace_document_replaces_rather_than_accumulates() {
     expect_ok(replace_document(&pool, None, &first).await, "first apply");
 
     let mut second = projection(2, COMMIT_2);
-    second.sections[0].section_id = "body".to_string();
     second.document_index = None;
     second.vectors.clear();
     let predecessor = CursorFence {
@@ -285,7 +359,7 @@ async fn replace_document_replaces_rather_than_accumulates() {
             .iter()
             .map(|section| section.section_id.as_str())
             .collect::<Vec<_>>(),
-        vec!["body"],
+        vec!["s2"],
         "the dropped section left no row behind"
     );
     assert!(
@@ -293,7 +367,19 @@ async fn replace_document_replaces_rather_than_accumulates() {
         "the absent index was cleared"
     );
     assert!(stored.vectors.is_empty(), "the cleared vector left no row");
-    assert!(stored.cursor.expect("a cursor").index_ready);
+    assert_eq!(
+        stored
+            .section_index
+            .iter()
+            .map(|index| index.section_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["s2"],
+        "the first version's section index was replaced, not accumulated"
+    );
+    assert!(
+        !stored.cursor.expect("a cursor").index_ready,
+        "a step with no document index did not write the index rows"
+    );
 }
 
 #[tokio::test]
@@ -353,6 +439,14 @@ async fn dropping_the_derived_set_leaves_authoritative_rows_untouched() {
         expect_ok(read_document(&pool, "c1", "spec.a").await, "read").is_none(),
         "the derived rows are gone"
     );
+    for table in DERIVED_SET {
+        let rows: i64 =
+            sqlx::query_scalar(AssertSqlSafe(format!("SELECT COUNT(*) FROM \"{table}\"")))
+                .fetch_one(&pool)
+                .await
+                .expect("count a derived table");
+        assert_eq!(rows, 0, "{table} still holds rows after the rebuild drop");
+    }
 }
 
 #[tokio::test]
@@ -383,9 +477,171 @@ async fn dropping_a_set_the_database_only_partly_holds_succeeds() {
         vec!["documents".to_string(), "sections".to_string()],
         "only the names this database holds are dropped"
     );
+    for table in ["documents", "sections"] {
+        let rows: i64 = sqlx::query_scalar(AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
+            .fetch_one(&pool)
+            .await
+            .expect("count a present table");
+        assert_eq!(rows, 0, "{table} was named and held, so it must be empty");
+    }
     let authoritative: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM authoritative")
         .fetch_one(&pool)
         .await
         .expect("count the authoritative rows");
     assert_eq!(authoritative, 1, "an unknown table is never touched");
+}
+
+#[tokio::test]
+async fn a_read_sees_one_snapshot_while_another_process_replaces_the_set() {
+    // Two stores on one file are two connections, the shape the single-connection tenant pool
+    // admits only from a second process (`projection-engine.md` §2.1).
+    let temp = TempDir::new().expect("temporary root");
+    let reader = store(&temp, "snapshot").await;
+    let writer = store(&temp, "snapshot").await;
+    let reader_pool = reader.pool();
+    let writer_pool = writer.pool();
+
+    expect_ok(
+        replace_document(&writer_pool, None, &projection(1, COMMIT_1)).await,
+        "first apply",
+    );
+
+    // The read transaction is pinned by its first statement; the replacement below commits after
+    // that, so only a snapshot read can still answer version 1.
+    let mut conn = reader_pool.acquire().await.expect("a reader connection");
+    let mut tx = conn
+        .begin_with("BEGIN DEFERRED")
+        .await
+        .expect("a read transaction");
+    let pinned = expect_ok(
+        read_document_in(&mut tx, "c1", "spec.a").await,
+        "pinned read",
+    )
+    .expect("the document is projected");
+    assert_eq!(pinned.document.version, 1);
+
+    let predecessor = CursorFence {
+        version: 1,
+        commit: COMMIT_1.to_string(),
+        compiler: COMPILER.to_string(),
+    };
+    expect_ok(
+        replace_document(&writer_pool, Some(&predecessor), &projection(2, COMMIT_2)).await,
+        "replacement",
+    );
+
+    let still = expect_ok(
+        read_document_in(&mut tx, "c1", "spec.a").await,
+        "second read",
+    )
+    .expect("the document is still projected");
+    assert_eq!(
+        still.document.version, 1,
+        "the open read transaction never sees the later commit"
+    );
+    assert_eq!(
+        still
+            .sections
+            .iter()
+            .map(|section| section.section_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["s1"],
+        "the sections belong to the same snapshot as the document row"
+    );
+    tx.rollback().await.expect("end the read transaction");
+    // The reader's only connection returns to its pool before the next read asks for one.
+    drop(conn);
+
+    // A read that starts after the commit answers the replacement, both halves together.
+    let fresh = expect_ok(
+        read_document(&reader_pool, "c1", "spec.a").await,
+        "fresh read",
+    )
+    .expect("the document is projected");
+    assert_eq!(fresh.document.version, 2);
+    assert_eq!(
+        fresh
+            .sections
+            .iter()
+            .map(|section| section.section_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["s2"],
+        "the document row and its sections always name one version"
+    );
+}
+
+#[tokio::test]
+async fn a_cursor_without_document_rows_still_reads_back() {
+    let temp = TempDir::new().expect("temporary root");
+    let pool = store(&temp, "cursor-only").await.pool();
+
+    // The state a rebuild starts from: the derived rows are gone, the cursor a later step will
+    // fence against is not.
+    sqlx::query(
+        "INSERT INTO projection_cursors \
+         (collection, entry_id, projected_version, projected_commit, compiler_version, index_ready) \
+         VALUES ('c1', 'spec.a', 4, ?1, ?2, 1)",
+    )
+    .bind(COMMIT_1)
+    .bind(COMPILER)
+    .execute(&pool)
+    .await
+    .expect("seed a cursor with no document row");
+
+    assert_eq!(
+        expect_ok(read_cursor(&pool, "c1", "spec.a").await, "read the cursor"),
+        Some(Cursor {
+            version: 4,
+            commit: COMMIT_1.to_string(),
+            compiler: COMPILER.to_string(),
+            index_ready: true,
+        }),
+        "a cursor is read by its own key, not through the document row"
+    );
+    assert_eq!(
+        expect_ok(read_cursor(&pool, "c1", "spec.absent").await, "absent"),
+        None,
+        "a document with no cursor answers none"
+    );
+}
+
+#[tokio::test]
+async fn an_interrupted_drop_leaves_every_derived_row() {
+    let temp = TempDir::new().expect("temporary root");
+    let pool = store(&temp, "drop-fault").await.pool();
+
+    expect_ok(
+        replace_document(&pool, None, &projection(1, COMMIT_1)).await,
+        "project",
+    );
+    // A later table's delete refuses, the way an interruption after the first delete would stop the
+    // pass with `documents` already cleared if the drop were not one transaction.
+    sqlx::query(
+        "CREATE TRIGGER refuse_sections_delete BEFORE DELETE ON sections \
+         BEGIN SELECT RAISE(ABORT, 'injected drop failure'); END",
+    )
+    .execute(&pool)
+    .await
+    .expect("install the refusing trigger");
+
+    match drop_derived(&pool).await {
+        SpokeResult::Reject(reject) => {
+            assert!(reject.message.contains("sections"), "{}", reject.message);
+        }
+        SpokeResult::Ok(dropped) => panic!("the drop must refuse, it dropped {dropped:?}"),
+    }
+
+    // `documents` was deleted before the refusal, yet the rollback restored it: a document never
+    // outlives its sections.
+    let stored = expect_ok(read_document(&pool, "c1", "spec.a").await, "read")
+        .expect("the derived rows survive the refused drop");
+    assert_eq!(stored.document.version, 1);
+    assert_eq!(
+        stored
+            .sections
+            .iter()
+            .map(|section| section.section_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["s1"]
+    );
 }

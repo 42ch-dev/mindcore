@@ -16,7 +16,7 @@
 
 use spoke_operations::{spoke_reject, SpokeReject, SpokeRejectCode, SpokeResult};
 use sqlx::sqlite::{Sqlite, SqliteConnection};
-use sqlx::{AssertSqlSafe, Row, SqlitePool};
+use sqlx::{AssertSqlSafe, Connection, Row, SqlitePool};
 
 /// Unwrap a [`SpokeResult`], returning its refusal from the enclosing function.
 ///
@@ -158,12 +158,45 @@ pub struct StoredProjection {
     pub cursor: Option<Cursor>,
 }
 
-/// The document row and its sections for one `(collection, entry)`, ordered by section position.
+/// One document's whole derived set, read at one snapshot.
 ///
-/// `None` when the document has no projected row; a cursor without a document row is not a state
-/// this layer produces, so the two are read together and answer together.
+/// The six statements run inside one `BEGIN DEFERRED` transaction on one connection, so a
+/// replacement committed by another process between them is never half-visible: the caller sees
+/// every row of one version or the state that preceded it, never old documents beside new sections.
+///
+/// `None` when the document has no projected row.
 pub async fn read_document(
     pool: &SqlitePool,
+    collection: &str,
+    entry_id: &str,
+) -> SpokeResult<Option<StoredProjection>> {
+    let mut conn = match pool.acquire().await {
+        Ok(conn) => conn,
+        Err(error) => return storage("a connection could not be taken from the pool", &error),
+    };
+    let mut tx = match conn.begin_with("BEGIN DEFERRED").await {
+        Ok(tx) => tx,
+        Err(error) => return storage("the projection read could not be started", &error),
+    };
+    let stored = match read_document_in(&mut tx, collection, entry_id).await {
+        SpokeResult::Ok(stored) => stored,
+        SpokeResult::Reject(reject) => {
+            let _ = tx.rollback().await;
+            return SpokeResult::Reject(reject);
+        }
+    };
+    if let Err(error) = tx.rollback().await {
+        return storage("the projection read could not be ended", &error);
+    }
+    SpokeResult::Ok(stored)
+}
+
+/// One document's whole derived set, inside the caller's transaction.
+///
+/// Every statement takes the caller's connection, so a caller holding a transaction reads one
+/// snapshot regardless of what another process commits between the statements.
+pub async fn read_document_in(
+    conn: &mut SqliteConnection,
     collection: &str,
     entry_id: &str,
 ) -> SpokeResult<Option<StoredProjection>> {
@@ -173,7 +206,7 @@ pub async fn read_document(
     )
     .bind(collection)
     .bind(entry_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await;
     let document = match document {
         Ok(row) => row,
@@ -198,7 +231,7 @@ pub async fn read_document(
     )
     .bind(collection)
     .bind(entry_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await
     {
         Ok(rows) => rows,
@@ -223,7 +256,7 @@ pub async fn read_document(
     )
     .bind(collection)
     .bind(entry_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await
     {
         Ok(Some(row)) => Some(DocumentIndexRow {
@@ -241,7 +274,7 @@ pub async fn read_document(
     )
     .bind(collection)
     .bind(entry_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await
     {
         Ok(rows) => rows
@@ -261,7 +294,7 @@ pub async fn read_document(
     )
     .bind(collection)
     .bind(entry_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *conn)
     .await
     {
         Ok(rows) => {
@@ -287,7 +320,7 @@ pub async fn read_document(
     )
     .bind(collection)
     .bind(entry_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await
     {
         Ok(Some(row)) => Some(Cursor {
@@ -311,15 +344,32 @@ pub async fn read_document(
 }
 
 /// One document's cursor, or `None` when it has never been projected.
+///
+/// Reads `projection_cursors` by its own key rather than through the document row: a cursor whose
+/// derived rows were dropped — the state a rebuild starts from — still answers here, and the
+/// classification it feeds must see it.
 pub async fn read_cursor(
     pool: &SqlitePool,
     collection: &str,
     entry_id: &str,
 ) -> SpokeResult<Option<Cursor>> {
-    match read_document(pool, collection, entry_id).await {
-        SpokeResult::Ok(Some(stored)) => SpokeResult::Ok(stored.cursor),
-        SpokeResult::Ok(None) => SpokeResult::Ok(None),
-        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    let row = sqlx::query(
+        "SELECT projected_version, projected_commit, compiler_version, index_ready \
+         FROM projection_cursors WHERE collection = ? AND entry_id = ?",
+    )
+    .bind(collection)
+    .bind(entry_id)
+    .fetch_optional(pool)
+    .await;
+    match row {
+        Ok(Some(row)) => SpokeResult::Ok(Some(Cursor {
+            version: ok!(version(row.get::<i64, _>(0))),
+            commit: row.get(1),
+            compiler: row.get(2),
+            index_ready: row.get::<i64, _>(3) == 1,
+        })),
+        Ok(None) => SpokeResult::Ok(None),
+        Err(error) => storage("the projection cursor could not be read", &error),
     }
 }
 
@@ -402,9 +452,7 @@ pub async fn replace_document(
         version: document.version,
         commit: document.commit.clone(),
         compiler: document.compiler.clone(),
-        // The rows and the cursor are written by one commit, so a held fence leaves an index that
-        // matches the version it names.
-        index_ready: true,
+        index_ready: index_ready(rows),
     };
     let mut tx = match pool.begin_with("BEGIN IMMEDIATE").await {
         Ok(tx) => tx,
@@ -432,6 +480,15 @@ pub async fn replace_document(
         Ok(()) => SpokeResult::Ok(true),
         Err(error) => storage("the projection transaction could not be committed", &error),
     }
+}
+
+/// Whether this step wrote the version's index rows.
+///
+/// The column means "the index rows for that version were written in the same step" (§1.2), not
+/// "the step committed": a document whose index cannot be computed leaves the lexical channel
+/// unready, and a search must not treat it as projected.
+fn index_ready(rows: &ProjectionRows) -> bool {
+    rows.document_index.is_some() && (rows.sections.is_empty() || !rows.section_index.is_empty())
 }
 
 /// Write one document's derived rows as its current set, inside the caller's transaction.
@@ -574,23 +631,45 @@ pub async fn drop_derived(pool: &SqlitePool) -> SpokeResult<Vec<String>> {
         Ok(names) => names,
         Err(error) => return storage("the database's table names could not be listed", &error),
     };
+    let held: Vec<&str> = DERIVED_SET
+        .iter()
+        .copied()
+        .filter(|name| present.iter().any(|present| present == name))
+        .collect();
+    drop_tables(pool, &held).await
+}
 
-    let mut dropped = Vec::new();
-    for name in DERIVED_SET {
-        if !present.iter().any(|held| held == name) {
-            continue;
-        }
-        // The name is this module's own constant, never a caller's input.
+/// Delete every named table's rows in one transaction, so a drop is all-or-nothing.
+///
+/// A drop that commits table by table leaves an interrupted rebuild with documents but no
+/// sections — a state `read_document` would answer as projected. One transaction means a failure
+/// anywhere leaves every derived row exactly as it was.
+async fn drop_tables(pool: &SqlitePool, names: &[&str]) -> SpokeResult<Vec<String>> {
+    if names.is_empty() {
+        return SpokeResult::Ok(Vec::new());
+    }
+    let mut tx = match pool.begin_with("BEGIN IMMEDIATE").await {
+        Ok(tx) => tx,
+        Err(error) => return storage("the rebuild transaction could not be started", &error),
+    };
+    for name in names {
+        // The names are this module's constant, never a caller's input.
         let statement = format!("DELETE FROM \"{name}\"");
-        if let Err(error) = sqlx::query(AssertSqlSafe(statement)).execute(pool).await {
+        if let Err(error) = sqlx::query(AssertSqlSafe(statement))
+            .execute(&mut *tx)
+            .await
+        {
+            let _ = tx.rollback().await;
             return storage(
                 &format!("the derived table {name} could not be dropped"),
                 &error,
             );
         }
-        dropped.push((*name).to_string());
     }
-    SpokeResult::Ok(dropped)
+    match tx.commit().await {
+        Ok(()) => SpokeResult::Ok(names.iter().map(|name| (*name).to_string()).collect()),
+        Err(error) => storage("the rebuild transaction could not be committed", &error),
+    }
 }
 
 /// End the transaction without committing, answering `held = false` when nothing was refused.
