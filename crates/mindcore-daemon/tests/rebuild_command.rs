@@ -447,17 +447,31 @@ async fn the_command_names_unclassifiable_anchors_and_exits_three() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("unclassifiable anchor"), "{stderr}");
     for (owner, section, version) in [("ke_ghost", "ghost", 1), ("ke_lost", "rule", 9)] {
-        let named = stderr.lines().any(|line| {
-            line.contains("unclassifiable anchor")
-                && line.contains(owner)
-                && line.contains(section)
-                && line.contains(&format!("citing version {version}"))
-                && line.contains("invalid reference")
-        });
+        let line = stderr
+            .lines()
+            .find(|line| {
+                line.contains("unclassifiable anchor")
+                    && line.contains(owner)
+                    && line.contains(section)
+                    && line.contains(&format!("citing version {version}"))
+            })
+            .unwrap_or_else(|| {
+                panic!("{owner} at section {section} citing v{version} is named: {stderr}")
+            });
         assert!(
-            named,
-            "{owner} at section {section} citing v{version} is named as an invalid reference: \
-             {stderr}"
+            line.contains("invalid reference"),
+            "the line names the gap as invalid: {line}"
+        );
+        // The line must not also offer the repair that cannot work. A message that named both
+        // would pass a mere `contains` and send the operator round the loop this split exists to
+        // end.
+        assert!(
+            !line.contains("recoverable"),
+            "the invalid line does not also promise a recovery: {line}"
+        );
+        assert!(
+            !line.contains("rebuild"),
+            "the invalid line does not promise a rebuild: {line}"
         );
     }
 }

@@ -3612,6 +3612,172 @@ async fn a_refresh_whose_first_source_refuses_still_refreshes_the_others() {
     );
 }
 
+/// A section missing from a **partial** cited shape is merely unknown, not absent: the shape was
+/// assembled from the sections some anchor already cited, so a newly referenced section that the
+/// version does carry has no entry there. Reporting it as an invalid reference would tell the
+/// operator to re-anchor an anchor that is perfectly correct.
+///
+/// Only a shape this pass compiled proves a section absent — the head the caller projected, or a
+/// version the view compiled itself.
+///
+/// Mutation: treat any shape in hand as complete (`carries` on the merged map), and the second
+/// anchor below is reported as an invalid reference.
+#[tokio::test]
+async fn a_section_missing_from_a_partial_shape_is_recoverable_not_invalid() {
+    let fixture = fixture().await;
+    let target = moved_out(&fixture).await;
+    let mut projection = Projection::default();
+    projection.record(&fixture, &document(), 2).await;
+    let records = expect_ok(retained(&fixture.store), "the retained records");
+    // `alpha` is anchored at v1 and classified, so only `alpha`'s fingerprint is stored for v1.
+    expect_ok(
+        rebuild(&fixture.pool, &fixture.store, &document(), &records).await,
+        "the source's projection",
+    );
+    // A second anchor cites v1's `beta`, which v1 does carry and no row has cited yet.
+    insert_entry(
+        &fixture.pool,
+        "ke_beta",
+        &entry_payload("ke_beta", &anchor(1, Some("beta")), false),
+    )
+    .await;
+
+    publish_document(
+        &fixture,
+        &target,
+        b"---\ncanonical_path: docs/spec.target\nsummary: Target\n---\n\n\
+          # Target\n\n## Beta {#beta kind=note}\n\nshared body\n",
+    )
+    .await;
+    projection.record(&fixture, &target, 1).await;
+    expect_ok(
+        mindcore_spoke::entry::catchup::catch_up(&fixture.pool, fixture.store.as_ref(), &target)
+            .await,
+        "the target's walk",
+    );
+
+    // The refresh's shape for v1 is the cited-shape rows: partial, with `alpha` and no `beta`.
+    let rebuilt = expect_ok(
+        refresh(&fixture.pool, &fixture.store, &[], shape_of(&projection)).await,
+        "the refresh",
+    );
+    let reported: Vec<_> = rebuilt
+        .iter()
+        .flat_map(|source| source.unclassifiable.iter())
+        .collect();
+    assert_eq!(
+        reported.len(),
+        1,
+        "the uncited section is reported: {reported:?}"
+    );
+    assert_eq!(
+        reported[0].owner_identity,
+        json!([COLLECTION, "ke_beta"]),
+        "the new anchor is the one reported"
+    );
+    assert_eq!(
+        reported[0].gap,
+        mindcore_spoke::entry::evidence::Gap::Recoverable,
+        "a partial shape cannot prove a section absent"
+    );
+
+    // The repair the gap names: the source's own recompute compiles v1 and supplies the section.
+    expect_ok(
+        rebuild(&fixture.pool, &fixture.store, &document(), &records).await,
+        "recompute the source",
+    );
+    let after = expect_ok(
+        refresh(&fixture.pool, &fixture.store, &[], shape_of(&projection)).await,
+        "the refresh after the recompute",
+    );
+    assert!(
+        after.iter().all(|source| source.unclassifiable.is_empty()),
+        "the recompiled shape classified the anchor: {:?}",
+        after
+            .iter()
+            .flat_map(|source| source.unclassifiable.iter())
+            .collect::<Vec<_>>()
+    );
+}
+
+/// A clear is conditional on the version it observed, so an obligation a later advance recorded
+/// while an earlier pass was still working survives that pass.
+///
+/// The window is real: `refresh` reads the pending rows, refreshes the sources (which can take a
+/// while), and only then clears. An advance that lands inside it rewrites the row's version, and a
+/// delete by target alone would discard work no refresh has done.
+///
+/// Mutation: clear by `(collection, entry_id)` alone, and the newer obligation disappears.
+#[tokio::test]
+async fn a_clear_does_not_erase_an_obligation_a_newer_advance_recorded() {
+    let fixture = fixture().await;
+    let target = moved_out(&fixture).await;
+    let mut projection = Projection::default();
+    projection.record(&fixture, &document(), 2).await;
+    let records = expect_ok(retained(&fixture.store), "the retained records");
+    expect_ok(
+        rebuild(&fixture.pool, &fixture.store, &document(), &records).await,
+        "the source's projection",
+    );
+    publish_document(
+        &fixture,
+        &target,
+        b"---\ncanonical_path: docs/spec.target\nsummary: Target\n---\n\n\
+          # Target\n\n## Beta {#beta kind=note}\n\nshared body\n",
+    )
+    .await;
+    projection.record(&fixture, &target, 1).await;
+    // The target's walk to v1 records the obligation the pass below observes.
+    expect_ok(
+        mindcore_spoke::entry::catchup::catch_up(&fixture.pool, fixture.store.as_ref(), &target)
+            .await,
+        "the target's first advance",
+    );
+
+    // The pass observes `(target, v1)`.
+    let observed = expect_ok(
+        mindcore_sqlite::projection::read_pending_refreshes(&fixture.pool).await,
+        "the pending rows",
+    );
+    assert_eq!(
+        observed,
+        vec![(COLLECTION.to_owned(), target.entry_id.clone(), 1)],
+        "the pass observed v1's obligation"
+    );
+    // A newer advance lands before the clear: the same target, a later version.
+    let second = b"---\ncanonical_path: docs/spec.target\nsummary: Target again\n---\n\n\
+                   # Target\n\n## Beta {#beta kind=note}\n\nshared body, revised\n";
+    publish_document(&fixture, &target, second).await;
+    expect_ok(
+        mindcore_spoke::entry::catchup::catch_up(&fixture.pool, fixture.store.as_ref(), &target)
+            .await,
+        "the newer advance",
+    );
+    let owed = expect_ok(
+        mindcore_sqlite::projection::read_pending_refreshes(&fixture.pool).await,
+        "the pending rows after the newer advance",
+    );
+    assert_eq!(
+        owed,
+        vec![(COLLECTION.to_owned(), target.entry_id.clone(), 2)],
+        "the newer advance's obligation is the one standing"
+    );
+
+    // The earlier pass clears what it observed; the newer obligation is not what it observed.
+    expect_ok(
+        mindcore_sqlite::projection::clear_refreshes(&fixture.pool, &observed).await,
+        "the earlier pass's clear",
+    );
+    assert_eq!(
+        expect_ok(
+            mindcore_sqlite::projection::read_pending_refreshes(&fixture.pool).await,
+            "the pending rows after the clear",
+        ),
+        owed,
+        "an obligation recorded later survives the earlier pass's clear"
+    );
+}
+
 /// The evidence half's trigger **is** reachable, by the path that actually reaches a source: a
 /// target's advance names the source, and the recompute deletes and rewrites its rows.
 ///

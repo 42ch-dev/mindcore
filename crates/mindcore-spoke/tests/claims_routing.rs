@@ -2142,6 +2142,20 @@ async fn a_rebuild_at_cursor_triggers_no_refresh() {
     );
     let source_before = source_projection(&harness.pool, &collection).await;
 
+    // The target's advance is discharged by the refresh that resolved it. An obligation left
+    // behind here would be a genuine debt and the read below would rightly drain it, so state it.
+    assert!(
+        expect_ok(
+            mindcore_sqlite::projection::read_pending_refreshes(&harness.pool).await,
+            "the pending rows after the apply",
+        )
+        .is_empty(),
+        "the apply's refresh discharged the target's obligation"
+    );
+    // But a failed pass's row is exactly what a later read should drain, so prove the shape of the
+    // rule here too: drain it before staging the rebuild, and the rebuild read has nothing owed.
+    // (The stale-row case — a row nobody discharged — is what this case's trigger would then see.)
+
     // Any later rewrite of the source's stored findings is recorded, row by row.
     sqlx::query("CREATE TABLE finding_deletes (entry_id TEXT NOT NULL)")
         .execute(&harness.pool)
@@ -2606,6 +2620,159 @@ async fn an_ensure_index_failure_after_a_walk_advance_leaves_the_obligation() {
         .is_empty(),
         "the successful pass discharged the obligation"
     );
+}
+
+/// A failed pass leaves the obligation, and the **next read that advances nothing** still drains
+/// it. This is the sequence the durable table exists for: the failed read committed the target's
+/// advance, so the retry's walk answers `Current` — an in-memory tally would have nothing to
+/// refresh, and the sources bound to that target would stay stale forever.
+///
+/// Mutation: return early on an empty `advanced` in `findings` or `refresh_union`, and the retry
+/// reports success with the other source still on its unpublished successor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retry_that_advances_nothing_still_drains_the_obligation() {
+    let harness = Harness::open().await;
+    let collection = harness.collection();
+    let other = "spec.other";
+    harness.reserve(WRITER, REQUEST).await;
+    harness.publish_named(ENTRY, SOURCE_V1).await;
+    harness.publish_named(ENTRY, SOURCE_V2).await;
+    harness.settle_move_from(ENTRY, TARGET, "op-drain-a").await;
+    harness.insert_anchor("ke_a", ENTRY, 1).await;
+    harness.publish_named(other, SOURCE_V1).await;
+    harness.publish_named(other, SOURCE_V2).await;
+    harness.settle_move_from(other, TARGET, "op-drain-b").await;
+    harness.insert_anchor("ke_b", other, 1).await;
+    {
+        let store = harness.store().await;
+        let records = expect_ok(
+            mindcore_spoke::entry::evidence::retained(store.as_ref()),
+            "the retained records",
+        );
+        for document in [ENTRY, other] {
+            let source = source_document(&collection, document);
+            expect_ok(
+                mindcore_spoke::entry::catchup::catch_up(&harness.pool, store.as_ref(), &source)
+                    .await,
+                &format!("project {document}"),
+            );
+            expect_ok(
+                mindcore_spoke::entry::evidence::rebuild(
+                    &harness.pool,
+                    store.as_ref(),
+                    &source,
+                    &records,
+                )
+                .await,
+                &format!("calibrate {document}"),
+            );
+        }
+    }
+    harness.reserve_and_publish_target().await;
+
+    // The failing pass: the source read refuses because its own rebuild reports an anchor it
+    // cannot classify, while the target's walk has already committed the advance.
+    harness.insert_anchor("ke_ghost", ENTRY, 999).await;
+    let first = expect_refused(harness.read().await, "the read that fails");
+    assert_eq!(reason(&first), Some("evidence_unclassifiable"));
+    let owed = expect_ok(
+        mindcore_sqlite::projection::read_pending_refreshes(&harness.pool).await,
+        "the pending rows after the failure",
+    );
+    assert!(
+        owed.contains(&(collection.clone(), TARGET.to_owned(), 1)),
+        "the failed pass left the target's obligation: {owed:?}"
+    );
+
+    // The repair the refusal names for the recoverable shape; the invalid anchor is dropped, so
+    // the next read can finish.
+    sqlx::query("DELETE FROM knowledge_entries WHERE entry_id = 'ke_ghost'")
+        .execute(&harness.pool)
+        .await
+        .expect("drop the invalid anchor");
+
+    // The retry: its walk finds every head `Current`, so it advances nothing at all.
+    expect_ok(harness.read().await, "the retry");
+
+    let drained = stored_findings(&harness.pool, &collection, other).await;
+    assert!(
+        names_the_successor(&drained),
+        "the retry drained the obligation the failed pass left: {drained:?}"
+    );
+    assert!(
+        !drained
+            .iter()
+            .any(|(kind, _)| kind == "lineage_target_unpublished"),
+        "the successor is published now: {drained:?}"
+    );
+    assert!(
+        expect_ok(
+            mindcore_sqlite::projection::read_pending_refreshes(&harness.pool).await,
+            "the pending rows after the retry",
+        )
+        .is_empty(),
+        "the successful retry discharged the obligation"
+    );
+}
+
+/// The other gap kind reaches the served refusal too, with the repair that applies: an anchor
+/// citing a section the **partial** cited shape has no entry for is recoverable — the projection
+/// compiled only the sections some anchor already cited — so the message offers the read that
+/// supplies it and does not tell the operator to re-anchor a correct citation.
+///
+/// Mutation: classify every shape in hand as complete, and this refusal says `invalid_reference`
+/// and promises no repair.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recoverable_gap_names_the_read_that_supplies_it() {
+    let harness = Harness::open().await;
+    let collection = harness.collection();
+    harness.reserve(WRITER, REQUEST).await;
+    harness.publish_named(ENTRY, SOURCE_V1).await;
+    harness.publish_named(ENTRY, SOURCE_V2).await;
+    harness
+        .settle_move_from(ENTRY, TARGET, "op-recoverable-a")
+        .await;
+    // `ke_moved` cites v1's `alpha`: it classifies on the source's first read, so the cited shape
+    // for v1 holds `alpha` and nothing else — a partial shape by construction.
+    harness.insert_anchor("ke_moved", ENTRY, 1).await;
+    expect_ok(harness.read().await, "the source's first projection");
+    // `ke_rule` cites the same v1 with `rule`, which v1 does carry and no anchor has cited yet.
+    sqlx::query(
+        "INSERT INTO knowledge_entries (collection, entry_id, revision, payload, created_at, \
+         updated_at) SELECT collection, 'ke_rule', revision, \
+         json_set(payload, '$.source_anchor.extensions.mindcore.document_anchor.section', 'rule'), \
+         created_at, updated_at FROM knowledge_entries WHERE entry_id = 'ke_moved'",
+    )
+    .execute(&harness.pool)
+    .await
+    .expect("the second anchor");
+    // The target publishes: its advance triggers the refresh, which reads v1's partial shape.
+    harness.reserve_and_publish_target().await;
+
+    let refused = expect_refused(harness.read_target().await, "the target read");
+    assert_eq!(reason(&refused), Some("evidence_unclassifiable"));
+    let named = refused
+        .details
+        .as_ref()
+        .and_then(|details| details.get("unclassifiable"))
+        .and_then(|value| value.as_array())
+        .expect("the anchors are named")
+        .clone();
+    assert_eq!(named.len(), 1, "{named:?}");
+    assert_eq!(named[0]["gap"], json!("recoverable"), "{named:?}");
+    assert!(
+        refused
+            .message
+            .contains("a source read or a rebuild restores"),
+        "the refusal names the repair that applies: {}",
+        refused.message
+    );
+    assert!(
+        !refused.message.contains("re-anchor"),
+        "and does not call a correct citation invalid: {}",
+        refused.message
+    );
+    let _ = collection;
 }
 
 /// The refusal for an anchor whose citation never existed does **not** promise a repair that

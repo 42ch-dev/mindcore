@@ -864,3 +864,73 @@ async fn a_rebuild_reports_the_anchors_it_cannot_classify() {
         "the owner is named"
     );
 }
+
+/// A rebuild discharges only what its own classification finished: a document whose evidence pass
+/// reported a gap keeps the obligation the replay recorded for it, so the next access retries —
+/// the same rule a refresh follows.
+///
+/// Driven through the real entry point, `rebuild::rebuild`, because the bug this pins was a
+/// discharge list built from every replayed document regardless of what the pass said.
+///
+/// Mutation: discharge every replayed document (`outcome_documents` over the whole set), and the
+/// pending row for the unclassifiable document is gone after the rebuild.
+#[tokio::test]
+async fn a_rebuild_keeps_the_obligation_of_a_document_it_could_not_classify() {
+    let t = tenant().await;
+    let doc = document(COLLECTION, "spec.a");
+    let clean = document(COLLECTION, "spec.clean");
+    publish(&t.store, &doc, 1, 1).await;
+    publish(&t.store, &clean, 1, 1).await;
+    // `spec.a`'s owner anchors to a section no version carries: its evidence pass reports a gap.
+    let payload = serde_json::json!({
+        "body": {"summary": "an anchored owner"},
+        "canonical_name": "ke_ghost name",
+        "entry_id": "ke_ghost",
+        "entry_type": "claim",
+        "extensions": {},
+        "modules": {},
+        "schema_version": 1,
+        "source_anchor": {
+            "schema_version": 1,
+            "source_id": "docs/spec.a.md",
+            "extensions": {"mindcore": {"document_anchor": {
+                "collection": COLLECTION,
+                "entry_id": "spec.a",
+                "version": 1,
+                "section": "ghost",
+            }}},
+        },
+        "status": "confirmed",
+    });
+    sqlx::query(
+        "INSERT INTO knowledge_entries (collection, entry_id, revision, payload, created_at, \
+         updated_at) VALUES (?, 'ke_ghost', 1, ?, '2026-12-01T00:00:00Z', \
+         '2026-12-01T00:00:00Z')",
+    )
+    .bind(COLLECTION)
+    .bind(payload.to_string())
+    .execute(&t.db.pool)
+    .await
+    .expect("the owner row");
+
+    let outcome = expect_ok(rebuild::rebuild(&t.db.pool, &t.store).await, "the rebuild");
+    assert_eq!(
+        outcome.unclassifiable.len(),
+        1,
+        "the rebuild reported the gap it could not classify: {:?}",
+        outcome.unclassifiable
+    );
+
+    let pending = expect_ok(
+        projection::read_pending_refreshes(&t.db.pool).await,
+        "the pending rows after the rebuild",
+    );
+    assert!(
+        pending.contains(&(COLLECTION.to_owned(), "spec.a".to_owned(), 1)),
+        "the document that could not classify keeps its obligation: {pending:?}"
+    );
+    assert!(
+        !pending.contains(&(COLLECTION.to_owned(), "spec.clean".to_owned(), 1)),
+        "the document that classified completely was discharged: {pending:?}"
+    );
+}

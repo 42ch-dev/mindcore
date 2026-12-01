@@ -437,14 +437,17 @@ where
     Fut: Future<Output = SpokeResult<ProjectedShape>>,
 {
     let pending = ok!(read_pending_refreshes(pool).await);
+    // Kept as the exact triples this pass observed, not just as documents: the clear below is
+    // conditional on the version too, so an advance that rewrote a row while this pass ran keeps
+    // its own obligation.
     let mut owed: BTreeMap<DocumentRef, u64> = BTreeMap::new();
-    for (collection, entry_id, version) in pending {
+    for (collection, entry_id, version) in &pending {
         owed.insert(
             DocumentRef {
-                collection,
-                entry_id,
+                collection: collection.clone(),
+                entry_id: entry_id.clone(),
             },
-            version,
+            *version,
         );
     }
     for (document, version) in advanced {
@@ -486,9 +489,9 @@ where
         .iter()
         .all(|source| source.unclassifiable.is_empty())
     {
-        let discharged: Vec<(String, String)> = owed
-            .into_keys()
-            .map(|document| (document.collection, document.entry_id))
+        let discharged: Vec<(String, String, u64)> = owed
+            .into_iter()
+            .map(|(document, version)| (document.collection, document.entry_id, version))
             .collect();
         ok!(clear_refreshes(pool, &discharged).await);
     }
@@ -698,12 +701,14 @@ fn findings_of(
             });
         }
         if !needed {
-            // A version whose shape is in hand was compiled, so its section set is authoritative:
-            // a section this anchor names and that shape does not carry never existed, and no
-            // recompile will produce it. A shape nobody holds is the recoverable case — one read
-            // supplies it. A whole-document anchor's missing digest stays recoverable: a stored
-            // cited shape may carry a section's fingerprint and no digest at all.
-            let gap = match (anchor.section.is_some(), shapes.carries(anchor.version)) {
+            // A section this anchor names is provably absent only when the cited version's
+            // **complete** compiled shape is in hand: that section set is authoritative, so no
+            // recompile produces the missing section. A shape merged from the cited-shape rows is
+            // partial — it holds the sections some anchor already cited — and a section missing
+            // from it is merely unknown, which one read supplies. A whole-document anchor's
+            // missing digest is always recoverable: a stored shape may carry a section's
+            // fingerprint and no digest at all.
+            let gap = match (anchor.section.is_some(), shapes.complete(anchor.version)) {
                 (true, true) => Gap::InvalidReference,
                 _ => Gap::Recoverable,
             };
@@ -965,12 +970,25 @@ impl<'a> Shapes<'a> {
             .cloned()
     }
 
-    /// Whether this version's compiled shape is known here at all, whatever piece an anchor needs.
+    /// Whether this version's **complete** compiled shape is known here, whatever piece an anchor
+    /// needs.
     ///
-    /// The difference between "we never looked at that version" and "we looked, and it has no such
-    /// section" is the whole gap classification: only the second is a citation that never existed.
-    fn carries(&self, version: u64) -> bool {
-        self.source_shape(version).is_some()
+    /// Only a shape that came from compiling the document proves its section set: the head the
+    /// caller projected, or a version this view compiled itself. A shape merged from
+    /// `anchor_cited_shapes` row holds just the sections some anchor already cited, so a section
+    /// missing from it proves nothing — the version may well carry it. The difference decides the
+    /// gap: only a complete shape makes a missing section a citation that never existed.
+    fn complete(&self, version: u64) -> bool {
+        if let Some((head_version, _)) = &self.source_head {
+            if *head_version == version {
+                return true;
+            }
+        }
+        self.cache.contains_key(&(
+            self.source.collection.clone(),
+            self.source.entry_id.clone(),
+            version,
+        ))
     }
 
     /// One cited section's fingerprint at `version`, or `None` when nothing recorded it.

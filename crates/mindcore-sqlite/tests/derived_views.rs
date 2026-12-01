@@ -494,7 +494,7 @@ async fn migration_0006_applies_to_a_database_at_0001_to_0004_only() {
     let tables: Vec<String> = sqlx::query_scalar(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN \
          ('finding_evidence', 'anchor_cited_shapes', 'finding_review_decisions', \
-          'lineage_inbound', 'container_cache_keys', 'projection_refresh_pending') \
+          'lineage_inbound', 'container_cache_keys') \
          ORDER BY name",
     )
     .fetch_all(&pool)
@@ -508,7 +508,6 @@ async fn migration_0006_applies_to_a_database_at_0001_to_0004_only() {
             "finding_evidence".to_string(),
             "finding_review_decisions".to_string(),
             "lineage_inbound".to_string(),
-            "projection_refresh_pending".to_string(),
         ],
         "every table of 0006 applied, and 0005 was never run"
     );

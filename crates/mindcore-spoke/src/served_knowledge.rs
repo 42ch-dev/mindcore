@@ -535,9 +535,10 @@ impl MindKnowledgePort {
                 CatchUpOutcome::Current | CatchUpOutcome::Rebuilt | CatchUpOutcome::Reindexed => {}
             }
         }
-        if advanced.is_empty() {
-            return SpokeResult::Ok(());
-        }
+        // No early return on an empty `advanced`: the collection's walk is not the whole
+        // obligation. A pass that failed after committing an advance left a row in
+        // `projection_refresh_pending`, and only a refresh that reads the table discharges it —
+        // this walk finding every head `Current` means no *new* advance, never no debt.
         match evidence::refresh(
             &admitted.authority.pool,
             store.as_ref(),
@@ -844,9 +845,10 @@ where
     G: Fn(&DocumentRef, u64) -> Sh,
     Sh: Future<Output = SpokeResult<evidence::ProjectedShape>>,
 {
-    if advanced.is_empty() {
-        return SpokeResult::Ok(());
-    }
+    // No early return on an empty `advanced`: this call's advances are not the whole obligation.
+    // A previous pass may have left a row in `projection_refresh_pending`, and it is only ever
+    // discharged by a refresh that reads the table — an empty list here means "nothing new by this
+    // read", never "nothing owed".
     match evidence::refresh(pool, store, advanced, shape_of).await {
         SpokeResult::Ok(rebuilt) => {
             match unclassifiable(

@@ -233,3 +233,62 @@ async fn a_database_written_by_the_published_set_reopens_through_the_appended_fi
         .close()
         .await;
 }
+
+/// An authority that already applied `0006` opens and takes `0007`.
+///
+/// SQLx records a migration's checksum and refuses the whole set when an applied file's bytes
+/// changed, so a table appended to an already-published `0006` would make this database
+/// unopenable — the failure this test exists to catch.
+///
+/// Mutation: append the pending table to `0006` again, and the `MindStore::open` below fails with
+/// `VersionMismatch` instead of applying `0007`.
+#[tokio::test]
+async fn a_database_that_applied_0006_takes_0007() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let path = temp.path().join("mindcore.db");
+
+    // The set as it stood before this iteration: everything through `0006`, nothing after.
+    let embedded = sqlx::migrate!("./migrations");
+    let published = sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(
+            embedded
+                .migrations
+                .iter()
+                .filter(|migration| migration.version <= 6)
+                .cloned()
+                .collect(),
+        ),
+        ignore_missing: true,
+        ..embedded
+    };
+    let pool = raw_pool(&path).await;
+    published.run(&pool).await.expect("write a 0006 database");
+    let applied: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&pool)
+            .await
+            .expect("read the applied versions");
+    assert_eq!(applied, vec![1, 2, 3, 4, 5, 6], "0007 is not applied yet");
+    pool.close().await;
+
+    let store = MindStore::open(&path)
+        .await
+        .expect("a 0006 database opens and takes 0007");
+    let applied: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&store.pool())
+            .await
+            .expect("read the applied versions after the open");
+    assert_eq!(
+        applied,
+        vec![1, 2, 3, 4, 5, 6, 7],
+        "0007 applied on top of the already-applied 0006"
+    );
+    // The table 0007 adds exists and starts empty.
+    let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM projection_refresh_pending")
+        .fetch_one(&store.pool())
+        .await
+        .expect("the pending table exists");
+    assert_eq!(pending, 0, "a fresh obligation table is empty");
+    store.close().await;
+}

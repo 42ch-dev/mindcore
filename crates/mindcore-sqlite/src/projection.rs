@@ -492,9 +492,11 @@ pub async fn advance_cursor(
 ///
 /// Called from inside the transaction that advanced the cursor, which is the only point an advance
 /// becomes committed: the row and the cursor therefore cannot disagree about whether the obligation
-/// exists. A second advance before the first refresh collapses onto the same key — the primary key
-/// admits one row per target — because the refresh reads the target's head, not a version, so the
-/// newest version is the only one worth naming.
+/// exists. The primary key admits one row per target, so a second advance before the first refresh
+/// rewrites the version — the newest advance is the one a refresh reads the target's head for.
+///
+/// The version is also the clearing proof: a refresh that read `(target, v)` deletes only that
+/// row, so an obligation a later advance recorded at `(target, v+1)` survives it.
 pub async fn record_refresh(
     conn: &mut SqliteConnection,
     document: (&str, &str),
@@ -538,11 +540,13 @@ pub async fn read_pending_refreshes(pool: &SqlitePool) -> SpokeResult<Vec<(Strin
 
 /// Forget the obligations one refresh discharged, in its own transaction.
 ///
-/// Only the targets whose refresh succeeded are named, so a refusal leaves its row behind and the
-/// next access retries it.
+/// Each entry is the exact `(collection, entry_id, version)` this pass read and refreshed, and the
+/// delete is conditional on all three. A newer advance that rewrote the row between the read and
+/// this call names a different version, so its obligation survives — deleting by target alone
+/// would discard work no refresh has done.
 pub async fn clear_refreshes(
     pool: &SqlitePool,
-    discharged: &[(String, String)],
+    discharged: &[(String, String, u64)],
 ) -> SpokeResult<()> {
     if discharged.is_empty() {
         return SpokeResult::Ok(());
@@ -551,12 +555,21 @@ pub async fn clear_refreshes(
         Ok(tx) => tx,
         Err(error) => return storage("the refresh transaction could not be started", &error),
     };
-    for (collection, entry_id) in discharged {
+    for (collection, entry_id, version) in discharged {
+        let stored = match stored_integer(*version, "version") {
+            SpokeResult::Ok(stored) => stored,
+            SpokeResult::Reject(reject) => {
+                let _ = tx.rollback().await;
+                return SpokeResult::Reject(reject);
+            }
+        };
         if let Err(error) = sqlx::query(
-            "DELETE FROM projection_refresh_pending WHERE collection = ? AND entry_id = ?",
+            "DELETE FROM projection_refresh_pending \
+             WHERE collection = ? AND entry_id = ? AND version = ?",
         )
         .bind(collection)
         .bind(entry_id)
+        .bind(stored)
         .execute(&mut *tx)
         .await
         {
@@ -619,14 +632,21 @@ pub async fn replace_document(
     }
     // The advance and the refresh it owes commit together: a walk that dies after this point
     // leaves an obligation some later access discharges, never an advance nobody knows about.
-    if let SpokeResult::Reject(reject) = record_refresh(
-        &mut tx,
-        (&document.collection, &document.entry_id),
-        document.version,
-    )
-    .await
-    {
-        return rollback(tx, Some(reject)).await;
+    //
+    // **Only a version that moved owes one.** A rebuild at the cursor replaces the rows at the
+    // version it already held (§3.2), so no successor can have changed and no source needs the
+    // patch — recording one there would rewrite findings a rebuild had just computed identically.
+    let advanced = predecessor.is_none_or(|fence| fence.version != document.version);
+    if advanced {
+        if let SpokeResult::Reject(reject) = record_refresh(
+            &mut tx,
+            (&document.collection, &document.entry_id),
+            document.version,
+        )
+        .await
+        {
+            return rollback(tx, Some(reject)).await;
+        }
     }
     if predecessor.is_some_and(|fence| fence.compiler != next.compiler) {
         if let SpokeResult::Reject(reject) = stamp_compiler(&mut tx, &next.compiler).await {
@@ -881,18 +901,9 @@ pub async fn replace_index(
     if let SpokeResult::Reject(reject) = write_index(&mut tx, rows).await {
         return rollback(tx, Some(reject)).await;
     }
-    // A reindex advances no version, but it can be the first index a source's refresh needs, so
-    // the obligation is recorded here too — the refresh reads the target's head, and a reindexed
-    // target is a target another source must be able to read.
-    if let SpokeResult::Reject(reject) = record_refresh(
-        &mut tx,
-        (&document.collection, &document.entry_id),
-        document.version,
-    )
-    .await
-    {
-        return rollback(tx, Some(reject)).await;
-    }
+    // A reindex rewrites one version's index rows and advances nothing (§3.4), so it owes no
+    // refresh: no successor moved. A row already standing for this target is untouched — its own
+    // obligation is discharged by the refresh that reads it, at the version it names.
     match tx.commit().await {
         Ok(()) => SpokeResult::Ok(true),
         Err(error) => storage("the reindex transaction could not be committed", &error),

@@ -13,12 +13,11 @@
 //! refusal is a cursor-only state, and a rebuild has none left to refuse.
 
 use mindcore_knowledge::store::GitDocumentStore;
-use mindcore_spi::knowledge::DocumentRef;
 use mindcore_sqlite::projection;
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
 use sqlx::SqlitePool;
 
-use super::catchup::{catch_up_collection, CollectionOutcome};
+use super::catchup::{catch_up_collection, CatchUpOutcome, CollectionOutcome};
 use super::evidence;
 
 /// What one rebuild did: the derived tables it emptied and what each collection's replay
@@ -76,12 +75,29 @@ pub async fn rebuild(pool: &SqlitePool, store: &GitDocumentStore) -> SpokeResult
     };
     let mut replayed = Vec::with_capacity(collections.len());
     let mut unclassifiable = Vec::new();
+    // The documents whose classification came back complete. A document that reported a gap is
+    // not one of them: its evidence pass did not finish the job a refresh would have done, so the
+    // obligation the replay recorded for it is still owed.
+    let mut discharged: Vec<(String, String, u64)> = Vec::new();
     for collection in &collections {
         match catch_up_collection(pool, store, collection).await {
             SpokeResult::Ok(outcome) => {
-                for (document, _) in &outcome.documents {
+                for (document, answer) in &outcome.documents {
                     match evidence::rebuild(pool, store, document, &retained).await {
                         SpokeResult::Ok(rebuilt) => {
+                            if rebuilt.unclassifiable.is_empty() {
+                                if let CatchUpOutcome::Applied { advanced } = answer {
+                                    discharged.extend(advanced.iter().map(
+                                        |(document, version)| {
+                                            (
+                                                document.collection.clone(),
+                                                document.entry_id.clone(),
+                                                *version,
+                                            )
+                                        },
+                                    ));
+                                }
+                            }
                             unclassifiable.extend(rebuilt.unclassifiable);
                         }
                         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -92,12 +108,9 @@ pub async fn rebuild(pool: &SqlitePool, store: &GitDocumentStore) -> SpokeResult
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         }
     }
-    // The replay's advances owed refreshes that the per-document classification above has already
-    // discharged; a refusal returned before this point left them, as it should.
-    let discharged: Vec<(String, String)> = outcome_documents(&replayed)
-        .into_iter()
-        .map(|document| (document.collection, document.entry_id))
-        .collect();
+    // Only what classified completely is discharged, and at the exact version the replay recorded:
+    // a document that reported a gap keeps its row for the next access, exactly as a refresh that
+    // reported one does.
     match projection::clear_refreshes(pool, &discharged).await {
         SpokeResult::Ok(()) => {}
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -107,17 +120,4 @@ pub async fn rebuild(pool: &SqlitePool, store: &GitDocumentStore) -> SpokeResult
         collections: replayed,
         unclassifiable,
     })
-}
-
-/// Every document the replay reported, in replay order.
-fn outcome_documents(replayed: &[CollectionOutcome]) -> Vec<DocumentRef> {
-    replayed
-        .iter()
-        .flat_map(|collection| {
-            collection
-                .documents
-                .iter()
-                .map(|(document, _)| document.clone())
-        })
-        .collect()
 }

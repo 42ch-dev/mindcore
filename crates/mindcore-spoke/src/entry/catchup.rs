@@ -1450,7 +1450,8 @@ mod tests {
         // v1's own seed owes a refresh nobody ran; clear it so the assertion below can only see the
         // row this walk records.
         expect_ok(
-            projection::clear_refreshes(&pool, &[(COLLECTION.to_owned(), ENTRY.to_owned())]).await,
+            projection::clear_refreshes(&pool, &[(COLLECTION.to_owned(), ENTRY.to_owned(), 1)])
+                .await,
             "clear the seed's obligation",
         );
 
@@ -1480,6 +1481,64 @@ mod tests {
             ),
             vec![(COLLECTION.to_owned(), ENTRY.to_owned(), 2)],
             "the refused walk left the advance's refresh owed"
+        );
+    }
+
+    /// The obligation and the advance are one commit: a failing obligation write rolls the cursor
+    /// back with it, so an advance can never exist without the debt that funds its refresh.
+    ///
+    /// A trigger refuses the pending-table write, and the step's own transaction is what unwinds:
+    /// the cursor must still read the version it read before.
+    ///
+    /// Mutation: move `record_refresh` outside `replace_document`'s transaction (or after its
+    /// commit), and the cursor advances while the obligation write fails.
+    #[tokio::test]
+    async fn a_failing_obligation_write_rolls_the_advance_back() {
+        let temp = TempDir::with_prefix("catchup-obligation").expect("a temporary root");
+        let store = store_on(&temp.path().join("knowledge.git")).await;
+        let pool = pool_on(&temp.path().join("authority.sqlite3")).await;
+        let document = document();
+        publish(&store, &document, 1, 2).await;
+
+        // The obligation table refuses every write this step attempts.
+        sqlx::query(
+            "CREATE TRIGGER refuse_pending BEFORE INSERT ON projection_refresh_pending \
+             BEGIN SELECT RAISE(ABORT, 'the obligation write is refused'); END",
+        )
+        .execute(pool.as_ref())
+        .await
+        .expect("the failing obligation write");
+
+        expect_rejected(catch_up(&pool, store.as_ref(), &document).await, "the walk");
+
+        assert!(
+            expect_ok(read_cursor(&pool, &document).await, "the cursor read").is_none(),
+            "the cursor did not commit without its obligation"
+        );
+        assert!(
+            expect_ok(read_document(&pool, &document).await, "the projection read").is_none(),
+            "no projection row was written either"
+        );
+
+        // With the trigger gone the same walk commits both together.
+        sqlx::query("DROP TRIGGER refuse_pending")
+            .execute(pool.as_ref())
+            .await
+            .expect("the obligation writes again");
+        expect_ok(catch_up(&pool, store.as_ref(), &document).await, "the walk");
+        assert_eq!(
+            expect_ok(read_cursor(&pool, &document).await, "the cursor read")
+                .map(|cursor| cursor.version),
+            Some(2),
+            "the cursor advanced once the obligation could be recorded"
+        );
+        assert!(
+            expect_ok(
+                projection::read_pending_refreshes(&pool).await,
+                "the pending rows",
+            )
+            .contains(&(COLLECTION.to_owned(), ENTRY.to_owned(), 2)),
+            "the advance's obligation is recorded in the same commit"
         );
     }
 
