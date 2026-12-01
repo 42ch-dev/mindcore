@@ -104,62 +104,120 @@ impl StoredRecord {
     }
 }
 
-/// Refuses a record whose bindings do not satisfy their kind's rule (§3.5).
+/// Refuses a record whose bindings do not satisfy their kind's rules (§3.5).
 ///
-/// The rule is the writer's to enforce: a reader may not infer a kind from the binding's shape, and a
+/// The rules are the writer's to enforce: a reader may not infer a kind from the binding's shape, and a
 /// stored record is permanent — it is never deleted, so a wrong binding persisted now is wrong for
 /// the store's life and a decided operation cannot be corrected. Every violation is `InvalidDocument`
 /// naming the section, so the refusal is a caller error rather than a store fault.
 fn validate_shape(record: &LineageRecord) -> Result<(), KnowledgeError> {
     let invalid = |detail: String| KnowledgeError::InvalidDocument(detail);
-    let mut seen = std::collections::BTreeSet::new();
+    let context =
+        |detail: String| invalid(format!("lineage record {} {detail}", record.operation_id));
+    // One kind per source section, so a section carries one declaration and the classification is
+    // unambiguous. `Rename + Delete` on one section is the case a reader would otherwise refuse.
+    let mut kinds: std::collections::BTreeMap<(&str, &str, &str), LineageKind> =
+        std::collections::BTreeMap::new();
+    // A split's successors: one successor per (target document, target section), so two same-named
+    // sections in different targets are legal and one target repeated is not.
+    let mut successors: std::collections::BTreeSet<(&str, &str, &str, &str, &str, &str)> =
+        std::collections::BTreeSet::new();
+    // How many bindings each source section contributes, which fixes each kind's arity.
+    let mut counts: std::collections::BTreeMap<(&str, &str, &str), usize> =
+        std::collections::BTreeMap::new();
+
     for binding in &record.bindings {
         if binding.from_section.is_empty() {
-            return Err(invalid(format!(
-                "lineage record {} has a binding with an empty from_section",
-                record.operation_id
-            )));
+            return Err(context(
+                "has a binding with an empty from_section".to_string(),
+            ));
         }
         match (binding.kind, &binding.target) {
             (LineageKind::Move | LineageKind::Split, None) => {
-                return Err(invalid(format!(
-                    "lineage record {} declares {} of section {} with no target document",
-                    record.operation_id,
+                return Err(context(format!(
+                    "declares {} of section {} with no target document",
                     binding.kind.as_str(),
                     binding.from_section
                 )))
             }
             (LineageKind::Rename | LineageKind::Delete, Some(_)) => {
-                return Err(invalid(format!(
-                    "lineage record {} declares {} of section {} with a target document; only a \
-                     move and a split name one",
-                    record.operation_id,
+                return Err(context(format!(
+                    "declares {} of section {} with a target document; only a move and a split \
+                     name one",
                     binding.kind.as_str(),
                     binding.from_section
                 )))
             }
             (LineageKind::Delete, None) if !binding.to_section.is_empty() => {
-                return Err(invalid(format!(
-                    "lineage record {} declares a delete of section {} with a successor",
-                    record.operation_id, binding.from_section
+                return Err(context(format!(
+                    "declares a delete of section {} with a successor",
+                    binding.from_section
                 )))
             }
             _ => {}
         }
-        // One section is named by one declaration and a split names each successor once: a second
-        // binding naming the same section is either a repeated successor or two declarations of one
-        // section, and both make the classification ambiguous.
-        let named = (
+
+        let section = (
             binding.document.collection.as_str(),
             binding.document.entry_id.as_str(),
             binding.from_section.as_str(),
-            binding.to_section.as_str(),
         );
-        if !seen.insert(named) {
-            return Err(invalid(format!(
-                "lineage record {} declares section {} to {} twice; a split is one binding per \
-                 successor and no section carries two declarations",
-                record.operation_id, binding.from_section, binding.to_section
+        match kinds.get(&section) {
+            Some(kind) if *kind != binding.kind => {
+                return Err(context(format!(
+                    "declares section {} as both {} and {}; one section carries one kind",
+                    binding.from_section,
+                    kind.as_str(),
+                    binding.kind.as_str()
+                )))
+            }
+            Some(_) => {}
+            None => {
+                kinds.insert(section, binding.kind);
+            }
+        }
+        *counts.entry(section).or_insert(0) += 1;
+
+        if binding.kind == LineageKind::Split {
+            let target = binding
+                .target
+                .as_ref()
+                .expect("the shape check above admitted only a target-carrying kind");
+            if !successors.insert((
+                binding.document.collection.as_str(),
+                binding.document.entry_id.as_str(),
+                binding.from_section.as_str(),
+                target.collection.as_str(),
+                target.entry_id.as_str(),
+                binding.to_section.as_str(),
+            )) {
+                return Err(context(format!(
+                    "declares section {} split twice into {}/{}",
+                    binding.from_section, target.entry_id, binding.to_section
+                )));
+            }
+        }
+    }
+
+    // A rename, a move and a delete replace one section with one successor; a split names two or
+    // more, and one is not a split.
+    for (section, kind) in &kinds {
+        let count = counts.get(section).copied().unwrap_or(0);
+        let legal = match kind {
+            LineageKind::Split => count >= 2,
+            LineageKind::Rename | LineageKind::Move | LineageKind::Delete => count == 1,
+        };
+        if !legal {
+            let expected = if *kind == LineageKind::Split {
+                "two or more successors".to_string()
+            } else {
+                "exactly one binding".to_string()
+            };
+            return Err(context(format!(
+                "declares {} of section {} with {count} bindings; a {} takes {expected}",
+                kind.as_str(),
+                section.2,
+                kind.as_str()
             )));
         }
     }
@@ -490,18 +548,113 @@ mod shape_tests {
         );
         let empty_from = refusal(vec![binding(LineageKind::Rename, "", "beta", None)]);
         assert!(empty_from.contains("empty from_section"), "{empty_from}");
-        let twice = refusal(vec![
+        let rename_arity = refusal(vec![
             binding(LineageKind::Rename, "alpha", "beta", None),
-            binding(LineageKind::Rename, "alpha", "beta", None),
+            binding(LineageKind::Rename, "alpha", "gamma", None),
         ]);
-        assert!(twice.contains("twice"), "{twice}");
+        assert!(
+            rename_arity.contains("exactly one binding"),
+            "{rename_arity}"
+        );
         let repeated_split_successor = refusal(vec![
             binding(LineageKind::Split, "alpha", "one", Some("spec.north")),
             binding(LineageKind::Split, "alpha", "one", Some("spec.north")),
         ]);
         assert!(
-            repeated_split_successor.contains("twice"),
+            repeated_split_successor.contains("twice into"),
             "{repeated_split_successor}"
+        );
+    }
+
+    /// One section carries one kind: a rename and a delete for `alpha` is one section with two
+    /// declarations, which no reader could classify.
+    ///
+    /// Mutation: key the kind map on `(section, to_section)` as before and both rows persist, so the
+    /// refusal below becomes `Ok`.
+    #[test]
+    fn two_kinds_for_one_section_are_refused() {
+        let mixed = refusal(vec![
+            binding(LineageKind::Rename, "alpha", "beta", None),
+            binding(LineageKind::Delete, "alpha", "", None),
+        ]);
+        assert!(mixed.contains("one section carries one kind"), "{mixed}");
+        assert!(mixed.contains("rename"), "{mixed}");
+        assert!(mixed.contains("delete"), "{mixed}");
+    }
+
+    /// A split's successor is identified by `(target document, target section)`: the same section id
+    /// in two targets is two successors, one target may hold two different successors, and the same
+    /// pair declared twice is the duplicate.
+    ///
+    /// Mutation: leave the target out of the successor key and the cross-document case below is
+    /// refused as a duplicate.
+    #[test]
+    fn a_split_is_unique_within_its_target_document() {
+        assert_eq!(
+            validate_shape(&record(vec![
+                binding(LineageKind::Split, "alpha", "shared", Some("spec.north")),
+                binding(LineageKind::Split, "alpha", "shared", Some("spec.south")),
+            ])),
+            Ok(()),
+            "the same section id in two targets is two successors"
+        );
+        assert_eq!(
+            validate_shape(&record(vec![
+                binding(LineageKind::Split, "alpha", "one", Some("spec.north")),
+                binding(LineageKind::Split, "alpha", "two", Some("spec.north")),
+            ])),
+            Ok(()),
+            "one target may hold two different successors"
+        );
+
+        let repeated = refusal(vec![
+            binding(LineageKind::Split, "alpha", "one", Some("spec.north")),
+            binding(LineageKind::Split, "alpha", "one", Some("spec.north")),
+        ]);
+        assert!(
+            repeated.contains("split twice into spec.north"),
+            "{repeated}"
+        );
+    }
+
+    /// A one-successor split is not a split, and a successor-less rename is not a rename.
+    ///
+    /// Mutation: accept a one-binding split and `section_split` claims a fan-out that never happened.
+    #[test]
+    fn each_kind_has_its_own_arity() {
+        let single_split = refusal(vec![binding(
+            LineageKind::Split,
+            "alpha",
+            "one",
+            Some("spec.north"),
+        )]);
+        assert!(
+            single_split.contains("two or more successors"),
+            "{single_split}"
+        );
+        for (kind, target) in [
+            (LineageKind::Rename, None),
+            (LineageKind::Move, Some("spec.target")),
+        ] {
+            let doubled = refusal(vec![
+                binding(kind, "alpha", "one", target),
+                binding(kind, "alpha", "two", target),
+            ]);
+            assert!(
+                doubled.contains("exactly one binding"),
+                "{kind:?}: {doubled}"
+            );
+        }
+        assert_eq!(
+            validate_shape(&record(vec![
+                binding(LineageKind::Rename, "alpha", "beta", None),
+                binding(LineageKind::Move, "moved", "beta", Some("spec.target")),
+                binding(LineageKind::Split, "split", "one", Some("spec.north")),
+                binding(LineageKind::Split, "split", "two", Some("spec.south")),
+                binding(LineageKind::Delete, "gone", "", None),
+            ])),
+            Ok(()),
+            "one binding per non-split kind and two for the split"
         );
     }
 

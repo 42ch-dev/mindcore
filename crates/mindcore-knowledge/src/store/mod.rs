@@ -645,6 +645,30 @@ impl GitDocumentStore {
         recovery::settled_outcome(self.repo(), operation)
     }
 
+    /// The ref name a lineage record for `operation` lives at.
+    ///
+    /// A bare and a qualified operation encode to one and two ref segments respectively, so a caller
+    /// that enumerates the namespace gets the name and never has to spell the id itself.
+    pub fn lineage_ref(&self, operation: &OperationId) -> Result<String, KnowledgeError> {
+        refs::lineage_of(operation)
+    }
+
+    /// Whether the lineage record at `lineage_ref` belongs to a settled operation.
+    ///
+    /// The operation's shape comes from the **ref name's segment count**, never from a decoded string
+    /// (`refs::operation_of`): a typed batch retains its record under a two-segment qualified ref, and
+    /// rebuilding a bare id from the record's `operation_id` would name a different, unsettled
+    /// operation — or no operation at all. This inherent method is the concrete provider's, beside
+    /// the `019` D9 precedent: the frozen seam is not revised for it.
+    pub fn settled_for_ref(&self, lineage_ref: &str) -> Result<bool, KnowledgeError> {
+        let Some(operation) = refs::operation_of(lineage_ref, "lineage") else {
+            return Err(KnowledgeError::InvalidDocument(format!(
+                "{lineage_ref} is not a lineage record ref"
+            )));
+        };
+        Ok(recovery::settled_outcome(self.repo(), &operation)?.is_some())
+    }
+
     /// `document`'s head commit and the attribution it carries; `None` when no head exists.
     ///
     /// One ref read, then the commit's trailers and its `Write-*` lines. A commit composed without

@@ -77,19 +77,43 @@ pub const FINDING_KINDS: [&str; 5] = [
     LINEAGE_TARGET_UNPUBLISHED,
 ];
 
+/// One retained lineage record with the ref name its operation lives at.
+///
+/// The name, not the record's `operation_id` string, is what determines the operation's shape: a bare
+/// and a qualified operation encode to one and two ref segments (`refs::operation_of`), and a typed
+/// batch retains its record under the two-segment form. A caller that has only the record's string
+/// loses that distinction; [`Retained::from_record`] reproduces the bare spelling for the one case a
+/// caller legitimately holds a bare operation.
+#[derive(Clone, Debug)]
+pub struct Retained {
+    /// `refs/mindcore/lineage/<op>`, or `None` when the caller has no ref name.
+    pub reference: Option<String>,
+    pub record: LineageRecord,
+}
+
+impl Retained {
+    /// A record whose operation the caller knows only by its string: the bare spelling.
+    pub fn from_record(record: LineageRecord) -> Self {
+        Self {
+            reference: None,
+            record,
+        }
+    }
+}
+
 /// Every finding one document's anchors produce at the active compiler version.
 ///
 /// Rows name `document` as the document the finding is about, at the head version it is classified
 /// against: a new version is a new key and therefore a new review item, while the version an anchor
-/// cites travels in the computed detail. `lineage` carries candidate retained records; only the ones
-/// whose source document is `document` are read.
+/// cites travels in the computed detail. `lineage` carries candidate retained records with the ref
+/// their operation lives at; only the ones whose source document is `document` are read.
 ///
 /// **A declaration counts only when its operation settled.** A lineage record is retained even for an
 /// operation that never decided (`store/lineage.rs`), so a discarded write's record still exists and
 /// says nothing about what was published — honouring it would let an abandoned `Delete(alpha)` mark a
-/// later, unrelated removal `intentional`. The filter is the store's settled set
-/// (`GitDocumentStore::settled_outcome`), read here rather than by the caller so a caller cannot
-/// forget it.
+/// later, unrelated removal `intentional`. The filter is the store's settled set, read here rather
+/// than by the caller so a caller cannot forget it — and read from the record's **ref name**, because
+/// a qualified operation's spelling cannot be recovered from its `operation_id` string.
 ///
 /// One row per finding: every successor of a declared change is a member of that row's `successors`,
 /// and every unpublished target is a member of one `lineage_target_unpublished` row, because the
@@ -98,7 +122,7 @@ pub async fn evidence_for(
     pool: &SqlitePool,
     store: &GitDocumentStore,
     document: &DocumentRef,
-    lineage: &[LineageRecord],
+    lineage: &[Retained],
 ) -> SpokeResult<Vec<Evidence>> {
     let Some(head) = ok!(head_of(store, document).await) else {
         return SpokeResult::Ok(Vec::new());
@@ -115,7 +139,7 @@ pub async fn evidence_for(
 
     // The declared changes, grouped by the section they replace. A section named by two kinds is a
     // desync of the record, not a cue to pick one.
-    let settled = ok!(settled_records(store, lineage).await);
+    let settled: Vec<&Retained> = ok!(settled_records(store, lineage).await);
     let declared = ok!(declarations(&settled, document, &mut shapes, &at_head).await);
 
     let mut rows = Vec::new();
@@ -322,33 +346,37 @@ async fn head_of(
 /// A record whose operation is still undecided — or was discarded and will never decide — declares
 /// nothing: it describes an intention, not a publication. `settled_outcome` answers `Some` only after
 /// the batch settled, so this one read is the whole filter.
-async fn settled_records(
+async fn settled_records<'a>(
     store: &GitDocumentStore,
-    lineage: &[LineageRecord],
-) -> SpokeResult<Vec<LineageRecord>> {
+    lineage: &'a [Retained],
+) -> SpokeResult<Vec<&'a Retained>> {
     let mut settled = Vec::with_capacity(lineage.len());
-    for record in lineage {
-        let operation = match OperationId::bare(&record.operation_id) {
-            Ok(operation) => operation,
-            Err(error) => {
-                return corrupt(
-                    "lineage record",
-                    &format!(
-                        "{} is not a usable operation id: {error}",
-                        record.operation_id
-                    ),
-                )
-            }
+    for retained in lineage {
+        let reference = match &retained.reference {
+            Some(reference) => reference.clone(),
+            // A caller with no ref name holds a bare operation by construction (the seam's string
+            // spelling), so the name is reconstructed rather than guessed at.
+            None => match OperationId::bare(&retained.record.operation_id)
+                .and_then(|operation| store.lineage_ref(&operation))
+            {
+                Ok(reference) => reference,
+                Err(error) => {
+                    return corrupt(
+                        "lineage record",
+                        &format!(
+                            "{} is not a usable operation id: {error}",
+                            retained.record.operation_id
+                        ),
+                    )
+                }
+            },
         };
-        match store.settled_outcome(&operation) {
-            Ok(Some(_)) => settled.push(record.clone()),
-            Ok(None) => {}
+        match store.settled_for_ref(&reference) {
+            Ok(true) => settled.push(retained),
+            Ok(false) => {}
             Err(error) => {
                 return store_refusal(
-                    &format!(
-                        "the settlement of operation {} could not be read",
-                        record.operation_id
-                    ),
+                    &format!("the settlement at {reference} could not be read"),
                     &error,
                 )
             }
@@ -364,13 +392,16 @@ async fn settled_records(
 /// whose head lacks the section is unpublished. A rename stays in the source, so it resolves against
 /// `at_head`.
 async fn declarations(
-    lineage: &[LineageRecord],
+    lineage: &[&Retained],
     document: &DocumentRef,
     shapes: &mut Shapes<'_>,
     at_head: &Compiled,
 ) -> SpokeResult<BTreeMap<String, Declaration>> {
     let mut kinds: BTreeMap<String, LineageKind> = BTreeMap::new();
-    for binding in lineage.iter().flat_map(|record| record.bindings.iter()) {
+    for binding in lineage
+        .iter()
+        .flat_map(|retained| retained.record.bindings.iter())
+    {
         if &binding.document != document {
             continue;
         }
@@ -426,7 +457,10 @@ async fn declarations(
             },
         );
     }
-    for binding in lineage.iter().flat_map(|record| record.bindings.iter()) {
+    for binding in lineage
+        .iter()
+        .flat_map(|retained| retained.record.bindings.iter())
+    {
         if &binding.document != document {
             continue;
         }

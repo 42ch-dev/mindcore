@@ -13,8 +13,8 @@ use mindcore_spi::knowledge::{
     StageRequest,
 };
 use mindcore_spoke::entry::evidence::{
-    evidence_for, DOCUMENT_MODIFIED, LINEAGE_TARGET_UNPUBLISHED, SECTION_DELETED, SECTION_MODIFIED,
-    SECTION_SPLIT,
+    evidence_for, Retained, DOCUMENT_MODIFIED, LINEAGE_TARGET_UNPUBLISHED, SECTION_DELETED,
+    SECTION_MODIFIED, SECTION_SPLIT,
 };
 use mindcore_spoke::entry::TenantRepos;
 use mindcore_sqlite::derived_views::{read_review_items, replace_evidence, Evidence};
@@ -660,6 +660,12 @@ fn settled_operations(fixture: &Fixture) -> SpokeResult<Vec<String>> {
 }
 
 async fn rows_with(fixture: &Fixture, lineage: &[LineageRecord]) -> Vec<Evidence> {
+    let retained: Vec<Retained> = lineage.iter().cloned().map(Retained::from_record).collect();
+    rows_with_retained(fixture, &retained).await
+}
+
+/// The same, with each record's ref name supplied — the shape a ref enumeration produces.
+async fn rows_with_retained(fixture: &Fixture, lineage: &[Retained]) -> Vec<Evidence> {
     expect_ok(
         evidence_for(&fixture.pool, &fixture.store, &document(), lineage).await,
         "the evidence computation",
@@ -1074,6 +1080,7 @@ async fn a_binding_that_contradicts_its_kind_is_refused() {
             target: None,
         }],
     };
+    let desync = Retained::from_record(desync);
     match evidence_for(&fixture.pool, &fixture.store, &document(), &[desync]).await {
         SpokeResult::Reject(reject) => assert_eq!(
             reject.code,
@@ -1253,6 +1260,104 @@ async fn a_whole_document_anchor_carries_the_empty_section_id() {
     );
 }
 
+/// A **qualified** operation's record declares after its batch settles and not before, which the bare
+/// path cannot show: the record's `operation_id` string is the qualified spelling, so rebuilding a bare
+/// id from it names a different operation and the declaration would be dropped silently.
+///
+/// Mutation: build the filter's id with `OperationId::bare` from the record string and the phase after
+/// settlement still reads `intentional: false`.
+#[tokio::test]
+async fn a_qualified_operations_record_declares_only_after_it_settles() {
+    use mindcore_knowledge::store::operation_id;
+
+    let fixture = fixture().await;
+    publish(&fixture, &bytes("alpha body", "beta body")).await;
+    publish(
+        &fixture,
+        b"---\ncanonical_path: docs/spec.source\nsummary: Evidence fixture\n---\n\n\
+          # Evidence Fixture\n\n## Beta {#beta kind=note}\n\nbeta body\n",
+    )
+    .await;
+    insert_entry(
+        &fixture.pool,
+        "ke_qualified",
+        &entry_payload("ke_qualified", &anchor(1, Some("alpha")), false),
+    )
+    .await;
+
+    let operation = operation_id("peer.acme", "request-7").expect("a qualified operation id");
+    let reference = fixture
+        .store
+        .lineage_ref(&operation)
+        .expect("the qualified lineage ref");
+    assert_eq!(
+        reference.matches('/').count(),
+        "refs/mindcore/lineage/".matches('/').count() + 1,
+        "the ref carries two operation segments, so the bare spelling is not recoverable from it"
+    );
+    let record = LineageRecord {
+        operation_id: operation.key(),
+        bindings: vec![delete("alpha")],
+    };
+    fixture
+        .store
+        .write_lineage(&record)
+        .await
+        .expect("the retained record");
+    let retained = Retained {
+        reference: Some(reference.clone()),
+        record: record.clone(),
+    };
+
+    let before = rows_with_retained(&fixture, std::slice::from_ref(&retained)).await;
+    assert_eq!(
+        before[0].evidence["intentional"],
+        json!(false),
+        "an undecided qualified operation declares nothing"
+    );
+
+    let attempt = fixture.store.begin_attempt().await.expect("a live attempt");
+    let target = other("spec.elsewhere");
+    let candidate = fixture
+        .store
+        .stage(StageRequest {
+            document: &target,
+            path: "docs/spec.elsewhere",
+            bytes: b"---\ncanonical_path: docs/spec.elsewhere\nsummary: Elsewhere\n---\n\n\
+                     # Elsewhere\n\n## Body {#body kind=note}\n\nelsewhere\n",
+            expected_base: None,
+            attempt: &attempt,
+        })
+        .await
+        .expect("the staged target");
+    fixture
+        .store
+        .publish_batch_typed(
+            &operation,
+            &attempt,
+            std::slice::from_ref(&candidate),
+            Some(&record),
+            false,
+        )
+        .await
+        .expect("the typed batch");
+    expect_ok(settled_operations(&fixture), "the settlement");
+    assert!(
+        fixture
+            .store
+            .settled_for_ref(&reference)
+            .expect("the settlement read"),
+        "the qualified ref is settled"
+    );
+
+    let after = rows_with_retained(&fixture, &[retained]).await;
+    assert_eq!(
+        after[0].evidence["intentional"],
+        json!(true),
+        "the settled qualified operation's record is the declaration"
+    );
+}
+
 /// Every kind the computation emits is accepted by a consumer that switches on kind, and each one
 /// reaches a stored review item — `document_modified` included, which §3.2 defines outside the drift
 /// ADR's table.
@@ -1263,27 +1368,37 @@ async fn a_whole_document_anchor_carries_the_empty_section_id() {
 async fn every_emitted_kind_is_accepted_by_a_consumer() {
     use mindcore_spoke::entry::evidence::FINDING_KINDS;
 
+    /// A consumer's own switch over the kinds it knows, written without the producer's list: a new
+    /// emitted kind that nobody added here is `"unknown"`, which is the failure this case exists to
+    /// catch.
     fn describe(kind: &str) -> &'static str {
-        // The shape a consumer's switch takes: an unlisted kind is not routable.
-        if FINDING_KINDS.contains(&kind) {
-            "routable"
-        } else {
-            "unknown"
+        match kind {
+            SECTION_MODIFIED => "modified",
+            DOCUMENT_MODIFIED => "document",
+            SECTION_DELETED => "deleted",
+            SECTION_SPLIT => "split",
+            LINEAGE_TARGET_UNPUBLISHED => "unpublished",
+            _ => "unknown",
         }
     }
 
+    // The producer's list is the independent one: every name it exports must be routable here, which
+    // is what a shared list could never prove.
+    for kind in FINDING_KINDS {
+        assert_ne!(describe(kind), "unknown", "{kind} has no consumer route");
+    }
     assert_eq!(
-        FINDING_KINDS,
+        FINDING_KINDS.len(),
         [
             SECTION_MODIFIED,
             DOCUMENT_MODIFIED,
             SECTION_DELETED,
             SECTION_SPLIT,
             LINEAGE_TARGET_UNPUBLISHED,
-        ],
-        "every emitted kind is listed"
+        ]
+        .len(),
+        "the switch below covers every exported kind, and the cases produce each one"
     );
-    assert_eq!(describe(DOCUMENT_MODIFIED), "routable");
 
     // Each kind is producible and storable, so the table is not a list of names without producers.
     let fixture = fixture().await;
@@ -1318,7 +1433,7 @@ async fn every_emitted_kind_is_accepted_by_a_consumer() {
     );
     assert!(produced.contains(&SECTION_DELETED));
     for kind in &produced {
-        assert_eq!(describe(kind), "routable", "{kind} is listed");
+        assert_ne!(describe(kind), "unknown", "{kind} is routed");
     }
     expect_ok(
         replace_evidence(&fixture.pool, COLLECTION, DOC, &rows).await,
