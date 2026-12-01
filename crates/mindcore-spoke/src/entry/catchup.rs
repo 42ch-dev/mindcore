@@ -1914,6 +1914,10 @@ mod tests {
 
     /// A catch-up with no lag performs no write: the same invocation again answers current and
     /// leaves every row as it was.
+    ///
+    /// The equality of the rows cannot tell a rewrite of identical bytes from no write at all, so
+    /// the second invocation runs under triggers that abort any write to the derived tables: an
+    /// implementation that replayed a current document aborts here instead of passing silently.
     #[tokio::test]
     async fn a_current_document_is_not_written_again() {
         let temp = TempDir::with_prefix("catchup-current").expect("a temporary root");
@@ -1924,7 +1928,18 @@ mod tests {
         expect_ok(catch_up(&pool, store.as_ref(), &document).await, "project");
         let before = expect_ok(read_document(&pool, &document).await, "before").expect("projected");
 
+        const GUARDED: &[&str] = &[
+            "documents",
+            "sections",
+            "document_index",
+            "section_index",
+            "vectors",
+            "projection_cursors",
+        ];
+        guard(&pool, GUARDED).await;
         let outcome = expect_ok(catch_up(&pool, store.as_ref(), &document).await, "again");
+        unguard(&pool, GUARDED).await;
+
         assert_eq!(outcome, CatchUpOutcome::Current);
         assert_eq!(
             Some(before),
@@ -2074,6 +2089,142 @@ mod tests {
                 },
             ],
             "each head was decided on its own cursor"
+        );
+    }
+
+    /// A collection with no head is enumerable and projects nothing: the inventory is empty, not an
+    /// error, so a search over a collection nobody published to answers zero rather than refusing.
+    #[tokio::test]
+    async fn an_empty_collection_enumerates_nothing_and_writes_nothing() {
+        let temp = TempDir::with_prefix("catchup-empty").expect("a temporary root");
+        let store = store_on(&temp.path().join("knowledge.git")).await;
+        let pool = pool_on(&temp.path().join("authority.sqlite3")).await;
+
+        let outcome = expect_ok(
+            catch_up_collection(&pool, store.as_ref(), COLLECTION).await,
+            "an empty collection",
+        );
+        assert_eq!(
+            outcome.enumerated, 0,
+            "no head means no ref read, and the count is the enumeration"
+        );
+        assert!(
+            outcome.documents.is_empty(),
+            "nothing to walk: an empty inventory is an empty answer, not a refusal"
+        );
+    }
+
+    /// A listing that fails is not an empty collection: the refusal propagates with the store's
+    /// reason, so a search over an unreadable repository fails loudly instead of ranking nothing.
+    ///
+    /// The fixture plants a head ref naming an object the repository does not hold, so the
+    /// enumeration — one ref listing plus one commit read per head (`store/history.rs:423`) —
+    /// refuses on that head, and the seam must answer `InternalError` rather than the
+    /// `enumerated: 0` an empty collection answers.
+    #[tokio::test]
+    async fn a_listing_failure_is_not_an_empty_collection() {
+        let temp = TempDir::with_prefix("catchup-listing").expect("a temporary root");
+        let root = temp.path().join("knowledge.git");
+        let store = store_on(&root).await;
+        let pool = pool_on(&temp.path().join("authority.sqlite3")).await;
+        publish(&store, &document(), 1, 1).await;
+
+        // The ref name `heads` reads, naming one object id the repository does not hold.
+        let head = root
+            .join("refs/mindcore/docs")
+            .join("c1")
+            .join("spec.dangling")
+            .join("head");
+        std::fs::create_dir_all(head.parent().expect("a parent"))
+            .expect("the ref directory is created");
+        std::fs::write(&head, format!("{}\n", "d".repeat(40))).expect("the dangling ref written");
+
+        let rejected = expect_rejected(
+            catch_up_collection(&pool, store.as_ref(), COLLECTION).await,
+            "a dangling head ref",
+        );
+        assert_eq!(
+            rejected.code,
+            SpokeRejectCode::InternalError,
+            "a listing that failed is never read as an empty collection"
+        );
+        assert!(
+            rejected.message.contains(COLLECTION),
+            "the refusal names the collection whose inventory could not be listed: {}",
+            rejected.message
+        );
+    }
+
+    /// One document's `Desync` refuses that document only: the invocation keeps enumerating and
+    /// projecting the other heads, so ref surgery on one document does not blind a whole search.
+    ///
+    /// `documents` carries the refusal as data and the healthy head as its applied step, and the
+    /// refused document's cursor is left exactly as the surgery wrote it.
+    #[tokio::test]
+    async fn one_desync_leaves_the_other_documents_processed() {
+        let temp = TempDir::with_prefix("catchup-desync-collection").expect("a temporary root");
+        let store = store_on(&temp.path().join("knowledge.git")).await;
+        let pool = pool_on(&temp.path().join("authority.sqlite3")).await;
+        let good = document();
+        let broken = DocumentRef {
+            collection: COLLECTION.to_owned(),
+            entry_id: "spec.b".to_owned(),
+        };
+        publish(&store, &good, 1, 1).await;
+        publish(&store, &broken, 1, 2).await;
+        expect_ok(
+            catch_up(&pool, &*store, &broken).await,
+            "project the future desync",
+        );
+
+        // The durable state ref surgery leaves on one document: a cursor naming a commit its chain
+        // does not carry (§2.2).
+        let foreign = "f".repeat(40);
+        sqlx::query(
+            "UPDATE projection_cursors SET projected_commit = ?1 WHERE collection = ?2 AND entry_id = ?3",
+        )
+        .bind(&foreign)
+        .bind(COLLECTION)
+        .bind("spec.b")
+        .execute(pool.as_ref())
+        .await
+        .expect("the cursor rewritten");
+
+        let outcome = expect_ok(
+            catch_up_collection(&pool, store.as_ref(), COLLECTION).await,
+            "one refused document does not abort the invocation",
+        );
+        assert_eq!(outcome.enumerated, 2, "both heads are still enumerated");
+        assert_eq!(
+            outcome.documents,
+            vec![
+                (
+                    good.clone(),
+                    CatchUpOutcome::Applied {
+                        advanced: vec![(good.clone(), 1)],
+                    },
+                ),
+                (
+                    broken.clone(),
+                    CatchUpOutcome::Desync {
+                        cursor_commit: foreign.clone(),
+                        head_commit: Some(
+                            expect_ok(read_document(&pool, &broken).await, "the refused rows")
+                                .expect("a projection")
+                                .document
+                                .commit,
+                        ),
+                    },
+                ),
+            ],
+            "the healthy head is projected and the refused one is reported, not thrown"
+        );
+        assert_eq!(
+            expect_ok(read_cursor(&pool, &broken).await, "the refused cursor")
+                .expect("a cursor")
+                .commit,
+            foreign,
+            "the refusal rewrote nothing"
         );
     }
 
