@@ -40,6 +40,13 @@ CREATE TABLE finding_evidence (
     -- The computed detail: successors, the drift classification's own members.
     evidence            TEXT NOT NULL CHECK (json_valid(evidence)),
     compiler_version    TEXT NOT NULL CHECK (length(compiler_version) > 0),
+    -- What this row was classified *against*, so a later refresh can recompute it without
+    -- recompiling the source at either version (§5.2): the cited version's fingerprint for the
+    -- anchored section, and the cited version's whole-document digest for a document-level anchor.
+    -- One of the two is meaningful per row; both stay NULL when the cited version carries no such
+    -- section.
+    cited_fingerprint   TEXT CHECK (cited_fingerprint IS NULL OR length(cited_fingerprint) = 32),
+    cited_digest        TEXT CHECK (cited_digest IS NULL OR length(cited_digest) = 32),
     PRIMARY KEY (collection, owner_kind, owner_identity, document_collection, document_entry_id,
                  section_id, finding_kind, document_version),
     -- One fixed identity shape per owner kind; an owner whose shape varies by row breaks the join.

@@ -27,13 +27,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use mindcore_knowledge::compiler;
-use mindcore_knowledge::store::{GitDocumentStore, OperationId};
+use mindcore_knowledge::store::GitDocumentStore;
 use mindcore_spi::knowledge::{
     DocumentRef, DocumentStore, DocumentVersion, KnowledgeError, LineageKind, LineageRecord,
 };
 use mindcore_sqlite::derived_views::{
-    read_decisions, read_review_items, replace_evidence, replace_inbound, Decision, Evidence,
-    FindingKey, Inbound, Owner, ReviewItem,
+    read_decisions, read_review_items, replace_evidence, replace_inbound, Cited, Decision,
+    Evidence, FindingKey, Inbound, Owner, ReviewItem,
 };
 use serde_json::{json, Value};
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
@@ -111,25 +111,13 @@ impl FindingKind {
 /// The name, not the record's `operation_id` string, is what determines the operation's shape: a bare
 /// and a qualified operation encode to one and two ref segments (`refs::operation_of`), and a typed
 /// batch retains its record under the two-segment form. A caller that has only the record's string
-/// loses that distinction; [`Retained::from_record`] reproduces the bare spelling for the one case a
-/// caller legitimately holds a bare operation.
+/// loses that distinction, so there is no way to build one of these without a ref: the ref
+/// enumeration in [`retained`] is the only constructor, and `settled_for_ref` is read from the name.
 #[derive(Clone, Debug)]
 pub struct Retained {
-    /// `refs/mindcore/lineage/<op>`, or `None` when the caller has no ref name. `None` reconstructs a
-    /// **bare** operation id, so a caller holding a record for a principal-qualified operation and
-    /// passing `None` loses that operation's declarations silently: pass `Some` from the enumeration.
-    pub reference: Option<String>,
+    /// `refs/mindcore/lineage/<op>` as the enumeration found it.
+    pub reference: String,
     pub record: LineageRecord,
-}
-
-impl Retained {
-    /// A record whose operation the caller knows only by its string: the bare spelling.
-    pub fn from_record(record: LineageRecord) -> Self {
-        Self {
-            reference: None,
-            record,
-        }
-    }
 }
 
 /// Every finding one document's anchors produce at the active compiler version.
@@ -144,10 +132,9 @@ impl Retained {
 /// says nothing about what was published — honouring it would let an abandoned `Delete(alpha)` mark a
 /// later, unrelated removal `intentional`. The filter is the store's settled set, read here rather
 /// than by the caller so a caller cannot forget it — and read from the record's **ref name**, because
-/// a qualified operation's spelling cannot be recovered from its `operation_id` string. A
-/// [`Retained`] with `reference: None` therefore reconstructs a bare operation id: a record for a
-/// principal-qualified operation passed that way loses its declarations silently, which is why an
-/// enumerating caller passes `Some`.
+/// a qualified operation's spelling cannot be recovered from its `operation_id` string. [`Retained`]
+/// carries that name and no other spelling is accepted, so the filter can never look up the wrong
+/// operation.
 ///
 /// One row per finding: every successor of a declared change is a member of that row's `successors`,
 /// and every unpublished target is a member of one `lineage_target_unpublished` row, because the
@@ -175,27 +162,14 @@ pub async fn evidence_for(
     // desync of the record, not a cue to pick one.
     let settled: Vec<&Retained> = ok!(settled_records(store, lineage).await);
     let declared = ok!(declarations(&settled, document, &mut shapes, &at_head).await);
-
-    let mut rows = Vec::new();
-    for anchor in &anchors {
-        let cited = shapes.cached(document, anchor.version);
-        for finding in classify(anchor, &at_head, &cited, declared.get(&anchor.section_id())) {
-            let owner = anchor.owner();
-            rows.push(Evidence {
-                key: FindingKey::new(
-                    &owner,
-                    &document.collection,
-                    &document.entry_id,
-                    &finding.section_id,
-                    finding.kind.as_str(),
-                    head.version as i64,
-                ),
-                evidence: finding.detail,
-                compiler_version: compiler::VERSION.to_string(),
-            });
-        }
-    }
-    SpokeResult::Ok(rows)
+    SpokeResult::Ok(findings_of(
+        document,
+        head.version,
+        &anchors,
+        &mut shapes,
+        &at_head,
+        &declared,
+    ))
 }
 
 /// One rebuild's answer: the recomputed findings with their decisions joined, and the decisions no
@@ -228,16 +202,7 @@ pub async fn rebuild(
 ) -> SpokeResult<Rebuild> {
     let rows = ok!(evidence_for(pool, store, document, lineage).await);
     ok!(replace_evidence(pool, &document.collection, &document.entry_id, &rows).await);
-    let items = ok!(read_review_items(pool, &document.collection, &document.entry_id).await);
-    let decisions = ok!(read_decisions(pool, &document.collection, &document.entry_id).await);
-    // Orphans are the decisions the join did not reach, compared by the key struct rather than by a
-    // second spelling of its members.
-    let joined: Vec<&FindingKey> = items.iter().map(|item| &item.evidence.key).collect();
-    let orphaned = decisions
-        .into_iter()
-        .filter(|decision| !joined.contains(&&decision.key))
-        .collect();
-    SpokeResult::Ok(Rebuild { items, orphaned })
+    join_decisions(pool, document).await
 }
 
 /// Every retained lineage record, each with the ref name the enumeration found it at (§5.1).
@@ -250,10 +215,7 @@ pub fn retained(store: &GitDocumentStore) -> SpokeResult<Vec<Retained>> {
         Ok(records) => SpokeResult::Ok(
             records
                 .into_iter()
-                .map(|(reference, record)| Retained {
-                    reference: Some(reference),
-                    record,
-                })
+                .map(|(reference, record)| Retained { reference, record })
                 .collect(),
         ),
         Err(error) => store_refusal("the retained lineage records could not be listed", &error),
@@ -269,10 +231,6 @@ pub fn retained(store: &GitDocumentStore) -> SpokeResult<Vec<Retained>> {
 fn index_of(records: &[&Retained]) -> Vec<Inbound> {
     let mut rows = Vec::new();
     for retained in records {
-        let reference = retained
-            .reference
-            .as_deref()
-            .unwrap_or(&retained.record.operation_id);
         for binding in &retained.record.bindings {
             let Some(target) = binding.target.as_ref() else {
                 continue;
@@ -282,7 +240,7 @@ fn index_of(records: &[&Retained]) -> Vec<Inbound> {
                 target_entry_id: target.entry_id.clone(),
                 target_section_id: binding.to_section.clone(),
                 binding_id: json!([
-                    reference,
+                    retained.reference,
                     binding.document.collection,
                     binding.document.entry_id,
                     binding.from_section,
@@ -317,14 +275,17 @@ async fn write_index(
 /// Refreshes the source findings of every document whose projection advanced (§5.2).
 ///
 /// This is the half the core seam hangs off its outcome: `CatchUpOutcome::Applied { advanced }`
-/// names each `(document, version)` the walk moved, this call turns that list into a refresh, and a
-/// rebuild-at-cursor advances no version so it appears here as an empty list and refreshes nothing.
-/// The call site itself is the integration step's — `entry/catchup.rs` is the core plan's file.
+/// names each `(document, version)` the walk moved, this call turns that list into a refresh, and
+/// a rebuild-at-cursor advances no version so it appears here as an empty list and refreshes
+/// nothing. The call site itself is the integration step's — `entry/catchup.rs` is the core plan's
+/// file.
 ///
-/// Both the index and the affected sources are recomputed from the retained records and each
-/// source's own chain and anchors. Nothing is recompiled and no document is rewritten: the refresh
-/// writes `lineage_inbound` and `finding_evidence` only, and the source's finding keeps its key
-/// because the key names the source's version, never the target's.
+/// **No source is compiled and no source is rewritten.** Each affected source's stored findings are
+/// patched from the successors the moved target's chain now shows, using the cited shape each row
+/// already stored. The source's head is read for a tombstone; never its blob. Only
+/// `finding_evidence` — and the index, derived from the retained records — is written, and the
+/// finding keeps its key, which names the source's version and never the target's, so a joined
+/// review decision follows it.
 pub async fn refresh(
     pool: &SqlitePool,
     store: &GitDocumentStore,
@@ -353,7 +314,7 @@ pub async fn refresh(
     }
     let mut rebuilt = Vec::with_capacity(sources.len());
     for source in &sources {
-        rebuilt.push(ok!(rebuild(pool, store, source, &records).await));
+        rebuilt.push(ok!(refresh_source(pool, store, source, &records).await));
     }
     SpokeResult::Ok(rebuilt)
 }
@@ -362,8 +323,8 @@ pub async fn refresh(
 ///
 /// The second §5.2 path, and the same computation as [`refresh`]: the target documents are named by
 /// the same derived index, each one is handed to `ensure` — the caller's call into the core catch-up
-/// seam — before the recompute, and the source's findings are then rebuilt from its chain and its
-/// anchors. A read therefore sees the successor a target's own projection would have produced.
+/// seam — before the recompute, and the source's findings are then refreshed from its projection.
+/// A read therefore sees the successor a target's own projection would have produced.
 pub async fn read_findings<F, Fut>(
     pool: &SqlitePool,
     store: &GitDocumentStore,
@@ -388,7 +349,231 @@ where
     for target in &targets {
         ok!(ensure(target).await);
     }
-    rebuild(pool, store, source, &records).await
+    refresh_source(pool, store, source, &records).await
+}
+
+/// The one recompute both §5.2 paths run: re-resolve a source's declared successors against the
+/// targets' current heads and patch its stored findings.
+///
+/// **Nothing of the source is read or compiled.** Its head is read for a tombstone; every other
+/// input is the row `finding_evidence` already holds — the key (which names the source's version,
+/// never the target's), the cited shape the row stored, and the declared change the retained
+/// records name. What a target's advance changes is exactly what this patches:
+///
+/// - the published successor list and its fingerprints;
+/// - whether the successor is published at all, and so whether `lineage_target_unpublished` is
+///   still one of the source's findings.
+///
+/// The key is updated in place — one kind member may move — so a joined decision follows it. A
+/// source the projection holds no rows for has nothing to patch, and a tombstoned head clears them.
+async fn refresh_source(
+    pool: &SqlitePool,
+    store: &GitDocumentStore,
+    source: &DocumentRef,
+    records: &[Retained],
+) -> SpokeResult<Rebuild> {
+    let head = ok!(head_of(store, source).await);
+    // A tombstoned head has no shape to classify against, so every finding of it is cleared.
+    if matches!(&head, Some(head) if head.deleted) {
+        ok!(replace_evidence(pool, &source.collection, &source.entry_id, &[]).await);
+        return join_decisions(pool, source).await;
+    }
+    let stored = ok!(read_review_items(pool, &source.collection, &source.entry_id).await);
+    let settled: Vec<&Retained> = ok!(settled_records(store, records).await);
+    let mut patched = Vec::with_capacity(stored.len());
+    // One declaration produces its whole finding set at once, and several stored rows of one owner
+    // and section map to the same set — the deletion and its unpublished companion. The set is
+    // written once per owner and section, and the rows it covers are not carried through again.
+    let mut done: BTreeSet<(String, String, String)> = BTreeSet::new();
+    for item in stored {
+        let row = item.evidence;
+        let owner = (
+            row.key.owner_kind.clone(),
+            row.key.owner_identity.to_string(),
+            row.key.section_id.clone(),
+        );
+        // A row no declaration with a target reaches — `section_modified`, a document-level finding,
+        // a declared delete — cannot be changed by a target's advance and is carried through.
+        let Some(declared) = declared_change(&settled, source, &row.key.section_id)
+            .filter(|declared| declared.target.is_some())
+        else {
+            patched.push(row);
+            continue;
+        };
+        if done.insert(owner) {
+            patched.extend(ok!(patched_rows(store, &row, &declared).await));
+        }
+    }
+    ok!(replace_evidence(pool, &source.collection, &source.entry_id, &patched).await);
+    join_decisions(pool, source).await
+}
+
+/// One stored row's finding set for its declared successor, re-resolved against the target's head.
+///
+/// The set is what a declaration means at its current publication state (§3.4): a published move or
+/// split is one row carrying the successor, and an unpublished one is that row **plus** one
+/// `lineage_target_unpublished`. A refresh therefore rewrites the set rather than editing a row,
+/// which is how a target's publication removes the unpublished row and how its disappearance adds
+/// it back.
+///
+/// The target's shape is read from the store: a target's projection is not what the classification
+/// compares against, and it is the target's own advance that made it current. The source is never
+/// read.
+async fn patched_rows(
+    store: &GitDocumentStore,
+    row: &Evidence,
+    declared: &DeclaredChange,
+) -> SpokeResult<Vec<Evidence>> {
+    let target = declared
+        .target
+        .as_ref()
+        .expect("the caller admitted only a target-carrying declaration");
+    let published = match ok!(head_of(store, target).await) {
+        Some(head) if !head.deleted => match store
+            .blob(&DocumentVersion {
+                document: target.clone(),
+                version: head.version,
+            })
+            .await
+        {
+            Ok(bytes) => compiler::compile(&bytes)
+                .sections
+                .into_iter()
+                .find(|section| section.id == declared.to_section)
+                .map(|section| section.fingerprint),
+            Err(error) => {
+                return store_refusal(
+                    &format!(
+                        "version {} of {}:{} could not be read",
+                        head.version, target.collection, target.entry_id
+                    ),
+                    &error,
+                )
+            }
+        },
+        _ => None,
+    };
+    let successor = Successor {
+        document: target.clone(),
+        section: declared.to_section.clone(),
+        fingerprint: published.clone(),
+    };
+    let kind = match declared.kind {
+        LineageKind::Split => FindingKind::SectionSplit,
+        LineageKind::Move | LineageKind::Rename => FindingKind::SectionDeleted,
+        LineageKind::Delete => return SpokeResult::Ok(vec![row.clone()]),
+    };
+    let mut detail = row.evidence.clone();
+    detail["successors"] = match &published {
+        Some(_) => json!([successor.detail()]),
+        None => json!([]),
+    };
+    if kind == FindingKind::SectionDeleted {
+        detail["auto_repairable"] =
+            json!(published
+                .as_deref()
+                .is_some_and(|fingerprint| Some(fingerprint) == row.cited.fingerprint.as_deref()));
+    }
+    let mut rows = vec![Evidence {
+        key: row.key.rekind(kind.as_str()),
+        evidence: detail,
+        compiler_version: compiler::VERSION.to_string(),
+        cited: row.cited.clone(),
+    }];
+    if published.is_none() {
+        let mut unpublished = row.evidence.clone();
+        unpublished["targets"] = json!([successor.detail()]);
+        rows.push(Evidence {
+            key: row
+                .key
+                .rekind(FindingKind::LineageTargetUnpublished.as_str()),
+            evidence: unpublished,
+            compiler_version: compiler::VERSION.to_string(),
+            cited: row.cited.clone(),
+        });
+    }
+    SpokeResult::Ok(rows)
+}
+
+/// One declared change of `section` in `source`, from the settled records.
+fn declared_change(
+    settled: &[&Retained],
+    source: &DocumentRef,
+    section: &str,
+) -> Option<DeclaredChange> {
+    settled
+        .iter()
+        .flat_map(|retained| retained.record.bindings.iter())
+        .find(|binding| &binding.document == source && binding.from_section == section)
+        .map(|binding| DeclaredChange {
+            kind: binding.kind,
+            to_section: binding.to_section.clone(),
+            target: binding.target.clone(),
+        })
+}
+
+/// One declared change, as the patch needs it.
+struct DeclaredChange {
+    kind: LineageKind,
+    to_section: String,
+    target: Option<DocumentRef>,
+}
+
+/// The findings a source's anchors produce against the shape it is now classified at.
+fn findings_of(
+    document: &DocumentRef,
+    version: u64,
+    anchors: &[Anchor],
+    shapes: &mut Shapes<'_>,
+    at_head: &Compiled,
+    declared: &BTreeMap<String, Declaration>,
+) -> Vec<Evidence> {
+    let mut rows = Vec::new();
+    for anchor in anchors {
+        let cited = shapes.cached(document, anchor.version);
+        // The shape this row is classified against, stored with it so a later refresh recomputes the
+        // finding from the projection instead of compiling the source at either version (§5.2).
+        let stored_cited = match anchor.section.as_deref() {
+            Some(section) => Cited {
+                fingerprint: cited.fingerprints.get(section).cloned(),
+                digest: None,
+            },
+            None => Cited {
+                fingerprint: None,
+                digest: Some(cited.digest.clone()),
+            },
+        };
+        for finding in classify(anchor, at_head, &cited, declared.get(&anchor.section_id())) {
+            let owner = anchor.owner();
+            rows.push(Evidence {
+                key: FindingKey::new(
+                    &owner,
+                    &document.collection,
+                    &document.entry_id,
+                    &finding.section_id,
+                    finding.kind.as_str(),
+                    version as i64,
+                ),
+                evidence: finding.detail,
+                compiler_version: compiler::VERSION.to_string(),
+                cited: stored_cited.clone(),
+            });
+        }
+    }
+    rows
+}
+
+/// One document's stored findings with their decisions joined, plus the decisions no finding
+/// carries, compared by the key struct rather than a second spelling of its members.
+async fn join_decisions(pool: &SqlitePool, document: &DocumentRef) -> SpokeResult<Rebuild> {
+    let items = ok!(read_review_items(pool, &document.collection, &document.entry_id).await);
+    let decisions = ok!(read_decisions(pool, &document.collection, &document.entry_id).await);
+    let joined: Vec<&FindingKey> = items.iter().map(|item| &item.evidence.key).collect();
+    let orphaned = decisions
+        .into_iter()
+        .filter(|decision| !joined.contains(&&decision.key))
+        .collect();
+    SpokeResult::Ok(Rebuild { items, orphaned })
 }
 
 /// One owner's anchor, as the owner's own row carries it.
@@ -579,31 +764,12 @@ async fn settled_records<'a>(
 ) -> SpokeResult<Vec<&'a Retained>> {
     let mut settled = Vec::with_capacity(lineage.len());
     for retained in lineage {
-        let reference = match &retained.reference {
-            Some(reference) => reference.clone(),
-            // A caller with no ref name holds a bare operation by construction (the seam's string
-            // spelling), so the name is reconstructed rather than guessed at.
-            None => match OperationId::bare(&retained.record.operation_id)
-                .and_then(|operation| store.lineage_ref(&operation))
-            {
-                Ok(reference) => reference,
-                Err(error) => {
-                    return corrupt(
-                        "lineage record",
-                        &format!(
-                            "{} is not a usable operation id: {error}",
-                            retained.record.operation_id
-                        ),
-                    )
-                }
-            },
-        };
-        match store.settled_for_ref(&reference) {
+        match store.settled_for_ref(&retained.reference) {
             Ok(true) => settled.push(retained),
             Ok(false) => {}
             Err(error) => {
                 return store_refusal(
-                    &format!("the settlement at {reference} could not be read"),
+                    &format!("the settlement at {} could not be read", retained.reference),
                     &error,
                 )
             }

@@ -14,7 +14,7 @@ use tempfile::TempDir;
 use mindcore_sqlite::derived_views::{
     drop_derived_views, read_cache_identity, read_decisions, read_inbound, read_inbound_by_source,
     read_review_items, replace_evidence, replace_inbound, write_cache_identity, write_decision,
-    CacheIdentity, Decision, DecisionStatus, Evidence, FindingKey, Inbound, Owner,
+    CacheIdentity, Cited, Decision, DecisionStatus, Evidence, FindingKey, Inbound, Owner,
     DERIVED_VIEW_TABLES,
 };
 use mindcore_sqlite::MindStore;
@@ -49,6 +49,10 @@ fn evidence(owner: &Owner<'_>, section_id: &str, kind: &str, version: i64) -> Ev
         key: FindingKey::new(owner, "c1", "spec.source", section_id, kind, version),
         evidence: json!({"successors": [], "auto_repairable": false}),
         compiler_version: COMPILER.to_string(),
+        cited: Cited {
+            fingerprint: Some("0".repeat(32)),
+            digest: None,
+        },
     }
 }
 
@@ -222,6 +226,7 @@ async fn both_reads_stay_inside_one_document() {
         key: FindingKey::new(&anchored, "c1", "spec.other", "why", "section_modified", 3),
         evidence: json!({"successors": [], "auto_repairable": false}),
         compiler_version: COMPILER.to_string(),
+        cited: Cited::default(),
     };
     write_decision(
         &pool,

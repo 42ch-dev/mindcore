@@ -131,6 +131,16 @@ impl FindingKey {
         }
     }
 
+    /// The same key under another finding kind: what a refresh needs when a target's publication
+    /// turns one kind into another — `lineage_target_unpublished` into `section_deleted` — while
+    /// every other member, the source's version above all, stays exactly as it was.
+    pub fn rekind(&self, finding_kind: &str) -> Self {
+        Self {
+            finding_kind: finding_kind.to_string(),
+            ..self.clone()
+        }
+    }
+
     /// The whole key as one canonical JSON array — the stored form of a source finding's key.
     pub fn json(&self) -> String {
         json!([
@@ -153,6 +163,21 @@ pub struct Evidence {
     pub key: FindingKey,
     pub evidence: Value,
     pub compiler_version: String,
+    /// What the finding was classified against, so a refresh recomputes it from the projection
+    /// instead of compiling the source at the cited version (§5.2).
+    pub cited: Cited,
+}
+
+/// The cited version's shape a finding was classified against.
+///
+/// A section-level finding compares the cited section's fingerprint; a document-level one compares
+/// the cited version's whole-document digest. Exactly the member its anchor kind names is `Some`;
+/// both stay `None` when the cited version carries no such section, which is why the row produced no
+/// finding.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Cited {
+    pub fingerprint: Option<String>,
+    pub digest: Option<String>,
 }
 
 /// The status a reviewer left a finding in.
@@ -331,8 +356,9 @@ pub async fn replace_evidence(
         let inserted = sqlx::query(
             "INSERT INTO finding_evidence (\
                  collection, owner_kind, owner_identity, document_collection, document_entry_id, \
-                 section_id, finding_kind, document_version, evidence, compiler_version\
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 section_id, finding_kind, document_version, evidence, compiler_version, \
+                 cited_fingerprint, cited_digest\
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&row.key.collection)
         .bind(&row.key.owner_kind)
@@ -344,6 +370,8 @@ pub async fn replace_evidence(
         .bind(row.key.document_version)
         .bind(row.evidence.to_string())
         .bind(&row.compiler_version)
+        .bind(&row.cited.fingerprint)
+        .bind(&row.cited.digest)
         .execute(&mut *tx)
         .await;
         if let Err(error) = inserted {
@@ -366,7 +394,7 @@ pub async fn read_review_items(
     let rows = sqlx::query(
         "SELECT e.collection, e.owner_kind, e.owner_identity, e.document_collection, \
                 e.document_entry_id, e.section_id, e.finding_kind, e.document_version, \
-                e.evidence, e.compiler_version, \
+                e.evidence, e.compiler_version, e.cited_fingerprint, e.cited_digest, \
                 d.status, d.reviewer, d.decided_at, d.note \
          FROM finding_evidence e \
          LEFT JOIN finding_review_decisions d \
@@ -418,6 +446,10 @@ pub async fn read_review_items(
                 key,
                 evidence,
                 compiler_version: ok!(column(row, "compiler_version")),
+                cited: Cited {
+                    fingerprint: row.get("cited_fingerprint"),
+                    digest: row.get("cited_digest"),
+                },
             },
             decision,
         });
