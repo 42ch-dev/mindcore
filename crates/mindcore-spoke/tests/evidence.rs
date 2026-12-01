@@ -2899,6 +2899,22 @@ async fn an_anchor_with_no_recorded_cited_shape_is_reported_not_compiled() {
     );
 }
 
+/// One ref component, spelled the way the store's encoder spells it: literal bytes `a-z`, `0-9`,
+/// `-` and `_` pass through, every other byte becomes `%XX` with uppercase hex.
+///
+/// Duplicated here rather than exported from the store: it is what a *test* needs to spell a bare
+/// ref by hand, and a production module should not carry a test-shaped helper.
+fn encoded(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' => out.push(byte as char),
+            byte => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
 /// The constructor is the one check: a ref must name the operation the record spells.
 ///
 /// The shape comes from the parsed ref, so a legal bare id containing `/` — even one whose last
@@ -2941,10 +2957,7 @@ fn the_constructor_accepts_only_a_ref_that_names_its_operation() {
     let _ = qualified;
     for (operation, label) in refs {
         let name = (match &operation {
-            OperationId::Bare(id) => format!(
-                "refs/mindcore/lineage/{}",
-                mindcore_knowledge::store::enc_for_test(id.as_bytes())
-            ),
+            OperationId::Bare(id) => format!("refs/mindcore/lineage/{}", encoded(id)),
             OperationId::Qualified {
                 principal,
                 request_digest,
