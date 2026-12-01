@@ -3,16 +3,21 @@
 //! §2.2).
 //!
 //! There is no folder descriptor, no folder commit, no mandatory parent version and no
-//! collection-wide sequence, and nothing here is stored: a rebuild from document heads reproduces
-//! the same path, the same children and the same constraints. [`Derivation::of`] is the whole rule
-//! and performs no I/O; [`derive`] is the read half, which compiles each named version and hands the
-//! declared metadata to the rule.
+//! collection-wide sequence, and the derivation itself stores nothing: a rebuild from document heads
+//! reproduces the same path, the same children and the same constraints. [`Derivation::of`] is the
+//! whole rule and performs no I/O; [`derive`] is the read half, which compiles each named version
+//! and hands the declared metadata to the rule. Only the cache identity below is stored.
 //!
 //! **Order** (§2.2): the visible child set, then the path-derived metadata and the constraints the
 //! children declare, then the deterministic summary — a function of the two before it, with no model
 //! input. An optional model abstract would come after, and its absence changes nothing; none is
-//! computed here. The authorization fingerprint and the cache identity are the protocol adapter's
-//! (compass D15), and this module composes neither a fingerprint nor a key.
+//! computed here.
+//!
+//! **The cache identity** (§2.3) is composed here, from the derivation and the admitted binding, and
+//! stored in `container_cache_keys`; the `ReadBinding` seam stays untouched (compass D15). The
+//! fingerprint is a member of that identity and of no response: a key composed at one privilege is
+//! a different key at another, so a prewarmed view never answers a caller the view was not computed
+//! for.
 //!
 //! **A child is a direct child.** A document belongs to the container whose path is its own declared
 //! path minus its last segment, so a view names one level and never enumerates a subtree. A version
@@ -28,9 +33,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use chrono::Utc;
+use sqlx::SqlitePool;
+
+use mindcore_base::ir::{expiry_passed, MemoryGrantRow};
 use mindcore_knowledge::compiler;
 use mindcore_knowledge::store::GitDocumentStore;
 use mindcore_spi::knowledge::{DocumentRef, DocumentStore, DocumentVersion, KnowledgeError};
+use mindcore_sqlite::derived_views::{read_cache_identity, write_cache_identity, CacheIdentity};
+use serde_json::{json, Value};
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
 
 /// One visible child: the version the caller named and the metadata that version declares.
@@ -110,6 +121,140 @@ impl Derivation {
             summary,
         }
     }
+}
+
+/// The admitted binding a container read runs under: the tenant, the principal and the grant rows
+/// `MindKnowledgePort::admit`'s caller was authorized by.
+///
+/// The `ReadBinding` seam cannot compose this (compass D15): `ReadScope` names a Mind and a
+/// collection and is not a proof of admission, so it carries no caller to fingerprint.
+pub struct Binding<'a> {
+    pub tenant: &'a str,
+    pub principal: &'a str,
+    pub grants: &'a [MemoryGrantRow],
+}
+
+impl Binding<'_> {
+    /// The authorization fingerprint: the tenant, the principal and every grant still live at this
+    /// instant, canonically ordered by grant id.
+    ///
+    /// Liveness is the same rule the grant check applies — not revoked and not expired — so the
+    /// fingerprint names exactly the set the read was authorized under. A new grant, a revocation,
+    /// an expiry or a capability change moves it. It is a server-side value: a column of
+    /// `container_cache_keys` and of no response.
+    fn fingerprint(&self) -> String {
+        let now = Utc::now();
+        let live: BTreeMap<&str, Value> = self
+            .grants
+            .iter()
+            .filter(|grant| {
+                grant.revoked_at.is_none() && !expiry_passed(grant.expires_at.as_deref(), now)
+            })
+            .map(|grant| {
+                let body = json!([
+                    grant.subject_id.as_ref().map(|id| id.as_str()),
+                    grant.capabilities,
+                    grant
+                        .context_ids
+                        .iter()
+                        .map(|id| id.as_str())
+                        .collect::<Vec<_>>(),
+                    grant.shared_access,
+                    grant.expires_at,
+                    grant.revision,
+                ]);
+                (grant.grant_id.as_str(), body)
+            })
+            .collect();
+        digest(
+            &json!([
+                "mindcore/authorization/1",
+                self.tenant,
+                self.principal,
+                live
+            ])
+            .to_string(),
+        )
+    }
+}
+
+impl Derivation {
+    /// The cache identity of this view under `binding` (§2.3): the visible child set and their
+    /// versions, the path-derived metadata, the authorization fingerprint and the compiler version.
+    ///
+    /// Two identities differ exactly when one of those four does, so a view prewarmed at one
+    /// privilege is never read at another. The summary is deliberately not a member: it repeats the
+    /// children and their versions, and a member that repeats another would keep the key stable
+    /// after the member it repeats moved.
+    pub fn identity(&self, binding: &Binding<'_>) -> CacheIdentity {
+        let children: Vec<Value> = self
+            .children
+            .iter()
+            .map(|child| {
+                json!({
+                    "collection": child.document.collection,
+                    "entry_id": child.document.entry_id,
+                    "version": child.version,
+                })
+            })
+            .collect();
+        let metadata = json!({
+            "path": self.metadata.path,
+            "parent": self.metadata.parent,
+            "name": self.metadata.name,
+            "depth": self.metadata.depth,
+        });
+        let fingerprint = binding.fingerprint();
+        let identity = digest(
+            &json!([
+                Value::Array(children.clone()),
+                metadata.clone(),
+                fingerprint,
+                compiler::VERSION
+            ])
+            .to_string(),
+        );
+        CacheIdentity {
+            identity,
+            path: self.metadata.path.clone(),
+            visible_children: Value::Array(children),
+            metadata,
+            authorization_fingerprint: fingerprint,
+            compiler_version: compiler::VERSION.to_string(),
+        }
+    }
+}
+
+/// The view cached under `binding`, or `None`: the keyed lookup (§2.3).
+///
+/// A view composed for another privilege, another child set, another version or another compiler
+/// composes another identity and therefore misses here. A hit answers the row, never a wire shape:
+/// the fingerprint it carries stays server-side.
+pub async fn cached(
+    pool: &SqlitePool,
+    derivation: &Derivation,
+    binding: &Binding<'_>,
+) -> SpokeResult<Option<CacheIdentity>> {
+    read_cache_identity(pool, &derivation.identity(binding).identity).await
+}
+
+/// Prewarms the cache under `binding`, answering the identity it wrote: the write half of the same
+/// composition `cached` reads with.
+pub async fn remember(
+    pool: &SqlitePool,
+    derivation: &Derivation,
+    binding: &Binding<'_>,
+) -> SpokeResult<CacheIdentity> {
+    let identity = derivation.identity(binding);
+    match write_cache_identity(pool, &identity).await {
+        SpokeResult::Ok(()) => SpokeResult::Ok(identity),
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
+}
+
+/// BLAKE3-128 in the lowercase hex width every digest in this repository uses.
+fn digest(bytes: &str) -> String {
+    blake3::hash(bytes.as_bytes()).to_hex()[..32].to_string()
 }
 
 /// Reads the named versions and derives the container their declared paths place under `path`.

@@ -3082,6 +3082,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
+ "blake3",
  "chrono",
  "mindcore-base",
  "mindcore-knowledge",

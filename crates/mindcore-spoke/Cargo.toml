@@ -15,6 +15,9 @@ mindcore-spi = { path = "../mindcore-spi" }
 # both halves of the dual-store boundary (write-entry-orchestration.md §7.1).
 mindcore-knowledge = { path = "../mindcore-knowledge" }
 async-trait.workspace = true
+# BLAKE3-128, the same digest the compiler uses: the cache identity and its fingerprint are
+# rendered at that width, so a key never changes spelling between layers.
+blake3 = "1"
 base64 = "0.23"
 spoke-connect = { workspace = true, features = ["remote-adapter"] }
 spoke-schemas.workspace = true
