@@ -1312,13 +1312,14 @@ async fn an_unsettled_records_declaration_counts_for_nothing() {
     );
 }
 
-/// An anchor citing a version the document never had is a fault, not "no drift": the computation
-/// refuses and the caller's existing evidence is left alone.
+/// An anchor citing a version the document never had is unclassifiable, not "no drift": the call
+/// produces no finding for it and reports it (compass D25), so the caller's existing rows are left
+/// alone and the anchor is named rather than silently dropped.
 ///
-/// Mutation: cache the missing version as an empty shape and the case returns an empty finding set,
-/// which would erase the owner's rows on the next replace.
+/// Mutation: cache the missing version as an empty shape and the case answers an empty finding set
+/// with nothing reported, which would erase the owner's rows on the next replace.
 #[tokio::test]
-async fn an_anchor_citing_a_missing_version_is_an_error() {
+async fn an_anchor_citing_a_missing_version_is_reported_not_produced() {
     let fixture = fixture().await;
     let version = drifted(&fixture).await;
     insert_entry(
@@ -1328,12 +1329,26 @@ async fn an_anchor_citing_a_missing_version_is_an_error() {
     )
     .await;
     match evidence_for(&fixture.pool, &fixture.store, &document(), &[]).await {
-        SpokeResult::Reject(reject) => assert_eq!(
-            reject.code,
-            spoke_operations::SpokeRejectCode::InternalError,
-            "a missing version is a fault the caller reports"
-        ),
-        SpokeResult::Ok(computed) => panic!("a missing version must refuse, got {computed:?}"),
+        SpokeResult::Ok(computed) => {
+            assert!(
+                computed.rows.is_empty(),
+                "an unclassifiable anchor produces no finding, got {:?}",
+                computed.rows
+            );
+            assert_eq!(
+                computed.unclassifiable.len(),
+                1,
+                "the anchor citing a version the document never had is reported"
+            );
+            assert_eq!(
+                computed.unclassifiable[0].version,
+                version + 7,
+                "the report names the cited version"
+            );
+        }
+        SpokeResult::Reject(reject) => {
+            panic!("a missing version is reported, not refused, got {reject:?}")
+        }
     }
 }
 
@@ -3542,4 +3557,55 @@ async fn a_restored_head_keeps_the_shape_classifiable_across_recomputes() {
         0,
         "neither recompute compiled the source"
     );
+}
+
+/// A cited version the chain does not carry is that anchor's classification gap, reported on the
+/// computation — the rebuild goes on and still classifies the anchors it can (D25), so the daemon
+/// can name the anchor instead of failing with a generic storage error.
+///
+/// Mutation: treat the missing version as a storage failure and the whole rebuild refuses.
+#[tokio::test]
+async fn a_cited_version_off_the_chain_is_reported_and_the_rebuild_goes_on() {
+    let fixture = fixture().await;
+    publish(&fixture, &bytes("alpha body", "beta body")).await;
+    publish(&fixture, &bytes("alpha body, revised", "beta body")).await;
+    insert_entry(
+        &fixture.pool,
+        "ke_ok",
+        &entry_payload("ke_ok", &anchor(1, Some("alpha")), false),
+    )
+    .await;
+    // Cites v9: no version 9 exists in the chain.
+    insert_entry(
+        &fixture.pool,
+        "ke_lost",
+        &entry_payload("ke_lost", &anchor(9, Some("alpha")), false),
+    )
+    .await;
+    let records = expect_ok(retained(&fixture.store), "the retained records");
+
+    let computed = expect_ok(
+        rebuild(&fixture.pool, &fixture.store, &document(), &records).await,
+        "the rebuild",
+    );
+
+    // `ke_ok` classifies — alpha drifted at v2 — while `ke_lost` names its off-chain version.
+    assert_eq!(computed.items.len(), 1, "{:?}", computed.items);
+    assert_eq!(
+        computed.items[0].evidence.key.owner_identity,
+        serde_json::json!(["mind_wren", "ke_ok"]),
+        "the classifiable anchor produced its finding"
+    );
+    assert_eq!(
+        computed.unclassifiable.len(),
+        1,
+        "{:?}",
+        computed.unclassifiable
+    );
+    assert_eq!(
+        computed.unclassifiable[0].owner_identity,
+        serde_json::json!(["mind_wren", "ke_lost"]),
+        "the off-chain anchor is named"
+    );
+    assert_eq!(computed.unclassifiable[0].version, 9);
 }

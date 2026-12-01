@@ -368,3 +368,72 @@ mod binary {
         assert_eq!(run(&config, "acme"), 0, "a rebuild exits 0");
     }
 }
+
+/// The `rebuild` subcommand names every anchor its evidence pass could not classify on stderr
+/// and exits 3 — D25's report reaching the operator, so an unattended rebuild cannot pass with
+/// part of the derived set unanswered.
+///
+/// Mutation: exit `SUCCESS` on unclassifiable anchors, or drop the naming, and the assertions
+/// below fail.
+#[tokio::test]
+async fn the_command_names_unclassifiable_anchors_and_exits_three() {
+    let fixture = fixture().await;
+    // An owner anchored to a section the document's compiled v1 does not carry: the anchor no
+    // classification can admit.
+    {
+        let (pool, _store) = reopened(&fixture).await;
+        let payload = serde_json::json!({
+            "body": {"summary": "an anchored owner"},
+            "canonical_name": "ke_ghost name",
+            "entry_id": "ke_ghost",
+            "entry_type": "claim",
+            "extensions": {},
+            "modules": {},
+            "schema_version": 1,
+            "source_anchor": {
+                "schema_version": 1,
+                "source_id": "docs/spec.a.md",
+                "extensions": {"mindcore": {"document_anchor": {
+                    "collection": COLLECTION,
+                    "entry_id": "spec.a",
+                    "version": 1,
+                    "section": "ghost",
+                }}},
+            },
+            "status": "confirmed",
+        });
+        sqlx::query(
+            "INSERT INTO knowledge_entries (collection, entry_id, revision, payload, created_at, \
+             updated_at) VALUES (?, 'ke_ghost', 1, ?, '2026-12-01T00:00:00Z', \
+             '2026-12-01T00:00:00Z')",
+        )
+        .bind(COLLECTION)
+        .bind(payload.to_string())
+        .execute(&pool)
+        .await
+        .expect("the owner row");
+        pool.close().await;
+    }
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_mindcore-daemon"))
+        .args([
+            "rebuild",
+            "--config",
+            fixture.config.to_str().expect("the config path"),
+            "--tenant",
+            TENANT,
+        ])
+        .output()
+        .expect("the rebuild binary runs");
+
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "exit 3 on unclassifiable anchors, got {}",
+        output.status
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("unclassifiable anchor"), "{stderr}");
+    assert!(stderr.contains("ghost"), "the section is named: {stderr}");
+    assert!(stderr.contains("ke_ghost"), "the owner is named: {stderr}");
+}

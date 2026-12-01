@@ -17,6 +17,7 @@ use async_trait::async_trait;
 use chrono::Utc;
 use sqlx::{Sqlite, Transaction};
 use std::collections::HashMap;
+use std::future::Future;
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -267,15 +268,17 @@ impl MindKnowledgePort {
                 // scope filter, so a read that refuses to serve leaves no projection behind, and a
                 // projection that cannot be ensured refuses the read (§2.2) instead of answering a
                 // body the projection disagrees with.
-                if let SpokeResult::Reject(reject) =
-                    self.projected(&admitted, &collection, entry_id).await
-                {
-                    return SpokeResult::Reject(reject);
-                }
+                //
                 // §5.2's second path: this read is a by-id read of a source, so every bound
-                // target is ensured through the core catch-up before the findings recompute.
-                if let SpokeResult::Reject(reject) =
-                    self.findings(&admitted, &collection, entry_id).await
+                // target is ensured through the core catch-up, the source's rebuild classifies
+                // first, and only then the union of everything this read advanced is refreshed.
+                let mut advanced = match self.projected(&admitted, &collection, entry_id).await {
+                    SpokeResult::Ok(advanced) => advanced,
+                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                };
+                if let SpokeResult::Reject(reject) = self
+                    .findings(&admitted, &collection, entry_id, &mut advanced)
+                    .await
                 {
                     return SpokeResult::Reject(reject);
                 }
@@ -362,54 +365,29 @@ impl MindKnowledgePort {
     /// swallowed: the served bytes are authoritative for the body, not for the projection, and a
     /// persistent refusal, a lost fence or a `desync` does not heal on retry. Lag alone is not a
     /// failure — the walk applies it here — so only what could not be ensured surfaces.
+    ///
+    /// The walk answers every `(document, version)` it advanced, and refreshes nothing itself:
+    /// the advance is the derived refresh's trigger (compass D16, §5.2), but the refresh hangs
+    /// off the whole read — after the source's own rebuild has classified it — so a binding that
+    /// names the source as its own target never refreshes against shapes nobody stored yet.
     async fn projected(
         &self,
         admitted: &Admitted,
         collection: &str,
         entry_id: &str,
-    ) -> SpokeResult<()> {
+    ) -> SpokeResult<Vec<(DocumentRef, u64)>> {
         let store = match self.tenant_store(admitted).await {
             SpokeResult::Ok(store) => store,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         let document = document(collection, entry_id);
         match catchup::catch_up(&admitted.authority.pool, store.as_ref(), &document).await {
-            SpokeResult::Ok(CatchUpOutcome::Applied { advanced }) => {
-                // The walk's advance is the derived refresh's trigger (compass D16, §5.2): the
-                // call sits here, where the pool and the store are one tenant's, and the core seam
-                // stays derived-free. A rebuild-at-cursor advanced nothing and is answered below.
-                // A refresh that cannot classify an anchor — a missing cited shape — refuses the
-                // read with the anchor named: D25's report, never a silently short answer.
-                match evidence::refresh(
-                    &admitted.authority.pool,
-                    store.as_ref(),
-                    &advanced,
-                    |document, version| {
-                        let pool = admitted.authority.pool.clone();
-                        let document = document.clone();
-                        async move { evidence::projected_shape(&pool, &document, version).await }
-                    },
-                )
-                .await
-                {
-                    SpokeResult::Ok(rebuilt) => {
-                        match unclassifiable(
-                            rebuilt
-                                .iter()
-                                .flat_map(|rebuilt| rebuilt.unclassifiable.iter()),
-                        ) {
-                            Some(reject) => SpokeResult::Reject(reject),
-                            None => SpokeResult::Ok(()),
-                        }
-                    }
-                    SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
-                }
-            }
+            SpokeResult::Ok(CatchUpOutcome::Applied { advanced }) => SpokeResult::Ok(advanced),
             SpokeResult::Ok(CatchUpOutcome::Desync {
                 cursor_commit,
                 head_commit,
             }) => desync(collection, entry_id, &cursor_commit, head_commit.as_deref()),
-            SpokeResult::Ok(_) => SpokeResult::Ok(()),
+            SpokeResult::Ok(_) => SpokeResult::Ok(Vec::new()),
             SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
         }
     }
@@ -417,19 +395,24 @@ impl MindKnowledgePort {
     /// §5.2's second path: the served by-id read of a source recomputes its findings through the
     /// full rebuild, after ensuring every bound target through the core catch-up.
     ///
-    /// The ensure is the walk itself, one target at a time; every version an ensure applied is
-    /// collected, and one refresh runs over the union — a target this read advanced may be bound
-    /// to other sources too, and they are entitled to the same patch without anyone having to
-    /// read them first. The recompute is then the rebuild: every legal anchor classifies —
-    /// including one that never produced a finding — and the shapes it used are stored, so the
-    /// input never depends on what the previous pass wrote. A target whose cursor is off its
-    /// chain refuses the read — the same `projection_desync` the single walk answers — and an
-    /// anchor that still cannot be classified refuses it with the anchor named (D25).
+    /// `advanced` is the walk's own advance, and every version an ensure applies lands here too:
+    /// one list — the union this read owes a refresh for. The order is by dependency: the
+    /// source's rebuild runs first (every legal anchor classifies, and the shapes it uses are
+    /// stored), then one refresh patches every source bound to the advanced targets, self
+    /// included. A target whose cursor is off its chain refuses the read — the same
+    /// `projection_desync` the single walk answers — and an anchor that still cannot be
+    /// classified refuses it with the anchor named (D25).
+    ///
+    /// Once an ensure has advanced anything, the refresh runs on **every** exit path: the
+    /// target's advance is committed whether or not the rebuild succeeds, and the other sources
+    /// bound to that target must be patched before this read gives up — otherwise the retry
+    /// would find the target `Current` and never refresh them.
     async fn findings(
         &self,
         admitted: &Admitted,
         collection: &str,
         entry_id: &str,
+        advanced: &mut Vec<(DocumentRef, u64)>,
     ) -> SpokeResult<()> {
         let store = match self.tenant_store(admitted).await {
             SpokeResult::Ok(store) => store,
@@ -437,12 +420,12 @@ impl MindKnowledgePort {
         };
         let source = document(collection, entry_id);
         let pool = admitted.authority.pool.clone();
-        let advanced = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let advanced_tally = Arc::new(std::sync::Mutex::new(Vec::new()));
         let ensure = |target: &DocumentRef| {
             let store = Arc::clone(&store);
             let pool = pool.clone();
             let target = target.clone();
-            let advanced = Arc::clone(&advanced);
+            let advanced = Arc::clone(&advanced_tally);
             async move {
                 match catchup::catch_up(&pool, store.as_ref(), &target).await {
                     SpokeResult::Ok(CatchUpOutcome::Applied { advanced: moved }) => {
@@ -475,37 +458,26 @@ impl MindKnowledgePort {
             SpokeResult::Ok(records) => records,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        // The full rebuild, not a patch from the stored rows: every legal anchor classifies and
-        // stores the shape it used, whatever the previous passes left behind — which is what the
-        // refresh below then reads.
+        advanced.extend(std::mem::take(
+            &mut *advanced_tally.lock().expect("the ensured advance tally"),
+        ));
+        // The rebuild first — its stored shapes are what the refresh reads — then the union
+        // refresh, on every exit path past this point: an ensured advance is committed whatever
+        // this read answers.
+        let ensured = std::mem::take(advanced);
         match evidence::rebuild(&pool, store.as_ref(), &source, &records).await {
             SpokeResult::Ok(rebuild) => {
                 if let Some(reject) = unclassifiable(rebuild.unclassifiable.iter()) {
+                    let _ = refresh_union(&pool, store.as_ref(), &ensured, shape_of).await;
                     return SpokeResult::Reject(reject);
                 }
             }
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-        }
-        let advanced = std::mem::take(&mut *advanced.lock().expect("the ensured advance tally"));
-        if advanced.is_empty() {
-            return SpokeResult::Ok(());
-        }
-        // The advance this read caused is the first path's trigger as well: the other sources
-        // bound to these targets refresh here, once, from the same list — against the shapes the
-        // rebuild of this source just stored.
-        match evidence::refresh(&pool, store.as_ref(), &advanced, shape_of).await {
-            SpokeResult::Ok(rebuilt) => {
-                if let Some(reject) = unclassifiable(
-                    rebuilt
-                        .iter()
-                        .flat_map(|rebuilt| rebuilt.unclassifiable.iter()),
-                ) {
-                    return SpokeResult::Reject(reject);
-                }
-                SpokeResult::Ok(())
+            SpokeResult::Reject(reject) => {
+                let _ = refresh_union(&pool, store.as_ref(), &ensured, shape_of).await;
+                return SpokeResult::Reject(reject);
             }
-            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
         }
+        refresh_union(&pool, store.as_ref(), &ensured, shape_of).await
     }
 
     /// The search discipline of §5.2: refresh the collection's head inventory, adopt every head
@@ -828,6 +800,36 @@ where
         SpokeResult::Ok(()) => unreachable!("spoke_reject always refuses"),
     };
     Some(reject)
+}
+
+/// One refresh over the union of everything a read advanced — the walk and the ensures alike —
+/// with the anchors it could not classify reported (D25). An empty list is no refresh at all.
+async fn refresh_union<G, Sh>(
+    pool: &sqlx::SqlitePool,
+    store: &mindcore_knowledge::store::GitDocumentStore,
+    advanced: &[(DocumentRef, u64)],
+    shape_of: G,
+) -> SpokeResult<()>
+where
+    G: Fn(&DocumentRef, u64) -> Sh,
+    Sh: Future<Output = SpokeResult<evidence::ProjectedShape>>,
+{
+    if advanced.is_empty() {
+        return SpokeResult::Ok(());
+    }
+    match evidence::refresh(pool, store, advanced, shape_of).await {
+        SpokeResult::Ok(rebuilt) => {
+            match unclassifiable(
+                rebuilt
+                    .iter()
+                    .flat_map(|rebuilt| rebuilt.unclassifiable.iter()),
+            ) {
+                Some(reject) => SpokeResult::Reject(reject),
+                None => SpokeResult::Ok(()),
+            }
+        }
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
 }
 
 /// One absent document: the answer a missing row gives on this face, so a read cannot tell a

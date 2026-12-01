@@ -196,22 +196,38 @@ pub async fn evidence_for(
     // The full recompute is the one path allowed to compile its own document: it is the projection.
     let mut shapes = Shapes::projection(store, document);
     let at_head = ok!(shapes.at(document, head.version).await);
+    let mut unclassifiable = Vec::new();
+    let mut classifiable = Vec::new();
     for anchor in &anchors {
-        ok!(shapes.at(document, anchor.version).await);
+        match shapes.at(document, anchor.version).await {
+            SpokeResult::Ok(_) => classifiable.push(anchor),
+            // The cited version is not in the chain: that anchor is reported — owner, section,
+            // version — and the rebuild goes on (D25). Any other refusal propagates.
+            SpokeResult::Reject(reject) if is_missing_version(&reject) => {
+                unclassifiable.push(Unclassifiable {
+                    owner_kind: anchor.owner().kind().to_string(),
+                    owner_identity: anchor.owner().identity(),
+                    section_id: anchor.section_id(),
+                    version: anchor.version,
+                });
+            }
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        }
     }
 
     // The declared changes, grouped by the section they replace. A section named by two kinds is a
     // desync of the record, not a cue to pick one.
     let settled: Vec<&Retained> = ok!(settled_records(store, lineage).await);
     let declared = ok!(declarations(&settled, document, &mut shapes, &at_head).await);
-    let (rows, unclassifiable, cited) = findings_of(
+    let (rows, mut anchor_unclassifiable, cited) = findings_of(
         document,
         head.version,
-        &anchors,
+        &classifiable,
         &shapes,
         &at_head,
         &declared,
     );
+    unclassifiable.append(&mut anchor_unclassifiable);
     SpokeResult::Ok(Computed {
         rows,
         unclassifiable,
@@ -529,8 +545,15 @@ where
         .expect("the projection supplied the head's shape above");
     let settled: Vec<&Retained> = ok!(settled_records(store, records).await);
     let declared = ok!(declarations(&settled, source, &mut shapes, &at_head).await);
-    let (rows, unclassifiable, cited) =
-        findings_of(source, head.version, &anchors, &shapes, &at_head, &declared);
+    let anchor_refs: Vec<&Anchor> = anchors.iter().collect();
+    let (rows, unclassifiable, cited) = findings_of(
+        source,
+        head.version,
+        &anchor_refs,
+        &shapes,
+        &at_head,
+        &declared,
+    );
     ok!(replace_evidence(pool, &source.collection, &source.entry_id, &rows).await);
     // The shapes this pass classified against outlive the rows it wrote — one per anchor it
     // could classify — so a later pass reads them from the shape table, whether or not any
@@ -554,7 +577,7 @@ where
 fn findings_of(
     document: &DocumentRef,
     version: u64,
-    anchors: &[Anchor],
+    anchors: &[&Anchor],
     shapes: &Shapes<'_>,
     at_head: &Compiled,
     declared: &BTreeMap<String, Declaration>,
@@ -922,6 +945,10 @@ impl<'a> Shapes<'a> {
                 .await
             {
                 Ok(bytes) => bytes,
+                // The cited version is not in the chain (or the document has none): that is the
+                // anchor's own classification gap, not a storage failure — the marker lets
+                // `evidence_for` name the anchor instead of aborting the rebuild.
+                Err(KnowledgeError::NotFound(_)) => return missing_version(document, version),
                 Err(error) => {
                     return store_refusal(
                         &format!(
@@ -1414,6 +1441,37 @@ fn store_refusal<T>(context: &str, error: &KnowledgeError) -> SpokeResult<T> {
         format!("{context}: {error}"),
         None,
     )
+}
+
+/// The `details` marker of a cited version the chain does not carry: the caller tells that
+/// anchor's classification gap apart from a storage failure and reports it (D25).
+fn missing_version_marker() -> serde_json::Map<String, serde_json::Value> {
+    let mut details = serde_json::Map::new();
+    details.insert(
+        "reason".to_owned(),
+        serde_json::Value::String("cited_version_missing".to_owned()),
+    );
+    details
+}
+
+fn missing_version<T>(document: &DocumentRef, version: u64) -> SpokeResult<T> {
+    spoke_reject(
+        SpokeRejectCode::InternalError,
+        format!(
+            "version {version} of {}:{} is not in the chain",
+            document.collection, document.entry_id
+        ),
+        Some(missing_version_marker()),
+    )
+}
+
+fn is_missing_version(reject: &spoke_operations::SpokeReject) -> bool {
+    reject
+        .details
+        .as_ref()
+        .and_then(|details| details.get("reason"))
+        .and_then(|reason| reason.as_str())
+        == Some("cited_version_missing")
 }
 
 fn storage<T>(context: &str, error: &sqlx::Error) -> SpokeResult<T> {
