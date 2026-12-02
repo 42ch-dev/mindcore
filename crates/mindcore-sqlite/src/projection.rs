@@ -83,6 +83,7 @@ pub const DERIVED_SET: &[&str] = &[
     "finding_evidence",
     "anchor_cited_shapes",
     "lineage_inbound",
+    "supersedes_index",
     "container_cache_keys",
     "projection_refresh_pending",
 ];

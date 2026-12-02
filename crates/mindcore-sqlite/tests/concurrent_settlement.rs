@@ -46,6 +46,12 @@ fn hearing(key: &str) -> serde_json::Value {
         "capture_scope": { "visibility": "context", "context_id": "tavern" },
         "content": { "text": "Two handles hear the same news." },
         "occurred_at": "2026-11-19T17:40:00Z",
+        "extensions": {
+            "mindcore": {
+                "source_id": "docs/two-handles",
+                "quote_span": { "start": 0, "end": 33 }
+            }
+        },
         "idempotency_key": key,
     })
 }

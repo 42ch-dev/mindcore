@@ -173,6 +173,7 @@ async fn registry_pool() -> SqlitePool {
     sqlx::query(
         "CREATE TABLE knowledge_entries (collection TEXT NOT NULL, entry_id TEXT NOT NULL, \
          revision INTEGER NOT NULL, payload TEXT NOT NULL, superseded_by TEXT, \
+         revoked_at TEXT, \
          created_at TEXT NOT NULL, updated_at TEXT NOT NULL, PRIMARY KEY (collection, entry_id))",
     )
     .execute(&pool)
@@ -491,7 +492,13 @@ fn absorb_arguments() -> Value {
             "subject_id": "subj_1",
             "capture_scope": { "visibility": "shared" },
             "content": { "text": "the north gate is closed at dusk" },
-            "idempotency_key": "cap_1"
+            "idempotency_key": "cap_1",
+            "extensions": {
+                "mindcore": {
+                    "source_id": "docs/north-gate",
+                    "quote_span": { "start": 0, "end": 31 }
+                }
+            }
         }
     })
 }

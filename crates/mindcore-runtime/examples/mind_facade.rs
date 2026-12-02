@@ -89,6 +89,12 @@ async fn main() {
 
     let content_text = "the north gate is shut after dusk";
     let content = json!({ "text": content_text });
+    let extensions = json!({
+        "mindcore": {
+            "source_id": "docs/north-gate",
+            "quote_span": { "start": 0, "end": content_text.len() },
+        }
+    });
     let capture = Capture {
         subject: SUBJECT,
         context: None,
@@ -96,6 +102,7 @@ async fn main() {
         occurred_at: None,
         kind_hint: None,
         idempotency_key: "cap-north-gate",
+        extensions: Some(&extensions),
     };
     let captured = ok(mind.capture(&capture).await, "capture");
     let candidate_id = value_of(&captured)["result"]["candidate_ids"][0]

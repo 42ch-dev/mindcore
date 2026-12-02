@@ -8,6 +8,7 @@ use mindcore_base::ids::SubjectId;
 use mindcore_base::ids::{mint, MindId, SpaceId};
 use mindcore_base::ir::MemoryRepository;
 use mindcore_base::ir::{MemoryGrantRow, MemoryJournalRow};
+use mindcore_base::knowledge::SOURCE_ANCHOR_REQUIRED;
 use mindcore_runtime::journal_dir;
 use mindcore_runtime::minds::{self, CreateMind};
 use mindcore_runtime::{Capture, Deliberation, Mind, MindProviders, Recall};
@@ -139,6 +140,12 @@ fn capture(key: &str, text: &str) -> Capture<'static> {
         occurred_at: None,
         kind_hint: None,
         idempotency_key: Box::leak(key.to_string().into_boxed_str()),
+        extensions: Some(Box::leak(Box::new(json!({
+            "mindcore": {
+                "source_id": format!("docs/{key}"),
+                "quote_span": { "start": 0, "end": text.len() },
+            }
+        })))),
     }
 }
 
@@ -731,7 +738,14 @@ fn entry(entry_id: &str, name: &str) -> KnowledgeEntry {
         revision: Some(1),
         // SAFETY: the wire baseline is one; see .agents/specs/architecture/mind-model.md
         schema_version: unsafe { std::num::NonZeroU64::new_unchecked(1) },
-        source_anchor: None,
+        source_anchor: Some(
+            serde_json::from_value(json!({
+                "schema_version": 1,
+                "source_id": format!("docs/{entry_id}"),
+                "extensions": {"mindcore": {}},
+            }))
+            .expect("a valid Fact source anchor"),
+        ),
         status: "confirmed".to_string(),
         updated_at: None,
     }
@@ -1105,7 +1119,10 @@ async fn cognition_read_answers_none_then_the_judgment_and_mind_state() {
     });
     let next = mindcore_base::cognition::append_cognition_record(&carrier, record)
         .expect("one valid record appends to the carrier");
-    let written = ok(handle.knowledge_put(next, Some(revision)).await);
+    let written = ok(store
+        .knowledge(created.knowledge.clone())
+        .write_carrier_entry(next, Some(revision))
+        .await);
     assert_eq!(
         written.revision,
         Some(revision + 1),
@@ -1196,7 +1213,10 @@ async fn cognition_read_serves_an_owner_private_carrier_to_the_in_process_caller
     payload["disclosure"] = json!("owner-private");
     payload["owner"] = json!(OWNER);
     let private: KnowledgeEntry = serde_json::from_value(payload).expect("the carrier decodes");
-    ok(handle.knowledge_put(private, Some(revision)).await);
+    ok(store
+        .knowledge(created.knowledge.clone())
+        .write_carrier_entry(private, Some(revision))
+        .await);
 
     let cognition = ok(handle.cognition_read().await)
         .expect("an owner-private carrier still answers the in-process caller");
@@ -2014,7 +2034,10 @@ async fn cognition_read_reads_only_the_collection_of_the_admitted_mind() {
     let revision = second_carrier
         .revision
         .expect("a stored carrier has a revision");
-    ok(second_handle.knowledge_put(appended, Some(revision)).await);
+    ok(store
+        .knowledge(second.knowledge.clone())
+        .write_carrier_entry(appended, Some(revision))
+        .await);
 
     let first_handle = ok(Mind::open(&store, &owner, &first.id).await);
     assert!(
@@ -2096,5 +2119,180 @@ async fn the_public_publisher_refuses_a_target_that_resolves_outside_its_root() 
         std::fs::read_to_string(root.join("profiles").join("rec_confined.md"))
             .expect("the confined target"),
         "confined bytes"
+    );
+}
+
+/// OD-05 through the public facade: an anchor-less capture is refused by name and stores nothing,
+/// and the same capture carrying `extensions.mindcore` is admitted.
+#[tokio::test]
+async fn an_anchorless_capture_is_refused_through_the_public_facade() {
+    let (_dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    ensure_subject(&store, created.id.as_str()).await;
+    let handle = ok(Mind::open(&store, &owner, &created.id).await);
+
+    let content = json!({ "text": "the gate is shut" });
+    let unanchored = Capture {
+        subject: SUBJECT,
+        context: None,
+        content: &content,
+        occurred_at: None,
+        kind_hint: None,
+        idempotency_key: "cap-unanchored",
+        extensions: None,
+    };
+    let reject = reject_of(handle.capture(&unanchored).await);
+    assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
+    assert_eq!(
+        reject
+            .details
+            .as_ref()
+            .and_then(|details| details.get("reason"))
+            .and_then(Value::as_str),
+        Some(SOURCE_ANCHOR_REQUIRED),
+        "the refusal names the missing source anchor"
+    );
+    let pool = store.pool();
+    let candidates: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_candidates")
+        .fetch_one(&pool)
+        .await
+        .expect("count candidates");
+    assert_eq!(candidates, 0, "a refused capture stores nothing");
+    assert_eq!(
+        count_intents(&pool).await,
+        0,
+        "a refused capture writes no intent"
+    );
+
+    let candidate_id = capture_candidate(&handle, "cap-anchored", "the gate is shut").await;
+    assert!(!candidate_id.is_empty(), "an anchored capture is admitted");
+}
+
+/// The Mind's own carrier is the one entry that may be updated without a source anchor.
+#[tokio::test]
+async fn the_carrier_update_keeps_source_anchor_unset() {
+    let (_dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let handle = ok(Mind::open(&store, &owner, &created.id).await);
+
+    let carrier = ok(handle.knowledge_get(handle.carrier_entry_id(), None).await);
+    assert!(
+        carrier.source_anchor.is_none(),
+        "the carrier has no source anchor"
+    );
+    let revision = carrier.revision.expect("the carrier has a revision");
+    let mut next = carrier.clone();
+    next.body.summary = Some("the carrier after one update".to_string());
+
+    let written = ok(handle.knowledge_put_carrier(next, Some(revision)).await);
+    assert!(
+        written.source_anchor.is_none(),
+        "the carrier stays unanchored"
+    );
+    assert_eq!(
+        written.revision,
+        Some(revision + 1),
+        "the carrier update is one revision step"
+    );
+}
+
+/// The carrier seam is not a payload exemption: a different entry id is refused.
+#[tokio::test]
+async fn the_carrier_seam_refuses_a_foreign_entry_id() {
+    let (_dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let handle = ok(Mind::open(&store, &owner, &created.id).await);
+
+    let carrier = ok(handle.knowledge_get(handle.carrier_entry_id(), None).await);
+    let mut foreign = carrier;
+    foreign.entry_id = "ke_foreign".to_string();
+
+    let reject = reject_of(handle.knowledge_put_carrier(foreign, None).await);
+    assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
+    assert!(
+        reject.message.contains("ke_foreign"),
+        "the refusal names the entry it was given"
+    );
+}
+
+/// The carrier seam refuses an anchored update: the carrier stays unanchored.
+#[tokio::test]
+async fn the_carrier_seam_refuses_an_anchored_update() {
+    let (_dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let handle = ok(Mind::open(&store, &owner, &created.id).await);
+
+    let carrier = ok(handle.knowledge_get(handle.carrier_entry_id(), None).await);
+    let mut anchored = carrier;
+    anchored.source_anchor = Some(
+        serde_json::from_value(json!({
+            "schema_version": 1,
+            "source_id": "docs/ke_carrier",
+            "extensions": {"mindcore": {}},
+        }))
+        .expect("a valid source anchor"),
+    );
+
+    let reject = reject_of(handle.knowledge_put_carrier(anchored, None).await);
+    assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
+    assert!(
+        reject.message.contains("source_anchor"),
+        "the refusal names the carrier's anchor invariant"
+    );
+}
+
+/// The carrier seam preserves the stored entry type; a relabelled update is refused.
+#[tokio::test]
+async fn the_carrier_seam_refuses_a_relabelled_update() {
+    let (_dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let handle = ok(Mind::open(&store, &owner, &created.id).await);
+
+    let carrier = ok(handle.knowledge_get(handle.carrier_entry_id(), None).await);
+    let revision = carrier.revision.expect("the carrier has a revision");
+    let mut relabelled = carrier;
+    relabelled.entry_type = "fact".to_string();
+
+    let reject = reject_of(
+        handle
+            .knowledge_put_carrier(relabelled, Some(revision))
+            .await,
+    );
+    assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
+    assert!(
+        reject.message.contains("entry_type"),
+        "the refusal names the carrier's preserved type"
+    );
+}
+
+/// The public put still refuses an anchor-less character; the carrier route is the only way.
+#[tokio::test]
+async fn a_public_character_put_without_an_anchor_is_still_refused() {
+    let (_dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let handle = ok(Mind::open(&store, &owner, &created.id).await);
+
+    let carrier = ok(handle.knowledge_get(handle.carrier_entry_id(), None).await);
+    let revision = carrier.revision.expect("the carrier has a revision");
+    let mut public = carrier;
+    public.entry_type = "character".to_string();
+    public.source_anchor = None;
+
+    let reject = reject_of(handle.knowledge_put(public, Some(revision)).await);
+    assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
+    assert_eq!(
+        reject
+            .details
+            .as_ref()
+            .and_then(|details| details.get("reason"))
+            .and_then(Value::as_str),
+        Some(SOURCE_ANCHOR_REQUIRED),
+        "the public path still names the missing source anchor"
     );
 }

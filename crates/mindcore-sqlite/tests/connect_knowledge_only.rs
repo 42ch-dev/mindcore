@@ -185,7 +185,14 @@ fn entry(entry_id: &str, summary: &str) -> KnowledgeEntry {
         owner: None,
         revision: None,
         schema_version: NonZeroU64::new(1).expect("non-zero wire baseline"),
-        source_anchor: None,
+        source_anchor: Some(
+            serde_json::from_value(json!({
+                "schema_version": 1,
+                "source_id": format!("docs/{entry_id}"),
+                "extensions": {"mindcore": {}},
+            }))
+            .expect("a valid Fact source anchor"),
+        ),
         status: "confirmed".to_string(),
         updated_at: None,
     }

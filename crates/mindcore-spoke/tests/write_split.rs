@@ -286,6 +286,11 @@ fn entry(entry_id: &str, entry_type: &str, host: Value, with_host: bool) -> Know
         "status": "confirmed",
         "body": {},
         "extensions": {},
+        "source_anchor": {
+            "schema_version": 1,
+            "source_id": format!("docs/{entry_id}"),
+            "extensions": { "mindcore": {} },
+        },
     });
     if with_host {
         value["extensions"] = json!({ "mindcore": host });

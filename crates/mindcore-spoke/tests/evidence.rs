@@ -12,7 +12,9 @@ use mindcore_spi::knowledge::{
     AttemptCredential, DocumentRef, DocumentStore, DocumentVersion, LineageBinding, LineageKind,
     LineageRecord, StageRequest,
 };
-use mindcore_spoke::entry::evidence::{evidence_for, rebuild, FindingKind, Retained};
+use mindcore_spoke::entry::evidence::{
+    evidence_for, inbound_index, rebuild, FindingKind, Retained,
+};
 use mindcore_spoke::entry::TenantRepos;
 use mindcore_sqlite::derived_views::{
     read_decisions, read_review_items, replace_evidence, write_decision, Decision, DecisionStatus,
@@ -4064,4 +4066,55 @@ async fn a_cited_version_off_the_chain_is_reported_and_the_rebuild_goes_on() {
         "the off-chain anchor is named"
     );
     assert_eq!(computed.unclassifiable[0].version, 9);
+}
+
+/// The production refresh derives the source-first `Supersedes` row from a settled same-document
+/// binding: `target: None` names the source document itself, so the suppression row survives the
+/// constructor's fallback instead of disappearing from the index.
+///
+/// Mutation: drop the `None` fallback in `supersedes_of` (or stop calling it) and this row is
+/// absent while the manually-built replacement test below would stay green.
+#[tokio::test]
+async fn a_settled_same_document_supersede_reaches_the_source_first_index() {
+    let fixture = fixture().await;
+    let operation = "op-same-document";
+    let binding = LineageBinding {
+        document: document(),
+        from_section: "alpha".to_string(),
+        to_section: "beta".to_string(),
+        kind: LineageKind::Supersedes,
+        target: None,
+    };
+    let record = settled(&fixture, operation, vec![binding]).await;
+    let reference = fixture
+        .store
+        .lineage_ref(&mindcore_knowledge::store::OperationId::bare(operation).expect("a bare id"))
+        .expect("the record's ref");
+    let retained = Retained::new(reference, record).expect("the ref and spelling agree");
+
+    expect_ok(
+        inbound_index(
+            &fixture.pool,
+            &fixture.store,
+            std::slice::from_ref(&retained),
+        )
+        .await,
+        "the production index refresh",
+    );
+
+    let successor: (String, String, String) = sqlx::query_as(
+        "SELECT target_collection, target_entry_id, target_section_id FROM supersedes_index \
+         WHERE source_collection = ? AND source_entry_id = ? AND source_section_id = ?",
+    )
+    .bind(COLLECTION)
+    .bind(DOC)
+    .bind("alpha")
+    .fetch_one(&fixture.pool)
+    .await
+    .expect("the source-keyed successor row");
+    assert_eq!(
+        successor,
+        (COLLECTION.to_string(), DOC.to_string(), "beta".to_string()),
+        "a target: None binding names its own document as the successor"
+    );
 }

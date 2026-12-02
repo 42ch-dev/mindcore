@@ -72,6 +72,7 @@ describe('the in-process binding', () => {
     const captured = await mind.capture({
       subject: SUBJECT,
       content: { text: TEXT },
+      extensions: { mindcore: { source_id: "docs/north-gate", quote_span: { start: 0, end: TEXT.length } } },
       idempotencyKey: 'cap-north-gate',
     });
     const candidateId = captured.result.candidate_ids[0];
@@ -123,6 +124,16 @@ describe('the in-process binding', () => {
         return true;
       },
     );
+
+    // A nullish entry falls through to the binding's structured refusal, not a TypeError.
+    await assert.rejects(
+      () => mind.knowledgePut(null, undefined),
+      (error) => {
+        assert.ok(error instanceof MindcoreError);
+        assert.equal(error.code, 'INVALID_INPUT');
+        return true;
+      },
+    );
   });
 
   it('answers NOT_FOUND for a Mind that was never created', async () => {
@@ -168,6 +179,7 @@ describe('the in-process binding', () => {
     const captured = await mind.capture({
       subject: SUBJECT,
       content: { text: TEXT },
+      extensions: { mindcore: { source_id: "docs/north-gate", quote_span: { start: 0, end: TEXT.length } } },
       idempotencyKey: 'cap-no-journal',
     });
     await assert.rejects(
@@ -256,6 +268,7 @@ describe('the in-process binding', () => {
     const capture = mind.capture({
       subject: 'subj_race_writer',
       content: { text: TEXT },
+      extensions: { mindcore: { source_id: "docs/north-gate", quote_span: { start: 0, end: TEXT.length } } },
       idempotencyKey: 'cap-race',
     });
     // Every one of these must resolve: a busy or stale-snapshot refusal fails the case.
@@ -394,6 +407,7 @@ describe('the in-process binding', () => {
       const captured = await mind.capture({
         subject: SUBJECT,
         content: { text: TEXT },
+        extensions: { mindcore: { source_id: "docs/north-gate", quote_span: { start: 0, end: TEXT.length } } },
         idempotencyKey: 'cap-relative',
       });
       candidateId = captured.result.candidate_ids[0];

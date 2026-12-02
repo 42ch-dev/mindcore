@@ -6,7 +6,9 @@ The SQLite schema a host gets from `MindStore::open`. The page states the schema
 
 ## Current state
 
-`crates/mindcore-sqlite/migrations/` holds two appended files, `0001_init.sql` and `0002_minds.sql`. Together they create:
+`crates/mindcore-sqlite/migrations/` holds the appended files `0001_init.sql` through
+`0008_revocation_and_supersedes.sql`, applied in order. `0001_init.sql` and `0002_minds.sql`
+together create:
 
 - the fourteen protocol memory tables — `memory_spaces`, `memory_subjects`, `memory_grants`, `memory_candidates`, `memory_records`, `memory_receipts`, `memory_journal`, `memory_profiles`, `memory_reflections`, `memory_provider_meta`, `memory_exports`, `memory_export_chunks`, `memory_imports`, `memory_import_chunks` — with the column names, types, `CHECK` clauses, `WITHOUT ROWID` declarations and indexes that `SqliteMemoryRepository` and the transfer module decode;
 - the four transfer-plane tables. `memory_exports` is one committed export: `export_id` primary key, `space_id`, `requester_principal_id`, nullable `subject_id` (`NULL` for a whole-space export) and `selection_json` (the canonical `ReadSelection`, with `CHECK (selection_json IS NULL OR subject_id IS NOT NULL)`, so a selection without a subject is unreachable), `include_tombstoned IN (0, 1)` for the admin recheck a later page read performs, a 64-character `bundle_digest`, `chunk_count >= 1`, and `created_at`/`expires_at` fixed at creation and never reset by a replay or a page read, plus `state IN ('live', 'expired')` — the persisted expiry decision a reclaim writes, so a page read answers `EXPORT_EXPIRED` from the row rather than from a clock that may have rolled back. It stores metadata only: no whole-bundle blob is duplicated. `memory_export_chunks` stores each complete immutable wire chunk keyed `(export_id, ordinal)` with `ordinal >= 0` and a non-empty `payload`; ordinal zero carries the header. An `(expires_at)` index drives the export expiry decision: every successful transfer write of a space marks that space's expired exports `expired` and releases their chunks, while the header stays so a later read still answers `EXPORT_EXPIRED`. `memory_imports` is the single live staging row per source export: `import_id` primary key, target `space_id`, `requester_principal_id`, `source_export_id`, the `bundle_digest` and `expected_count` fixed by ordinal zero, the durable `next_ordinal` (`BETWEEN 0 AND expected_count`), `conflict_policy IN ('fail', 'rename_subject')`, `adopt_grants_json`, `reference_translations_json` (ordinal zero's translation pairs, applied to transferred content at staging), `state IN ('staging', 'staged', 'activated', 'discarded', 'expired')`, the translated `staged_payload_json`/`staged_report_json` frozen by final verification, `provenance_json`, `created_at`/`expires_at` and `activated_at`, with `CHECK ((state = 'activated') = (activated_at IS NOT NULL))` and `CHECK (state NOT IN ('staged', 'activated') OR next_ordinal = expected_count)`. A unique partial index on `(space_id, requester_principal_id, source_export_id) WHERE state IN ('staging', 'staged')` makes the tail-chunk lookup single-valued — the wire tail carries no import id — and holds one live import per source export across both non-terminal states, so a second idempotency key cannot open a second import that would activate the same export twice. An `(expires_at)` index drives the expiry decision: every successful transfer write of a space reclaims that space's expired rows to the content-free `expired` state and releases their payload and chunks, so a later stage of the same source export starts a fresh sequence. `memory_import_chunks` keys each accepted inbound chunk by `(import_id, ordinal)`; final verification consumes and removes them, and activation applies the frozen `staged_payload_json` instead of re-reading them. No foreign key joins the four tables to each other or to the older ones: the composite primary keys already carry the association, matching the rest of the protocol schema, and chunk-row immutability is write discipline rather than a trigger because the host-only `immutable_*` triggers stay out of this set;
@@ -15,6 +17,23 @@ The SQLite schema a host gets from `MindStore::open`. The page states the schema
 - `history_dedup`, the served history's prune dedup record: one row per retry identity, `namespace TEXT NOT NULL` (the admitted Mind's registered collection, resolved per call from the retry key), `key TEXT NOT NULL` (Connect's retry key), `principal TEXT NOT NULL` (the requester the key names), `payload_digest` and `outcome_json`, with `PRIMARY KEY (namespace, key)`, `CHECK ((payload_digest IS NULL) = (outcome_json IS NULL))` and `WITHOUT ROWID`. The namespace is a column rather than a prefix inside `key`: a collection name is arbitrary, so no separator makes a framed string unambiguous, and the capacity count needs an exact namespace equality instead of a prefix range. The column holds a collection, not a Mind: the store takes no namespace at construction, and `SqliteHistoryDedupStore`'s `namespace_of` reads the retry key's effective-scope `scope_id` — the Mind — and resolves that Mind's registered collection through `registered_collection` on every `lookup` and `record`, so a Mind created after assembly is deduplicated from its first prune. `principal` makes the quota per caller: it is not derivable from `key` in SQL, so `lookup` and `record` store it from the retry identity's third member, and every key that does not parse — unparsable, truncated, a non-string member — is charged to one shared `unknown` bucket instead, so such keys cannot mint fresh quotas. A key that names no Mind, or a Mind with no registry row, resolves no namespace and claims no row, so its prune never runs. A row inserted with both payload columns `NULL` is a claim; `record` fills both in one upsert, so a second record for a key replaces the first. Nothing orders or expires rows and the table carries no timestamp column — no clock is read and nothing deletes — but each `(namespace, principal)` pair is capped at 4096 rows: a claim past the bound inserts nothing, so a fresh key answers `RECEIPT_EXPIRED` and `record` grows no quota beyond it. The bound is per principal inside the collection's namespace, so every Mind registered to one collection shares that collection's namespaces while each caller holds its own quota. `idx_history_dedup_principal` on `(namespace, principal)` serves both quota counts — the claim gate and `record`'s guard — as a covering-index seek: the primary key is `(namespace, key)`, so without it the count would seek the namespace and filter `principal` over every key the collection holds.
 - `memory_embedding_vectors`, keyed `(record_id, identity_hash)` with the record revision, dimension and little-endian `f32` bytes, plus the identity index.
 - `minds`, the Mind registry, created by `0002_minds.sql` — one row per Mind, keyed by `space_id`, because a Mind is one memory space and the row's key is the space's id; `knowledge_collection` and `carrier_entry_id`, each `TEXT NOT NULL CHECK (length(..) > 0)`; `WITHOUT ROWID`; two foreign keys that do not cascade, `space_id` to `memory_spaces(space_id)` and `(knowledge_collection, carrier_entry_id)` to `knowledge_entries(collection, entry_id)`; no column for what the space row already states (display name, status, creation time); no index, because the read that lists Minds filters `memory_grants` by principal and joins `minds` on its primary key; `idx_memory_grants_principal_space` is available for the grant lookup.
+
+Later files add, in order: the write entry's durable records (`0003_write_entry.sql`,
+`0004_publication_witness.sql`), the projection's disposable rows (`0005_projection.sql`), the
+derived views and review state (`0006_derived_views.sql`), the durable refresh obligations
+(`0007_refresh_pending.sql`), and (`0008_revocation_and_supersedes.sql`) the revocation marker
+`knowledge_entries.revoked_at TEXT`, the rebuilt partial live index, the store-level `knowledge_rev`
+counter and the `supersedes_index` table. `revoked_at` is storage-owned and names no successor, so
+it carries no foreign key: with `superseded_by` it forms the live predicate
+`superseded_by IS NULL AND revoked_at IS NULL`, and the partial live index is rebuilt on that wider
+predicate. `knowledge_rev` is one checked row (`id = 1`, `rev >= 0`) holding a monotonic counter
+that an `AFTER INSERT` and an `AFTER UPDATE OF revision` trigger advance, so a watermark taken
+before a revocation cannot reproduce after it. It is initialized to `COUNT(*)` of the entries the
+authority already holds — it is a store-level change counter, not an entry revision, so
+`MAX(revision)` would conflate the two scales — and every later insert or revision-changing update
+adds one. `supersedes_index` is derived state keyed by the
+source section a `Supersedes` binding overturns — `WITHOUT ROWID`, with a same-document binding
+(target `None`) indexing its own document as the target — and it is named in `DERIVED_SET`.
 
 `MindStore::open` applies the embedded set with `PRAGMA foreign_keys` on, so every foreign key is enforced from the first write. `minds` is created by the second file, so both of its foreign keys reference tables the first file created. The set's one forward reference, `knowledge_entries` naming `cognition_records`, resolves when that table is created, since no row can be written before the migration finishes. The protocol memory tables carry no fixture-only foreign keys: the Nexus writer guards, outbox/immutability triggers, `nexus_writer_*` UDFs and the three `core_*` tables remain caller-owned and are not installed here.
 
@@ -34,10 +53,30 @@ All three mean recreate. A busy or locked database, an I/O error or a permission
 
 ## Invariants
 
-- One schema source: the migration. Tests seed data, never tables.
+- One schema source: the migration. Tests seed data, never tables — with one recorded exception
+  below.
+- `crates/mindcore-runtime/src/tools/tests.rs::registry_pool` declares its own in-memory tables
+  (`minds`, `memory_grants`, `knowledge_entries`, `cognition_records`). Its subject is the
+  cognition tool's argument decoding and carrier resolution against a registry row, not the
+  migration, and it needs a registry and grant shape the store API does not create in one call.
+  The exception is bounded: the fixture carries every `knowledge_entries` column the production
+  read selects, so a migration that adds a selected column updates it in the same change
+  (`revoked_at` was added for exactly this reason), and it never stands in for migration coverage —
+  the open-path and upgrade tests above remain the schema's evidence.
 - The production open path is the only way a test obtains the schema, so a regression in the migration fails the end-to-end test instead of passing through a fixture that supplies the missing table.
 - A history preimage is written by the update that displaces it, in that update's transaction: a refused, stale or rolled-back write leaves none.
-- The liveness marker is storage-owned and only a marking update writes it: a payload write can neither forge nor clear it, and every marking update advances the source revision, so the revision trigger saves its preimage like any other displaced state.
+- Both liveness markers are storage-owned and only a marking or revocation update writes them: a
+  payload write can neither forge nor clear `superseded_by` or `revoked_at`, and each such update
+  advances the entry revision, so the revision trigger saves its preimage like any other displaced
+  state. A revocation names no successor and leaves the row and its history readable at their
+  pinned revisions.
+- The public Fact put's anchor rule is stored-row aware: a create always requires the source anchor
+  (a payload `adoption_anchor` exempts nothing), and an update may omit it only over a stored
+  adopted copy whose `adoption_anchor` is preserved exactly — a changed or dropped anchor is
+  `ADOPTION_ANCHOR_IMMUTABLE` from the same helper both put paths run. The internal adoption seam
+  creates the copy without the rule, because the copy's provenance is its `adoption_anchor`. Neither
+  rule is payload- or `entry_type`-based, and no write path reads `revoked_at` from a submitted
+  payload.
 - `revision` and `cognition_head_seq` are signed SQLite integers: a writer refuses a next revision it cannot represent before writing any row, so every committed revision stays addressable by the preimage table and replay.
 - Saved preimages and committed cognition records are immutable; replay reads them and never rewrites them.
 - A migration change and the code that reads it land together; an intermediate state where the schema moved and the readers did not is not a deliverable.
@@ -47,7 +86,14 @@ All three mean recreate. A busy or locked database, an I/O error or a permission
 
 ## Where it lives
 
-- The whole embedded set: `crates/mindcore-sqlite/migrations/0001_init.sql` and `crates/mindcore-sqlite/migrations/0002_minds.sql`, applied in order by `MindStore::open` in `crates/mindcore-sqlite/src/store.rs`.
+- The whole embedded set: `crates/mindcore-sqlite/migrations/0001_init.sql` through
+  `0008_revocation_and_supersedes.sql`, applied in order by `MindStore::open` in
+  `crates/mindcore-sqlite/src/store.rs`.
+- The revocation marker, the store-level counter and the `Supersedes` index reader:
+  `crates/mindcore-sqlite/src/knowledge.rs` (`revoke_entry`, the live reads) and
+  `crates/mindcore-sqlite/src/derived_views.rs`; the adoption seam is
+  `crates/mindcore-base/src/knowledge.rs` (`AdoptionWritePort`) with the SQLite implementation in
+  `crates/mindcore-sqlite/src/knowledge.rs`.
 - Readers of the tables it creates: `crates/mindcore-sqlite/src/repository.rs` (`SqliteMemoryRepository`, the ten older `memory_*` tables), `crates/mindcore-spoke/src/transfer/` (the four transfer-plane tables, plus the subject and content-free receipt scans the bundle builder performs), `crates/mindcore-sqlite/src/knowledge.rs` and `crates/mindcore-sqlite/src/cognition.rs` (`knowledge_entries`, `cognition_records`), `crates/mindcore-runtime/src/history_dedup.rs` (`history_dedup`, through the pool `MindStore::pool` hands it, with its namespace resolved per call by `registered_collection`), `crates/mindcore-sqlite/src/vectors.rs` (`memory_embedding_vectors`), `crates/mindcore-sqlite/src/minds.rs` (`minds`).
 - Open-path tests that seed rows through `MindStore::open`: `crates/mindcore-sqlite/tests/store_bootstrap.rs` and the seed helpers beside them.
 - `crates/mindcore-sqlite/tests/minds.rs`, and `crates/mindcore-sqlite/tests/store_migrations.rs`, the latter proving that the appended file applies to a database written by the previous published set.
@@ -55,10 +101,24 @@ All three mean recreate. A busy or locked database, an I/O error or a permission
 
 ## Change obligations
 
-A migration edit lands together with this page, the reader that decodes the changed table, and the tests that open the database through `MindStore::open` — a schema without its reader, or a reader without its schema, is not a deliverable. An appended migration lands together with this page, the reader that decodes its table and the open-path test that proves a database written by the previous published set reopens through it; its lock entry is added by hand in the same change, or by the release pull request's `--write-lock` before its tag; and changing the published set, or the three refusal shapes `open` reports, changes this page in the same commit.
+A migration edit lands together with this page, the reader that decodes the changed table, and the tests that open the database through `MindStore::open` — a schema without its reader, or a reader without its schema, is not a deliverable. An appended migration lands together with this page, the reader that decodes its table and the open-path test that proves a database written by the previous published set reopens through it; its lock entry is added by hand in the same change, or by the release pull request's `--write-lock` before its tag; and changing the published set, or the three refusal shapes `open` reports, changes this page in
+the same commit. A change to the live predicate, the revocation marker or the store-level counter
+lands with every read site that spells the predicate, the migration that owns it and
+`crates/mindcore-sqlite/tests/store_migrations.rs`'s upgrade proof.
 
 ## Adoption anchor storage
 
 Adoption writes a copy of a shared entry into the served destination collection, carrying the protocol's `KnowledgeEntry.adoption_anchor`. The destination slot, not the source id, decides where the copy lands: the copy's `entry_id` is the request's `destination_entry_id` when supplied — which may be the resolved terminal's own id — and that terminal's id otherwise. Storage-wise the anchor is a field inside `knowledge_entries.payload`, so the schema gains no column for it; no legacy `extensions` encoding is read or written, and a database written by an earlier published set reopens through the appended files, while `MindStore::open` refuses a set it cannot reconcile rather than recreating the database. The immutable-anchor put rule belongs to `.agents/specs/data/knowledge-lifecycle.md` § Adoption; the destination default, the terminal resolution and every served refusal rule belong to `.agents/specs/architecture/serving-seam.md`. This page keeps only what the schema itself must guarantee: no column, index or trigger serves adoption.
 
-`mindcore_base::knowledge::adoption_anchor` is the shape's single builder and `adoption_anchor_parts` its single parser; the SQLite resolver reads back through that parser rather than owning a second copy. The schema itself changes nothing for adoption: no column, index or trigger is added or removed, and the served `knowledge.adopt` operation writes through the same `knowledge_entries` put path as any other create.
+`mindcore_base::knowledge::adoption_anchor` is the shape's single builder and
+`adoption_anchor_parts` its single parser; the SQLite resolver reads back through that parser rather
+than owning a second copy. The schema adds no column, index or trigger for the anchor itself: it
+stays a field inside `knowledge_entries.payload`.
+
+The copy's **create** is not a public Fact put: it goes through
+`mindcore_base::knowledge::AdoptionWritePort::write_adopted_entry`, which the SQLite store
+implements over `write_entry`, because a create of an anchor-less entry is always refused by the
+public put. A later **update** of an adopted copy is an ordinary public put: the stored-row-aware
+rule admits it while the stored `adoption_anchor` is preserved exactly (`ADOPTION_ANCHOR_IMMUTABLE`
+otherwise), so the copy keeps `source_anchor` absent and stays writable through the same seam every
+other Fact uses.

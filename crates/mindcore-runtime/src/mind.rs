@@ -23,6 +23,7 @@ use serde_json::{json, Map, Value};
 use mindcore_base::boundary::CallerId;
 use mindcore_base::ids::{MindId, SpaceId};
 use mindcore_base::ir::{MemoryRepository, ReceiptKey, ReceiptRead};
+use mindcore_base::knowledge::{fact_put_needs_anchor, source_anchor_required};
 use mindcore_spi::{
     DeliberateOutcome, DeliberateRequest, MindWorkflows, SpiError, SpiMindWorkflows,
 };
@@ -74,6 +75,10 @@ pub struct Capture<'a> {
     pub occurred_at: Option<DateTime<Utc>>,
     pub kind_hint: Option<&'a str>,
     pub idempotency_key: &'a str,
+    /// The wire `extensions` bag, passed through unchanged. The production boundary reads the
+    /// `mindcore` namespace's `source_id` and `quote_span` from it, so a capture without them is
+    /// refused by name.
+    pub extensions: Option<&'a Value>,
 }
 
 /// One memory recall in plain arguments; the handle renders the wire body with the Mind's
@@ -223,6 +228,9 @@ impl Mind {
         if let Some(occurred_at) = capture.occurred_at {
             object.insert("occurred_at".to_string(), json!(occurred_at));
         }
+        if let Some(extensions) = capture.extensions {
+            object.insert("extensions".to_string(), extensions.clone());
+        }
 
         let mut transaction = match self.pool.begin_with("BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
@@ -344,11 +352,53 @@ impl Mind {
 
     /// Write one entry of this Mind's collection: `knowledge_write` admitted on one
     /// immediate-write transaction, then the store's `write_entry` on it, committed. The
-    /// revision check and every refusal are the store's own.
+    /// revision check and every refusal are the store's own. Public Fact puts require a
+    /// source anchor unless the stored row is an adopted copy whose `adoption_anchor` is
+    /// preserved; the Mind's own carrier uses [`Self::knowledge_put_carrier`].
     pub async fn knowledge_put(
         &self,
         entry: KnowledgeEntry,
         expected_base_revision: Option<u64>,
+    ) -> SpokeResult<KnowledgeEntry> {
+        self.knowledge_put_inner(entry, expected_base_revision, false)
+            .await
+    }
+
+    /// Update the Mind's own carrier entry. This is the only entry allowed to omit a
+    /// `source_anchor`: the id must equal the row's `carrier_entry_id`, the carrier must stay
+    /// unanchored and keep its stored `entry_type`, and the write still goes through the same
+    /// `knowledge_write` admission and `write_entry` transaction.
+    pub async fn knowledge_put_carrier(
+        &self,
+        entry: KnowledgeEntry,
+        expected_base_revision: Option<u64>,
+    ) -> SpokeResult<KnowledgeEntry> {
+        if entry.entry_id != self.row.carrier_entry_id {
+            return reject(
+                SpokeRejectCode::InvalidInput,
+                format!(
+                    "carrier update names {} but this Mind's carrier is {}",
+                    entry.entry_id, self.row.carrier_entry_id
+                ),
+                "terminal",
+            );
+        }
+        if entry.source_anchor.is_some() {
+            return reject(
+                SpokeRejectCode::InvalidInput,
+                "carrier update must keep source_anchor unset",
+                "terminal",
+            );
+        }
+        self.knowledge_put_inner(entry, expected_base_revision, true)
+            .await
+    }
+
+    async fn knowledge_put_inner(
+        &self,
+        entry: KnowledgeEntry,
+        expected_base_revision: Option<u64>,
+        carrier_update: bool,
     ) -> SpokeResult<KnowledgeEntry> {
         let mut transaction = match self.pool.begin_with("BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
@@ -373,6 +423,49 @@ impl Mind {
                 SpiError::Settlement(reject) => SpokeResult::Reject(reject),
                 other => retryable_internal(format!("knowledge admission failed: {other}")),
             };
+        }
+        let stored = match read_entry(
+            &mut transaction,
+            &self.row.knowledge.collection,
+            &entry.entry_id,
+        )
+        .await
+        {
+            SpokeResult::Ok(stored) => Some(stored),
+            SpokeResult::Reject(reject)
+                if reject.code == SpokeRejectCode::KnowledgeEntryNotFound =>
+            {
+                None
+            }
+            SpokeResult::Reject(reject) => {
+                drop(transaction);
+                return SpokeResult::Reject(reject);
+            }
+        };
+        if carrier_update {
+            let Some(stored) = stored.as_ref() else {
+                drop(transaction);
+                return reject(
+                    SpokeRejectCode::InvalidInput,
+                    "carrier update names no stored carrier entry",
+                    "terminal",
+                );
+            };
+            if stored.entry_type != entry.entry_type {
+                drop(transaction);
+                return reject(
+                    SpokeRejectCode::InvalidInput,
+                    format!(
+                        "carrier update changes entry_type from {} to {}",
+                        stored.entry_type, entry.entry_type
+                    ),
+                    "terminal",
+                );
+            }
+        }
+        if !carrier_update && fact_put_needs_anchor(&entry, stored.as_ref()) {
+            drop(transaction);
+            return source_anchor_required(&entry.entry_id);
         }
         let written = write_entry(
             &mut transaction,
