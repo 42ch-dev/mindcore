@@ -1396,6 +1396,9 @@ fn deliberate_proposal(
     }
     let recommendation = deliberate_recommendation(object)?;
     let (cited, cited_ids) = deliberate_citations(object, request, snapshot)?;
+    if let Recommendation::Promote { .. } = &recommendation {
+        validate_citation_anchors(&cited, snapshot)?;
+    }
     let record = match recommendation {
         Recommendation::None => None,
         Recommendation::Promote { .. } => {
@@ -1412,6 +1415,29 @@ fn deliberate_proposal(
         cited,
         cited_ids,
     })
+}
+
+/// Every memory citation a promoted judgment can carry must be anchored; a `none`
+/// verdict produces no judgment, so its context citations are not constrained here.
+fn validate_citation_anchors(
+    cited: &[CitedRecord],
+    snapshot: &DeliberateSnapshot,
+) -> Result<(), SpiError> {
+    for citation in cited {
+        if let Some(record) = snapshot
+            .records
+            .iter()
+            .find(|record| record_id(record) == citation.record_id.as_str())
+        {
+            if !record_carries_anchor(record) {
+                return Err(invalid_verdict(format!(
+                    "record id {} carries no source anchor",
+                    citation.record_id
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Every persisted basis reference must name the exact visible memory record it
@@ -1519,13 +1545,6 @@ fn deliberate_citations(
             .iter()
             .find(|record| record_id(record) == id)
         {
-            // Every citation reaches `Judgment.evidence` as a memory reference, so the anchor is
-            // checked here, before any of them can reach a judgment or a settlement.
-            Some(record) if !record_carries_anchor(record) => {
-                return Err(invalid_verdict(format!(
-                    "record id {id} carries no source anchor"
-                )))
-            }
             Some(record) => cited.push(CitedRecord {
                 record_id: id.clone(),
                 revision: record_revision(record),

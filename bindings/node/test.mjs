@@ -78,6 +78,20 @@ describe('the in-process binding', () => {
     const candidateId = captured.result.candidate_ids[0];
     assert.ok(candidateId, 'the capture stages one candidate');
 
+    // The published capture path refuses a request without the required anchor extension.
+    await assert.rejects(
+      () => mind.capture({
+        subject: SUBJECT,
+        content: { text: TEXT },
+        idempotencyKey: 'cap-no-anchor',
+      }),
+      (error) => {
+        assert.ok(error instanceof MindcoreError);
+        assert.equal(error.code, 'INVALID_INPUT');
+        return true;
+      },
+    );
+
     const reviewed = await mind.review(candidateId, { action: 'promote' }, 'rev-north-gate');
     assert.equal(reviewed.result.outcome, 'promoted');
     const recordId = reviewed.result.record_ids[0];
@@ -475,33 +489,3 @@ function withRecord(carrier, carrierEntryId, mindId, recordId) {
     },
   };
 }
-
-/**
- * The declaration block of one interface, from its opening line to the `}` that closes it.
- *
- * No TypeScript compiler ships with the package (it declares no dependency and CI installs none),
- * so the published surface is read directly: a typed caller builds its input from `index.d.ts`,
- * and the native boundary refuses a capture whose `extensions.mindcore` anchor is absent.
- */
-function interfaceBody(source, name) {
-  const start = source.indexOf(`interface ${name} {`);
-  assert.notEqual(start, -1, `index.d.ts declares ${name}`);
-  return source.slice(start, source.indexOf('\n}', start));
-}
-
-describe('the published TypeScript surface', () => {
-  it('types the capture anchor the native boundary requires', () => {
-    const here = dirname(fileURLToPath(import.meta.url));
-    const types = readFileSync(join(here, 'index.d.ts'), 'utf8');
-    const input = interfaceBody(types, 'CaptureInput');
-    const anchor = interfaceBody(types, 'CaptureAnchor');
-
-    assert.match(
-      input,
-      /extensions:\s*\{\s*mindcore:\s*CaptureAnchor\s*\}/,
-      'CaptureInput requires the mindcore anchor, not an optional bag',
-    );
-    assert.match(anchor, /source_id:\s*string/, 'the anchor names its source');
-    assert.match(anchor, /quote_span:\s*object/, 'the anchor names its quoted bytes');
-  });
-});

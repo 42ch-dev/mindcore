@@ -2931,6 +2931,59 @@ async fn deliberate_refuses_an_unanchored_record_cited_only_in_record_ids() {
     );
 }
 
+/// A `none` verdict produces no judgment, so its context citations need not be anchored.
+#[tokio::test]
+async fn deliberate_none_may_cite_an_unanchored_context_record() {
+    let mut binding = DeliberateDouble::new();
+    binding
+        .snapshot
+        .records
+        .push(record("rec_plain", "a context record", 2));
+    match &mut binding.snapshot.records[1] {
+        RetainedRecord::LiveRecord(record) => record.provenance.anchors.clear(),
+        RetainedRecord::TombstonedRecord(record) => record.provenance.anchors.clear(),
+    }
+    let workflows = SpiMindWorkflows::new(binding);
+    let reasoner = DeliberateReasoner {
+        verdict: json!({
+            "recommendation": { "kind": "none" },
+            "rationale": "the evidence says nothing new",
+            "evidence_ids": ["ev_test"],
+            "record_ids": ["rec_plain"]
+        }),
+        calls: Arc::new(AtomicUsize::new(0)),
+    };
+    let policy = AutoPolicy;
+    let caps = MindCapabilities {
+        reasoner: Some(&reasoner),
+        policy_hook: Some(&policy),
+        ..MindCapabilities::default()
+    };
+    let holder = deliberate_holder();
+    let target = deliberate_target();
+    let evidence = [Evidence {
+        id: "ev_test",
+        text: "the gate test passed on this commit",
+    }];
+    let request = DeliberateRequest {
+        space_id: "spc_1",
+        subject_id: Some("subj_1"),
+        assessment_context_id: None,
+        holder: &holder,
+        target: &target,
+        evidence: &evidence,
+        timeout: std::time::Duration::from_secs(30),
+    };
+
+    match workflows
+        .deliberate(&principal(), request, None, &caps)
+        .await
+    {
+        Ok(_) => {}
+        other => panic!("a none verdict may cite anchorless context, got {other:?}"),
+    }
+}
+
 /// The proposal check reads the persisted capture carrier: a `source_id` and the
 /// `mindcore.quote_span` a capture writes. A bare `span` with no promised key is not anchored.
 #[tokio::test]
