@@ -39,6 +39,14 @@ The derived set is named and disjoint from authoritative state:
 No cursor, claim, grant, receipt or projection row is ever queried across tenants; the tenant's
 authority database is selected by admission before any of them (`knowledge-tenant-authority.md` §1).
 
+Migration `0008` adds the revocation marker `knowledge_entries.revoked_at` and widens the live
+predicate to `superseded_by IS NULL AND revoked_at IS NULL`, but it changes no projection read:
+projection rows are keyed by `(collection, entry)` at a document version, not by an entry's live
+Fact state, and the live predicate is read by the knowledge face and the narrow rule-Fact reader
+(their pages), never by this engine. `0008`'s one projection-adjacent contribution is
+`supersedes_index`, derived state in `DERIVED_SET` rebuilt from the retained lineage records like
+every other derived row.
+
 ### 1.2 The cursor
 
 A cursor names exactly one document and exactly one version:
@@ -300,11 +308,11 @@ explicit.
 - Migrations: `crates/mindcore-sqlite/migrations/0005_projection.sql`, applied by the embedded
   migrator (`crates/mindcore-sqlite/src/store.rs:11`) to every tenant authority database.
 - Statements, the cursor CAS and the `DERIVED_SET` constant: `crates/mindcore-sqlite/src/projection.rs`
+  (a new module beside `entry.rs`; `lib.rs:3-11` declares none of this name today, and `entry.rs`
+  keeps the write-entry rows).
 - The `Supersedes` index rows and their reader: `crates/mindcore-sqlite/src/derived_views.rs`
   (`supersedes_index`, replaced with the rest of the derived set); its migration is
   `crates/mindcore-sqlite/migrations/0008_revocation_and_supersedes.sql`.
-  (a new module beside `entry.rs`; `lib.rs:3-11` declares none of this name today, and `entry.rs`
-  keeps the write-entry rows).
 - Catch-up planning and the apply step: `crates/mindcore-knowledge/src/projection/` (a new module;
   `lib.rs:86-94` declares none today). It is outside the six-module purity list (`lib.rs:11-24`) and
   still names neither the clock nor a pool.
