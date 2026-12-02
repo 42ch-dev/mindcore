@@ -1,6 +1,6 @@
 # ADR: The router is measured by a new post-gate instrument — Zero-Mod versus Core plus router — that never substitutes for Stage 1 and waits on MemReal-Bench's release and licence
 
-Status: proposed — the benchmark both inputs name is unreleased and unlicensed as of 2026-12-02, no router exists to measure, and the trained-model commitment waits on the probe this record specifies
+Status: rejected — replaced on 2026-12-02 by the independent programme record `2026-12-02-router-model-selection-and-benchmark-program.md`, which owns the general-model probe, the probe source, base-model selection and the benchmark mechanism this record folded into one gate-shaped instrument
 Date: 2026-12-02
 Scope: The router benchmark — its owner, class and gate position, its arms, its probe source and the release and licence preconditions on `MemReal-Bench`, the rows it reports, the substitution rules it adds, why model release gates stay outside product acceptance, and when a trained router is decided
 Related: `2026-12-02-active-recall-router-capability.md`, `2026-12-02-dual-speed-recall-orchestration.md`, `2026-12-02-recall-envelope-short-id-validation.md`, `2026-12-02-action-oriented-evidence-rendering.md`, `2026-12-02-routing-trajectory-data-sovereignty.md`, `2026-12-02-consumption-acceptance-and-evaluation.md`, `2026-12-02-stage-1-paired-benchmark-and-stop-or-go-gate.md`, `2026-12-02-stage-2-transfer-validation.md`, `2026-12-02-gated-knowledge-lifecycle-after-s5.md`, `2026-12-02-mod-lifecycle-and-data-sovereignty.md`, `2026-12-02-host-profile-contract.md`

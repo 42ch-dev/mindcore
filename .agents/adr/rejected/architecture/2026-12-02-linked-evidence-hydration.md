@@ -1,6 +1,6 @@
 # ADR: Linked evidence is hydrated one hop after a selection is validated, under the same live predicate — a post-selection step, never a retrieval channel
 
-Status: proposed — the reverse edge and the layered read the hop needs do not exist before S6, Phase 1A has no start set for the walk, and both inputs place it inside the frame as pre-gate work
+Status: rejected — the owner rejected the 1-hop walk on 2026-12-02: the router does not need a reverse-edge hydration mechanism; no reverse edge is written, and the Phase 1A anchor round-trip is unchanged
 Date: 2026-12-02
 Scope: What linked-evidence hydration is and is not — the zero-hop anchor round-trip Phase 1A owns, the one-hop walk from a selected item to its cited source, its prerequisites, the live predicate it runs under, its cap, dedupe and order, and why it is neither a frame stage nor a third retrieval channel
 Related: `2026-12-02-active-recall-router-capability.md`, `2026-12-02-recall-envelope-short-id-validation.md`, `2026-12-02-provenance-anchors-across-kmc.md`, `2026-12-02-read-path-supersession-and-revocation.md`, `2026-12-02-mind-frame-deterministic-assembly.md`, `2026-12-02-mod-lifecycle-and-data-sovereignty.md`, `2026-12-02-egress-policy-and-late-result-revocation.md`, `2026-12-02-production-hardening-and-data-control.md`, `2026-11-27-layered-knowledge-retrieval.md`, `2026-11-27-hybrid-knowledge-index-strategy.md`, `2026-12-02-gated-knowledge-lifecycle-after-s5.md`, `2026-12-02-knowledge-production-and-admission.md`
