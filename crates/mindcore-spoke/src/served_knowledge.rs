@@ -23,6 +23,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use mindcore_base::ids::SpaceId;
+use mindcore_base::knowledge::{
+    source_anchor_missing, source_anchor_required, KnowledgeRevocation,
+};
 use mindcore_knowledge::store::{open_contained, Attribution};
 use mindcore_knowledge::CanonicalCompiler;
 use mindcore_spi::knowledge::{Compiler, DocumentRef};
@@ -122,10 +125,14 @@ pub struct MindKnowledgePort {
     /// project through rather than two roots to read across (`entry/split.rs`, QC1-R2-01).
     repos: Option<Arc<TenantRepos>>,
     store: Arc<dyn ScopedKnowledgePort + Send + Sync>,
+    /// The one-method revocation seam beside the three-method scoped port. Revocation is Fact-only,
+    /// so it reaches the routed storage store directly rather than the document write split.
+    revocation: Arc<dyn KnowledgeRevocation + Send + Sync>,
 }
 
 impl MindKnowledgePort {
-    /// The port over a tenant cache, the tenant repository cache and the storage port it wraps.
+    /// The port over a tenant cache, the tenant repository cache, the storage port it wraps and the
+    /// revocation seam it reaches.
     ///
     /// A read the claim routes to the file store is answered through a read-only view of that
     /// tenant's repository (`tenant-authority.md` §5.1): no recovery, no sentinel write, nothing
@@ -136,13 +143,31 @@ impl MindKnowledgePort {
         authorities: Arc<TenantAuthorities>,
         repos: Arc<TenantRepos>,
         store: Arc<dyn ScopedKnowledgePort + Send + Sync>,
+        revocation: Arc<dyn KnowledgeRevocation + Send + Sync>,
     ) -> Self {
         let repos = Arc::ptr_eq(&authorities, repos.authorities()).then_some(repos);
         Self {
             authorities,
             repos,
             store,
+            revocation,
         }
+    }
+
+    /// Withdraw one live Fact in the admitted scope, authorized on `knowledge_write` and answered
+    /// with its new revision.
+    ///
+    /// Revocation is a separate storage-owned marker, never a supersede: no successor is named, and
+    /// the row, its history and its payload stay readable at their pinned versions. A document id
+    /// owns no row here and answers the routed store's not-found.
+    pub async fn revoke_entry(&self, scope: &Scope, entry_id: &str) -> SpokeResult<u64> {
+        match self.authorize(scope, &[KNOWLEDGE_WRITE]).await {
+            SpokeResult::Ok(_) => {}
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        }
+        self.revocation
+            .revoke_scoped_knowledge_entry(scope, entry_id)
+            .await
     }
 
     /// The tenant the binding selected, before any statement of any kind.
@@ -896,6 +921,9 @@ impl ScopedKnowledgePort for MindKnowledgePort {
         entry: KnowledgeEntry,
         expected_base_revision: Option<u64>,
     ) -> SpokeResult<KnowledgeEntry> {
+        if source_anchor_missing(&entry) {
+            return source_anchor_required(&entry.entry_id);
+        }
         match self
             .authorize(scope, &[KNOWLEDGE_WRITE, KNOWLEDGE_READ])
             .await
@@ -969,6 +997,17 @@ mod tests {
         }
     }
 
+    #[async_trait]
+    impl KnowledgeRevocation for UnusedStore {
+        async fn revoke_scoped_knowledge_entry(
+            &self,
+            _scope: &Scope,
+            _entry_id: &str,
+        ) -> SpokeResult<u64> {
+            refuse()
+        }
+    }
+
     /// QC3-P2-4: `served_head`'s synchronous filesystem and object work runs on the blocking pool,
     /// not on the responder's async worker.
     ///
@@ -987,7 +1026,12 @@ mod tests {
             SpokeResult::Reject(reject) => panic!("acme: {reject:?}"),
         };
         let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
-        let port = MindKnowledgePort::new(Arc::clone(&authorities), repos, Arc::new(UnusedStore));
+        let port = MindKnowledgePort::new(
+            Arc::clone(&authorities),
+            repos,
+            Arc::new(UnusedStore),
+            Arc::new(UnusedStore),
+        );
         // The adapter is never asked to recover anything, so the probe leaves the leaf absent.
         let admitted = Admitted {
             principal: "p_wren".to_string(),
@@ -1077,7 +1121,12 @@ mod tests {
         std::os::unix::fs::symlink("store-a", &leaf).expect("the contained repository link");
 
         let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
-        let port = MindKnowledgePort::new(Arc::clone(&authorities), repos, Arc::new(UnusedStore));
+        let port = MindKnowledgePort::new(
+            Arc::clone(&authorities),
+            repos,
+            Arc::new(UnusedStore),
+            Arc::new(UnusedStore),
+        );
         let admitted = Admitted {
             principal: "p_wren".to_string(),
             authority: Arc::clone(&authority),

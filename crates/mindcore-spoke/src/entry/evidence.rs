@@ -34,8 +34,8 @@ use mindcore_spi::knowledge::{
 };
 use mindcore_sqlite::derived_views::{
     read_cited_shapes, read_decisions, read_review_items, replace_evidence, replace_inbound,
-    write_cited_shapes, Cited, CitedShape, Decision, Evidence, FindingKey, Inbound, Owner,
-    ReviewItem,
+    replace_supersedes, write_cited_shapes, Cited, CitedShape, Decision, Evidence, FindingKey,
+    Inbound, Owner, ReviewItem, Supersedes,
 };
 use mindcore_sqlite::projection::{self, clear_refreshes, read_pending_refreshes};
 use serde_json::{json, Value};
@@ -355,14 +355,17 @@ pub fn retained(store: &GitDocumentStore) -> SpokeResult<Vec<Retained>> {
 
 /// The inbound rows a set of settled records declares: one per move or split binding (§5.1).
 ///
-/// A rename and a delete keep their successor inside the source document, so only a target-carrying
-/// kind has an inbound row. `binding_id` is the enumerated ref plus the binding's source section:
-/// one operation may carry bindings for several source documents, and the primary key names only the
-/// target, so the id is what keeps two of them apart.
+/// A rename, a delete and a supersede keep their successor out of the target-document index, so
+/// only a target-carrying move or split has an inbound row. `binding_id` is the enumerated ref plus
+/// the binding's source section: one operation may carry bindings for several source documents,
+/// and the primary key names only the target, so the id is what keeps two of them apart.
 fn index_of(records: &[&Retained]) -> Vec<Inbound> {
     let mut rows = Vec::new();
     for retained in records {
         for binding in &retained.record.bindings {
+            if !matches!(binding.kind, LineageKind::Move | LineageKind::Split) {
+                continue;
+            }
             let Some(target) = binding.target.as_ref() else {
                 continue;
             };
@@ -370,19 +373,49 @@ fn index_of(records: &[&Retained]) -> Vec<Inbound> {
                 target_collection: target.collection.clone(),
                 target_entry_id: target.entry_id.clone(),
                 target_section_id: binding.to_section.clone(),
-                binding_id: json!([
-                    retained.reference,
-                    binding.document.collection,
-                    binding.document.entry_id,
-                    binding.from_section,
-                ])
-                .to_string(),
+                binding_id: binding_id(retained, binding),
                 source_collection: binding.document.collection.clone(),
                 source_entry_id: binding.document.entry_id.clone(),
             });
         }
     }
     rows
+}
+
+/// The source-first `Supersedes` rows a set of settled records declares: one per binding, keyed by
+/// the section it overturns. A same-document binding (target `None`) names its own document as the
+/// successor's document, so the read predicate never has to reconstruct the target.
+fn supersedes_of(records: &[&Retained]) -> Vec<Supersedes> {
+    let mut rows = Vec::new();
+    for retained in records {
+        for binding in &retained.record.bindings {
+            if binding.kind != LineageKind::Supersedes {
+                continue;
+            }
+            let target = binding.target.as_ref().unwrap_or(&binding.document);
+            rows.push(Supersedes {
+                source_collection: binding.document.collection.clone(),
+                source_entry_id: binding.document.entry_id.clone(),
+                source_section_id: binding.from_section.clone(),
+                binding_id: binding_id(retained, binding),
+                target_collection: target.collection.clone(),
+                target_entry_id: target.entry_id.clone(),
+                target_section_id: binding.to_section.clone(),
+            });
+        }
+    }
+    rows
+}
+
+/// The identity of one binding: the enumerated ref plus the binding's source section.
+fn binding_id(retained: &Retained, binding: &mindcore_spi::knowledge::LineageBinding) -> String {
+    json!([
+        retained.reference,
+        binding.document.collection,
+        binding.document.entry_id,
+        binding.from_section,
+    ])
+    .to_string()
 }
 
 /// The derived index rebuilt from the store's retained records.
@@ -400,6 +433,7 @@ async fn write_index(
     let settled = ok!(settled_records(store, records).await);
     let rows = index_of(&settled);
     ok!(replace_inbound(pool, &rows).await);
+    ok!(replace_supersedes(pool, &supersedes_of(&settled)).await);
     SpokeResult::Ok(rows)
 }
 
@@ -1260,6 +1294,8 @@ async fn declarations(
         let shaped = match binding.kind {
             LineageKind::Rename | LineageKind::Delete => binding.target.is_none(),
             LineageKind::Move | LineageKind::Split => binding.target.is_some(),
+            // A supersede names its successor in the source document or another one.
+            LineageKind::Supersedes => true,
         };
         if !shaped {
             return corrupt(
@@ -1305,7 +1341,14 @@ async fn declarations(
                 section: binding.to_section.clone(),
                 fingerprint: at_head.fingerprints.get(&binding.to_section).cloned(),
             },
-            LineageKind::Move | LineageKind::Split => {
+            // A supersede resolves like a rename inside its own document and like a move across
+            // documents; `target` is `None` exactly for the same-document case.
+            LineageKind::Supersedes if binding.target.is_none() => Successor {
+                document: document.clone(),
+                section: binding.to_section.clone(),
+                fingerprint: at_head.fingerprints.get(&binding.to_section).cloned(),
+            },
+            LineageKind::Move | LineageKind::Split | LineageKind::Supersedes => {
                 let target = binding
                     .target
                     .clone()
@@ -1416,6 +1459,9 @@ fn deleted(
                     successors,
                 ),
                 LineageKind::Split => (FindingKind::SectionSplit, false, false, successors),
+                // A supersede is a declared overturn: the section is gone on purpose, and a
+                // successor with different content is not an automatic repair.
+                LineageKind::Supersedes => (FindingKind::SectionDeleted, true, false, successors),
             }
         }
     };
@@ -1449,13 +1495,14 @@ fn deleted(
 ///
 /// The liveness predicate is the tombstone rule of both tables at once: a `knowledge_entries` row is
 /// retired by its `superseded_by` marker, and a cognition record retires with its carrier, which is
-/// that same marker. A retired owner therefore yields no anchor even though its row and payload stay.
+/// that same marker. A retired or revoked owner therefore yields no anchor even though its row and
+/// payload stay.
 async fn anchors(pool: &SqlitePool, document: &DocumentRef) -> SpokeResult<Vec<Anchor>> {
     let mut found = Vec::new();
 
     let entries = sqlx::query(
         "SELECT collection, entry_id, payload FROM knowledge_entries \
-         WHERE superseded_by IS NULL \
+         WHERE superseded_by IS NULL AND revoked_at IS NULL \
            AND json_extract(payload, '$.source_anchor.extensions.mindcore.document_anchor.collection') = ?1 \
            AND json_extract(payload, '$.source_anchor.extensions.mindcore.document_anchor.entry_id') = ?2",
     )
@@ -1497,7 +1544,7 @@ async fn anchors(pool: &SqlitePool, document: &DocumentRef) -> SpokeResult<Vec<A
     let records = sqlx::query(
         "SELECT r.collection, r.entry_id, r.record_id, r.payload FROM cognition_records r \
          JOIN knowledge_entries k ON k.collection = r.collection AND k.entry_id = r.entry_id \
-         WHERE k.superseded_by IS NULL \
+         WHERE k.superseded_by IS NULL AND k.revoked_at IS NULL \
            AND json_extract(r.payload, '$.extensions.mindcore.document_anchor.collection') = ?1 \
            AND json_extract(r.payload, '$.extensions.mindcore.document_anchor.entry_id') = ?2",
     )

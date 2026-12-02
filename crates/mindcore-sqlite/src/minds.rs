@@ -77,6 +77,8 @@ pub const MIND_ID_INVALID: &str = "MIND_ID_INVALID";
 pub const MIND_COLLECTION_OCCUPIED: &str = "MIND_COLLECTION_OCCUPIED";
 /// `details.reason` of the refusal a registered carrier's supersede answers.
 pub const MIND_CARRIER_CANNOT_BE_SUPERSEDED: &str = "MIND_CARRIER_CANNOT_BE_SUPERSEDED";
+/// `details.reason` of the refusal a registered carrier's revocation answers.
+pub const MIND_CARRIER_CANNOT_BE_REVOKED: &str = "MIND_CARRIER_CANNOT_BE_REVOKED";
 
 /// The collection a Mind's entries and carrier live in: `mind:` and the Mind's id.
 pub fn knowledge_collection_of(id: &MindId) -> String {
@@ -115,6 +117,15 @@ pub(crate) fn carrier_cannot_be_superseded<T>(entry_id: &str) -> SpokeResult<T> 
     invalid_input_with_reason(
         format!("mind carrier {entry_id} cannot be superseded"),
         MIND_CARRIER_CANNOT_BE_SUPERSEDED,
+    )
+}
+
+/// The refusal revoking a registered carrier answers; shared with the knowledge port, which owns
+/// the revocation write.
+pub(crate) fn carrier_cannot_be_revoked<T>(entry_id: &str) -> SpokeResult<T> {
+    invalid_input_with_reason(
+        format!("mind carrier {entry_id} cannot be revoked"),
+        MIND_CARRIER_CANNOT_BE_REVOKED,
     )
 }
 

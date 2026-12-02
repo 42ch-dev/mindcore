@@ -1453,6 +1453,16 @@ fn validate_basis(
                 "basis evidence id {id} is not visible to this deliberation"
             )));
         }
+        let record = snapshot
+            .records
+            .iter()
+            .find(|record| record_id(record) == id)
+            .expect("the visibility check above found the record");
+        if !record_carries_anchor(record) {
+            return Err(invalid_verdict(format!(
+                "basis evidence id {id} carries no source anchor"
+            )));
+        }
         if !cited.iter().any(|record| record.record_id == id) {
             return Err(invalid_verdict(format!(
                 "basis evidence id {id} is not cited in record_ids"
@@ -2429,6 +2439,16 @@ fn record_text(record: &RetainedRecord) -> &str {
         RetainedRecord::LiveRecord(record) => record.content.text.as_str(),
         RetainedRecord::TombstonedRecord(record) => record.content.text.as_str(),
     }
+}
+
+/// Whether the record carries at least one source anchor. A record captured without the anchor
+/// extension never has one, so a judgment resting on it is refused by proposal validation.
+fn record_carries_anchor(record: &RetainedRecord) -> bool {
+    let provenance = match record {
+        RetainedRecord::LiveRecord(record) => &record.provenance,
+        RetainedRecord::TombstonedRecord(record) => &record.provenance,
+    };
+    !provenance.anchors.is_empty()
 }
 
 #[cfg(test)]

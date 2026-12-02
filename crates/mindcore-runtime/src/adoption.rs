@@ -18,7 +18,7 @@ use tokio::sync::Mutex;
 
 use mindcore_base::ids::SpaceId;
 use mindcore_base::knowledge::{
-    adoption_fault as fixed_fault, KnowledgeScope, SERVED_REVISION_BOUND,
+    adoption_fault as fixed_fault, AdoptionWritePort, KnowledgeScope, SERVED_REVISION_BOUND,
 };
 use mindcore_spi::{adopt_knowledge_entry_typed, AdoptionOutcome};
 use mindcore_spoke::authorize_knowledge;
@@ -338,6 +338,15 @@ impl KnowledgeEntryPort for AdoptionDestination<'_, '_, '_> {
         }
         let mut gate = self.gate.lock().await;
         write_entry(&mut gate, self.collection, entry, expected_base_revision).await
+    }
+}
+
+/// The adoption seam: the copy is created through `write_entry` inside the caller's transaction,
+/// so an anchor-less copy never passes the public Fact put gate.
+#[async_trait]
+impl AdoptionWritePort for AdoptionDestination<'_, '_, '_> {
+    async fn write_adopted_entry(&self, entry: KnowledgeEntry) -> SpokeResult<KnowledgeEntry> {
+        self.put_knowledge_entry(entry, None).await
     }
 }
 
@@ -696,7 +705,7 @@ mod tests {
     async fn seed_source(store: &MindStore) {
         let shared = store.knowledge(KnowledgeScope::new(SOURCE_COLLECTION));
         for entry_id in ["ke_source", "ke_retired", "ke_terminal"] {
-            let written = shared.put_knowledge_entry(entry(entry_id), None).await;
+            let written = shared.write_carrier_entry(entry(entry_id), None).await;
             assert!(
                 matches!(written, SpokeResult::Ok(_)),
                 "seed shared/{entry_id}: {written:?}"
@@ -1550,7 +1559,7 @@ mod tests {
         ok(
             store
                 .knowledge(KnowledgeScope::new(DESTINATION_COLLECTION))
-                .put_knowledge_entry(entry("ke_source"), None)
+                .write_carrier_entry(entry("ke_source"), None)
                 .await,
             "seed the destination occupant",
         );
@@ -1620,7 +1629,7 @@ mod tests {
         let destination = store.knowledge(KnowledgeScope::new(DESTINATION_COLLECTION));
         for entry_id in ["ke_slot", "ke_successor"] {
             ok(
-                destination.put_knowledge_entry(entry(entry_id), None).await,
+                destination.write_carrier_entry(entry(entry_id), None).await,
                 "seed the destination occupant",
             );
         }
@@ -1740,7 +1749,7 @@ mod tests {
         assert_eq!(future, "mind:spc_future");
         let seeded = store
             .knowledge(KnowledgeScope::new(&future))
-            .put_knowledge_entry(entry("ke_future"), None)
+            .write_carrier_entry(entry("ke_future"), None)
             .await;
         assert!(
             matches!(seeded, SpokeResult::Ok(_)),

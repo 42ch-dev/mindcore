@@ -246,6 +246,22 @@ pub struct Inbound {
     pub source_entry_id: String,
 }
 
+/// One source-first `Supersedes` row: the section a binding overturns and the successor section
+/// that overturns it.
+///
+/// Keyed by the source because the read predicate asks a section whether it is suppressed, never a
+/// target for its sources. A same-document binding names its own document as the target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Supersedes {
+    pub source_collection: String,
+    pub source_entry_id: String,
+    pub source_section_id: String,
+    pub binding_id: String,
+    pub target_collection: String,
+    pub target_entry_id: String,
+    pub target_section_id: String,
+}
+
 /// One container cache identity: the path, the visible child set and their versions, the
 /// path-derived metadata, the authorization fingerprint and the compiler version.
 ///
@@ -599,6 +615,40 @@ pub async fn replace_inbound(pool: &SqlitePool, rows: &[Inbound]) -> SpokeResult
         }
     }
     ok!(commit(tx, "the inbound index replace transaction").await);
+    SpokeResult::Ok(())
+}
+
+/// The whole `Supersedes` index in one transaction: like the inbound index it is a function of the
+/// retained records, so a pass replaces it rather than merging into it.
+pub async fn replace_supersedes(pool: &SqlitePool, rows: &[Supersedes]) -> SpokeResult<()> {
+    let mut tx = ok!(begin(pool, "the supersedes index replace transaction").await);
+    let cleared = sqlx::query("DELETE FROM supersedes_index")
+        .execute(&mut *tx)
+        .await;
+    if let Err(error) = cleared {
+        return storage("the supersedes index could not be cleared", &error);
+    }
+    for row in rows {
+        let inserted = sqlx::query(
+            "INSERT INTO supersedes_index (\
+                 source_collection, source_entry_id, source_section_id, binding_id, \
+                 target_collection, target_entry_id, target_section_id\
+             ) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&row.source_collection)
+        .bind(&row.source_entry_id)
+        .bind(&row.source_section_id)
+        .bind(&row.binding_id)
+        .bind(&row.target_collection)
+        .bind(&row.target_entry_id)
+        .bind(&row.target_section_id)
+        .execute(&mut *tx)
+        .await;
+        if let Err(error) = inserted {
+            return storage("the supersedes binding could not be written", &error);
+        }
+    }
+    ok!(commit(tx, "the supersedes index replace transaction").await);
     SpokeResult::Ok(())
 }
 

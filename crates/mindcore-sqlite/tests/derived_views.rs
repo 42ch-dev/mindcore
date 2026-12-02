@@ -543,8 +543,8 @@ async fn the_derived_set_drop_never_names_a_decision_table() {
     );
     assert_eq!(
         DERIVED_SET.len(),
-        12,
-        "the projection's seven names, then the derived views' five: {DERIVED_SET:?}"
+        13,
+        "the projection's seven names, then the derived views' six: {DERIVED_SET:?}"
     );
 
     let (_temp, pool) = store().await;
@@ -634,7 +634,7 @@ async fn the_derived_set_drop_never_names_a_decision_table() {
         .expect_result("drop the derived set by name");
     assert_eq!(
         dropped.len(),
-        12,
+        13,
         "every derived table was dropped by the list"
     );
     // The tables outlive the drop: the migrator records both migrations as applied, so a table

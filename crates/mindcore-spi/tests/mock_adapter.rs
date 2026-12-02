@@ -13,10 +13,11 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use mindcore_spi::{
-    adopt_knowledge_entry, AbsorbCandidateOutcome, AdoptionOutcome, CognitiveTaskKind, ContextPack,
-    DefaultPolicy, DeliberateOutcome, DeliberateRequest, DomainLens, Embedder, EmbeddingIdentity,
-    LensOutput, MindCapabilities, MindWorkflows, NoEmbeddings, PolicyDecision, PolicyHook,
-    PromptReasoner, ProposalDraft, Reasoner, SettlementDraft, SpiError, StructuredReasonRequest,
+    adopt_knowledge_entry, AbsorbCandidateOutcome, AdoptionOutcome, AdoptionWritePort,
+    CognitiveTaskKind, ContextPack, DefaultPolicy, DeliberateOutcome, DeliberateRequest,
+    DomainLens, Embedder, EmbeddingIdentity, LensOutput, MindCapabilities, MindWorkflows,
+    NoEmbeddings, PolicyDecision, PolicyHook, PromptReasoner, ProposalDraft, Reasoner,
+    SettlementDraft, SpiError, StructuredReasonRequest,
 };
 use spoke_operations::{spoke_reject, KnowledgeEntryPort, SpokeRejectCode, SpokeResult};
 use spoke_schemas::ops::memory_candidates_review_request::Decision;
@@ -443,6 +444,15 @@ impl KnowledgeEntryPort for MemoryKnowledgeEntries {
         entry.revision = Some(next);
         entries.insert(entry.entry_id.clone(), entry.clone());
         SpokeResult::Ok(entry)
+    }
+}
+
+/// The adoption seam: the mock destination creates the copy on its internal write, never the
+/// public Fact put gate.
+#[async_trait::async_trait]
+impl AdoptionWritePort for MemoryKnowledgeEntries {
+    async fn write_adopted_entry(&self, entry: KnowledgeEntry) -> SpokeResult<KnowledgeEntry> {
+        self.put_knowledge_entry(entry, None).await
     }
 }
 

@@ -11,11 +11,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use mindcore_base::cognition::CARRIER_NAMESPACE;
-use mindcore_base::knowledge::{adoption_anchor, KnowledgeScope};
+use mindcore_base::knowledge::{
+    adoption_anchor, AdoptionWritePort, KnowledgeScope, SOURCE_ANCHOR_REQUIRED,
+};
 use mindcore_spi::{adopt_knowledge_entry, AdoptionOutcome};
 use mindcore_sqlite::{
-    append_cognition, load_retirement_entry, retirement_successors_of, write_entry, MindStore,
-    ScopedKnowledgeStore, SERVED_KNOWLEDGE_LIST_LIMIT,
+    append_cognition, load_retirement_entry, read_entry, retirement_successors_of, write_entry,
+    MindStore, ScopedKnowledgeStore, SERVED_KNOWLEDGE_LIST_LIMIT,
 };
 use serde_json::{json, Map, Value};
 use spoke_operations::{
@@ -100,7 +102,16 @@ fn entry_with(entry_id: &str, summary: &str) -> KnowledgeEntry {
         owner: None,
         revision: None,
         schema_version: NonZeroU64::new(1).expect("non-zero wire baseline"),
-        source_anchor: None,
+        // A Fact put is admitted only with its source anchor; the carrier and adoption paths
+        // write through `write_entry` instead and stay anchor-less by design.
+        source_anchor: Some(
+            serde_json::from_value(json!({
+                "schema_version": 1,
+                "source_id": format!("docs/{entry_id}"),
+                "extensions": {"mindcore": {}},
+            }))
+            .expect("a valid Fact source anchor"),
+        ),
         status: "confirmed".to_string(),
         updated_at: None,
     }
@@ -334,6 +345,61 @@ async fn supersede(
     target: &str,
 ) -> SpokeResult<u64> {
     port.supersede_entry(entry_id, expected, target).await
+}
+
+/// The adoption destination as production composes it: it writes the anchor-less copy through
+/// `write_entry`, not through the Fact put seam, so the copy's exemption belongs to the operation.
+struct AdoptionDestination<'a> {
+    store: &'a MindStore,
+    collection: &'a str,
+}
+
+fn adoption_destination<'a>(store: &'a MindStore, collection: &'a str) -> AdoptionDestination<'a> {
+    AdoptionDestination { store, collection }
+}
+
+#[async_trait]
+impl KnowledgeEntryPort for AdoptionDestination<'_> {
+    async fn get_knowledge_entry(&self, entry_id: &str) -> SpokeResult<KnowledgeEntry> {
+        let mut tx = match self.store.pool().begin().await {
+            Ok(tx) => tx,
+            Err(_) => {
+                return spoke_reject(SpokeRejectCode::InternalError, "begin failed", None);
+            }
+        };
+        read_entry(&mut tx, self.collection, entry_id).await
+    }
+
+    async fn put_knowledge_entry(
+        &self,
+        entry: KnowledgeEntry,
+        expected_base_revision: Option<u64>,
+    ) -> SpokeResult<KnowledgeEntry> {
+        let mut tx = match self.store.pool().begin_with("BEGIN IMMEDIATE").await {
+            Ok(tx) => tx,
+            Err(_) => {
+                return spoke_reject(SpokeRejectCode::InternalError, "begin failed", None);
+            }
+        };
+        let written =
+            match write_entry(&mut tx, self.collection, entry, expected_base_revision).await {
+                SpokeResult::Ok(entry) => entry,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            };
+        match tx.commit().await {
+            Ok(()) => SpokeResult::Ok(written),
+            Err(_) => spoke_reject(SpokeRejectCode::InternalError, "commit failed", None),
+        }
+    }
+}
+
+/// The adoption seam: the copy is created on this destination's internal write, never the
+/// public Fact put gate.
+#[async_trait::async_trait]
+impl AdoptionWritePort for AdoptionDestination<'_> {
+    async fn write_adopted_entry(&self, entry: KnowledgeEntry) -> SpokeResult<KnowledgeEntry> {
+        self.put_knowledge_entry(entry, None).await
+    }
 }
 
 async fn stored_payload(connection: &SqlitePool, entry_id: &str) -> String {
@@ -2971,7 +3037,6 @@ async fn adoption_writes_one_anchored_copy_and_returns_it_on_repeat() {
     let path = database_path("adopt-repeat");
     let store = MindStore::open(&path).await.expect("open store");
     let src = store.knowledge(KnowledgeScope::new("shared"));
-    let dst = store.knowledge(KnowledgeScope::new("wren"));
     let reader = second_connection(&path).await;
 
     let shared_id = "ke_shared_north_gate";
@@ -2987,7 +3052,7 @@ async fn adoption_writes_one_anchored_copy_and_returns_it_on_repeat() {
             "schema_version": 1,
             "source_id": "notes/north-gate.md",
             "label": "the gate log",
-            "extensions": {},
+            "extensions": {"mindcore": {}},
         }))
         .expect("source anchor fixture parses"),
     );
@@ -3007,7 +3072,15 @@ async fn adoption_writes_one_anchored_copy_and_returns_it_on_repeat() {
 
     let destination_id = "ke_wren_north_gate";
     let created = match expect_ok(
-        adopt_knowledge_entry(&src, &dst, SHARED_SCOPE, shared_id, destination_id, 1).await,
+        adopt_knowledge_entry(
+            &src,
+            &adoption_destination(&store, "wren"),
+            SHARED_SCOPE,
+            shared_id,
+            destination_id,
+            1,
+        )
+        .await,
         "first adoption",
     ) {
         AdoptionOutcome::Created(created) => created,
@@ -3046,7 +3119,15 @@ async fn adoption_writes_one_anchored_copy_and_returns_it_on_repeat() {
     assert_eq!(advanced.revision, Some(2));
 
     let repeat = match expect_ok(
-        adopt_knowledge_entry(&src, &dst, SHARED_SCOPE, shared_id, destination_id, 1).await,
+        adopt_knowledge_entry(
+            &src,
+            &adoption_destination(&store, "wren"),
+            SHARED_SCOPE,
+            shared_id,
+            destination_id,
+            1,
+        )
+        .await,
         "repeat at the adopted revision",
     ) {
         AdoptionOutcome::AlreadyPresent(existing) => existing,
@@ -3054,7 +3135,16 @@ async fn adoption_writes_one_anchored_copy_and_returns_it_on_repeat() {
     };
     assert_eq!(as_json(&repeat), as_json(&created));
     assert_eq!(anchor_source_revision(&repeat), Some(1));
-    match adopt_knowledge_entry(&src, &dst, SHARED_SCOPE, shared_id, destination_id, 2).await {
+    match adopt_knowledge_entry(
+        &src,
+        &adoption_destination(&store, "wren"),
+        SHARED_SCOPE,
+        shared_id,
+        destination_id,
+        2,
+    )
+    .await
+    {
         SpokeResult::Reject(reject) => {
             assert_eq!(
                 reject.code,
@@ -3076,7 +3166,15 @@ async fn adoption_writes_one_anchored_copy_and_returns_it_on_repeat() {
 
     assert_eq!(
         expect_reject(
-            adopt_knowledge_entry(&src, &dst, SHARED_SCOPE, shared_id, destination_id, 3).await,
+            adopt_knowledge_entry(
+                &src,
+                &adoption_destination(&store, "wren"),
+                SHARED_SCOPE,
+                shared_id,
+                destination_id,
+                3
+            )
+            .await,
             "a request naming neither revision",
         ),
         SpokeRejectCode::RevisionConflict
@@ -3112,7 +3210,15 @@ async fn adoption_answers_generic_absence_when_the_adopted_source_is_superseded(
         "seed the source",
     );
     let adopted = match expect_ok(
-        adopt_knowledge_entry(&src, &dst, SHARED_SCOPE, shared_id, shared_id, 1).await,
+        adopt_knowledge_entry(
+            &src,
+            &adoption_destination(&store, "wren"),
+            SHARED_SCOPE,
+            shared_id,
+            shared_id,
+            1,
+        )
+        .await,
         "first adoption",
     ) {
         AdoptionOutcome::Created(created) => created,
@@ -3131,7 +3237,15 @@ async fn adoption_answers_generic_absence_when_the_adopted_source_is_superseded(
     let copy_before = stored_row(&reader, "wren", shared_id).await;
 
     expect_source_absent(
-        adopt_knowledge_entry(&src, &dst, SHARED_SCOPE, shared_id, shared_id, 1).await,
+        adopt_knowledge_entry(
+            &src,
+            &adoption_destination(&store, "wren"),
+            SHARED_SCOPE,
+            shared_id,
+            shared_id,
+            1,
+        )
+        .await,
         "a repeat whose source turned superseded",
     );
     assert_eq!(
@@ -3161,7 +3275,15 @@ async fn adoption_answers_one_generic_absence_for_missing_private_and_superseded
     let reader = second_connection(&path).await;
 
     expect_source_absent(
-        adopt_knowledge_entry(&src, &dst, SHARED_SCOPE, "ke_absent", "ke_absent", 1).await,
+        adopt_knowledge_entry(
+            &src,
+            &adoption_destination(&store, "wren"),
+            SHARED_SCOPE,
+            "ke_absent",
+            "ke_absent",
+            1,
+        )
+        .await,
         "a missing source",
     );
 
@@ -3171,7 +3293,15 @@ async fn adoption_answers_one_generic_absence_for_missing_private_and_superseded
         "seed an owner-private source",
     );
     expect_source_absent(
-        adopt_knowledge_entry(&src, &dst, SHARED_SCOPE, "ke_private", "ke_private", 1).await,
+        adopt_knowledge_entry(
+            &src,
+            &adoption_destination(&store, "wren"),
+            SHARED_SCOPE,
+            "ke_private",
+            "ke_private",
+            1,
+        )
+        .await,
         "an owner-private source",
     );
 
@@ -3188,7 +3318,15 @@ async fn adoption_answers_one_generic_absence_for_missing_private_and_superseded
     );
     let superseded_before = stored_row(&reader, "shared", "ke_stage_one").await;
     expect_source_absent(
-        adopt_knowledge_entry(&src, &dst, SHARED_SCOPE, "ke_stage_one", "ke_stage_one", 1).await,
+        adopt_knowledge_entry(
+            &src,
+            &adoption_destination(&store, "wren"),
+            SHARED_SCOPE,
+            "ke_stage_one",
+            "ke_stage_one",
+            1,
+        )
+        .await,
         "a superseded source",
     );
     assert_eq!(
@@ -3228,7 +3366,7 @@ async fn adoption_never_overwrites_a_destination_occupant_or_adopts_a_stale_revi
     );
     match adopt_knowledge_entry(
         &src,
-        &dst,
+        &adoption_destination(&store, "wren"),
         SHARED_SCOPE,
         "ke_shared_gate",
         "ke_shared_gate",
@@ -3274,7 +3412,7 @@ async fn adoption_never_overwrites_a_destination_occupant_or_adopts_a_stale_revi
         expect_reject(
             adopt_knowledge_entry(
                 &src,
-                &dst,
+                &adoption_destination(&store, "wren"),
                 SHARED_SCOPE,
                 "ke_other_scope_gate",
                 "ke_other_scope_gate",
@@ -3302,7 +3440,7 @@ async fn adoption_never_overwrites_a_destination_occupant_or_adopts_a_stale_revi
         expect_reject(
             adopt_knowledge_entry(
                 &src,
-                &dst,
+                &adoption_destination(&store, "wren"),
                 SHARED_SCOPE,
                 "ke_fresh_gate",
                 "ke_fresh_gate",
@@ -3354,7 +3492,7 @@ async fn adoption_answers_occupancy_for_a_superseded_destination_occupant() {
 
     match adopt_knowledge_entry(
         &src,
-        &dst,
+        &adoption_destination(&store, "wren"),
         SHARED_SCOPE,
         "ke_shared_gate",
         "ke_shared_gate",
@@ -3401,7 +3539,7 @@ async fn adoption_drops_a_cognition_module_the_copy_would_not_accept() {
 
     let created = match adopt_knowledge_entry(
         &src,
-        &dst,
+        &adoption_destination(&store, "wren"),
         SHARED_SCOPE,
         "ke_broken_carrier",
         "ke_mine_carrier",
@@ -3493,6 +3631,15 @@ impl KnowledgeEntryPort for RefusingDestination {
     }
 }
 
+/// The adoption seam: the copy is created on this destination's internal write, never the
+/// public Fact put gate.
+#[async_trait::async_trait]
+impl AdoptionWritePort for RefusingDestination {
+    async fn write_adopted_entry(&self, entry: KnowledgeEntry) -> SpokeResult<KnowledgeEntry> {
+        self.put_knowledge_entry(entry, None).await
+    }
+}
+
 /// A source port answering one fixed entry: a stored row is read back with
 /// `modules.cognition.records` projected from its record rows, so only a double can hand adoption a
 /// non-array member.
@@ -3523,14 +3670,24 @@ impl KnowledgeEntryPort for FixedSource {
 /// add a timeout if this test ever hangs in CI.
 struct GatedDestination {
     inner: ScopedKnowledgeStore,
+    /// The adoption path writes through `write_entry`, not the Fact put seam.
+    pool: SqlitePool,
+    collection: String,
     first_absent: Arc<Barrier>,
     saw_empty: AtomicBool,
 }
 
 impl GatedDestination {
-    fn new(inner: ScopedKnowledgeStore, first_absent: Arc<Barrier>) -> Self {
+    fn new(
+        inner: ScopedKnowledgeStore,
+        pool: SqlitePool,
+        collection: &str,
+        first_absent: Arc<Barrier>,
+    ) -> Self {
         Self {
             inner,
+            pool,
+            collection: collection.to_string(),
             first_absent,
             saw_empty: AtomicBool::new(false),
         }
@@ -3562,9 +3719,30 @@ impl KnowledgeEntryPort for GatedDestination {
         entry: KnowledgeEntry,
         expected_base_revision: Option<u64>,
     ) -> SpokeResult<KnowledgeEntry> {
-        self.inner
-            .put_knowledge_entry(entry, expected_base_revision)
-            .await
+        let mut tx = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+            Ok(tx) => tx,
+            Err(_) => {
+                return spoke_reject(SpokeRejectCode::InternalError, "begin failed", None);
+            }
+        };
+        let written =
+            match write_entry(&mut tx, &self.collection, entry, expected_base_revision).await {
+                SpokeResult::Ok(entry) => entry,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            };
+        match tx.commit().await {
+            Ok(()) => SpokeResult::Ok(written),
+            Err(_) => spoke_reject(SpokeRejectCode::InternalError, "commit failed", None),
+        }
+    }
+}
+
+/// The adoption seam: the copy is created on this destination's internal write, never the
+/// public Fact put gate.
+#[async_trait::async_trait]
+impl AdoptionWritePort for GatedDestination {
+    async fn write_adopted_entry(&self, entry: KnowledgeEntry) -> SpokeResult<KnowledgeEntry> {
+        self.put_knowledge_entry(entry, None).await
     }
 }
 
@@ -3580,10 +3758,14 @@ async fn two_handles_adopt_one_copy_and_agree_on_it() {
     let first_absent = Arc::new(Barrier::new(2));
     let left_gated = GatedDestination::new(
         left_store.knowledge(KnowledgeScope::new("wren")),
+        left_store.pool(),
+        "wren",
         Arc::clone(&first_absent),
     );
     let right_gated = GatedDestination::new(
         right_store.knowledge(KnowledgeScope::new("wren")),
+        right_store.pool(),
+        "wren",
         first_absent,
     );
     let reader = second_connection(&path).await;
@@ -3647,5 +3829,218 @@ async fn two_handles_adopt_one_copy_and_agree_on_it() {
     reader.close().await;
     left_store.close().await;
     right_store.close().await;
+    remove_database(&path);
+}
+
+/// A revocation advances the store-level `knowledge_rev` and removes the row from every live
+/// surface, so a watermark taken before the revocation cannot reproduce it afterwards.
+///
+/// The advance rides the existing `AFTER UPDATE OF revision ON knowledge_entries` trigger:
+/// `revoke_entry` writes `revoked_at`, the advanced `revision` and the payload in one UPDATE, so
+/// the trigger sees the revision change and moves the counter. No second trigger is needed.
+#[tokio::test]
+async fn a_revocation_advances_knowledge_rev_and_hides_the_entry() {
+    let path = database_path("revocation-watermark");
+    let store = MindStore::open(&path).await.expect("open store");
+    let port = store.knowledge(KnowledgeScope::new("wren"));
+
+    expect_ok(
+        port.put_knowledge_entry(entry_with("ke_revoked", "withdraw me"), None)
+            .await,
+        "create the entry to revoke",
+    );
+    expect_ok(
+        port.put_knowledge_entry(entry_with("ke_live", "stay"), None)
+            .await,
+        "create a live entry",
+    );
+
+    let watermark: i64 = sqlx::query_scalar("SELECT rev FROM knowledge_rev WHERE id = 1")
+        .fetch_one(&store.pool())
+        .await
+        .expect("read the store-level watermark");
+    assert_eq!(watermark, 2, "two inserts advanced the counter");
+
+    let revision = expect_ok(port.revoke_entry("ke_revoked").await, "revoke the entry");
+    assert_eq!(revision, 2, "the revocation advances the entry revision");
+
+    let advanced: i64 = sqlx::query_scalar("SELECT rev FROM knowledge_rev WHERE id = 1")
+        .fetch_one(&store.pool())
+        .await
+        .expect("read the store-level watermark after revocation");
+    assert_eq!(
+        advanced,
+        watermark + 1,
+        "the existing revision trigger advanced knowledge_rev"
+    );
+
+    let listed = expect_ok(port.list_entries().await, "list live entries");
+    assert!(
+        listed.iter().all(|entry| entry.entry_id != "ke_revoked"),
+        "a revoked entry is absent from the live list: {listed:?}"
+    );
+    assert_eq!(
+        expect_reject(
+            port.get_knowledge_entry("ke_revoked").await,
+            "get the revoked entry"
+        ),
+        SpokeRejectCode::KnowledgeEntryNotFound,
+        "a revoked entry answers as absent by id"
+    );
+    let pinned = expect_ok(
+        port.get_entry_at_revision("ke_revoked", 1).await,
+        "replay the revoked entry at its pinned revision",
+    );
+    assert_eq!(
+        pinned.entry_id, "ke_revoked",
+        "the revoked row's history stays readable at its pinned revision"
+    );
+    assert_eq!(
+        expect_reject(port.revoke_entry("ke_revoked").await, "revoke twice"),
+        SpokeRejectCode::InvalidInput,
+        "an already revoked entry cannot be revoked again"
+    );
+    store.close().await;
+}
+
+/// PAC: a Fact put without `source_anchor.extensions.mindcore` is refused by name, and the refusal
+/// stores nothing. The character carrier and the adopted copy are the exempt boundaries.
+#[tokio::test]
+async fn an_anchorless_fact_put_is_refused_and_stores_nothing() {
+    let path = database_path("anchorless-fact");
+    let store = MindStore::open(&path).await.expect("open store");
+    let port = store.knowledge(KnowledgeScope::new("wren"));
+
+    let mut entry = entry_with("ke_unanchored", "no provenance");
+    entry.source_anchor = None;
+    let reject = match port.put_knowledge_entry(entry, None).await {
+        SpokeResult::Ok(value) => panic!("an anchor-less Fact must be refused, got {value:?}"),
+        SpokeResult::Reject(reject) => reject,
+    };
+    assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
+    assert_eq!(
+        reject
+            .details
+            .as_ref()
+            .and_then(|details| details.get("reason"))
+            .and_then(Value::as_str),
+        Some(SOURCE_ANCHOR_REQUIRED),
+        "the refusal names the missing source anchor"
+    );
+    // `adoption_anchor` is payload-settable and grants no exemption: only the adoption operation,
+    // which writes through `write_entry`, may create an anchor-less copy.
+    let mut smuggled = entry_with("ke_smuggled", "smuggled anchor");
+    smuggled.source_anchor = None;
+    smuggled.adoption_anchor = adoption_anchor(SHARED_SCOPE, "ke_shared_gate", 1);
+    let reject = match port.put_knowledge_entry(smuggled, None).await {
+        SpokeResult::Ok(value) => {
+            panic!("an adopted-anchor Fact must still need its anchor, got {value:?}")
+        }
+        SpokeResult::Reject(reject) => reject,
+    };
+    assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
+    assert_eq!(
+        reject
+            .details
+            .as_ref()
+            .and_then(|details| details.get("reason"))
+            .and_then(Value::as_str),
+        Some(SOURCE_ANCHOR_REQUIRED),
+        "setting adoption_anchor does not bypass the Fact anchor requirement"
+    );
+    // A character entry through the public seam is still a Fact put: no entry_type exempts it.
+    let mut character = entry_with("ke_character", "carrier-shaped Fact");
+    character.entry_type = "character".to_string();
+    character.source_anchor = None;
+    let reject = match port.put_knowledge_entry(character, None).await {
+        SpokeResult::Ok(value) => {
+            panic!("a character put must still need its anchor, got {value:?}")
+        }
+        SpokeResult::Reject(reject) => reject,
+    };
+    assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
+    assert_eq!(
+        reject
+            .details
+            .as_ref()
+            .and_then(|details| details.get("reason"))
+            .and_then(Value::as_str),
+        Some(SOURCE_ANCHOR_REQUIRED),
+        "an entry_type does not exempt a public put"
+    );
+    let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM knowledge_entries")
+        .fetch_one(&store.pool())
+        .await
+        .expect("count entries");
+    assert_eq!(stored, 0, "a refused put stores nothing");
+    store.close().await;
+    remove_database(&path);
+}
+
+/// PAC: adoption is its own operation, so an anchor-less source adopts successfully and the copy
+/// keeps `source_anchor` absent, while a public put of that very payload is still refused by name.
+#[tokio::test]
+async fn an_anchorless_source_adopts_and_a_public_put_of_the_copy_is_still_refused() {
+    let path = database_path("anchorless-adoption");
+    let store = MindStore::open(&path).await.expect("open store");
+    let shared = store.knowledge(KnowledgeScope::new("shared-collection"));
+    let destination = store.knowledge(KnowledgeScope::new("wren"));
+
+    let mut source = entry_with("ke_shared_gate", "the north gate is shut after dusk");
+    source.source_anchor = None;
+    expect_ok(
+        shared.write_carrier_entry(source, None).await,
+        "seed the anchor-less source",
+    );
+
+    let adopted = match expect_ok(
+        adopt_knowledge_entry(
+            &shared,
+            &destination,
+            "shared-collection",
+            "ke_shared_gate",
+            "ke_adopted_gate",
+            1,
+        )
+        .await,
+        "adopt the anchor-less source",
+    ) {
+        AdoptionOutcome::Created(copy) => copy,
+        other => panic!("the first adoption must create the copy, got {other:?}"),
+    };
+    assert_eq!(adopted.entry_id, "ke_adopted_gate");
+    assert_eq!(adopted.revision, Some(1));
+    assert!(
+        adopted.source_anchor.is_none(),
+        "the copy keeps the source's absent anchor"
+    );
+    assert!(
+        adopted.adoption_anchor.is_some(),
+        "the copy carries its adoption anchor"
+    );
+
+    let mut submitted = adopted.clone();
+    submitted.entry_id = "ke_adopted_gate_public".to_string();
+    let reject = match destination.put_knowledge_entry(submitted, None).await {
+        SpokeResult::Ok(value) => panic!("the public Fact put must refuse it, got {value:?}"),
+        SpokeResult::Reject(reject) => reject,
+    };
+    assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
+    assert_eq!(
+        reject
+            .details
+            .as_ref()
+            .and_then(|details| details.get("reason"))
+            .and_then(Value::as_str),
+        Some(SOURCE_ANCHOR_REQUIRED),
+        "the public put still names the missing source anchor"
+    );
+    let stored: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM knowledge_entries WHERE collection = 'wren'")
+            .fetch_one(&store.pool())
+            .await
+            .expect("count the destination rows");
+    assert_eq!(stored, 1, "the refused put stored nothing");
+    store.close().await;
     remove_database(&path);
 }

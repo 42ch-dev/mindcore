@@ -295,7 +295,11 @@ impl Harness {
         .bind(
             json!({
                 "source_context_ids": ["ctx_a"],
-                "anchors": [],
+                "anchors": [{
+                    "schema_version": 1,
+                    "source_id": format!("docs/{record_id}"),
+                    "extensions": { "mindcore": {} }
+                }],
                 "captured_by": "adapter",
                 "captured_at": NOW
             })
@@ -591,6 +595,13 @@ fn capture(key: &str, text: &str) -> MemoryCaptureRequest {
         "subject_id": SUBJECT,
         "capture_scope": { "visibility": "shared" },
         "content": { "text": text },
+        // Every capture through the production boundary carries its source anchor.
+        "extensions": {
+            "mindcore": {
+                "source_id": format!("docs/{key}"),
+                "quote_span": { "start": 0, "end": text.len() },
+            }
+        },
         "idempotency_key": key,
     }))
     .expect("capture request")

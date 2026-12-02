@@ -26,6 +26,7 @@ use spoke_schemas::{
     MemoryRecordsPromoteResponse, MemoryRecordsUpdateRequest, MemoryRecordsUpdateResponse,
     Principal,
 };
+use std::collections::HashMap;
 
 use mindcore_base::boundary::CallerId;
 use mindcore_base::ids::{SpaceId, SubjectId};
@@ -35,6 +36,7 @@ use mindcore_base::ir::{
     MemoryProfileRow, MemoryRecordIr, MemoryRepository, PlacementSelection, ReceiptRead,
     ReceiptState, RecordSelection, RecordState, ReviewReceiptIr,
 };
+use mindcore_base::knowledge::SOURCE_ANCHOR_REQUIRED;
 
 use crate::admission::{self, Admission, Coverage, Scope};
 use crate::effects;
@@ -69,13 +71,22 @@ pub(crate) fn content_wire(value: &Value) -> AResult<Value> {
     Ok(Value::Object(out))
 }
 
+/// The provenance of one written record.
+///
+/// `anchor` is the capture's required extension anchor: when the request supplies no explicit
+/// `anchors`, this becomes the record's one traceable source. A record written by another path
+/// passes `None` and keeps only what the caller supplied.
 fn provenance_value(
     object: &Map<String, Value>,
     principal: &str,
     now: chrono::DateTime<Utc>,
+    anchor: Option<&Value>,
 ) -> AResult<Value> {
     let anchors = match object.get("anchors") {
-        None | Some(Value::Null) => Value::Array(Vec::new()),
+        None | Some(Value::Null) => match anchor {
+            Some(anchor) => Value::Array(vec![anchor.clone()]),
+            None => Value::Array(Vec::new()),
+        },
         Some(anchors) => anchors.clone(),
     };
     Ok(json!({
@@ -84,6 +95,47 @@ fn provenance_value(
         "captured_by": principal,
         "captured_at": policy::timestamp(now),
     }))
+}
+
+/// The `mindcore` extension namespace a capture's anchor rides in.
+const ANCHOR_NAMESPACE: &str = "mindcore";
+
+/// The anchor a capture must declare: `extensions.mindcore.source_id` and
+/// `extensions.mindcore.quote_span`.
+///
+/// The capture stores it in the record's `provenance.anchors`, which is the carrier the cognition
+/// proposal check reads; a capture that names either key nowhere is refused by name and stores
+/// nothing.
+fn capture_anchor<K>(extensions: Option<&HashMap<K, Map<String, Value>>>) -> AResult<Value>
+where
+    K: std::hash::Hash + Eq + std::ops::Deref<Target = String>,
+{
+    let namespace = extensions.and_then(|extensions| {
+        extensions
+            .iter()
+            .find(|(key, _)| key.as_str() == ANCHOR_NAMESPACE)
+            .map(|(_, member)| member)
+    });
+    let source_id = namespace
+        .and_then(|member| member.get("source_id"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty());
+    let quote_span = namespace
+        .and_then(|member| member.get("quote_span"))
+        .filter(|span| span.is_object());
+    match (source_id, quote_span) {
+        (Some(source_id), Some(quote_span)) => Ok(json!({
+            "schema_version": 1,
+            "source_id": source_id,
+            "span": quote_span,
+            "extensions": {},
+        })),
+        _ => Err(Reject::invalid(
+            "memory.capture request carries no source anchor: \
+             extensions.mindcore.source_id and quote_span are required",
+        )
+        .detail("reason", Value::String(SOURCE_ANCHOR_REQUIRED.to_string()))),
+    }
 }
 
 pub(crate) fn placement_wire(scope: &Scope) -> Value {
@@ -223,6 +275,7 @@ impl MemoryAdapter {
             &request,
             policy::max_content_bytes(),
         ))?;
+        let anchor = capture_anchor(request.extensions.as_ref().map(|extensions| &extensions.0))?;
         let object = wire::object(&raw, "memory.capture request")?;
         let principal_id = principal_id(principal);
         let subject_id = request.subject_id.to_string();
@@ -278,7 +331,7 @@ impl MemoryAdapter {
                     "disposition": classification.disposition,
                     "rationale_codes": classification.rationale_codes,
                 },
-                "provenance": provenance_value(object, principal_id, op.now)?,
+                "provenance": provenance_value(object, principal_id, op.now, Some(&anchor))?,
                 "status": "pending",
                 "proposed": { "kind": kind, "content": content },
                 "created_at": policy::timestamp(op.now),
@@ -637,7 +690,7 @@ impl MemoryAdapter {
             "kind": kind,
             "content": content,
             "scope": placement_wire(&scope),
-            "provenance": provenance_value(object, principal_id, op.now)?,
+            "provenance": provenance_value(object, principal_id, op.now, None)?,
             "created_at": policy::timestamp(op.now),
             "updated_at": policy::timestamp(op.now),
             "revision": 1,

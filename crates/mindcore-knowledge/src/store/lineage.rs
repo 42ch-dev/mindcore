@@ -154,6 +154,12 @@ fn validate_shape(record: &LineageRecord) -> Result<(), KnowledgeError> {
                     binding.from_section
                 )))
             }
+            (LineageKind::Supersedes, _) if binding.to_section.is_empty() => {
+                return Err(context(format!(
+                    "declares a supersede of section {} with no successor section",
+                    binding.from_section
+                )))
+            }
             _ => {}
         }
 
@@ -205,7 +211,10 @@ fn validate_shape(record: &LineageRecord) -> Result<(), KnowledgeError> {
         let count = counts.get(section).copied().unwrap_or(0);
         let legal = match kind {
             LineageKind::Split => count >= 2,
-            LineageKind::Rename | LineageKind::Move | LineageKind::Delete => count == 1,
+            LineageKind::Rename
+            | LineageKind::Move
+            | LineageKind::Delete
+            | LineageKind::Supersedes => count == 1,
         };
         if !legal {
             let expected = if *kind == LineageKind::Split {

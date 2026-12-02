@@ -31,6 +31,7 @@ The derived set is named and disjoint from authoritative state:
 | `sections` | one row per section: id, kind, byte range, title, span digest, fingerprint | the compiled document |
 | `document_index` | document-level lexical input: title, summary, token set with positions | compiled document |
 | `section_index` | section-level lexical input: section text, token set with positions | compiled sections |
+| `supersedes_index` | one row per `Supersedes` binding the retained lineage records carry: the source section it overturns and the successor section it names | retained lineage records; a same-document binding (target `None`) indexes its own document as the target |
 | `vectors` | one row per section: embedding, `provider`, `model`, `model_version`, `dimensions` | compiled section plus an embedding provider; the row is written only when a provider exists |
 | `projection_cursors` | one row per document: projected version, commit, compiler version, index readiness | advanced by apply only |
 | `projection_meta` | the compiler version the projection was last rebuilt for | the release the process runs |
@@ -246,11 +247,13 @@ under the current version's identity.
 A rebuild drops the derived set by name and replays each head from its root. The names live in one
 constant, `DERIVED_SET` in `crates/mindcore-sqlite/src/projection.rs`: this plan writes the seven
 core names (`documents`, `sections`, `document_index`, `section_index`, `vectors`,
-`projection_cursors`, `projection_meta`) and the derived-views plan appends its three
-(`finding_evidence`, `lineage_inbound`, `container_cache_keys`) when its migration lands. The drop
+`projection_cursors`, `projection_meta`) and later migrations append six (`finding_evidence`,
+`anchor_cited_shapes`, `lineage_inbound`, `supersedes_index`, `container_cache_keys`,
+`projection_refresh_pending`) — `0006` for the derived views and review state, `0007` for the
+refresh obligations and `0008` for the `Supersedes` index — thirteen names in all. The drop
 enumerates `sqlite_master` and takes the intersection with the constant, so the list may name a
-table the database does not hold yet and the rebuild is safe on a tenant that has `0005` without
-`0006` (compass D17).
+table the database does not hold yet and the rebuild is safe on a tenant that has `0005` without a
+later file (compass D17).
 
 Authoritative tables (`finding_review_decisions`, `write_intents`, receipts, claims) are excluded by
 construction and never appear in the constant.
@@ -297,6 +300,9 @@ explicit.
 - Migrations: `crates/mindcore-sqlite/migrations/0005_projection.sql`, applied by the embedded
   migrator (`crates/mindcore-sqlite/src/store.rs:11`) to every tenant authority database.
 - Statements, the cursor CAS and the `DERIVED_SET` constant: `crates/mindcore-sqlite/src/projection.rs`
+- The `Supersedes` index rows and their reader: `crates/mindcore-sqlite/src/derived_views.rs`
+  (`supersedes_index`, replaced with the rest of the derived set); its migration is
+  `crates/mindcore-sqlite/migrations/0008_revocation_and_supersedes.sql`.
   (a new module beside `entry.rs`; `lib.rs:3-11` declares none of this name today, and `entry.rs`
   keeps the write-entry rows).
 - Catch-up planning and the apply step: `crates/mindcore-knowledge/src/projection/` (a new module;
