@@ -189,17 +189,27 @@ async fn publish_batch_with(
         return Err(KnowledgeError::AlreadyExists(operation.key()));
     }
 
-    // Steps 8 and 9: the lineage record the caller names must be the one this
-    // operation will decide under, its declared shapes must hold, and it must be
-    // stored before the decision.
-    if let Some(record) = record {
-        if record.operation_id != operation.key() {
-            return Err(KnowledgeError::InvalidDocument(
-                "lineage operation id".to_owned(),
-            ));
+    // Steps 8 and 9: the declaration this decision would activate must hold before the
+    // decision. A caller-supplied record must name this operation, its shape and successors
+    // must hold, and it must be stored. When the caller names none, the record the operation
+    // already retains from `write_lineage` is that declaration — settlement would index it —
+    // so it is validated by the same rules instead of being decided over unchecked.
+    let retained = match record {
+        Some(record) => {
+            if record.operation_id != operation.key() {
+                return Err(KnowledgeError::InvalidDocument(
+                    "lineage operation id".to_owned(),
+                ));
+            }
+            None
         }
+        None => lineage::read_of(repo, &operation).await?,
+    };
+    if let Some(record) = record.or(retained.as_ref()) {
         lineage::validate_shape(record)?;
         require_successor_sections(repo, record, &targets)?;
+    }
+    if let Some(record) = record {
         lineage::require_stored(repo, record, &operation).await?;
     }
 
@@ -795,6 +805,163 @@ mod tests {
             1,
             "the valid publication writes the successor version"
         );
+    }
+
+    /// A record retained by a `write_lineage` that never decided is the declaration a later
+    /// `publish_batch` without a record would activate and settlement would index. It is
+    /// validated too: an absent successor refuses before the decision, the head or the index,
+    /// and a retained declaration that names a real successor still publishes.
+    #[tokio::test]
+    async fn a_retained_supersede_of_an_absent_successor_refuses_before_any_write() {
+        let (_dir, store) = store().await;
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let document = entry("retained-supersede");
+        let absent = stage_one(
+            &store,
+            &attempt,
+            &document,
+            None,
+            b"# Doc\n\n## Alpha {#alpha kind=note}\n\nold\n",
+        )
+        .await;
+        let retained = LineageRecord {
+            operation_id: "op-retained-absent".to_owned(),
+            bindings: vec![LineageBinding {
+                document: document.clone(),
+                from_section: "alpha".to_owned(),
+                to_section: "beta".to_owned(),
+                kind: LineageKind::Supersedes,
+                target: None,
+            }],
+        };
+        store
+            .write_lineage(&retained)
+            .await
+            .expect("the retained record");
+
+        assert!(matches!(
+            store
+                .publish_batch(
+                    "op-retained-absent",
+                    &attempt,
+                    std::slice::from_ref(&absent),
+                    None,
+                    false,
+                )
+                .await,
+            Err(mindcore_spi::knowledge::KnowledgeError::InvalidDocument(reason))
+                if reason.contains("beta")
+        ));
+        assert!(store
+            .repo()
+            .read_ref(&crate::store::refs::batch("op-retained-absent").expect("the decision ref"))
+            .expect("read")
+            .is_none());
+        assert_eq!(
+            store.head(&document).await.expect("head"),
+            None,
+            "a refused retained successor moves no head"
+        );
+        assert!(
+            !store
+                .settled_for_ref(
+                    &crate::store::refs::lineage("op-retained-absent").expect("the lineage ref")
+                )
+                .expect("settled"),
+            "a retained declaration the decision never activated is not indexed"
+        );
+
+        let present = stage_one(
+            &store,
+            &attempt,
+            &document,
+            None,
+            b"# Doc\n\n## Alpha {#alpha kind=note}\n\nold\n\n## Beta {#beta kind=note}\n\nnew\n",
+        )
+        .await;
+        let valid = LineageRecord {
+            operation_id: "op-retained-present".to_owned(),
+            ..retained
+        };
+        store
+            .write_lineage(&valid)
+            .await
+            .expect("the retained record");
+        let outcome = store
+            .publish_batch(
+                "op-retained-present",
+                &attempt,
+                std::slice::from_ref(&present),
+                None,
+                false,
+            )
+            .await
+            .expect("a retained successor that exists publishes");
+        assert!(outcome.is_committed());
+        assert_eq!(
+            store
+                .head(&document)
+                .await
+                .expect("head")
+                .expect("the valid publication writes a head")
+                .version,
+            1
+        );
+    }
+
+    /// The retained read is typed: a qualified operation's key contains `/`, so re-parsing it
+    /// as a bare id would read a different operation (or refuse the id) and skip the check.
+    #[tokio::test]
+    async fn a_retained_supersede_under_a_qualified_operation_refuses_before_any_write() {
+        let (_dir, store) = store().await;
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let operation =
+            crate::store::refs::operation_id("principal", "request").expect("operation");
+        let document = entry("retained-qualified");
+        let candidate = stage_one(
+            &store,
+            &attempt,
+            &document,
+            None,
+            b"# Doc\n\n## Alpha {#alpha kind=note}\n\nold\n",
+        )
+        .await;
+        let retained = LineageRecord {
+            operation_id: operation.key(),
+            bindings: vec![LineageBinding {
+                document: document.clone(),
+                from_section: "alpha".to_owned(),
+                to_section: "beta".to_owned(),
+                kind: LineageKind::Supersedes,
+                target: None,
+            }],
+        };
+        crate::store::lineage::require_stored(store.repo(), &retained, &operation)
+            .await
+            .expect("the retained record lives under the qualified ref");
+
+        assert!(matches!(
+            store
+                .publish_batch_typed(
+                    &operation,
+                    &attempt,
+                    std::slice::from_ref(&candidate),
+                    None,
+                    false,
+                )
+                .await,
+            Err(mindcore_spi::knowledge::KnowledgeError::InvalidDocument(reason))
+                if reason.contains("beta")
+        ));
+        assert!(store
+            .repo()
+            .read_ref(&crate::store::refs::batch_of(&operation).expect("the decision ref"))
+            .expect("read")
+            .is_none());
+        assert_eq!(store.head(&document).await.expect("head"), None);
+        assert!(!store
+            .settled_for_ref(&store.lineage_ref(&operation).expect("the lineage ref"))
+            .expect("settled"));
     }
 
     #[tokio::test]
