@@ -53,13 +53,13 @@ Two questions the inputs leave open are the ones that matter most: a trained wei
 
 ## Acceptance criteria
 
-- No trajectory sink, store or format exists in Phase 1A or before Phase 1B (grep-able); no default configuration captures anything.
+- No trajectory sink, store or format exists in Phase 1A or before Phase 1B (grep-able) — the Phase 1A half is the kernel boundary record's exclusion-list row; no default configuration captures anything.
 - With capture enabled under a valid egress grant to the sink's destination class and a recorded consent, a routed call writes one trajectory carrying no stable id and no consumer identifier field; with either absent it writes none, and the routed pack is byte-identical to a captured run's.
-- The egress record names a sink destination class beside its model classes, and a trajectory write is refused by name when no granted destination class covers that sink.
+- The sink destination class and its named refusal are the egress record's row (`2026-12-02-egress-policy-and-late-result-revocation.md`).
 - Two consumers' sinks are disjoint; no kernel path reads one consumer's sink on another's behalf.
 - An entry past its retention bound is purged; a forget intent names the sink in its cloud-copy receipt; a retained copy is named in a replay report.
 - No kernel read path, rank, Mod or frame item consults a trajectory (grep).
-- A training run on captured trajectories is a dated owner decision per consumer, recorded before the run; a changed `RouterIdentity` leaves the router *not yet ablated* on every surface.
+- A training run on captured trajectories is a dated owner decision per consumer, recorded before the run; the re-ablation a changed `RouterIdentity` causes is the router capability record's row.
 - These rows appear in the acceptance matrix of `2026-12-02-consumption-acceptance-and-evaluation.md` with this record as owner, at position Phase 1B.
 
 ## Risks

@@ -3,8 +3,7 @@
 Status: proposed — the vocabulary is a knowledge-layer convention that must be checked against the stored corpus before it is frozen, and the reserve and overflow contract is untested until the Stage 1 kernel exists
 Date: 2026-12-02
 Scope: How a hard constraint is recognised in stored data, which constraints are applicable, how they are loaded, the reserved budget they are loaded into, what a frame reports when they do not fit, and who may dispose of an overflow
-Related: `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-mind-frame-deterministic-assembly.md`, `2026-12-02-read-path-supersession-and-revocation.md`, `2026-12-02-stage-1-paired-benchmark-and-stop-or-go-gate.md`, `2026-12-02-gated-knowledge-lifecycle-after-s5.md`, `2026-11-27-layered-knowledge-retrieval.md`, `2026-11-27-canonical-knowledge-format.md`, `2026-11-27-derived-knowledge-indexes.md`
-Related: `2026-12-02-active-recall-router-capability.md`, `2026-12-02-recall-envelope-short-id-validation.md`, `2026-12-02-action-oriented-evidence-rendering.md`
+Related: `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-mind-frame-deterministic-assembly.md`, `2026-12-02-read-path-supersession-and-revocation.md`, `2026-12-02-stage-1-paired-benchmark-and-stop-or-go-gate.md`, `2026-12-02-gated-knowledge-lifecycle-after-s5.md`, `2026-11-27-layered-knowledge-retrieval.md`, `2026-11-27-canonical-knowledge-format.md`, `2026-11-27-derived-knowledge-indexes.md`, `2026-12-02-active-recall-router-capability.md`, `2026-12-02-recall-envelope-short-id-validation.md`, `2026-12-02-action-oriented-evidence-rendering.md`
 
 ## Problem
 
@@ -86,7 +85,7 @@ RELEASE           <- one final transaction re-reads grants and snapshot; a moved
 - A retired or revoked rule is never loaded; a rule with an undecidable suppression sets `conflict_pending` and is not loaded.
 - `recall_context` answers with byte-identical wire shape.
 - Track U's reserve-and-overflow check passes 100% on the Stage 1 fixture set, which contains at least one squeeze case.
-- No tier, level or second reserved class exists beside the three spellings (grep over the kernel crates); no frame slot carries an authorization scope; post-gate, a routed pack's `directives` never enter `M1`.
+- No tier, level or second reserved class exists beside the three spellings (grep over the kernel crates); no frame slot carries an authorization scope; post-gate, a routed pack's `directives` never enter `M1` — the router capability record's hard-part parity row.
 
 ## Risks
 

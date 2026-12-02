@@ -44,11 +44,11 @@ The signals do not exist where the probe is placed. PAD values are a `CognitiveM
 
 - The kernel exposes no trigger type, no dual-speed mode and no `host_ext` key beyond `correlation_id` and `timestamp` (grep and static check); a request carrying a force-deep key is refused by name.
 - A Zero-Mod host's probe runs from the declared inputs only; with no `CognitiveMod` loaded no vital reaches it, and no probe reads `mod_state` (grep).
-- A deep read is an explicit `route_recall` call; the fast path makes zero router calls (counting double).
+- A deep read is an explicit `route_recall` call; the fast path makes zero router calls — the router capability record's zero-call row.
 - The trigger rate is a count-based report; no log line or trajectory written for the rate carries envelope content.
-- A host that uses dual-speed leaves `recall_context`'s wire shape and `assemble_mind_frame`'s output byte-unchanged.
+- A host that uses dual-speed leaves `recall_context`'s wire shape and `assemble_mind_frame`'s output byte-unchanged — the same zero-call row.
 - The measured fast-path share appears in the router benchmark's report as a reported row with no threshold.
-- Phase 1A contains no trigger (grep-able); the Stage 1 harness calls one path per arm.
+- Phase 1A contains no trigger — the kernel boundary record's exclusion-list row; the Stage 1 harness calls one path per arm.
 - These rows appear in the acceptance matrix of `2026-12-02-consumption-acceptance-and-evaluation.md` with this record as owner, at position post-gate.
 
 ## Risks

@@ -49,9 +49,9 @@ Input A's titles are the protocol baseline; Input B's second title names one con
 - No kernel crate's signature returns prompt text (static check); `MindFrame` and `RoutedPack` carry no rendered text.
 - The reference renderer is pure: the same input yields byte-identical text in two processes; it performs no I/O and calls no provider.
 - The emitted order is confirmed evidence and hard boundaries, then directives, then tentative intent and the guard; an `abstain` route leaves the last two parts empty, a dropped route (`route_degrade` set) likewise, and a halted frame or `RoutedPack` renders part 1 alone.
-- A directive never appears in `M1` or in `RoutedPack`'s hard part; `rule_overflow` and `overflow_halt` are untouched by any route; `RoutedPack`'s hard part is byte-identical to `assemble_mind_frame`'s `M1` for the same inputs and `now`.
+- A directive never enters `M1` or the reserve, and no route touches `rule_overflow`, `overflow_halt` or the hard part — the router capability record's hard-part parity row; this record adds no row of its own for it.
 - The renderer's output names no consumer and compiles nothing beyond what the frame and the route carry (the anti-corruption grep over its module).
-- Phase 1A contains no renderer (grep-able).
+- Phase 1A contains no renderer — the kernel boundary record's exclusion-list row.
 - These rows appear in the acceptance matrix of `2026-12-02-consumption-acceptance-and-evaluation.md` with this record as owner, at position post-gate.
 
 ## Risks

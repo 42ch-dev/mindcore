@@ -49,7 +49,7 @@ Phase 1A already owes a hydration: U1's anchor round-trip, where every packed it
 
 ## Acceptance criteria
 
-- Phase 1A: only the anchor round-trip exists; no reverse-edge index and no resolver exist in the build (grep-able); the reverse edge and the resolver appear in the kernel boundary's exclusion list.
+- Phase 1A builds only the anchor round-trip — no reverse-edge index and no resolver — the kernel boundary record's exclusion-list row.
 - After S6: a selected item with `provenance_refs` yields its cited sources' bytes, each hashing to its `span_digest`; a cited source that is suppressed, revoked or outside the admitted read set yields nothing and no count or error discloses it.
 - An item the pack already carries is not duplicated; two spans of one source are both kept.
 - The cap holds; items beyond it are named in `truncated[]`; no item is cut.

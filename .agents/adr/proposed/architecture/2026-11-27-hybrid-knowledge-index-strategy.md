@@ -3,8 +3,7 @@
 Status: proposed — S5 delivered the projection rows this strategy queries but no ranked search exists; the search and fusion mechanism is built before the Stage 1 gate as a component every arm shares, and its corpus-scale evaluation and accelerator gate wait behind it
 Date: 2026-11-27
 Scope: The two retrieval channels, the visible candidate set they share, the document-level and section-level indexes, how results are fused and ordered, the RetrievalMod slot boundary, which part is built before the Stage 1 gate, when a heavier vector index may be adopted, and what sits beside the channels without being one — the post-gate router, 1-hop linked-evidence hydration and ACT-R
-Related: `2026-11-27-derived-knowledge-indexes.md`, `2026-11-27-layered-knowledge-retrieval.md`, `2026-12-02-gated-knowledge-lifecycle-after-s5.md`, `2026-12-02-mind-frame-deterministic-assembly.md`, `2026-12-02-hard-constraint-reserve-and-rule-overflow.md`, `2026-12-02-read-path-supersession-and-revocation.md`, `2026-12-02-zero-mod-core-kernel-boundary.md`
-Related: `2026-12-02-linked-evidence-hydration.md`, `2026-12-02-active-recall-router-capability.md`, `2026-12-02-mod-lifecycle-and-data-sovereignty.md`
+Related: `2026-11-27-derived-knowledge-indexes.md`, `2026-11-27-layered-knowledge-retrieval.md`, `2026-12-02-gated-knowledge-lifecycle-after-s5.md`, `2026-12-02-mind-frame-deterministic-assembly.md`, `2026-12-02-hard-constraint-reserve-and-rule-overflow.md`, `2026-12-02-read-path-supersession-and-revocation.md`, `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-linked-evidence-hydration.md`, `2026-12-02-active-recall-router-capability.md`, `2026-12-02-mod-lifecycle-and-data-sovereignty.md`
 
 ## Problem
 

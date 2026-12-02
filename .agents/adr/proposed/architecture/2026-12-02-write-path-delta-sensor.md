@@ -53,7 +53,7 @@ Without a decision the sensor becomes a second writer, a correction bypasses rev
 - A strength that is not an integer is refused; no continuous value appears in a proposal.
 - Before Phase 1B a reviewed sensor correction has no validity row; after it, `expires_at` is set only by the boundary from the declared term and a payload sets no marker.
 - A frame released before the review lands does not carry the correction; the next frame does.
-- Phase 1A contains no `Delta` task kind (grep-able).
+- Phase 1A contains no `Delta` task kind — the kernel boundary record's exclusion-list row.
 - These rows appear in the acceptance matrix of `2026-12-02-consumption-acceptance-and-evaluation.md` with this record as owner, at position post-gate, with the term at Phase 1B.
 
 ## Risks
