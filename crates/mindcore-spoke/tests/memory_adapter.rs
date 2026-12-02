@@ -737,7 +737,7 @@ async fn capture_preserves_original_member_presence() {
                 "schema_version": 1,
                 "source_id": "test-source",
                 "span": { "start": 0, "end": 1 },
-                "extensions": {}
+                "extensions": { "mindcore": { "quote_span": { "start": 0, "end": 1 } } }
             }
         ]),
         "the supplied anchor is kept first and the required capture anchor is appended"
@@ -787,7 +787,7 @@ async fn capture_with_an_explicit_empty_anchor_list_keeps_the_required_anchor() 
             "schema_version": 1,
             "source_id": "test-source",
             "span": { "start": 0, "end": 1 },
-            "extensions": {}
+            "extensions": { "mindcore": { "quote_span": { "start": 0, "end": 1 } } }
         }]),
         "an explicit empty list still carries the validated capture anchor"
     );
@@ -858,7 +858,7 @@ async fn capture_with_the_required_anchor_already_supplied_does_not_duplicate_it
         "schema_version": 1,
         "source_id": "test-source",
         "span": { "start": 0, "end": 1 },
-        "extensions": {}
+        "extensions": { "mindcore": { "quote_span": { "start": 0, "end": 1 } } }
     });
     let request = json!({
         "space_id": SPACE,
