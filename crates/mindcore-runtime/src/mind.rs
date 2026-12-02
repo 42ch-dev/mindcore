@@ -23,6 +23,7 @@ use serde_json::{json, Map, Value};
 use mindcore_base::boundary::CallerId;
 use mindcore_base::ids::{MindId, SpaceId};
 use mindcore_base::ir::{MemoryRepository, ReceiptKey, ReceiptRead};
+use mindcore_base::knowledge::{fact_put_needs_anchor, source_anchor_required};
 use mindcore_spi::{
     DeliberateOutcome, DeliberateRequest, MindWorkflows, SpiError, SpiMindWorkflows,
 };
@@ -74,6 +75,10 @@ pub struct Capture<'a> {
     pub occurred_at: Option<DateTime<Utc>>,
     pub kind_hint: Option<&'a str>,
     pub idempotency_key: &'a str,
+    /// The wire `extensions` bag, passed through unchanged. The production boundary reads the
+    /// `mindcore` namespace's `source_id` and `quote_span` from it, so a capture without them is
+    /// refused by name.
+    pub extensions: Option<&'a Value>,
 }
 
 /// One memory recall in plain arguments; the handle renders the wire body with the Mind's
@@ -222,6 +227,9 @@ impl Mind {
         }
         if let Some(occurred_at) = capture.occurred_at {
             object.insert("occurred_at".to_string(), json!(occurred_at));
+        }
+        if let Some(extensions) = capture.extensions {
+            object.insert("extensions".to_string(), extensions.clone());
         }
 
         let mut transaction = match self.pool.begin_with("BEGIN IMMEDIATE").await {
@@ -373,6 +381,28 @@ impl Mind {
                 SpiError::Settlement(reject) => SpokeResult::Reject(reject),
                 other => retryable_internal(format!("knowledge admission failed: {other}")),
             };
+        }
+        let stored = match read_entry(
+            &mut transaction,
+            &self.row.knowledge.collection,
+            &entry.entry_id,
+        )
+        .await
+        {
+            SpokeResult::Ok(stored) => Some(stored),
+            SpokeResult::Reject(reject)
+                if reject.code == SpokeRejectCode::KnowledgeEntryNotFound =>
+            {
+                None
+            }
+            SpokeResult::Reject(reject) => {
+                drop(transaction);
+                return SpokeResult::Reject(reject);
+            }
+        };
+        if fact_put_needs_anchor(&entry, stored.as_ref()) {
+            drop(transaction);
+            return source_anchor_required(&entry.entry_id);
         }
         let written = write_entry(
             &mut transaction,

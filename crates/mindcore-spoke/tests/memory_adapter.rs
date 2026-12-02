@@ -368,6 +368,7 @@ async fn capture_commits_a_receipt_and_preserves_the_content_subtree() {
         "space_id": SPACE,
         "subject_id": SUBJECT,
         "capture_scope": { "visibility": "shared" },
+        "extensions": { "mindcore": { "source_id": "test-source", "quote_span": { "start": 0, "end": 1 } } },
         "content": {
             "text": "a capture with enough words to be promoted by provider policy",
             "structured": { "k": [1, 2] }
@@ -480,6 +481,7 @@ async fn unauthorized_capture_rejects_without_an_effect() {
         "space_id": SPACE,
         "subject_id": SUBJECT,
         "capture_scope": { "visibility": "shared" },
+        "extensions": { "mindcore": { "source_id": "test-source", "quote_span": { "start": 0, "end": 1 } } },
         "content": { "text": "a stranger capture attempt" },
         "idempotency_key": "cap-x"
     });
@@ -539,6 +541,7 @@ async fn same_key_with_a_different_payload_rejects_as_idempotency_conflict() {
         "space_id": SPACE,
         "subject_id": SUBJECT,
         "capture_scope": { "visibility": "shared" },
+        "extensions": { "mindcore": { "source_id": "test-source", "quote_span": { "start": 0, "end": 1 } } },
         "content": { "text": "the first captured payload" },
         "idempotency_key": "cap-dup"
     });
@@ -673,6 +676,7 @@ async fn capture_preserves_original_member_presence() {
         "space_id": SPACE,
         "subject_id": SUBJECT,
         "capture_scope": { "visibility": "shared" },
+        "extensions": { "mindcore": { "source_id": "test-source", "quote_span": { "start": 0, "end": 1 } } },
         "content": { "text": "present-but-null structured stays present", "structured": null },
         "source_context_ids": ["ctx_b", "ctx_a", "ctx_a"],
         "anchors": [{
@@ -723,13 +727,118 @@ async fn capture_preserves_original_member_presence() {
     );
     assert_eq!(
         provenance["anchors"],
-        json!([{
-            "schema_version": 1,
-            "source_id": "doc-1",
-            "extensions": { "mindcore_round": { "kept": true } }
-        }])
+        json!([
+            {
+                "schema_version": 1,
+                "source_id": "doc-1",
+                "extensions": { "mindcore_round": { "kept": true } }
+            },
+            {
+                "schema_version": 1,
+                "source_id": "test-source",
+                "span": { "start": 0, "end": 1 },
+                "extensions": {}
+            }
+        ]),
+        "the supplied anchor is kept first and the required capture anchor is appended"
     );
     assert_eq!(stored_occurred_at.as_deref(), Some(occurred_at));
+    tx.rollback().await.expect("rollback");
+}
+
+/// The required capture anchor survives an explicit empty list: a capture is not allowed to claim
+/// `anchors: []` and thereby publish an unanchored candidate.
+#[tokio::test]
+async fn capture_with_an_explicit_empty_anchor_list_keeps_the_required_anchor() {
+    let harness = Harness::open().await;
+    harness.seed_grant(PRINCIPAL, &["capture"]).await;
+    let adapter = MemoryAdapter::new(true);
+    let mut tx = harness.begin().await;
+    let request = json!({
+        "space_id": SPACE,
+        "subject_id": SUBJECT,
+        "capture_scope": { "visibility": "shared" },
+        "extensions": { "mindcore": { "source_id": "test-source", "quote_span": { "start": 0, "end": 1 } } },
+        "content": { "text": "an explicit empty anchor list" },
+        "anchors": [],
+        "idempotency_key": "cap-empty-anchors"
+    });
+    let body = ready(
+        adapter
+            .capture(&mut tx, &principal(PRINCIPAL), request)
+            .await,
+    );
+    let candidate_id = body["result"]["candidate_ids"][0]
+        .as_str()
+        .expect("candidate id")
+        .to_string();
+    let provenance: String = sqlx::query_scalar(
+        "SELECT provenance_json FROM memory_candidates WHERE space_id = ? AND candidate_id = ?",
+    )
+    .bind(SPACE)
+    .bind(&candidate_id)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("stored candidate");
+    let provenance: Value = serde_json::from_str(&provenance).expect("provenance json");
+    assert_eq!(
+        provenance["anchors"],
+        json!([{
+            "schema_version": 1,
+            "source_id": "test-source",
+            "span": { "start": 0, "end": 1 },
+            "extensions": {}
+        }]),
+        "an explicit empty list still carries the validated capture anchor"
+    );
+    tx.rollback().await.expect("rollback");
+}
+
+/// An anchor list that already carries the validated capture anchor is not duplicated.
+#[tokio::test]
+async fn capture_with_the_required_anchor_already_supplied_does_not_duplicate_it() {
+    let harness = Harness::open().await;
+    harness.seed_grant(PRINCIPAL, &["capture"]).await;
+    let adapter = MemoryAdapter::new(true);
+    let mut tx = harness.begin().await;
+    let required = json!({
+        "schema_version": 1,
+        "source_id": "test-source",
+        "span": { "start": 0, "end": 1 },
+        "extensions": {}
+    });
+    let request = json!({
+        "space_id": SPACE,
+        "subject_id": SUBJECT,
+        "capture_scope": { "visibility": "shared" },
+        "extensions": { "mindcore": { "source_id": "test-source", "quote_span": { "start": 0, "end": 1 } } },
+        "content": { "text": "the required anchor already supplied" },
+        "anchors": [required.clone()],
+        "idempotency_key": "cap-required-supplied"
+    });
+    let body = ready(
+        adapter
+            .capture(&mut tx, &principal(PRINCIPAL), request)
+            .await,
+    );
+    let candidate_id = body["result"]["candidate_ids"][0]
+        .as_str()
+        .expect("candidate id")
+        .to_string();
+    let provenance: String = sqlx::query_scalar(
+        "SELECT provenance_json FROM memory_candidates WHERE space_id = ? AND candidate_id = ?",
+    )
+    .bind(SPACE)
+    .bind(&candidate_id)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("stored candidate");
+    let provenance: Value = serde_json::from_str(&provenance).expect("provenance json");
+    assert_eq!(
+        provenance["anchors"],
+        json!([required]),
+        "the validated anchor is appended only when it is not already present"
+    );
     tx.rollback().await.expect("rollback");
 }
 
@@ -754,6 +863,7 @@ async fn expired_grant_is_not_participation() {
                     "space_id": SPACE,
                     "subject_id": SUBJECT,
                     "capture_scope": { "visibility": "shared" },
+                    "extensions": { "mindcore": { "source_id": "test-source", "quote_span": { "start": 0, "end": 1 } } },
                     "content": { "text": "an existing receipt to probe" },
                     "idempotency_key": "cap-y04"
                 }),
@@ -997,6 +1107,7 @@ async fn replayed_receipt_with_tampered_result_rejects() {
         "space_id": SPACE,
         "subject_id": SUBJECT,
         "capture_scope": { "visibility": "shared" },
+        "extensions": { "mindcore": { "source_id": "test-source", "quote_span": { "start": 0, "end": 1 } } },
         "content": { "text": "a capture whose receipt result will be tampered with" },
         "idempotency_key": "cap-tamper"
     });
@@ -1066,6 +1177,7 @@ async fn grant_expiry_is_compared_as_an_instant() {
                     "space_id": SPACE,
                     "subject_id": SUBJECT,
                     "capture_scope": { "visibility": "shared" },
+                    "extensions": { "mindcore": { "source_id": "test-source", "quote_span": { "start": 0, "end": 1 } } },
                     "content": { "text": "a receipt under an instant-aware check" },
                     "idempotency_key": "cap-instant"
                 }),
@@ -1093,6 +1205,7 @@ async fn grant_expiry_is_compared_as_an_instant() {
                     "space_id": SPACE,
                     "subject_id": SUBJECT,
                     "capture_scope": { "visibility": "shared" },
+                    "extensions": { "mindcore": { "source_id": "test-source", "quote_span": { "start": 0, "end": 1 } } },
                     "content": { "text": "an offset caller's own capture" },
                     "idempotency_key": "cap-offset"
                 }),
@@ -1127,6 +1240,7 @@ async fn digest_binds_the_original_request_not_the_normalized_dto() {
         "space_id": SPACE,
         "subject_id": SUBJECT,
         "capture_scope": { "visibility": "shared" },
+        "extensions": { "mindcore": { "source_id": "test-source", "quote_span": { "start": 0, "end": 1 } } },
         "content": { "text": "the same text either way", "structured": null },
         "idempotency_key": "cap-digest"
     });
@@ -1134,6 +1248,7 @@ async fn digest_binds_the_original_request_not_the_normalized_dto() {
         "space_id": SPACE,
         "subject_id": SUBJECT,
         "capture_scope": { "visibility": "shared" },
+        "extensions": { "mindcore": { "source_id": "test-source", "quote_span": { "start": 0, "end": 1 } } },
         "content": { "text": "the same text either way" },
         "idempotency_key": "cap-digest"
     });
@@ -1298,6 +1413,7 @@ async fn identical_capture_key_replays_the_stored_receipt() {
         "space_id": SPACE,
         "subject_id": SUBJECT,
         "capture_scope": { "visibility": "shared" },
+        "extensions": { "mindcore": { "source_id": "test-source", "quote_span": { "start": 0, "end": 1 } } },
         "content": { "text": "one effect for one key" },
         "idempotency_key": "cap-replay"
     });
@@ -1417,6 +1533,7 @@ async fn revoked_coverage_blocks_replay_but_not_poll() {
         "space_id": SPACE,
         "subject_id": SUBJECT,
         "capture_scope": { "visibility": "shared" },
+        "extensions": { "mindcore": { "source_id": "test-source", "quote_span": { "start": 0, "end": 1 } } },
         "content": { "text": "an effect granted under grant A" },
         "idempotency_key": "cap-y04-seq"
     });
@@ -1659,6 +1776,7 @@ async fn settle_journal_reports_mismatch_as_uncertain() {
                     "space_id": SPACE,
                     "subject_id": SUBJECT,
                     "capture_scope": { "visibility": "shared" },
+                    "extensions": { "mindcore": { "source_id": "test-source", "quote_span": { "start": 0, "end": 1 } } },
                     "content": { "text": "a non-journal receipt" },
                     "idempotency_key": "cap-nonjournal"
                 }),
@@ -2157,6 +2275,7 @@ async fn partial_publish_recovery_keeps_intent_pending_until_republish() {
                     "space_id": SPACE,
                     "subject_id": SUBJECT,
                     "capture_scope": { "visibility": "shared" },
+                    "extensions": { "mindcore": { "source_id": "test-source", "quote_span": { "start": 0, "end": 1 } } },
                     "content": { "text": "a capture whose publish attempt tears" },
                     "idempotency_key": "cap-partial"
                 }),
@@ -2412,6 +2531,7 @@ async fn canonical_review_decisions_journal_and_legacy_shapes_reject() {
                         "space_id": SPACE,
                         "subject_id": SUBJECT,
                         "capture_scope": { "visibility": "shared" },
+                        "extensions": { "mindcore": { "source_id": "test-source", "quote_span": { "start": 0, "end": 1 } } },
                         "content": { "text": "a canonical review candidate to consume" },
                         "idempotency_key": key
                     }),
@@ -3327,6 +3447,7 @@ async fn uncovered_by_id_rows_read_as_not_found() {
                     "space_id": SPACE,
                     "subject_id": SUBJECT,
                     "capture_scope": { "visibility": "shared" },
+                    "extensions": { "mindcore": { "source_id": "test-source", "quote_span": { "start": 0, "end": 1 } } },
                     "content": { "text": "a held candidate" },
                     "idempotency_key": "cap-held"
                 }),
@@ -3981,6 +4102,7 @@ async fn unsettled_intent_withholds_guarded_reads() {
                     "space_id": SPACE,
                     "subject_id": SUBJECT,
                     "capture_scope": { "visibility": "shared" },
+                    "extensions": { "mindcore": { "source_id": "test-source", "quote_span": { "start": 0, "end": 1 } } },
                     "content": { "text": "a withheld candidate" },
                     "idempotency_key": "cap-withheld"
                 }),
@@ -4069,6 +4191,7 @@ async fn corrupt_unsettled_payload_still_refuses_unreconciled() {
                     "space_id": SPACE,
                     "subject_id": SUBJECT,
                     "capture_scope": { "visibility": "shared" },
+                    "extensions": { "mindcore": { "source_id": "test-source", "quote_span": { "start": 0, "end": 1 } } },
                     "content": { "text": "a withheld candidate" },
                     "idempotency_key": "cap-corrupt"
                 }),
@@ -4179,6 +4302,7 @@ async fn corrupt_candidate_content_still_refuses_unreconciled() {
                     "space_id": SPACE,
                     "subject_id": SUBJECT,
                     "capture_scope": { "visibility": "shared" },
+                    "extensions": { "mindcore": { "source_id": "test-source", "quote_span": { "start": 0, "end": 1 } } },
                     "content": { "text": "a withheld candidate" },
                     "idempotency_key": "cap-corrupt-content"
                 }),
@@ -4311,6 +4435,7 @@ async fn concealment_and_authorization_precede_the_withhold_probe() {
                     "space_id": SPACE,
                     "subject_id": SUBJECT,
                     "capture_scope": { "visibility": "context", "context_id": "c_private" },
+                    "extensions": { "mindcore": { "source_id": "test-source", "quote_span": { "start": 0, "end": 1 } } },
                     "content": { "text": "a private candidate" },
                     "idempotency_key": "cap-private"
                 }),
@@ -4442,6 +4567,7 @@ async fn receipts_poll_serves_regardless_of_unsettled_intents() {
                     "space_id": SPACE,
                     "subject_id": SUBJECT,
                     "capture_scope": { "visibility": "shared" },
+                    "extensions": { "mindcore": { "source_id": "test-source", "quote_span": { "start": 0, "end": 1 } } },
                     "content": { "text": "a captured note" },
                     "idempotency_key": "cap-receipt"
                 }),
@@ -4625,6 +4751,7 @@ async fn unknown_ungranted_and_frozen_minds_answer_one_refusal() {
                     "space_id": space,
                     "subject_id": SUBJECT,
                     "capture_scope": { "visibility": "shared" },
+                    "extensions": { "mindcore": { "source_id": "test-source", "quote_span": { "start": 0, "end": 1 } } },
                     "content": { "text": "a capture into a mind the caller cannot see" },
                     "idempotency_key": format!("cap-admit-{space}")
                 }),
@@ -4830,6 +4957,7 @@ async fn a_strangers_malformed_grant_row_cannot_leak_a_mind() {
                     "space_id": space,
                     "subject_id": SUBJECT,
                     "capture_scope": { "visibility": "shared" },
+                    "extensions": { "mindcore": { "source_id": "test-source", "quote_span": { "start": 0, "end": 1 } } },
                     "content": { "text": "a capture into a mind the caller cannot see" },
                     "idempotency_key": format!("cap-malformed-{space}")
                 }),

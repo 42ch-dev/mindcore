@@ -214,6 +214,9 @@ pub enum LineageKind {
     Split,
     /// A declared removal, which is intentional rather than inferred.
     Delete,
+    /// A section a successor overturns. It names exactly one successor, in the source document
+    /// when `target` is `None` and in another one when `Some`.
+    Supersedes,
 }
 
 impl LineageKind {
@@ -224,6 +227,7 @@ impl LineageKind {
             Self::Move => "move",
             Self::Split => "split",
             Self::Delete => "delete",
+            Self::Supersedes => "supersedes",
         }
     }
 
@@ -234,6 +238,7 @@ impl LineageKind {
             "move" => Some(Self::Move),
             "split" => Some(Self::Split),
             "delete" => Some(Self::Delete),
+            "supersedes" => Some(Self::Supersedes),
             _ => None,
         }
     }
@@ -247,8 +252,9 @@ pub struct LineageBinding {
     /// One successor; a split contributes one binding per successor, all sharing `from_section`.
     pub to_section: String,
     pub kind: LineageKind,
-    /// The successor's document: `Some` only for a [`LineageKind::Move`] or [`LineageKind::Split`].
-    /// A rename and a delete name the source document, so they carry `None`.
+    /// The successor's document: `Some` for a [`LineageKind::Move`], [`LineageKind::Split`] or a
+    /// [`LineageKind::Supersedes`] whose successor lives in another document. A rename, a delete
+    /// and a same-document supersede name the source document, so they carry `None`.
     pub target: Option<DocumentRef>,
 }
 

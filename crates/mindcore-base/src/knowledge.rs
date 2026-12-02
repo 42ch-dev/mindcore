@@ -4,12 +4,12 @@ use std::collections::HashMap;
 use std::num::NonZeroU64;
 
 use serde_json::{Map, Value};
-use spoke_operations::{SpokeReject, SpokeRejectCode};
+use spoke_operations::{spoke_reject, SpokeReject, SpokeRejectCode, SpokeResult};
 use spoke_schemas::knowledge_entry::{
     AdoptionAnchor as EntryAdoptionAnchor, AdoptionAnchorSourceEntryId,
     AdoptionAnchorSourceScopeId, Shared1, Shared2,
 };
-use spoke_schemas::KnowledgeEntry;
+use spoke_schemas::{KnowledgeEntry, Scope};
 
 /// The largest revision the served contract can carry: every revision member lives at or below the
 /// IEEE-754 safe-integer ceiling, and a stored value above it cannot form a conformant response.
@@ -83,6 +83,85 @@ pub fn adoption_anchor_parts(entry: &KnowledgeEntry) -> Option<(&str, &str, u64)
         anchor.source_entry_id.as_str(),
         anchor.source_revision,
     ))
+}
+
+/// The extension namespace the Fact anchor rides in.
+const ANCHOR_NAMESPACE: &str = "mindcore";
+
+/// The reason an anchor-less Fact put answers.
+pub const SOURCE_ANCHOR_REQUIRED: &str = "SOURCE_ANCHOR_REQUIRED";
+
+/// Whether `entry` carries the mandatory Fact anchor: `source_anchor.extensions.mindcore`.
+///
+/// The anchor itself is the SPOKE `SourceAnchor`; only the carrier the production boundary
+/// requires is decided here. A Mind carrier create and an adopted copy write `source_anchor: None`
+/// by design and never pass through this check.
+pub fn carries_source_anchor(entry: &KnowledgeEntry) -> bool {
+    entry.source_anchor.as_ref().is_some_and(|anchor| {
+        anchor
+            .extensions
+            .0
+            .keys()
+            .any(|key| key.as_str() == ANCHOR_NAMESPACE)
+    })
+}
+
+/// Whether a public Fact put of `entry` must be refused for want of its source anchor, judged
+/// against the stored row.
+///
+/// A create always requires `source_anchor.extensions.mindcore`, and a payload's `adoption_anchor`
+/// grants no exemption there. An update may omit it only over a stored adopted copy — a row that
+/// already carries an `adoption_anchor` — because that copy's provenance is its adoption anchor;
+/// `assert_adoption_anchor_preserved` still refuses any change to it, so the exemption cannot be
+/// used to detach a copy. A Mind carrier create and an adoption copy are created on their own
+/// operation paths, which write through `write_entry` and never reach this check.
+pub fn fact_put_needs_anchor(entry: &KnowledgeEntry, stored: Option<&KnowledgeEntry>) -> bool {
+    !carries_source_anchor(entry) && !stored.is_some_and(|stored| stored.adoption_anchor.is_some())
+}
+
+/// The refusal a Fact put answers when the stored-row-aware rule above requires the anchor and the
+/// submitted entry carries none; it names the missing anchor.
+pub fn source_anchor_required<T>(entry_id: &str) -> SpokeResult<T> {
+    let mut details = Map::new();
+    details.insert(
+        "reason".to_string(),
+        Value::String(SOURCE_ANCHOR_REQUIRED.to_string()),
+    );
+    spoke_reject(
+        SpokeRejectCode::InvalidInput,
+        format!("knowledge entry {entry_id} carries no source anchor"),
+        Some(details),
+    )
+}
+
+/// The adoption destination's internal create seam.
+///
+/// An adopted copy carries its `adoption_anchor` and leaves `source_anchor` exactly as the source
+/// had it — including `None` — so it is not a Fact put and must not pass the public put gate. The
+/// adoption helper writes the copy through this seam, which every storage or served destination
+/// implements over its internal `write_entry` path. Every other write keeps using the public
+/// `KnowledgeEntryPort`.
+#[async_trait::async_trait]
+pub trait AdoptionWritePort: Send + Sync {
+    /// Create `entry` in the destination collection as revision 1; an occupied slot answers the
+    /// destination's own create refusal.
+    async fn write_adopted_entry(&self, entry: KnowledgeEntry) -> SpokeResult<KnowledgeEntry>;
+}
+
+/// The served revocation seam: one method a routed knowledge store implements, so the served face
+/// can withdraw a Fact without growing SPOKE's `ScopedKnowledgePort`.
+///
+/// Revocation is Fact-only. A document is revoked by a new version that omits the section (or a
+/// tombstone), so the routed storage store answers a document id as an absent row.
+#[async_trait::async_trait]
+pub trait KnowledgeRevocation: Send + Sync {
+    /// Withdraw the live Fact `entry_id` in the admitted scope without naming a successor, and
+    /// answer its new revision.
+    async fn revoke_scoped_knowledge_entry(
+        &self,
+        scope: &Scope,
+        entry_id: &str,
+    ) -> SpokeResult<u64>;
 }
 
 #[cfg(test)]

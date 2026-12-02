@@ -54,7 +54,11 @@ fn record(record_id: &str, text: &str, revision: u64) -> RetainedRecord {
         "scope": { "visibility": "shared" },
         "provenance": {
             "source_context_ids": ["ctx_a"],
-            "anchors": [],
+            "anchors": [{
+                "schema_version": 1,
+                "source_id": format!("docs/{record_id}"),
+                "extensions": { "mindcore": {} }
+            }],
             "captured_by": "prn_1",
             "captured_at": "2026-11-20T09:00:00Z"
         },
@@ -97,7 +101,11 @@ fn tombstoned(record_id: &str, revision: u64) -> RetainedRecord {
         "scope": { "visibility": "shared" },
         "provenance": {
             "source_context_ids": ["ctx_a"],
-            "anchors": [],
+            "anchors": [{
+                "schema_version": 1,
+                "source_id": format!("docs/{record_id}"),
+                "extensions": { "mindcore": {} }
+            }],
             "captured_by": "prn_1",
             "captured_at": "2026-11-20T09:00:00Z"
         },
@@ -2809,6 +2817,59 @@ fn uncertain_write() -> SpiError {
         message: "the commit outcome is unknown".to_string(),
         details: None,
     })
+}
+
+/// PAC: a Cognition proposal resting on basis evidence that carries no source anchor is refused by
+/// name, and nothing is settled.
+#[tokio::test]
+async fn deliberate_refuses_a_basis_record_without_a_source_anchor() {
+    let mut binding = DeliberateDouble::new();
+    match &mut binding.snapshot.records[0] {
+        RetainedRecord::LiveRecord(record) => record.provenance.anchors.clear(),
+        RetainedRecord::TombstonedRecord(record) => record.provenance.anchors.clear(),
+    }
+    let settlements = binding.settlements();
+    let workflows = SpiMindWorkflows::new(binding);
+    let reasoner = DeliberateReasoner {
+        verdict: promote_verdict(),
+        calls: Arc::new(AtomicUsize::new(0)),
+    };
+    let policy = AutoPolicy;
+    let caps = MindCapabilities {
+        reasoner: Some(&reasoner),
+        policy_hook: Some(&policy),
+        ..MindCapabilities::default()
+    };
+    let holder = deliberate_holder();
+    let target = deliberate_target();
+    let evidence = [Evidence {
+        id: "ev_test",
+        text: "the gate test passed on this commit",
+    }];
+    let request = DeliberateRequest {
+        space_id: "spc_1",
+        subject_id: Some("subj_1"),
+        assessment_context_id: None,
+        holder: &holder,
+        target: &target,
+        evidence: &evidence,
+        timeout: std::time::Duration::from_secs(30),
+    };
+
+    match workflows
+        .deliberate(&principal(), request, None, &caps)
+        .await
+    {
+        Err(SpiError::InvalidReasonerOutput(message)) => assert_eq!(
+            message, "basis evidence id rec_gate carries no source anchor",
+            "the refusal names the anchor-less record"
+        ),
+        other => panic!("an anchor-less basis record must be refused, got {other:?}"),
+    }
+    assert!(
+        settlements.lock().expect("settlements").is_empty(),
+        "a refused proposal settles nothing"
+    );
 }
 
 #[tokio::test]

@@ -9,7 +9,12 @@
       "status": "confirmed",
       "body": { "summary": "The village north gate is closed after dusk." },
       "owner": "ke_fixture_record_office",
-      "extensions": {}
+      "extensions": {},
+      "source_anchor": {
+        "schema_version": 1,
+        "source_id": "docs/north-gate-closed",
+        "extensions": { "mindcore": {} }
+      }
     }
   ]
 }

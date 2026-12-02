@@ -154,6 +154,12 @@ fn validate_shape(record: &LineageRecord) -> Result<(), KnowledgeError> {
                     binding.from_section
                 )))
             }
+            (LineageKind::Supersedes, _) if binding.to_section.is_empty() => {
+                return Err(context(format!(
+                    "declares a supersede of section {} with no successor section",
+                    binding.from_section
+                )))
+            }
             _ => {}
         }
 
@@ -205,7 +211,10 @@ fn validate_shape(record: &LineageRecord) -> Result<(), KnowledgeError> {
         let count = counts.get(section).copied().unwrap_or(0);
         let legal = match kind {
             LineageKind::Split => count >= 2,
-            LineageKind::Rename | LineageKind::Move | LineageKind::Delete => count == 1,
+            LineageKind::Rename
+            | LineageKind::Move
+            | LineageKind::Delete
+            | LineageKind::Supersedes => count == 1,
         };
         if !legal {
             let expected = if *kind == LineageKind::Split {
@@ -585,6 +594,35 @@ mod shape_tests {
         }
     }
 
+    /// A `Supersedes` binding names exactly one successor. The write refuses a missing or a
+    /// second successor before the record exists, so nothing is published for the parser to undo.
+    #[test]
+    fn a_supersede_needs_exactly_one_successor() {
+        let missing = refusal(vec![binding(LineageKind::Supersedes, "alpha", "", None)]);
+        assert!(missing.contains("with no successor section"), "{missing}");
+
+        let multiple = refusal(vec![
+            binding(LineageKind::Supersedes, "alpha", "beta", None),
+            binding(LineageKind::Supersedes, "alpha", "gamma", None),
+        ]);
+        assert!(multiple.contains("exactly one binding"), "{multiple}");
+    }
+
+    /// A same-document supersede settles with no target: the source-first index names the source
+    /// document itself as the successor's document, so the write admits the binding targetless.
+    #[test]
+    fn a_same_document_supersede_settles_without_a_target() {
+        assert_eq!(
+            validate_shape(&record(vec![binding(
+                LineageKind::Supersedes,
+                "alpha",
+                "beta",
+                None
+            )])),
+            Ok(())
+        );
+    }
+
     /// Every legal shape passes and every illegal one is refused, at the write and not at the read.
     ///
     /// Mutation: drop the `Move | Split, None` arm and a move with no target is persisted, where no
@@ -813,5 +851,90 @@ mod shape_tests {
             store.head(&document).await.expect("head").is_none(),
             "no head moved"
         );
+    }
+
+    /// A `Supersedes` binding with no successor or with two successor sections is refused by both
+    /// the record write and the batch, and nothing is stored: no lineage record, no batch decision,
+    /// no head move. The same shape check the record write runs is the one the batch runs, so a
+    /// refused record can never ride a batch that decides.
+    #[tokio::test]
+    async fn a_refused_supersede_publishes_nothing_through_the_record_or_the_batch() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = GitDocumentStore::init(dir.path()).expect("bare repository");
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let document = DocumentRef {
+            collection: "mind_wren".to_owned(),
+            entry_id: "spec.source".to_owned(),
+        };
+        let candidate = store
+            .stage(StageRequest {
+                document: &document,
+                path: "docs/spec.source",
+                bytes: b"# S\n",
+                expected_base: None,
+                attempt: &attempt,
+            })
+            .await
+            .expect("stage");
+
+        for (context, illegal) in [
+            (
+                "a supersede with no successor section",
+                record(vec![binding(LineageKind::Supersedes, "alpha", "", None)]),
+            ),
+            (
+                "a supersede with two successor sections",
+                record(vec![
+                    binding(LineageKind::Supersedes, "alpha", "beta", None),
+                    binding(LineageKind::Supersedes, "alpha", "gamma", None),
+                ]),
+            ),
+        ] {
+            match store.write_lineage(&illegal).await {
+                Err(KnowledgeError::InvalidDocument(message)) => {
+                    assert!(
+                        message.contains("no successor section")
+                            || message.contains("exactly one binding"),
+                        "{context}: {message}"
+                    )
+                }
+                other => panic!("{context}: the write must refuse the shape, got {other:?}"),
+            }
+            assert_eq!(
+                store.lineage("op-shape").await.expect("lineage read"),
+                None,
+                "{context}: no lineage record was stored"
+            );
+
+            match store
+                .publish_batch(
+                    "op-shape",
+                    &attempt,
+                    std::slice::from_ref(&candidate),
+                    Some(&illegal),
+                    false,
+                )
+                .await
+            {
+                Err(KnowledgeError::InvalidDocument(message)) => {
+                    assert!(
+                        message.contains("no successor section")
+                            || message.contains("exactly one binding"),
+                        "{context}: {message}"
+                    )
+                }
+                other => panic!("{context}: the batch must refuse the shape, got {other:?}"),
+            }
+            assert!(
+                !store
+                    .has_batch(&refs::OperationId::bare("op-shape").expect("a bare id"))
+                    .expect("decision"),
+                "{context}: no decision ref was created"
+            );
+            assert!(
+                store.head(&document).await.expect("head").is_none(),
+                "{context}: no head moved"
+            );
+        }
     }
 }

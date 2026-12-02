@@ -234,14 +234,14 @@ async fn a_database_written_by_the_published_set_reopens_through_the_appended_fi
         .await;
 }
 
-/// The SHA-384 SQLx stores for each migration that shipped **before** `0007`, as the bytes stood
+/// The SHA-384 SQLx stores for each migration that shipped **before** `0008`, as the bytes stood
 /// when they were published.
 ///
 /// This is the pin: a test that rebuilt the "old" set from today's files would record today's
 /// checksums and reopen against exactly the same ones, so editing an already-applied migration
 /// could never fail it. Comparing the live files against these constants is what makes that edit
 /// loud.
-const PUBLISHED_CHECKSUMS: [(i64, &str); 6] = [
+const PUBLISHED_CHECKSUMS: [(i64, &str); 7] = [
     (
         1,
         "997c56db510c01fccbe6dc4a615a52016cad89be6e3a510858b360d66fcf2cd0d2cba22bf9905c8ef9b9cf64c3377428",
@@ -266,11 +266,15 @@ const PUBLISHED_CHECKSUMS: [(i64, &str); 6] = [
         6,
         "1e94c2ac36016ce9fdac378b47855d5992b5b1dd5819171f3a998dc85e0d244472145df6e6a846d54a4df92b4a8bee86",
     ),
+    (
+        7,
+        "ff8cfd14595abf6177a367d87f50b2d46728dcb4c2eeaa6fdd6663a805c61c5cb80cdc0e78f995e577a2b62e148ba317",
+    ),
 ];
 
-/// Every migration up to `0006` still hashes to what was published.
+/// Every migration up to `0007` still hashes to what was published.
 ///
-/// Mutation: edit any of `0001`–`0006` (append a table, fix a typo) and this fails, naming the
+/// Mutation: edit any of `0001`–`0007` (append a table, fix a typo) and this fails, naming the
 /// version — the edit an authority that already applied it cannot survive.
 #[test]
 fn the_published_migrations_are_byte_identical() {
@@ -280,7 +284,7 @@ fn the_published_migrations_are_byte_identical() {
 /// The pinned comparison, callable from any test that builds a database from published bytes.
 ///
 /// The upgrade test constructs its "old" set from the embedded migrations, so it must call this
-/// first: otherwise an edit to `0001`–`0006` would silently define a new "old" database and the
+/// first: otherwise an edit to `0001`–`0007` would silently define a new "old" database and the
 /// test could pass while a real authority fails to open.
 fn assert_published_bytes(embedded: &sqlx::migrate::Migrator) {
     for (version, published) in PUBLISHED_CHECKSUMS {
@@ -302,7 +306,7 @@ fn assert_published_bytes(embedded: &sqlx::migrate::Migrator) {
     }
 }
 
-/// An authority that already applied `0006` opens and takes `0007`.
+/// An authority that already applied `0006` opens and takes `0007` and `0008`.
 ///
 /// SQLx records a migration's checksum and refuses the whole set when an applied file's bytes
 /// changed, so a table appended to an already-published `0006` would make this database
@@ -311,7 +315,7 @@ fn assert_published_bytes(embedded: &sqlx::migrate::Migrator) {
 /// Mutation: append the pending table to `0006` again, and either the pinned checksum above fails
 /// or the `MindStore::open` below refuses with `VersionMismatch`.
 #[tokio::test]
-async fn a_database_that_applied_0006_takes_0007() {
+async fn a_database_that_applied_0006_takes_0007_and_0008() {
     let temp = tempfile::tempdir().expect("private temporary root");
     let path = temp.path().join("mindcore.db");
 
@@ -344,7 +348,7 @@ async fn a_database_that_applied_0006_takes_0007() {
 
     let store = MindStore::open(&path)
         .await
-        .expect("a 0006 database opens and takes 0007");
+        .expect("a 0006 database opens and takes 0007 and 0008");
     let applied: Vec<i64> =
         sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
             .fetch_all(&store.pool())
@@ -352,8 +356,8 @@ async fn a_database_that_applied_0006_takes_0007() {
             .expect("read the applied versions after the open");
     assert_eq!(
         applied,
-        vec![1, 2, 3, 4, 5, 6, 7],
-        "0007 applied on top of the already-applied 0006"
+        vec![1, 2, 3, 4, 5, 6, 7, 8],
+        "0007 and 0008 applied on top of the already-applied 0006"
     );
     // The table 0007 adds exists and starts empty.
     let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM projection_refresh_pending")
@@ -361,5 +365,135 @@ async fn a_database_that_applied_0006_takes_0007() {
         .await
         .expect("the pending table exists");
     assert_eq!(pending, 0, "a fresh obligation table is empty");
+    store.close().await;
+}
+
+/// An authority that already applied `0007` opens and takes `0008`.
+///
+/// `0008` adds the storage-owned revocation marker, rebuilds the partial live index on the wider
+/// predicate, creates the one-row `knowledge_rev` counter with its triggers, and creates the
+/// source-first `Supersedes` index. The pin above makes editing `0007` loud; this test proves the
+/// upgrade path an authority that shipped with `0007` actually takes.
+#[tokio::test]
+async fn a_database_that_applied_0007_takes_0008() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let path = temp.path().join("mindcore.db");
+
+    let embedded = sqlx::migrate!("./migrations");
+    assert_published_bytes(&embedded);
+    let published = sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(
+            embedded
+                .migrations
+                .iter()
+                .filter(|migration| migration.version <= 7)
+                .cloned()
+                .collect(),
+        ),
+        ignore_missing: true,
+        ..embedded
+    };
+    let pool = raw_pool(&path).await;
+    published.run(&pool).await.expect("write a 0007 database");
+    let applied: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&pool)
+            .await
+            .expect("read the applied versions");
+    assert_eq!(
+        applied,
+        vec![1, 2, 3, 4, 5, 6, 7],
+        "0008 is not applied yet"
+    );
+    // A populated authority: 0008 must preserve these rows and start its counter from them.
+    for (entry_id, revision) in [("ke_old_a", 1), ("ke_old_b", 2)] {
+        sqlx::query(
+            "INSERT INTO knowledge_entries \
+             (collection, entry_id, revision, payload, created_at, updated_at) \
+             VALUES ('shared', ?, ?, ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .bind(entry_id)
+        .bind(revision)
+        .bind(
+            serde_json::json!({
+                "schema_version": 1,
+                "entry_id": entry_id,
+                "entry_type": "note",
+                "canonical_name": format!("{entry_id} name"),
+                "status": "confirmed",
+                "revision": revision,
+                "body": { "summary": "a row written before 0008" },
+                "extensions": {},
+            })
+            .to_string(),
+        )
+        .execute(&pool)
+        .await
+        .expect("seed a pre-0008 row");
+    }
+    pool.close().await;
+
+    let store = MindStore::open(&path)
+        .await
+        .expect("a 0007 database opens and takes 0008");
+    let applied: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&store.pool())
+            .await
+            .expect("read the applied versions after the open");
+    assert_eq!(
+        applied,
+        vec![1, 2, 3, 4, 5, 6, 7, 8],
+        "0008 applied on top of the already-applied 0007"
+    );
+
+    let revoked: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM pragma_table_info('knowledge_entries') WHERE name = 'revoked_at'",
+    )
+    .fetch_one(&store.pool())
+    .await
+    .expect("the entry table is readable");
+    assert_eq!(revoked, 1, "0008 adds revoked_at");
+
+    let live_index: Option<String> = sqlx::query_scalar(
+        "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_knowledge_entries_live'",
+    )
+    .fetch_optional(&store.pool())
+    .await
+    .expect("the live index is readable");
+    let live_index = live_index.expect("the live index exists");
+    assert!(
+        live_index.contains("revoked_at IS NULL"),
+        "the partial live index is rebuilt on the wider predicate: {live_index}"
+    );
+
+    let preserved: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT entry_id, revision FROM knowledge_entries WHERE collection = 'shared' ORDER BY entry_id",
+    )
+    .fetch_all(&store.pool())
+    .await
+    .expect("the pre-0008 rows are readable");
+    assert_eq!(
+        preserved,
+        vec![("ke_old_a".to_string(), 1), ("ke_old_b".to_string(), 2)],
+        "0008 preserves the rows the authority already held"
+    );
+
+    let counter: i64 = sqlx::query_scalar("SELECT rev FROM knowledge_rev WHERE id = 1")
+        .fetch_one(&store.pool())
+        .await
+        .expect("the store-level counter exists");
+    assert_eq!(
+        counter, 2,
+        "the counter is initialized from the rows the authority already held"
+    );
+
+    let supersedes: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'supersedes_index'",
+    )
+    .fetch_one(&store.pool())
+    .await
+    .expect("the source-first index exists");
+    assert_eq!(supersedes, 1, "0008 adds the Supersedes index");
     store.close().await;
 }

@@ -96,6 +96,7 @@ async fn production_open_serves_recall_after_bootstrap() {
                     "space_id": SPACE,
                     "subject_id": SUBJECT,
                     "capture_scope": { "visibility": "context", "context_id": CONTEXT },
+                    "extensions": { "mindcore": { "source_id": "test-source", "quote_span": { "start": 0, "end": 1 } } },
                     "content": { "text": BODY },
                     "occurred_at": "2026-11-21T08:00:00Z",
                     "idempotency_key": "cap-bootstrap-ferry",

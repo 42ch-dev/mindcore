@@ -9,7 +9,10 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use mindcore_base::cognition::carrier_record_violation;
-use mindcore_base::knowledge::{adoption_anchor_parts, KnowledgeScope};
+use mindcore_base::knowledge::{
+    adoption_anchor_parts, fact_put_needs_anchor, source_anchor_required, AdoptionWritePort,
+    KnowledgeScope,
+};
 use spoke_operations::{
     assert_adoption_anchor_preserved, filter_knowledge_entries_by_scope,
     knowledge_entry_visible_to_viewpoint, spoke_reject, validate_cognition_module,
@@ -191,12 +194,16 @@ pub const DOCUMENT_PREFIX: &str = "spec.";
 /// `details.reason` of an unlabelled create under the reserved prefix on an activated tenant.
 pub const DOCUMENT_NAMESPACE_RESERVED: &str = "DOCUMENT_NAMESPACE_RESERVED";
 
-/// One stored entry together with the liveness marker its row carries: `superseded_by` names the
-/// same-collection entry that replaced it, and stays absent while the entry is current.
+/// One stored entry together with the liveness markers its row carries: `superseded_by` names the
+/// same-collection entry that replaced it, `revoked_at` marks a withdrawal without a successor, and
+/// both stay absent while the entry is live.
 #[derive(Debug)]
 pub struct KnowledgeEntryLifecycle {
     pub entry: KnowledgeEntry,
+    /// The same-collection successor when the row is retired, none while it is live.
     pub superseded_by: Option<String>,
+    /// When the row was revoked, none while it is live. A revoked row has no successor.
+    pub revoked_at: Option<String>,
 }
 
 /// What one explicit history prune did: the checkpoints it deleted for good and the earliest
@@ -351,7 +358,7 @@ impl ScopedKnowledgeStore {
                 "knowledge entry {entry_id} revision column is not a valid revision"
             ));
         };
-        if source.superseded_by.is_some() {
+        if source.superseded_by.is_some() || source.revoked_at.is_some() {
             return invalid_input(format!("knowledge entry {entry_id} is already superseded"));
         }
         let mut marked = match decode(&source.payload) {
@@ -377,7 +384,7 @@ impl ScopedKnowledgeStore {
             SpokeResult::Ok(target) => target,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        if target.superseded_by.is_some() {
+        if target.superseded_by.is_some() || target.revoked_at.is_some() {
             return invalid_input(format!(
                 "knowledge entry {superseding_entry_id} is already superseded"
             ));
@@ -411,6 +418,58 @@ impl ScopedKnowledgeStore {
         }
         if let Err(error) = transaction.commit().await {
             return internal(format!("knowledge supersede could not commit: {error}"));
+        }
+        SpokeResult::Ok(next)
+    }
+
+    /// One carrier write on the create path: this store's own `write_entry`, never the Fact put
+    /// seam. Mind create and the adoption destination write the same way, so an anchor-less
+    /// carrier is created here by design.
+    pub async fn write_carrier_entry(
+        &self,
+        entry: KnowledgeEntry,
+        expected_base_revision: Option<u64>,
+    ) -> SpokeResult<KnowledgeEntry> {
+        let mut transaction = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+            Ok(transaction) => transaction,
+            Err(error) => return internal(format!("carrier write could not begin: {error}")),
+        };
+        let written = match write_entry(
+            &mut transaction,
+            &self.scope.collection,
+            entry,
+            expected_base_revision,
+        )
+        .await
+        {
+            SpokeResult::Ok(entry) => entry,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        if let Err(error) = transaction.commit().await {
+            return internal(format!("carrier write could not commit: {error}"));
+        }
+        SpokeResult::Ok(written)
+    }
+
+    /// Withdraw this entry without naming a successor and return its new revision.
+    ///
+    /// One `BEGIN IMMEDIATE` reservation covers the carrier check, the row read and the single
+    /// update. The revision advance moves the store-level `knowledge_rev` counter, so a watermark
+    /// taken before the revocation cannot reproduce the entry afterwards; the row, its payload
+    /// history and its `revoked_at` stay readable at their pinned versions.
+    pub async fn revoke_entry(&self, entry_id: &str) -> SpokeResult<u64> {
+        let mut transaction = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+            Ok(transaction) => transaction,
+            Err(error) => {
+                return internal(format!("knowledge revocation could not begin: {error}"))
+            }
+        };
+        let next = match revoke_entry(&mut transaction, &self.scope.collection, entry_id).await {
+            SpokeResult::Ok(next) => next,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        if let Err(error) = transaction.commit().await {
+            return internal(format!("knowledge revocation could not commit: {error}"));
         }
         SpokeResult::Ok(next)
     }
@@ -523,7 +582,9 @@ impl ScopedKnowledgeStore {
                 }
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             };
-            if !knowledge_entry_visible_to_viewpoint(&lifecycle.entry, None) {
+            if !knowledge_entry_visible_to_viewpoint(&lifecycle.entry, None)
+                || lifecycle.revoked_at.is_some()
+            {
                 return entry_not_found(&self.scope.collection, &source_id);
             }
             match lifecycle.superseded_by {
@@ -563,7 +624,8 @@ async fn entries(
     let limit = SERVED_KNOWLEDGE_LIST_LIMIT as i64;
     let rows: Result<Vec<String>, sqlx::Error> = sqlx::query_scalar(
         "SELECT payload FROM knowledge_entries \
-         WHERE collection = ? AND superseded_by IS NULL ORDER BY entry_id ASC LIMIT ?",
+         WHERE collection = ? AND superseded_by IS NULL AND revoked_at IS NULL \
+         ORDER BY entry_id ASC LIMIT ?",
     )
     .bind(collection)
     .bind(limit + 1)
@@ -751,8 +813,9 @@ impl RoutedKnowledgeStore {
             }
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
+        let mut stored_entry = None;
         if let Some(existing) = existing {
-            if existing.superseded_by.is_some() {
+            if existing.superseded_by.is_some() || existing.revoked_at.is_some() {
                 return not_authorized();
             }
             let existing = match decode(&existing.payload) {
@@ -764,6 +827,10 @@ impl RoutedKnowledgeStore {
                 SpokeResult::Ok(false) => return not_authorized(),
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             }
+            stored_entry = Some(existing);
+        }
+        if fact_put_needs_anchor(&entry, stored_entry.as_ref()) {
+            return source_anchor_required(&entry.entry_id);
         }
         let written =
             write_entry(&mut transaction, &collection, entry, expected_base_revision).await;
@@ -807,6 +874,56 @@ impl RoutedKnowledgeStore {
             SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
         }
     }
+
+    /// One served revocation: the registered route is resolved inside the write transaction, then
+    /// the collection is admitted and the Fact withdrawn. A document id owns no row here, so it
+    /// answers the store's not-found.
+    async fn served_revoke(&self, scope: &Scope, entry_id: &str) -> SpokeResult<u64> {
+        let selected = match self.selected(scope).await {
+            SpokeResult::Ok(selected) => selected,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let mut transaction = match selected.pool.begin_with("BEGIN IMMEDIATE").await {
+            Ok(transaction) => transaction,
+            Err(_) => return storage_unavailable(),
+        };
+        let collection = match self.admit(&mut transaction, scope).await {
+            SpokeResult::Ok(collection) => collection,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        // The same concealment as `served_put`: a missing, retired or revoked id and an entry the
+        // caller's admitted selection hides answer one `NOT_AUTHORIZED`, so a narrow scope can
+        // neither withdraw nor probe an out-of-scope entry by guessing its id.
+        let stored = match read_stored_row(&mut transaction, &collection, entry_id, false).await {
+            SpokeResult::Ok(stored) => stored,
+            SpokeResult::Reject(reject)
+                if reject.code == SpokeRejectCode::KnowledgeEntryNotFound =>
+            {
+                return not_authorized()
+            }
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        if stored.superseded_by.is_some() || stored.revoked_at.is_some() {
+            return not_authorized();
+        }
+        let stored_entry = match decode(&stored.payload) {
+            SpokeResult::Ok(stored_entry) => stored_entry,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        match visible(&stored_entry, scope) {
+            SpokeResult::Ok(true) => {}
+            SpokeResult::Ok(false) => return not_authorized(),
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        }
+        let next = match revoke_entry(&mut transaction, &collection, entry_id).await {
+            SpokeResult::Ok(next) => next,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        if transaction.commit().await.is_err() {
+            return storage_unavailable();
+        }
+        SpokeResult::Ok(next)
+    }
 }
 
 /// Every op reports a failed statement as [`storage_unavailable`]: the store's shared helpers
@@ -835,6 +952,19 @@ impl ScopedKnowledgePort for RoutedKnowledgeStore {
         scope: &Scope,
     ) -> SpokeResult<Vec<KnowledgeEntry>> {
         served(self.served_list(scope).await)
+    }
+}
+
+/// The revocation seam beside the three-method `ScopedKnowledgePort`: SPOKE's scoped port keeps
+/// exactly three methods, so the served face reaches withdrawal through this one.
+#[async_trait]
+impl mindcore_base::knowledge::KnowledgeRevocation for RoutedKnowledgeStore {
+    async fn revoke_scoped_knowledge_entry(
+        &self,
+        scope: &Scope,
+        entry_id: &str,
+    ) -> SpokeResult<u64> {
+        served(self.served_revoke(scope, entry_id).await)
     }
 }
 
@@ -914,7 +1044,7 @@ impl RoutedKnowledgeStore {
             }
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        if stored.superseded_by.is_some() {
+        if stored.superseded_by.is_some() || stored.revoked_at.is_some() {
             return history_not_found(entity_id);
         }
         let entry = match decode(&stored.payload) {
@@ -991,7 +1121,7 @@ impl RoutedKnowledgeStore {
             }
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        if stored.superseded_by.is_some() {
+        if stored.superseded_by.is_some() || stored.revoked_at.is_some() {
             return history_not_found(entity_id);
         }
         let entry = match decode(&stored.payload) {
@@ -1354,7 +1484,14 @@ struct StoredRow {
     revision: i64,
     payload: String,
     superseded_by: Option<String>,
+    revoked_at: Option<String>,
 }
+
+/// The `knowledge_entries` columns a lifecycle read selects: revision, payload and both markers.
+type StoredRowColumns = (i64, String, Option<String>, Option<String>);
+
+/// The `knowledge_entries` columns a lifecycle write preflight selects: payload and both markers.
+type PayloadWithMarkers = (String, Option<String>, Option<String>);
 
 async fn read_stored_row(
     tx: &mut Transaction<'_, Sqlite>,
@@ -1363,22 +1500,23 @@ async fn read_stored_row(
     live_only: bool,
 ) -> SpokeResult<StoredRow> {
     let sql = if live_only {
-        "SELECT revision, payload, superseded_by FROM knowledge_entries \
-         WHERE collection = ? AND entry_id = ? AND superseded_by IS NULL"
+        "SELECT revision, payload, superseded_by, revoked_at FROM knowledge_entries \
+         WHERE collection = ? AND entry_id = ? AND superseded_by IS NULL AND revoked_at IS NULL"
     } else {
-        "SELECT revision, payload, superseded_by FROM knowledge_entries \
+        "SELECT revision, payload, superseded_by, revoked_at FROM knowledge_entries \
          WHERE collection = ? AND entry_id = ?"
     };
-    let stored: Result<Option<(i64, String, Option<String>)>, sqlx::Error> = sqlx::query_as(sql)
+    let stored: Result<Option<StoredRowColumns>, sqlx::Error> = sqlx::query_as(sql)
         .bind(collection)
         .bind(entry_id)
         .fetch_optional(&mut **tx)
         .await;
     match stored {
-        Ok(Some((revision, payload, superseded_by))) => SpokeResult::Ok(StoredRow {
+        Ok(Some((revision, payload, superseded_by, revoked_at))) => SpokeResult::Ok(StoredRow {
             revision,
             payload,
             superseded_by,
+            revoked_at,
         }),
         Ok(None) => entry_not_found(collection, entry_id),
         Err(error) => internal(format!("knowledge entry could not be read: {error}")),
@@ -1394,8 +1532,8 @@ pub(crate) async fn read_lifecycle(
     collection: &str,
     entry_id: &str,
 ) -> SpokeResult<KnowledgeEntryLifecycle> {
-    let stored: Result<Option<(String, Option<String>)>, sqlx::Error> = sqlx::query_as(
-        "SELECT payload, superseded_by FROM knowledge_entries \
+    let stored: Result<Option<PayloadWithMarkers>, sqlx::Error> = sqlx::query_as(
+        "SELECT payload, superseded_by, revoked_at FROM knowledge_entries \
          WHERE collection = ? AND entry_id = ?",
     )
     .bind(collection)
@@ -1403,10 +1541,11 @@ pub(crate) async fn read_lifecycle(
     .fetch_optional(&mut **tx)
     .await;
     match stored {
-        Ok(Some((payload, superseded_by))) => match decode(&payload) {
+        Ok(Some((payload, superseded_by, revoked_at))) => match decode(&payload) {
             SpokeResult::Ok(entry) => SpokeResult::Ok(KnowledgeEntryLifecycle {
                 entry,
                 superseded_by,
+                revoked_at,
             }),
             SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
         },
@@ -1454,15 +1593,15 @@ pub async fn load_retirement_entry(
     scope_id: &str,
     entry_id: &str,
 ) -> SpokeResult<Option<RetirementChainEntry>> {
-    let stored: Result<Option<(i64, String, Option<String>)>, sqlx::Error> = sqlx::query_as(
-        "SELECT revision, payload, superseded_by FROM knowledge_entries \
-         WHERE collection = ? AND entry_id = ?",
+    let stored: Result<Option<StoredRowColumns>, sqlx::Error> = sqlx::query_as(
+        "SELECT revision, payload, superseded_by, revoked_at FROM knowledge_entries \
+             WHERE collection = ? AND entry_id = ?",
     )
     .bind(collection)
     .bind(entry_id)
     .fetch_optional(&mut **tx)
     .await;
-    let (revision, payload, superseded_by) = match stored {
+    let (revision, payload, superseded_by, revoked_at) = match stored {
         Ok(Some(stored)) => stored,
         Ok(None) => return SpokeResult::Ok(None),
         Err(error) => {
@@ -1488,6 +1627,8 @@ pub async fn load_retirement_entry(
         scope_id: scope_id.to_string(),
         status: if superseded_by.is_some() {
             "merged"
+        } else if revoked_at.is_some() {
+            "revoked"
         } else {
             "live"
         }
@@ -1520,7 +1661,7 @@ pub async fn prune_entry_history(
     }
     let live: Result<Option<i64>, sqlx::Error> = sqlx::query_scalar(
         "SELECT 1 FROM knowledge_entries \
-         WHERE collection = ? AND entry_id = ? AND superseded_by IS NULL",
+         WHERE collection = ? AND entry_id = ? AND superseded_by IS NULL AND revoked_at IS NULL",
     )
     .bind(collection)
     .bind(entry_id)
@@ -1805,7 +1946,7 @@ where
 {
     let header: Result<Option<(i64, Option<i64>)>, sqlx::Error> = sqlx::query_as(
         "SELECT revision, cognition_head_seq FROM knowledge_entries \
-         WHERE collection = ? AND entry_id = ? AND superseded_by IS NULL",
+         WHERE collection = ? AND entry_id = ? AND superseded_by IS NULL AND revoked_at IS NULL",
     )
     .bind(collection)
     .bind(entry_id)
@@ -1825,9 +1966,9 @@ where
     }
 }
 
-/// The stored row `write_entry` reads: revision, creation instant, liveness marker and the payload
-/// whose anchor the put must preserve.
-type StoredEntryRow = (i64, String, Option<String>, String);
+/// The stored row `write_entry` reads: revision, creation instant, liveness markers and the
+/// payload whose anchor the put must preserve.
+type StoredEntryRow = (i64, String, Option<String>, Option<String>, String);
 
 /// Write one entry of `collection` against `expected_base_revision` through the
 /// caller's transaction, assigning `1` on create and `stored + 1` on update.
@@ -1885,7 +2026,7 @@ pub async fn write_entry(
         }
     }
     let stored: Result<Option<StoredEntryRow>, sqlx::Error> = sqlx::query_as(
-        "SELECT revision, created_at, superseded_by, payload FROM knowledge_entries \
+        "SELECT revision, created_at, superseded_by, revoked_at, payload FROM knowledge_entries \
          WHERE collection = ? AND entry_id = ?",
     )
     .bind(collection)
@@ -1897,13 +2038,17 @@ pub async fn write_entry(
         Err(error) => return internal(format!("stored revision could not be read: {error}")),
     };
     let (stored, stored_created_at, stored_payload) = match stored {
-        Some((revision, created_at, superseded_by, payload)) => {
-            if superseded_by.is_some() {
+        Some((revision, created_at, superseded_by, revoked_at, payload)) => {
+            if superseded_by.is_some() || revoked_at.is_some() {
                 let mut details = Map::new();
-                details.insert("superseded_by".to_string(), Value::Bool(true));
+                details.insert(
+                    "superseded_by".to_string(),
+                    Value::Bool(superseded_by.is_some()),
+                );
+                details.insert("revoked_at".to_string(), Value::Bool(revoked_at.is_some()));
                 return spoke_reject(
                     SpokeRejectCode::InvalidInput,
-                    format!("knowledge entry {} is superseded", entry.entry_id),
+                    format!("knowledge entry {} is retired", entry.entry_id),
                     Some(details),
                 );
             }
@@ -2096,8 +2241,93 @@ pub async fn write_entry(
     SpokeResult::Ok(entry)
 }
 
-/// One carrier row as the append reads it: revision, head, payload as written and liveness marker.
-type CarrierRow = (i64, Option<i64>, String, Option<String>);
+/// Withdraw `entry_id` without naming a successor through the caller's transaction: set the
+/// storage-owned `revoked_at`, advance the revision — which advances the store-level `knowledge_rev`
+/// — and return the new revision.
+///
+/// A registered cognition carrier, a missing entry, a superseded entry and an already revoked entry
+/// are each refused, and nothing is written. `revoked_at` is not payload-settable: only this
+/// operation writes it.
+pub(crate) async fn revoke_entry(
+    tx: &mut Transaction<'_, Sqlite>,
+    collection: &str,
+    entry_id: &str,
+) -> SpokeResult<u64> {
+    let registered = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM minds WHERE knowledge_collection = ? AND carrier_entry_id = ?",
+    )
+    .bind(collection)
+    .bind(entry_id)
+    .fetch_one(&mut **tx)
+    .await;
+    match registered {
+        Ok(0) => {}
+        Ok(_) => return crate::minds::carrier_cannot_be_revoked(entry_id),
+        Err(error) => {
+            return internal(format!(
+                "the carrier registration could not be read: {error}"
+            ))
+        }
+    }
+    let source = match read_stored_row(tx, collection, entry_id, false).await {
+        SpokeResult::Ok(source) => source,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    if source.superseded_by.is_some() {
+        return invalid_input(format!("knowledge entry {entry_id} is already superseded"));
+    }
+    if source.revoked_at.is_some() {
+        return invalid_input(format!("knowledge entry {entry_id} is already revoked"));
+    }
+    let Ok(stored) = u64::try_from(source.revision) else {
+        return internal(format!(
+            "knowledge entry {entry_id} revision column is not a valid revision"
+        ));
+    };
+    let mut marked = match decode(&source.payload) {
+        SpokeResult::Ok(entry) => entry,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    if marked.revision != Some(stored) {
+        return internal(format!(
+            "knowledge entry {entry_id} revision column and payload disagree"
+        ));
+    }
+    let Some(next) = stored.checked_add(1) else {
+        return internal(format!("knowledge entry {entry_id} revision is exhausted"));
+    };
+    let Ok(revision) = i64::try_from(next) else {
+        return internal(format!("knowledge entry {entry_id} revision is exhausted"));
+    };
+    marked.revision = Some(next);
+    let payload = match encode(&marked) {
+        SpokeResult::Ok(payload) => payload,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    let now = encode_timestamp(Utc::now());
+    let written = sqlx::query(
+        "UPDATE knowledge_entries \
+         SET revoked_at = ?, revision = ?, payload = ?, updated_at = ? \
+         WHERE collection = ? AND entry_id = ?",
+    )
+    .bind(&now)
+    .bind(revision)
+    .bind(&payload)
+    .bind(&now)
+    .bind(collection)
+    .bind(entry_id)
+    .execute(&mut **tx)
+    .await;
+    if let Err(error) = written {
+        return internal(format!(
+            "knowledge revocation could not be written: {error}"
+        ));
+    }
+    SpokeResult::Ok(next)
+}
+
+/// One carrier row as the append reads it: revision, head, payload as written and liveness markers.
+type CarrierRow = (i64, Option<i64>, String, Option<String>, Option<String>);
 
 /// Append one validated cognition record inside the caller's transaction: compare the
 /// carrier revision without reading history, insert the record row at `head + 1` and
@@ -2115,14 +2345,14 @@ pub async fn append_cognition(
     record: &Value,
 ) -> SpokeResult<u64> {
     let header: Result<Option<CarrierRow>, sqlx::Error> = sqlx::query_as(
-        "SELECT revision, cognition_head_seq, payload, superseded_by FROM knowledge_entries \
-         WHERE collection = ? AND entry_id = ?",
+        "SELECT revision, cognition_head_seq, payload, superseded_by, revoked_at \
+             FROM knowledge_entries WHERE collection = ? AND entry_id = ?",
     )
     .bind(collection)
     .bind(entry_id)
     .fetch_optional(&mut **tx)
     .await;
-    let (stored_revision, head_seq, payload, superseded_by) = match header {
+    let (stored_revision, head_seq, payload, superseded_by, revoked_at) = match header {
         Ok(Some(header)) => header,
         Ok(None) => {
             return spoke_reject(
@@ -2133,8 +2363,8 @@ pub async fn append_cognition(
         }
         Err(error) => return internal(format!("carrier header could not be read: {error}")),
     };
-    if superseded_by.is_some() {
-        return invalid_input(format!("knowledge entry {entry_id} is superseded"));
+    if superseded_by.is_some() || revoked_at.is_some() {
+        return invalid_input(format!("knowledge entry {entry_id} is retired"));
     }
     let stored_revision = stored_revision as u64;
     if stored_revision != expected_revision {
@@ -2227,6 +2457,28 @@ impl KnowledgeEntryPort for ScopedKnowledgeStore {
             Ok(transaction) => transaction,
             Err(error) => return internal(format!("knowledge write could not begin: {error}")),
         };
+        let stored = match read_stored_row(
+            &mut transaction,
+            &self.scope.collection,
+            &entry.entry_id,
+            false,
+        )
+        .await
+        {
+            SpokeResult::Ok(row) => match decode(&row.payload) {
+                SpokeResult::Ok(stored) => Some(stored),
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            },
+            SpokeResult::Reject(reject)
+                if reject.code == SpokeRejectCode::KnowledgeEntryNotFound =>
+            {
+                None
+            }
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        if fact_put_needs_anchor(&entry, stored.as_ref()) {
+            return source_anchor_required(&entry.entry_id);
+        }
         let written = write_entry(
             &mut transaction,
             &self.scope.collection,
@@ -2242,6 +2494,16 @@ impl KnowledgeEntryPort for ScopedKnowledgeStore {
             return internal(format!("knowledge write could not commit: {error}"));
         }
         SpokeResult::Ok(entry)
+    }
+}
+
+/// The adoption destination's create seam: the copy is written through `write_entry`, never the
+/// public Fact put gate, and keeps the source's `source_anchor` exactly as it was (including
+/// `None`).
+#[async_trait::async_trait]
+impl AdoptionWritePort for ScopedKnowledgeStore {
+    async fn write_adopted_entry(&self, entry: KnowledgeEntry) -> SpokeResult<KnowledgeEntry> {
+        self.write_carrier_entry(entry, None).await
     }
 }
 
@@ -2709,12 +2971,12 @@ mod tests {
         let second = second_pool(&path).await;
 
         expect_ok(
-            port.put_knowledge_entry(cognition_carrier("ke_wren"), None)
+            port.write_carrier_entry(cognition_carrier("ke_wren"), None)
                 .await,
             "create cognition carrier",
         );
         expect_ok(
-            port.put_knowledge_entry(plain_carrier("ke_abel"), None)
+            port.write_carrier_entry(plain_carrier("ke_abel"), None)
                 .await,
             "create module-less carrier",
         );
@@ -2825,14 +3087,14 @@ mod tests {
         expect_ok(
             store
                 .knowledge(KnowledgeScope::new("wren"))
-                .put_knowledge_entry(cognition_carrier("ke_wren"), None)
+                .write_carrier_entry(cognition_carrier("ke_wren"), None)
                 .await,
             "create the seam store's carrier",
         );
         expect_ok(
             other
                 .knowledge(KnowledgeScope::new("wren"))
-                .put_knowledge_entry(cognition_carrier("ke_wren"), None)
+                .write_carrier_entry(cognition_carrier("ke_wren"), None)
                 .await,
             "create the other store's carrier",
         );

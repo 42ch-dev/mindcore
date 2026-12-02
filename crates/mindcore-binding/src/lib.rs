@@ -68,6 +68,9 @@ pub struct CaptureInput {
     pub occurred_at: Option<String>,
     pub kind_hint: Option<String>,
     pub idempotency_key: String,
+    /// The wire `extensions` bag, passed through unchanged; `mindcore.source_id` and
+    /// `mindcore.quote_span` are the capture's required anchor.
+    pub extensions: Option<Value>,
 }
 
 /// One memory recall as JavaScript supplies it. Both bounds are `f64` for the same reason a
@@ -792,6 +795,7 @@ pub async fn mind_capture(view: &MindView, input: CaptureInput) -> Value {
         occurred_at,
         kind_hint: input.kind_hint.as_deref(),
         idempotency_key: &input.idempotency_key,
+        extensions: input.extensions.as_ref(),
     };
     settle(view.mind.capture(&capture).await)
 }

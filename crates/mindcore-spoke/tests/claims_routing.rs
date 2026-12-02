@@ -125,7 +125,12 @@ impl Harness {
         seed_grant(&mind_store.pool(), STRANGER, &["memory_recall"]).await;
         let routed = Arc::new(RoutedKnowledgeStore::new(Arc::clone(&authorities)));
         let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
-        let port = MindKnowledgePort::new(Arc::clone(&authorities), Arc::clone(&repos), routed);
+        let port = MindKnowledgePort::new(
+            Arc::clone(&authorities),
+            Arc::clone(&repos),
+            routed.clone(),
+            routed,
+        );
         Self {
             dir,
             authorities,
@@ -1963,8 +1968,12 @@ async fn a_repository_cache_over_another_root_refuses_both_read_paths() {
         .expect("the foreign head");
 
     let routed = Arc::new(RoutedKnowledgeStore::new(Arc::clone(&harness.authorities)));
-    let mismatched =
-        MindKnowledgePort::new(Arc::clone(&harness.authorities), foreign_repos, routed);
+    let mismatched = MindKnowledgePort::new(
+        Arc::clone(&harness.authorities),
+        foreign_repos,
+        routed.clone(),
+        routed,
+    );
 
     let collection = harness.collection();
     let by_id = expect_refused(
