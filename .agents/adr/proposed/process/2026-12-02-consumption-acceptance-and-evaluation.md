@@ -141,7 +141,7 @@ The scope expansion adds records whose criteria have no track — production ref
 | `host_ext` audit | empty or non-decision only | review | gate |
 | Arm 1 harness-only | no shipped path includes retired or revoked items or disables the reserve | test | gate |
 | `H-Game` | definitions, thresholds and sample frozen in the slice's pre-registration; the end-to-end dialogue latency measured on the chosen channel against its pre-registered bound, with assembly, inference and channel overhead broken out; the measured adoption tax | benchmark | Stage 2A |
-| `H-Narrative` | definitions, thresholds and sample frozen in the slice's pre-registration; adoption-tax decision recorded even when none; the paper's SMR definitions may be adopted as its metric only inside that pre-registration and after the release and licence preconditions the benchmark record's standalone SMR row names; a standalone probe's number is never this row's evidence | benchmark | Stage 2B |
+| `H-Narrative` | definitions, thresholds and sample frozen in the slice's pre-registration; adoption-tax decision recorded even when none; the paper's SMR definitions may be adopted as its metric only inside that pre-registration and after the release and licence preconditions the benchmark programme record's `SMR (standalone probe)` row names; a standalone probe's number is never this row's evidence | benchmark | Stage 2B |
 
 **Track M — Mod ablation (owner per row; position per row).** The three gate rows are the benchmark record's; the default-pack row is the Mod lifecycle record's.
 

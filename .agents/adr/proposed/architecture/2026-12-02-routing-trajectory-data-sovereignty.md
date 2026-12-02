@@ -44,7 +44,7 @@ Two questions the inputs leave open are the ones that matter most: a trained wei
 - **Store trajectories in `mod_state`.** Namespaced. Rejected: not a Mod's derived state, and the kernel must not read it.
 - **Capture by default, opt out.** More data. Rejected: the envelope is the most sensitive bytes in the system; consent precedes capture.
 - **Block the route when capture is refused.** Consistent. Rejected: the owner's refusal to log must not cost them the feature; capture observes.
-- **Stable ids in the trajectory.** Joinable. Rejected: an id in a log addresses the ledger; bytes and digests make the sample self-contained without it.
+- **Stable ids in the trajectory.** Joinable. Rejected: an id in a log addresses the ledger; the envelope as sent and the validated decision are self-contained for the sink's purpose without one, and no evidence bytes or digests are captured.
 - **A kernel `learn()` or an online weight update from outcomes.** Closes the loop. Rejected: the learning-rule refusal; the kernel changes nothing at read time.
 - **Forget trajectories by marker like the ledger.** Uniform. Rejected: a log is not monotonic storage; it is purged, and the forgetting list records the copy's state.
 - **One cross-consumer model trained on the shared log.** More data per model. Rejected: a cross-consumer model is a consent composition per consumer, never a default; the cost of sovereignty is less data per model.
