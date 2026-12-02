@@ -81,7 +81,7 @@ It lists only the documents the frame read, plus one revision for the Facts: `kn
 | `conflict_pending`, `conflict_ids[]` | a suppression was undecidable; the named items were packed on neither side |
 | `suppressed[]` | the superseded items removed from the candidate set |
 | `unanchored[]` | the items refused for a missing or unverifiable anchor |
-| `truncated[]` | the ranked items that did not fit `B_m2_remain`; after the gate, the fixed oversized-procedure descriptor (`2026-12-02-soft-procedure-slot.md`) |
+| `truncated[]` | the ranked items that did not fit `B_m2_remain`; after the gate, the oversized-procedure descriptor carrying its complete pinned handle (`2026-12-02-soft-procedure-slot.md`) |
 | `token_meter` | tokens per slot, `B_total`, `B_min_reserve`, `B_m2_remain` |
 
 **`host_ext` audit rule.** The kernel accepts an empty `host_ext` or one whose keys are on the Phase 1A allowlist (`correlation_id`, `timestamp`), records the keys on `host_ext_keys`, reads none of the values for any decision, and refuses any other key with `HOST_EXT_DECISION_BEARING`. The key names no consumer: the first consumer passes its own identifier as the correlation id (`2026-12-02-generic-core-and-consumer-boundary.md`). Refusal over silent ignoring: a consumer whose guard logic was dropped must find out, not proceed as if it ran.

@@ -56,7 +56,7 @@ And degrade is pervasive by design: a halt, a pending conflict, `unanchored[]`, 
 
 A graph-retrieval fallback for a missing `Embedder` is not a channel: the retrieval channel is lexical and vector only (`2026-11-27-hybrid-knowledge-index-strategy.md`).
 
-**Degrade — a frame with flags.** A halt with its unfit ids and budget gap; `conflict_pending` with `conflict_ids[]`; `unanchored[]`; `suppressed[]`; `truncated[]`; and a lexical-only `M2` stated by the readiness flag. Every degrade is a flag; there is no silent degrade. A consumer that ignores flags gets no error and no warning — the contract is that it must not ignore them, and the read order is where that is enforced.
+**Degrade — a frame with flags.** A halt with its unfit ids and budget gap; `conflict_pending` with `conflict_ids[]`; `unanchored[]`; `suppressed[]`; `truncated[]` — the omitted items, and after the gate an oversized procedure's descriptor carrying the complete handle to hydrate it by; and a lexical-only `M2` stated by the readiness flag. Every degrade is a flag; there is no silent degrade. A consumer that ignores flags gets no error and no warning — the contract is that it must not ignore them, and the read order is where that is enforced.
 
 **Output.** `MindFrame` is one serialisable structure — the four slots, `mod_hints`, `completeness_flags`, `watermark`, `host_ext_keys` — byte-identical for equal inputs across two processes (the assembly record's U5). Rendering a frame into prompt text is the consumer's; the kernel never renders text for a model, so the determinism guarantee covers the structure and nothing a consumer does with it.
 
