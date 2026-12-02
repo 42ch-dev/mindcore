@@ -85,15 +85,11 @@ fn provenance_value(
     let supplied = match object.get("anchors") {
         None | Some(Value::Null) => Vec::new(),
         Some(Value::Array(anchors)) => anchors.clone(),
-        // A non-array value is not a provenance shape this path rewrites.
-        Some(other) => {
-            return Ok(json!({
-                "source_context_ids": wire::strings(object, "source_context_ids")?,
-                "anchors": other.clone(),
-                "captured_by": principal,
-                "captured_at": policy::timestamp(now),
-            }))
-        }
+        // A non-array `anchors` value cannot carry the validated capture anchor; accepting it
+        // would store a candidate the later PAC gate treats as unanchored.
+        Some(_) => return Err(Reject::invalid(
+            "memory.capture request carries a non-array anchors value; anchors must be an array",
+        )),
     };
     let mut anchors = supplied;
     if let Some(anchor) = anchor {

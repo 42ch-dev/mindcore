@@ -70,23 +70,19 @@ async fn store(temp: &TempDir) -> MindStore {
     let store = MindStore::open(&temp.path().join("frame.db"))
         .await
         .expect("a migrated store");
-    // T-W's migration `0008` owns `revoked_at`; this track is cut before it, so the isolated
-    // schema step adds the column the loader's predicate names. Once the pair merge lands the
-    // migration, the column is already there and this step records nothing.
+    // Migration `0008` owns `revoked_at`; assert the real migration applied instead of
+    // repairing the schema in the test, so a broken `0008` cannot stay invisible.
     let pool = store.pool();
     let columns = sqlx::query("SELECT name FROM pragma_table_info('knowledge_entries')")
         .fetch_all(&pool)
         .await
         .expect("the entry table's columns");
-    let present = columns
-        .iter()
-        .any(|row| row.get::<String, _>(0) == "revoked_at");
-    if !present {
-        sqlx::query("ALTER TABLE knowledge_entries ADD COLUMN revoked_at TEXT")
-            .execute(&pool)
-            .await
-            .expect("the revocation marker column");
-    }
+    assert!(
+        columns
+            .iter()
+            .any(|row| row.get::<String, _>(0) == "revoked_at"),
+        "migration 0008 must add knowledge_entries.revoked_at"
+    );
     store
 }
 

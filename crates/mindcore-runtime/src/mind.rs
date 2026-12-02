@@ -353,7 +353,8 @@ impl Mind {
     /// Write one entry of this Mind's collection: `knowledge_write` admitted on one
     /// immediate-write transaction, then the store's `write_entry` on it, committed. The
     /// revision check and every refusal are the store's own. Public Fact puts require a
-    /// source anchor; the Mind's own carrier uses [`Self::knowledge_put_carrier`].
+    /// source anchor unless the stored row is an adopted copy whose `adoption_anchor` is
+    /// preserved; the Mind's own carrier uses [`Self::knowledge_put_carrier`].
     pub async fn knowledge_put(
         &self,
         entry: KnowledgeEntry,
@@ -364,8 +365,9 @@ impl Mind {
     }
 
     /// Update the Mind's own carrier entry. This is the only entry allowed to omit a
-    /// `source_anchor`: the id must equal the row's `carrier_entry_id`, and the write still
-    /// goes through the same `knowledge_write` admission and `write_entry` transaction.
+    /// `source_anchor`: the id must equal the row's `carrier_entry_id`, the carrier must stay
+    /// unanchored and keep its stored `entry_type`, and the write still goes through the same
+    /// `knowledge_write` admission and `write_entry` transaction.
     pub async fn knowledge_put_carrier(
         &self,
         entry: KnowledgeEntry,
@@ -378,6 +380,13 @@ impl Mind {
                     "carrier update names {} but this Mind's carrier is {}",
                     entry.entry_id, self.row.carrier_entry_id
                 ),
+                "terminal",
+            );
+        }
+        if entry.source_anchor.is_some() {
+            return reject(
+                SpokeRejectCode::InvalidInput,
+                "carrier update must keep source_anchor unset",
                 "terminal",
             );
         }
@@ -433,6 +442,27 @@ impl Mind {
                 return SpokeResult::Reject(reject);
             }
         };
+        if carrier_update {
+            let Some(stored) = stored.as_ref() else {
+                drop(transaction);
+                return reject(
+                    SpokeRejectCode::InvalidInput,
+                    "carrier update names no stored carrier entry",
+                    "terminal",
+                );
+            };
+            if stored.entry_type != entry.entry_type {
+                drop(transaction);
+                return reject(
+                    SpokeRejectCode::InvalidInput,
+                    format!(
+                        "carrier update changes entry_type from {} to {}",
+                        stored.entry_type, entry.entry_type
+                    ),
+                    "terminal",
+                );
+            }
+        }
         if !carrier_update && fact_put_needs_anchor(&entry, stored.as_ref()) {
             drop(transaction);
             return source_anchor_required(&entry.entry_id);

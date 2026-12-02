@@ -310,8 +310,10 @@ explicit.
 - Statements, the cursor CAS and the `DERIVED_SET` constant: `crates/mindcore-sqlite/src/projection.rs`
   (a new module beside `entry.rs`; `lib.rs:3-11` declares none of this name today, and `entry.rs`
   keeps the write-entry rows).
-- The `Supersedes` index rows and their reader: `crates/mindcore-sqlite/src/derived_views.rs`
-  (`supersedes_index`, replaced with the rest of the derived set); its migration is
+- The `Supersedes` index writer: `crates/mindcore-sqlite/src/derived_views.rs`
+  (`replace_supersedes` replaces `supersedes_index` with the rest of the derived set). The
+  source-first **read** path is not landed yet — it is new work named by the read-path
+  supersession record (`RPS:78`). Migration:
   `crates/mindcore-sqlite/migrations/0008_revocation_and_supersedes.sql`.
 - Catch-up planning and the apply step: `crates/mindcore-knowledge/src/projection/` (a new module;
   `lib.rs:86-94` declares none today). It is outside the six-module purity list (`lib.rs:11-24`) and

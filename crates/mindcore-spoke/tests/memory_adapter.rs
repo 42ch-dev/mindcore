@@ -794,6 +794,32 @@ async fn capture_with_an_explicit_empty_anchor_list_keeps_the_required_anchor() 
     tx.rollback().await.expect("rollback");
 }
 
+/// A non-array anchor value is refused: it cannot carry the validated capture anchor and would
+/// otherwise store a candidate no judgment may cite.
+#[tokio::test]
+async fn capture_with_a_non_array_anchor_list_is_refused_and_stores_nothing() {
+    let harness = Harness::open().await;
+    harness.seed_grant(PRINCIPAL, &["capture"]).await;
+    let adapter = MemoryAdapter::new(true);
+    let mut tx = harness.begin().await;
+    let request = json!({
+        "space_id": SPACE,
+        "subject_id": SUBJECT,
+        "capture_scope": { "visibility": "shared" },
+        "extensions": { "mindcore": { "source_id": "test-source", "quote_span": { "start": 0, "end": 1 } } },
+        "content": { "text": "a non-array anchor list" },
+        "anchors": "not-an-array",
+        "idempotency_key": "cap-non-array-anchors"
+    });
+    let result = adapter
+        .capture(&mut tx, &principal(PRINCIPAL), request)
+        .await;
+    let refusal = reject(&result);
+    assert_eq!(refusal.code, SpokeRejectCode::InvalidInput);
+    assert_eq!(harness.count(&mut tx, "memory_candidates").await, 0);
+    tx.rollback().await.expect("rollback");
+}
+
 /// An anchor list that already carries the validated capture anchor is not duplicated.
 #[tokio::test]
 async fn capture_with_the_required_anchor_already_supplied_does_not_duplicate_it() {

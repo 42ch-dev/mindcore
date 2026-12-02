@@ -124,6 +124,16 @@ describe('the in-process binding', () => {
         return true;
       },
     );
+
+    // A nullish entry falls through to the binding's structured refusal, not a TypeError.
+    await assert.rejects(
+      () => mind.knowledgePut(null, undefined),
+      (error) => {
+        assert.ok(error instanceof MindcoreError);
+        assert.equal(error.code, 'INVALID_INPUT');
+        return true;
+      },
+    );
   });
 
   it('answers NOT_FOUND for a Mind that was never created', async () => {

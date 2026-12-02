@@ -2218,6 +2218,58 @@ async fn the_carrier_seam_refuses_a_foreign_entry_id() {
     );
 }
 
+/// The carrier seam refuses an anchored update: the carrier stays unanchored.
+#[tokio::test]
+async fn the_carrier_seam_refuses_an_anchored_update() {
+    let (_dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let handle = ok(Mind::open(&store, &owner, &created.id).await);
+
+    let carrier = ok(handle.knowledge_get(handle.carrier_entry_id(), None).await);
+    let mut anchored = carrier;
+    anchored.source_anchor = Some(
+        serde_json::from_value(json!({
+            "schema_version": 1,
+            "source_id": "docs/ke_carrier",
+            "extensions": {"mindcore": {}},
+        }))
+        .expect("a valid source anchor"),
+    );
+
+    let reject = reject_of(handle.knowledge_put_carrier(anchored, None).await);
+    assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
+    assert!(
+        reject.message.contains("source_anchor"),
+        "the refusal names the carrier's anchor invariant"
+    );
+}
+
+/// The carrier seam preserves the stored entry type; a relabelled update is refused.
+#[tokio::test]
+async fn the_carrier_seam_refuses_a_relabelled_update() {
+    let (_dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let handle = ok(Mind::open(&store, &owner, &created.id).await);
+
+    let carrier = ok(handle.knowledge_get(handle.carrier_entry_id(), None).await);
+    let revision = carrier.revision.expect("the carrier has a revision");
+    let mut relabelled = carrier;
+    relabelled.entry_type = "fact".to_string();
+
+    let reject = reject_of(
+        handle
+            .knowledge_put_carrier(relabelled, Some(revision))
+            .await,
+    );
+    assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
+    assert!(
+        reject.message.contains("entry_type"),
+        "the refusal names the carrier's preserved type"
+    );
+}
+
 /// The public put still refuses an anchor-less character; the carrier route is the only way.
 #[tokio::test]
 async fn a_public_character_put_without_an_anchor_is_still_refused() {
