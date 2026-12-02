@@ -2,8 +2,9 @@
 
 Status: proposed — Track U, `H-Factory`, Track M and the S12 lifecycle evaluation each have an owner, but no tracked matrix binds every production-side, consumption-side, Mod, generic-core, Phase 1B and Stage 2 acceptance row to one owner, one evidence class and one gate position; none of the post-gate rows can run before the gate; and three substitutions that are recorded failures stay easy
 Date: 2026-12-02
-Scope: The acceptance matrix for the generic core, Track U, production, batch, consumption, Mod lifecycle, the end-to-end loop, soft procedures, Host Profile, Track H, Track M, the Phase 1B mechanisms and the Stage 2 slices — each row's evidence, owner record, evidence class and gate position; the rules that keep one kind of evidence from substituting for another; the instruments; and the recovered-input rows this matrix does not adopt
+Scope: The acceptance matrix for the generic core, Track U, production, batch, consumption, Mod lifecycle, the end-to-end loop, soft procedures, Host Profile, Track H, Track M, the Phase 1B mechanisms, the router programme and the Stage 2 slices — each row's evidence, owner record, evidence class and gate position; the rules that keep one kind of evidence from substituting for another; the instruments; and the recovered-input rows this matrix does not adopt
 Related: `2026-12-02-generic-core-and-consumer-boundary.md`, `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-mind-frame-deterministic-assembly.md`, `2026-12-02-stage-1-paired-benchmark-and-stop-or-go-gate.md`, `2026-12-02-gated-knowledge-lifecycle-after-s5.md`, `2026-12-02-knowledge-production-and-admission.md`, `2026-12-02-batch-production-and-capability-degrade.md`, `2026-12-02-mindframe-consumption-and-delivery-contract.md`, `2026-12-02-mod-lifecycle-and-data-sovereignty.md`, `2026-12-02-end-to-end-knowledge-lifecycle.md`, `2026-12-02-soft-procedure-slot.md`, `2026-12-02-host-profile-contract.md`, `2026-12-02-egress-policy-and-late-result-revocation.md`, `2026-12-02-quarantined-restore-and-external-forgetting.md`, `2026-12-02-production-hardening-and-data-control.md`, `2026-12-02-stage-2-transfer-validation.md`, `2026-12-02-hard-constraint-reserve-and-rule-overflow.md`, `2026-12-02-read-path-supersession-and-revocation.md`, `2026-12-02-provenance-anchors-across-kmc.md`, `2026-11-27-spoke-knowledge-protocol-gaps.md`
+Related: `2026-12-02-active-recall-router-capability.md`, `2026-12-02-recall-envelope-short-id-validation.md`, `2026-12-02-linked-evidence-hydration.md`, `2026-12-02-write-path-delta-sensor.md`, `2026-12-02-dual-speed-recall-orchestration.md`, `2026-12-02-action-oriented-evidence-rendering.md`, `2026-12-02-routing-trajectory-data-sovereignty.md`, `2026-12-02-router-benchmark-and-release-gate.md`
 
 ## Problem
 
@@ -17,7 +18,7 @@ The scope expansion adds records whose criteria have no track — production ref
 
 **One matrix; every row has one owner, one evidence class and one gate position.** A row without all three is not acceptance; it is listed as unresolved in the manifest, never silently kept.
 
-**Columns.** *Owner* — the record whose proposal the row verifies. *Class* — `test` (deterministic, in the suite, scoped to the change), `benchmark` (a Stage 1, Stage 2 or S12 run), `drill` (a restore), `review` (a grep-level or static check that names the identifiers it searches). *Position* — `pre-gate` (blocks Stage 1 from being meaningful), `gate` (the Stop-or-Go fork reads it), `post-gate` (S6–S12; blocks the release), `Phase 1B` (Branch B hardening), `Stage 2A`, `Stage 2B` (transfer slices), `Phase 2` (the long-context engine).
+**Columns.** *Owner* — the record whose proposal the row verifies. *Class* — `test` (deterministic, in the suite, scoped to the change), `benchmark` (a Stage 1, Stage 2, S12 or router-benchmark run), `drill` (a restore), `review` (a grep-level or static check that names the identifiers it searches). *Position* — `pre-gate` (blocks Stage 1 from being meaningful), `gate` (the Stop-or-Go fork reads it), `post-gate` (S6–S12; blocks the release), `Phase 1B` (Branch B hardening), `Stage 2A`, `Stage 2B` (transfer slices), `Phase 2` (the long-context engine).
 
 **The generic core (pre-gate; owner `2026-12-02-generic-core-and-consumer-boundary.md`).**
 
@@ -27,6 +28,7 @@ The scope expansion adds records whose criteria have no track — production ref
 | Consumer-neutral allowlist | the assembly and kernel boundary records name `correlation_id`, not a consumer's identifier | review |
 | Seam signatures | `RetrievalMod`, `Embedder`, `Reasoner`, `PolicyHook` carry no consumer verb (static check) | review |
 | Synthetic second consumer | composes from the extension points alone; empty kernel diff; assembles, writes each family singly and as a batch, supersedes, revokes, feeds an outcome back, disposes of a halt and a conflict; reported as composability only | test |
+| Router programme absent from Phase 1A (owner the kernel boundary record) | a review against the kernel boundary's grep-able exclusion list finds no `ActiveRecallRouter`, `route_recall`, `Route` or `Delta` task kind, trigger, codec, validator, reverse edge, resolver, sink or renderer in the Phase 1A build | review |
 
 **Track U — kernel correctness (pre-gate; owner `2026-12-02-mind-frame-deterministic-assembly.md`).**
 
@@ -52,6 +54,8 @@ The scope expansion adds records whose criteria have no track — production ref
 | `AutoAdmit` is admitted | a direct write without a covering grant is `NOT_AUTHORIZED` before any read | test | pre-gate |
 | Mod-proposed bytes are a host write, in-process | candidate bytes a Mod would produce, supplied by a test double, reach storage only through a boundary under the host's principal | test | pre-gate |
 | A loaded `DistillationMod`'s output is a host write, post-gate | the first loaded Mod's bytes reach storage only through a boundary under the host's principal; no import path | test | post-gate (`mod-manual-ingest`, Phase 1B) |
+| Reasoning text is never a record | no write path accepts a routing `intent`, a reasoner's reasoning text or a sensor's rationale (grep over the write entry points) | review | post-gate |
+| No boundary writes a trajectory | the boundary and call-path audit, re-run post-gate, finds no fifth writer for a sensor proposal and no writer at all for a routing trajectory; no Knowledge, Memory or Cognition table, `mod_state` or journal row holds one | review | Phase 1B |
 
 **Batch production (pre-gate for the Stage 1 fixture producer only; post-gate for the product batch path; Phase 2 for the engine; owner `2026-12-02-batch-production-and-capability-degrade.md`).**
 
@@ -136,7 +140,7 @@ The scope expansion adds records whose criteria have no track — production ref
 | `host_ext` audit | empty or non-decision only | review | gate |
 | Arm 1 harness-only | no shipped path includes retired or revoked items or disables the reserve | test | gate |
 | `H-Game` | definitions, thresholds and sample frozen in the slice's pre-registration; the end-to-end dialogue latency measured on the chosen channel against its pre-registered bound, with assembly, inference and channel overhead broken out; the measured adoption tax | benchmark | Stage 2A |
-| `H-Narrative` | definitions, thresholds and sample frozen in the slice's pre-registration; adoption-tax decision recorded even when none | benchmark | Stage 2B |
+| `H-Narrative` | definitions, thresholds and sample frozen in the slice's pre-registration; adoption-tax decision recorded even when none; the paper's SMR definitions may be adopted as its metric only inside that pre-registration and after the release and licence preconditions the router programme's SMR row names | benchmark | Stage 2B |
 
 **Track M — Mod ablation (owner the benchmark record with the Mod lifecycle record; position per row).**
 
@@ -157,6 +161,9 @@ The scope expansion adds records whose criteria have no track — production ref
 | Private datum refused for a cloud class | a frame whose shared rich prefix would carry a private datum is refused before any model call | test |
 | Embedding request gated | an embedding request for a private datum is refused unless the embedding provider is an allowed model class | test |
 | Audience absence | export, log and derived view answer the same absence | test |
+| Router under the grant | `route_recall` without an egress grant for the envelope's datum classes to the router's model class refused by name before the envelope is sent; the refusal distinct from `RouterUnavailable` | test |
+| Late routed result | a routed result under an older `egress_rev` discarded at the release re-verification before any of it reaches a pack; counted with its reason; the caller is answered the un-routed pack with `route_degrade: egress_revoked`, its hard part byte-equal to the frame's `M1` and no router output | test |
+| Sink destination class | the policy's key is a model class or a sink destination class; a trajectory write refused by name when no granted destination class covers the sink | test |
 
 **Phase 1B — quarantine and forgetting (owner `2026-12-02-quarantined-restore-and-external-forgetting.md`; position Phase 1B).**
 
@@ -192,13 +199,48 @@ The scope expansion adds records whose criteria have no track — production ref
 | Row | Evidence | Class | Position |
 |---|---|---|---|
 | Pre-registration digest | hashed before any slice code | review | Stage 2A, Stage 2B |
-| Empty kernel diff | over a slice's run; a needed change records a failed transfer | review | Stage 2A, Stage 2B |
+| Empty kernel diff | the Layer A kernel's diff over a slice's run — the five invariants, `assemble_mind_frame` and the boundaries exactly as they passed Stage 1; a post-gate SPI provider extension a router arm needs is pinned in the slice's pre-registration before the slice, never added during it; a needed Layer A change records a failed transfer | review | Stage 2A, Stage 2B |
 | Track U re-run | U1–U4 and U5 byte parity on the slice's own fixtures | test | Stage 2A, Stage 2B |
 | U5 latency on the slice channel | assembly p99 under the U5 conditions, re-measured on the slice as a component of the end-to-end figure; reported, not asserted | benchmark | Stage 2A, Stage 2B |
 | Streaming admission, both halves | an unauthenticated `AutoAdmit` composition refused before any stream hit; an admitted one visible in the next frame after release re-verification | test | Stage 2A |
 | Surface-only claim | neither slice cites the other; the synthetic consumer appears in neither | review | Stage 2A, Stage 2B |
+| Router arm stated | each slice's pre-registration states whether its arms include a model-backed router and, if so, pins its `RouterIdentity`; never a Mod and a router in one arm; the router is in no Stage 1 arm | review | Stage 2A, Stage 2B |
 
-**Post-gate lifecycle evaluation (owner `2026-12-02-gated-knowledge-lifecycle-after-s5.md`; position post-gate).** Its metric table stands unchanged — cost per accepted task, Recall and MRR, Section Recall, drift precision, write-gate and catch-up latency, rebuild, rank invariance, old-client bytes, restore, and the reported rows. This record adds one line to it: none of those metrics is a Stage 1 gate, and none of Stage 1's is an S12 metric.
+**Router programme (owner per row; post-gate; the router is in no Stage 1 arm and none of it runs before Branch B).** The router is a separate optional operation over the frame's substrate, never a frame stage (`2026-12-02-active-recall-router-capability.md`); its benchmark is a new instrument, never a Stage 1 gate (`2026-12-02-router-benchmark-and-release-gate.md`). Records revised in the same batches share a row by `with`.
+
+| Row | Owner | Evidence | Class | Position |
+|---|---|---|---|---|
+| Zero router calls, by construction and on overflow | router capability with the assembly record | a counting double records zero router calls during `assemble_mind_frame` and `recall_context` with a router configured, and the assembly signature carries no `MindCapabilities`; with overflowing hard rules, `route_recall` makes zero router calls and answers the frame's halt — hard part, `rule_overflow`, `overflow_halt`, unfit ids, budget gap and watermark — with no soft content and no `route_degrade`; no rule in the envelope | test | post-gate |
+| Explicit route degrade | router capability with the consumption record | a failed, overdue, unparseable or refused route yields the un-routed pack — hard part and soft candidates in substrate order — with `route_degrade` naming exactly one of `provider_failed`, `deadline_exceeded`, `invalid_output`, `decision_refused` — and, from Phase 1B, `egress_revoked`, whose trigger and count are the egress record's late-result row — and no router output; a succeeded route carries none; `RouterUnavailable` with no router returns no pack | test | post-gate |
+| Hard-part parity | router capability with the end-to-end record | `RoutedPack`'s hard part byte-equal to `assemble_mind_frame`'s `M1` for the same inputs, snapshot and `now` — routed, degraded or not attempted; asserted on every router probe | test | post-gate |
+| No hard tiers beside the reserve | hard-constraint record with the router capability record | no tier, level or second reserved class exists beside the three spellings and no frame slot carries an authorization scope (grep over the kernel crates); a routed pack's `directives` and `intent` never enter `M1` or the reserve | review | post-gate |
+| Router identity and ablation state | router capability with the Mod lifecycle record | `RouterIdentity` — `provider_id`, `model_id`, `model_version`, `contract_digest` — on the pack and in the pre-registration, naming no consumer; in no manifest, writing no `mod_state`, *not yet ablated* on every surface until a dated corpus action, and returned there by a change to any identity field | review | post-gate |
+| Envelope, short IDs and validator | envelope record | no stable id and no rule in the envelope bytes; a handle absent from the table, an out-of-range index, `items` on a `text` group, a quota over the per-call budget, a malformed directive and `abstain` with a selection each refuse the whole decision by name; a record the caller may not see gets no handle and no disclosed absence; the table is unreachable after the call (grep) | test | post-gate |
+| Lens hints, no consumer key, router seam | envelope record with the generic-core record | `DomainLens::describe(Route)` returns text only and never replaces the skeleton, schema, validator or authorization; no `domain_id`, `routing_hints` field, profile key, LoRA key or consumer layer-model noun in a request, decision, refusal, stored datum, `ActiveRecallRouter` or `RouterIdentity` (static check and grep) | review | post-gate |
+| Linked-evidence hydration | hydration record | a validated selection's `provenance_refs` hydrate one hop to bytes hashing to their digests; a suppressed, revoked or out-of-scope source yields nothing and no count or error; the cap holds and `truncated[]` names the rest; no index consulted — indexes emptied it resolves, reverse edge emptied it does not; a revocation between hop and release refuses with `REVISION_CONFLICT` | test | post-gate (S6 consumer) |
+| Write-path delta sensor | sensor record | no `DeltaSensor` write path exists beside the four boundaries, and no `supersedes_id` and no `epistemic_status` value appears in any kernel signature, row or enum (grep); a `quote_span` not verbatim in the captured bytes refused by name, nothing stored; a non-integer strength refused; a validated proposal reaches `lens.validate_proposal` then `policy_hook.evaluate_settlement` and, under `DefaultPolicy`, stays pending; storage only through `capture` and `review` with a receipt; no `Delta` kind in the Phase 1A build | test | post-gate |
+| Sensor correction term | sensor record | `expires_at` set only by the boundary from the declared term; before Phase 1B a reviewed correction has no validity row; a frame released before the review lands does not carry the correction and the next frame does | test | Phase 1B |
+| Trigger rate and fast-path share | dual-speed record | deep-path calls over total turns and the fast-path share per run, counts only, no envelope content logged for the figure; no threshold — the 70–85% share is not adopted | benchmark | post-gate |
+| No kernel trigger | dual-speed record | no trigger type, no dual-speed mode and no `host_ext` key beyond `correlation_id` and `timestamp`; a force-deep key refused by name; no probe reads `mod_state`, and no vital reaches one without a `CognitiveMod` (grep and static check) | review | post-gate |
+| Kernel never renders | rendering record | no kernel crate's signature returns prompt text; `MindFrame` and `RoutedPack` carry no rendered text; the reference renderer is pure — byte-identical in two processes, no I/O, no provider — and its output names no consumer | review | post-gate |
+| Rendering layout | rendering record | whether the three-part layout moves realization, emitted in the order confirmed evidence and hard boundaries, directives, tentative intent and guard; an `abstain` route leaves the last two parts empty and a halted pack renders the first alone | benchmark | post-gate |
+| Router benchmark pre-registration | benchmark record | arms, probe source and its licence, generator, every arm's `RouterIdentity`, budgets, thresholds and minimum sample hashed before any router build; no run or freeze list cites `MemReal-Bench` before its release and licence are dated facts; no model release threshold is a row | review | post-gate |
+| Router ablation | benchmark record | the net increment of `Core + router` over `Zero-Mod Core` on the surface — the general-model probe first, a trained-router arm only after the trained-model decision, itself a later dated action naming the evidence — with no safety or false-block regression; a dated corpus action per surface; a rejected router absent from that surface's default pack | benchmark | post-gate; the gate on any default pack |
+| Router latency | benchmark record | the median per triggered call with assembly, route and generation broken out, measured against the pre-registered bound — neither input's figure is the bound; reported, not asserted | benchmark | post-gate |
+| Abstention | benchmark record | agreement with a labelled abstention set against the pre-registered bound; the validator's `abstain`-with-empty-selection rule is the envelope record's row | benchmark | post-gate; Stage 2B when SMR is adopted |
+| SMR | benchmark record | on an in-house SMR-style probe set under `.agents/specs/testing/eval-contract.md` until `MemReal-Bench` is released and licensed; as `H-Narrative` only inside Stage 2B's own hashed pre-registration, never from a standalone probe | benchmark | post-gate; Stage 2B when adopted |
+
+**Phase 1B — routing trajectory (owner `2026-12-02-routing-trajectory-data-sovereignty.md`; position Phase 1B).** Capture is an observer: with the grant or the consent absent no trajectory is written and the routed call proceeds unchanged.
+
+| Row | Evidence | Class |
+|---|---|---|
+| Consent and grant both required | with capture enabled under an egress grant to the sink's destination class and a recorded consent, one trajectory per routed call carrying no stable id and no consumer identifier field; with either absent none is written and the routed pack is byte-identical to a captured run's | test |
+| Isolation | two consumers' sinks are disjoint; no kernel path reads one consumer's sink on another's behalf; no cross-consumer format is defined | test |
+| Retention and forgetting | an entry past its retention bound is purged; a forget intent names the sink in its cloud-copy receipt; a retained copy is named in a restore's replay report | drill |
+| No read-back, no rank-time learning | no kernel read path, rank, Mod or frame item consults a trajectory; the kernel holds no weights and exposes no `learn` (grep) | review |
+| Training is a separate decision | a training run on captured trajectories is a dated owner decision per consumer, recorded before the run; a model trained on one consumer's trajectories is not served to another without that consumer's recorded consent | review |
+
+**Post-gate lifecycle evaluation (owner `2026-12-02-gated-knowledge-lifecycle-after-s5.md`; position post-gate).** Its metric table stands unchanged — cost per accepted task, Recall and MRR, Section Recall, drift precision, write-gate and catch-up latency, rebuild, rank invariance, old-client bytes, restore, and the reported rows. This record adds one line to it: none of those metrics is a Stage 1 gate, and none of Stage 1's is an S12 metric. The router benchmark is a separate instrument and none of its rows — SMR included — is an S12 metric.
 
 **Substitution rules.**
 
@@ -209,8 +251,9 @@ The scope expansion adds records whose criteria have no track — production ref
 5. A pre-gate row cannot be waived by a post-gate pass, and no Phase 1B or Stage 2 row runs before the gate's Branch B.
 6. A `reported` metric is published without blocking; a `mandatory` one blocks its stage or the release (the gated lifecycle's classes).
 7. A row's evidence is reused only with its original scope and an applicability reason; a later HEAD does not force a rerun of an unaffected row.
+8. A router benchmark result never substitutes for `H-Factory` or `H-Game`, and never crowns universality: it measures a component Stage 1 does not contain, on another surface and in another regime, and Track U says nothing about the router. It is not `H-Narrative` evidence before Stage 2B runs; Stage 2B may adopt SMR as its `H-Narrative` metric only inside its own hashed pre-registration and only after `MemReal-Bench`'s release and licence are recorded as dated facts (`2026-12-02-router-benchmark-and-release-gate.md`).
 
-**Instruments.** Stage 1's instrument is the pre-registration document hashed by digest (benchmark record). S12's retrieval and cost rows use `.agents/specs/testing/eval-contract.md`. Track U is the kernel's own scoped suite with the U5 latency benchmark. Each Stage 2 slice has its own pre-registration. No row runs the whole suite locally; CI owns the suite.
+**Instruments.** Stage 1's instrument is the pre-registration document hashed by digest (benchmark record). S12's retrieval and cost rows use `.agents/specs/testing/eval-contract.md`. Track U is the kernel's own scoped suite with the U5 latency benchmark. Each Stage 2 slice has its own pre-registration. The router benchmark is a fifth instrument — a standalone post-gate probe whose arms, probe source, generator, every arm's `RouterIdentity`, budgets, thresholds and minimum sample are hashed before any router is built, on an in-house SMR-style probe set until `MemReal-Bench` is released and licensed (`2026-12-02-router-benchmark-and-release-gate.md`). No row runs the whole suite locally; CI owns the suite.
 
 **Recovered-input rows this matrix does not adopt.** The earlier design's five-level acceptance is not a 2.1.1 structure: levels 1–4 — silhouette, counterfactual suppression, predictive validity G0–G3, per-dimension ablation — are psychological-Mod validation that belongs to a Mod's own ablation if a surface wants them, and none is a row here; the split-half reliability gate is the one piece 2.1.1 adopts, and it is Track M's. Level 5's seventeen journeys are adopted only as the pilot's scope candidate, pending owner confirmation (hardening record).
 
@@ -228,6 +271,9 @@ The scope expansion adds records whose criteria have no track — production ref
 - **Adopt the earlier design's five-level acceptance as rows.** Complete acceptance. Rejected: levels 1–4 are not 2.1.1 decisions (coverage matrix X-05); the split-half gate is already Track M's.
 - **Count the synthetic consumer as the Stage 2 pre-check.** Early transfer signal. Rejected: composability is not transfer; it is a pre-gate generic-core row and nothing more.
 - **Give the Phase 1B and Stage 2 rows positions of "later".** Vague. Rejected: "later" without a position is the untracked deferral the lifecycle rules forbid; every row names Branch B, a stage or a slice.
+- **Put the router in a Stage 1 arm, or read a router benchmark as `H-Factory` evidence.** Measured with the kernel. Rejected: the router is a component Stage 1 does not contain, it thickens the layer under test, and a dialogue-memory benchmark is another surface and regime; a router result never substitutes and never crowns universality (`2026-12-02-router-benchmark-and-release-gate.md`).
+- **Make the trigger rate a gate, or adopt the inputs' model release thresholds as rows.** Enforceable; ready-made. Rejected: the 70–85% share has no source and moves with the probe and the surface, so the rate is reported (`2026-12-02-dual-speed-recall-orchestration.md`); a model's release criteria are the training track's, not product acceptance (`2026-12-02-router-benchmark-and-release-gate.md`).
+- **Read a standalone router probe as the narrative slice's `H-Narrative`.** Reuse a run. Rejected: the slice adopts SMR only inside its own hashed pre-registration; a standalone number is not the slice's fixture, tax or evidence.
 
 ## Acceptance criteria
 
@@ -239,11 +285,12 @@ The scope expansion adds records whose criteria have no track — production ref
 - Pre-gate rows of class `review` name the grep or static check that satisfies them.
 - The substitution rules appear in this record and are cited by the benchmark record's interpretation section.
 - No row appears under two owners and no row carries two classes or two positions: the Stage 2 streaming-admission test and the Track U re-run each have one row, under Stage 2; U5 byte parity, U5 latency and the slice-channel U5 latency are three rows, the latency ones `benchmark`; the consumption table's `Batch` fallback and `Peer` refusal are separate `post-gate` rows beside the pre-gate capability degrades; and the two `DistillationMod` rows keep their positions in the Position column — in-process and pre-gate, loaded and post-gate.
+- The router programme's rows sit once — the ablation, the structural tests, the reported rows and SMR each under one owner — at post-gate or Phase 1B, never at a Stage 1 position; no router row is an S12 metric, and no model release threshold is a row.
 
 ## Risks
 
 - **The matrix duplicates criteria that also live in their owner records.** Kept: the matrix is the index and the owner records are the definitions; a criterion changes in its owner and the row is updated in the same change.
 - **Review-class rows are weaker than tests.** Mitigation: each names the identifiers it searches; a review row that could be a test is converted when the mechanism ships.
-- **Thirteen owners make the matrix long.** Mitigation: a new record adds its rows in the same change or its criteria are not acceptance.
+- **Twenty-one owners make the matrix long.** Mitigation: a new record adds its rows in the same change or its criteria are not acceptance.
 - **Recovered-input rows may be mistaken for adopted ones.** Mitigation: they are listed apart, with the one adopted piece named and its owner.
 - **Stage 2A and 2B rows have no thresholds.** Kept: definitions precede the slice, thresholds precede the run; both are dated corpus actions.

@@ -4,6 +4,7 @@ Status: proposed — the vocabulary is a knowledge-layer convention that must be
 Date: 2026-12-02
 Scope: How a hard constraint is recognised in stored data, which constraints are applicable, how they are loaded, the reserved budget they are loaded into, what a frame reports when they do not fit, and who may dispose of an overflow
 Related: `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-mind-frame-deterministic-assembly.md`, `2026-12-02-read-path-supersession-and-revocation.md`, `2026-12-02-stage-1-paired-benchmark-and-stop-or-go-gate.md`, `2026-12-02-gated-knowledge-lifecycle-after-s5.md`, `2026-11-27-layered-knowledge-retrieval.md`, `2026-11-27-canonical-knowledge-format.md`, `2026-11-27-derived-knowledge-indexes.md`
+Related: `2026-12-02-active-recall-router-capability.md`, `2026-12-02-recall-envelope-short-id-validation.md`, `2026-12-02-action-oriented-evidence-rendering.md`
 
 ## Problem
 
@@ -54,6 +55,10 @@ RELEASE           <- one final transaction re-reads grants and snapshot; a moved
 
 **Nothing else consumes the reserve.** Memory items and Mod projections never take tokens from a rule, and a Mod may filter or re-order only non-hard `M2` candidates, through the kernel's one `RetrievalMod` seam (`2026-12-02-zero-mod-core-kernel-boundary.md`).
 
+**One reserve, no hard tiers.** There is one reserve and one hard class, identified only by `rule`, `rule.waivable` and Fact `entry_type = rule`. No N-level hard-priority budget tier exists beside it: what the router inputs call their top tier is only these reserved spellings, and what they call the lower tiers are orderings of soft candidates — host-named groups and a per-call `RecallSelectionBudget` over already-authorized soft items (`2026-12-02-recall-envelope-short-id-validation.md`) — never a second reserved content class. A rule is identified by its spelling, never by a consumer's slot name.
+
+**Authorization is admission, never frame content.** The authorized scope — `(mind_id, principal)` under live grants — decides what may be read before any read; it is not rendered into `M1` or any slot, and no tier or pack carries it. **The post-gate routed operation uses this one reserve and this overflow halt.** `route_recall` loads the hard rules through the same loader into the same reserve before any ranking; an overflow halts with `rule_overflow` and `overflow_halt` and no router is called; a route's selection covers soft candidates only, and its `directives` and `intent` never enter the reserve (`2026-12-02-active-recall-router-capability.md`, `2026-12-02-action-oriented-evidence-rendering.md`).
+
 **`recall_context` is unchanged.** It keeps its single budget and its skip behaviour; the reserve order belongs to `assemble_mind_frame` (`2026-12-02-mind-frame-deterministic-assembly.md`).
 
 ## Alternatives considered
@@ -69,6 +74,7 @@ RELEASE           <- one final transaction re-reads grants and snapshot; a moved
 - **A third Fact `entry_type`, `rule.waivable`.** Symmetric with sections. Rejected: no requirement names a waivable Fact rule; the spelling is added when one does.
 - **Raise the 512-row list bound so rules fit the list.** No loader. Rejected: the bound guards a list, it does not guarantee that rules are loaded first or whole.
 - **`B_min_reserve` as a caller parameter in Phase 1A.** Tunable per host. Rejected: arms must pack under one reserve; host tuning is a Phase 1B host mechanism.
+- **N-level hard-priority budget tiers — the router inputs' five tiers, with a top tier holding the host's authorization scope and a consumer's named red lines and promises.** More structure. Rejected: hard content identified by a consumer's slot name is a consumer rule inside a kernel algorithm, and authorization rendered as a tier is scope as prompt content (`2026-12-02-generic-core-and-consumer-boundary.md`); the top tier is the reserved spellings only and the lower tiers order soft candidates.
 
 ## Acceptance criteria
 
@@ -80,6 +86,7 @@ RELEASE           <- one final transaction re-reads grants and snapshot; a moved
 - A retired or revoked rule is never loaded; a rule with an undecidable suppression sets `conflict_pending` and is not loaded.
 - `recall_context` answers with byte-identical wire shape.
 - Track U's reserve-and-overflow check passes 100% on the Stage 1 fixture set, which contains at least one squeeze case.
+- No tier, level or second reserved class exists beside the three spellings (grep over the kernel crates); no frame slot carries an authorization scope; post-gate, a routed pack's `directives` never enter `M1`.
 
 ## Risks
 
