@@ -375,6 +375,55 @@ async fn a_valid_successor_suppresses_the_old_rule() {
     expect_rule_section(&rules, "optional");
 }
 
+/// An unadmitted (suppressed) section is decided before its projection state is read: a stale
+/// hidden rule neither refuses the load nor appears in its result, while the admitted rule loads.
+#[tokio::test]
+async fn an_unadmitted_stale_rule_neither_refuses_nor_leaks_into_the_load() {
+    let temp = TempDir::new().expect("temporary root");
+    let store = store(&temp).await;
+    let pool = store.pool();
+    let documents = MemoryDocumentStore::new();
+    let compiled = compile();
+    for (entry_id, stale) in [("spec.a", false), ("spec.hidden", true)] {
+        let version = publish(&documents, "mind_a", entry_id).await;
+        seed(&pool, &rows("mind_a", entry_id, version, BYTES, &compiled)).await;
+        if stale {
+            sqlx::query(
+                "UPDATE projection_cursors SET projected_version = 2 WHERE entry_id = 'spec.hidden'",
+            )
+            .execute(&pool)
+            .await
+            .expect("move the hidden rule's cursor off its row");
+        }
+    }
+
+    // The serving face does not admit the hidden document's sections, so its decision is
+    // `Suppressed` for both of them.
+    let suppression = SyntheticSuppression::new()
+        .with("spec.hidden", "keep", Suppression::Suppressed)
+        .with("spec.hidden", "optional", Suppression::Suppressed);
+    let rules = load(&pool, &documents, "mind_a", &suppression).await;
+    assert!(rules.conflicts.is_empty());
+    assert_eq!(
+        rules.sections.len(),
+        2,
+        "the admitted rule document loads whole: {:?}",
+        rules.sections
+    );
+    assert!(
+        rules
+            .sections
+            .iter()
+            .all(|section| section.entry_id == "spec.a"),
+        "no hidden section is exposed: {:?}",
+        rules.sections
+    );
+    assert!(
+        !format!("{rules:?}").contains("spec.hidden"),
+        "the load result names nothing of the hidden document"
+    );
+}
+
 /// An undecidable suppression is reported, never returned as an applicable rule (HCR:35,85).
 #[tokio::test]
 async fn a_conflicting_suppression_is_reported_not_returned() {

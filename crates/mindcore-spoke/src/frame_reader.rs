@@ -17,9 +17,12 @@
 //! index: the T-W-backed implementation is supplied by the frame assembly that owns migration
 //! `0008`'s tables.
 //!
-//! **A stale projection is a refusal.** Every reserved-kind section requires a cursor naming the
-//! document row it was compiled from. A missing or disagreeing cursor makes the load refuse by
-//! name, because the alternative is a usable-looking rule set that silently lost a rule.
+//! **A stale projection is a refusal, for an applicable rule only.** Every applicable
+//! reserved-kind section requires a cursor naming the document row it was compiled from; a missing
+//! or disagreeing cursor makes the load refuse by name, because the alternative is a
+//! usable-looking rule set that silently lost a rule. A suppressed or unadmitted section is
+//! decided before any of that state is read, so a hidden document's projection neither leaks nor
+//! blocks the load.
 //!
 //! The reader names one collection — the admitted scope's primary collection — and every statement
 //! is bound to it. A rule in a shared collection is not the primary collection's and is not read
@@ -159,22 +162,10 @@ pub async fn load_hard_rules(
         }
         let entry_id: String = row.get("entry_id");
         let section_id: String = row.get("section_id");
-        let version = match u64::try_from(row.get::<i64, _>("version")) {
-            Ok(version) => version,
-            Err(_) => return corrupt("version", "it is not a positive version number"),
-        };
-        // A rule is only loadable from a projection that still names the document row it was
-        // compiled from; anything else is a refusal, never a silently incomplete rule set.
-        if let Err(detail) = cursor_agrees(row) {
-            return spoke_reject(
-                SpokeRejectCode::InternalError,
-                format!(
-                    "rule section {collection}/{entry_id}/{section_id} cannot be loaded: the \
-                     document's projection {detail}, so the rule set would be incomplete"
-                ),
-                None,
-            );
-        }
+        // The caller's admission and suppression decision is asked first and by section identity
+        // only. A suppressed or unadmitted section is skipped before its version, cursor or bytes
+        // are read, so a hidden document's projection state is neither exposed nor allowed to
+        // refuse an otherwise valid load.
         match suppression.decide(collection, &entry_id, &section_id).await {
             SpokeResult::Ok(Suppression::Applicable) => {}
             SpokeResult::Ok(Suppression::Suppressed) => continue,
@@ -188,6 +179,23 @@ pub async fn load_hard_rules(
             }
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         }
+
+        // An applicable rule is only loadable from a projection that still names the document row
+        // it was compiled from; anything else is a refusal, never a silently incomplete rule set.
+        if let Err(detail) = cursor_agrees(row) {
+            return spoke_reject(
+                SpokeRejectCode::InternalError,
+                format!(
+                    "rule section {collection}/{entry_id}/{section_id} cannot be loaded: the \
+                     document's projection {detail}, so the rule set would be incomplete"
+                ),
+                None,
+            );
+        }
+        let version = match u64::try_from(row.get::<i64, _>("version")) {
+            Ok(version) => version,
+            Err(_) => return corrupt("version", "it is not a positive version number"),
+        };
 
         let byte_start = match usize::try_from(row.get::<i64, _>("byte_start")) {
             Ok(offset) => offset,
