@@ -348,7 +348,11 @@ pub async fn read(
 }
 
 /// [`read`] for a shape-carrying id: the concrete qualified path's idempotent read.
-async fn read_of(
+///
+/// The batch uses this under its operation fence to read the declaration a `record: None`
+/// publication would activate; it must never rebuild the id from a string, because a qualified
+/// key contains `/` and `OperationId::bare` would name a different operation.
+pub(crate) async fn read_of(
     repo: &Repo,
     operation: &refs::OperationId,
 ) -> Result<Option<LineageRecord>, KnowledgeError> {
