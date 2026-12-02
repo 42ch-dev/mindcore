@@ -773,6 +773,28 @@ pub async fn mind_knowledge_put(
     settle(view.mind.knowledge_put(entry, expected).await)
 }
 
+/// Update only this Mind's own carrier entry, against the revision the caller read it at.
+#[napi]
+pub async fn mind_knowledge_put_carrier(
+    view: &MindView,
+    entry: Value,
+    expected_base_revision: Option<f64>,
+) -> Value {
+    let expected = match optional_revision(expected_base_revision, "expectedBaseRevision") {
+        SpokeResult::Ok(expected) => expected,
+        SpokeResult::Reject(reject) => {
+            return settle::<KnowledgeEntry>(SpokeResult::Reject(reject))
+        }
+    };
+    let entry = match knowledge_entry(entry) {
+        SpokeResult::Ok(entry) => entry,
+        SpokeResult::Reject(reject) => {
+            return settle::<KnowledgeEntry>(SpokeResult::Reject(reject))
+        }
+    };
+    settle(view.mind.knowledge_put_carrier(entry, expected).await)
+}
+
 /// Every entry of this Mind's collection, bounded by the store's own 512-entry cap.
 #[napi]
 pub async fn mind_knowledge_list(view: &MindView) -> Value {

@@ -352,11 +352,44 @@ impl Mind {
 
     /// Write one entry of this Mind's collection: `knowledge_write` admitted on one
     /// immediate-write transaction, then the store's `write_entry` on it, committed. The
-    /// revision check and every refusal are the store's own.
+    /// revision check and every refusal are the store's own. Public Fact puts require a
+    /// source anchor; the Mind's own carrier uses [`Self::knowledge_put_carrier`].
     pub async fn knowledge_put(
         &self,
         entry: KnowledgeEntry,
         expected_base_revision: Option<u64>,
+    ) -> SpokeResult<KnowledgeEntry> {
+        self.knowledge_put_inner(entry, expected_base_revision, false)
+            .await
+    }
+
+    /// Update the Mind's own carrier entry. This is the only entry allowed to omit a
+    /// `source_anchor`: the id must equal the row's `carrier_entry_id`, and the write still
+    /// goes through the same `knowledge_write` admission and `write_entry` transaction.
+    pub async fn knowledge_put_carrier(
+        &self,
+        entry: KnowledgeEntry,
+        expected_base_revision: Option<u64>,
+    ) -> SpokeResult<KnowledgeEntry> {
+        if entry.entry_id != self.row.carrier_entry_id {
+            return reject(
+                SpokeRejectCode::InvalidInput,
+                format!(
+                    "carrier update names {} but this Mind's carrier is {}",
+                    entry.entry_id, self.row.carrier_entry_id
+                ),
+                "terminal",
+            );
+        }
+        self.knowledge_put_inner(entry, expected_base_revision, true)
+            .await
+    }
+
+    async fn knowledge_put_inner(
+        &self,
+        entry: KnowledgeEntry,
+        expected_base_revision: Option<u64>,
+        carrier_update: bool,
     ) -> SpokeResult<KnowledgeEntry> {
         let mut transaction = match self.pool.begin_with("BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
@@ -400,7 +433,7 @@ impl Mind {
                 return SpokeResult::Reject(reject);
             }
         };
-        if fact_put_needs_anchor(&entry, stored.as_ref()) {
+        if !carrier_update && fact_put_needs_anchor(&entry, stored.as_ref()) {
             drop(transaction);
             return source_anchor_required(&entry.entry_id);
         }

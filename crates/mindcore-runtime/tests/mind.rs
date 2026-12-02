@@ -2168,3 +2168,79 @@ async fn an_anchorless_capture_is_refused_through_the_public_facade() {
     let candidate_id = capture_candidate(&handle, "cap-anchored", "the gate is shut").await;
     assert!(!candidate_id.is_empty(), "an anchored capture is admitted");
 }
+
+/// The Mind's own carrier is the one entry that may be updated without a source anchor.
+#[tokio::test]
+async fn the_carrier_update_keeps_source_anchor_unset() {
+    let (_dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let handle = ok(Mind::open(&store, &owner, &created.id).await);
+
+    let carrier = ok(handle.knowledge_get(handle.carrier_entry_id(), None).await);
+    assert!(
+        carrier.source_anchor.is_none(),
+        "the carrier has no source anchor"
+    );
+    let revision = carrier.revision.expect("the carrier has a revision");
+    let mut next = carrier.clone();
+    next.body.summary = Some("the carrier after one update".to_string());
+
+    let written = ok(handle.knowledge_put_carrier(next, Some(revision)).await);
+    assert!(
+        written.source_anchor.is_none(),
+        "the carrier stays unanchored"
+    );
+    assert_eq!(
+        written.revision,
+        Some(revision + 1),
+        "the carrier update is one revision step"
+    );
+}
+
+/// The carrier seam is not a payload exemption: a different entry id is refused.
+#[tokio::test]
+async fn the_carrier_seam_refuses_a_foreign_entry_id() {
+    let (_dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let handle = ok(Mind::open(&store, &owner, &created.id).await);
+
+    let carrier = ok(handle.knowledge_get(handle.carrier_entry_id(), None).await);
+    let mut foreign = carrier;
+    foreign.entry_id = "ke_foreign".to_string();
+
+    let reject = reject_of(handle.knowledge_put_carrier(foreign, None).await);
+    assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
+    assert!(
+        reject.message.contains("ke_foreign"),
+        "the refusal names the entry it was given"
+    );
+}
+
+/// The public put still refuses an anchor-less character; the carrier route is the only way.
+#[tokio::test]
+async fn a_public_character_put_without_an_anchor_is_still_refused() {
+    let (_dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let handle = ok(Mind::open(&store, &owner, &created.id).await);
+
+    let carrier = ok(handle.knowledge_get(handle.carrier_entry_id(), None).await);
+    let revision = carrier.revision.expect("the carrier has a revision");
+    let mut public = carrier;
+    public.entry_type = "character".to_string();
+    public.source_anchor = None;
+
+    let reject = reject_of(handle.knowledge_put(public, Some(revision)).await);
+    assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
+    assert_eq!(
+        reject
+            .details
+            .as_ref()
+            .and_then(|details| details.get("reason"))
+            .and_then(Value::as_str),
+        Some(SOURCE_ANCHOR_REQUIRED),
+        "the public path still names the missing source anchor"
+    );
+}

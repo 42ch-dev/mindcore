@@ -226,6 +226,13 @@ Only one writer can hold the reservation, and an acquisition that cannot obtain 
   `entry_type`, `status`, owner or disclosure exempts a put. Every put seam judges after the stored
   row is read — the served store, the sqlite port and the runtime facade alike — so a payload alone
   never decides, and Mind carrier creates write through `write_entry` where no such rule applies.
+- The Mind's **own carrier** has a third path: `Mind::knowledge_put_carrier` (the
+  `mind_knowledge_put_carrier` binding, routed by the Node `MindView.knowledgePut` only when
+  `entry.entry_id === carrierEntryId`). It refuses any other entry id, performs the same
+  `knowledge_write` admission and `write_entry` transaction, and does not apply the Fact anchor
+  gate; the carrier's `source_anchor` stays `None`. An arbitrary public put — including
+  `entry_type = "character"` — still goes through the stored-row-aware Fact rule and cannot use
+  this seam.
 - The CAS compares the stored revision **column** against the caller's expectation; the marking path additionally refuses a column/payload disagreement before writing, while the full put decodes the stored payload for the anchor gate but never compares that payload's revision with the revision column, so it cannot detect that drift.
 
 ## Where it lives
