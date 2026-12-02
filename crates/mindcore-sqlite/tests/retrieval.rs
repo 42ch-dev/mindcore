@@ -18,7 +18,7 @@ use mindcore_sqlite::projection::{
 use mindcore_sqlite::retrieval::SqliteRetrieval;
 use mindcore_sqlite::vectors::encode_vector;
 use mindcore_sqlite::MindStore;
-use spoke_operations::SpokeResult;
+use spoke_operations::{SpokeRejectCode, SpokeResult};
 
 const COMMIT: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const COMPILER: &str = "canonical-knowledge/2";
@@ -673,6 +673,113 @@ async fn a_vector_under_another_dimension_is_not_compared() {
         1,
         "the lexical channel still ranks"
     );
+}
+
+/// BM25 statistics come from the admitted candidates alone. The fixture is order-sensitive: with
+/// the visible `(term frequency, length)` pairs `(2, 10)` and `(1, 2)`, `spec.b` outranks `spec.a`,
+/// while a 100-token section entering the corpus statistics reverses them, so today's order only
+/// holds while a hidden row stays out of the statistics (HKX:65).
+#[tokio::test]
+async fn a_hidden_section_cannot_enter_the_lexical_statistics() {
+    let temp = TempDir::new().expect("temporary root");
+    let plain = store(&temp, "statistics_plain").await.pool();
+    let hidden = store(&temp, "statistics_hidden").await.pool();
+    for pool in [&plain, &hidden] {
+        seed(
+            pool,
+            &projection(
+                "mind_a",
+                "spec.a",
+                &[note("s1", r#"{"alpha":[0,1],"pad":[0,1,2,3,4,5,6,7]}"#)],
+            ),
+        )
+        .await;
+        seed(
+            pool,
+            &projection(
+                "mind_a",
+                "spec.b",
+                &[note("s1", r#"{"alpha":[0],"pad":[0]}"#)],
+            ),
+        )
+        .await;
+    }
+    let pad: Vec<String> = (0..99).map(|position| position.to_string()).collect();
+    let hundred = format!(r#"{{"alpha":[0],"pad":[{}]}}"#, pad.join(","));
+    seed(
+        &hidden,
+        &projection("mind_a", "spec.hidden", &[note("s1", &hundred)]),
+    )
+    .await;
+
+    let admitted = visible(&[("spec.a", &["s1"]), ("spec.b", &["s1"])]);
+    let reference = search(
+        &SqliteRetrieval::new(plain),
+        "mind_a",
+        &input(PROBE_QUERY, 10, 8, admitted.clone()),
+    )
+    .await;
+    let with_hidden = search(
+        &SqliteRetrieval::new(hidden),
+        "mind_a",
+        &input(PROBE_QUERY, 10, 8, admitted),
+    )
+    .await;
+    assert_eq!(
+        order(&reference),
+        ["mind_a/spec.b/s1", "mind_a/spec.a/s1"],
+        "the fixture's visible order is decided by its own statistics"
+    );
+    assert_eq!(
+        reference, with_hidden,
+        "a hidden section moves no lexical statistic"
+    );
+}
+
+/// A same-dimension query whose components are not a comparable vector is refused before any row
+/// is read; a valid query with no comparable stored row stays `Unavailable` (HKX:36).
+#[tokio::test]
+async fn a_meaningless_query_vector_is_refused_while_an_unmatched_one_is_unavailable() {
+    let temp = TempDir::new().expect("temporary root");
+    let pool = store(&temp, "query_vector").await.pool();
+    seed(
+        &pool,
+        &projection(
+            "mind_a",
+            "spec.a",
+            &[vector_note("s1", r#"{"alpha":[0]}"#, vec![1.0, 0.0], "m")],
+        ),
+    )
+    .await;
+    let admitted = visible(&[("spec.a", &["s1"])]);
+    let channel = SqliteRetrieval::new(pool);
+
+    for (vector, description) in [
+        (vec![f32::NAN, 0.0], "a NaN"),
+        (vec![f32::INFINITY, 0.0], "an infinite"),
+        (vec![0.0, 0.0], "an all-zero"),
+    ] {
+        let input = vector_input(PROBE_QUERY, 5, 8, admitted.clone(), vector, "m");
+        match channel.search("mind_a", &input).await {
+            SpokeResult::Ok(response) => panic!("{description} query was served: {response:?}"),
+            SpokeResult::Reject(reject) => assert_eq!(
+                reject.code,
+                SpokeRejectCode::InvalidInput,
+                "{description} query vector"
+            ),
+        }
+    }
+
+    // A valid query under an identity no stored row carries ranks lexically and reports the
+    // vector channel unavailable; it is not an invalid input.
+    let response = search(
+        &channel,
+        "mind_a",
+        &vector_input(PROBE_QUERY, 5, 8, admitted, vec![1.0, 0.0], "other"),
+    )
+    .await;
+    assert_eq!(response.readiness.vector, ChannelReadiness::Unavailable);
+    assert_eq!(response.candidates.len(), 1);
 }
 
 /// Equal fused scores order by document identity, then section position, then section id — a
