@@ -51,12 +51,11 @@ The corpus has rules the inputs do not know. The acceptance matrix gives every r
 - The instrument's pre-registration exists, hashed, before any router build: arms, probe source, generator, every arm's `RouterIdentity`, budgets, thresholds, minimum sample.
 - The probe set is named with its licence; no run, record or freeze list cites `MemReal-Bench` before its release and licence are recorded as dated facts.
 - The router is in no Stage 1 arm; no tracked text cites a router benchmark as a Stage 1 gate, as `H-Factory` or `H-Game` evidence, or as `H-Narrative` evidence before Stage 2B runs. Stage 2B adopts SMR as `H-Narrative` only inside its own hashed pre-registration and only after `MemReal-Bench`'s release and licence are recorded as dated facts; the adoption is cited from the slice's freeze list and never from a standalone probe run.
-- The rows above appear in the acceptance matrix with this record as owner, at post-gate, each with one class and one position; the trigger rate, the rendering-layout row and the two structural rows belong to the records named above, and the Stage 2B adoption of SMR as `H-Narrative` is the transfer record's row.
-- Every probe asserts the router capability record's hard-part parity and overflow rows; a probe on which either fails is not a valid run.
+- The rows owned by this record — `Router benchmark pre-registration`, `Router ablation`, `Router latency`, `Abstention` and `SMR (standalone probe)` — appear in the acceptance matrix `2026-12-02-consumption-acceptance-and-evaluation.md` with this record as owner, at post-gate, each with one class and one position. Rows owned by other records that the same run reports are not this record's: `Trigger rate and fast-path share` (dual-speed record), `Rendering layout` (rendering record), `Hard-part parity` and `Zero router calls, by construction and on overflow` (router capability record), and the Stage 2B adoption of SMR as `H-Narrative` (the transfer record's `H-Narrative` row).
+- Every probe asserts the router capability record's `Hard-part parity` and `Zero router calls, by construction and on overflow` rows; a probe on which either fails is not a valid run.
 - No model release threshold appears as a product acceptance row.
 - The trained-model decision is a dated corpus action taken after the general-model probe's result, naming the evidence; no training recipe, data budget or schedule appears in any ADR body.
 - Under Branch A no row runs in the core.
-- These rows appear in the acceptance matrix of `2026-12-02-consumption-acceptance-and-evaluation.md` with this record as owner.
 
 ## Risks
 

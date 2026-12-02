@@ -89,7 +89,7 @@ In every transition the core assets are byte-identical before and after; that is
 - A `DistillationMod`'s bytes reach storage only through a production boundary under the host's principal, never through a Mod write.
 - A retracted source shields its derived items on the next read, before any recompute; a derived item with another live source is kept with an updated basis; a crash after a document head moves and before the mask is updated still shields the item on the next read, because the recorded anchor no longer matches; no core read path consults `mod_state` (grep-able) (Phase 1B).
 - Before the gate no `mod_state` store, no manifest and no Mod loader exist (grep-able).
-- Post-gate: a configured router appears in no manifest and writes no `mod_state`; its ablation state is the router capability record's row, which applies this record's ablation rule to a provider, and the rule that no trajectory is a Mod product or `mod_state` is the trajectory record's row.
+- Post-gate: a configured router appears in no manifest and writes no `mod_state`; its ablation state is the router capability record's `Router identity and ablation state` row, which applies this record's ablation rule to a provider, and the rule that a trajectory is not a Mod product and not `mod_state` is the production record's `No boundary writes a trajectory` row — no Knowledge, Memory or Cognition table, `mod_state` or journal row holds one.
 - These rows appear in the acceptance matrix of `2026-12-02-consumption-acceptance-and-evaluation.md` with this record as owner, each at its gate position.
 
 ## Risks
