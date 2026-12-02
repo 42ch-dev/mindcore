@@ -15,6 +15,7 @@
 pub mod adoption;
 pub mod judgment;
 pub mod knowledge;
+pub mod retrieval;
 pub mod workflows;
 
 pub use adoption::{
@@ -29,6 +30,10 @@ pub use knowledge::{
     UnpublishedReason, Violation,
 };
 pub use mindcore_base::knowledge::AdoptionWritePort;
+pub use retrieval::{
+    ChannelReadiness, RetrievalCandidate, RetrievalChannel, RetrievalInput, RetrievalReadiness,
+    RetrievalResponse, VectorQuery, VisibleSet,
+};
 pub use workflows::{
     page_fact, snapshot_fact, AbsorbSnapshot, CandidateLifecycle, CaptureOutcome,
     CapturedCandidate, CitedRecord, DeliberateSnapshot, PageFact, PageVector, PageVectors,
