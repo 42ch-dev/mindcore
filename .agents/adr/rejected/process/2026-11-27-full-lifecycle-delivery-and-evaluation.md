@@ -1,6 +1,6 @@
 # ADR: Deliver the whole Knowledge lifecycle in dependency order, with measured gates
 
-Status: proposed — no stage is planned, scoped or costed beyond this record
+Status: rejected — superseded by `2026-12-02-gated-knowledge-lifecycle-after-s5.md`; S1–S5 were delivered under this record and stay valid, but its obligation to deliver S6–S12 with no stop rule and one evaluation is reversed by the Stage 1 Stop-or-Go gate; the body below is frozen as written
 Date: 2026-11-27
 Scope: Delivery staging for the complete Knowledge feature, the stage that owns each promised capability, the acceptance and evaluation gates, and what may not be dropped or redefined as an MVP
 Related: `2026-11-27-dual-store-knowledge-boundary.md`, `2026-11-27-layered-knowledge-retrieval.md`, `2026-11-27-spoke-knowledge-protocol-gaps.md`, `2026-11-27-hybrid-knowledge-index-strategy.md`, `2026-11-27-storage-agnostic-knowledge-seams.md`
