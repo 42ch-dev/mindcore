@@ -13,9 +13,9 @@ use tempfile::TempDir;
 
 use mindcore_sqlite::derived_views::{
     read_cache_identity, read_decisions, read_inbound, read_inbound_by_source, read_review_items,
-    replace_evidence, replace_inbound, write_cache_identity, write_cited_shapes, write_decision,
-    CacheIdentity, Cited, CitedShape, Decision, DecisionStatus, Evidence, FindingKey, Inbound,
-    Owner,
+    replace_evidence, replace_inbound, replace_supersedes, write_cache_identity,
+    write_cited_shapes, write_decision, CacheIdentity, Cited, CitedShape, Decision, DecisionStatus,
+    Evidence, FindingKey, Inbound, Owner, Supersedes,
 };
 use mindcore_sqlite::projection::{drop_derived, record_refresh, DERIVED_SET};
 use mindcore_sqlite::MindStore;
@@ -835,4 +835,67 @@ impl<T: std::fmt::Debug> ExpectResult<T> for SpokeResult<T> {
             SpokeResult::Reject(reject) => panic!("{context}: rejected with {reject:?}"),
         }
     }
+}
+
+/// The source-first index keeps one row per settled `Supersedes` binding, keyed by the section it
+/// overturns. A same-document binding names its own document as the successor, and a later replace
+/// clears the rows of an earlier settled set rather than leaving a stale successor.
+#[tokio::test]
+async fn the_supersedes_index_keys_the_source_section_and_replaces_stale_rows() {
+    let (_temp, pool) = store().await;
+    let same_document = Supersedes {
+        source_collection: "c1".to_string(),
+        source_entry_id: "spec.source".to_string(),
+        source_section_id: "alpha".to_string(),
+        binding_id: "b1".to_string(),
+        target_collection: "c1".to_string(),
+        target_entry_id: "spec.source".to_string(),
+        target_section_id: "beta".to_string(),
+    };
+    replace_supersedes(&pool, std::slice::from_ref(&same_document))
+        .await
+        .expect_result("the first replace");
+    let rows: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT target_collection, target_entry_id, target_section_id FROM supersedes_index \
+         WHERE source_collection = ? AND source_entry_id = ? AND source_section_id = ?",
+    )
+    .bind("c1")
+    .bind("spec.source")
+    .bind("alpha")
+    .fetch_all(&pool)
+    .await
+    .expect("read the source-first index");
+    assert_eq!(
+        rows,
+        vec![(
+            "c1".to_string(),
+            "spec.source".to_string(),
+            "beta".to_string()
+        )],
+        "a same-document binding reaches the index under its own document"
+    );
+
+    let later = Supersedes {
+        source_collection: "c1".to_string(),
+        source_entry_id: "spec.source".to_string(),
+        source_section_id: "alpha".to_string(),
+        binding_id: "b2".to_string(),
+        target_collection: "c2".to_string(),
+        target_entry_id: "spec.next".to_string(),
+        target_section_id: "gamma".to_string(),
+    };
+    replace_supersedes(&pool, std::slice::from_ref(&later))
+        .await
+        .expect_result("the replacement");
+    let target: Vec<(String, String)> =
+        sqlx::query_as("SELECT target_entry_id, target_section_id FROM supersedes_index")
+            .fetch_all(&pool)
+            .await
+            .expect("read the replaced index");
+    assert_eq!(
+        target,
+        vec![("spec.next".to_string(), "gamma".to_string())],
+        "the replace clears the earlier binding instead of leaving a stale successor"
+    );
+    pool.close().await;
 }

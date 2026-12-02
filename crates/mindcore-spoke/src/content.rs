@@ -82,13 +82,27 @@ fn provenance_value(
     now: chrono::DateTime<Utc>,
     anchor: Option<&Value>,
 ) -> AResult<Value> {
-    let anchors = match object.get("anchors") {
-        None | Some(Value::Null) => match anchor {
-            Some(anchor) => Value::Array(vec![anchor.clone()]),
-            None => Value::Array(Vec::new()),
-        },
-        Some(anchors) => anchors.clone(),
+    let supplied = match object.get("anchors") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(anchors)) => anchors.clone(),
+        // A non-array value is not a provenance shape this path rewrites.
+        Some(other) => {
+            return Ok(json!({
+                "source_context_ids": wire::strings(object, "source_context_ids")?,
+                "anchors": other.clone(),
+                "captured_by": principal,
+                "captured_at": policy::timestamp(now),
+            }))
+        }
     };
+    let mut anchors = supplied;
+    if let Some(anchor) = anchor {
+        // The capture's validated extension anchor is required, so an explicit list can only add
+        // to it: it is appended once and never displaces what the caller supplied.
+        if !anchors.iter().any(|existing| existing == anchor) {
+            anchors.push(anchor.clone());
+        }
+    }
     Ok(json!({
         "source_context_ids": wire::strings(object, "source_context_ids")?,
         "anchors": anchors,

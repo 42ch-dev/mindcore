@@ -595,6 +595,8 @@ fn capture(key: &str, text: &str) -> MemoryCaptureRequest {
         "subject_id": SUBJECT,
         "capture_scope": { "visibility": "shared" },
         "content": { "text": text },
+        // An explicit empty list must not drop the required extension anchor.
+        "anchors": [],
         // Every capture through the production boundary carries its source anchor.
         "extensions": {
             "mindcore": {

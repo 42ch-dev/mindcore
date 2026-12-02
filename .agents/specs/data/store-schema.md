@@ -28,7 +28,10 @@ it carries no foreign key: with `superseded_by` it forms the live predicate
 `superseded_by IS NULL AND revoked_at IS NULL`, and the partial live index is rebuilt on that wider
 predicate. `knowledge_rev` is one checked row (`id = 1`, `rev >= 0`) holding a monotonic counter
 that an `AFTER INSERT` and an `AFTER UPDATE OF revision` trigger advance, so a watermark taken
-before a revocation cannot reproduce after it. `supersedes_index` is derived state keyed by the
+before a revocation cannot reproduce after it. It is initialized to `COUNT(*)` of the entries the
+authority already holds — it is a store-level change counter, not an entry revision, so
+`MAX(revision)` would conflate the two scales — and every later insert or revision-changing update
+adds one. `supersedes_index` is derived state keyed by the
 source section a `Supersedes` binding overturns — `WITHOUT ROWID`, with a same-document binding
 (target `None`) indexing its own document as the target — and it is named in `DERIVED_SET`.
 
@@ -107,9 +110,15 @@ lands with every read site that spells the predicate, the migration that owns it
 
 Adoption writes a copy of a shared entry into the served destination collection, carrying the protocol's `KnowledgeEntry.adoption_anchor`. The destination slot, not the source id, decides where the copy lands: the copy's `entry_id` is the request's `destination_entry_id` when supplied — which may be the resolved terminal's own id — and that terminal's id otherwise. Storage-wise the anchor is a field inside `knowledge_entries.payload`, so the schema gains no column for it; no legacy `extensions` encoding is read or written, and a database written by an earlier published set reopens through the appended files, while `MindStore::open` refuses a set it cannot reconcile rather than recreating the database. The immutable-anchor put rule belongs to `.agents/specs/data/knowledge-lifecycle.md` § Adoption; the destination default, the terminal resolution and every served refusal rule belong to `.agents/specs/architecture/serving-seam.md`. This page keeps only what the schema itself must guarantee: no column, index or trigger serves adoption.
 
-`mindcore_base::knowledge::adoption_anchor` is the shape's single builder and `adoption_anchor_parts` its single parser; the SQLite resolver reads back through that parser rather than owning a second copy. The schema adds no column, index or trigger for the anchor itself: it stays a field inside
-`knowledge_entries.payload`. Adoption is a distinct operation on the write side, not a public Fact
-put: the copy is created through `mindcore_base::knowledge::AdoptionWritePort::write_adopted_entry`,
-which the SQLite store implements over `write_entry`, while the public
-`KnowledgeEntryPort::put_knowledge_entry` keeps its unconditional `source_anchor` refusal — an
-adopted copy keeps `source_anchor` absent and is therefore never written through that seam.
+`mindcore_base::knowledge::adoption_anchor` is the shape's single builder and
+`adoption_anchor_parts` its single parser; the SQLite resolver reads back through that parser rather
+than owning a second copy. The schema adds no column, index or trigger for the anchor itself: it
+stays a field inside `knowledge_entries.payload`.
+
+The copy's **create** is not a public Fact put: it goes through
+`mindcore_base::knowledge::AdoptionWritePort::write_adopted_entry`, which the SQLite store
+implements over `write_entry`, because a create of an anchor-less entry is always refused by the
+public put. A later **update** of an adopted copy is an ordinary public put: the stored-row-aware
+rule admits it while the stored `adoption_anchor` is preserved exactly (`ADOPTION_ANCHOR_IMMUTABLE`
+otherwise), so the copy keeps `source_anchor` absent and stays writable through the same seam every
+other Fact uses.

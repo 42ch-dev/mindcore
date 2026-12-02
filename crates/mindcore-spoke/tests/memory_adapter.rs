@@ -727,13 +727,118 @@ async fn capture_preserves_original_member_presence() {
     );
     assert_eq!(
         provenance["anchors"],
-        json!([{
-            "schema_version": 1,
-            "source_id": "doc-1",
-            "extensions": { "mindcore_round": { "kept": true } }
-        }])
+        json!([
+            {
+                "schema_version": 1,
+                "source_id": "doc-1",
+                "extensions": { "mindcore_round": { "kept": true } }
+            },
+            {
+                "schema_version": 1,
+                "source_id": "test-source",
+                "span": { "start": 0, "end": 1 },
+                "extensions": {}
+            }
+        ]),
+        "the supplied anchor is kept first and the required capture anchor is appended"
     );
     assert_eq!(stored_occurred_at.as_deref(), Some(occurred_at));
+    tx.rollback().await.expect("rollback");
+}
+
+/// The required capture anchor survives an explicit empty list: a capture is not allowed to claim
+/// `anchors: []` and thereby publish an unanchored candidate.
+#[tokio::test]
+async fn capture_with_an_explicit_empty_anchor_list_keeps_the_required_anchor() {
+    let harness = Harness::open().await;
+    harness.seed_grant(PRINCIPAL, &["capture"]).await;
+    let adapter = MemoryAdapter::new(true);
+    let mut tx = harness.begin().await;
+    let request = json!({
+        "space_id": SPACE,
+        "subject_id": SUBJECT,
+        "capture_scope": { "visibility": "shared" },
+        "extensions": { "mindcore": { "source_id": "test-source", "quote_span": { "start": 0, "end": 1 } } },
+        "content": { "text": "an explicit empty anchor list" },
+        "anchors": [],
+        "idempotency_key": "cap-empty-anchors"
+    });
+    let body = ready(
+        adapter
+            .capture(&mut tx, &principal(PRINCIPAL), request)
+            .await,
+    );
+    let candidate_id = body["result"]["candidate_ids"][0]
+        .as_str()
+        .expect("candidate id")
+        .to_string();
+    let provenance: String = sqlx::query_scalar(
+        "SELECT provenance_json FROM memory_candidates WHERE space_id = ? AND candidate_id = ?",
+    )
+    .bind(SPACE)
+    .bind(&candidate_id)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("stored candidate");
+    let provenance: Value = serde_json::from_str(&provenance).expect("provenance json");
+    assert_eq!(
+        provenance["anchors"],
+        json!([{
+            "schema_version": 1,
+            "source_id": "test-source",
+            "span": { "start": 0, "end": 1 },
+            "extensions": {}
+        }]),
+        "an explicit empty list still carries the validated capture anchor"
+    );
+    tx.rollback().await.expect("rollback");
+}
+
+/// An anchor list that already carries the validated capture anchor is not duplicated.
+#[tokio::test]
+async fn capture_with_the_required_anchor_already_supplied_does_not_duplicate_it() {
+    let harness = Harness::open().await;
+    harness.seed_grant(PRINCIPAL, &["capture"]).await;
+    let adapter = MemoryAdapter::new(true);
+    let mut tx = harness.begin().await;
+    let required = json!({
+        "schema_version": 1,
+        "source_id": "test-source",
+        "span": { "start": 0, "end": 1 },
+        "extensions": {}
+    });
+    let request = json!({
+        "space_id": SPACE,
+        "subject_id": SUBJECT,
+        "capture_scope": { "visibility": "shared" },
+        "extensions": { "mindcore": { "source_id": "test-source", "quote_span": { "start": 0, "end": 1 } } },
+        "content": { "text": "the required anchor already supplied" },
+        "anchors": [required.clone()],
+        "idempotency_key": "cap-required-supplied"
+    });
+    let body = ready(
+        adapter
+            .capture(&mut tx, &principal(PRINCIPAL), request)
+            .await,
+    );
+    let candidate_id = body["result"]["candidate_ids"][0]
+        .as_str()
+        .expect("candidate id")
+        .to_string();
+    let provenance: String = sqlx::query_scalar(
+        "SELECT provenance_json FROM memory_candidates WHERE space_id = ? AND candidate_id = ?",
+    )
+    .bind(SPACE)
+    .bind(&candidate_id)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("stored candidate");
+    let provenance: Value = serde_json::from_str(&provenance).expect("provenance json");
+    assert_eq!(
+        provenance["anchors"],
+        json!([required]),
+        "the validated anchor is appended only when it is not already present"
+    );
     tx.rollback().await.expect("rollback");
 }
 

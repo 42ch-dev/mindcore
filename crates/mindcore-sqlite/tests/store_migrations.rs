@@ -405,6 +405,32 @@ async fn a_database_that_applied_0007_takes_0008() {
         vec![1, 2, 3, 4, 5, 6, 7],
         "0008 is not applied yet"
     );
+    // A populated authority: 0008 must preserve these rows and start its counter from them.
+    for (entry_id, revision) in [("ke_old_a", 1), ("ke_old_b", 2)] {
+        sqlx::query(
+            "INSERT INTO knowledge_entries \
+             (collection, entry_id, revision, payload, created_at, updated_at) \
+             VALUES ('shared', ?, ?, ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+        )
+        .bind(entry_id)
+        .bind(revision)
+        .bind(
+            serde_json::json!({
+                "schema_version": 1,
+                "entry_id": entry_id,
+                "entry_type": "note",
+                "canonical_name": format!("{entry_id} name"),
+                "status": "confirmed",
+                "revision": revision,
+                "body": { "summary": "a row written before 0008" },
+                "extensions": {},
+            })
+            .to_string(),
+        )
+        .execute(&pool)
+        .await
+        .expect("seed a pre-0008 row");
+    }
     pool.close().await;
 
     let store = MindStore::open(&path)
@@ -441,11 +467,26 @@ async fn a_database_that_applied_0007_takes_0008() {
         "the partial live index is rebuilt on the wider predicate: {live_index}"
     );
 
+    let preserved: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT entry_id, revision FROM knowledge_entries WHERE collection = 'shared' ORDER BY entry_id",
+    )
+    .fetch_all(&store.pool())
+    .await
+    .expect("the pre-0008 rows are readable");
+    assert_eq!(
+        preserved,
+        vec![("ke_old_a".to_string(), 1), ("ke_old_b".to_string(), 2)],
+        "0008 preserves the rows the authority already held"
+    );
+
     let counter: i64 = sqlx::query_scalar("SELECT rev FROM knowledge_rev WHERE id = 1")
         .fetch_one(&store.pool())
         .await
         .expect("the store-level counter exists");
-    assert_eq!(counter, 0, "a fresh store has written no entry");
+    assert_eq!(
+        counter, 2,
+        "the counter is initialized from the rows the authority already held"
+    );
 
     let supersedes: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'supersedes_index'",

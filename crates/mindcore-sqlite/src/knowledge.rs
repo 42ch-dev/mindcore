@@ -891,6 +891,30 @@ impl RoutedKnowledgeStore {
             SpokeResult::Ok(collection) => collection,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
+        // The same concealment as `served_put`: a missing, retired or revoked id and an entry the
+        // caller's admitted selection hides answer one `NOT_AUTHORIZED`, so a narrow scope can
+        // neither withdraw nor probe an out-of-scope entry by guessing its id.
+        let stored = match read_stored_row(&mut transaction, &collection, entry_id, false).await {
+            SpokeResult::Ok(stored) => stored,
+            SpokeResult::Reject(reject)
+                if reject.code == SpokeRejectCode::KnowledgeEntryNotFound =>
+            {
+                return not_authorized()
+            }
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        if stored.superseded_by.is_some() || stored.revoked_at.is_some() {
+            return not_authorized();
+        }
+        let stored_entry = match decode(&stored.payload) {
+            SpokeResult::Ok(stored_entry) => stored_entry,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        match visible(&stored_entry, scope) {
+            SpokeResult::Ok(true) => {}
+            SpokeResult::Ok(false) => return not_authorized(),
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        }
         let next = match revoke_entry(&mut transaction, &collection, entry_id).await {
             SpokeResult::Ok(next) => next,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
