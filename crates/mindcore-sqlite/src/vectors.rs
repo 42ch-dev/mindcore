@@ -91,7 +91,7 @@ pub fn decode_vector(blob: &[u8], dim: usize) -> SpokeResult<Vec<f32>> {
 }
 
 /// A vector must be nonempty, finite and not all zero.
-fn checked_components(vector: &[f32]) -> SpokeResult<()> {
+pub(crate) fn checked_components(vector: &[f32]) -> SpokeResult<()> {
     if vector.is_empty() {
         return spoke_reject(SpokeRejectCode::InvalidInput, "vector is empty", None);
     }

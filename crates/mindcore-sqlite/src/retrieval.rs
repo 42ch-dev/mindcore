@@ -30,7 +30,7 @@ use mindcore_spi::retrieval::{
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
 use sqlx::{Row, SqlitePool};
 
-use crate::vectors::decode_vector;
+use crate::vectors::{checked_components, decode_vector};
 
 /// BM25's term-frequency saturation and length normalisation — the pairing `hybrid_scores` uses.
 const BM25_K1: f64 = 1.2;
@@ -46,9 +46,13 @@ const RRF_K: f64 = 60.0;
 /// leaves no half-visible set, and a document another writer moved out of its cursor is not
 /// ranked on rows the read discipline would re-index first. The caller's admitted set is applied
 /// in `search` before the cap; this statement cannot know it.
+///
+/// `?2` asks for the vector bytes only when the query brings a vector: a lexical-only call never
+/// loads a candidate's embedding.
 const CANDIDATES: &str = "\
-SELECT s.collection, s.entry_id, s.section_id, s.kind, s.byte_start, si.tokens, \
-       v.provider, v.model, v.model_version, v.dimensions, v.embedding \
+SELECT s.entry_id, s.section_id, s.kind, s.byte_start, si.tokens, \
+       v.provider, v.model, v.model_version, v.dimensions, \
+       CASE WHEN ?2 THEN v.embedding END AS embedding \
 FROM sections s \
 JOIN section_index si \
   ON si.collection = s.collection AND si.entry_id = s.entry_id \
@@ -122,10 +126,17 @@ async fn search(
                 None,
             );
         }
+        // A same-dimension query that is not a vector at all — a non-finite or all-zero one —
+        // would rank rows on a meaningless cosine, so the codec's component rule decides before
+        // any candidate row is read.
+        if let SpokeResult::Reject(reject) = checked_components(&query.vector) {
+            return SpokeResult::Reject(reject);
+        }
     }
 
     let rows = match sqlx::query(CANDIDATES)
         .bind(collection)
+        .bind(input.query.is_some())
         .fetch_all(pool)
         .await
     {
@@ -140,22 +151,24 @@ async fn search(
     };
 
     let mut candidates = Vec::with_capacity(rows.len());
-    let mut per_document: BTreeMap<String, usize> = BTreeMap::new();
+    let mut per_document: BTreeMap<&str, usize> = BTreeMap::new();
     let mut truncated = 0usize;
     for row in &rows {
-        let kind: String = row.get("kind");
+        let kind: &str = row.get("kind");
         // The frame loads reserved kinds whole; they are never a candidate and never a statistic.
-        if HARD_RULE_KINDS.contains(&kind.as_str()) {
+        if HARD_RULE_KINDS.contains(&kind) {
             continue;
         }
-        let entry_id: String = row.get("entry_id");
-        let section_id: String = row.get("section_id");
+        // Both identifiers stay borrowed from the row through admission and the cap, so a row the
+        // caller does not admit costs no owned key.
+        let entry_id: &str = row.get("entry_id");
+        let section_id: &str = row.get("section_id");
         // The caller's admitted and suppression decision is the disclosure boundary: a section it
         // does not name is not returned, not counted, takes no cap slot and moves no statistic.
-        if !input.visible.contains(&entry_id, &section_id) {
+        if !input.visible.contains(entry_id, section_id) {
             continue;
         }
-        let seen = per_document.entry(entry_id.clone()).or_insert(0);
+        let seen = per_document.entry(entry_id).or_insert(0);
         if *seen >= input.per_document_cap {
             truncated += 1;
             continue;
@@ -193,9 +206,9 @@ async fn search(
         };
 
         candidates.push(Candidate {
-            collection: row.get("collection"),
-            entry_id,
-            section_id,
+            collection: collection.to_string(),
+            entry_id: entry_id.to_string(),
+            section_id: section_id.to_string(),
             position: row.get("byte_start"),
             terms,
             length,
