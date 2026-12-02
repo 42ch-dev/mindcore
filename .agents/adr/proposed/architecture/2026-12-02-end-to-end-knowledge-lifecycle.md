@@ -88,7 +88,7 @@ The one non-promise: **no cross-document snapshot isolation.** A watermark is a 
 - A Fact revision replay below the floor answers `HISTORY_TRUNCED`; a document version replay answers the tombstone version.
 - No stage writes backwards: a grep finds no path from projection to a storage write, from consumption to any write, or from feedback to projection.
 - Two documents in one related operation may be seen at mixed versions by one frame, and the watermark lists each at its own version — stated and tested as a limit, not a defect.
-- The Stage 1 asset load is one fixture-producer run per family through stage 1; every arm's load is proven equal by complete outcomes plus canonical post-load bytes and marker state; re-producing the set from the same inputs yields the same digests.
+- The Stage 1 asset load is one fixture-producer run per family through stage 1; each arm's load passes against the frozen expected-state manifest — item inventory, bytes, markers and allowed skips — with equality between arms as additional evidence; re-producing the set from the same inputs yields the same digests.
 - A retracted source shields its derived items on the next read, before any recompute (Phase 1B).
 - A memory record past its term, revoked or superseded is excluded by the candidate predicate through its storage-owned validity row; a payload cannot set or clear that row (Phase 1B).
 - Phase 1A contains no egress grant, no quarantine state, no composite cache, no document history face and no peer carrier for the frame (grep-able).

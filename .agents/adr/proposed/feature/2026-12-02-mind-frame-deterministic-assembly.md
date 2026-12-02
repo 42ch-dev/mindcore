@@ -27,7 +27,7 @@ assemble_mind_frame(mind_id, principal, counterparty_id, scene_ctx, query_text,
 - `counterparty_id` is an explicit parameter the kernel carries into the scene and Mod context; it never widens authorization. The authorized scope is resolved from `(mind_id, principal)` alone, which is the delivered admission shape.
 - `B_min_reserve` is not a parameter; it is the kernel constant of `2026-12-02-hard-constraint-reserve-and-rule-overflow.md`.
 - `retrieval_mod` is the one Mod seam (`2026-12-02-zero-mod-core-kernel-boundary.md`): an optional pure modifier over the already-visible, already-suppressed, non-hard `M2` candidate list. Zero-Mod passes `None`. It may filter and re-order that list and nothing else: it never sees a hard rule, a suppressed or revoked item or a refused candidate, it calls no model, and the kernel refuses its result unless it is a sub-list of the input. No Mod loader or `mod_state` store exists.
-- `watermark` is the optional replay input: `None` assembles from the current snapshot and records it; `Some(w)` re-presents a watermark an earlier frame returned, and the kernel answers from the pinned versions or refuses — it never re-reads a moved snapshot silently. Every carrier that ships the operation carries this input (`2026-11-27-spoke-knowledge-protocol-gaps.md`).
+- `watermark` is the optional replay input: `None` assembles from the current snapshot and records it; `Some(w)` re-presents a watermark an earlier frame returned, and the kernel answers from the pinned versions or refuses — it never re-reads a moved snapshot silently. A replay request is this watermark together with the `now` the frame was assembled under and the same inputs; every carrier that ships the operation carries the complete request (`2026-11-27-spoke-knowledge-protocol-gaps.md`).
 
 **Return shape.**
 
@@ -81,7 +81,7 @@ It lists only the documents the frame read, plus one revision for the Facts: `kn
 | `conflict_pending`, `conflict_ids[]` | a suppression was undecidable; the named items were packed on neither side |
 | `suppressed[]` | the superseded items removed from the candidate set |
 | `unanchored[]` | the items refused for a missing or unverifiable anchor |
-| `truncated[]` | the ranked items that did not fit `B_m2_remain` |
+| `truncated[]` | the ranked items that did not fit `B_m2_remain`; after the gate, the fixed oversized-procedure descriptor (`2026-12-02-soft-procedure-slot.md`) |
 | `token_meter` | tokens per slot, `B_total`, `B_min_reserve`, `B_m2_remain` |
 
 **`host_ext` audit rule.** The kernel accepts an empty `host_ext` or one whose keys are on the Phase 1A allowlist (`correlation_id`, `timestamp`), records the keys on `host_ext_keys`, reads none of the values for any decision, and refuses any other key with `HOST_EXT_DECISION_BEARING`. The key names no consumer: the first consumer passes its own identifier as the correlation id (`2026-12-02-generic-core-and-consumer-boundary.md`). Refusal over silent ignoring: a consumer whose guard logic was dropped must find out, not proceed as if it ran.

@@ -27,7 +27,7 @@ The synthetic second consumer proves composability, not transfer (`2026-12-02-ge
 4. the arms: traditional retrieval, the Zero-Mod Core, and the Core plus exactly one Mod through the seam — the same rule as Arm 3, one deterministic Mod, ablated.
 5. the pinned model and embedding identity.
 6. the adoption-tax decision.
-7. the Track U re-run — U1 to U5 on the slice's own fixtures, because "transfer as is" is a claim about the invariants, not only about utility.
+7. the Track U re-run — U1 to U4 and U5 byte parity on the slice's own fixtures, because "transfer as is" is a claim about the invariants, not only about utility; U5's latency is a metric the slice measures under item 8, not a test the re-run asserts.
 8. the latency evidence: the end-to-end dialogue latency observed on the chosen channel against the slice's pre-registered bound, with assembly (under the U5 conditions), inference, and channel and adoption overhead broken out beside it — the end-to-end figure is the measurement and the breakdown explains it; neither replaces the other and no component figure is summed in place of the measurement.
 
 **The adoption-tax decision.** Game: a C-ABI into Unity or Unreal, or a local bridge over the daemon's Unix socket (`2026-11-25-three-delivery-forms.md`) — decided in the pre-registration, with the channel cost measured, because the direction records that SPOKE carries an adaptation tax for those engines. Narrative: an authoring-tool timeline integration, or none — the slice may decide that the buyer evidence does not justify a tax and run in-process; that is a recorded decision, not an omission.
