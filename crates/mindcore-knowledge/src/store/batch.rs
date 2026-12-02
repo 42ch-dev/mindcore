@@ -14,6 +14,7 @@
 //!  6 first moved parent          → StaleBase
 //!  7 existing decision           → AlreadyExists(operation id)
 //!  8 lineage id mismatch         → InvalidDocument
+//!  8b supersede successor absent → InvalidDocument (before the record or the decision exist)
 //!  9 lineage required, unwritten → the stored record must be this one
 //! 10 write the record, create batch/<op> MustNotExist   ← the decision
 //! 11 per target, input order: CAS the head, keep the staging ref
@@ -32,7 +33,7 @@ use std::collections::BTreeSet;
 
 use mindcore_spi::knowledge::{
     AttemptCredential, BatchCredential, BatchOutcome, CommitRef, DocumentRef, KnowledgeError,
-    LineageRecord, PublishOutcome, StagedCandidate, UnpublishedReason,
+    LineageKind, LineageRecord, PublishOutcome, StagedCandidate, UnpublishedReason,
 };
 
 use super::objects;
@@ -189,13 +190,16 @@ async fn publish_batch_with(
     }
 
     // Steps 8 and 9: the lineage record the caller names must be the one this
-    // operation will decide under, and it must be stored before the decision.
+    // operation will decide under, its declared shapes must hold, and it must be
+    // stored before the decision.
     if let Some(record) = record {
         if record.operation_id != operation.key() {
             return Err(KnowledgeError::InvalidDocument(
                 "lineage operation id".to_owned(),
             ));
         }
+        lineage::validate_shape(record)?;
+        require_successor_sections(repo, record, &targets)?;
         lineage::require_stored(repo, record, &operation).await?;
     }
 
@@ -440,6 +444,56 @@ fn head_commit(
     repo.read_ref(&refs::document_head(document)?)
 }
 
+/// Refuses a `Supersedes` binding whose successor section is absent from the version this
+/// publication writes — or from the pinned head of a successor document the batch does not write.
+///
+/// The read-path rule is that a successor section exists at the version its supersede declares, and
+/// a retained record is permanent: a declaration that cannot come true must refuse before the
+/// record and the decision ref exist, not be recorded and indexed. The resolved version is the
+/// staged successor source when this batch carries it, so the check sees the bytes the decision
+/// will publish.
+fn require_successor_sections(
+    repo: &Repo,
+    record: &LineageRecord,
+    targets: &[Target<'_>],
+) -> Result<(), KnowledgeError> {
+    for binding in &record.bindings {
+        if binding.kind != LineageKind::Supersedes {
+            continue;
+        }
+        let successor = binding.target.as_ref().unwrap_or(&binding.document);
+        let version = match targets
+            .iter()
+            .find(|target| &target.candidate.document == successor)
+        {
+            Some(target) => Some(target.staged.commit),
+            None => head_commit(repo, successor)?,
+        };
+        let sections: Vec<String> = match version {
+            Some(commit) => {
+                let local = repo.local();
+                crate::compiler::compile(&objects::read_document(&local, commit)?)
+                    .sections
+                    .into_iter()
+                    .map(|section| section.id)
+                    .collect()
+            }
+            None => Vec::new(),
+        };
+        if !sections.contains(&binding.to_section) {
+            return Err(KnowledgeError::InvalidDocument(format!(
+                "lineage record {} declares a supersede of section {} whose successor {} is not \
+                 a section of {} at the version it declares",
+                record.operation_id,
+                binding.from_section,
+                binding.to_section,
+                stage::label(successor)
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// The batch record: its commit, and the ref the decision creates.
 ///
 /// Deterministic, so a retried write of the same decision yields the same object id.
@@ -646,6 +700,101 @@ mod tests {
                 target: None,
             }],
         }
+    }
+
+    /// A `Supersedes` binding must name a section the version it declares actually carries: a
+    /// non-empty but absent successor refuses before the record and the decision exist, and no
+    /// head moves. The successor exists only once the publication writes it.
+    #[tokio::test]
+    async fn a_supersede_of_an_absent_successor_refuses_before_any_write() {
+        let (_dir, store) = store().await;
+        let attempt = store.begin_attempt().await.expect("attempt");
+        let document = entry("supersede");
+        let absent = stage_one(
+            &store,
+            &attempt,
+            &document,
+            None,
+            b"# Doc\n\n## Alpha {#alpha kind=note}\n\nold\n",
+        )
+        .await;
+        let present = stage_one(
+            &store,
+            &attempt,
+            &document,
+            None,
+            b"# Doc\n\n## Alpha {#alpha kind=note}\n\nold\n\n## Beta {#beta kind=note}\n\nnew\n",
+        )
+        .await;
+        let absent_successor = LineageRecord {
+            operation_id: "op-supersede-absent".to_owned(),
+            bindings: vec![LineageBinding {
+                document: document.clone(),
+                from_section: "alpha".to_owned(),
+                to_section: "beta".to_owned(),
+                kind: LineageKind::Supersedes,
+                target: None,
+            }],
+        };
+
+        assert!(matches!(
+            store
+                .publish_batch(
+                    "op-supersede-absent",
+                    &attempt,
+                    std::slice::from_ref(&absent),
+                    Some(&absent_successor),
+                    false,
+                )
+                .await,
+            Err(mindcore_spi::knowledge::KnowledgeError::InvalidDocument(reason))
+                if reason.contains("beta")
+        ));
+        assert_eq!(
+            store.lineage("op-supersede-absent").await.expect("lineage"),
+            None,
+            "a refused successor stores no lineage record"
+        );
+        assert_eq!(store.head(&document).await.expect("head"), None);
+        assert!(store
+            .repo()
+            .read_ref(&crate::store::refs::batch("op-supersede-absent").expect("the decision ref"))
+            .expect("read")
+            .is_none());
+
+        let present_successor = LineageRecord {
+            operation_id: "op-supersede-present".to_owned(),
+            ..absent_successor
+        };
+        let outcome = store
+            .publish_batch(
+                "op-supersede-present",
+                &attempt,
+                std::slice::from_ref(&present),
+                Some(&present_successor),
+                false,
+            )
+            .await
+            .expect("a present successor publishes");
+        assert!(outcome.is_committed());
+        assert!(
+            store
+                .lineage("op-supersede-present")
+                .await
+                .expect("lineage")
+                .is_some(),
+            "the declaration is retained with the version it names"
+        );
+        assert_eq!(
+            store
+                .head(&document)
+                .await
+                .expect("head")
+                .expect("the valid publication writes a head")
+                .version,
+            1,
+            "the valid publication writes the successor version"
+        );
     }
 
     #[tokio::test]

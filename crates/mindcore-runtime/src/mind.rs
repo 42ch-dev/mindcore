@@ -23,7 +23,10 @@ use serde_json::{json, Map, Value};
 use mindcore_base::boundary::CallerId;
 use mindcore_base::ids::{MindId, SpaceId};
 use mindcore_base::ir::{MemoryRepository, ReceiptKey, ReceiptRead};
-use mindcore_base::knowledge::{fact_put_needs_anchor, source_anchor_required};
+use mindcore_base::knowledge::{
+    adoption_anchor_introduced, adoption_anchor_reserved, fact_put_needs_anchor,
+    source_anchor_required,
+};
 use mindcore_spi::{
     DeliberateOutcome, DeliberateRequest, MindWorkflows, SpiError, SpiMindWorkflows,
 };
@@ -442,6 +445,10 @@ impl Mind {
                 return SpokeResult::Reject(reject);
             }
         };
+        if adoption_anchor_introduced(&entry, stored.as_ref()) {
+            drop(transaction);
+            return adoption_anchor_reserved(&entry.entry_id);
+        }
         if carrier_update {
             let Some(stored) = stored.as_ref() else {
                 drop(transaction);

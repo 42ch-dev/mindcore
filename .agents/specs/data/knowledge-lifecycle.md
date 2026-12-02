@@ -96,8 +96,14 @@ An unassigned revision, revision 0, a value above the representable range, a rev
   between the CAS check and the write. A put that replaces or drops a stored anchor refuses
   `ADOPTION_ANCHOR_IMMUTABLE` with `details.entry_id` and stores nothing, or `INVALID_INPUT` when an
   anchor cannot be canonicalized; a create, an entry without an anchor and an identical anchor all
-  pass. Adoption is the intended producer of an anchor, but the gate enforces preservation, not
-  exclusivity: a create, or a put whose stored entry carries no anchor, may set one.
+  pass. The anchor's introduction is reserved to adoption: a public put over a row that carries no
+  anchor, or a public create carrying one, refuses `INVALID_INPUT` with
+  `details.reason = ADOPTION_ANCHOR_RESERVED`
+  (`mindcore_base::knowledge::adoption_anchor_introduced`) and stores nothing, so a public payload
+  cannot mint the source-anchor exemption its next write would use. A stored anchor — a genuine
+  adopted copy, or a pre-release row an older build wrote — keeps its exemption only while the
+  preservation rule above admits the update; pre-release stores are recreated, so no migration is
+  owed for those rows.
 - A missing, retired or undisclosable source answers one generic `NOT_FOUND`; a source the caller
   cannot see is indistinguishable from one that does not exist. An empty scope id, an empty source
   id, an empty destination id or a zero revision is refused before any I/O as `INVALID_INPUT`.
@@ -223,17 +229,23 @@ Only one writer can hold the reservation, and an acquisition that cannot obtain 
   `ADOPTION_ANCHOR_IMMUTABLE` from `spoke_operations::assert_adoption_anchor_preserved`, which both
   put paths still run. A regular Fact or document update always needs its own anchor. A refusal
   answers `INVALID_INPUT` with `details.reason = SOURCE_ANCHOR_REQUIRED` and stores nothing; no
-  `entry_type`, `status`, owner or disclosure exempts a put. Every put seam judges after the stored
-  row is read — the served store, the sqlite port and the runtime facade alike — so a payload alone
-  never decides, and Mind carrier creates write through `write_entry` where no such rule applies.
+  `entry_type`, `status`, owner or disclosure exempts a put. A public put cannot introduce the
+  anchor that grants the exemption: one over a row carrying none, or a create carrying one, answers
+  `INVALID_INPUT` with `details.reason = ADOPTION_ANCHOR_RESERVED` and stores nothing. Every put
+  seam judges after the stored row is read — the served store, the sqlite port and the runtime
+  facade alike — so a payload alone never decides, and Mind carrier creates write through
+  `write_entry` where no such rule applies.
 - The Mind's **own carrier** has a third path: `Mind::knowledge_put_carrier` (the
   `mind_knowledge_put_carrier` binding, routed by the Node `MindView.knowledgePut` only when
   `entry.entry_id === carrierEntryId`). It refuses any other entry id, an anchored payload, or a
   changed `entry_type`, performs the same `knowledge_write` admission and `write_entry`
   transaction, and does not apply the Fact anchor gate; the carrier's `source_anchor` stays
-  `None`. An arbitrary public put — including
-  `entry_type = "character"` — still goes through the stored-row-aware Fact rule and cannot use
-  this seam.
+  `None`. `write_entry` itself holds the same two invariants for every route — it consults the
+  `minds` registry and refuses any write to the registered carrier id that carries a
+  `source_anchor` or changes the stored `entry_type` — so the ordinary public put cannot anchor or
+  relabel the carrier even with a valid anchor and the current revision. An arbitrary public put —
+  including `entry_type = "character"` — still goes through the stored-row-aware Fact rule and
+  cannot use this seam.
 - The CAS compares the stored revision **column** against the caller's expectation; the marking path additionally refuses a column/payload disagreement before writing, while the full put decodes the stored payload for the anchor gate but never compares that payload's revision with the revision column, so it cannot detect that drift.
 
 ## Where it lives
@@ -245,9 +257,9 @@ Only one writer can hold the reservation, and an acquisition that cannot obtain 
 - Write path, replay, explicit prune, retirement write, resolution, current-record predicate: `crates/mindcore-sqlite/src/knowledge.rs`, `cognition.rs`.
 - Adoption, its internal write seam and the anchor codec: `crates/mindcore-spi/src/adoption.rs`,
   `crates/mindcore-base/src/knowledge.rs` (`AdoptionWritePort`, `adoption_anchor`,
-  `source_anchor_missing`), with the SQLite implementation in
-  `crates/mindcore-sqlite/src/knowledge.rs` (`write_carrier_entry`), the served revocation seam in
-  `crates/mindcore-spoke/src/served_knowledge.rs` and the runtime destination in
+  `adoption_anchor_introduced`, `fact_put_needs_anchor`, `source_anchor_required`), with the SQLite
+  implementation in `crates/mindcore-sqlite/src/knowledge.rs` (`write_carrier_entry`), the served
+  revocation seam in `crates/mindcore-spoke/src/served_knowledge.rs` and the runtime destination in
   `crates/mindcore-runtime/src/adoption.rs`.
 - The served half — scope comparison, the source's per-call collision re-check, retirement-chain
   resolution, the one transaction and the refusal hygiene: `crates/mindcore-runtime/src/adoption.rs`

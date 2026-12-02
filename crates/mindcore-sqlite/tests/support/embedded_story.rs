@@ -552,7 +552,7 @@ pub async fn run_story(label: &str) {
         shared_seeded.revision.unwrap_or(1),
     );
     let adopted = expect_ok(
-        wren.put_knowledge_entry(adoption, None).await,
+        wren.write_carrier_entry(adoption, None).await,
         "write the personal entry",
     );
     assert_eq!(adopted.revision, Some(1));
@@ -987,9 +987,13 @@ pub async fn run_story(label: &str) {
         SpokeRejectCode::KnowledgeEntryNotFound
     );
 
+    // The copy's anchor is not a public payload's to carry into another collection, so the stale
+    // comparison is made on the same entry without it.
+    let mut foreign = updated.clone();
+    foreign.adoption_anchor = None;
     assert_eq!(
         expect_reject(
-            studio.put_knowledge_entry(updated.clone(), Some(2)).await,
+            studio.put_knowledge_entry(foreign, Some(2)).await,
             "Studio write of Wren's entry",
         ),
         SpokeRejectCode::StoredRevisionStale

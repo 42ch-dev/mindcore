@@ -4070,7 +4070,8 @@ async fn a_cited_version_off_the_chain_is_reported_and_the_rebuild_goes_on() {
 
 /// The production refresh derives the source-first `Supersedes` row from a settled same-document
 /// binding: `target: None` names the source document itself, so the suppression row survives the
-/// constructor's fallback instead of disappearing from the index.
+/// constructor's fallback instead of disappearing from the index — and the declaration is a real
+/// publication that writes the successor version, not a settled record manufactured beside it.
 ///
 /// Mutation: drop the `None` fallback in `supersedes_of` (or stop calling it) and this row is
 /// absent while the manually-built replacement test below would stay green.
@@ -4078,14 +4079,44 @@ async fn a_cited_version_off_the_chain_is_reported_and_the_rebuild_goes_on() {
 async fn a_settled_same_document_supersede_reaches_the_source_first_index() {
     let fixture = fixture().await;
     let operation = "op-same-document";
-    let binding = LineageBinding {
-        document: document(),
-        from_section: "alpha".to_string(),
-        to_section: "beta".to_string(),
-        kind: LineageKind::Supersedes,
-        target: None,
+    // One publication of the source document carries both the overturned section and the
+    // successor, so the resolved successor is a section of the version being written.
+    let attempt: AttemptCredential = fixture.store.begin_attempt().await.expect("a live attempt");
+    let staged = fixture
+        .store
+        .stage(StageRequest {
+            document: &document(),
+            path: "docs/spec.source",
+            bytes: &bytes("alpha v1", "beta v1"),
+            expected_base: None,
+            attempt: &attempt,
+        })
+        .await
+        .expect("the staged successor version");
+    let record = LineageRecord {
+        operation_id: operation.to_string(),
+        bindings: vec![LineageBinding {
+            document: document(),
+            from_section: "alpha".to_string(),
+            to_section: "beta".to_string(),
+            kind: LineageKind::Supersedes,
+            target: None,
+        }],
     };
-    let record = settled(&fixture, operation, vec![binding]).await;
+    let outcome = fixture
+        .store
+        .publish_batch(
+            operation,
+            &attempt,
+            std::slice::from_ref(&staged),
+            Some(&record),
+            false,
+        )
+        .await
+        .expect("the deciding batch");
+    assert!(outcome.is_committed(), "the successor version published");
+    expect_ok(settled_operations(&fixture), "the settlement");
+
     let reference = fixture
         .store
         .lineage_ref(&mindcore_knowledge::store::OperationId::bare(operation).expect("a bare id"))
