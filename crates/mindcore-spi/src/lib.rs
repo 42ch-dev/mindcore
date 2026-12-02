@@ -32,7 +32,8 @@ pub use knowledge::{
 pub use mindcore_base::knowledge::AdoptionWritePort;
 pub use retrieval::{
     ChannelReadiness, RetrievalCandidate, RetrievalChannel, RetrievalInput, RetrievalReadiness,
-    RetrievalResponse, VectorQuery, VisibleSet,
+    RetrievalResponse, RuleHead, RuleSuppression, RuleVersionFence, Suppression, VectorQuery,
+    VisibleSet,
 };
 pub use workflows::{
     page_fact, snapshot_fact, AbsorbSnapshot, CandidateLifecycle, CaptureOutcome,

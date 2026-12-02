@@ -20,9 +20,12 @@
 //! **A stale projection is a refusal, for an applicable rule only.** Every applicable
 //! reserved-kind section requires a cursor naming the document row it was compiled from; a missing
 //! or disagreeing cursor makes the load refuse by name, because the alternative is a
-//! usable-looking rule set that silently lost a rule. A suppressed or unadmitted section is
-//! decided before any of that state is read, so a hidden document's projection neither leaks nor
-//! blocks the load.
+//! usable-looking rule set that silently lost a rule. Agreement between the cursor and the row is
+//! not freshness on its own — both can lag the published head together, or name a commit the head
+//! no longer carries at the same version — so the caller also supplies the authoritative head, and
+//! a rule compiled from another version or commit refuses by name. A suppressed or unadmitted
+//! section is decided before any of that state is read, so a hidden document's projection neither
+//! leaks nor blocks the load.
 //!
 //! The reader names one collection — the admitted scope's primary collection — and every statement
 //! is bound to it. A rule in a shared collection is not the primary collection's and is not read
@@ -30,38 +33,13 @@
 
 use std::collections::BTreeMap;
 
-use async_trait::async_trait;
 use mindcore_spi::knowledge::{DocumentRef, DocumentStore, DocumentVersion};
-use mindcore_spi::retrieval::{HARD_RULE_ENTRY_TYPE, HARD_RULE_KINDS};
+use mindcore_spi::retrieval::{
+    RuleSuppression, RuleVersionFence, Suppression, HARD_RULE_ENTRY_TYPE, HARD_RULE_KINDS,
+};
 use serde_json::Value;
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
 use sqlx::{Row, SqlitePool};
-
-/// The caller's decision for one reserved-kind section.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Suppression {
-    /// Admitted and not suppressed: the rule applies.
-    Applicable,
-    /// Not disclosed, or retired by a valid successor: the rule is not loaded.
-    Suppressed,
-    /// Suppression cannot be decided: the rule is not applicable and is reported instead.
-    Conflict,
-}
-
-/// The caller's section-level admission and suppression decision.
-///
-/// The frame assembly supplies the implementation over the read path's suppression index (the
-/// T-W-backed `Supersedes` and revocation state) and the caller's admitted set. A refused decision
-/// refuses the whole load: a rule set is never assembled from a partial decision.
-#[async_trait]
-pub trait RuleSuppression: Send + Sync {
-    async fn decide(
-        &self,
-        collection: &str,
-        entry_id: &str,
-        section_id: &str,
-    ) -> SpokeResult<Suppression>;
-}
 
 /// One reserved-kind section, hydrated at the pinned projection version.
 #[derive(Clone, Debug, PartialEq)]
@@ -126,8 +104,7 @@ ORDER BY s.entry_id, s.byte_start, s.section_id";
 ///
 /// The liveness predicate is the read path's: a superseded row is retired, and a revoked row is
 /// not loaded even though its row and payload stay (RPS). `revoked_at` arrives with migration
-/// `0008`; this track is cut before it, so the isolated test adds the column locally while the
-/// query keeps the clause the pair-merged schema serves.
+/// `0008`, which this database carries.
 const RULE_FACTS: &str = "\
 SELECT collection, entry_id, payload FROM knowledge_entries \
 WHERE collection = ?1 AND superseded_by IS NULL AND revoked_at IS NULL \
@@ -143,6 +120,7 @@ pub async fn load_hard_rules(
     store: &dyn DocumentStore,
     collection: &str,
     suppression: &dyn RuleSuppression,
+    fence: &dyn RuleVersionFence,
 ) -> SpokeResult<HardRules> {
     let rows = match sqlx::query(RULE_SECTIONS)
         .bind(collection)
@@ -196,6 +174,26 @@ pub async fn load_hard_rules(
             Ok(version) => version,
             Err(_) => return corrupt("version", "it is not a positive version number"),
         };
+        // Cursor and row can be stale together, so their agreement alone is not freshness: the
+        // document's published head — version and commit — is the authority an applicable rule is
+        // checked against. The compiler stamp stays with the cursor/document agreement above.
+        let head = match fence.head(collection, &entry_id).await {
+            SpokeResult::Ok(head) => head,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let commit: String = row.get("commit_sha");
+        if version != head.version || commit != head.commit {
+            return spoke_reject(
+                SpokeRejectCode::InternalError,
+                format!(
+                    "rule section {collection}/{entry_id}/{section_id} is compiled from version \
+                     {version} at commit {commit}, while version {} at commit {} is published, so \
+                     the rule set would be stale",
+                    head.version, head.commit
+                ),
+                None,
+            );
+        }
 
         let byte_start = match usize::try_from(row.get::<i64, _>("byte_start")) {
             Ok(offset) => offset,
