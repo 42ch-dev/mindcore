@@ -87,9 +87,11 @@ fn provenance_value(
         Some(Value::Array(anchors)) => anchors.clone(),
         // A non-array `anchors` value cannot carry the validated capture anchor; accepting it
         // would store a candidate the later PAC gate treats as unanchored.
-        Some(_) => return Err(Reject::invalid(
-            "memory.capture request carries a non-array anchors value; anchors must be an array",
-        )),
+        Some(_) => {
+            return Err(Reject::invalid(
+                "request carries a non-array anchors value; anchors must be an array",
+            ))
+        }
     };
     let mut anchors = supplied;
     if let Some(anchor) = anchor {

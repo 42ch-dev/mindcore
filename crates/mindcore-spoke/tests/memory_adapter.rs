@@ -820,6 +820,33 @@ async fn capture_with_a_non_array_anchor_list_is_refused_and_stores_nothing() {
     tx.rollback().await.expect("rollback");
 }
 
+/// The same neutral refusal covers `memory.records.create`, which shares the helper.
+#[tokio::test]
+async fn records_create_with_a_non_array_anchor_list_is_refused_and_stores_nothing() {
+    let harness = Harness::open().await;
+    harness
+        .seed_grant(PRINCIPAL, &["records_read", "records_write"])
+        .await;
+    let adapter = MemoryAdapter::new(true);
+    let mut tx = harness.begin().await;
+    let request = json!({
+        "space_id": SPACE,
+        "subject_id": SUBJECT,
+        "kind": "fact",
+        "scope": { "visibility": "shared" },
+        "content": { "text": "a non-array anchor list on a record" },
+        "anchors": "not-an-array",
+        "idempotency_key": "rec-non-array-anchors"
+    });
+    let result = adapter
+        .create_record(&mut tx, &principal(PRINCIPAL), request)
+        .await;
+    let refusal = reject(&result);
+    assert_eq!(refusal.code, SpokeRejectCode::InvalidInput);
+    assert_eq!(harness.count(&mut tx, "memory_receipts").await, 0);
+    tx.rollback().await.expect("rollback");
+}
+
 /// An anchor list that already carries the validated capture anchor is not duplicated.
 #[tokio::test]
 async fn capture_with_the_required_anchor_already_supplied_does_not_duplicate_it() {
