@@ -67,9 +67,13 @@ All three mean recreate. A busy or locked database, an I/O error or a permission
   advances the entry revision, so the revision trigger saves its preimage like any other displaced
   state. A revocation names no successor and leaves the row and its history readable at their
   pinned revisions.
-- The public Fact put requires its source anchor unconditionally; the internal adoption seam does
-  not, because an adopted copy carries its `adoption_anchor` instead. Neither rule is payload- or
-  `entry_type`-based, and no write path reads `revoked_at` from a submitted payload.
+- The public Fact put's anchor rule is stored-row aware: a create always requires the source anchor
+  (a payload `adoption_anchor` exempts nothing), and an update may omit it only over a stored
+  adopted copy whose `adoption_anchor` is preserved exactly — a changed or dropped anchor is
+  `ADOPTION_ANCHOR_IMMUTABLE` from the same helper both put paths run. The internal adoption seam
+  creates the copy without the rule, because the copy's provenance is its `adoption_anchor`. Neither
+  rule is payload- or `entry_type`-based, and no write path reads `revoked_at` from a submitted
+  payload.
 - `revision` and `cognition_head_seq` are signed SQLite integers: a writer refuses a next revision it cannot represent before writing any row, so every committed revision stays addressable by the preimage table and replay.
 - Saved preimages and committed cognition records are immutable; replay reads them and never rewrites them.
 - A migration change and the code that reads it land together; an intermediate state where the schema moved and the readers did not is not a deliverable.

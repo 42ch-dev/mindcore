@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use mindcore_base::cognition::carrier_record_violation;
 use mindcore_base::knowledge::{
-    adoption_anchor_parts, source_anchor_missing, source_anchor_required, AdoptionWritePort,
+    adoption_anchor_parts, fact_put_needs_anchor, source_anchor_required, AdoptionWritePort,
     KnowledgeScope,
 };
 use spoke_operations::{
@@ -786,9 +786,6 @@ impl RoutedKnowledgeStore {
         entry: KnowledgeEntry,
         expected_base_revision: Option<u64>,
     ) -> SpokeResult<KnowledgeEntry> {
-        if source_anchor_missing(&entry) {
-            return source_anchor_required(&entry.entry_id);
-        }
         let selected = match self.selected(scope).await {
             SpokeResult::Ok(selected) => selected,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -816,6 +813,7 @@ impl RoutedKnowledgeStore {
             }
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
+        let mut stored_entry = None;
         if let Some(existing) = existing {
             if existing.superseded_by.is_some() || existing.revoked_at.is_some() {
                 return not_authorized();
@@ -829,6 +827,10 @@ impl RoutedKnowledgeStore {
                 SpokeResult::Ok(false) => return not_authorized(),
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             }
+            stored_entry = Some(existing);
+        }
+        if fact_put_needs_anchor(&entry, stored_entry.as_ref()) {
+            return source_anchor_required(&entry.entry_id);
         }
         let written =
             write_entry(&mut transaction, &collection, entry, expected_base_revision).await;
@@ -2427,13 +2429,32 @@ impl KnowledgeEntryPort for ScopedKnowledgeStore {
         entry: KnowledgeEntry,
         expected_base_revision: Option<u64>,
     ) -> SpokeResult<KnowledgeEntry> {
-        if source_anchor_missing(&entry) {
-            return source_anchor_required(&entry.entry_id);
-        }
         let mut transaction = match self.pool.begin_with("BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
             Err(error) => return internal(format!("knowledge write could not begin: {error}")),
         };
+        let stored = match read_stored_row(
+            &mut transaction,
+            &self.scope.collection,
+            &entry.entry_id,
+            false,
+        )
+        .await
+        {
+            SpokeResult::Ok(row) => match decode(&row.payload) {
+                SpokeResult::Ok(stored) => Some(stored),
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            },
+            SpokeResult::Reject(reject)
+                if reject.code == SpokeRejectCode::KnowledgeEntryNotFound =>
+            {
+                None
+            }
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        if fact_put_needs_anchor(&entry, stored.as_ref()) {
+            return source_anchor_required(&entry.entry_id);
+        }
         let written = write_entry(
             &mut transaction,
             &self.scope.collection,

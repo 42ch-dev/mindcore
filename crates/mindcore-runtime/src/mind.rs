@@ -23,7 +23,7 @@ use serde_json::{json, Map, Value};
 use mindcore_base::boundary::CallerId;
 use mindcore_base::ids::{MindId, SpaceId};
 use mindcore_base::ir::{MemoryRepository, ReceiptKey, ReceiptRead};
-use mindcore_base::knowledge::{source_anchor_missing, source_anchor_required};
+use mindcore_base::knowledge::{fact_put_needs_anchor, source_anchor_required};
 use mindcore_spi::{
     DeliberateOutcome, DeliberateRequest, MindWorkflows, SpiError, SpiMindWorkflows,
 };
@@ -358,9 +358,6 @@ impl Mind {
         entry: KnowledgeEntry,
         expected_base_revision: Option<u64>,
     ) -> SpokeResult<KnowledgeEntry> {
-        if source_anchor_missing(&entry) {
-            return source_anchor_required(&entry.entry_id);
-        }
         let mut transaction = match self.pool.begin_with("BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
             Err(error) => {
@@ -384,6 +381,28 @@ impl Mind {
                 SpiError::Settlement(reject) => SpokeResult::Reject(reject),
                 other => retryable_internal(format!("knowledge admission failed: {other}")),
             };
+        }
+        let stored = match read_entry(
+            &mut transaction,
+            &self.row.knowledge.collection,
+            &entry.entry_id,
+        )
+        .await
+        {
+            SpokeResult::Ok(stored) => Some(stored),
+            SpokeResult::Reject(reject)
+                if reject.code == SpokeRejectCode::KnowledgeEntryNotFound =>
+            {
+                None
+            }
+            SpokeResult::Reject(reject) => {
+                drop(transaction);
+                return SpokeResult::Reject(reject);
+            }
+        };
+        if fact_put_needs_anchor(&entry, stored.as_ref()) {
+            drop(transaction);
+            return source_anchor_required(&entry.entry_id);
         }
         let written = write_entry(
             &mut transaction,

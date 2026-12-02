@@ -465,6 +465,8 @@ fn private_entry(entry_id: &str, summary: &str) -> KnowledgeEntry {
 /// An entry carrying an adoption anchor naming `shared_id` in the shared source scope.
 fn adopted_entry(entry_id: &str, shared_id: &str, revision: u64) -> KnowledgeEntry {
     let mut entry = entry_with(entry_id, "adopted copy");
+    // The adoption contract leaves the copy's `source_anchor` unset: its provenance is the anchor.
+    entry.source_anchor = None;
     entry.adoption_anchor = adoption_anchor(SHARED_SCOPE, shared_id, revision);
     entry
 }
@@ -2676,9 +2678,11 @@ async fn a_local_put_preserves_a_stored_adoption_anchor_or_refuses() {
     let reader = second_connection(&path).await;
 
     let created = adopted_entry("ke_mine", "ke_shared_north_gate", 1);
+    // The copy is created on the adoption path; a public create of the same payload is refused
+    // below, because a payload anchor on a create grants no exemption.
     let stored = expect_ok(
-        port.put_knowledge_entry(created, None).await,
-        "a create may carry an anchor",
+        port.write_carrier_entry(created, None).await,
+        "create the adopted copy on the internal seam",
     );
     assert_eq!(stored.revision, Some(1));
     let before = stored_state(&reader, "ke_mine").await;
@@ -2729,22 +2733,31 @@ async fn a_local_put_preserves_a_stored_adoption_anchor_or_refuses() {
     identical.body.summary = Some("the same anchor, edited".to_string());
     let updated = expect_ok(
         port.put_knowledge_entry(identical, Some(1)).await,
-        "an identical anchor passes",
+        "an anchor-less update over the stored copy passes",
     );
     assert_eq!(updated.revision, Some(2));
     assert_eq!(summary_of(&updated), Some("the same anchor, edited"));
+    assert!(
+        updated.source_anchor.is_none(),
+        "the copy's source anchor stays unset on the update"
+    );
+    assert_eq!(
+        adoption_anchor_json(&updated),
+        adoption_anchor_json(&stored),
+        "the update keeps the stored adoption anchor"
+    );
 
     let mut plain = entry_with("ke_plain", "never adopted");
     plain.body.summary = Some("a plain entry".to_string());
     expect_ok(
         port.put_knowledge_entry(plain, None).await,
-        "create without an anchor",
+        "create an anchored regular Fact",
     );
     let mut plain_update = entry_with("ke_plain", "still never adopted");
     plain_update.body.summary = Some("a plain entry, edited".to_string());
     let rewritten = expect_ok(
         port.put_knowledge_entry(plain_update, Some(1)).await,
-        "an entry without an anchor takes no anchor",
+        "an anchored regular Fact updates without taking an adoption anchor",
     );
     assert!(rewritten.adoption_anchor.is_none());
 
@@ -3400,8 +3413,9 @@ async fn adoption_never_overwrites_a_destination_occupant_or_adopts_a_stale_revi
             .await,
         "seed the other-scope source",
     );
+    // An adopted-copy create is an adoption-path write, not a public put.
     let elsewhere = expect_ok(
-        dst.put_knowledge_entry(
+        dst.write_carrier_entry(
             adopted_elsewhere("ke_other_scope_gate", "ke_other_scope_gate", 1),
             None,
         )
@@ -3948,6 +3962,51 @@ async fn an_anchorless_fact_put_is_refused_and_stores_nothing() {
         Some(SOURCE_ANCHOR_REQUIRED),
         "setting adoption_anchor does not bypass the Fact anchor requirement"
     );
+    // A create carrying an adoption anchor grants no exemption: the copy is an adoption-path write.
+    let mut adopted_create = entry_with("ke_adopted_create", "a copy outside adoption");
+    adopted_create.source_anchor = None;
+    adopted_create.adoption_anchor = adoption_anchor(SHARED_SCOPE, "ke_shared_gate", 1);
+    let reject = match port.put_knowledge_entry(adopted_create, None).await {
+        SpokeResult::Ok(value) => {
+            panic!("a create carrying an adoption anchor must still need its anchor, got {value:?}")
+        }
+        SpokeResult::Reject(reject) => reject,
+    };
+    assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
+    assert_eq!(
+        reject
+            .details
+            .as_ref()
+            .and_then(|details| details.get("reason"))
+            .and_then(Value::as_str),
+        Some(SOURCE_ANCHOR_REQUIRED),
+        "a payload adoption_anchor on a create does not bypass the gate"
+    );
+    // A regular Fact update needs its own anchor: the stored-row exemption is only for copies.
+    let anchored = expect_ok(
+        port.put_knowledge_entry(entry_with("ke_anchored_fact", "provenance"), None)
+            .await,
+        "create the anchored Fact",
+    );
+    assert_eq!(anchored.revision, Some(1));
+    let mut anchorless_update = entry_with("ke_anchored_fact", "edited");
+    anchorless_update.source_anchor = None;
+    let reject = match port.put_knowledge_entry(anchorless_update, Some(1)).await {
+        SpokeResult::Ok(value) => {
+            panic!("a regular Fact update without its anchor must be refused, got {value:?}")
+        }
+        SpokeResult::Reject(reject) => reject,
+    };
+    assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
+    assert_eq!(
+        reject
+            .details
+            .as_ref()
+            .and_then(|details| details.get("reason"))
+            .and_then(Value::as_str),
+        Some(SOURCE_ANCHOR_REQUIRED),
+        "a regular Fact update is not an adopted copy"
+    );
     // A character entry through the public seam is still a Fact put: no entry_type exempts it.
     let mut character = entry_with("ke_character", "carrier-shaped Fact");
     character.entry_type = "character".to_string();
@@ -3968,11 +4027,30 @@ async fn an_anchorless_fact_put_is_refused_and_stores_nothing() {
         Some(SOURCE_ANCHOR_REQUIRED),
         "an entry_type does not exempt a public put"
     );
-    let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM knowledge_entries")
+    for entry_id in [
+        "ke_unanchored",
+        "ke_smuggled",
+        "ke_adopted_create",
+        "ke_character",
+    ] {
+        let stored: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM knowledge_entries WHERE collection = 'wren' AND entry_id = ?",
+        )
+        .bind(entry_id)
         .fetch_one(&store.pool())
         .await
-        .expect("count entries");
-    assert_eq!(stored, 0, "a refused put stores nothing");
+        .expect("count the entry");
+        assert_eq!(stored, 0, "a refused put stored nothing for {entry_id}");
+    }
+    let fact = expect_ok(
+        port.get_knowledge_entry("ke_anchored_fact").await,
+        "read the anchored Fact",
+    );
+    assert_eq!(
+        fact.revision,
+        Some(1),
+        "the refused regular-Fact update left its revision alone"
+    );
     store.close().await;
     remove_database(&path);
 }
@@ -4019,6 +4097,7 @@ async fn an_anchorless_source_adopts_and_a_public_put_of_the_copy_is_still_refus
         "the copy carries its adoption anchor"
     );
 
+    // The copy itself is updatable (above); the same payload is refused as a *create*.
     let mut submitted = adopted.clone();
     submitted.entry_id = "ke_adopted_gate_public".to_string();
     let reject = match destination.put_knowledge_entry(submitted, None).await {

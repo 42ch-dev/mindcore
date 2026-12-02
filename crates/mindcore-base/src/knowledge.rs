@@ -106,16 +106,21 @@ pub fn carries_source_anchor(entry: &KnowledgeEntry) -> bool {
     })
 }
 
-/// Whether a put of `entry` must be refused for want of its source anchor.
+/// Whether a public Fact put of `entry` must be refused for want of its source anchor, judged
+/// against the stored row.
 ///
-/// Every entry through a public Fact put seam must carry `source_anchor.extensions.mindcore`.
-/// There is no payload-based exemption: a Mind carrier create and an adoption copy are created on
-/// their own operation paths, which write through `write_entry` and never reach this check.
-pub fn source_anchor_missing(entry: &KnowledgeEntry) -> bool {
-    !carries_source_anchor(entry)
+/// A create always requires `source_anchor.extensions.mindcore`, and a payload's `adoption_anchor`
+/// grants no exemption there. An update may omit it only over a stored adopted copy — a row that
+/// already carries an `adoption_anchor` — because that copy's provenance is its adoption anchor;
+/// `assert_adoption_anchor_preserved` still refuses any change to it, so the exemption cannot be
+/// used to detach a copy. A Mind carrier create and an adoption copy are created on their own
+/// operation paths, which write through `write_entry` and never reach this check.
+pub fn fact_put_needs_anchor(entry: &KnowledgeEntry, stored: Option<&KnowledgeEntry>) -> bool {
+    !carries_source_anchor(entry) && !stored.is_some_and(|stored| stored.adoption_anchor.is_some())
 }
 
-/// The refusal an anchor-less Fact put answers, naming the missing anchor.
+/// The refusal a Fact put answers when the stored-row-aware rule above requires the anchor and the
+/// submitted entry carries none; it names the missing anchor.
 pub fn source_anchor_required<T>(entry_id: &str) -> SpokeResult<T> {
     let mut details = Map::new();
     details.insert(

@@ -23,9 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use mindcore_base::ids::SpaceId;
-use mindcore_base::knowledge::{
-    source_anchor_missing, source_anchor_required, KnowledgeRevocation,
-};
+use mindcore_base::knowledge::KnowledgeRevocation;
 use mindcore_knowledge::store::{open_contained, Attribution};
 use mindcore_knowledge::CanonicalCompiler;
 use mindcore_spi::knowledge::{Compiler, DocumentRef};
@@ -921,9 +919,6 @@ impl ScopedKnowledgePort for MindKnowledgePort {
         entry: KnowledgeEntry,
         expected_base_revision: Option<u64>,
     ) -> SpokeResult<KnowledgeEntry> {
-        if source_anchor_missing(&entry) {
-            return source_anchor_required(&entry.entry_id);
-        }
         match self
             .authorize(scope, &[KNOWLEDGE_WRITE, KNOWLEDGE_READ])
             .await

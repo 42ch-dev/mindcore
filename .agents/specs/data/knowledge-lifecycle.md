@@ -67,11 +67,11 @@ An unassigned revision, revision 0, a value above the representable range, a rev
   may name the copy or that same terminal id — and the collection distinguishes the copy from its
   source.
 - The copy carries the protocol's `KnowledgeEntry.adoption_anchor` and leaves `source_anchor`
-  unset. It is therefore not a Fact put: the helper creates it through the internal adoption seam,
+  unset. It is created through the internal adoption seam,
   `mindcore_base::knowledge::AdoptionWritePort::write_adopted_entry` (implemented by every storage
-  or served destination over its `write_entry` path), never through the public
-  `KnowledgeEntryPort::put_knowledge_entry`, whose unconditional source-anchor refusal stays
-  unchanged.
+  or served destination over its `write_entry` path), because a create never carries the
+  creation-only exemption. A later update of the copy *is* an ordinary public put: the
+  stored-row-aware anchor rule admits it while the stored adoption anchor is preserved exactly.
   The anchor is the `(source_scope_id, source_entry_id, source_revision)` triple: the wire scope id
   of the source, the entry id, and the source revision it read. `source_scope_id` is not the source
   collection — it is a separate identifier; see the route bullet below.
@@ -215,13 +215,17 @@ Only one writer can hold the reservation, and an acquisition that cannot obtain 
 - The served adoption guard is inside the one transaction: `AdoptionService` checks one live grant covering `knowledge_write` and `knowledge_read` ahead of every read, so a caller without it reads no source row and writes no copy, and the grant and the copy share one snapshot. A source that collides with a Mind registered after assembly is refused by the call's own re-check against the whole registry, after that grant check and before any source read.
 - A retired row and its history are never deleted; no committed cognition record is rewritten. A
   revoked row behaves the same way: absent from the live reads, readable at its pinned revisions.
-- Every public Fact put seam refuses an anchor-less entry by name
-  (`details.reason = SOURCE_ANCHOR_REQUIRED`) and stores nothing. The rule is payload-independent:
-  no `entry_type`, `status`, owner, disclosure or settable `adoption_anchor` exempts a put, and
-  the seam refuses before any row is read or written. Mind carrier creates and adopted copies are
-  not public puts: they are created on their own operation paths, which write through
-  `write_entry`/`write_carrier_entry` and the adoption seam, so the requirement never has to be
-  relaxed to admit them.
+- The public Fact put's anchor rule is stored-row aware
+  (`mindcore_base::knowledge::fact_put_needs_anchor`). A **create** always requires
+  `source_anchor.extensions.mindcore`, and a payload's `adoption_anchor` grants no exemption there.
+  An **update** may omit it only over a stored adopted copy — a row that already carries an
+  `adoption_anchor` — and only while that anchor is preserved exactly; changing or dropping it is
+  `ADOPTION_ANCHOR_IMMUTABLE` from `spoke_operations::assert_adoption_anchor_preserved`, which both
+  put paths still run. A regular Fact or document update always needs its own anchor. A refusal
+  answers `INVALID_INPUT` with `details.reason = SOURCE_ANCHOR_REQUIRED` and stores nothing; no
+  `entry_type`, `status`, owner or disclosure exempts a put. Every put seam judges after the stored
+  row is read — the served store, the sqlite port and the runtime facade alike — so a payload alone
+  never decides, and Mind carrier creates write through `write_entry` where no such rule applies.
 - The CAS compares the stored revision **column** against the caller's expectation; the marking path additionally refuses a column/payload disagreement before writing, while the full put decodes the stored payload for the anchor gate but never compares that payload's revision with the revision column, so it cannot detect that drift.
 
 ## Where it lives
@@ -267,6 +271,7 @@ A storage failure on the served knowledge face answers `InternalError` with the 
 
 A change to the history table, the trigger, the retirement or revocation marker, the live
 predicate, the store-level counter or the anchor shape lands together with this page, the reader
-that decodes it, and the lifecycle scenario. The anchor gate and the adoption seam move together:
-the public put refusal never becomes conditional to admit a carrier create or an adopted copy, and
-an anchor-less adopted copy is proved at the internal seam and at the public seam's own refusal. Removing the trigger's skip predicate or the positional proof silently weakens replay without failing a test that only compares happy-path output. A change to which local history results are served lands here; a change to the served projection, the protocol refusal set or its `details` belongs to `.agents/specs/architecture/serving-seam.md` alone, with the loopback assertions.
+that decodes it, and the lifecycle scenario. The anchor rule, its stored-row read and the adoption
+seam move together: a create never gains an exemption, an adopted-copy update is proved both ways
+(anchor preserved → admitted; anchor changed or dropped → `ADOPTION_ANCHOR_IMMUTABLE`), and a
+carrier create keeps writing through `write_entry`. Removing the trigger's skip predicate or the positional proof silently weakens replay without failing a test that only compares happy-path output. A change to which local history results are served lands here; a change to the served projection, the protocol refusal set or its `details` belongs to `.agents/specs/architecture/serving-seam.md` alone, with the loopback assertions.

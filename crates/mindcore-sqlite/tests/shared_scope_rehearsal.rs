@@ -530,10 +530,8 @@ async fn shared_scope_holds_the_seven_named_facts() {
     let source_before = source_row(&pool, SHARED, "ke_gate").await;
     let mut promoted_copy = adopted.clone();
     promoted_copy.body.summary = Some(PERSONAL_NOTE.to_string());
-    // The adopted copy is anchor-less by contract, so the promotion writes through the internal
-    // store seam; a public Fact put of that payload is refused by the anchor gate.
     let promoted = expect_ok(
-        personal.write_carrier_entry(promoted_copy, Some(1)).await,
+        personal.put_knowledge_entry(promoted_copy, Some(1)).await,
         "item 4: write the personal copy",
     );
     assert_eq!(
