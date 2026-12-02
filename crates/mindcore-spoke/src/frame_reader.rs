@@ -9,6 +9,10 @@
 //! with its stored payload and its `source_anchor` exactly as stored, so the anchor round-trips
 //! and a packed item can be walked back to the bytes it came from.
 //!
+//! **Fact admission belongs to the frame pack.** The reader returns every live rule Fact as
+//! stored; the pack that receives them applies the caller's Fact admission, so this module never
+//! decides whether a returned Fact may enter a frame.
+//!
 //! **Suppression is the caller's decision.** A reserved-kind section is returned only when the
 //! caller's [`RuleSuppression`] says it is applicable. A section a valid successor retires, or one
 //! the caller is not admitted to, is dropped; a section whose suppression is undecidable is not
@@ -55,6 +59,8 @@ pub struct RuleSection {
 }
 
 /// One live Fact whose payload carries the reserved `entry_type`.
+///
+/// It is returned as stored and unadmitted: the frame pack applies the caller's Fact admission.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RuleFact {
     pub collection: String,
@@ -87,9 +93,11 @@ pub struct HardRules {
 
 /// The reserved-kind sections of one collection, with the document row and its cursor.
 ///
-/// The cursor is joined as an optional row: a missing or disagreeing cursor is a decision in
-/// `load_hard_rules`, not a row the statement silently discards. Index readiness is not required —
-/// a rule's bytes come from the store, not the lexical index.
+/// The reserved kinds are selected by the statement, so a document's soft sections never cost a
+/// row; the loop's kind check stays as an assertion on that predicate. The cursor is joined as an
+/// optional row: a missing or disagreeing cursor is a decision in `load_hard_rules`, not a row the
+/// statement silently discards. Index readiness is not required — a rule's bytes come from the
+/// store, not the lexical index.
 const RULE_SECTIONS: &str = "\
 SELECT s.collection, s.entry_id, s.section_id, s.kind, s.byte_start, s.byte_end, s.span_digest, \
        d.version, d.commit_sha, d.compiler, \
@@ -97,7 +105,7 @@ SELECT s.collection, s.entry_id, s.section_id, s.kind, s.byte_start, s.byte_end,
 FROM sections s \
 JOIN documents d ON d.collection = s.collection AND d.entry_id = s.entry_id \
 LEFT JOIN projection_cursors c ON c.collection = d.collection AND c.entry_id = d.entry_id \
-WHERE s.collection = ?1 \
+WHERE s.collection = ?1 AND s.kind IN ('rule', 'rule.waivable') \
 ORDER BY s.entry_id, s.byte_start, s.section_id";
 
 /// The live Facts of one collection whose payload carries the reserved `entry_type`.
@@ -135,9 +143,10 @@ pub async fn load_hard_rules(
     let mut conflicts = Vec::new();
     for row in &rows {
         let kind: String = row.get("kind");
-        if !HARD_RULE_KINDS.contains(&kind.as_str()) {
-            continue;
-        }
+        debug_assert!(
+            HARD_RULE_KINDS.contains(&kind.as_str()),
+            "the statement selects only reserved kinds"
+        );
         let entry_id: String = row.get("entry_id");
         let section_id: String = row.get("section_id");
         // The caller's admission and suppression decision is asked first and by section identity
