@@ -15,6 +15,7 @@
 pub mod adoption;
 pub mod judgment;
 pub mod knowledge;
+pub mod retrieval;
 pub mod workflows;
 
 pub use adoption::{adopt_knowledge_entry, adopt_knowledge_entry_typed, AdoptionOutcome};
@@ -25,6 +26,10 @@ pub use knowledge::{
     LineageRecord, MetadataCard, PublishOutcome, ReadBinding, ReadScope, SearchHit, Section,
     SectionHandle, StageRequest, StagedCandidate, StagingCredential, StoreCapabilities,
     UnpublishedReason, Violation,
+};
+pub use retrieval::{
+    ChannelReadiness, RetrievalCandidate, RetrievalChannel, RetrievalInput, RetrievalReadiness,
+    RetrievalResponse,
 };
 pub use workflows::{
     page_fact, snapshot_fact, AbsorbSnapshot, CandidateLifecycle, CaptureOutcome,

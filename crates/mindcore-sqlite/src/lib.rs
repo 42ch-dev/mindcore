@@ -9,6 +9,7 @@ pub mod derived_views;
 pub mod entry;
 pub mod minds;
 pub mod projection;
+pub mod retrieval;
 pub mod tenants;
 pub mod vectors;
 

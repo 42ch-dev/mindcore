@@ -24,6 +24,7 @@ mod wire;
 mod workflows;
 
 pub mod entry;
+pub mod frame_reader;
 
 pub use reject::is_mind_admission_refusal;
 pub use serve::{ServedMemory, TransferService};
