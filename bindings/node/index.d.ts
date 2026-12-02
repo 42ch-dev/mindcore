@@ -33,8 +33,8 @@ export interface MindInfo {
 export interface CaptureAnchor {
   /** The artefact the quoted bytes come from: a document ref or a record id. */
   source_id: string;
-  /** The exact bytes inside it, at that revision. */
-  quote_span: object;
+  /** The exact bytes inside it, at that revision: an object stored and returned unchanged. */
+  quote_span: Record<string, unknown>;
 }
 
 export interface CaptureInput {

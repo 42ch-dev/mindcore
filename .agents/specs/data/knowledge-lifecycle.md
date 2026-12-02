@@ -258,8 +258,9 @@ Only one writer can hold the reservation, and an acquisition that cannot obtain 
 - Adoption, its internal write seam and the anchor codec: `crates/mindcore-spi/src/adoption.rs`,
   `crates/mindcore-base/src/knowledge.rs` (`AdoptionWritePort`, `adoption_anchor`,
   `adoption_anchor_introduced`, `fact_put_needs_anchor`, `source_anchor_required`), with the SQLite
-  implementation in `crates/mindcore-sqlite/src/knowledge.rs` (`write_carrier_entry`), the served
-  revocation seam in `crates/mindcore-spoke/src/served_knowledge.rs` and the runtime destination in
+  implementation in `crates/mindcore-sqlite/src/knowledge.rs` (`write_adopted_entry`, delegating to
+  `write_carrier_entry`), the served revocation seam in
+  `crates/mindcore-spoke/src/served_knowledge.rs` and the runtime destination in
   `crates/mindcore-runtime/src/adoption.rs`.
 - The served half — scope comparison, the source's per-call collision re-check, retirement-chain
   resolution, the one transaction and the refusal hygiene: `crates/mindcore-runtime/src/adoption.rs`

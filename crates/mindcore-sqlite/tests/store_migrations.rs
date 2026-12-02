@@ -371,9 +371,10 @@ async fn a_database_that_applied_0006_takes_0007_and_0008() {
 /// An authority that already applied `0007` opens and takes `0008`.
 ///
 /// `0008` adds the storage-owned revocation marker, rebuilds the partial live index on the wider
-/// predicate, creates the one-row `knowledge_rev` counter with its triggers, and creates the
-/// source-first `Supersedes` index. The pin above makes editing `0007` loud; this test proves the
-/// upgrade path an authority that shipped with `0007` actually takes.
+/// predicate, creates the one-row `knowledge_rev` counter with its triggers, creates the
+/// source-first `Supersedes` index, and adds the carrier lookup index on `minds`. The pin above
+/// makes editing `0007` loud; this test proves the upgrade path an authority that shipped with
+/// `0007` actually takes.
 #[tokio::test]
 async fn a_database_that_applied_0007_takes_0008() {
     let temp = tempfile::tempdir().expect("private temporary root");
@@ -495,5 +496,13 @@ async fn a_database_that_applied_0007_takes_0008() {
     .await
     .expect("the source-first index exists");
     assert_eq!(supersedes, 1, "0008 adds the Supersedes index");
+
+    let carrier_index: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_minds_carrier'",
+    )
+    .fetch_one(&store.pool())
+    .await
+    .expect("the carrier lookup index exists");
+    assert_eq!(carrier_index, 1, "0008 indexes the carrier guard lookup");
     store.close().await;
 }

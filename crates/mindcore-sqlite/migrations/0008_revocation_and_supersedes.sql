@@ -16,6 +16,10 @@
 -- never for its target's successors. A same-document binding (target `None`) indexes its own
 -- document as the target, so the row always names the successor section.
 --
+-- `idx_minds_carrier` serves the carrier-registration guard: it asks `minds` for one entry id in
+-- one collection on every entry write, and the registry's primary key (the space) offers no prefix
+-- for that lookup.
+--
 -- Separate from `0007` because that file is already applied on authorities that run this build:
 -- SQLx verifies an applied migration's bytes, so appending here would refuse to open them.
 
@@ -58,3 +62,9 @@ CREATE TABLE supersedes_index (
   target_section_id TEXT NOT NULL CHECK (length(target_section_id) > 0),
   PRIMARY KEY (source_collection, source_entry_id, source_section_id, binding_id)
 ) WITHOUT ROWID;
+
+-- The carrier-registration guard asks whether one entry id is the registered carrier of the
+-- Mind's collection on every entry write. `minds`'s primary key is the space, so that lookup has
+-- no usable prefix without this index and would walk the whole registry.
+CREATE INDEX idx_minds_carrier
+  ON minds (knowledge_collection, carrier_entry_id);
