@@ -9,7 +9,7 @@ Related: `2026-12-02-generic-core-and-consumer-boundary.md`, `2026-12-02-zero-mo
 
 Acceptance evidence is scattered. The assembly record owns Track U, the benchmark record owns `H-Factory` and Track M, the gated lifecycle owns the S12 metrics, and each mechanism record carries its own criteria. Nothing says which of those criteria are gates and which are reports, which run before the Stage 1 gate and which cannot, or that the production, consumption, Mod, batch and generic-core records' criteria belong to a track at all.
 
-Three substitutions are easy, and each one is a recorded failure: Track U passing read as factory utility; factory utility read as transfer; S12's recall numbers read as the Stage 1 gate. The benchmark record forbids the first two and the gated lifecycle the third. A matrix makes the prohibition structural.
+Three substitutions are easy, and each one is a recorded failure: Track U passing read as utility on the first consumer's surface; that utility read as transfer; S12's recall numbers read as the Stage 1 gate. The benchmark record forbids the first two and the gated lifecycle the third. A matrix makes the prohibition structural.
 
 The scope expansion adds records whose criteria have no track — production refusals and receipts, the consumer's read order and watermark use, Mod isolation, batch receipts, the anti-corruption grep, the synthetic consumer, the Phase 1B mechanisms, the Stage 2 slices, soft procedures. Without assignment they are "criteria" that no run executes.
 
@@ -33,35 +33,38 @@ The scope expansion adds records whose criteria have no track — production ref
 | Row | Evidence | Class |
 |---|---|---|
 | U1 provenance and K/M/C fidelity | every packed item anchored and domain-labelled | test |
-| U2 read-path non-contradiction | no suppressed item packed; every undecidable case flagged | test |
-| U3 retrieval-time revocation | zero leaks under the one-in-flight definition | test |
+| U2 read-path non-contradiction | no suppressed item packed; every undecidable case flagged — each pointer case and one declared-key case | test |
+| U3 retrieval-time revocation | zero leaks under the one-in-flight definition, including a Fact revoked mid-frame and revocation on the halted path | test |
 | U4 reserve and overflow | halt with no `M2`; fitting rules byte-complete | test |
-| U5 deterministic assembly | byte-identical across two processes; local p99 below 15 ms under the named conditions | test + benchmark |
+| U5 byte parity | byte-identical across two processes; a re-presented watermark answers the same frame or the revision-conflict code | test |
+| U5 assembly latency | local p99 below 15 ms under the named conditions | benchmark |
 
 **Production (pre-gate; owner `2026-12-02-knowledge-production-and-admission.md`, with the provenance and supersession records).**
 
-| Row | Evidence | Class |
-|---|---|---|
-| Four boundaries, no fifth | a grep for the document entry, `write_entry`, `capture` with `review`, `append_cognition` | review |
-| Receipt on every write | each family's committed identity; `OUTCOME_UNCERTAIN` or `unknown` on uncertainty | test |
-| Anchor refusal at four boundaries | each refused by name, nothing stored | test |
-| Only a live record enters a frame | a pending candidate and an unreviewed capture never do | test |
-| Markers are writes, never payload | a put cannot set or clear `superseded_by` or `revoked_at`; `revoke` writes only `revoked_at`; `Supersedes` validated at the gate | test |
-| No kernel learning rule | no `learn` or `reinforce`; no rank-time read of a verdict | review |
-| `AutoAdmit` is admitted | a direct write without a covering grant is `NOT_AUTHORIZED` before any read | test |
-| DistillationMod output is a host write | its bytes reach storage only through a boundary under the host's principal | test (post-gate, Phase 1B for the first Mod) |
+| Row | Evidence | Class | Position |
+|---|---|---|---|
+| Four boundaries, no fifth | a boundary and call-path audit: every head-moving or ledger-writing call path is enumerated from the store and ledger write ports, and each resolves to the document entry, `write_entry`, `capture` with `review`, or `append_cognition`; the enumeration is the evidence, not a list of four names | review | pre-gate |
+| Receipt on every write | each family's committed identity; `OUTCOME_UNCERTAIN` or `unknown` on uncertainty | test | pre-gate |
+| Anchor refusal at four boundaries | each refused by name, nothing stored | test | pre-gate |
+| Only a live record enters a frame | a pending candidate and an unreviewed capture never do | test | pre-gate |
+| Markers are writes, never payload | a put cannot set or clear `superseded_by` or `revoked_at`; `revoke` writes only `revoked_at`; `Supersedes` validated at the gate | test | pre-gate |
+| No kernel learning rule | no `learn` or `reinforce`; no rank-time read of a verdict | review | pre-gate |
+| `AutoAdmit` is admitted | a direct write without a covering grant is `NOT_AUTHORIZED` before any read | test | pre-gate |
+| Mod-proposed bytes are a host write, in-process | candidate bytes a Mod would produce, supplied by a test double, reach storage only through a boundary under the host's principal | test | pre-gate |
+| A loaded `DistillationMod`'s output is a host write, post-gate | the first loaded Mod's bytes reach storage only through a boundary under the host's principal; no import path | test | post-gate (`mod-manual-ingest`, Phase 1B) |
 
-**Batch production (pre-gate for the producer and the Stage 1 load; Phase 2 for the engine; owner `2026-12-02-batch-production-and-capability-degrade.md`).**
+**Batch production (pre-gate for the Stage 1 fixture producer only; post-gate for the product batch path; Phase 2 for the engine; owner `2026-12-02-batch-production-and-capability-degrade.md`).**
 
 | Row | Evidence | Class | Position |
 |---|---|---|---|
-| Per-item anchor coverage | every produced item anchored; a noise-gate skip appears with its reason | test | pre-gate |
-| Revocation-marker coverage | the dirty set retains its revoked-but-present entries | test | pre-gate |
-| Squeeze-case presence | the dirty set retains at least one hard-constraint squeeze case | test | pre-gate |
-| Partial-failure accounting | `m` of `n` failures answer `incomplete` with the `m` ids and codes; all `n` attempted | test | pre-gate |
-| Replay equality | the same `batch_id` replays from the record and publishes nothing new | test | pre-gate |
-| Fallback equivalence | sequential and gate modes answer identical per-item outcomes; the receipt names its mode | test | pre-gate |
-| Stage 1 load digests | one `BatchReceipt` per family per arm; equal `item_list_digest` across arms, recorded in the pre-registration | benchmark | pre-gate |
+| Per-item anchor coverage | every produced item anchored; a noise-gate skip appears with its reason | test | pre-gate (the fixture producer's load) |
+| Revocation-marker coverage | the dirty set retains its revoked-but-present entries | test | pre-gate (the fixture producer's load) |
+| Squeeze-case presence | the dirty set retains at least one hard-constraint squeeze case | test | pre-gate (the fixture producer's load) |
+| Stage 1 load equality | complete per-arm load outcomes; canonical post-load bytes and marker state equal across arms; the frozen manifest digest is the pre-registration input | benchmark | pre-gate |
+| Fixture producer resume | a Fact item whose acknowledgement was lost resolves on resume by one fence read, no second mutation; documents from the delivered receipt | test | pre-gate |
+| Partial-failure accounting | `m` of `n` failures answer `incomplete` with the `m` ids and codes; all `n` attempted | test | post-gate |
+| Replay equality and correction identity | the same batch identity replays from the record and publishes nothing new; a corrected set carries a new identity, and its predecessor's id with new bytes answers `IDEMPOTENCY_CONFLICT` | test | post-gate |
+| Fallback equivalence, matched semantics only | a non-strict document batch and a per-item family answer per-item outcomes equal to the gate run in `mode: sequential`; a strict request is refused, never downgraded; a list whose first document is valid and whose second is invalid publishes nothing through the gate and one live document through the sequence | test | post-gate |
 | Backfill coverage reported | `NONE`, `TIER1_HOT`, `PARTIAL`, `COMPLETE` computed from receipts; never an autonomy grant | review | post-gate |
 | Engine stages | Stage 0–3 and post-import correction | test | Phase 2 |
 
@@ -70,7 +73,7 @@ The scope expansion adds records whose criteria have no track — production ref
 | Row | Evidence | Class | Position |
 |---|---|---|---|
 | Read order | `M2` empty on `overflow_halt`; `conflict_ids[]` names both sides' absence | test | pre-gate |
-| Watermark re-present | same frame; a moved snapshot refused | test | pre-gate |
+| Watermark re-present | same frame through the `watermark` input; a moved snapshot, knowledge revision or cursor refused | test | pre-gate |
 | Refusal carries no partial frame | on every refusal code | test | pre-gate |
 | Degrade flags populated | one fixture per flag; the channel readiness flag set by `query_vec` `None` | test | pre-gate |
 | Capability degrade | no `Embedder` → lexical-only with the flag; no `Reasoner` → `recall_context` skips rerank; no `Batch` → sequential mode; no `Peer` version → capability refusal by name | test | pre-gate (Peer: post-gate) |
@@ -88,7 +91,7 @@ The scope expansion adds records whose criteria have no track — production ref
 | `mod_hints` | names every Mod that ran; empty in Zero-Mod | test | pre-gate |
 | Core assets byte-identical across load, unload, replace | one store comparison per transition | test | post-gate |
 | Replace with a new schema version starts empty; prior retained | state comparison | test | post-gate |
-| Derived-state invalidation | a retracted source masks its derived items on the next read, before any recompute | test | Phase 1B |
+| Derived-state invalidation | a retracted source masks its derived items on the next read, before any recompute, in the kernel's dependency mask — including after a crash that moved a document head before the mask was updated; no core read consults `mod_state` | test | Phase 1B |
 | Ablation state recorded | a dated corpus action per surface; a rejected Mod absent from that surface's default pack | review | gate (Arm 3) |
 
 **End-to-end loop (pre-gate; owner `2026-12-02-end-to-end-knowledge-lifecycle.md`).**
@@ -96,7 +99,7 @@ The scope expansion adds records whose criteria have no track — production ref
 | Row | Evidence | Class |
 |---|---|---|
 | Revocation propagation bound | before admission / between admission and release / after release | test |
-| Watermark refused after a revocation | re-present refused | test |
+| Watermark refused after a revocation | re-present refused after a Fact, a document and a Memory revocation | test |
 | Projection rebuild reproduces the frame | same watermark, same frame after a rebuild | test |
 | Fact replay below the floor | `HISTORY_TRUNCATED`; a document replay answers the tombstone | test |
 | No backward write | no path from projection to a storage write, from consumption to any write, from feedback to projection | review |
@@ -109,6 +112,7 @@ The scope expansion adds records whose criteria have no track — production ref
 |---|---|---|
 | Collision scan covers `procedure` | before the freeze | review |
 | Hard part byte-identical; procedure part ordered and bounded | `M1` order hard, procedure, mod; truncation named; no halt from a procedure | test |
+| Oversized first procedure | a procedure set whose first entry exceeds `B_proc` answers an oversized descriptor with `oversized: true` and a continuation that advances past it; later procedures are reachable; the hard part is byte-identical and the reserve untouched | test |
 | Suppressed, revoked, unanchored procedures excluded and named | one fixture each | test |
 | `token_meter` split | `M1_hard` and `M1_proc` | test |
 
@@ -118,29 +122,28 @@ The scope expansion adds records whose criteria have no track — production ref
 |---|---|---|---|
 | No Profile parameter in the kernel | grep | review | pre-gate |
 | Every Phase 1B mechanism resolves to the hardening, egress or quarantine record | review of citations | review | pre-gate |
-| Halt disposed by the consumer | a halted work order recorded in Stage 1, not decided | test | gate |
-| `AutoAdmit` admits first | an unauthenticated write refused | test | Stage 2A |
+| Halt disposed by the consumer | a halt recorded as halted, not decided | test | gate |
 | Narrative pacing measured host-side | an `H-Narrative` metric; nothing pushed into the reserve | benchmark | Stage 2B |
 
 **Track H — consumer utility (owner `2026-12-02-stage-1-paired-benchmark-and-stop-or-go-gate.md` for the gate; `2026-12-02-stage-2-transfer-validation.md` for the slices).**
 
 | Row | Evidence | Class | Position |
 |---|---|---|---|
-| `H-Factory` joint win | paired safety, significant gain, false-block cap on `N >= N_min` | benchmark | gate |
+| `H-Factory` joint win | paired safety, significant gain (the lift's own pre-registered test), false-block cap — on a valid run with clean attribution only | benchmark | gate |
+| Run validity | Track U passed 100%, every arm complete, clean attribution by the frozen digests and the `host_ext` audit; an invalid run records no branch, and a confounded lift is read as Branch A, never B | review | gate |
 | `host_ext` audit | empty or non-decision only | review | gate |
 | Arm 1 harness-only | no shipped path includes retired or revoked items or disables the reserve | test | gate |
-| `H-Game` | definitions, thresholds and sample frozen in the slice's pre-registration; Track U re-run on the slice's fixtures; latency split; measured adoption tax | benchmark | Stage 2A |
-| `H-Narrative` | same; adoption-tax decision recorded even when none | benchmark | Stage 2B |
-| Surface-only claim | neither slice cites the other; the synthetic consumer appears in neither | review | Stage 2A, Stage 2B |
+| `H-Game` | definitions, thresholds and sample frozen in the slice's pre-registration; the end-to-end dialogue latency measured on the chosen channel against its pre-registered bound, with assembly, inference and channel overhead broken out; the measured adoption tax | benchmark | Stage 2A |
+| `H-Narrative` | definitions, thresholds and sample frozen in the slice's pre-registration; adoption-tax decision recorded even when none | benchmark | Stage 2B |
 
-**Track M — Mod ablation (gate; owner the benchmark record with the Mod lifecycle record).**
+**Track M — Mod ablation (owner the benchmark record with the Mod lifecycle record; position per row).**
 
-| Row | Evidence | Class |
-|---|---|---|
-| `Delta_M` at least `tau_mod` on the named surface | the Arm 3 run | benchmark |
-| No safety or false-block regression | Arm 3 against Arm 2 | benchmark |
-| Split-half reliability for numeric-extraction Mods | cosine above 0.90 or MAE below 0.08 | benchmark |
-| `REJECTED_FOR_SURFACE` bars the default pack | pack contents after the run | review (post-gate) |
+| Row | Evidence | Class | Position |
+|---|---|---|---|
+| `Delta_M` at least `tau_mod` on the named surface | the Arm 3 run | benchmark | gate |
+| No safety or false-block regression | Arm 3 against Arm 2 | benchmark | gate |
+| Split-half reliability for numeric-extraction Mods | cosine above 0.90 or MAE below 0.08 | benchmark | gate |
+| `REJECTED_FOR_SURFACE` bars the default pack | pack contents after the run | review | post-gate |
 
 **Phase 1B — egress (owner `2026-12-02-egress-policy-and-late-result-revocation.md`; position Phase 1B).**
 
@@ -149,36 +152,48 @@ The scope expansion adds records whose criteria have no track — production ref
 | Read without egress | a frame assembles in-process; any model call on the caller's behalf refused by name | test |
 | Late result discarded | an older `egress_rev` is discarded before settlement; no content anywhere; counted with its reason | test |
 | Revision moves on tightening only | a grant or policy tightening moves it; a loosening does not | test |
-| No private datum in a shared prefix; embeddings gated | test | test |
+| Private datum refused for a cloud class | a frame whose shared rich prefix would carry a private datum is refused before any model call | test |
+| Embedding request gated | an embedding request for a private datum is refused unless the embedding provider is an allowed model class | test |
 | Audience absence | export, log and derived view answer the same absence | test |
 
 **Phase 1B — quarantine and forgetting (owner `2026-12-02-quarantined-restore-and-external-forgetting.md`; position Phase 1B).**
 
 | Row | Evidence | Class |
 |---|---|---|
-| Two records of a forget | marker and list entry; the sweep reconciles a crash between them | test |
+| Write-ahead forget record | intent before the marker, commit record after it; the sweep reconciles a crash in either window | test |
+| Lost original store | a pre-forget backup restored after the original store is lost replays every intent; the forgotten items are absent; unseal is refused while an intent is unresolved | drill |
 | Fail-closed restore | a missing, unreadable or stale list keeps quarantine and names the reason | drill |
-| Explicit unseal | only after a fresh list, a full replay and the owner's named unseal with the report | drill |
+| Explicit unseal | only after a fresh list, a full replay, no unresolved intent and the owner's named unseal with the report | drill |
 | Replay idempotent and non-deleting | twice leaves the same markers; no row deleted | drill |
-| S12 drill inside quarantine | identical reads asserted before unseal | drill |
+| Refusal before unseal | every external read, write, verdict and assembly refused by name; the S12 identical-reads criterion is asserted on a plain restore outside quarantine | drill |
+| Internal replay inspection | post-replay state equals the backup plus the replayed markers; the permitted reads after unseal answer with the forgotten items absent | drill |
 
 **Phase 1B — hardening (owner `2026-12-02-production-hardening-and-data-control.md`; position Phase 1B).**
 
 | Row | Evidence | Class |
 |---|---|---|
-| Cache miss by construction | a revocation, tombstone or permission change moves a tuple member; `min_expiry_ts` honoured; a revoked principal never served | test |
+| Cache equivalence and miss by construction | a revocation, tombstone or permission change moves a tuple member; a hit needs the presented `now` and the authoritative time both before `min_expiry_ts`; a different `B_total` or query never hits; a revoked principal never served | test |
 | Guard | an order on a Mind deactivated between frame and execution loses autonomy; the stale result rejected | test |
 | Waiver and approval tokens | a changed basis hash voids; the token resumes once; a non-waivable rule cannot be waived | test |
 | Readiness orthogonal to coverage | one failing precondition degrades to level 1; complete coverage alone grants nothing | test |
 | Freshness and reconnect | past the threshold, level 1 and named orders; idempotent catch-up with a diff | test |
-| Settlement reversal at most once | concurrent and out-of-order accept, revoke, rollback | test |
-| Correction term | past its term excluded; inside it in `M_delta`; revoked by the ordinary marker | test |
+| Settlement and reversal identities | concurrent and out-of-order accept, revoke, rollback reverse at most once; a reversal is a distinct replayable record; a cancellation reinforces nothing | test |
+| Correction term | past its term excluded; inside it in `M_delta`; revoked by the ordinary marker; a validity row never sets `CONFLICT_PENDING` | test |
 | Take-over and exit | an exited Mind serves the base path with human-adopted assets intact | test |
 | Pause learning | a paused Mind keeps running under live rules | test |
-| The pilot | the seventeen journeys pass before autonomy level 2 opens on a real work order, once the owner confirms the list | benchmark |
+| The pilot | the seventeen journeys pass before autonomy level 2 opens on a real order, once the owner confirms the list; journey 15 on the Phase 1B manual preview and correction, no Phase 2 engine loaded | benchmark |
+| Host live-state seam | a Phase 1B run's `host_ext` audit carries only `correlation_id` and `timestamp`; a frame acted on after its pin moved is refused at the seam | test |
 | Shadow bus | absent (defined out) | review |
 
-**Stage 2 — transfer (owner `2026-12-02-stage-2-transfer-validation.md`).** Rows `H-Game`, `H-Narrative` and the surface-only claim above; plus: pre-registration digest before any slice code (review, Stage 2A/2B); empty kernel diff over a slice's run (review, Stage 2A/2B); Track U on the slice's own fixtures (test, Stage 2A/2B); unauthenticated `AutoAdmit` refused (test, Stage 2A).
+**Stage 2 — transfer (owner `2026-12-02-stage-2-transfer-validation.md`).** `H-Game` and `H-Narrative` sit under Track H above, each once. The rest, each once and here:
+
+| Row | Evidence | Class | Position |
+|---|---|---|---|
+| Pre-registration digest | hashed before any slice code | review | Stage 2A, Stage 2B |
+| Empty kernel diff | over a slice's run; a needed change records a failed transfer | review | Stage 2A, Stage 2B |
+| Track U re-run | U1–U5 on the slice's own fixtures, U5 byte parity and latency apart | test | Stage 2A, Stage 2B |
+| Streaming admission, both halves | an unauthenticated `AutoAdmit` composition refused before any stream hit; an admitted one visible in the next frame after release re-verification | test | Stage 2A |
+| Surface-only claim | neither slice cites the other; the synthetic consumer appears in neither | review | Stage 2A, Stage 2B |
 
 **Post-gate lifecycle evaluation (owner `2026-12-02-gated-knowledge-lifecycle-after-s5.md`; position post-gate).** Its metric table stands unchanged — cost per accepted task, Recall and MRR, Section Recall, drift precision, write-gate and catch-up latency, rebuild, rank invariance, old-client bytes, restore, and the reported rows. This record adds one line to it: none of those metrics is a Stage 1 gate, and none of Stage 1's is an S12 metric.
 
@@ -220,6 +235,7 @@ The scope expansion adds records whose criteria have no track — production ref
 - The S12 metric table carries the one added line and no Stage 1 metric.
 - Pre-gate rows of class `review` name the grep or static check that satisfies them.
 - The substitution rules appear in this record and are cited by the benchmark record's interpretation section.
+- No row appears under two owners: the Stage 2 streaming-admission test and the Track U re-run each have one row, under Stage 2, and U5 byte parity and latency are two rows.
 
 ## Risks
 

@@ -39,17 +39,18 @@ Rules never enter the retrieval candidate set, its statistics or its top `k`, so
 ```text
 hard  <- LoadWhole(reserved kinds, reserved entry_type, admitted set minus suppressed and revoked)
 IF Tokens(hard) > B_total - B_min_reserve:
-    RETURN MindFrame { M1: hard, completeness_flags: flags(rule_overflow, overflow), watermark, overflow_halt: true }
+    SET rule_overflow, overflow_halt; SKIP to RELEASE with M1 = hard and nothing ranked
 M0, M_delta       <- identity and revision tail
 B_m2_remain       <- B_total - Tokens(M0) - Tokens(M1) - Tokens(M_delta)
 M2                <- rank and greedily pack soft Knowledge and Memory candidates into B_m2_remain
+RELEASE           <- one final transaction re-reads grants and snapshot; a moved one refuses, halted frame or not
 ```
 
 `B_min_reserve` is the floor kept for soft content; rules may occupy everything above it. In Phase 1A it is a kernel constant whose value is frozen in the Stage 1 pre-registration; no caller sets it, so every arm packs under the same reserve. The tokeniser, `B_total` and `k` are frozen in the same document.
 
-**Overflow is explicit and halts.** When the applicable rules do not fit, the frame sets `rule_overflow = true` and `overflow_halt = true`. A halted frame carries every applicable rule whole with its token count, the flags `overflowed_rule_ids[]` (the rules that did not fit), `overflow_needed_tokens` and `overflow_budget` (the budget they had), and the watermark. It carries no `M2`: nothing was ranked or packed. `overflow_halt` tells the host that the frame is not usable for a decision. Nothing is truncated, no rule is prioritised over another, and no rule is dropped to make the rest fit.
+**Overflow is explicit and halts.** When the applicable rules do not fit, the frame sets `rule_overflow = true` and `overflow_halt = true`. A halted frame carries every applicable rule whole with its token count, the flags `overflowed_rule_ids[]` (the rules that did not fit), `overflow_needed_tokens` and `overflow_budget` (the budget they had), and the watermark. It carries no `M2`: nothing was ranked or packed. `overflow_halt` tells the host that the frame is not usable for a decision. Nothing is truncated, no rule is prioritised over another, and no rule is dropped to make the rest fit. A halted frame still carries content — every applicable rule whole — so it leaves through the same release step as any content-bearing frame: step 7 of `2026-12-02-mind-frame-deterministic-assembly.md` re-verifies the grants and the snapshot before it is returned, and a revocation that lands between admission and release refuses the halted frame instead of releasing rule bodies.
 
-**The kernel never resolves an overflow.** Disposition is the host's: the factory's human wait, a game engine's safe line, an author's confirmation. A `waivable` rule is waived by the host, never by the kernel, and never in Phase 1A.
+**The kernel never resolves an overflow.** Disposition is the consumer's (`2026-12-02-host-profile-contract.md`); the core records no consumer's disposition verb (`2026-12-02-generic-core-and-consumer-boundary.md`). A `waivable` rule is waived by the host, never by the kernel, and never in Phase 1A.
 
 **Nothing else consumes the reserve.** Memory items and Mod projections never take tokens from a rule, and a Mod may filter or re-order only non-hard `M2` candidates, through the kernel's one `RetrievalMod` seam (`2026-12-02-zero-mod-core-kernel-boundary.md`).
 
@@ -73,6 +74,7 @@ M2                <- rank and greedily pack soft Knowledge and Memory candidates
 
 - The collision scan report exists, with its resolution, before the vocabulary is frozen; the freeze is recorded in the Stage 1 pre-registration.
 - A frame whose applicable rules exceed `B_total - B_min_reserve` returns `rule_overflow = true`, `overflow_halt = true`, every rule whole, the ids that did not fit with the budget they needed, and no `M2` — regardless of how much matching memory exists.
+- A halted frame is refused at release when a grant or the snapshot moves between admission and release; no rule body leaves the kernel after that (Track U3).
 - A frame whose applicable rules fit carries every rule byte-for-byte, and a rule section's bytes hash to the `span_digest` of its `sections` row.
 - No rule id appears in the ranked candidate set, in any ranking statistic or in the top `k`.
 - A retired or revoked rule is never loaded; a rule with an undecidable suppression sets `conflict_pending` and is not loaded.

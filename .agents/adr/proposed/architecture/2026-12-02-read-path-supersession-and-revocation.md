@@ -2,8 +2,8 @@
 
 Status: proposed — the delivered retirement marker is kept unchanged, but the document lineage kind, the revocation marker and the structural conflict rule do not exist until the Stage 1 kernel is built
 Date: 2026-12-02
-Scope: One read-path suppression rule for both Knowledge shapes, the revocation-without-replacement marker, the structural meaning of `CONFLICT_PENDING` in Phase 1A, and what the assembly reports about what it removed
-Related: `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-mind-frame-deterministic-assembly.md`, `2026-12-02-hard-constraint-reserve-and-rule-overflow.md`, `2026-12-02-stage-1-paired-benchmark-and-stop-or-go-gate.md`, `2026-11-27-hybrid-knowledge-index-strategy.md`, `2026-11-21-knowledge-lifecycle.md`, `2026-11-27-per-document-versioning.md`, `2026-11-28-registered-carrier-cannot-be-superseded.md`
+Scope: One read-path suppression rule for both Knowledge shapes and its Memory instance, the revocation-without-replacement marker, the structural and declared-key meaning of `CONFLICT_PENDING` in Phase 1A, and what the assembly reports about what it removed
+Related: `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-mind-frame-deterministic-assembly.md`, `2026-12-02-hard-constraint-reserve-and-rule-overflow.md`, `2026-12-02-production-hardening-and-data-control.md`, `2026-12-02-stage-1-paired-benchmark-and-stop-or-go-gate.md`, `2026-11-27-hybrid-knowledge-index-strategy.md`, `2026-11-21-knowledge-lifecycle.md`, `2026-11-27-per-document-versioning.md`, `2026-11-28-registered-carrier-cannot-be-superseded.md`
 
 ## Problem
 
@@ -19,22 +19,26 @@ The product direction stores a backward pointer, `supersedes_ref`, on the active
 
 **Documents gain one lineage kind.** `LineageKind` has `Rename`, `Move`, `Split` and `Delete` (`crates/mindcore-spi/src/knowledge/mod.rs`). A fifth variant, `Supersedes`, reuses the `LineageBinding` shape unchanged: `from_section` is the overturned section, `to_section` its successor, and `target` is `None` when both live in the source document and `Some` when the successor lives in another document. The successor's write declares the binding in its lineage record, exactly as it declares a rename or a move today, and the existing validator (`crates/mindcore-knowledge/src/store/lineage.rs`) gains one rule: a `Supersedes` binding names exactly one successor section that exists at the declared version. A `Supersedes` binding is retained with the lineage record and produces no drift finding of its own — it is a read-path filter input, not an identity change of the successor document. The retained rows are indexed so that a source section's `Supersedes` bindings are reachable by source on the read path; `lineage_inbound` (`crates/mindcore-sqlite/migrations/0006_derived_views.sql`) is keyed by target today.
 
-**One suppression rule for both shapes.** On the read path an item is suppressed when
+**One suppression rule, three instances.** On the read path an item is suppressed when
 
 - it is a Fact whose `superseded_by` is set, or
 - it is a document section that a `Supersedes` binding names as source, and the binding's target section is live in the same admitted read set.
+- it is a memory record whose storage-owned validity row (Phase 1B, `2026-12-02-production-hardening-and-data-control.md`) carries `revoked_at` or `superseded_by`, or whose `expires_at` is at or before `now` — the Memory instance of the same predicate; `CONFLICT_PENDING` is never set by it, because the row is single and storage-owned.
 
 A target outside the admitted read set suppresses nothing: an invisible successor cannot disclose its existence by removing something else. A suppressed item answers exactly as an absent one on every surface — frame, list and search — and is never replaced by a blank or a stub.
 
-**Revocation is a separate marker, never an overload.** For Facts, `knowledge_entries` gains a nullable storage-owned `revoked_at` in a new migration. A submitted payload cannot set or clear it, exactly as for `superseded_by`; a new store operation revokes an entry without naming a successor; a retired or revoked entry cannot be superseded, adopted from or revoked again; a registered cognition carrier cannot be revoked, by the rule of `2026-11-28-registered-carrier-cannot-be-superseded.md`. The live predicate becomes `superseded_by IS NULL AND revoked_at IS NULL` at every site, the partial live index is rebuilt on the wider predicate, and the owner queries in the write entry are updated in the same change. For documents no new marker is needed: a section is revoked by a new version without it, which the existing `SectionDeleted` drift already names, and a whole document by the delivered tombstone. The row, its payload and its history stay in both shapes.
+**Revocation is a separate marker, never an overload.** For Facts, `knowledge_entries` gains a nullable storage-owned `revoked_at` in a new migration. A submitted payload cannot set or clear it, exactly as for `superseded_by`; a new store operation revokes an entry without naming a successor; a retired or revoked entry cannot be superseded, adopted from or revoked again; a registered cognition carrier cannot be revoked, by the rule of `2026-11-28-registered-carrier-cannot-be-superseded.md`. The live predicate becomes `superseded_by IS NULL AND revoked_at IS NULL` at every site, the partial live index is rebuilt on the wider predicate, and the owner queries in the write entry are updated in the same change. For documents no new marker is needed: a section is revoked by a new version without it, which the existing `SectionDeleted` drift already names, and a whole document by the delivered tombstone. The row, its payload and its history stay in both shapes. Every Fact write, supersession and revocation also advances the store's monotonic `knowledge_rev`, the watermark member that moves for a Fact so a re-presented watermark never returns a revoked one (`2026-12-02-mind-frame-deterministic-assembly.md`).
 
 **`CONFLICT_PENDING` is structural.** It is set when, and only when, suppression cannot be decided from the stored pointers alone:
 
 - a `Supersedes` binding chain that forms a cycle;
 - a source section with two or more live `Supersedes` targets inside the admitted read set;
 - a Fact chain whose successor is itself retired or revoked and which does not terminate at a live entry.
+- two live items in the admitted read set that share a declared authority key and differ in content digest (below).
 
-Then `completeness_flags.conflict_pending` is `true`, neither the source nor any of its live successors is packed, and `completeness_flags.conflict_ids[]` names them. The assembly reads no content to decide this. Two live items that contradict each other in meaning but share no pointer are both packed: semantic contradiction detection is not claimed and is a Mod or Phase 2 concern.
+Then `completeness_flags.conflict_pending` is `true`, neither side is packed, and `completeness_flags.conflict_ids[]` names them. The pointer cases are decided from stored pointers alone and the declared-key case from stored identity and one digest; the assembly reads no meaning to decide either. Two live items that contradict each other in meaning but share neither a pointer nor a key are both packed: semantic contradiction detection is not claimed and is a Mod or Phase 2 concern.
+
+**The declared authority key.** A same-authority conflict is the case 2.1.1's invariant 2 names and pointers alone cannot see: two live items that both claim the same authority position. The kernel computes a **declared authority key** for every live item from stored identity, never from meaning: for a document rule section `(collection, canonical_path, kind, section_id)`; for a Fact `(collection, entry_type, entry_id)`. Two live items in the admitted read set whose keys are equal and whose content digests differ set `CONFLICT_PENDING` — marked, never blended, with no semantic inference claimed. In Phase 1A the admitted read set is the primary collection and a Fact's `entry_id` is unique among live entries, so the reachable case is the one the dirty fixture set crafts (the same section id live at two digests); cross-collection same-path items and a declared Fact slot are not covered here — their owner is this record's S6 and Phase 1B revisions — and U2 claims exactly the pointer cases plus this key, not all of invariant 2.
 
 **Conflicts are computed at assembly and never stored.** No conflict state is written, no row is deleted and no row is rewritten. `finding_evidence` may record a structural conflict as a finding kind when S8 starts; nothing is stored before then.
 
@@ -48,7 +52,7 @@ Then `completeness_flags.conflict_pending` is `true`, neither the source nor any
 - **A reserved `status` value, `revoked`.** No schema change. Rejected: `status` is payload-owned, and the lifecycle record's rule is that the marker is storage-owned — a submitted payload must not be able to revoke or un-revoke.
 - **Overload `superseded_by` with a sentinel to mean revocation.** One column. Rejected: it rewrites the meaning of a delivered marker that the lifecycle record defines as naming a replacement.
 - **Store conflicts as a state on the rows.** Faster reads. Rejected: storage grows monotonically and nothing is rewritten; a conflict is a property of one assembly's candidate set, not of a row.
-- **A positive authority taxonomy — two live items claiming one declared slot or key.** Detects more conflicts. Rejected for Phase 1A: it needs an authority vocabulary nothing declares; it is Phase 1B work with its own record.
+- **A positive authority taxonomy beyond the declared key — inferred slots, weights, or a semantic comparison.** Detects more conflicts. Rejected for Phase 1A: the declared key needs no vocabulary beyond stored identity, and anything that reads meaning to find a conflict is the semantic detection no record claims; a richer taxonomy is Phase 1B work with its own record.
 - **Semantic contradiction detection now.** Rejects real contradictions. Rejected: unsolved, and claiming it on a dirty set built to contain contradictions would be an overclaim.
 - **Delete retired or revoked rows.** Simplest read path. Rejected: the lifecycle record forbids it, and the history is the evidence.
 - **Documents-only revocation in Phase 1A.** No new column. Rejected: a withdrawn Fact with no replacement could not be expressed, and the benchmark's revoked-but-present cases would cover one Knowledge shape only.
@@ -63,7 +67,7 @@ Then `completeness_flags.conflict_pending` is `true`, neither the source nor any
 - A registered cognition carrier cannot be revoked, matching the delivered supersede refusal.
 - A `Supersedes` target outside the admitted read set does not suppress a Mind-owned source.
 - A write that declares a `Supersedes` binding with a missing or multiply-targeted successor section is refused at the gate.
-- Track U's non-contradiction and revocation checks pass 100% on the Stage 1 fixture set, which contains at least one case of each structural conflict.
+- Track U's non-contradiction and revocation checks pass 100% on the Stage 1 fixture set, which contains at least one case of each structural conflict and one declared-key conflict — two live items with one key and different digests set `conflict_pending` and neither is packed.
 - `.agents/specs/data/knowledge-lifecycle.md` needs no change to its retirement rule; revocation is added beside it.
 
 ## Risks

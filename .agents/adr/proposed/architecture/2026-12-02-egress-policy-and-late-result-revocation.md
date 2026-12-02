@@ -9,7 +9,7 @@ Related: `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-host-profile
 
 Reading a datum and sending it to an external model are two disclosures. The delivered grant set — `recall`, `capture`, `review`, `records_write`, `knowledge_read`, `knowledge_write` and `admin` (`2026-11-25-create-default-grant-set.md`) — admits reads and writes inside the Mind's space and says nothing about whether a datum may leave for a provider. Every provider call today is trusted with whatever it is handed: the embedder receives record bodies through `embed_batch`, a configured `Reasoner` receives the page (`crates/mindcore-spi/src/workflows.rs`), and `MindCapabilities` carries `embedder`, `reasoner` and `policy_hook` and no egress notion (`crates/mindcore-spi/src/lib.rs`).
 
-Stage 1 needs none of this on purpose: one pinned model, one asset set by digest, no live principal, in-process. Production needs all of it. A Factory Mind holds private pull-request content; a game session's NPC memory must not enter a cloud shared prefix; a long-context Map job runs for minutes while a permission is tightened underneath it.
+Stage 1 needs none of this on purpose: one pinned model, one asset set by digest, no live principal, in-process. Production needs all of it. A first-consumer Mind holds private pull-request content; a game session's NPC memory must not enter a cloud shared prefix; a long-context Map job runs for minutes while a permission is tightened underneath it.
 
 The earlier design names the mechanism — an egress policy that separates the two rights, a revision that moves on tightening, and a deterministic discard of late results — and 2.1.1 places it in Phase 1B. Nothing tracked says what the grant is, what the revision is keyed on, or where the check runs.
 

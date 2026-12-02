@@ -3,7 +3,7 @@
 Status: proposed — the assembly, its watermark and its completeness flags do not exist; the pure scoring split and the in-process entry point are built in Phase 1A, and the latency target is unmeasured until Track U runs
 Date: 2026-12-02
 Scope: The `assemble_mind_frame` contract — its inputs, the one `RetrievalMod` seam, the slot map onto the Knowledge, Memory and Cognition ledgers, the zero-provider fast path, the determinism conditions, the watermark, `completeness_flags`, the `host_ext` audit rule, the delivery forms that reach it before the gate, and the Track U suite that verifies it
-Related: `2026-12-02-generic-core-and-consumer-boundary.md`, `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-mindframe-consumption-and-delivery-contract.md`, `2026-12-02-soft-procedure-slot.md`, `2026-12-02-host-profile-contract.md`, `2026-12-02-mod-lifecycle-and-data-sovereignty.md`, `2026-12-02-end-to-end-knowledge-lifecycle.md`, `2026-12-02-consumption-acceptance-and-evaluation.md`, `2026-12-02-knowledge-production-and-admission.md`, `2026-12-02-batch-production-and-capability-degrade.md`, `2026-12-02-hard-constraint-reserve-and-rule-overflow.md`, `2026-12-02-read-path-supersession-and-revocation.md`, `2026-12-02-provenance-anchors-across-kmc.md`, `2026-12-02-stage-1-paired-benchmark-and-stop-or-go-gate.md`, `2026-12-02-gated-knowledge-lifecycle-after-s5.md`, `2026-11-27-hybrid-knowledge-index-strategy.md`, `2026-11-27-dual-store-knowledge-boundary.md`, `2026-11-25-three-delivery-forms.md`, `2026-11-27-per-document-versioning.md`
+Related: `2026-12-02-generic-core-and-consumer-boundary.md`, `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-mindframe-consumption-and-delivery-contract.md`, `2026-12-02-soft-procedure-slot.md`, `2026-12-02-host-profile-contract.md`, `2026-12-02-mod-lifecycle-and-data-sovereignty.md`, `2026-12-02-end-to-end-knowledge-lifecycle.md`, `2026-12-02-consumption-acceptance-and-evaluation.md`, `2026-12-02-knowledge-production-and-admission.md`, `2026-12-02-batch-production-and-capability-degrade.md`, `2026-12-02-hard-constraint-reserve-and-rule-overflow.md`, `2026-12-02-read-path-supersession-and-revocation.md`, `2026-12-02-provenance-anchors-across-kmc.md`, `2026-12-02-stage-1-paired-benchmark-and-stop-or-go-gate.md`, `2026-12-02-gated-knowledge-lifecycle-after-s5.md`, `2026-12-02-production-hardening-and-data-control.md`, `2026-11-27-hybrid-knowledge-index-strategy.md`, `2026-11-27-dual-store-knowledge-boundary.md`, `2026-11-25-three-delivery-forms.md`, `2026-11-27-per-document-versioning.md`
 
 ## Problem
 
@@ -18,15 +18,16 @@ The product direction needs a different object: a frame with fixed slots, a repr
 ```text
 assemble_mind_frame(mind_id, principal, counterparty_id, scene_ctx, query_text,
                     query_vec: Option<Vec<f32>>, B_total, host_ext, now,
-                    retrieval_mod: Option<RetrievalMod>) -> MindFrame
+                    watermark: Option<Watermark>, retrieval_mod: Option<RetrievalMod>) -> MindFrame
 ```
 
 - `query_vec` is an input, computed by the host outside the fast path; `None` means the lexical channel alone.
-- `now` is an explicit input. The kernel never reads the system clock; reproducibility is a condition on equal inputs, and the clock is one of them.
+- `now` is an explicit input. The assembly path never reads the system clock; reproducibility is a condition on equal inputs, and the clock is one of them. The kernel's one clock read is the Phase 1B composite cache's expiry check, which is off this path (`2026-12-02-production-hardening-and-data-control.md`).
 - `scene_ctx` is host-authored text carried verbatim into `M_delta`; the kernel does not interpret it.
 - `counterparty_id` is an explicit parameter the kernel carries into the scene and Mod context; it never widens authorization. The authorized scope is resolved from `(mind_id, principal)` alone, which is the delivered admission shape.
 - `B_min_reserve` is not a parameter; it is the kernel constant of `2026-12-02-hard-constraint-reserve-and-rule-overflow.md`.
 - `retrieval_mod` is the one Mod seam (`2026-12-02-zero-mod-core-kernel-boundary.md`): an optional pure modifier over the already-visible, already-suppressed, non-hard `M2` candidate list. Zero-Mod passes `None`. It may filter and re-order that list and nothing else: it never sees a hard rule, a suppressed or revoked item or a refused candidate, it calls no model, and the kernel refuses its result unless it is a sub-list of the input. No Mod loader or `mod_state` store exists.
+- `watermark` is the optional replay input: `None` assembles from the current snapshot and records it; `Some(w)` re-presents a watermark an earlier frame returned, and the kernel answers from the pinned versions or refuses — it never re-reads a moved snapshot silently. Every carrier that ships the operation carries this input (`2026-11-27-spoke-knowledge-protocol-gaps.md`).
 
 **Return shape.**
 
@@ -52,24 +53,24 @@ Cognition has no slot: it reaches the frame only through a `CognitiveMod` projec
 1. **Admission before any read.** `admit_mind` → live grants → coverage, then the memory ACL order (`crates/mindcore-spoke/src/content.rs`, `recall_body`). A denied caller receives `PermissionDenied` and no storage read happens; no `ReadBinding` method runs before admission succeeds.
 2. **One snapshot.** The memory snapshot and the projection cursor set of every document read are taken on one path and recorded as the watermark.
 3. **Live revisions and `S_sup`.** Superseded and revoked items are removed from the candidate set and named (`2026-12-02-read-path-supersession-and-revocation.md`).
-4. **Hard constraints.** Loaded whole into `M1`; on overflow the frame halts and returns `M1`, the flags and the watermark only.
+4. **Hard constraints.** Loaded whole into `M1`; on overflow the frame halts — no `M2` is ranked or packed and the frame carries `M1`, the flags and the watermark only — and, because a halted frame still carries content, it passes step 7 like any other frame instead of returning early.
 5. **`M0` and `M_delta`.**
 6. **`M2`.** The visible-candidate predicate runs before scoring; unanchored items are dropped to `unanchored[]`; the pure scorer ranks; the alternating candidate list is built; the optional `retrieval_mod` filters or re-orders it, with `counterparty_id` and `scene_ctx` in its context, and its result is checked to be a sub-list of the input; the packer fills `B_m2_remain`.
-7. **Release.** One final transaction re-reads the grants and the snapshot in the `settle_recall` shape; a moved snapshot refuses with the existing revision-conflict code rather than releasing a frame from a state the caller was never admitted to.
+7. **Release.** One final transaction re-reads the grants and the snapshot in the `settle_recall` shape; a moved snapshot refuses with the existing revision-conflict code rather than releasing a frame from a state the caller was never admitted to. Every content-bearing frame — complete or halted — leaves only through this step.
 
 **Zero-provider fast path.** The frame calls no `Reasoner` and no `Embedder`. `rank` is split into a pure `score` (the existing `hybrid_scores` and stable sort over stored vectors and the supplied query vector) and its provider legs (query and miss embedding, reasoner permutation); `assemble_mind_frame` uses `score` only, and `recall_context` keeps its behaviour and wire shape unchanged. One retrieval path, two callers. A `RetrievalMod` on the seam is bound by the same rule: it calls no model.
 
-**Determinism.** Given equal `(mind_id, principal, counterparty_id, scene_ctx, query_text, query_vec, B_total, host_ext, now)`, the same `retrieval_mod` when one is passed, the same memory snapshot and the same projection cursor set, two processes produce a byte-identical frame. Ties are broken by stable id, maps are emitted in sorted key order, and the frame carries order, not scores.
+**Determinism.** Given equal `(mind_id, principal, counterparty_id, scene_ctx, query_text, query_vec, B_total, host_ext, now, watermark)`, the same `retrieval_mod` when one is passed, the same memory snapshot, the same knowledge revision and the same projection cursor set, two processes produce a byte-identical frame. Ties are broken by stable id, maps are emitted in sorted key order, and the frame carries order, not scores.
 
 **Watermark.**
 
 ```text
-watermark { memory_snapshot,
+watermark { memory_snapshot, knowledge_rev,
             projection: [(document_ref, projected_version, projected_commit, compiler_version)],
             now }
 ```
 
-It lists only the documents the frame read. A later call that presents the same watermark is answered from the same pinned versions; a memory snapshot that has moved is refused, not re-read. The cursor triple is the S5 cursor (`2026-11-27-derived-knowledge-indexes.md`), so "watermark" in this record means this structure and nothing looser.
+It lists only the documents the frame read, plus one revision for the Facts: `knowledge_rev` is a monotonic counter the Fact store advances on every entry write, supersession and revocation, so a revoked Fact moves the watermark although no document did. A later call that presents the same watermark is answered from the same pinned versions; a memory snapshot, a knowledge revision or a cursor that has moved is refused, not re-read. The cursor triple is the S5 cursor (`2026-11-27-derived-knowledge-indexes.md`), so "watermark" in this record means this structure and nothing looser.
 
 **`completeness_flags`.**
 
@@ -96,8 +97,8 @@ It lists only the documents the frame read. A later call that presents the same 
 | Check | Passes when | Conditions |
 |---|---|---|
 | U1 provenance and K/M/C fidelity | 100% of packed items carry a verifiable anchor and the right domain | Stage 1 fixture set |
-| U2 read-path non-contradiction | 100%: no suppressed item packed; every undecidable case flagged | fixture set contains each structural case |
-| U3 retrieval-time revocation | 100%, zero leaks under the definition above | grant revoked before admission; revoked between admission and release |
+| U2 read-path non-contradiction | 100%: no suppressed item packed; every undecidable case flagged, pointer-decided or declared-key | fixture set contains each structural case and one declared-key case (`2026-12-02-read-path-supersession-and-revocation.md`) |
+| U3 retrieval-time revocation | 100%, zero leaks under the definition above | grant revoked before admission; revoked between admission and release; a Fact revoked between admission and release; the same on the halted path — an overflow frame whose grant or snapshot moves before release is refused and releases no rule body |
 | U4 reserve and overflow | 100%: squeeze cases halt with no `M2`; fitting rules are byte-complete | at least one squeeze case |
 | U5 deterministic assembly | 100% equal bytes across two processes; local p99 below 15 ms | frozen Stage 1 asset set, warm projection with catch-up outside the measured window, `query_vec` precomputed, `retrieval_mod` `None` (Zero-Mod), release build; hardware class named in the report; cold p99 and Arm 3's p99 reported separately |
 
@@ -107,6 +108,9 @@ The U5 figure is the Zero-Mod path with `retrieval_mod` `None`; a seam `Retrieva
 
 - **Make `recall_context` return the frame.** One surface. Rejected: a served tool with a `{records, knowledge, tokens_used}` contract and reasoner stages cannot become a zero-model frame without a SPOKE-visible change and a different latency class.
 - **Compose the frame host-side from `recall_context` and `knowledge_get`.** No kernel change. Rejected: several round trips, no reserve, and budgets that cannot be made consistent between calls.
+- **Return the overflow frame before the release step.** Nothing to re-verify on a halt. Rejected: the halted frame carries every rule's bytes; a grant or snapshot that moves between admission and release must refuse it as it refuses any content-bearing frame.
+- **Narrow the replay claim instead of adding the input.** Fewer parameters. Rejected: the consumption contract promises re-presentation, and an operation that cannot receive the handle it promises to accept makes the promise untestable; the optional `watermark` input is the carrier.
+- **Rely on the document cursors to notice a Fact revocation.** No new member. Rejected: a Fact revoke writes `revoked_at` on `knowledge_entries` and moves no cursor, so a re-presented watermark would return the pre-revocation frame; `knowledge_rev` is the member that moves, or every replay would have to be predicate-enforced.
 - **Embed the query inside the assembly.** Fewer host duties. Rejected: a provider call on the fast path breaks both the zero-provider and the latency promises.
 - **Keep the optional reasoner rerank on the frame.** Reuse the delivered stage. Rejected: a permutation from a model is outside the engine's control; rerank stays on `recall_context` only.
 - **`M0` = identity plus a Cognition projection.** Makes the third ledger visible. Rejected: Zero-Mod has no `CognitiveMod`, and the product decision is no raw Cognition slot.
@@ -123,7 +127,7 @@ The U5 figure is the Zero-Mod path with `retrieval_mod` `None`; a seam `Retrieva
 ## Acceptance criteria
 
 - A counting test double records zero `Reasoner` and zero `Embedder` calls during assembly, with both configured.
-- The same inputs, snapshot, cursor set and `now` produce a byte-identical frame in two processes; a second call presenting the same watermark returns the same frame.
+- The same inputs, snapshot, cursor set and `now` produce a byte-identical frame in two processes; a second call presenting the same watermark through the operation's `watermark` input returns the same frame.
 - The facade returns the frame; `recall_context` answers with byte-identical wire shape; no SPOKE operation carries the frame before the gate.
 - A `host_ext` with a key outside the allowlist is refused with `HOST_EXT_DECISION_BEARING`; an allowed one is recorded on `host_ext_keys`.
 - `mod_hints` is present and empty on every Zero-Mod frame; with a `RetrievalMod` passed it is populated by that Mod.
@@ -132,7 +136,7 @@ The U5 figure is the Zero-Mod path with `retrieval_mod` `None`; a seam `Retrieva
 - Each of U1 to U5 passes under its stated conditions, and the U5 report names corpus, projection state, build and hardware, with the cold figure beside the warm one.
 - An unanchored item appears in `unanchored[]` and not in `M2`; a suppressed item appears in `suppressed[]` and not in any slot; an undecidable suppression sets `conflict_pending` and packs neither side.
 - Rules that exceed the reserve produce `rule_overflow`, `overflow_halt`, the unfit ids, and no `M2`; rules that fit are byte-complete whatever the memory volume.
-- A revocation that commits before admission yields no item; one that commits between admission and release refuses the frame.
+- A revocation that commits before admission yields no item; one that commits between admission and release refuses the frame. The same holds for a revoked Fact (`knowledge_rev` moved) and for a halted frame: a re-presented watermark never returns a revoked Fact, and an overflow frame whose grant or snapshot moved before release is refused with no rule body released.
 
 ## Risks
 

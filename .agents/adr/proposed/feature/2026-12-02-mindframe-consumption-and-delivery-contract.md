@@ -35,7 +35,7 @@ And degrade is pervasive by design: a halt, a pending conflict, `unanchored[]`, 
 
 **Budgets.** `B_total` is the caller's. `B_min_reserve` is the kernel constant of Phase 1A, frozen in the pre-registration; no caller sets it (`2026-12-02-hard-constraint-reserve-and-rule-overflow.md`). `token_meter` reports tokens per slot, `B_total`, `B_min_reserve` and `B_m2_remain`, and nothing else is metered.
 
-**Watermark use.** The watermark is the consumer's only handle on validity, and its structure is the assembly record's (`memory_snapshot`, the per-document cursor triples, `now`).
+**Watermark use.** The watermark is the consumer's only handle on validity, and its structure is the assembly record's (`memory_snapshot`, `knowledge_rev`, the per-document cursor triples, `now`); the operation's optional `watermark` input is the carrier for re-presenting it (assembly record), and every carrier that ships the operation carries that input.
 
 - *Re-present.* A consumer that needs the same frame again presents the same watermark and the same inputs. The kernel answers from the pinned versions or refuses with the existing revision-conflict code; it never re-reads a moved snapshot silently. In the generic vocabulary this is the state-update primitive: a consumer that pins presents the same watermark, and one that streams presents a new `now` (`2026-12-02-generic-core-and-consumer-boundary.md`).
 - *Do not hold past a revocation.* The kernel's release transaction is the last check it makes. The zero-lag bound is one in-flight frame; a frame held by a consumer after release is the consumer's responsibility, and a consumer that holds frames longer than one call re-assembles. Phase 1A's frame carries no expiry; the earliest-expiry figure the earlier design puts on a frame is a Phase 1B member of the composite cache (`2026-12-02-production-hardening-and-data-control.md`). From Phase 1B a record's own term is a storage-owned validity record the candidate predicate reads, so a consumer never evaluates a term (same record).
@@ -51,7 +51,7 @@ And degrade is pervasive by design: a halt, a pending conflict, `unanchored[]`, 
 |---|---|---|
 | `Embedder`, or `query_vec` `None` | lexical channel only | the channel readiness flag |
 | `Reasoner` | `recall_context` skips its rerank leg; the frame never called one | no change on the frame — it was never needed |
-| `Batch` | sequential single writes with the same admission, anchors and receipts | the batch receipt's `mode: sequential` (`2026-12-02-batch-production-and-capability-degrade.md`) |
+| `Batch` | sequential single writes with the same admission, anchors and receipts — post-gate, and only for a request whose semantics a sequence honours; a strict request is refused, never downgraded | the batch receipt's `mode: sequential` (`2026-12-02-batch-production-and-capability-degrade.md`) |
 | `Peer` version | a peer without the frame feature negotiates nothing; the carrier refuses by capability, never by a silently changed answer | `CapabilityPortMissing` with the wire code — post-gate, with the carrier (`2026-11-27-spoke-knowledge-protocol-gaps.md`) |
 
 A graph-retrieval fallback for a missing `Embedder` is not a channel: the retrieval channel is lexical and vector only (`2026-11-27-hybrid-knowledge-index-strategy.md`).
@@ -84,7 +84,7 @@ A graph-retrieval fallback for a missing `Embedder` is not a channel: the retrie
 
 - A frame with `overflow_halt` carries no `M2`; a consumer following the read order finds the halt before any slot.
 - A `conflict_pending` frame names its ids in `conflict_ids[]` and packs neither side; one fixture each populates `truncated[]`, `unanchored[]` and `suppressed[]`.
-- Re-presenting a watermark answers the same frame; a moved snapshot answers the revision-conflict code and no frame.
+- Re-presenting a watermark through the `watermark` input answers the same frame; a moved snapshot, knowledge revision or cursor answers the revision-conflict code and no frame.
 - A memory record past its term is absent from the frame by the predicate; no consumer-side term check exists (Phase 1B).
 - Every refusal (`PermissionDenied`, `HOST_EXT_DECISION_BEARING`, a sub-list violation) returns no partial frame on any form that carries the operation.
 - With no `Embedder` or `query_vec` `None`, the readiness flag says lexical only; with a vector it does not; `recall_context` without a `Reasoner` skips its rerank leg and the frame is unchanged either way.
