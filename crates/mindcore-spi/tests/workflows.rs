@@ -57,7 +57,7 @@ fn record(record_id: &str, text: &str, revision: u64) -> RetainedRecord {
             "anchors": [{
                 "schema_version": 1,
                 "source_id": format!("docs/{record_id}"),
-                "extensions": { "mindcore": {} }
+                "extensions": { "mindcore": { "quote_span": { "start": 0, "end": text.len() } } }
             }],
             "captured_by": "prn_1",
             "captured_at": "2026-11-20T09:00:00Z"
@@ -104,7 +104,7 @@ fn tombstoned(record_id: &str, revision: u64) -> RetainedRecord {
             "anchors": [{
                 "schema_version": 1,
                 "source_id": format!("docs/{record_id}"),
-                "extensions": { "mindcore": {} }
+                "extensions": { "mindcore": { "quote_span": { "start": 0, "end": 0 } } }
             }],
             "captured_by": "prn_1",
             "captured_at": "2026-11-20T09:00:00Z"
@@ -2861,10 +2861,192 @@ async fn deliberate_refuses_a_basis_record_without_a_source_anchor() {
         .await
     {
         Err(SpiError::InvalidReasonerOutput(message)) => assert_eq!(
-            message, "basis evidence id rec_gate carries no source anchor",
+            message, "record id rec_gate carries no source anchor",
             "the refusal names the anchor-less record"
         ),
         other => panic!("an anchor-less basis record must be refused, got {other:?}"),
+    }
+    assert!(
+        settlements.lock().expect("settlements").is_empty(),
+        "a refused proposal settles nothing"
+    );
+}
+
+/// PAC: every memory reference a judgment would carry must be anchored, not only the basis one. A
+/// visible record cited only through `record_ids` is refused by its own id, and nothing settles.
+#[tokio::test]
+async fn deliberate_refuses_an_unanchored_record_cited_only_in_record_ids() {
+    let mut binding = DeliberateDouble::new();
+    binding
+        .snapshot
+        .records
+        .push(record("rec_plain", "a second, unanchored record", 2));
+    match &mut binding.snapshot.records[1] {
+        RetainedRecord::LiveRecord(record) => record.provenance.anchors.clear(),
+        RetainedRecord::TombstonedRecord(record) => record.provenance.anchors.clear(),
+    }
+    let settlements = binding.settlements();
+    let workflows = SpiMindWorkflows::new(binding);
+    let mut verdict = promote_verdict();
+    verdict["record_ids"] = json!(["rec_gate", "rec_plain"]);
+    let reasoner = DeliberateReasoner {
+        verdict,
+        calls: Arc::new(AtomicUsize::new(0)),
+    };
+    let policy = AutoPolicy;
+    let caps = MindCapabilities {
+        reasoner: Some(&reasoner),
+        policy_hook: Some(&policy),
+        ..MindCapabilities::default()
+    };
+    let holder = deliberate_holder();
+    let target = deliberate_target();
+    let evidence = [Evidence {
+        id: "ev_test",
+        text: "the gate test passed on this commit",
+    }];
+    let request = DeliberateRequest {
+        space_id: "spc_1",
+        subject_id: Some("subj_1"),
+        assessment_context_id: None,
+        holder: &holder,
+        target: &target,
+        evidence: &evidence,
+        timeout: std::time::Duration::from_secs(30),
+    };
+
+    match workflows
+        .deliberate(&principal(), request, None, &caps)
+        .await
+    {
+        Err(SpiError::InvalidReasonerOutput(message)) => assert_eq!(
+            message, "record id rec_plain carries no source anchor",
+            "the refusal names the unanchored citation, not the valid basis"
+        ),
+        other => panic!("an anchor-less citation must be refused, got {other:?}"),
+    }
+    assert!(
+        settlements.lock().expect("settlements").is_empty(),
+        "a refused proposal settles nothing"
+    );
+}
+
+/// A `none` verdict still publishes a judgment whose evidence names its cited records, so an
+/// unanchored cited-only record is refused and nothing settles.
+#[tokio::test]
+async fn deliberate_refuses_an_unanchored_record_cited_in_a_none_verdict() {
+    let mut binding = DeliberateDouble::new();
+    binding
+        .snapshot
+        .records
+        .push(record("rec_plain", "a context record", 2));
+    match &mut binding.snapshot.records[1] {
+        RetainedRecord::LiveRecord(record) => record.provenance.anchors.clear(),
+        RetainedRecord::TombstonedRecord(record) => record.provenance.anchors.clear(),
+    }
+    let settlements = binding.settlements();
+    let workflows = SpiMindWorkflows::new(binding);
+    let reasoner = DeliberateReasoner {
+        verdict: json!({
+            "recommendation": { "kind": "none" },
+            "rationale": "the evidence says nothing new",
+            "evidence_ids": ["ev_test"],
+            "record_ids": ["rec_plain"]
+        }),
+        calls: Arc::new(AtomicUsize::new(0)),
+    };
+    let policy = AutoPolicy;
+    let caps = MindCapabilities {
+        reasoner: Some(&reasoner),
+        policy_hook: Some(&policy),
+        ..MindCapabilities::default()
+    };
+    let holder = deliberate_holder();
+    let target = deliberate_target();
+    let evidence = [Evidence {
+        id: "ev_test",
+        text: "the gate test passed on this commit",
+    }];
+    let request = DeliberateRequest {
+        space_id: "spc_1",
+        subject_id: Some("subj_1"),
+        assessment_context_id: None,
+        holder: &holder,
+        target: &target,
+        evidence: &evidence,
+        timeout: std::time::Duration::from_secs(30),
+    };
+
+    match workflows
+        .deliberate(&principal(), request, None, &caps)
+        .await
+    {
+        Err(SpiError::InvalidReasonerOutput(message)) => assert_eq!(
+            message, "record id rec_plain carries no source anchor",
+            "the refusal names the unanchored citation"
+        ),
+        other => panic!("an anchorless none citation must be refused, got {other:?}"),
+    }
+    assert!(
+        settlements.lock().expect("settlements").is_empty(),
+        "a refused proposal settles nothing"
+    );
+}
+
+/// The proposal check reads the persisted capture carrier: a `source_id` and the
+/// `mindcore.quote_span` a capture writes. A bare `span` with no promised key is not anchored.
+#[tokio::test]
+async fn deliberate_refuses_a_record_whose_anchor_omits_the_quote_span() {
+    let mut binding = DeliberateDouble::new();
+    let span_only: Vec<spoke_schemas::retained_record::SourceAnchor> =
+        serde_json::from_value(json!([{
+            "schema_version": 1,
+            "source_id": "docs/rec_gate",
+            "span": { "start": 0, "end": 20 },
+            "extensions": {}
+        }]))
+        .expect("a span-only anchor");
+    match &mut binding.snapshot.records[0] {
+        RetainedRecord::LiveRecord(record) => record.provenance.anchors = span_only,
+        RetainedRecord::TombstonedRecord(record) => record.provenance.anchors = span_only,
+    }
+    let settlements = binding.settlements();
+    let workflows = SpiMindWorkflows::new(binding);
+    let reasoner = DeliberateReasoner {
+        verdict: promote_verdict(),
+        calls: Arc::new(AtomicUsize::new(0)),
+    };
+    let policy = AutoPolicy;
+    let caps = MindCapabilities {
+        reasoner: Some(&reasoner),
+        policy_hook: Some(&policy),
+        ..MindCapabilities::default()
+    };
+    let holder = deliberate_holder();
+    let target = deliberate_target();
+    let evidence = [Evidence {
+        id: "ev_test",
+        text: "the gate test passed on this commit",
+    }];
+    let request = DeliberateRequest {
+        space_id: "spc_1",
+        subject_id: Some("subj_1"),
+        assessment_context_id: None,
+        holder: &holder,
+        target: &target,
+        evidence: &evidence,
+        timeout: std::time::Duration::from_secs(30),
+    };
+
+    match workflows
+        .deliberate(&principal(), request, None, &caps)
+        .await
+    {
+        Err(SpiError::InvalidReasonerOutput(message)) => assert_eq!(
+            message, "record id rec_gate carries no source anchor",
+            "a span without the promised quote_span is not anchored"
+        ),
+        other => panic!("an anchor without the quote_span must be refused, got {other:?}"),
     }
     assert!(
         settlements.lock().expect("settlements").is_empty(),
@@ -3279,7 +3461,7 @@ async fn deliberate_lens_refuses_a_none_recommendation() {
             "recommendation": { "kind": "none" },
             "rationale": "the evidence says nothing new",
             "evidence_ids": ["ev_test"],
-            "record_ids": []
+            "record_ids": ["rec_gate"]
         }),
         calls: Arc::new(AtomicUsize::new(0)),
     };

@@ -16,9 +16,11 @@ use mindcore_knowledge::{CanonicalCompiler, VERSION};
 use mindcore_spi::knowledge::{
     Compilation, Compiler, DocumentRef, DocumentStore, MemoryDocumentStore, StageRequest,
 };
-use mindcore_spi::retrieval::HARD_RULE_ENTRY_TYPE;
+use mindcore_spi::retrieval::{
+    RuleHead, RuleSuppression, RuleVersionFence, Suppression, HARD_RULE_ENTRY_TYPE,
+};
 use mindcore_spoke::frame_reader::{
-    load_hard_rules, HardRules, RuleConflict, RuleFact, RuleSection, RuleSuppression, Suppression,
+    load_hard_rules, HardRules, RuleConflict, RuleFact, RuleSection,
 };
 use mindcore_sqlite::projection::{
     replace_document, DocumentIndexRow, DocumentRow, ProjectionRows, SectionIndexRow, SectionRow,
@@ -62,6 +64,37 @@ impl RuleSuppression for SyntheticSuppression {
                 .get(&(entry_id.to_string(), section_id.to_string()))
                 .copied()
                 .unwrap_or(Suppression::Applicable),
+        )
+    }
+}
+
+/// The authoritative published head the caller supplies. The fixtures publish version one at
+/// `COMMIT`; a case that names a document overrides what the fence reports for it.
+struct SyntheticFence(BTreeMap<(String, String), RuleHead>);
+
+impl SyntheticFence {
+    fn new() -> Self {
+        Self(BTreeMap::new())
+    }
+
+    fn with(mut self, collection: &str, entry_id: &str, head: RuleHead) -> Self {
+        self.0
+            .insert((collection.to_string(), entry_id.to_string()), head);
+        self
+    }
+}
+
+#[async_trait]
+impl RuleVersionFence for SyntheticFence {
+    async fn head(&self, collection: &str, entry_id: &str) -> SpokeResult<RuleHead> {
+        SpokeResult::Ok(
+            self.0
+                .get(&(collection.to_string(), entry_id.to_string()))
+                .cloned()
+                .unwrap_or(RuleHead {
+                    version: 1,
+                    commit: COMMIT.to_string(),
+                }),
         )
     }
 }
@@ -202,7 +235,7 @@ async fn load(
     collection: &str,
     suppression: &dyn RuleSuppression,
 ) -> HardRules {
-    match load_hard_rules(pool, store, collection, suppression).await {
+    match load_hard_rules(pool, store, collection, suppression, &SyntheticFence::new()).await {
         SpokeResult::Ok(rules) => rules,
         SpokeResult::Reject(reject) => panic!("the rules were refused: {reject:?}"),
     }
@@ -282,7 +315,15 @@ async fn a_section_whose_bytes_do_not_hash_to_its_digest_is_refused() {
     rule.byte_end += 1;
 
     seed(&pool, &rows).await;
-    match load_hard_rules(&pool, &documents, "mind_a", &SyntheticSuppression::new()).await {
+    match load_hard_rules(
+        &pool,
+        &documents,
+        "mind_a",
+        &SyntheticSuppression::new(),
+        &SyntheticFence::new(),
+    )
+    .await
+    {
         SpokeResult::Ok(rules) => panic!("a tampered range was served: {rules:?}"),
         SpokeResult::Reject(reject) => {
             assert!(
@@ -315,7 +356,15 @@ async fn a_stale_or_missing_cursor_refuses_the_load_by_name() {
     .execute(&pool)
     .await
     .expect("move the cursor off its row");
-    match load_hard_rules(&pool, &documents, "mind_a", &SyntheticSuppression::new()).await {
+    match load_hard_rules(
+        &pool,
+        &documents,
+        "mind_a",
+        &SyntheticSuppression::new(),
+        &SyntheticFence::new(),
+    )
+    .await
+    {
         SpokeResult::Ok(rules) => panic!("a stale projection returned rules: {rules:?}"),
         SpokeResult::Reject(reject) => {
             assert!(
@@ -329,7 +378,15 @@ async fn a_stale_or_missing_cursor_refuses_the_load_by_name() {
         .execute(&pool)
         .await
         .expect("drop the cursor row");
-    match load_hard_rules(&pool, &documents, "mind_a", &SyntheticSuppression::new()).await {
+    match load_hard_rules(
+        &pool,
+        &documents,
+        "mind_a",
+        &SyntheticSuppression::new(),
+        &SyntheticFence::new(),
+    )
+    .await
+    {
         SpokeResult::Ok(rules) => panic!("a missing cursor returned rules: {rules:?}"),
         SpokeResult::Reject(reject) => {
             assert!(
@@ -338,6 +395,139 @@ async fn a_stale_or_missing_cursor_refuses_the_load_by_name() {
             );
         }
     }
+}
+
+/// A cursor and its document row can lag the published head together, so their agreement is not
+/// freshness: an applicable rule compiled from another version — or the same version at another
+/// commit — is refused by name, while a head that names the projected pair still loads
+/// (HCR:83; projection engine §2.2, §5.2).
+#[tokio::test]
+async fn a_rule_behind_the_published_head_refuses_the_load_by_name() {
+    let temp = TempDir::new().expect("temporary root");
+    let store = store(&temp).await;
+    let pool = store.pool();
+    let documents = MemoryDocumentStore::new();
+    let version = publish(&documents, "mind_a", "spec.rules").await;
+    let compiled = compile();
+    seed(
+        &pool,
+        &rows("mind_a", "spec.rules", version, BYTES, &compiled),
+    )
+    .await;
+
+    let advanced = SyntheticFence::new().with(
+        "mind_a",
+        "spec.rules",
+        RuleHead {
+            version: version + 1,
+            commit: COMMIT.to_string(),
+        },
+    );
+    match load_hard_rules(
+        &pool,
+        &documents,
+        "mind_a",
+        &SyntheticSuppression::new(),
+        &advanced,
+    )
+    .await
+    {
+        SpokeResult::Ok(rules) => panic!("a rule behind the published head was served: {rules:?}"),
+        SpokeResult::Reject(reject) => {
+            assert!(
+                reject.message.contains("spec.rules") && reject.message.contains("version 2"),
+                "the refusal names the rule document and the published version: {reject:?}"
+            );
+        }
+    }
+
+    // The head stays at the projected version but names another commit: a desync, not freshness.
+    let moved = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let rewritten = SyntheticFence::new().with(
+        "mind_a",
+        "spec.rules",
+        RuleHead {
+            version,
+            commit: moved.to_string(),
+        },
+    );
+    match load_hard_rules(
+        &pool,
+        &documents,
+        "mind_a",
+        &SyntheticSuppression::new(),
+        &rewritten,
+    )
+    .await
+    {
+        SpokeResult::Ok(rules) => {
+            panic!("a same-version rule at another commit was served: {rules:?}")
+        }
+        SpokeResult::Reject(reject) => {
+            assert!(
+                reject.message.contains("spec.rules") && reject.message.contains(moved),
+                "the refusal names the rule document and the head's commit: {reject:?}"
+            );
+        }
+    }
+
+    // The published head naming the projected version and commit keeps the pinned hydration.
+    let rules = load(&pool, &documents, "mind_a", &SyntheticSuppression::new()).await;
+    assert_eq!(rules.sections.len(), 2, "{:?}", rules.sections);
+    assert!(rules
+        .sections
+        .iter()
+        .all(|section| section.version == version));
+}
+
+/// The freshness fence sits behind the suppression decision: a hidden rule document whose head
+/// moved on neither refuses the load nor leaks into it, whether its sections are suppressed or
+/// conflict (HCR:85).
+#[tokio::test]
+async fn a_hidden_rule_behind_the_head_neither_refuses_nor_leaks_into_the_load() {
+    let temp = TempDir::new().expect("temporary root");
+    let store = store(&temp).await;
+    let pool = store.pool();
+    let documents = MemoryDocumentStore::new();
+    let compiled = compile();
+    for entry_id in ["spec.a", "spec.hidden"] {
+        let version = publish(&documents, "mind_a", entry_id).await;
+        seed(&pool, &rows("mind_a", entry_id, version, BYTES, &compiled)).await;
+    }
+
+    let fence = SyntheticFence::new().with(
+        "mind_a",
+        "spec.hidden",
+        RuleHead {
+            version: 2,
+            commit: COMMIT.to_string(),
+        },
+    );
+    let suppression = SyntheticSuppression::new()
+        .with("spec.hidden", "keep", Suppression::Suppressed)
+        .with("spec.hidden", "optional", Suppression::Conflict);
+    let rules = match load_hard_rules(&pool, &documents, "mind_a", &suppression, &fence).await {
+        SpokeResult::Ok(rules) => rules,
+        SpokeResult::Reject(reject) => panic!("a hidden stale head refused the load: {reject:?}"),
+    };
+    assert_eq!(
+        rules.sections.len(),
+        2,
+        "the admitted rule document loads whole: {:?}",
+        rules.sections
+    );
+    assert!(rules
+        .sections
+        .iter()
+        .all(|section| section.entry_id == "spec.a"));
+    assert_eq!(
+        rules.conflicts,
+        [RuleConflict {
+            collection: "mind_a".to_string(),
+            entry_id: "spec.hidden".to_string(),
+            section_id: "optional".to_string(),
+        }]
+    );
 }
 
 /// A valid successor suppresses the old rule: it is not returned even though its section row

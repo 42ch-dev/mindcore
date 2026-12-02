@@ -67,8 +67,9 @@ pub enum AdoptionOutcome {
 /// `dst` serves.
 ///
 /// The copy carries an adoption anchor naming `source_scope_id`, the source entry id and the source
-/// revision it was taken from, and keeps the source's knowledge metadata, but not its `cognition`
-/// module. The source entry is only ever read.
+/// revision it was taken from, and keeps the source's knowledge metadata — except its
+/// `source_anchor`, which the copy leaves unset so its provenance is the adoption anchor alone —
+/// and not its `cognition` module. The source entry is only ever read.
 ///
 /// A missing, superseded or undisclosable source is reported as one generic
 /// [`SpokeRejectCode::NotFound`], repeat calls included: no anchor is ever written for a source the

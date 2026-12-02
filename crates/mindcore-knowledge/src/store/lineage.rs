@@ -110,7 +110,7 @@ impl StoredRecord {
 /// stored record is permanent — it is never deleted, so a wrong binding persisted now is wrong for
 /// the store's life and a decided operation cannot be corrected. Every violation is `InvalidDocument`
 /// naming the section, so the refusal is a caller error rather than a store fault.
-fn validate_shape(record: &LineageRecord) -> Result<(), KnowledgeError> {
+pub(crate) fn validate_shape(record: &LineageRecord) -> Result<(), KnowledgeError> {
     let invalid = |detail: String| KnowledgeError::InvalidDocument(detail);
     let context =
         |detail: String| invalid(format!("lineage record {} {detail}", record.operation_id));
@@ -348,7 +348,11 @@ pub async fn read(
 }
 
 /// [`read`] for a shape-carrying id: the concrete qualified path's idempotent read.
-async fn read_of(
+///
+/// The batch uses this under its operation fence to read the declaration a `record: None`
+/// publication would activate; it must never rebuild the id from a string, because a qualified
+/// key contains `/` and `OperationId::bare` would name a different operation.
+pub(crate) async fn read_of(
     repo: &Repo,
     operation: &refs::OperationId,
 ) -> Result<Option<LineageRecord>, KnowledgeError> {

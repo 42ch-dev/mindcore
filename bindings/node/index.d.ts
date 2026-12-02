@@ -26,6 +26,17 @@ export interface MindInfo {
   createdAt: string;
 }
 
+/**
+ * The capture anchor the native boundary requires in `extensions.mindcore`: a capture without
+ * both members is refused `INVALID_INPUT` and stores nothing.
+ */
+export interface CaptureAnchor {
+  /** The artefact the quoted bytes come from: a document ref or a record id. */
+  source_id: string;
+  /** The exact bytes inside it, at that revision. */
+  quote_span: object;
+}
+
 export interface CaptureInput {
   subject: string;
   context?: string;
@@ -33,6 +44,8 @@ export interface CaptureInput {
   occurredAt?: string;
   kindHint?: string;
   idempotencyKey: string;
+  /** The wire `extensions` bag, passed through unchanged; `mindcore` carries the anchor. */
+  extensions: { mindcore: CaptureAnchor } & Record<string, object>;
 }
 
 export interface RecallInput {

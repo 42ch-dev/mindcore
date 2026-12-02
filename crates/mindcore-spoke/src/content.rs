@@ -117,7 +117,9 @@ const ANCHOR_NAMESPACE: &str = "mindcore";
 ///
 /// The capture stores it in the record's `provenance.anchors`, which is the carrier the cognition
 /// proposal check reads; a capture that names either key nowhere is refused by name and stores
-/// nothing.
+/// nothing. The closed anchor type spells the byte range `span`, so the promised `quote_span` key
+/// rides beside it in the same `mindcore` extension namespace the request supplied — a consumer
+/// reads the persisted `source_id` and `quote_span` without knowing a second spelling.
 fn capture_anchor<K>(extensions: Option<&HashMap<K, Map<String, Value>>>) -> AResult<Value>
 where
     K: std::hash::Hash + Eq + std::ops::Deref<Target = String>,
@@ -136,12 +138,19 @@ where
         .and_then(|member| member.get("quote_span"))
         .filter(|span| span.is_object());
     match (source_id, quote_span) {
-        (Some(source_id), Some(quote_span)) => Ok(json!({
-            "schema_version": 1,
-            "source_id": source_id,
-            "span": quote_span,
-            "extensions": {},
-        })),
+        (Some(source_id), Some(quote_span)) => {
+            let mut extensions = Map::new();
+            extensions.insert(
+                ANCHOR_NAMESPACE.to_string(),
+                json!({ "quote_span": quote_span }),
+            );
+            Ok(json!({
+                "schema_version": 1,
+                "source_id": source_id,
+                "span": quote_span,
+                "extensions": extensions,
+            }))
+        }
         _ => Err(Reject::invalid(
             "memory.capture request carries no source anchor: \
              extensions.mindcore.source_id and quote_span are required",

@@ -78,6 +78,20 @@ describe('the in-process binding', () => {
     const candidateId = captured.result.candidate_ids[0];
     assert.ok(candidateId, 'the capture stages one candidate');
 
+    // The published capture path refuses a request without the required anchor extension.
+    await assert.rejects(
+      () => mind.capture({
+        subject: SUBJECT,
+        content: { text: TEXT },
+        idempotencyKey: 'cap-no-anchor',
+      }),
+      (error) => {
+        assert.ok(error instanceof MindcoreError);
+        assert.equal(error.code, 'INVALID_INPUT');
+        return true;
+      },
+    );
+
     const reviewed = await mind.review(candidateId, { action: 'promote' }, 'rev-north-gate');
     assert.equal(reviewed.result.outcome, 'promoted');
     const recordId = reviewed.result.record_ids[0];

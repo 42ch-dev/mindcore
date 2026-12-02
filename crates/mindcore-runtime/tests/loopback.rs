@@ -404,7 +404,9 @@ async fn anchor_record(pool: &sqlx::SqlitePool, record_id: &str) {
                 "anchors": [{
                     "schema_version": 1,
                     "source_id": format!("docs/{record_id}"),
-                    "extensions": { "mindcore": { "source_id": format!("docs/{record_id}") } }
+                    "extensions": {
+                        "mindcore": { "quote_span": { "start": 0, "end": 1 } }
+                    }
                 }],
                 "captured_by": "loopback",
                 "captured_at": NOW,
@@ -1456,6 +1458,7 @@ async fn the_route_caller_without_knowledge_read_recalls_with_an_empty_slot() {
 async fn remote_consumer_deliberates_through_the_composed_surface() {
     let fixture = Fixture::open().await;
     let pool = fixture.store.pool();
+    anchor_record(&pool, "rec_north_gate").await;
     let (_dir, serve) = fixture.serve();
     let providers = MindProviders {
         reasoner: Some(Arc::new(NoChangeReasoner)),

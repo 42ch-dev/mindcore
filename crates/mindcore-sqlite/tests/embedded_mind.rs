@@ -35,8 +35,9 @@ async fn refusals_leave_state_unchanged() {
         "Wren believes the north gate is shut after dusk.",
     );
     adoption.adoption_anchor = adoption_anchor(SOURCE_SCOPE, "ke_shared_north_gate", 1);
+    // The copy arrives on the adoption seam; a public create may not introduce its anchor.
     let personal = expect_ok(
-        wren.put_knowledge_entry(adoption, None).await,
+        wren.write_carrier_entry(adoption, None).await,
         "write the personal entry",
     );
 
@@ -62,9 +63,13 @@ async fn refusals_leave_state_unchanged() {
         ),
         SpokeRejectCode::KnowledgeEntryNotFound
     );
+    // The copy's anchor is not a public payload's to carry into another collection, so the stale
+    // comparison is made on the same entry without it.
+    let mut foreign = updated.clone();
+    foreign.adoption_anchor = None;
     assert_eq!(
         expect_reject(
-            studio.put_knowledge_entry(updated.clone(), Some(2)).await,
+            studio.put_knowledge_entry(foreign, Some(2)).await,
             "Studio write at Wren's revision",
         ),
         SpokeRejectCode::StoredRevisionStale

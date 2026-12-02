@@ -22,6 +22,53 @@ pub const HARD_RULE_KINDS: [&str; 2] = ["rule", "rule.waivable"];
 /// The reserved hard-rule Fact `entry_type` (HCR).
 pub const HARD_RULE_ENTRY_TYPE: &str = "rule";
 
+/// The caller's decision for one reserved-kind section.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Suppression {
+    /// Admitted and not suppressed: the rule applies.
+    Applicable,
+    /// Not disclosed, or retired by a valid successor: the rule is not loaded.
+    Suppressed,
+    /// Suppression cannot be decided: the rule is not applicable and is reported instead.
+    Conflict,
+}
+
+/// The caller's section-level admission and suppression decision for the narrow reader.
+///
+/// The frame assembly supplies the implementation over the read path's suppression index (the
+/// T-W-backed `Supersedes` and revocation state) and the caller's admitted set. A refused decision
+/// refuses the whole load: a rule set is never assembled from a partial decision.
+#[async_trait]
+pub trait RuleSuppression: Send + Sync {
+    async fn decide(
+        &self,
+        collection: &str,
+        entry_id: &str,
+        section_id: &str,
+    ) -> SpokeResult<Suppression>;
+}
+
+/// One rule document's authoritative published head.
+///
+/// The version is the document's own and the commit is the store's: a cursor and document row
+/// that agree at one version can still both name a commit that is no longer the head's, so
+/// freshness is decided on the pair, never on the version alone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuleHead {
+    pub version: u64,
+    pub commit: String,
+}
+
+/// The published head of one rule document, as the caller knows it.
+///
+/// A document row and its projection cursor can fall behind the published head together, so their
+/// agreement does not prove freshness. An applicable rule compiled from a version or commit other
+/// than this head is refused, never served. An implementation that cannot name the head refuses.
+#[async_trait]
+pub trait RuleVersionFence: Send + Sync {
+    async fn head(&self, collection: &str, entry_id: &str) -> SpokeResult<RuleHead>;
+}
+
 /// The sections one query may disclose, as the serving face decided them.
 ///
 /// A section is named by its document (`entry_id`) and its `section_id` inside the query's
