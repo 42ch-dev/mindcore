@@ -110,7 +110,7 @@ impl StoredRecord {
 /// stored record is permanent — it is never deleted, so a wrong binding persisted now is wrong for
 /// the store's life and a decided operation cannot be corrected. Every violation is `InvalidDocument`
 /// naming the section, so the refusal is a caller error rather than a store fault.
-fn validate_shape(record: &LineageRecord) -> Result<(), KnowledgeError> {
+pub(crate) fn validate_shape(record: &LineageRecord) -> Result<(), KnowledgeError> {
     let invalid = |detail: String| KnowledgeError::InvalidDocument(detail);
     let context =
         |detail: String| invalid(format!("lineage record {} {detail}", record.operation_id));

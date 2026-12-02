@@ -2296,3 +2296,42 @@ async fn a_public_character_put_without_an_anchor_is_still_refused() {
         "the public path still names the missing source anchor"
     );
 }
+
+/// The registered carrier's shape is the stored row's, not a property of one method: the ordinary
+/// public put cannot anchor or relabel it even with a valid Fact anchor and the current revision,
+/// and the row — type, anchor, revision and cognition — stays exactly as it was.
+#[tokio::test]
+async fn a_public_anchored_put_cannot_reshape_the_carrier() {
+    let (_dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    ensure_subject(&store, created.id.as_str()).await;
+    let handle = ok(Mind::open(&store, &owner, &created.id).await);
+
+    let before = ok(handle.knowledge_get(handle.carrier_entry_id(), None).await);
+    let mut reshaped = before.clone();
+    reshaped.entry_type = "rule".to_string();
+    reshaped.source_anchor = Some(
+        serde_json::from_value(json!({
+            "schema_version": 1,
+            "source_id": "docs/ke_carrier",
+            "extensions": {"mindcore": {}},
+        }))
+        .expect("a valid source anchor"),
+    );
+
+    let reject = reject_of(handle.knowledge_put(reshaped, before.revision).await);
+    assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
+    assert!(
+        reject.message.contains("registered carrier"),
+        "the refusal names the stored carrier shape: {}",
+        reject.message
+    );
+
+    let after = ok(handle.knowledge_get(handle.carrier_entry_id(), None).await);
+    assert_eq!(
+        serde_json::to_value(after).expect("the carrier serializes"),
+        serde_json::to_value(before).expect("the carrier serializes"),
+        "the refused put left the carrier's type, anchor, revision and cognition unchanged"
+    );
+}

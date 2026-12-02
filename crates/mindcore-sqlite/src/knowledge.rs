@@ -10,8 +10,8 @@ use std::sync::Arc;
 
 use mindcore_base::cognition::carrier_record_violation;
 use mindcore_base::knowledge::{
-    adoption_anchor_parts, fact_put_needs_anchor, source_anchor_required, AdoptionWritePort,
-    KnowledgeScope,
+    adoption_anchor_introduced, adoption_anchor_parts, adoption_anchor_reserved,
+    fact_put_needs_anchor, source_anchor_required, AdoptionWritePort, KnowledgeScope,
 };
 use spoke_operations::{
     assert_adoption_anchor_preserved, filter_knowledge_entries_by_scope,
@@ -828,6 +828,9 @@ impl RoutedKnowledgeStore {
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             }
             stored_entry = Some(existing);
+        }
+        if adoption_anchor_introduced(&entry, stored_entry.as_ref()) {
+            return adoption_anchor_reserved(&entry.entry_id);
         }
         if fact_put_needs_anchor(&entry, stored_entry.as_ref()) {
             return source_anchor_required(&entry.entry_id);
@@ -2112,6 +2115,42 @@ pub async fn write_entry(
         return SpokeResult::Reject(reject);
     }
 
+    // The registered cognition carrier is one row with a storage-bound shape: it stays unanchored
+    // and keeps its stored `entry_type`. Enforced here — the one transaction every row write passes
+    // — so no generic Fact put can anchor or relabel it; the dedicated carrier update and the
+    // registration that creates it both satisfy the rule.
+    let registered: Result<i64, sqlx::Error> = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM minds WHERE knowledge_collection = ? AND carrier_entry_id = ?",
+    )
+    .bind(collection)
+    .bind(&entry.entry_id)
+    .fetch_one(&mut **tx)
+    .await;
+    let registered = match registered {
+        Ok(registered) => registered,
+        Err(error) => {
+            return internal(format!(
+                "the carrier registration could not be read: {error}"
+            ))
+        }
+    };
+    if registered > 0
+        && (entry.source_anchor.is_some()
+            || stored_entry
+                .as_ref()
+                .is_some_and(|stored| stored.entry_type != entry.entry_type))
+    {
+        return spoke_reject(
+            SpokeRejectCode::InvalidInput,
+            format!(
+                "knowledge entry {} is a registered carrier: it keeps no source anchor and its \
+                 stored entry_type",
+                entry.entry_id
+            ),
+            None,
+        );
+    }
+
     let now = Utc::now();
     entry.revision = Some(next);
     if let Some(stored_created_at) = stored_created_at {
@@ -2476,6 +2515,9 @@ impl KnowledgeEntryPort for ScopedKnowledgeStore {
             }
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
+        if adoption_anchor_introduced(&entry, stored.as_ref()) {
+            return adoption_anchor_reserved(&entry.entry_id);
+        }
         if fact_put_needs_anchor(&entry, stored.as_ref()) {
             return source_anchor_required(&entry.entry_id);
         }
@@ -2498,8 +2540,8 @@ impl KnowledgeEntryPort for ScopedKnowledgeStore {
 }
 
 /// The adoption destination's create seam: the copy is written through `write_entry`, never the
-/// public Fact put gate, and keeps the source's `source_anchor` exactly as it was (including
-/// `None`).
+/// public Fact put gate, and carries its `adoption_anchor` with `source_anchor` unset — the helper
+/// clears whatever the source had, so the copy's provenance is the adoption anchor alone.
 #[async_trait::async_trait]
 impl AdoptionWritePort for ScopedKnowledgeStore {
     async fn write_adopted_entry(&self, entry: KnowledgeEntry) -> SpokeResult<KnowledgeEntry> {

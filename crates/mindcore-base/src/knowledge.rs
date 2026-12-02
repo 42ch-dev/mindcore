@@ -113,8 +113,9 @@ pub fn carries_source_anchor(entry: &KnowledgeEntry) -> bool {
 /// grants no exemption there. An update may omit it only over a stored adopted copy — a row that
 /// already carries an `adoption_anchor` — because that copy's provenance is its adoption anchor;
 /// `assert_adoption_anchor_preserved` still refuses any change to it, so the exemption cannot be
-/// used to detach a copy. A Mind carrier create and an adoption copy are created on their own
-/// operation paths, which write through `write_entry` and never reach this check.
+/// used to detach a copy, and [`adoption_anchor_introduced`] keeps a public put from minting one.
+/// A Mind carrier create and an adoption copy are created on their own operation paths, which
+/// write through `write_entry` and never reach this check.
 pub fn fact_put_needs_anchor(entry: &KnowledgeEntry, stored: Option<&KnowledgeEntry>) -> bool {
     !carries_source_anchor(entry) && !stored.is_some_and(|stored| stored.adoption_anchor.is_some())
 }
@@ -134,13 +135,45 @@ pub fn source_anchor_required<T>(entry_id: &str) -> SpokeResult<T> {
     )
 }
 
+/// The reason a public Fact put that would introduce an `adoption_anchor` answers.
+pub const ADOPTION_ANCHOR_RESERVED: &str = "ADOPTION_ANCHOR_RESERVED";
+
+/// Whether `entry` would introduce an `adoption_anchor` over a row that carries none.
+///
+/// Only the adoption create seam writes the first anchor of a row: a public put that could would
+/// mint its own exemption from the source anchor, and its next write could strip the source anchor
+/// while preserving an anchor no adoption established. A stored anchor — including one a
+/// pre-release build wrote — is never re-introduced or replaced here; the preservation rule keeps
+/// it exactly as stored.
+pub fn adoption_anchor_introduced(entry: &KnowledgeEntry, stored: Option<&KnowledgeEntry>) -> bool {
+    entry.adoption_anchor.is_some()
+        && !stored.is_some_and(|stored| stored.adoption_anchor.is_some())
+}
+
+/// The refusal a public Fact put answers when it would introduce an `adoption_anchor`; it names
+/// the reserved field.
+pub fn adoption_anchor_reserved<T>(entry_id: &str) -> SpokeResult<T> {
+    let mut details = Map::new();
+    details.insert(
+        "reason".to_string(),
+        Value::String(ADOPTION_ANCHOR_RESERVED.to_string()),
+    );
+    spoke_reject(
+        SpokeRejectCode::InvalidInput,
+        format!(
+            "knowledge entry {entry_id} cannot set an adoption anchor; only an adoption writes one"
+        ),
+        Some(details),
+    )
+}
+
 /// The adoption destination's internal create seam.
 ///
-/// An adopted copy carries its `adoption_anchor` and leaves `source_anchor` exactly as the source
-/// had it — including `None` — so it is not a Fact put and must not pass the public put gate. The
-/// adoption helper writes the copy through this seam, which every storage or served destination
-/// implements over its internal `write_entry` path. Every other write keeps using the public
-/// `KnowledgeEntryPort`.
+/// An adopted copy carries its `adoption_anchor` and its `source_anchor` unset — the helper clears
+/// whatever the source had, because the copy's provenance is the adoption anchor, not the source's
+/// — so it is not a Fact put and must not pass the public put gate. The adoption helper writes the
+/// copy through this seam, which every storage or served destination implements over its internal
+/// `write_entry` path. Every other write keeps using the public `KnowledgeEntryPort`.
 #[async_trait::async_trait]
 pub trait AdoptionWritePort: Send + Sync {
     /// Create `entry` in the destination collection as revision 1; an occupied slot answers the

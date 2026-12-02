@@ -32,7 +32,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::SqlitePool;
 use tempfile::TempDir;
 
-use mindcore_base::knowledge::{adoption_anchor, KnowledgeScope};
+use mindcore_base::knowledge::{adoption_anchor, KnowledgeScope, ADOPTION_ANCHOR_RESERVED};
 use mindcore_sqlite::{
     bind_caller, validate_admission_scope, MindStore, RoutedKnowledgeStore, TenantAuthorities,
     SERVED_KNOWLEDGE_LIST_LIMIT,
@@ -1700,8 +1700,8 @@ async fn the_served_put_is_the_anchor_gate_backstop() {
     let mut adopted = entry("ke_adopted", "an adopted copy");
     adopted.adoption_anchor = adoption_anchor("spc_shared", "ke_shared_north_gate", 1);
     let stored = expect_ok(
-        local.put_knowledge_entry(adopted, None).await,
-        "seed an anchored copy",
+        local.write_carrier_entry(adopted, None).await,
+        "seed an anchored copy on the adoption seam",
     );
     assert_eq!(stored.revision, Some(1));
 
@@ -1765,6 +1765,67 @@ async fn the_served_put_is_the_anchor_gate_backstop() {
     assert_eq!(
         updated.body.summary.as_deref(),
         Some("the same anchor, edited")
+    );
+
+    // The served put cannot mint the exemption either: the anchor arrives only through adoption.
+    let mut introduced = entry("ke_introduced", "a forged copy");
+    introduced.adoption_anchor = adoption_anchor("spc_shared", "ke_shared_north_gate", 1);
+    let refused = expect_reject(
+        served
+            .put_scoped_knowledge_entry(&scope, introduced, None)
+            .await,
+        "a served create introducing an adoption anchor",
+    );
+    assert_eq!(refused.code, SpokeRejectCode::InvalidInput);
+    assert_eq!(
+        refused
+            .details
+            .as_ref()
+            .and_then(|details| details.get("reason"))
+            .and_then(Value::as_str),
+        Some(ADOPTION_ANCHOR_RESERVED),
+        "the store names the reserved anchor"
+    );
+}
+
+/// The registered carrier is one stored shape, not a property of one method: a served generic put
+/// with a valid anchor and the current revision cannot anchor or relabel it, and leaves the row —
+/// type, anchor and revision — unchanged.
+#[tokio::test]
+async fn the_served_put_cannot_reshape_the_registered_carrier() {
+    let fixture = Fixture::open().await;
+    let scope = scope_of(SCOPE_ID);
+    let served = fixture.routed();
+    let local = fixture.store.knowledge(KnowledgeScope::new(COLLECTION));
+
+    // The fixture registers `ke_alpha` as the collection's carrier.
+    let before = expect_ok(
+        local.get_knowledge_entry("ke_alpha").await,
+        "read the registered carrier",
+    );
+    let mut reshaped = before.clone();
+    reshaped.entry_type = "rule".to_string();
+
+    let refused = expect_reject(
+        served
+            .put_scoped_knowledge_entry(&scope, reshaped, before.revision)
+            .await,
+        "an anchored, relabelled served put against the carrier",
+    );
+    assert_eq!(refused.code, SpokeRejectCode::InvalidInput);
+    assert!(
+        refused.message.contains("registered carrier"),
+        "the refusal names the stored carrier shape: {refused:?}"
+    );
+
+    let after = expect_ok(
+        local.get_knowledge_entry("ke_alpha").await,
+        "read the carrier after the refusal",
+    );
+    assert_eq!(
+        serde_json::to_value(after).expect("the carrier serializes"),
+        serde_json::to_value(before).expect("the carrier serializes"),
+        "the refused put left the carrier's type, anchors and revision unchanged"
     );
 }
 

@@ -12,7 +12,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use mindcore_base::cognition::CARRIER_NAMESPACE;
 use mindcore_base::knowledge::{
-    adoption_anchor, AdoptionWritePort, KnowledgeScope, SOURCE_ANCHOR_REQUIRED,
+    adoption_anchor, AdoptionWritePort, KnowledgeScope, ADOPTION_ANCHOR_RESERVED,
+    SOURCE_ANCHOR_REQUIRED,
 };
 use mindcore_spi::{adopt_knowledge_entry, AdoptionOutcome};
 use mindcore_sqlite::{
@@ -3941,8 +3942,8 @@ async fn an_anchorless_fact_put_is_refused_and_stores_nothing() {
         Some(SOURCE_ANCHOR_REQUIRED),
         "the refusal names the missing source anchor"
     );
-    // `adoption_anchor` is payload-settable and grants no exemption: only the adoption operation,
-    // which writes through `write_entry`, may create an anchor-less copy.
+    // `adoption_anchor` is not payload-settable: only the adoption operation, which writes through
+    // `write_entry`, may create a row carrying one.
     let mut smuggled = entry_with("ke_smuggled", "smuggled anchor");
     smuggled.source_anchor = None;
     smuggled.adoption_anchor = adoption_anchor(SHARED_SCOPE, "ke_shared_gate", 1);
@@ -3959,8 +3960,8 @@ async fn an_anchorless_fact_put_is_refused_and_stores_nothing() {
             .as_ref()
             .and_then(|details| details.get("reason"))
             .and_then(Value::as_str),
-        Some(SOURCE_ANCHOR_REQUIRED),
-        "setting adoption_anchor does not bypass the Fact anchor requirement"
+        Some(ADOPTION_ANCHOR_RESERVED),
+        "a public put cannot introduce an adoption anchor"
     );
     // A create carrying an adoption anchor grants no exemption: the copy is an adoption-path write.
     let mut adopted_create = entry_with("ke_adopted_create", "a copy outside adoption");
@@ -3979,7 +3980,7 @@ async fn an_anchorless_fact_put_is_refused_and_stores_nothing() {
             .as_ref()
             .and_then(|details| details.get("reason"))
             .and_then(Value::as_str),
-        Some(SOURCE_ANCHOR_REQUIRED),
+        Some(ADOPTION_ANCHOR_RESERVED),
         "a payload adoption_anchor on a create does not bypass the gate"
     );
     // A regular Fact update needs its own anchor: the stored-row exemption is only for copies.
@@ -4055,6 +4056,64 @@ async fn an_anchorless_fact_put_is_refused_and_stores_nothing() {
     remove_database(&path);
 }
 
+/// A public create cannot mint its own adoption exemption in two writes: the create carrying both
+/// anchors is refused, so no stored adoption anchor ever arrives from a public payload, and the
+/// follow-up put that would strip the source anchor never has a row to exempt.
+#[tokio::test]
+async fn a_public_create_cannot_introduce_the_adoption_anchor() {
+    let path = database_path("adoption-anchor-reserved");
+    let store = MindStore::open(&path).await.expect("open store");
+    let port = store.knowledge(KnowledgeScope::new("wren"));
+
+    let mut forged = entry_with("ke_forged_copy", "a copy no adoption made");
+    forged.adoption_anchor = adoption_anchor(SHARED_SCOPE, "ke_shared_gate", 1);
+    let reject = match port.put_knowledge_entry(forged.clone(), None).await {
+        SpokeResult::Ok(value) => {
+            panic!("a create carrying both anchors must be refused, got {value:?}")
+        }
+        SpokeResult::Reject(reject) => reject,
+    };
+    assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
+    assert_eq!(
+        reject
+            .details
+            .as_ref()
+            .and_then(|details| details.get("reason"))
+            .and_then(Value::as_str),
+        Some(ADOPTION_ANCHOR_RESERVED),
+        "the refusal names the reserved anchor"
+    );
+
+    // The second write of the payload — its source anchor dropped — is refused as well, and no row
+    // exists for it to preserve.
+    let mut second = forged;
+    second.source_anchor = None;
+    let reject = match port.put_knowledge_entry(second, None).await {
+        SpokeResult::Ok(value) => {
+            panic!("the follow-up create must be refused, got {value:?}")
+        }
+        SpokeResult::Reject(reject) => reject,
+    };
+    assert_eq!(
+        reject
+            .details
+            .as_ref()
+            .and_then(|details| details.get("reason"))
+            .and_then(Value::as_str),
+        Some(ADOPTION_ANCHOR_RESERVED),
+        "the refused create left nothing to exempt"
+    );
+
+    let stored: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM knowledge_entries WHERE collection = 'wren'")
+            .fetch_one(&store.pool())
+            .await
+            .expect("count the collection rows");
+    assert_eq!(stored, 0, "no public write stored the forged copy");
+    store.close().await;
+    remove_database(&path);
+}
+
 /// PAC: adoption is its own operation, so an anchor-less source adopts successfully and the copy
 /// keeps `source_anchor` absent, while a public put of that very payload is still refused by name.
 #[tokio::test]
@@ -4090,14 +4149,15 @@ async fn an_anchorless_source_adopts_and_a_public_put_of_the_copy_is_still_refus
     assert_eq!(adopted.revision, Some(1));
     assert!(
         adopted.source_anchor.is_none(),
-        "the copy keeps the source's absent anchor"
+        "the copy's source_anchor is unset; its provenance is the adoption anchor"
     );
     assert!(
         adopted.adoption_anchor.is_some(),
         "the copy carries its adoption anchor"
     );
 
-    // The copy itself is updatable (above); the same payload is refused as a *create*.
+    // The copy itself is updatable (above); the same payload is refused as a *create*, because a
+    // public put may not introduce the anchor the copy's own provenance carries.
     let mut submitted = adopted.clone();
     submitted.entry_id = "ke_adopted_gate_public".to_string();
     let reject = match destination.put_knowledge_entry(submitted, None).await {
@@ -4111,8 +4171,8 @@ async fn an_anchorless_source_adopts_and_a_public_put_of_the_copy_is_still_refus
             .as_ref()
             .and_then(|details| details.get("reason"))
             .and_then(Value::as_str),
-        Some(SOURCE_ANCHOR_REQUIRED),
-        "the public put still names the missing source anchor"
+        Some(ADOPTION_ANCHOR_RESERVED),
+        "the public put cannot mint an adoption anchor"
     );
     let stored: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM knowledge_entries WHERE collection = 'wren'")
