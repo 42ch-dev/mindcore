@@ -1453,16 +1453,6 @@ fn validate_basis(
                 "basis evidence id {id} is not visible to this deliberation"
             )));
         }
-        let record = snapshot
-            .records
-            .iter()
-            .find(|record| record_id(record) == id)
-            .expect("the visibility check above found the record");
-        if !record_carries_anchor(record) {
-            return Err(invalid_verdict(format!(
-                "basis evidence id {id} carries no source anchor"
-            )));
-        }
         if !cited.iter().any(|record| record.record_id == id) {
             return Err(invalid_verdict(format!(
                 "basis evidence id {id} is not cited in record_ids"
@@ -1506,7 +1496,8 @@ fn deliberate_recommendation(object: &Map<String, Value>) -> Result<Recommendati
 }
 
 /// The exact references the verdict cites, each checked against the allowlist
-/// the snapshot authorized.
+/// the snapshot authorized; a memory record is citable only when it carries the
+/// capture anchor its `Judgment.evidence` entry will claim.
 fn deliberate_citations(
     object: &Map<String, Value>,
     request: &DeliberateRequest<'_>,
@@ -1528,6 +1519,13 @@ fn deliberate_citations(
             .iter()
             .find(|record| record_id(record) == id)
         {
+            // Every citation reaches `Judgment.evidence` as a memory reference, so the anchor is
+            // checked here, before any of them can reach a judgment or a settlement.
+            Some(record) if !record_carries_anchor(record) => {
+                return Err(invalid_verdict(format!(
+                    "record id {id} carries no source anchor"
+                )))
+            }
             Some(record) => cited.push(CitedRecord {
                 record_id: id.clone(),
                 revision: record_revision(record),
@@ -2441,14 +2439,21 @@ fn record_text(record: &RetainedRecord) -> &str {
     }
 }
 
-/// Whether the record carries at least one source anchor. A record captured without the anchor
-/// extension never has one, so a judgment resting on it is refused by proposal validation.
+/// Whether the record carries the capture anchor contract: a `source_id` and, in the `mindcore`
+/// extension namespace, the `quote_span` every capture persists. A record captured without the
+/// anchor extension never has one, so a judgment resting on it is refused by proposal validation.
 fn record_carries_anchor(record: &RetainedRecord) -> bool {
     let provenance = match record {
         RetainedRecord::LiveRecord(record) => &record.provenance,
         RetainedRecord::TombstonedRecord(record) => &record.provenance,
     };
-    !provenance.anchors.is_empty()
+    provenance.anchors.iter().any(|anchor| {
+        !anchor.source_id.is_empty()
+            && anchor.extensions.0.iter().any(|(namespace, member)| {
+                namespace.as_str() == "mindcore"
+                    && member.get("quote_span").is_some_and(Value::is_object)
+            })
+    })
 }
 
 #[cfg(test)]

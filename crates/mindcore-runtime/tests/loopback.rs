@@ -404,7 +404,9 @@ async fn anchor_record(pool: &sqlx::SqlitePool, record_id: &str) {
                 "anchors": [{
                     "schema_version": 1,
                     "source_id": format!("docs/{record_id}"),
-                    "extensions": { "mindcore": { "source_id": format!("docs/{record_id}") } }
+                    "extensions": {
+                        "mindcore": { "quote_span": { "start": 0, "end": 1 } }
+                    }
                 }],
                 "captured_by": "loopback",
                 "captured_at": NOW,

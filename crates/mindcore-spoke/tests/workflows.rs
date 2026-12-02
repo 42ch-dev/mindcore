@@ -298,7 +298,7 @@ impl Harness {
                 "anchors": [{
                     "schema_version": 1,
                     "source_id": format!("docs/{record_id}"),
-                    "extensions": { "mindcore": {} }
+                    "extensions": { "mindcore": { "quote_span": { "start": 0, "end": text.len() } } }
                 }],
                 "captured_by": "adapter",
                 "captured_at": NOW
@@ -2934,6 +2934,87 @@ async fn deliberate_commits_a_cognition_record_onto_the_carrier() {
         serde_json::to_value(&record).expect("record serializes"),
         *stored
     );
+}
+
+/// QC2-04: the provenance a capture writes is the carrier a downstream judgment reads. A record
+/// captured, promoted and then cited by a deliberation persists `source_id` and
+/// `extensions.mindcore.quote_span`, and that stored shape is what the proposal check admits when
+/// the judgment settles.
+#[tokio::test]
+async fn a_captured_record_carries_the_anchor_a_deliberation_reads() {
+    let text = "the north gate is closed at dusk";
+    let harness = Harness::open().await;
+    harness
+        .grant(&["capture", "recall", "review", "records_write"])
+        .await;
+    harness.knowledge_grant(PRINCIPAL).await;
+    harness.carrier_grant(PRINCIPAL).await;
+    harness
+        .record(
+            "rec_gate",
+            "the north gate is closed",
+            "2026-11-20T09:00:01.000Z",
+        )
+        .await;
+
+    let absorb_reasoner = FixedReasoner::new(
+        json!({ "action": "promote", "evidence_ids": ["rec_gate"] }),
+        &harness.pool,
+    );
+    let absorb_caps = MindCapabilities {
+        reasoner: Some(&absorb_reasoner),
+        policy_hook: Some(&AutoPolicy),
+        ..MindCapabilities::default()
+    };
+    let outcomes = harness
+        .absorb_binding()
+        .absorb(
+            &principal(),
+            &capture("cap_provenance", text),
+            None,
+            &absorb_caps,
+        )
+        .await
+        .expect("absorb promotes the capture");
+    let [AbsorbCandidateOutcome::Settled { record_ids, .. }] = outcomes.as_slice() else {
+        panic!("expected one settled capture, got {outcomes:?}");
+    };
+    let record_id = record_ids[0].clone();
+
+    let stored: String =
+        sqlx::query_scalar("SELECT provenance_json FROM memory_records WHERE record_id = ?")
+            .bind(&record_id)
+            .fetch_one(&harness.pool)
+            .await
+            .expect("the promoted record");
+    let provenance: Value = serde_json::from_str(&stored).expect("provenance json");
+    assert_eq!(provenance["anchors"][0]["source_id"], "docs/cap_provenance");
+    assert_eq!(
+        provenance["anchors"][0]["extensions"]["mindcore"]["quote_span"],
+        json!({ "start": 0, "end": text.len() }),
+        "the persisted anchor carries the promised quote_span"
+    );
+
+    let mut verdict = promote_verdict();
+    verdict["record_ids"] = json!([&record_id]);
+    verdict["record"]["basis"]["evidence"] =
+        json!([{ "kind": "memory_record", "namespace": "mindcore", "id": &record_id }]);
+    let reasoner = DeliberateReasoner::new(verdict, DeliberateEffect::None, &harness.pool);
+    let policy = AutoPolicy;
+    let caps = MindCapabilities {
+        reasoner: Some(&reasoner),
+        policy_hook: Some(&policy),
+        ..MindCapabilities::default()
+    };
+
+    let outcome = deliberate(&harness, &caps, long_timeout())
+        .await
+        .expect("the persisted capture anchor satisfies the judgment check");
+    let mindcore_spi::DeliberateOutcome::Settled { judgment, .. } = outcome else {
+        panic!("a judgment over the captured record settles, got {outcome:?}");
+    };
+    let judgment = serde_json::to_value(&judgment).expect("judgment serializes");
+    assert_eq!(judgment["evidence"][0]["id"], json!(&record_id));
 }
 
 #[tokio::test]
