@@ -1396,9 +1396,7 @@ fn deliberate_proposal(
     }
     let recommendation = deliberate_recommendation(object)?;
     let (cited, cited_ids) = deliberate_citations(object, request, snapshot)?;
-    if let Recommendation::Promote { .. } = &recommendation {
-        validate_citation_anchors(&cited, snapshot)?;
-    }
+    validate_citation_anchors(&cited, snapshot)?;
     let record = match recommendation {
         Recommendation::None => None,
         Recommendation::Promote { .. } => {
@@ -1417,8 +1415,8 @@ fn deliberate_proposal(
     })
 }
 
-/// Every memory citation a promoted judgment can carry must be anchored; a `none`
-/// verdict produces no judgment, so its context citations are not constrained here.
+/// Every memory citation a judgment carries must be anchored. A `none` verdict still
+/// builds a judgment whose evidence names its cited records, so the check is unconditional.
 fn validate_citation_anchors(
     cited: &[CitedRecord],
     snapshot: &DeliberateSnapshot,

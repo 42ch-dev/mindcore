@@ -2931,9 +2931,10 @@ async fn deliberate_refuses_an_unanchored_record_cited_only_in_record_ids() {
     );
 }
 
-/// A `none` verdict produces no judgment, so its context citations need not be anchored.
+/// A `none` verdict still publishes a judgment whose evidence names its cited records, so an
+/// unanchored cited-only record is refused and nothing settles.
 #[tokio::test]
-async fn deliberate_none_may_cite_an_unanchored_context_record() {
+async fn deliberate_refuses_an_unanchored_record_cited_in_a_none_verdict() {
     let mut binding = DeliberateDouble::new();
     binding
         .snapshot
@@ -2943,6 +2944,7 @@ async fn deliberate_none_may_cite_an_unanchored_context_record() {
         RetainedRecord::LiveRecord(record) => record.provenance.anchors.clear(),
         RetainedRecord::TombstonedRecord(record) => record.provenance.anchors.clear(),
     }
+    let settlements = binding.settlements();
     let workflows = SpiMindWorkflows::new(binding);
     let reasoner = DeliberateReasoner {
         verdict: json!({
@@ -2979,9 +2981,16 @@ async fn deliberate_none_may_cite_an_unanchored_context_record() {
         .deliberate(&principal(), request, None, &caps)
         .await
     {
-        Ok(_) => {}
-        other => panic!("a none verdict may cite anchorless context, got {other:?}"),
+        Err(SpiError::InvalidReasonerOutput(message)) => assert_eq!(
+            message, "record id rec_plain carries no source anchor",
+            "the refusal names the unanchored citation"
+        ),
+        other => panic!("an anchorless none citation must be refused, got {other:?}"),
     }
+    assert!(
+        settlements.lock().expect("settlements").is_empty(),
+        "a refused proposal settles nothing"
+    );
 }
 
 /// The proposal check reads the persisted capture carrier: a `source_id` and the
@@ -3452,7 +3461,7 @@ async fn deliberate_lens_refuses_a_none_recommendation() {
             "recommendation": { "kind": "none" },
             "rationale": "the evidence says nothing new",
             "evidence_ids": ["ev_test"],
-            "record_ids": []
+            "record_ids": ["rec_gate"]
         }),
         calls: Arc::new(AtomicUsize::new(0)),
     };
