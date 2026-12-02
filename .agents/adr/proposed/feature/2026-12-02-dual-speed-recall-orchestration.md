@@ -3,7 +3,7 @@
 Status: proposed — no router exists to trigger, the inputs' trigger signals are Mod products or host state a Zero-Mod kernel does not produce, and the fast-path share both assume has no source
 Date: 2026-12-02
 Scope: Who owns the decision to call the deep path — the probe, its declared inputs, the host-side modes — what the kernel exposes and refuses for it, how the trigger rate is reported without content, and why the share both inputs assume is not a target
-Related: `2026-12-02-active-recall-router-capability.md`, `2026-12-02-recall-envelope-short-id-validation.md`, `2026-12-02-mind-frame-deterministic-assembly.md`, `2026-12-02-mindframe-consumption-and-delivery-contract.md`, `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-host-profile-contract.md`, `2026-12-02-mod-lifecycle-and-data-sovereignty.md`, `2026-12-02-routing-trajectory-data-sovereignty.md`, `2026-12-02-router-benchmark-and-release-gate.md`, `2026-12-02-generic-core-and-consumer-boundary.md`
+Related: `2026-12-02-active-recall-router-capability.md`, `2026-12-02-recall-envelope-short-id-validation.md`, `2026-12-02-mind-frame-deterministic-assembly.md`, `2026-12-02-mindframe-consumption-and-delivery-contract.md`, `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-host-profile-contract.md`, `2026-12-02-mod-lifecycle-and-data-sovereignty.md`, `2026-12-02-routing-trajectory-data-sovereignty.md`, `2026-12-02-router-model-selection-and-benchmark-program.md`, `2026-12-02-generic-core-and-consumer-boundary.md`
 
 ## Problem
 
@@ -23,7 +23,7 @@ The signals do not exist where the probe is placed. PAD values are a `CognitiveM
 
 **The trigger rate is reported without content.** The host counts deep-path calls over total turns and reports the rate and the fast-path share per run — counts only. No dialogue, envelope or directive is logged to produce the figure; content logging is the trajectory rule's and needs its consent (`2026-12-02-routing-trajectory-data-sovereignty.md`).
 
-**The share is not a target.** The 70–85% fast-path share both inputs assume is not adopted: it has no source, and it moves with the probe and the surface. The benchmark record reports the measured share beside the router's ablation (`2026-12-02-router-benchmark-and-release-gate.md`). Both inputs give the probe a budget under 2 ms with no model call; that is the host's own budget, not a kernel acceptance row — the kernel's latency claim is the frame's assembly band.
+**The share is not a target.** The 70–85% fast-path share both inputs assume is not adopted: it has no source, and it moves with the probe and the surface. The benchmark programme record reports the measured share beside the router's ablation (`2026-12-02-router-model-selection-and-benchmark-program.md`). Both inputs give the probe a budget under 2 ms with no model call; that is the host's own budget, not a kernel acceptance row — the kernel's latency claim is the frame's assembly band.
 
 **Position.** Post-gate, with the router. Phase 1A builds none of it, and the Stage 1 harness calls one path on purpose.
 

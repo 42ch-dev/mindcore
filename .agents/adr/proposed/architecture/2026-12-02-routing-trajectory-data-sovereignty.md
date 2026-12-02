@@ -3,7 +3,7 @@
 Status: proposed — no sink exists, the egress grant and the forgetting list it depends on are Phase 1B, and the inputs specify a shared cross-consumer log this record refuses
 Date: 2026-12-02
 Scope: What a routing trajectory is and where it is not stored; who consents and under which grant; per-consumer isolation; retention; forgetting of logs and of trained weights; the rule that the kernel never learns from an outcome; and why nothing of it exists before Phase 1B
-Related: `2026-12-02-active-recall-router-capability.md`, `2026-12-02-recall-envelope-short-id-validation.md`, `2026-12-02-egress-policy-and-late-result-revocation.md`, `2026-12-02-quarantined-restore-and-external-forgetting.md`, `2026-12-02-mod-lifecycle-and-data-sovereignty.md`, `2026-12-02-knowledge-production-and-admission.md`, `2026-12-02-generic-core-and-consumer-boundary.md`, `2026-12-02-end-to-end-knowledge-lifecycle.md`, `2026-12-02-host-profile-contract.md`, `2026-12-02-router-benchmark-and-release-gate.md`
+Related: `2026-12-02-active-recall-router-capability.md`, `2026-12-02-recall-envelope-short-id-validation.md`, `2026-12-02-egress-policy-and-late-result-revocation.md`, `2026-12-02-quarantined-restore-and-external-forgetting.md`, `2026-12-02-mod-lifecycle-and-data-sovereignty.md`, `2026-12-02-knowledge-production-and-admission.md`, `2026-12-02-generic-core-and-consumer-boundary.md`, `2026-12-02-end-to-end-knowledge-lifecycle.md`, `2026-12-02-host-profile-contract.md`, `2026-12-02-router-model-selection-and-benchmark-program.md`
 
 ## Problem
 
@@ -17,7 +17,7 @@ Two questions the inputs leave open are the ones that matter most: a trained wei
 
 **The rule is decided before any sink exists.** Nothing here is built before Phase 1B; the decisions are recorded now so the sink is never built without them.
 
-**What a trajectory is.** One record per routed call: the envelope **as sent** — short IDs, summaries, no stable id, because the short-ID table dies with the call (`2026-12-02-recall-envelope-short-id-validation.md`) — the validated decision, and the bytes and anchor digests of any linked evidence the pack carried (`2026-12-02-linked-evidence-hydration.md`). A sample is self-contained in content, never in address: no stable id, because an id in a log lets a log reader address the ledger. There is no `domain_id` field and no outcome field. An outcome is an ordinary Memory record the consumer writes (`2026-12-02-generic-core-and-consumer-boundary.md`); whether and which outcomes may label a trajectory is the consumer's Profile rule, and joining one is the training programme's business, never the kernel's (`2026-12-02-host-profile-contract.md`).
+**What a trajectory is.** One record per routed call: the envelope **as sent** — short IDs, summaries, no stable id, because the short-ID table dies with the call (`2026-12-02-recall-envelope-short-id-validation.md`) — and the validated decision. A sample is self-contained in content, never in address: no stable id, because an id in a log lets a log reader address the ledger. There is no `domain_id` field and no outcome field. An outcome is an ordinary Memory record the consumer writes (`2026-12-02-generic-core-and-consumer-boundary.md`); whether and which outcomes may label a trajectory is the consumer's Profile rule, and joining one is the training programme's business, never the kernel's (`2026-12-02-host-profile-contract.md`).
 
 **Where it is not.** Not a Knowledge, Memory or Cognition write; not `mod_state`; not a journal row. A trajectory is an **outbound egress** — bytes leaving the kernel to a sink the host names — and it never feeds back: no read path consults it, no rank changes from it, no Mod reads it, no frame item is derived from it.
 
@@ -35,7 +35,7 @@ Two questions the inputs leave open are the ones that matter most: a trained wei
 
 **No rank-time learning.** The kernel updates nothing from an outcome at read time. Weights change only between deployments, as a new `RouterIdentity`; a rank changes only through the frame's pure inputs.
 
-**Position.** Phase 1B at the earliest — it cannot precede the egress grant, the sink destination class or the forgetting list — and Branch B. The benchmark's probe sets carry their own rights (`2026-12-02-router-benchmark-and-release-gate.md`).
+**Position.** Phase 1B at the earliest — it cannot precede the egress grant, the sink destination class or the forgetting list — and Branch B. The benchmark's probe sets carry their own rights (`2026-12-02-router-model-selection-and-benchmark-program.md`).
 
 ## Alternatives considered
 
@@ -44,7 +44,7 @@ Two questions the inputs leave open are the ones that matter most: a trained wei
 - **Store trajectories in `mod_state`.** Namespaced. Rejected: not a Mod's derived state, and the kernel must not read it.
 - **Capture by default, opt out.** More data. Rejected: the envelope is the most sensitive bytes in the system; consent precedes capture.
 - **Block the route when capture is refused.** Consistent. Rejected: the owner's refusal to log must not cost them the feature; capture observes.
-- **Stable ids in the trajectory.** Joinable. Rejected: an id in a log addresses the ledger; bytes and digests make the sample self-contained without it.
+- **Stable ids in the trajectory.** Joinable. Rejected: an id in a log addresses the ledger; the envelope as sent and the validated decision are self-contained for the sink's purpose without one, and no evidence bytes or digests are captured.
 - **A kernel `learn()` or an online weight update from outcomes.** Closes the loop. Rejected: the learning-rule refusal; the kernel changes nothing at read time.
 - **Forget trajectories by marker like the ledger.** Uniform. Rejected: a log is not monotonic storage; it is purged, and the forgetting list records the copy's state.
 - **One cross-consumer model trained on the shared log.** More data per model. Rejected: a cross-consumer model is a consent composition per consumer, never a default; the cost of sovereignty is less data per model.
