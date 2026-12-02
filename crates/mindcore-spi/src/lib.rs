@@ -29,7 +29,7 @@ pub use knowledge::{
 };
 pub use retrieval::{
     ChannelReadiness, RetrievalCandidate, RetrievalChannel, RetrievalInput, RetrievalReadiness,
-    RetrievalResponse,
+    RetrievalResponse, VectorQuery, VisibleSet,
 };
 pub use workflows::{
     page_fact, snapshot_fact, AbsorbSnapshot, CandidateLifecycle, CaptureOutcome,

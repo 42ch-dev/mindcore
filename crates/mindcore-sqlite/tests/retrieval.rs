@@ -1,4 +1,4 @@
-//! The retrieval channel over the projected section rows: the visible candidate set, the
+//! The retrieval channel over the projected section rows: the admitted visible set, the
 //! per-document cap, the two channels and their reciprocal-rank fusion (HKX 62–70).
 //!
 //! Every case seeds the projection rows directly — the projection's own statements are tested
@@ -8,8 +8,9 @@ use sqlx::SqlitePool;
 use tempfile::TempDir;
 
 use mindcore_spi::retrieval::{
-    ChannelReadiness, RetrievalChannel, RetrievalInput, RetrievalResponse,
+    ChannelReadiness, RetrievalChannel, RetrievalInput, RetrievalResponse, VectorQuery, VisibleSet,
 };
+use mindcore_spi::EmbeddingIdentity;
 use mindcore_sqlite::projection::{
     read_cursor, read_document, replace_document, DocumentIndexRow, DocumentRow, ProjectionRows,
     SectionIndexRow, SectionRow, VectorRow,
@@ -26,13 +27,18 @@ const DIGEST: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const PROBE_QUERY: &str = "alpha";
 const PROBE_K: usize = 4;
 const PROBE_ENV: &str = "MINDCORE_RETRIEVAL_PROBE_DB";
+const PROBE_SECTIONS: &[&str] = &["s1", "s2"];
+/// The seeded probe corpus: three documents of `mind_a`, two sections each.
+const PROBE_DOCUMENTS: &[&str] = &["spec.a", "spec.b", "spec.c"];
 
 struct Seed<'a> {
     section_id: &'a str,
     kind: &'a str,
     text: &'a str,
     tokens: &'a str,
-    vector: Option<Vec<f32>>,
+    /// The components and the embedding model they were produced under, when the section has a
+    /// vector row.
+    vector: Option<(Vec<f32>, &'a str)>,
 }
 
 fn projection(collection: &str, entry_id: &str, seeds: &[Seed<'_>]) -> ProjectionRows {
@@ -58,11 +64,11 @@ fn projection(collection: &str, entry_id: &str, seeds: &[Seed<'_>]) -> Projectio
             text: seed.text.to_string(),
             tokens: seed.tokens.to_string(),
         });
-        if let Some(vector) = &seed.vector {
+        if let Some((vector, model)) = &seed.vector {
             vectors.push(VectorRow {
                 section_id: seed.section_id.to_string(),
                 provider: "p".to_string(),
-                model: "m".to_string(),
+                model: model.to_string(),
                 model_version: "1".to_string(),
                 dimensions: vector.len() as u64,
                 embedding: expect_ok(encode_vector(vector), "an encoded fixture vector"),
@@ -100,6 +106,79 @@ fn note<'a>(section_id: &'a str, tokens: &'a str) -> Seed<'a> {
     }
 }
 
+fn vector_note<'a>(
+    section_id: &'a str,
+    tokens: &'a str,
+    vector: Vec<f32>,
+    model: &'a str,
+) -> Seed<'a> {
+    Seed {
+        section_id,
+        kind: "note",
+        text: "fixture body",
+        tokens,
+        vector: Some((vector, model)),
+    }
+}
+
+/// The admitted set a test names explicitly: `(entry_id, section ids)`.
+fn visible(entries: &[(&str, &[&str])]) -> VisibleSet {
+    let mut set = VisibleSet::new();
+    for (entry_id, sections) in entries {
+        for section in *sections {
+            set.admit(*entry_id, *section);
+        }
+    }
+    set
+}
+
+fn identity(model: &str) -> EmbeddingIdentity {
+    EmbeddingIdentity {
+        provider_id: "p".to_string(),
+        model_id: model.to_string(),
+        model_version: "1".to_string(),
+        dim: 2,
+    }
+}
+
+fn input(text: &str, k: usize, cap: usize, visible: VisibleSet) -> RetrievalInput {
+    RetrievalInput {
+        text: text.to_string(),
+        query: None,
+        k,
+        per_document_cap: cap,
+        visible,
+    }
+}
+
+fn vector_input(
+    text: &str,
+    k: usize,
+    cap: usize,
+    visible: VisibleSet,
+    vector: Vec<f32>,
+    model: &str,
+) -> RetrievalInput {
+    RetrievalInput {
+        text: text.to_string(),
+        query: Some(VectorQuery {
+            vector,
+            identity: identity(model),
+        }),
+        k,
+        per_document_cap: cap,
+        visible,
+    }
+}
+
+fn probe_visible() -> VisibleSet {
+    let entries: Vec<(&str, &[&str])> = PROBE_DOCUMENTS
+        .iter()
+        .map(|entry_id| (*entry_id, PROBE_SECTIONS))
+        .collect();
+    visible(&entries)
+}
+
 async fn store(temp: &TempDir, name: &str) -> MindStore {
     MindStore::open(&temp.path().join(name))
         .await
@@ -122,15 +201,6 @@ async fn search(
     match channel.search(collection, input).await {
         SpokeResult::Ok(response) => response,
         SpokeResult::Reject(reject) => panic!("the query was refused: {reject:?}"),
-    }
-}
-
-fn input(text: &str, k: usize, cap: usize) -> RetrievalInput {
-    RetrievalInput {
-        text: text.to_string(),
-        query_vec: None,
-        k,
-        per_document_cap: cap,
     }
 }
 
@@ -190,7 +260,8 @@ async fn the_lexical_channel_returns_k_rows_inside_the_requested_collection() {
     }
 
     let channel = SqliteRetrieval::new(pool.clone());
-    let response = search(&channel, "mind_a", &input(PROBE_QUERY, 3, 8)).await;
+    let in_a = visible(&[("spec.a", PROBE_SECTIONS), ("spec.b", PROBE_SECTIONS)]);
+    let response = search(&channel, "mind_a", &input(PROBE_QUERY, 3, 8, in_a)).await;
     assert_eq!(response.candidates.len(), 3);
     assert!(
         response
@@ -201,12 +272,74 @@ async fn the_lexical_channel_returns_k_rows_inside_the_requested_collection() {
         order(&response)
     );
 
-    let other = search(&channel, "mind_b", &input(PROBE_QUERY, 3, 8)).await;
+    let in_b = visible(&[
+        ("spec.c", PROBE_SECTIONS),
+        ("spec.d", PROBE_SECTIONS),
+        ("spec.e", PROBE_SECTIONS),
+    ]);
+    let other = search(&channel, "mind_b", &input(PROBE_QUERY, 3, 8, in_b)).await;
     assert_eq!(other.candidates.len(), 3);
     assert!(other
         .candidates
         .iter()
         .all(|candidate| candidate.collection == "mind_b"));
+}
+
+/// Only the caller's admitted sections rank: a hidden same-collection section is neither returned
+/// nor counted, takes no cap slot and moves no statistic (HKX:27,63–65).
+#[tokio::test]
+async fn only_admitted_sections_rank_and_a_hidden_one_moves_no_score_or_cap_slot() {
+    let temp = TempDir::new().expect("temporary root");
+    let partial = store(&temp, "partial").await.pool();
+    let admitted_only = store(&temp, "admitted_only").await.pool();
+    // `s1` and `s3` are hidden and strongly matching; only `s2` and `s4` are admitted.
+    seed(
+        &partial,
+        &projection(
+            "mind_a",
+            "spec.a",
+            &[
+                note("s1", r#"{"alpha":[0,1,2,3,4,5,6,7,8,9]}"#),
+                note("s2", r#"{"alpha":[0]}"#),
+                note("s3", r#"{"alpha":[0,1,2,3,4,5]}"#),
+                note("s4", r#"{"alpha":[0,1]}"#),
+            ],
+        ),
+    )
+    .await;
+    seed(
+        &admitted_only,
+        &projection(
+            "mind_a",
+            "spec.a",
+            &[
+                note("s2", r#"{"alpha":[0]}"#),
+                note("s4", r#"{"alpha":[0,1]}"#),
+            ],
+        ),
+    )
+    .await;
+    let admitted = visible(&[("spec.a", &["s2", "s4"])]);
+
+    // Cap 1: only the first *admitted* section may occupy the slot.
+    let response = search(
+        &SqliteRetrieval::new(partial),
+        "mind_a",
+        &input(PROBE_QUERY, 10, 1, admitted.clone()),
+    )
+    .await;
+    let reference = search(
+        &SqliteRetrieval::new(admitted_only),
+        "mind_a",
+        &input(PROBE_QUERY, 10, 1, admitted),
+    )
+    .await;
+    assert_eq!(
+        response.candidates, reference.candidates,
+        "a hidden section moves no score and takes no cap slot"
+    );
+    assert_eq!(response.readiness.truncated, reference.readiness.truncated);
+    assert_eq!(order(&response), ["mind_a/spec.a/s2"]);
 }
 
 /// A hard-rule section is never a candidate and never a statistic: the same corpus with and
@@ -237,16 +370,17 @@ async fn a_reserved_rule_section_never_enters_the_ranked_set_or_its_statistics()
     }));
     seed(&with, &projection("mind_a", "spec.a", &ruled)).await;
 
+    let all = visible(&[("spec.a", &["s0", "s1", "s2"])]);
     let plain = search(
         &SqliteRetrieval::new(without),
         "mind_a",
-        &input(PROBE_QUERY, 10, 8),
+        &input(PROBE_QUERY, 10, 8, all.clone()),
     )
     .await;
     let ranked = search(
         &SqliteRetrieval::new(with),
         "mind_a",
-        &input(PROBE_QUERY, 10, 8),
+        &input(PROBE_QUERY, 10, 8, all),
     )
     .await;
     assert_eq!(plain, ranked);
@@ -303,19 +437,25 @@ async fn a_document_the_read_path_would_reindex_is_never_ranked() {
     .expect("the hidden document exists");
     assert_ne!(cursor.version, document.document.version);
 
-    let visible = search(
+    // `spec.hidden` is admitted, so only the projection predicate can exclude it.
+    let admitted = visible(&[
+        ("spec.a", PROBE_SECTIONS),
+        ("spec.b", PROBE_SECTIONS),
+        ("spec.hidden", &["s1"]),
+    ]);
+    let visible_response = search(
         &SqliteRetrieval::new(plain),
         "mind_a",
-        &input(PROBE_QUERY, 10, 8),
+        &input(PROBE_QUERY, 10, 8, admitted.clone()),
     )
     .await;
     let hidden_present = search(
         &SqliteRetrieval::new(stale),
         "mind_a",
-        &input(PROBE_QUERY, 10, 8),
+        &input(PROBE_QUERY, 10, 8, admitted),
     )
     .await;
-    assert_eq!(visible, hidden_present);
+    assert_eq!(visible_response, hidden_present);
 }
 
 /// The cap truncates the candidate list before scoring — the kept set's scores equal a corpus
@@ -334,26 +474,28 @@ async fn the_per_document_cap_truncates_before_scoring_and_reports_the_count() {
     ];
     seed(&capped, &projection("mind_a", "spec.long", &sections)).await;
     seed(&kept, &projection("mind_a", "spec.long", &sections[..2])).await;
+    let all = visible(&[("spec.long", &["s1", "s2", "s3", "s4", "s5"])]);
+    let pair = visible(&[("spec.long", &["s1", "s2"])]);
 
     let response = search(
         &SqliteRetrieval::new(capped),
         "mind_a",
-        &input(PROBE_QUERY, 10, 2),
+        &input(PROBE_QUERY, 10, 2, all),
     )
     .await;
     let truncated_only = search(
         &SqliteRetrieval::new(kept),
         "mind_a",
-        &input(PROBE_QUERY, 10, 2),
+        &input(PROBE_QUERY, 10, 2, pair),
     )
     .await;
     assert_eq!(response.readiness.truncated, 3);
     assert_eq!(response.candidates, truncated_only.candidates);
     assert_eq!(response.candidates.len(), 2);
-    assert!(truncated_only.readiness.truncated == 0);
+    assert_eq!(truncated_only.readiness.truncated, 0);
 }
 
-/// No `query_vec` means no vector channel: the lexical ranking is served alone and the readiness
+/// No query vector means no vector channel: the lexical ranking is served alone and the readiness
 /// flag says so (HKX:68). Nothing on this path holds a provider.
 #[tokio::test]
 async fn without_a_query_vector_the_vector_channel_is_unavailable() {
@@ -364,11 +506,12 @@ async fn without_a_query_vector_the_vector_channel_is_unavailable() {
         &projection("mind_a", "spec.a", &[note("s1", r#"{"alpha":[0]}"#)]),
     )
     .await;
+    let admitted = visible(&[("spec.a", &["s1"])]);
 
     let response = search(
         &SqliteRetrieval::new(pool.clone()),
         "mind_a",
-        &input(PROBE_QUERY, 5, 8),
+        &input(PROBE_QUERY, 5, 8, admitted.clone()),
     )
     .await;
     assert_eq!(response.readiness.lexical, ChannelReadiness::Served);
@@ -377,35 +520,32 @@ async fn without_a_query_vector_the_vector_channel_is_unavailable() {
 
     // The same holds when the caller supplies a vector but the projection stores none: the
     // production projection writes an empty vector set, and the query must still be served.
-    let mut with_vector = input(PROBE_QUERY, 5, 8);
-    with_vector.query_vec = Some(vec![1.0, 0.0]);
-    let response = search(&SqliteRetrieval::new(pool), "mind_a", &with_vector).await;
+    let response = search(
+        &SqliteRetrieval::new(pool),
+        "mind_a",
+        &vector_input(PROBE_QUERY, 5, 8, admitted, vec![1.0, 0.0], "m"),
+    )
+    .await;
     assert_eq!(response.readiness.vector, ChannelReadiness::Unavailable);
     assert_eq!(response.candidates.len(), 1);
 }
 
-/// Both channels rank the candidate set and the fusion reorders them: B's vector first place
-/// lifts it over A's lexical first place, with C second on both.
+/// Both channels rank the admitted set and the fusion reorders them: B's vector first place lifts
+/// it over A's lexical first place, with C second on both.
 #[tokio::test]
 async fn the_two_channels_fuse_by_reciprocal_rank_with_a_stable_tie_break() {
     let temp = TempDir::new().expect("temporary root");
     let pool = store(&temp, "fused").await.pool();
-    let with_vector = |section_id, tokens, vector: Vec<f32>| Seed {
-        section_id,
-        kind: "note",
-        text: "fixture body",
-        tokens,
-        vector: Some(vector),
-    };
     seed(
         &pool,
         &projection(
             "mind_a",
             "spec.a",
-            &[with_vector(
+            &[vector_note(
                 "s1",
                 r#"{"alpha":[0,1,2]}"#,
                 vec![0.3, 0.953939],
+                "m",
             )],
         ),
     )
@@ -415,7 +555,7 @@ async fn the_two_channels_fuse_by_reciprocal_rank_with_a_stable_tie_break() {
         &projection(
             "mind_a",
             "spec.b",
-            &[with_vector("s1", r#"{"alpha":[0,1]}"#, vec![1.0, 0.0])],
+            &[vector_note("s1", r#"{"alpha":[0,1]}"#, vec![1.0, 0.0], "m")],
         ),
     )
     .await;
@@ -424,14 +564,22 @@ async fn the_two_channels_fuse_by_reciprocal_rank_with_a_stable_tie_break() {
         &projection(
             "mind_a",
             "spec.c",
-            &[with_vector("s1", r#"{"alpha":[0]}"#, vec![0.6, 0.8])],
+            &[vector_note("s1", r#"{"alpha":[0]}"#, vec![0.6, 0.8], "m")],
         ),
     )
     .await;
 
-    let mut query = input(PROBE_QUERY, 10, 8);
-    query.query_vec = Some(vec![1.0, 0.0]);
-    let response = search(&SqliteRetrieval::new(pool), "mind_a", &query).await;
+    let admitted = visible(&[
+        ("spec.a", &["s1"]),
+        ("spec.b", &["s1"]),
+        ("spec.c", &["s1"]),
+    ]);
+    let response = search(
+        &SqliteRetrieval::new(pool),
+        "mind_a",
+        &vector_input(PROBE_QUERY, 10, 8, admitted, vec![1.0, 0.0], "m"),
+    )
+    .await;
     assert_eq!(response.readiness.vector, ChannelReadiness::Served);
     assert_eq!(
         order(&response),
@@ -451,6 +599,46 @@ async fn the_two_channels_fuse_by_reciprocal_rank_with_a_stable_tie_break() {
     }
 }
 
+/// Stored vectors are compared only under the query's pinned identity: same-dimension rows from
+/// another model are never mixed into the vector channel (HKX:24,33,36).
+#[tokio::test]
+async fn a_vector_under_another_identity_is_never_compared_or_fused() {
+    let temp = TempDir::new().expect("temporary root");
+    let pool = store(&temp, "identity").await.pool();
+    seed(
+        &pool,
+        &projection(
+            "mind_a",
+            "spec.a",
+            &[vector_note("s1", r#"{"beta":[0]}"#, vec![1.0, 0.0], "m1")],
+        ),
+    )
+    .await;
+    seed(
+        &pool,
+        &projection(
+            "mind_a",
+            "spec.b",
+            &[vector_note("s1", r#"{"beta":[0]}"#, vec![0.0, 1.0], "m2")],
+        ),
+    )
+    .await;
+
+    let admitted = visible(&[("spec.a", &["s1"]), ("spec.b", &["s1"])]);
+    let response = search(
+        &SqliteRetrieval::new(pool),
+        "mind_a",
+        &vector_input(PROBE_QUERY, 10, 8, admitted, vec![1.0, 0.0], "m1"),
+    )
+    .await;
+    assert_eq!(response.readiness.vector, ChannelReadiness::Served);
+    assert_eq!(
+        order(&response),
+        ["mind_a/spec.a/s1"],
+        "the other model's same-dimension row is not fused"
+    );
+}
+
 /// A vector under another dimension is never compared or mixed; with no comparable row the
 /// channel is unavailable rather than guessing.
 #[tokio::test]
@@ -462,20 +650,23 @@ async fn a_vector_under_another_dimension_is_not_compared() {
         &projection(
             "mind_a",
             "spec.a",
-            &[Seed {
-                section_id: "s1",
-                kind: "note",
-                text: "fixture body",
-                tokens: r#"{"alpha":[0]}"#,
-                vector: Some(vec![1.0, 0.0, 0.0]),
-            }],
+            &[vector_note(
+                "s1",
+                r#"{"alpha":[0]}"#,
+                vec![1.0, 0.0, 0.0],
+                "m",
+            )],
         ),
     )
     .await;
+    let admitted = visible(&[("spec.a", &["s1"])]);
 
-    let mut query = input(PROBE_QUERY, 5, 8);
-    query.query_vec = Some(vec![1.0, 0.0]);
-    let response = search(&SqliteRetrieval::new(pool), "mind_a", &query).await;
+    let response = search(
+        &SqliteRetrieval::new(pool),
+        "mind_a",
+        &vector_input(PROBE_QUERY, 5, 8, admitted, vec![1.0, 0.0], "m"),
+    )
+    .await;
     assert_eq!(response.readiness.vector, ChannelReadiness::Unavailable);
     assert_eq!(
         response.candidates.len(),
@@ -502,20 +693,18 @@ async fn equal_fused_scores_break_on_document_identity() {
         &projection(
             "mind_a",
             "spec.a",
-            &[Seed {
-                section_id: "s1",
-                kind: "note",
-                text: "fixture body",
-                tokens: r#"{"beta":[0]}"#,
-                vector: Some(vec![1.0, 0.0]),
-            }],
+            &[vector_note("s1", r#"{"beta":[0]}"#, vec![1.0, 0.0], "m")],
         ),
     )
     .await;
 
-    let mut query = input(PROBE_QUERY, 10, 8);
-    query.query_vec = Some(vec![1.0, 0.0]);
-    let response = search(&SqliteRetrieval::new(pool), "mind_a", &query).await;
+    let admitted = visible(&[("spec.a", &["s1"]), ("spec.z", &["s1"])]);
+    let response = search(
+        &SqliteRetrieval::new(pool),
+        "mind_a",
+        &vector_input(PROBE_QUERY, 10, 8, admitted, vec![1.0, 0.0], "m"),
+    )
+    .await;
     assert_eq!(
         order(&response),
         ["mind_a/spec.a/s1", "mind_a/spec.z/s1"],
@@ -532,7 +721,7 @@ async fn the_same_query_returns_the_same_order_in_two_processes() {
     let path = temp.path().join("probe.db");
     let store = MindStore::open(&path).await.expect("a migrated store");
     let pool = store.pool();
-    for entry in ["spec.a", "spec.b", "spec.c"] {
+    for entry in PROBE_DOCUMENTS {
         seed(
             &pool,
             &projection(
@@ -550,7 +739,7 @@ async fn the_same_query_returns_the_same_order_in_two_processes() {
         &search(
             &SqliteRetrieval::new(pool),
             "mind_a",
-            &input(PROBE_QUERY, PROBE_K, 8),
+            &input(PROBE_QUERY, PROBE_K, 8, probe_visible()),
         )
         .await,
     );
@@ -597,7 +786,7 @@ async fn retrieval_child_probe() {
     let response = search(
         &SqliteRetrieval::new(pool),
         "mind_a",
-        &input(PROBE_QUERY, PROBE_K, 8),
+        &input(PROBE_QUERY, PROBE_K, 8, probe_visible()),
     )
     .await;
     println!("ORDER:{}", order(&response).join(","));

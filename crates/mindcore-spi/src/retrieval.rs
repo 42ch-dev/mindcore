@@ -1,20 +1,88 @@
 //! The retrieval channel contract the frame consumes: one query over one collection's projected
 //! section rows.
 //!
-//! The channel ranks the visible candidate set and nothing else. A candidate is identified by
-//! `(collection, entry_id, section_id)` and carries no `DocumentRef`: a ranked section is not yet a
-//! routing target, and qualified document references arrive with the admitted read set (S6), not
-//! here. The caller admits the scope and names the admitted primary collection, so a query can
-//! return nothing outside it.
+//! The channel ranks the caller's admitted visible set and nothing else. The serving face computes
+//! that set from the caller's admission and the read path's suppression decision and supplies it
+//! with the query, so a section it does not name can never be returned, counted, capped or scored.
+//! A candidate is identified by `(collection, entry_id, section_id)` and carries no `DocumentRef`:
+//! a ranked section is not yet a routing target, and qualified document references arrive with the
+//! admitted read set (S6), not here. The caller also names the admitted primary collection, so a
+//! query can return nothing outside it.
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
 use spoke_operations::SpokeResult;
+
+use crate::EmbeddingIdentity;
 
 /// The reserved hard-rule section kinds, loaded whole by the frame and never ranked (HCR).
 pub const HARD_RULE_KINDS: [&str; 2] = ["rule", "rule.waivable"];
 
 /// The reserved hard-rule Fact `entry_type` (HCR).
 pub const HARD_RULE_ENTRY_TYPE: &str = "rule";
+
+/// The sections one query may disclose, as the serving face decided them.
+///
+/// A section is named by its document (`entry_id`) and its `section_id` inside the query's
+/// collection. Membership is the admission **and** suppression decision: a section the caller is
+/// not admitted to, or one a valid successor suppresses, is absent. The set is fail-closed — the
+/// empty set discloses nothing — so a caller that has not computed it gets no result rather than a
+/// collection-wide one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VisibleSet {
+    sections: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl VisibleSet {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Admit one section of one document.
+    pub fn admit(&mut self, entry_id: impl Into<String>, section_id: impl Into<String>) {
+        self.sections
+            .entry(entry_id.into())
+            .or_default()
+            .insert(section_id.into());
+    }
+
+    /// Whether this query may disclose the section.
+    pub fn contains(&self, entry_id: &str, section_id: &str) -> bool {
+        self.sections
+            .get(entry_id)
+            .is_some_and(|sections| sections.contains(section_id))
+    }
+
+    pub fn len(&self) -> usize {
+        self.sections.values().map(BTreeSet::len).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.sections.is_empty()
+    }
+}
+
+impl FromIterator<(String, String)> for VisibleSet {
+    fn from_iter<I: IntoIterator<Item = (String, String)>>(items: I) -> Self {
+        let mut visible = Self::new();
+        for (entry_id, section_id) in items {
+            visible.admit(entry_id, section_id);
+        }
+        visible
+    }
+}
+
+/// The query embedding and the identity it was produced under.
+///
+/// The pair travels together so a vector is never compared outside the identity that produced it:
+/// a stored row is comparable only when its provider, model, model version and dimension all equal
+/// this identity's.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VectorQuery {
+    pub vector: Vec<f32>,
+    pub identity: EmbeddingIdentity,
+}
 
 /// One retrieval query, in the shape the frame supplies it.
 #[derive(Clone, Debug, PartialEq)]
@@ -23,12 +91,14 @@ pub struct RetrievalInput {
     pub text: String,
     /// The query embedding. `None` skips the vector channel, and the lexical ranking is fused
     /// alone.
-    pub query_vec: Option<Vec<f32>>,
+    pub query: Option<VectorQuery>,
     /// How many candidates the fused ranking returns.
     pub k: usize,
     /// The most sections one document may contribute to the candidate list. It is applied before
     /// any score, and what it removes is reported rather than refused.
     pub per_document_cap: usize,
+    /// The sections this query may disclose; nothing outside it is a candidate.
+    pub visible: VisibleSet,
 }
 
 /// One ranked section.
@@ -46,7 +116,8 @@ pub struct RetrievalCandidate {
 pub enum ChannelReadiness {
     /// The channel ranked the visible candidate set.
     Served,
-    /// The channel has nothing to rank for this query — no `query_vec`, or no vector row.
+    /// The channel has nothing to rank for this query — no query vector, or no vector row under
+    /// the query's identity.
     Unavailable,
 }
 
@@ -55,7 +126,7 @@ pub enum ChannelReadiness {
 pub struct RetrievalReadiness {
     pub lexical: ChannelReadiness,
     pub vector: ChannelReadiness,
-    /// How many candidates the per-document cap removed before scoring.
+    /// How many admitted candidates the per-document cap removed before scoring.
     pub truncated: usize,
 }
 
@@ -68,12 +139,12 @@ pub struct RetrievalResponse {
 
 /// The ranking channel one query runs over one collection.
 ///
-/// No provider sits on this path: the caller supplies `query_vec` when it has one. A query
-/// without it is served lexically and reports the vector channel [`ChannelReadiness::Unavailable`],
-/// so the same inputs give the same order without a model call.
+/// No provider sits on this path: the caller supplies the query embedding and its identity when
+/// it has one. A query without it is served lexically and reports the vector channel
+/// [`ChannelReadiness::Unavailable`], so the same inputs give the same order without a model call.
 #[async_trait]
 pub trait RetrievalChannel: Send + Sync {
-    /// Rank `collection`'s visible sections against `input`.
+    /// Rank `collection`'s admitted sections against `input`.
     async fn search(
         &self,
         collection: &str,

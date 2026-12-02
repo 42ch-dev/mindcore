@@ -9,17 +9,56 @@
 //! with its stored payload and its `source_anchor` exactly as stored, so the anchor round-trips
 //! and a packed item can be walked back to the bytes it came from.
 //!
+//! **Suppression is the caller's decision.** A reserved-kind section is returned only when the
+//! caller's [`RuleSuppression`] says it is applicable. A section a valid successor retires, or one
+//! the caller is not admitted to, is dropped; a section whose suppression is undecidable is not
+//! returned as applicable and is named in [`HardRules::conflicts`], so the assembly caller can set
+//! `conflict_pending` (HCR:35,85; RPS). The trait keeps this module independent of the lineage
+//! index: the T-W-backed implementation is supplied by the frame assembly that owns migration
+//! `0008`'s tables.
+//!
+//! **A stale projection is a refusal.** Every reserved-kind section requires a cursor naming the
+//! document row it was compiled from. A missing or disagreeing cursor makes the load refuse by
+//! name, because the alternative is a usable-looking rule set that silently lost a rule.
+//!
 //! The reader names one collection — the admitted scope's primary collection — and every statement
 //! is bound to it. A rule in a shared collection is not the primary collection's and is not read
 //! before the admitted read set exists (S6).
 
 use std::collections::BTreeMap;
 
+use async_trait::async_trait;
 use mindcore_spi::knowledge::{DocumentRef, DocumentStore, DocumentVersion};
 use mindcore_spi::retrieval::{HARD_RULE_ENTRY_TYPE, HARD_RULE_KINDS};
 use serde_json::Value;
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
 use sqlx::{Row, SqlitePool};
+
+/// The caller's decision for one reserved-kind section.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Suppression {
+    /// Admitted and not suppressed: the rule applies.
+    Applicable,
+    /// Not disclosed, or retired by a valid successor: the rule is not loaded.
+    Suppressed,
+    /// Suppression cannot be decided: the rule is not applicable and is reported instead.
+    Conflict,
+}
+
+/// The caller's section-level admission and suppression decision.
+///
+/// The frame assembly supplies the implementation over the read path's suppression index (the
+/// T-W-backed `Supersedes` and revocation state) and the caller's admitted set. A refused decision
+/// refuses the whole load: a rule set is never assembled from a partial decision.
+#[async_trait]
+pub trait RuleSuppression: Send + Sync {
+    async fn decide(
+        &self,
+        collection: &str,
+        entry_id: &str,
+        section_id: &str,
+    ) -> SpokeResult<Suppression>;
+}
 
 /// One reserved-kind section, hydrated at the pinned projection version.
 #[derive(Clone, Debug, PartialEq)]
@@ -45,30 +84,39 @@ pub struct RuleFact {
     pub payload: Value,
 }
 
-/// Every applicable hard rule of one collection.
+/// One reserved-kind section whose suppression could not be decided.
+///
+/// It is excluded from [`HardRules::sections`]: an undecidable rule is not applicable. The
+/// assembly caller reports it (HCR's `conflict_pending`) instead of packing it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuleConflict {
+    pub collection: String,
+    pub entry_id: String,
+    pub section_id: String,
+}
+
+/// Every applicable hard rule of one collection, plus the rules it could not decide.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HardRules {
     pub collection: String,
     pub sections: Vec<RuleSection>,
     pub facts: Vec<RuleFact>,
+    pub conflicts: Vec<RuleConflict>,
 }
 
-/// The reserved-kind sections of one collection, at the version their projection names.
+/// The reserved-kind sections of one collection, with the document row and its cursor.
 ///
-/// The join is the projection's own visibility rule: the document row and its cursor must name
-/// the same version, commit and compiler, or the rows beside them are not the ones a read would
-/// serve. Index readiness is not required — a rule's bytes come from the store, not the lexical
-/// index — so a partially indexed document still supplies its rules.
+/// The cursor is joined as an optional row: a missing or disagreeing cursor is a decision in
+/// `load_hard_rules`, not a row the statement silently discards. Index readiness is not required —
+/// a rule's bytes come from the store, not the lexical index.
 const RULE_SECTIONS: &str = "\
 SELECT s.collection, s.entry_id, s.section_id, s.kind, s.byte_start, s.byte_end, s.span_digest, \
-       d.version \
+       d.version, d.commit_sha, d.compiler, \
+       c.projected_version, c.projected_commit, c.compiler_version \
 FROM sections s \
 JOIN documents d ON d.collection = s.collection AND d.entry_id = s.entry_id \
-JOIN projection_cursors c ON c.collection = d.collection AND c.entry_id = d.entry_id \
+LEFT JOIN projection_cursors c ON c.collection = d.collection AND c.entry_id = d.entry_id \
 WHERE s.collection = ?1 \
-  AND c.projected_version = d.version \
-  AND c.projected_commit = d.commit_sha \
-  AND c.compiler_version = d.compiler \
 ORDER BY s.entry_id, s.byte_start, s.section_id";
 
 /// The live Facts of one collection whose payload carries the reserved `entry_type`.
@@ -91,6 +139,7 @@ pub async fn load_hard_rules(
     pool: &SqlitePool,
     store: &dyn DocumentStore,
     collection: &str,
+    suppression: &dyn RuleSuppression,
 ) -> SpokeResult<HardRules> {
     let rows = match sqlx::query(RULE_SECTIONS)
         .bind(collection)
@@ -102,6 +151,7 @@ pub async fn load_hard_rules(
     };
     let mut blobs: BTreeMap<(String, u64), Vec<u8>> = BTreeMap::new();
     let mut sections = Vec::new();
+    let mut conflicts = Vec::new();
     for row in &rows {
         let kind: String = row.get("kind");
         if !HARD_RULE_KINDS.contains(&kind.as_str()) {
@@ -113,6 +163,32 @@ pub async fn load_hard_rules(
             Ok(version) => version,
             Err(_) => return corrupt("version", "it is not a positive version number"),
         };
+        // A rule is only loadable from a projection that still names the document row it was
+        // compiled from; anything else is a refusal, never a silently incomplete rule set.
+        if let Err(detail) = cursor_agrees(row) {
+            return spoke_reject(
+                SpokeRejectCode::InternalError,
+                format!(
+                    "rule section {collection}/{entry_id}/{section_id} cannot be loaded: the \
+                     document's projection {detail}, so the rule set would be incomplete"
+                ),
+                None,
+            );
+        }
+        match suppression.decide(collection, &entry_id, &section_id).await {
+            SpokeResult::Ok(Suppression::Applicable) => {}
+            SpokeResult::Ok(Suppression::Suppressed) => continue,
+            SpokeResult::Ok(Suppression::Conflict) => {
+                conflicts.push(RuleConflict {
+                    collection: collection.to_string(),
+                    entry_id,
+                    section_id,
+                });
+                continue;
+            }
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        }
+
         let byte_start = match usize::try_from(row.get::<i64, _>("byte_start")) {
             Ok(offset) => offset,
             Err(_) => return corrupt("byte_start", "it is not a byte offset"),
@@ -216,7 +292,43 @@ pub async fn load_hard_rules(
         collection: collection.to_string(),
         sections,
         facts,
+        conflicts,
     })
+}
+
+/// Whether the rule document's cursor names the document row beside it.
+///
+/// `Ok` when the triple agrees; `Err` carries what the cursor says instead, for the refusal text.
+/// A partial cursor row is corruption this layer never writes.
+fn cursor_agrees(row: &sqlx::sqlite::SqliteRow) -> Result<(), String> {
+    let version: i64 = row.get("version");
+    let commit: String = row.get("commit_sha");
+    let compiler: String = row.get("compiler");
+    let (projected_version, projected_commit, projected_compiler) = match (
+        row.try_get::<Option<i64>, _>("projected_version"),
+        row.try_get::<Option<String>, _>("projected_commit"),
+        row.try_get::<Option<String>, _>("compiler_version"),
+    ) {
+        (Ok(Some(projected_version)), Ok(Some(projected_commit)), Ok(Some(projected_compiler))) => {
+            (projected_version, projected_commit, projected_compiler)
+        }
+        (Ok(None), Ok(None), Ok(None)) => {
+            return Err(format!(
+                "has no cursor for the row's version {version}, commit {commit}, compiler \
+                 {compiler}"
+            ));
+        }
+        _ => return Err("carries no readable cursor for the document row".to_string()),
+    };
+    if projected_version == version && projected_commit == commit && projected_compiler == compiler
+    {
+        return Ok(());
+    }
+    Err(format!(
+        "names version {projected_version}, commit {projected_commit}, compiler \
+         {projected_compiler} instead of the row's version {version}, commit {commit}, compiler \
+         {compiler}"
+    ))
 }
 
 /// BLAKE3-128 of `bytes` as 32 lowercase hex: the value `sections.span_digest` stores, rendered by

@@ -1,16 +1,17 @@
 //! Ranked retrieval over one collection's projected section rows.
 //!
 //! The candidate list is decided by one statement and filtered before any score: the section's
-//! document must be a fully indexed projection whose cursor names the document row beside it, and
-//! a reserved hard-rule kind is removed. Statistics are computed over those candidates only, so a
-//! row outside the set — another collection, a stale cursor, a rule — changes no visible score.
-//! The per-document cap then truncates the list before scoring and reports what it removed; it
-//! never refuses the query.
+//! document must be a fully indexed projection whose cursor names the document row beside it, the
+//! section must be in the caller's admitted visible set, and a reserved hard-rule kind is removed.
+//! Statistics are computed over those candidates only, so a row outside the set — another
+//! collection, a stale cursor, a suppressed or unadmitted section, a rule — changes no visible
+//! score and takes no cap slot. The per-document cap then truncates the list before scoring and
+//! reports what it removed; it never refuses the query.
 //!
 //! Ranking is reciprocal-rank fusion (`mod-default-rrf`) of the lexical channel (BM25 over the
 //! projected `section_index` token rows) and the optional vector channel (cosine over `vectors`
-//! rows, using the caller's `query_vec`). No provider is called: without a `query_vec`, or without
-//! a vector row to compare, the vector channel reports
+//! rows, using the caller's query vector under its pinned embedding identity). No provider is
+//! called: without a query vector, or without a comparable row, the vector channel reports
 //! [`ChannelReadiness::Unavailable`](mindcore_spi::retrieval::ChannelReadiness::Unavailable) and
 //! the lexical ranking is fused alone. Ties break on document identity, then section position,
 //! then section id, so the same rows and the same query give the same order in any process.
@@ -24,7 +25,7 @@ use std::collections::BTreeMap;
 use async_trait::async_trait;
 use mindcore_spi::retrieval::{
     ChannelReadiness, RetrievalCandidate, RetrievalChannel, RetrievalInput, RetrievalReadiness,
-    RetrievalResponse, HARD_RULE_KINDS,
+    RetrievalResponse, VectorQuery, HARD_RULE_KINDS,
 };
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
 use sqlx::{Row, SqlitePool};
@@ -40,13 +41,14 @@ const RRF_K: f64 = 60.0;
 /// One query's candidate query: the visible sections of one collection, with their tokens and
 /// their optional vector row, in section order.
 ///
-/// The joins are the visible-candidate predicate: a section is a candidate only while its
+/// The joins are the projection's visibility predicate: a section is a candidate only while its
 /// document's cursor still names that document's row and the index rows are ready. A rebuild
 /// leaves no half-visible set, and a document another writer moved out of its cursor is not
-/// ranked on rows the read discipline would re-index first.
+/// ranked on rows the read discipline would re-index first. The caller's admitted set is applied
+/// in `search` before the cap; this statement cannot know it.
 const CANDIDATES: &str = "\
 SELECT s.collection, s.entry_id, s.section_id, s.kind, s.byte_start, si.tokens, \
-       v.dimensions, v.embedding \
+       v.provider, v.model, v.model_version, v.dimensions, v.embedding \
 FROM sections s \
 JOIN section_index si \
   ON si.collection = s.collection AND si.entry_id = s.entry_id \
@@ -106,6 +108,22 @@ async fn search(
     collection: &str,
     input: &RetrievalInput,
 ) -> SpokeResult<RetrievalResponse> {
+    if let Some(query) = &input.query {
+        // The pair is the identity: a vector length that disagrees with its declared dimension
+        // could never be compared to a stored row under that identity.
+        if query.identity.dim == 0 || query.identity.dim != query.vector.len() {
+            return spoke_reject(
+                SpokeRejectCode::InvalidInput,
+                format!(
+                    "the query vector has {} components under a {}-dimension identity",
+                    query.vector.len(),
+                    query.identity.dim
+                ),
+                None,
+            );
+        }
+    }
+
     let rows = match sqlx::query(CANDIDATES)
         .bind(collection)
         .fetch_all(pool)
@@ -121,10 +139,6 @@ async fn search(
         }
     };
 
-    let query_vec = input
-        .query_vec
-        .as_deref()
-        .filter(|vector| !vector.is_empty());
     let mut candidates = Vec::with_capacity(rows.len());
     let mut per_document: BTreeMap<String, usize> = BTreeMap::new();
     let mut truncated = 0usize;
@@ -135,6 +149,12 @@ async fn search(
             continue;
         }
         let entry_id: String = row.get("entry_id");
+        let section_id: String = row.get("section_id");
+        // The caller's admitted and suppression decision is the disclosure boundary: a section it
+        // does not name is not returned, not counted, takes no cap slot and moves no statistic.
+        if !input.visible.contains(&entry_id, &section_id) {
+            continue;
+        }
         let seen = per_document.entry(entry_id.clone()).or_insert(0);
         if *seen >= input.per_document_cap {
             truncated += 1;
@@ -142,7 +162,6 @@ async fn search(
         }
         *seen += 1;
 
-        let section_id: String = row.get("section_id");
         let tokens: String = row.get("tokens");
         let (terms, length) = match serde_json::from_str::<BTreeMap<String, Vec<usize>>>(&tokens) {
             Ok(positions) => {
@@ -165,33 +184,11 @@ async fn search(
             }
         };
 
-        let similarity = match query_vec {
-            Some(query_vec) => {
-                let dimensions: Option<i64> = match row.try_get("dimensions") {
-                    Ok(dimensions) => dimensions,
-                    Err(error) => {
-                        return storage("the vector dimensions could not be read", &error)
-                    }
-                };
-                let embedding: Option<Vec<u8>> = match row.try_get("embedding") {
-                    Ok(embedding) => embedding,
-                    Err(error) => return storage("the vector embedding could not be read", &error),
-                };
-                match (dimensions, embedding) {
-                    // A vector under another dimension is never compared or mixed: it is simply
-                    // not part of this query's vector channel.
-                    (Some(dimensions), Some(embedding))
-                        if usize::try_from(dimensions).ok() == Some(query_vec.len()) =>
-                    {
-                        let stored = match decode_vector(&embedding, query_vec.len()) {
-                            SpokeResult::Ok(vector) => vector,
-                            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-                        };
-                        Some(cosine(query_vec, &stored))
-                    }
-                    _ => None,
-                }
-            }
+        let similarity = match &input.query {
+            Some(query) => match vector_similarity(row, query) {
+                SpokeResult::Ok(similarity) => similarity,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            },
             None => None,
         };
 
@@ -269,6 +266,49 @@ async fn search(
             truncated,
         },
     })
+}
+
+/// One candidate's cosine under the query's pinned identity, or `None` when its row is stored
+/// under another identity or has no vector. A stored row under another provider, model, version
+/// or dimension is never compared or fused: two identities occupy different spaces even at equal
+/// dimensions.
+fn vector_similarity(
+    row: &sqlx::sqlite::SqliteRow,
+    query: &VectorQuery,
+) -> SpokeResult<Option<f64>> {
+    let provider: Option<String> = match row.try_get("provider") {
+        Ok(provider) => provider,
+        Err(error) => return storage("the vector provider could not be read", &error),
+    };
+    let model: Option<String> = match row.try_get("model") {
+        Ok(model) => model,
+        Err(error) => return storage("the vector model could not be read", &error),
+    };
+    let model_version: Option<String> = match row.try_get("model_version") {
+        Ok(model_version) => model_version,
+        Err(error) => return storage("the vector model version could not be read", &error),
+    };
+    let dimensions: Option<i64> = match row.try_get("dimensions") {
+        Ok(dimensions) => dimensions,
+        Err(error) => return storage("the vector dimensions could not be read", &error),
+    };
+    let embedding: Option<Vec<u8>> = match row.try_get("embedding") {
+        Ok(embedding) => embedding,
+        Err(error) => return storage("the vector embedding could not be read", &error),
+    };
+    let comparable = provider.as_deref() == Some(query.identity.provider_id.as_str())
+        && model.as_deref() == Some(query.identity.model_id.as_str())
+        && model_version.as_deref() == Some(query.identity.model_version.as_str())
+        && dimensions.and_then(|dimensions| usize::try_from(dimensions).ok())
+            == Some(query.identity.dim);
+    let (Some(embedding), true) = (embedding, comparable) else {
+        return SpokeResult::Ok(None);
+    };
+    let stored = match decode_vector(&embedding, query.identity.dim) {
+        SpokeResult::Ok(vector) => vector,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    SpokeResult::Ok(Some(cosine(&query.vector, &stored)))
 }
 
 /// BM25 over the candidate set only: `N`, the document frequencies and the average length all
