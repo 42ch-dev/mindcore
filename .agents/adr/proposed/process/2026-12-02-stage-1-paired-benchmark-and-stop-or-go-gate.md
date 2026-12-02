@@ -3,7 +3,7 @@
 Status: proposed — the pre-registration does not exist, the work-order history has not been inventoried against the experiment's needs, and no rule binds capital allocation until the gate's outcome is recorded
 Date: 2026-12-02
 Scope: What Step 1 freezes before any kernel code, the four arms and their configurations, the four red lines, the three metric tracks and what each may conclude, the interpretation the result may carry, and the Stop-or-Go fork that cancels or funds later work
-Related: `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-mind-frame-deterministic-assembly.md`, `2026-12-02-hard-constraint-reserve-and-rule-overflow.md`, `2026-12-02-gated-knowledge-lifecycle-after-s5.md`, `2026-11-27-hybrid-knowledge-index-strategy.md`
+Related: `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-generic-core-and-consumer-boundary.md`, `2026-12-02-mind-frame-deterministic-assembly.md`, `2026-12-02-hard-constraint-reserve-and-rule-overflow.md`, `2026-12-02-gated-knowledge-lifecycle-after-s5.md`, `2026-12-02-batch-production-and-capability-degrade.md`, `2026-12-02-host-profile-contract.md`, `2026-12-02-stage-2-transfer-validation.md`, `2026-12-02-consumption-acceptance-and-evaluation.md`, `2026-11-27-hybrid-knowledge-index-strategy.md`
 
 ## Problem
 
@@ -42,6 +42,8 @@ Two facts about the delivered product shape the control. Default reads already o
 | 3 | Arm 2 plus exactly one pre-registered deterministic `RetrievalMod`, applied through the kernel's `RetrievalMod` seam | whether soft modulation adds net gain or drift |
 
 Arms 1 and 2 differ **only** by the five invariants: same assets, same spec snapshot at cutoff, same Verifier bundle, same models, the same retrieval channel mechanism (`2026-11-27-hybrid-knowledge-index-strategy.md`) and the same packing granularity. Arm 1's configuration is **harness-only**: it exists as wiring inside the benchmark harness over the same store and channel, and no shipped build, feature flag or configuration can enable "include retired or revoked items" or "no reserved slot". Arm 3 runs with exactly one pre-registered deterministic `RetrievalMod` through the kernel's seam (`2026-12-02-mind-frame-deterministic-assembly.md`); if no candidate is frozen at Step 1, Step 1 is blocked, and "not run" is not a passing configuration.
+
+**How the arms' inputs are produced, and what this record assumes about the kernel.** The asset snapshots are produced by batch production — one batch per family per arm, each receipt's `item_list_digest` recorded in the pre-registration, so "byte-identical" is a comparison of receipts (`2026-12-02-batch-production-and-capability-degrade.md`). The kernel under test is the consumer-neutral core: its allowlisted `host_ext` key is `correlation_id`, which this surface fills with its work-order id, and its signatures, flags and refusals carry no verb of this surface (`2026-12-02-generic-core-and-consumer-boundary.md`). This surface's own decision-time mechanisms are its Profile's and are kept out of Arm 2 by the `host_ext` audit (`2026-12-02-host-profile-contract.md`). The transfer tests this record's outcome schedules are the Stage 2 slices, whose freeze lists are `2026-12-02-stage-2-transfer-validation.md`'s, and the rows this record owns sit in the matrix of `2026-12-02-consumption-acceptance-and-evaluation.md`.
 
 **Four red lines.**
 
