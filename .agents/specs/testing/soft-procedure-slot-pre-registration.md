@@ -51,7 +51,7 @@ The scan precedes the freeze, by the hard-constraint record's method.
 | `M1` order | hard part, then procedure part, then Mod part | SPS; no `M1` Mod part producer exists, and `RetrievalMod` edits only `M2` |
 | Procedure order | document byte position, then section id; documents by entry id | SPS, reusing the L1 position order |
 | Charge order | after the hard rules, before `M2` | SPS |
-| Part cap | `min(B_proc, B_total − B_min_reserve − M1_hard − M0 − M_delta)` | Procedures never spend the reserve and never halt the frame |
+| Part cap | `min(B_proc, B_total − B_min_reserve − M1_hard − M0 − M_delta)` | Procedures never spend the reserve and never halt on content; the sole procedure-part refusal is `PROCEDURE_BUDGET_TOO_SMALL` before any output when the bounded oversized descriptor cannot fit `B_proc` |
 | Truncation | the first procedure that does not fit and every later one are named `{"procedure": [collection, entry_id, section_id], "continue_at": <byte position>, "handle": <pinned handle>}` | L1 position-order truncation; the handle keeps an omitted procedure hydratable |
 | Oversized descriptor | `{"collection": <c>, "entry_id": <e>, "section_id": <s>, "kind": "procedure", "position": <byte position>, "byte_size": <bytes>, "oversized": true, "body": null, "handle": {"collection": <c>, "entry_id": <e>, "version": <u64>, "section_id": <s>, "byte_start": <usize>, "byte_end": <usize>, "span_digest": <32 hex>}}`, emitted in `truncated[]` with the continuation position, where the first procedure alone exceeds `B_proc` | L1 oversized descriptor; the handle hydrates the section at its pinned version; the descriptor is bounded to fit `B_proc` |
 | Descriptor budget refusal | `PROCEDURE_BUDGET_TOO_SMALL` before any procedure output when the oversized descriptor cannot fit `B_proc` | Sole schema-level refusal in the procedure part; the fixed descriptor shape is bounded, so this only means a `B_proc` too small to carry it |
@@ -107,7 +107,7 @@ that is the pre-implementation state this registration is measured from, not the
 ## Invariants
 
 - The hard `M1` part stays byte-identical to Phase 1A.
-- Hard-rule overflow is the only halt; procedures never halt. The sole procedure-part refusal is the schema-level `PROCEDURE_BUDGET_TOO_SMALL` before any procedure output when the bounded oversized descriptor cannot fit `B_proc`.
+- Hard-rule overflow is the only content halt. Procedures never halt on content; the sole procedure-part refusal is the schema-level `PROCEDURE_BUDGET_TOO_SMALL` before any procedure output when the bounded oversized descriptor cannot fit `B_proc`.
 - `B_proc` is charged after hard rules and before `M2`, and no procedure spends the hard reserve.
 - Omitted procedures remain hydratable; unproven procedures are named in `unanchored[]`, not packed.
 - Superseded/revoked procedures are named in `suppressed[]`.
