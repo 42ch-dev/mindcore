@@ -696,7 +696,8 @@ pub(crate) async fn assemble_session(
         ));
     }
     // SPS: the procedure part follows the hard part and precedes M2, inside `B_PROC` and whatever
-    // the mandatory slots left. It never halts: what does not fit is named, never refused.
+    // the mandatory slots left. It never halts: what does not fit is named, never refused. The sole
+    // exception is a bounded oversized descriptor that cannot fit `B_PROC` (PROCEDURE_BUDGET_TOO_SMALL).
     let allowance = B_PROC.min(
         hard_budget
             .saturating_sub(hard_tokens)
