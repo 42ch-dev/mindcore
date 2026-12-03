@@ -2466,15 +2466,6 @@ mod documents {
         let scope_sequence = scope();
         let sequence_batch = batch.clone();
         let sequence_items = items.clone();
-        // The controlled pause: the authority's write lock is held by this test, so the spawned
-        // sequence acquires the execution guard and then blocks inside its declaration —
-        // demonstrably in flight (declaration submitted, nothing written) for as long as the lock
-        // is held.
-        let blocker = fixture
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .expect("the authority write lock");
         let sequence = tokio::spawn(async move {
             documents_fallback(
                 &split,
@@ -2486,11 +2477,40 @@ mod documents {
             )
             .await
         });
-        // Give the sequence the runtime while this task waits on nothing: it is now parked inside
-        // its declaration, holding the execution guard.
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        // The gate call submitted mid-flight is refused by the execution guard — it can neither
-        // bind nor write while the sequence owns this execution.
+        // The controlled handshake: the sequence holds the execution guard from before its
+        // declaration until it finishes, so its declaration row is an observable side effect that
+        // can only exist while it is in flight. The poll is bounded, checks the task's join state
+        // on every iteration — an early failure surfaces here, never at a timeout — and breaks
+        // only when the declaration is committed and the item has not been written yet.
+        let mut sequence = Some(sequence);
+        let started = std::time::Instant::now();
+        loop {
+            if sequence.as_ref().expect("the sequence task").is_finished() {
+                let answer = sequence
+                    .as_mut()
+                    .expect("the sequence task")
+                    .await
+                    .expect("the sequence task");
+                panic!("the sequence finished before the mid-flight window: {answer:?}");
+            }
+            let declared: i64 =
+                sqlx::query_scalar("SELECT COUNT(*) FROM batch_declarations WHERE batch_id = ?")
+                    .bind(&batch.batch_id)
+                    .fetch_one(&fixture.pool)
+                    .await
+                    .expect("the declaration poll");
+            let written = head(&fixture, "spec.alpha").await.is_some();
+            if declared > 0 && !written {
+                break;
+            }
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "the sequence never reached the declared-but-unwritten window"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        // The gate call submitted mid-flight is refused by the execution guard — the sequence
+        // holds it and the identity until it finishes.
         let gate = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             documents(&gate_split, &scope(), &batch, &items, None),
@@ -2503,13 +2523,15 @@ mod documents {
             spoke_operations::SpokeRejectCode::RevisionConflict
         );
         assert_eq!(reason(&gate), Some(BATCH_IN_FLIGHT));
-        // Release the pause: the sequence completes as the identity's only writer, bounded.
-        drop(blocker);
-        let sequence = tokio::time::timeout(std::time::Duration::from_secs(10), sequence)
-            .await
-            .expect("the sequence finished")
-            .expect("the sequence task");
-        let receipt = sequence.unwrap_ok("the sequence");
+        // The sequence completes as the identity's only writer, bounded.
+        let receipt = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            sequence.as_mut().expect("the sequence task"),
+        )
+        .await
+        .expect("the sequence finished")
+        .expect("the sequence task")
+        .unwrap_ok("the sequence");
         assert_eq!(receipt.state, BatchState::Committed);
         assert_eq!(head(&fixture, "spec.alpha").await.expect("head").version, 1);
     }
