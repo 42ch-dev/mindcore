@@ -2061,7 +2061,7 @@ mod documents {
         let mut cold: Scope =
             serde_json::from_value(serde_json::json!({ "scope_id": MIND })).expect("scope");
         bind_caller(&mut cold, PRINCIPAL, "cold", SESSION);
-        expect_refused(
+        let gate = expect_refused(
             documents(
                 &split,
                 &cold,
@@ -2072,7 +2072,12 @@ mod documents {
             .await,
             "the gate over an unpaired split",
         );
-        expect_refused(
+        assert_eq!(gate.code, spoke_operations::SpokeRejectCode::InternalError);
+        assert!(
+            gate.message.contains("another authority root"),
+            "the refusal names the composition fault: {gate:?}"
+        );
+        let sequence = expect_refused(
             documents_fallback(
                 &split,
                 &cold,
@@ -2084,12 +2089,22 @@ mod documents {
             .await,
             "the sequence over an unpaired split",
         );
+        assert_eq!(
+            sequence.code,
+            spoke_operations::SpokeRejectCode::InternalError
+        );
         assert!(
-            !root.join("a").join("cold").exists(),
+            sequence.message.contains("another authority root"),
+            "the refusal names the composition fault: {sequence:?}"
+        );
+        // Tenants live under `<root>/tenants/<name>`; either root gaining one would mean the
+        // guard resolved through `for_tenant` before the pair rule refused.
+        assert!(
+            !root.join("a").join("tenants").join("cold").exists(),
             "no tenant was created under the split's root"
         );
         assert!(
-            !root.join("b").join("cold").exists(),
+            !root.join("b").join("tenants").join("cold").exists(),
             "no tenant was created under the store's root"
         );
     }
