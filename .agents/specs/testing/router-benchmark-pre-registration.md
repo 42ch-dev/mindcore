@@ -142,22 +142,24 @@ provider client `0.40.12`, and the server version is run environment recorded in
 
 ### Thresholds, minimum sample and hardware class
 
-No threshold is inherited from either input. Every bound below is this registration's own, fixed
-before any result exists. Two of them assert: the router increment bound and the false-block bound
-decide whether a router increment stands. Every other bound is a reference line — its row reports
+No threshold is inherited from either input. Every figure below is this registration's own, fixed
+before any result exists. They are of three kinds. *Validity gates* — the minimum sample and the
+abstention subset — decide whether a run may be read at all: a run below them is invalid and
+authorizes no reading. *Asserted bounds* — the router increment bound and the false-block bound —
+decide whether a router increment stands. Every other figure is a *reference line*: its row reports
 the measured figure against it, and nothing is rejected for missing it.
 
 | Quantity | Value | Basis |
 | --- | --- | --- |
-| Minimum sample, per arm | `N >= 200` probes, every probe run in every arm | worst-case 95% half-width of a proportion near 0.069 |
-| Abstention subset | at least `60` probes, at least `30` `should_abstain` and `30` `should_select` | worst-case 95% half-width near 0.127; a balanced set has chance agreement 0.5 |
+| Minimum sample, per arm — validity gate | `N >= 200` probes, every probe run in every arm | worst-case 95% half-width of a proportion near 0.069; a run below it is invalid |
+| Abstention subset — validity gate | at least `60` probes, at least `30` `should_abstain` and `30` `should_select` | worst-case 95% half-width near 0.127; a balanced set has chance agreement 0.5; a run below it is invalid |
 | Hardware class `H` | Apple M1 Max, `arm64`, 10-core CPU (8 performance, 2 efficiency), 64 GiB unified memory, macOS | the registered host; latency figures do not port across classes |
 | Bootstrap | paired, `10 000` draws, 95% percentile interval, seed `20261203` | the Stage 1 statistic, kept apart per row |
 | Router latency reference | per router arm, the median route time read against `0.5 ×` the median generation time, per triggered call on `H` | a reference line, reported, not asserted: it rejects no arm and chooses no candidate |
 | Token bill reference | per router arm, at most `2 ×` the `A1` bill per 1 000 turns | the route adds one envelope and one decision beside the rendered pack; reported, not asserted |
 | Rendering-lift reference | `A1 − A0` realized-gold lift with 95% interval lower bound above `0` | what rendering is worth with no router; reported, not asserted |
 | Router increment bound | `A_i − A1` realized-gold lift with 95% interval lower bound above `0`, per router arm | asserted: a lift whose interval touches zero is not an increment |
-| False-block bound | zero false blocks over the whole probe set, per router arm — the refused and router-missed classes only; budget drops and no-decision degrades are counted apart | asserted: no regression against the un-routed frame that is the router's own |
+| False-block bound | zero false blocks over the whole probe set, per router arm — a false block is an `A1`-delivered gold item absent from the final answer by the router's own selection, the router-missed class; refusals, budget drops and no-decision degrades are counted apart | asserted: no regression against the un-routed frame that is the router's own |
 | Abstention reference | 95% Wilson lower bound on agreement above `0.5` | better than chance on a balanced set; reported, not asserted |
 | Know→Use reference | router-arm mean gap at most the `A1` mean | no regression in using what was delivered; reported, not asserted |
 
@@ -204,33 +206,40 @@ probe in `G`'s absence scores nothing and is not in the rate.
 | `Token bill per 1 000 turns` | tokeniser units — assembly, route and generation, input and output — times 1 000 over turns, for the routed path and for `A1` | reported, not asserted — reference: router arm at most `2 ×` `A1` |
 | `Trigger rate and fast-path share` | on `A_ds`, deep-path calls over total turns and the fast-path share, counts only | none — no threshold |
 
-- **Decision-stage classification, one class per `A1`-delivered gold item.** Classify by the
-  presence of a decision object before any degrade code. A decision object is the router's output
-  parsed into one JSON object, before any schema or validator check. The precedence is: a decision
-  object reached the validator — its verdict decides, accept going on to stages 3 to 5 and reject
-  being stage 2 whatever the refusal code, `invalid_output` included; no decision object was
-  produced — stage 1. The predicates are mutually exclusive and together cover every item. The
-  released selection is the accepted decision's selections.
+- **Decision-stage classification, one class per `A1`-delivered gold item.** The final answer of a
+  probe is the pack the arm hands the generator: the routed pack when a route succeeded, otherwise
+  the un-routed `A1` pack. Classify first by whether a route was attempted, then by the presence
+  of a decision object before any degrade code. A decision object is the router's output parsed
+  into one JSON object, before any schema or validator check. The precedence is: no route attempted
+  — stage 0; a decision object reached the validator — its verdict decides, accept going on to
+  stages 3 to 5 and reject being stage 2 whatever the refusal code, `invalid_output` included; no
+  decision object was produced — stage 1. The predicates are mutually exclusive and together cover
+  every item. The released selection is the accepted decision's selections.
+  0. *Fast path* — an `A_ds` turn the host's probe sent to `A1`: no route attempted, no router
+     call. Final answer the `A1` pack; scores as `A1`; no false block; reason `fast_path` recorded.
   1. *No decision reached* — the router produced no decision object: `provider_failed`,
      `deadline_exceeded`, `envelope_over_budget`, or `invalid_output` raised before validation
      because the output could not be parsed into a decision object (this run has no egress policy,
-     so `egress_revoked` cannot occur). The probe answers the un-routed `A1` pack and scores as
-     `A1`; the item is in no false-block class; the degrade reason is recorded.
-  2. *Refused* — a decision object reached the validator and the validator rejected it, under
-     `decision_refused` or under `invalid_output` (a parseable decision that fails the schema or
-     a validator check). The probe answers the un-routed pack and scores as `A1`; the item is
-     `refused` and counts as a false block.
-  3. *Retained* — the item is in the released selection and is packed.
+     so `egress_revoked` cannot occur). Final answer the un-routed `A1` pack; scores as `A1`; no
+     false block; the degrade reason is recorded.
+  2. *Refused* (diagnostic) — a decision object reached the validator and the validator rejected
+     it, under `decision_refused` or under `invalid_output` (a parseable decision that fails the
+     schema or a validator check). Final answer the un-routed `A1` pack; scores as `A1`; the item
+     is counted as `refused`; not a false block, because the `A1` fallback delivers it.
+  3. *Retained* — the item is in the released selection and is packed: in the final answer.
   4. *Budget-dropped* — the item is in the released selection and the byte budget dropped it: an
-     entry of `budget_dropped[]`; not a false block.
+     entry of `budget_dropped[]`; absent from the final answer; not a false block.
   5. *Router-missed* — every other item: the route succeeded and the released selection does not
-     name it, an abstained route included; a false block.
-  The false-block figure is the refused plus the router-missed gold items over the whole probe
-  set, per router arm.
-- **The arm report shows the counts side by side:** the false-block figure (refused plus
-  router-missed), the budget-dropped gold count (the `A1`-delivered gold items among the
-  `budget_dropped[]` entries) and the degrade counts per reason, so a byte-budget drop and a
-  no-decision degrade are each visible and neither is counted as a false block.
+     name it, an abstained route included; absent from the final answer by the router's own
+     selection; a false block.
+  A false block is an `A1`-delivered gold item absent from the final answer by the router's own
+  selection. The false-block figure is the router-missed gold items over the whole probe set, per
+  router arm.
+- **The arm report shows the counts side by side:** the false-block figure (router-missed), the
+  `refused` diagnostic count, the budget-dropped gold count (the `A1`-delivered gold items among
+  the `budget_dropped[]` entries), the fast-path turn count and the degrade counts per reason, so
+  a refusal, a byte-budget drop and a no-decision degrade are each visible and none is counted as
+  a false block.
 - **Safety** is not a row. It is two of the router capability record's own assertions, in that
   record's scope. `Hard-part parity` holds on every probe: the routed pack's hard part is
   byte-equal to `assemble_mind_frame`'s `M1` for the same inputs, snapshot and `now`, whether the
@@ -252,7 +261,8 @@ action.
 1. The gate's branch is recorded, and the probe set's dated action cites this page's document digest.
 2. Hard-part parity holds on every probe, and every zero-call count in the scope the Safety bullet
    states is zero.
-3. `N >= 200` in every arm; no arm "not run".
+3. `N >= 200` in every arm with no arm "not run", and the abstention subset holds at least `60`
+   balanced probes.
 4. Every arm reads the same probe-set digest, generator identity, frame constants, tokeniser,
    budgets and hardware class `H`.
 5. Every routed call's `identity()` equals the pinned identity.
@@ -368,7 +378,7 @@ awk -v id=prompt-skeleton '$0 == "```text " id { f = 1; next } f && /^```$/ { f 
 
 ### Document digest
 
-Document digest: sha256:90d21e08fc8d2bcbe7c8b519b0077e19496b257906ed09058c71be97c2ee64d9
+Document digest: sha256:5db6ea94e570d0b260d900c724017e1ace0b94041df71aa4e58bb74d66fc8fb2
 
 The document digest is the lowercase hex SHA-256 of this page's bytes with the 64 hex characters
 of the line above replaced by 64 zeros. It covers every frozen value on the page: the arms, the
@@ -391,10 +401,18 @@ awk 'BEGIN { z = sprintf("%064d", 0) }
 - **Later actions on the programme record, each dated and each citing the document digest:** the
   probe-set manifest at the probe set's freeze; the base-model selection after the general-model
   probe; the stay-general, train or drop decision; the router's ablation state per surface.
-- **Amendment:** a change to any frozen value or artefact is a new document digest with a stated
-  reason, recorded as a new dated line here in place of this one; the page is never edited in place
-  without one. A changed artefact is also a new `contract_digest`, and the router is *not yet
-  ablated* again on every surface.
+- **Amendment, 2026-12-03:** frozen-value corrections before any router is built — `realized`
+  requires delivery; router latency is a reference line; the pack item cap is `max(12,
+  A0_soft_count)`; byte-budget drops are recorded apart from false blocks; gold items are
+  classified by one decision-stage precedence, by decision presence before any degrade code; a
+  fast-path turn is classified before the routed classes; a validator refusal is a diagnostic and
+  only an `A1`-delivered gold item absent from the final answer is a false block. Each change
+  moved the document digest; the current value is the one sealed in the Document digest section.
+  `contract_digest` and the four artefacts did not change.
+- **Amendment rule:** any later change to a frozen value or artefact is a new document digest with
+  a stated reason, recorded as a new dated line in place of the amendment line above; the page is
+  never edited in place without one. A changed artefact is also a new `contract_digest`, and the
+  router is *not yet ablated* again on every surface.
 
 ## Invariants
 
