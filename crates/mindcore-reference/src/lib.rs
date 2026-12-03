@@ -23,8 +23,13 @@ pub fn render(frame: &MindFrame) -> String {
                 version,
                 anchor,
             } => {
-                let anchor_status = if anchor.get("source_id").is_some()
-                    && anchor.pointer("/extensions/mindcore/quote_span").is_some()
+                let anchor_status = if anchor
+                    .get("source_id")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|source_id| !source_id.is_empty())
+                    && anchor
+                        .pointer("/extensions/mindcore/quote_span")
+                        .is_some_and(serde_json::Value::is_object)
                 {
                     "present"
                 } else {
