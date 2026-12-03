@@ -728,10 +728,9 @@ async fn two_mind_scopes_read_their_own_admitted_subsets_of_one_shared_container
     );
     assert_eq!(owner_children.card.canonical_path, "docs");
     assert_eq!(owner_children.card.children, 2);
-    assert!(
-        owner_children.card.summary.contains("spec.a_private@1"),
-        "the card summary is derived from the admitted children: {}",
-        owner_children.card.summary
+    assert_eq!(
+        owner_children.card.summary, "docs: 2 document(s)",
+        "the card summary is the bounded count, never a per-child list"
     );
     assert_eq!(
         owner_children
@@ -750,9 +749,9 @@ async fn two_mind_scopes_read_their_own_admitted_subsets_of_one_shared_container
         reader_children.card.children, 1,
         "the card counts only the children this scope admits"
     );
-    assert!(
-        !reader_children.card.summary.contains("spec.a_private"),
-        "a hidden child is absent from the derived summary"
+    assert_eq!(
+        reader_children.card.summary, "docs: 1 document(s)",
+        "the card counts only the children this scope admits"
     );
     assert_eq!(
         reader_children
@@ -1244,6 +1243,108 @@ async fn a_container_page_boundary_keeps_same_path_children_reachable() {
     assert!(!second.truncated);
 }
 
+/// F-007: the budget covers the whole page, so a page whose envelope cannot fit refuses even when
+/// no entry remains to emit — the end of a continuation is not an exemption.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_empty_layer_page_still_must_fit_the_budget() {
+    let harness = Harness::open(&[MIND]).await;
+    harness
+        .publish(&collection_of(MIND), "spec.rules", &["alpha"])
+        .await;
+    harness.project(&collection_of(MIND)).await;
+    harness.grant(MIND, READER, &["knowledge_read"]).await;
+    let collection = collection_of(MIND);
+    let served = expect_ok(
+        harness
+            .port()
+            .layered_read(&bound_scope(READER, MIND))
+            .await,
+        "the admitted read",
+    );
+
+    for budget in [0usize, 1, 16] {
+        match served.container(&collection, "docs", None, budget).await {
+            Err(KnowledgeError::InvalidDocument(reason)) => {
+                assert_eq!(reason, "LAYER_BUDGET_TOO_SMALL")
+            }
+            other => panic!("budget {budget} cannot carry the envelope: {other:?}"),
+        }
+    }
+    // The last page of a walk carries no entry; its envelope must still fit.
+    let end = ContainerCursor {
+        canonical_path: "docs/spec.rules.md".to_owned(),
+        entry_id: "spec.rules".to_owned(),
+    };
+    match served.container(&collection, "docs", Some(&end), 0).await {
+        Err(KnowledgeError::InvalidDocument(reason)) => {
+            assert_eq!(reason, "LAYER_BUDGET_TOO_SMALL")
+        }
+        other => panic!("an empty container page's envelope must fit: {other:?}"),
+    }
+    // The same for an outline's final page.
+    match served
+        .outline(&collection, "spec.rules", 1, Some(1), 0)
+        .await
+    {
+        Err(KnowledgeError::InvalidDocument(reason)) => {
+            assert_eq!(reason, "LAYER_BUDGET_TOO_SMALL")
+        }
+        other => panic!("an empty outline page's envelope must fit: {other:?}"),
+    }
+}
+
+/// F-012: the container card is bounded independently of the corpus. A hundred admitted children
+/// still navigate, and the card carries counts rather than a per-child list or tag union.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_large_container_still_navigates_under_a_bounded_card() {
+    let harness = Harness::open(&[MIND]).await;
+    let collection = collection_of(MIND);
+    for index in 0..100 {
+        let entry = format!("spec.{index:03}");
+        let body = format!(
+            "---\ncanonical_path: docs/{entry}.md\nsummary: the {entry} revision\n---\n\n\
+             # {entry}\n\n## rule {{#rule kind=policy}}\n\nkeep alpha days.\n"
+        );
+        harness
+            .publish_body(&collection, &entry, body.as_bytes())
+            .await;
+    }
+    harness.project(&collection).await;
+    harness.grant(MIND, READER, &["knowledge_read"]).await;
+    let served = expect_ok(
+        harness
+            .port()
+            .layered_read(&bound_scope(READER, MIND))
+            .await,
+        "the admitted read",
+    );
+
+    let all = expect_read_ok(
+        served.container(&collection, "docs", None, B_L1).await,
+        "the large container",
+    );
+    assert_eq!(all.card.children, 100);
+    assert!(
+        serde_json::to_vec(&all.card).expect("the card bytes").len() < 512,
+        "the card is bounded by its count, not by the corpus"
+    );
+    assert_eq!(all.card.summary, "docs: 100 document(s)");
+
+    let mut seen = all.children.len();
+    let mut cursor = all.continuation.clone();
+    while let Some(after) = cursor {
+        let page = expect_read_ok(
+            served
+                .container(&collection, "docs", Some(&after), B_L1)
+                .await,
+            "the next large-container page",
+        );
+        seen += page.children.len();
+        cursor = page.continuation;
+    }
+    assert_eq!(seen, 100, "every child is reachable across the pages");
+}
+
 /// AC: L0 ranks from document-level rows, not from row order, and the card carries the declared
 /// metadata the layer contract lists.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1340,6 +1441,24 @@ async fn an_upgraded_projection_is_reindexed_before_a_card_serves_its_metadata()
     .await
     .expect("the upgrade marker");
 
+    // A served layer call before the refresh must never read those defaults.
+    harness.grant(MIND, READER, &["knowledge_read"]).await;
+    let served = expect_ok(
+        harness
+            .port()
+            .layered_read(&bound_scope(READER, MIND))
+            .await,
+        "the admitted read",
+    );
+    match served.l0(&collection, None).await {
+        Err(KnowledgeError::ViewStale) => {}
+        other => panic!("an unready projection must refuse, never serve defaults: {other:?}"),
+    }
+    match served.container(&collection, "docs", None, B_L1).await {
+        Err(KnowledgeError::ViewStale) => {}
+        other => panic!("an unready container must refuse: {other:?}"),
+    }
+
     // The next catch-up reindexes the head from its pinned bytes.
     match catch_up_collection(&harness.pool, harness.store.as_ref(), &collection).await {
         SpokeResult::Ok(outcome) => assert_eq!(
@@ -1367,14 +1486,6 @@ async fn an_upgraded_projection_is_reindexed_before_a_card_serves_its_metadata()
     assert_eq!(tags, r#"["finance"]"#, "the declared tags are back");
     assert!(byte_size > 0, "the pinned byte size is back");
 
-    harness.grant(MIND, READER, &["knowledge_read"]).await;
-    let served = expect_ok(
-        harness
-            .port()
-            .layered_read(&bound_scope(READER, MIND))
-            .await,
-        "the admitted read",
-    );
     let cards = expect_read_ok(served.l0(&collection, None).await, "the refreshed card");
     assert_eq!(cards[0].kind.as_deref(), Some("policy"));
     assert_eq!(cards[0].tags, vec!["finance".to_owned()]);

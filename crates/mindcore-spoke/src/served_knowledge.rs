@@ -1239,8 +1239,6 @@ pub struct ContainerCard {
     pub summary: String,
     /// The kind the children agree on, when they agree on one.
     pub kind: Option<String>,
-    /// The tags the visible children declare, in ascending order.
-    pub tags: Vec<String>,
     /// The number of direct children this card was derived from.
     pub children: u64,
 }
@@ -1334,34 +1332,67 @@ JOIN documents d ON d.collection = s.collection AND d.entry_id = s.entry_id \
 WHERE s.collection = ?1 AND s.entry_id = ?2 AND d.version = ?3 \
 ORDER BY s.byte_start, s.section_id";
 
+/// The admitted pairs whose projection is not ready to serve a card: no cursor, a cursor that is
+/// not ready, or one naming another version, commit or compiler. A layer refuses rather than
+/// reading the migration's defaults; the owning catch-up reindexes the rows and the caller retries.
+const PROJECTION_READY: &str = "\
+SELECT COUNT(*) \
+FROM documents d \
+LEFT JOIN projection_cursors c \
+  ON c.collection = d.collection AND c.entry_id = d.entry_id \
+JOIN json_each(?2) AS pin \
+  ON json_extract(pin.value, '$[0]') = d.entry_id \
+ AND json_extract(pin.value, '$[1]') = d.version \
+WHERE d.collection = ?1 \
+  AND (c.entry_id IS NULL \
+       OR c.index_ready = 0 \
+       OR c.projected_version != d.version \
+       OR c.projected_commit != d.commit_sha \
+       OR c.compiler_version != d.compiler)";
+
 /// The `(entry, version)` pairs as the JSON array the layer statements join against.
 fn pinned_json(pairs: &[(String, u64)]) -> Result<String, KnowledgeError> {
     serde_json::to_string(pairs)
         .map_err(|_| KnowledgeError::ProviderFailed("the pinned set".into()))
 }
 
-/// The largest prefix of `total` items whose whole serialized page fits `budget`: the envelope,
-/// the flags, the omitted count, the continuation and the entries all count. A page never exceeds
-/// the declared budget, and the last page always fits.
-fn fitting_prefix<T: serde::Serialize>(
-    total: usize,
-    budget: usize,
-    build: impl Fn(usize) -> T,
-) -> Result<usize, KnowledgeError> {
-    let mut take = total;
-    loop {
-        let page = build(take);
-        let size = serde_json::to_vec(&page)
-            .map_err(|_| KnowledgeError::ProviderFailed("a layer page".into()))?
-            .len();
-        if size <= budget || take == 0 {
-            return Ok(take);
-        }
-        take -= 1;
-    }
+/// The serialized length of one value, as the budget counts it.
+fn encoded_len(value: &impl serde::Serialize) -> Result<usize, KnowledgeError> {
+    serde_json::to_vec(value)
+        .map(|bytes| bytes.len())
+        .map_err(|_| KnowledgeError::ProviderFailed("a layer page".into()))
 }
 
-/// The L0 card of a container, derived from the admitted children the derivation saw.
+/// The largest entry prefix whose whole serialized page fits `budget`, fitted incrementally: each
+/// entry is encoded once, and only the small envelope (card, flags, omitted count, continuation) is
+/// re-encoded per candidate count — never the whole page. The empty page is measured first, so a
+/// budget that cannot carry the envelope refuses even when no entry remains.
+fn fit_prefix<V: serde::Serialize>(
+    total: usize,
+    budget: usize,
+    envelope: impl Fn(usize) -> V,
+    entry_len: impl Fn(usize) -> Result<usize, KnowledgeError>,
+) -> Result<usize, KnowledgeError> {
+    if encoded_len(&envelope(0))? > budget {
+        return Err(budget_too_small());
+    }
+    let mut take = 0usize;
+    let mut used = 0usize;
+    while take < total {
+        // A JSON array adds one separator after every entry but the first.
+        let cost = entry_len(take)? + usize::from(take > 0);
+        if encoded_len(&envelope(take + 1))? + used + cost > budget {
+            break;
+        }
+        used += cost;
+        take += 1;
+    }
+    Ok(take)
+}
+
+/// The L0 card of a container, derived from the admitted children the derivation saw. The card is
+/// bounded independently of the corpus: the child count and the kind the children agree on, never a
+/// per-child version list or a tag union. Per-child detail is the children page's job.
 fn container_card(derivation: &Derivation) -> ContainerCard {
     let kind = derivation
         .constraints
@@ -1370,20 +1401,18 @@ fn container_card(derivation: &Derivation) -> ContainerCard {
             Constraint::Agreed { key, value, .. } if key == "kind" => Some(value.clone()),
             _ => None,
         });
-    let tags: std::collections::BTreeSet<String> = derivation
-        .children
-        .iter()
-        .flat_map(|child| child.tags.iter().cloned())
-        .collect();
     ContainerCard {
         node_kind: NodeKind::Collection,
         canonical_path: derivation.metadata.path.clone(),
         parent: derivation.metadata.parent.clone(),
         name: derivation.metadata.name.clone(),
         depth: derivation.metadata.depth,
-        summary: derivation.summary.clone(),
+        summary: format!(
+            "{}: {} document(s)",
+            derivation.metadata.path,
+            derivation.children.len()
+        ),
         kind,
-        tags: tags.into_iter().collect(),
         children: derivation.children.len() as u64,
     }
 }
@@ -1484,6 +1513,29 @@ impl ServedLayeredRead {
             .collect())
     }
 
+    /// Refuse a layer card when any admitted document's projection is not ready: a card reads the
+    /// index rows, and a projection the migration left unindexed still carries its defaults. The
+    /// owning catch-up reindexes it; the caller retries.
+    async fn require_ready_projection(
+        &self,
+        collection: &str,
+        pairs: &[(String, u64)],
+    ) -> Result<(), KnowledgeError> {
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        let unready: i64 = sqlx::query_scalar(PROJECTION_READY)
+            .bind(collection)
+            .bind(pinned_json(pairs)?)
+            .fetch_one(&self.binding.pool)
+            .await
+            .map_err(|_| read_unavailable())?;
+        if unready > 0 {
+            return Err(KnowledgeError::ViewStale);
+        }
+        Ok(())
+    }
+
     /// L0: the document cards of one collection the caller is admitted to. Cards are ranked from
     /// the document-level index against `query` — canonical-path order when there is none — so a
     /// long document's sections never decide the card order.
@@ -1499,6 +1551,7 @@ impl ServedLayeredRead {
         if pairs.is_empty() {
             return Ok(Vec::new());
         }
+        self.require_ready_projection(collection, &pairs).await?;
         let rows = sqlx::query(L0_CARDS)
             .bind(collection)
             .bind(pinned_json(&pairs)?)
@@ -1555,6 +1608,7 @@ impl ServedLayeredRead {
         let budget = budget.min(B_L1);
         let scope = self.scope(collection);
         let pairs = self.admitted_pairs(&scope).await?;
+        self.require_ready_projection(collection, &pairs).await?;
         let mut admitted = Vec::new();
         if !pairs.is_empty() {
             let rows = sqlx::query(CONTAINER_ROWS)
@@ -1601,9 +1655,9 @@ impl ServedLayeredRead {
             });
         }
         let total = children.len();
-        let build = |take: usize| ContainerView {
+        let envelope = |take: usize| ContainerView {
             card: card.clone(),
-            children: children[..take].to_vec(),
+            children: Vec::new(),
             truncated: take < total,
             omitted: total - take,
             continuation: (take < total && take > 0).then(|| {
@@ -1614,13 +1668,13 @@ impl ServedLayeredRead {
                 }
             }),
         };
-        let take = fitting_prefix(total, budget, build)?;
-        if take == 0 && total > 0 {
-            // One child's navigation cannot fit the caller's budget: that is the budget, never the
-            // container's size.
-            return Err(budget_too_small());
-        }
-        Ok(build(take))
+        let take = fit_prefix(total, budget, envelope, |index| {
+            encoded_len(&children[index])
+        })?;
+        Ok(ContainerView {
+            children: children[..take].to_vec(),
+            ..envelope(take)
+        })
     }
 
     /// Document L1: the section outline of one admitted, pinned version, in position order. Every
@@ -1693,16 +1747,21 @@ impl ServedLayeredRead {
             })
             .collect();
         let remaining = entries.len();
-        let build = |take: usize| OutlineView {
-            sections: entries[..take].to_vec(),
+        let envelope = |take: usize| OutlineView {
+            sections: Vec::new(),
             oversized: None,
             truncated: take < remaining,
             omitted: remaining - take,
             continuation: (take < remaining).then_some(start + take),
         };
-        let take = fitting_prefix(remaining, budget, build)?;
+        let take = fit_prefix(remaining, budget, envelope, |index| {
+            encoded_len(&entries[index])
+        })?;
         if take > 0 || remaining == 0 {
-            return Ok(build(take));
+            return Ok(OutlineView {
+                sections: entries[..take].to_vec(),
+                ..envelope(take)
+            });
         }
         // Nothing fits: the fixed descriptor is the only answer that keeps the later entries
         // reachable and the skipped one hydratable.
