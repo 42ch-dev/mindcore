@@ -188,9 +188,13 @@ provides admitted rule reads, scoped retrieval and authorized memory recall, not
 The workflow ignores caller-supplied frame dependencies when a session is bound. `MindcoreServe::surface` holds
 no frame session, existing workflow tools do not construct one, and no SPOKE frame carrier is
 advertised.
-Baseline frames report unresolved rule conflicts and include
-`unavailable:overflow,suppression,unanchored,budget,replay,release` in `truncated`; empty fields
-for those unavailable decisions do not attest completeness.
+Frames carry a sorted memory revision snapshot, a digest of the caller's grant rows, the Knowledge
+revision, projection cursors and the supplied time. An optional watermark requests replay and a
+moved watermark is refused. Before
+returning either a normal or halted frame, the workflow repeats admission, rule reads and memory
+recall and refuses a changed snapshot. These are separate reads, not an atomic cross-store release:
+changes after their respective checks can race the return. Anchor validation and the memory revision
+tail remain incomplete and are identified in `truncated`.
 
 Connect owns the signed `{ "arguments": {…} }` request and `{ "result": … }` success wrappers. The following keys define closed argument objects; `request` and `target` use the corresponding existing SPOKE DTOs. Results use the listed fields and snake-case branch tags:
 

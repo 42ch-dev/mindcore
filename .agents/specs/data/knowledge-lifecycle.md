@@ -35,7 +35,8 @@ Frame rule Facts are admitted independently of document-section suppression: onl
 visible under the admitted scope reach the rule reader. Admission binds each Fact's revision and
 BLAKE3 payload digest; the reader refuses if an admitted Fact changes, disappears, is revoked or
 superseded, or no longer has the rule type. Undisclosed Facts are excluded; a section decision
-never grants or removes Fact visibility. Public frame content remains unavailable.
+never grants or removes Fact visibility. Frame replay compares the stored Knowledge revision and
+revalidates admitted rules before return; this revalidation is not atomic with concurrent writes.
 
 ### Revision history
 

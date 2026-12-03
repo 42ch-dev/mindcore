@@ -371,6 +371,34 @@ impl mindcore_spi::frame::FrameSession for FrameComposition {
             SpokeResult::Ok(decision) => decision,
             SpokeResult::Reject(reject) => return Err(mindcore_spi::SpiError::Settlement(reject)),
         };
+        let grants = sqlx::query(
+            "SELECT grant_id, subject_id, capabilities_json, context_ids_json, shared_access, expires_at, revoked_at, revision \
+             FROM memory_grants WHERE space_id = ? AND principal_id = ? ORDER BY grant_id",
+        )
+        .bind(mind_id)
+        .bind(self.principal.principal_id.as_str())
+        .fetch_all(&self.authority.pool)
+        .await
+        .map_err(|_| frame_spi_error())?;
+        let grants: Vec<_> = grants
+            .into_iter()
+            .map(|row| {
+                serde_json::json!([
+                    row.get::<String, _>("grant_id"),
+                    row.get::<Option<String>, _>("subject_id"),
+                    row.get::<String, _>("capabilities_json"),
+                    row.get::<String, _>("context_ids_json"),
+                    row.get::<i64, _>("shared_access"),
+                    row.get::<Option<String>, _>("expires_at"),
+                    row.get::<Option<String>, _>("revoked_at"),
+                    row.get::<i64, _>("revision"),
+                ])
+            })
+            .collect();
+        let grant_snapshot =
+            blake3::hash(&serde_json::to_vec(&grants).map_err(|_| frame_spi_error())?)
+                .to_hex()
+                .to_string();
         let rev: i64 = sqlx::query_scalar("SELECT rev FROM knowledge_rev WHERE id = 1")
             .fetch_one(&self.authority.pool)
             .await
@@ -407,6 +435,7 @@ impl mindcore_spi::frame::FrameSession for FrameComposition {
         conflicts.extend(decision.fact_conflicts.iter().cloned());
         let content = mindcore_spi::frame::FrameContent {
             collection: decision.collection.clone(),
+            grant_snapshot,
             knowledge_rev: rev as u64,
             projection,
             suppressed,

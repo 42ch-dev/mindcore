@@ -1,8 +1,6 @@
 use async_trait::async_trait;
 use chrono::{TimeZone, Utc};
-use mindcore_spi::frame::{
-    self, FrameAdmission, FrameDeps, FrameRequest, RuleReader, RuleSet, Watermark,
-};
+use mindcore_spi::frame::{self, FrameAdmission, FrameDeps, FrameRequest, RuleReader, RuleSet};
 use mindcore_spi::knowledge::memory::MemoryDocumentStore;
 use mindcore_spi::retrieval::{ChannelReadiness, RetrievalCandidate, RetrievalReadiness};
 use mindcore_spi::{
@@ -146,12 +144,7 @@ pub async fn assert_refusal(workflow: Option<&dyn MindWorkflows>) {
         min_reserve: 0,
         tokenizer: str::len,
         host_ext: Default::default(),
-        watermark: Watermark {
-            memory_snapshot: vec![],
-            knowledge_rev: 0,
-            projection: vec![],
-            now,
-        },
+        watermark: None,
     };
     let principal: Principal =
         serde_json::from_value(json!({"principal_id":"prn_unadmitted", "extensions":{}})).unwrap();

@@ -19,6 +19,7 @@ use crate::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Watermark {
     pub memory_snapshot: Vec<(String, u64)>,
+    pub grant_snapshot: String,
     pub knowledge_rev: u64,
     pub projection: Vec<ProjectionWatermark>,
     pub now: DateTime<Utc>,
@@ -60,8 +61,6 @@ pub struct TokenMeter {
 }
 
 /// Decisions and omissions reported beside the slots.
-///
-/// Replay and release remain unavailable until their snapshot checks are implemented.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompletenessFlags {
     pub rule_overflow: bool,
@@ -89,7 +88,7 @@ pub struct FrameRequest<'a> {
     pub min_reserve: usize,
     pub tokenizer: fn(&str) -> usize,
     pub host_ext: HostExt,
-    pub watermark: Watermark,
+    pub watermark: Option<Watermark>,
 }
 
 /// Pure context available to the sole Mod seam.
@@ -215,8 +214,10 @@ pub struct FrameDeps<'a> {
 }
 
 /// An authenticated session's per-request content decisions.
+#[derive(PartialEq, Eq)]
 pub struct FrameContent {
     pub collection: String,
+    pub grant_snapshot: String,
     pub knowledge_rev: u64,
     pub projection: Vec<ProjectionWatermark>,
     pub suppressed: Vec<String>,
@@ -333,6 +334,44 @@ fn valid_fact_anchor(anchor: Option<&Value>) -> bool {
             })
 }
 
+async fn revalidate(
+    session: &dyn FrameSession,
+    request: &FrameRequest<'_>,
+    content: &FrameContent,
+    rules: &RuleSet,
+    watermark: &Watermark,
+) -> Result<(), SpiError> {
+    let current = session.admit(request.mind_id).await?;
+    if current.content() != content || current.read_rules().await? != *rules {
+        return Err(moved_frame());
+    }
+    let records = current
+        .recall(&request.memory, request.retrieval.query.as_ref())
+        .await?;
+    let mut snapshot: Vec<_> = records
+        .iter()
+        .map(|row| {
+            (
+                crate::workflows::record_id(&row.record).to_owned(),
+                crate::workflows::record_revision(&row.record),
+            )
+        })
+        .collect();
+    snapshot.sort();
+    if snapshot != watermark.memory_snapshot {
+        return Err(moved_frame());
+    }
+    Ok(())
+}
+
+fn moved_frame() -> SpiError {
+    SpiError::Settlement(SpokeReject {
+        code: SpokeRejectCode::RevisionConflict,
+        message: "frame snapshot moved; retry assembly".into(),
+        details: None,
+    })
+}
+
 /// Assemble using only capabilities obtained from the authenticated session.
 pub(crate) async fn assemble_session(
     session: &dyn FrameSession,
@@ -355,6 +394,7 @@ pub(crate) async fn assemble_session(
         ));
     }
     let rules = admitted.read_rules().await?;
+    let original_rules = rules.clone();
     let mut conflict_ids = content.conflicts.clone();
     conflict_ids.extend(rules.conflicts.iter().map(|conflict| {
         serde_json::json!([conflict.collection, conflict.entry_id, conflict.section_id]).to_string()
@@ -398,7 +438,7 @@ pub(crate) async fn assemble_session(
     let records = admitted
         .recall(&request.memory, input.query.as_ref())
         .await?;
-    let snapshot = records
+    let mut snapshot: Vec<_> = records
         .iter()
         .map(|row| {
             (
@@ -407,6 +447,21 @@ pub(crate) async fn assemble_session(
             )
         })
         .collect();
+    snapshot.sort();
+    let watermark = Watermark {
+        memory_snapshot: snapshot,
+        grant_snapshot: content.grant_snapshot.clone(),
+        knowledge_rev: content.knowledge_rev,
+        projection: content.projection.clone(),
+        now,
+    };
+    if request
+        .watermark
+        .as_ref()
+        .is_some_and(|expected| expected != &watermark)
+    {
+        return Err(moved_frame());
+    }
     for row in &records {
         if let spoke_schemas::RetainedRecord::LiveRecord(record) = &row.record {
             if record.provenance.anchors.is_empty() {
@@ -438,6 +493,7 @@ pub(crate) async fn assemble_session(
     };
     let overflow = hard_tokens > hard_budget;
     if overflow {
+        revalidate(session, request, content, &original_rules, &watermark).await?;
         return Ok(MindFrame {
             m0: request.mind_id.to_owned(),
             m1,
@@ -456,17 +512,12 @@ pub(crate) async fn assemble_session(
                 unanchored,
                 token_meter: meter,
                 truncated: vec![
-                    "unavailable:anchor-validation,revision-tail,replay,release".into(),
+                    "unavailable:anchor-validation,revision-tail".into(),
                     "unavailable:source-bytes".into(),
                     "unavailable:memory-anchor-enumeration".into(),
                 ],
             },
-            watermark: Watermark {
-                memory_snapshot: snapshot,
-                knowledge_rev: content.knowledge_rev,
-                projection: content.projection.clone(),
-                now,
-            },
+            watermark,
             host_ext_keys: request.host_ext.keys().cloned().collect(),
         });
     }
@@ -591,7 +642,7 @@ pub(crate) async fn assemble_session(
         .saturating_sub(meter.m_delta);
     let mut remaining = meter.m2_remain;
     let mut truncated = vec![
-        "unavailable:anchor-validation,revision-tail,replay,release".into(),
+        "unavailable:anchor-validation,revision-tail".into(),
         "unavailable:source-bytes".into(),
     ];
     let mut packed = Vec::new();
@@ -614,6 +665,7 @@ pub(crate) async fn assemble_session(
             packed.push(item);
         }
     }
+    revalidate(session, request, content, &original_rules, &watermark).await?;
     Ok(MindFrame {
         m0: request.mind_id.to_owned(),
         m1,
@@ -629,12 +681,7 @@ pub(crate) async fn assemble_session(
             token_meter: meter,
             ..CompletenessFlags::default()
         },
-        watermark: Watermark {
-            memory_snapshot: snapshot,
-            knowledge_rev: content.knowledge_rev,
-            projection: content.projection.clone(),
-            now,
-        },
+        watermark,
         host_ext_keys: request.host_ext.keys().cloned().collect(),
     })
 }

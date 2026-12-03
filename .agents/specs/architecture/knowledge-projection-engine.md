@@ -51,6 +51,9 @@ Frame section admission uses the same collection catch-up and lineage refresh be
 projected sections. An applicable hard rule additionally requires cursor agreement and the
 published document's matching version and commit before its bytes are read. Authenticated frame
 sessions use these generated decisions for rule loading and non-hard retrieval.
+Frame watermarks carry the collection's projection cursors. Release repeats admission and rule
+loading, comparing the resulting cursors and rules; Git publication can still race these separate
+reads, so this is optimistic revalidation rather than a cross-store transaction.
 
 ### 1.2 The cursor
 
