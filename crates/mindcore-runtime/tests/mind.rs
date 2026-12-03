@@ -3470,7 +3470,12 @@ mod frame_refusal {
             .completeness_flags
             .truncated
             .iter()
-            .any(|marker| marker == "unavailable:anchor-validation,revision-tail"));
+            .any(|marker| marker == "unavailable:anchor-validation"));
+        assert!(frame
+            .completeness_flags
+            .truncated
+            .iter()
+            .any(|marker| marker == "unavailable:revision-tail"));
         assert!(!frame.completeness_flags.conflict_pending);
         sqlx::query("INSERT INTO supersedes_index VALUES (?, 'frame.doc', 'rule', 'frame-conflict-a', ?, 'frame.doc', 'note')")
             .bind(&collection).bind(&collection).execute(&authority.pool).await.unwrap();

@@ -571,7 +571,8 @@ pub(crate) async fn assemble_session(
                 unanchored,
                 token_meter: meter,
                 truncated: vec![
-                    "unavailable:anchor-validation,revision-tail".into(),
+                    "unavailable:anchor-validation".into(),
+                    "unavailable:revision-tail".into(),
                     "unavailable:source-bytes".into(),
                     "unavailable:memory-anchor-enumeration".into(),
                 ],
@@ -704,7 +705,8 @@ pub(crate) async fn assemble_session(
         .saturating_sub(meter.m_delta);
     let mut remaining = meter.m2_remain;
     let mut truncated = vec![
-        "unavailable:anchor-validation,revision-tail".into(),
+        "unavailable:anchor-validation".into(),
+        "unavailable:revision-tail".into(),
         "unavailable:source-bytes".into(),
     ];
     let mut packed = Vec::new();
