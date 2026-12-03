@@ -1,6 +1,6 @@
 //! Frame-only data transfer objects. No transport or provider capability lives here.
 
-use crate::frame::{CompletenessFlags, MindFrame, ProjectionWatermark, Watermark};
+use crate::frame::{CompletenessFlags, FrameProcedure, MindFrame, ProjectionWatermark, Watermark};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -35,6 +35,7 @@ impl<'de> Deserialize<'de> for Watermark {
 struct MindFrameDto {
     m0: String,
     m1: Vec<FrameRule>,
+    m1_proc: Vec<FrameProcedure>,
     m2: Vec<FrameItem>,
     m_delta: String,
     mod_hints: Vec<String>,

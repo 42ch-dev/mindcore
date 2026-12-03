@@ -22,6 +22,14 @@ pub const HARD_RULE_KINDS: [&str; 2] = ["rule", "rule.waivable"];
 /// The reserved hard-rule Fact `entry_type` (HCR).
 pub const HARD_RULE_ENTRY_TYPE: &str = "rule";
 
+/// The reserved soft-procedure section kind (SPS).
+pub const PROCEDURE_KIND: &str = "procedure";
+
+/// Whether `kind` is loaded into its own `M1` part rather than ranked into `M2`.
+pub fn is_reserved_kind(kind: &str) -> bool {
+    HARD_RULE_KINDS.contains(&kind) || kind == PROCEDURE_KIND
+}
+
 /// The caller's decision for one reserved-kind section.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Suppression {

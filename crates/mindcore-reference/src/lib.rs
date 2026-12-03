@@ -6,11 +6,14 @@ use mindcore_spi::{frame_binding::FrameItem, MindFrame};
 use serde_json::json;
 use std::fmt::Write;
 
-/// Render the hard rules and admitted evidence without consulting external state.
+/// Render the hard rules, soft procedures and admitted evidence without consulting external state.
 pub fn render(frame: &MindFrame) -> String {
     let mut text = String::from("[Confirmed Evidence & Hard Boundaries]\n");
     for rule in &frame.m1 {
         writeln!(text, "{}", json!(rule)).unwrap();
+    }
+    for procedure in &frame.m1_proc {
+        writeln!(text, "{}", json!(procedure)).unwrap();
     }
     if frame.completeness_flags.overflow_halt {
         return text;

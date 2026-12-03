@@ -90,7 +90,9 @@ impl RuleReader for Probes {
                 bytes: b"private rule".to_vec(),
             }],
             facts: vec![],
+            procedures: vec![],
             conflicts: vec![],
+            unanchored: vec![],
         })
     }
 }

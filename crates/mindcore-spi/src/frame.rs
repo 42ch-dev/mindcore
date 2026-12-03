@@ -38,10 +38,14 @@ pub struct ProjectionWatermark {
 }
 
 /// The frame's in-process representation.
+///
+/// `m1` is the hard part and is byte-identical to Phase 1A; `m1_proc` is the soft-procedure part
+/// that follows it (SPS). The Mod part is empty: Zero-Mod has no `CognitiveMod` projection.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MindFrame {
     pub m0: String,
     pub m1: Vec<FrameRule>,
+    pub m1_proc: Vec<FrameProcedure>,
     pub m2: Vec<FrameItem>,
     pub m_delta: String,
     pub mod_hints: Vec<String>,
@@ -56,7 +60,8 @@ pub struct TokenMeter {
     pub total: usize,
     pub min_reserve: usize,
     pub m0: usize,
-    pub m1: usize,
+    pub m1_hard: usize,
+    pub m1_proc: usize,
     pub m2: usize,
     pub m_delta: usize,
     pub m2_remain: usize,
@@ -77,6 +82,10 @@ pub struct CompletenessFlags {
     pub truncated: Vec<String>,
     pub token_meter: TokenMeter,
 }
+
+/// The soft-procedure budget: tokenised serialized procedure bytes admitted into `M1` before
+/// `M2`, after the hard rules. Frozen in the soft-procedure pre-registration (SPS).
+pub const B_PROC: usize = 1024;
 
 /// Host inputs to assembly; time is supplied explicitly.
 pub struct FrameRequest<'a> {
@@ -106,12 +115,29 @@ pub trait RetrievalMod: Send + Sync {
         -> Vec<FrameItem>;
 }
 
-/// Hard rules, independently admitted facts, and section conflicts.
+/// Hard rules, soft procedures, independently admitted facts, and section decisions.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RuleSet {
     pub rules: Vec<RuleSection>,
+    pub procedures: Vec<ProcedureSection>,
     pub facts: Vec<RuleFact>,
     pub conflicts: Vec<RuleConflict>,
+    /// Applicable procedure sections that could not be pinned: named, never loaded (SPS).
+    pub unanchored: Vec<RuleConflict>,
+}
+
+/// A soft-procedure section hydrated at its pinned projection version.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProcedureSection {
+    pub collection: String,
+    pub entry_id: String,
+    pub section_id: String,
+    pub kind: String,
+    pub version: u64,
+    pub byte_start: usize,
+    pub byte_end: usize,
+    pub span_digest: String,
+    pub bytes: Vec<u8>,
 }
 
 /// A reserved section hydrated at its pinned projection version.
@@ -140,6 +166,34 @@ pub struct RuleConflict {
     pub collection: String,
     pub entry_id: String,
     pub section_id: String,
+}
+
+/// One soft procedure as the frame carries it: the body, or the oversized descriptor that stands
+/// in for it with a complete pinned handle (SPS).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FrameProcedure {
+    pub collection: String,
+    pub entry_id: String,
+    pub section_id: String,
+    pub kind: String,
+    /// Document byte position of the section, the packing and continuation order.
+    pub position: usize,
+    pub byte_size: usize,
+    pub oversized: bool,
+    pub body: Option<Value>,
+    pub handle: ProcedureHandle,
+}
+
+/// A procedure's pinned hydration handle: the L2 members of one document section.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProcedureHandle {
+    pub collection: String,
+    pub entry_id: String,
+    pub version: u64,
+    pub section_id: String,
+    pub byte_start: usize,
+    pub byte_end: usize,
+    pub span_digest: String,
 }
 
 /// Narrow hard-rule reader: Facts are independently admitted before being returned, and conflicts
@@ -420,6 +474,22 @@ fn moved_frame() -> SpiError {
     })
 }
 
+/// The section identity the flags name: `[collection, entry_id, section_id]`.
+fn section_identity(conflict: &RuleConflict) -> String {
+    serde_json::json!([conflict.collection, conflict.entry_id, conflict.section_id]).to_string()
+}
+
+/// A truncated procedure: named with its pinned handle and the document position its continuation
+/// resumes from, so an omitted procedure stays hydratable (SPS).
+fn procedure_continuation(procedure: &FrameProcedure) -> String {
+    serde_json::json!({
+        "procedure": [procedure.collection, procedure.entry_id, procedure.section_id],
+        "continue_at": procedure.position,
+        "handle": procedure.handle,
+    })
+    .to_string()
+}
+
 /// Assemble using only capabilities obtained from the authenticated session.
 pub(crate) async fn assemble_session(
     session: &dyn FrameSession,
@@ -463,6 +533,7 @@ pub(crate) async fn assemble_session(
         });
     }
     let mut unanchored = content.unanchored.clone();
+    unanchored.extend(rules.unanchored.iter().map(section_identity));
     for fact in rules.facts {
         if !valid_fact_anchor(fact.source_anchor.as_ref()) {
             return Err(SpiError::InvalidInput(format!(
@@ -489,6 +560,30 @@ pub(crate) async fn assemble_session(
             section_id: None,
             kind: "rule".into(),
             body: fact.payload,
+        });
+    }
+    let mut procedures = Vec::new();
+    for procedure in rules.procedures {
+        let body = String::from_utf8(procedure.bytes)
+            .map_err(|_| SpiError::InvalidInput("procedure content is not UTF-8".into()))?;
+        procedures.push(FrameProcedure {
+            collection: procedure.collection.clone(),
+            entry_id: procedure.entry_id.clone(),
+            section_id: procedure.section_id.clone(),
+            kind: procedure.kind,
+            position: procedure.byte_start,
+            byte_size: procedure.byte_end.saturating_sub(procedure.byte_start),
+            oversized: false,
+            body: Some(Value::String(body)),
+            handle: ProcedureHandle {
+                collection: procedure.collection,
+                entry_id: procedure.entry_id,
+                version: procedure.version,
+                section_id: procedure.section_id,
+                byte_start: procedure.byte_start,
+                byte_end: procedure.byte_end,
+                span_digest: procedure.span_digest,
+            },
         });
     }
     let input = &request.retrieval;
@@ -547,7 +642,7 @@ pub(crate) async fn assemble_session(
         total: request.budget,
         min_reserve: request.min_reserve,
         m0: (request.tokenizer)(request.mind_id),
-        m1: hard_tokens,
+        m1_hard: hard_tokens,
         ..TokenMeter::default()
     };
     let overflow = hard_tokens > hard_budget;
@@ -556,6 +651,7 @@ pub(crate) async fn assemble_session(
         return Ok(MindFrame {
             m0: request.mind_id.to_owned(),
             m1,
+            m1_proc: Vec::new(),
             m2: Vec::new(),
             m_delta: String::new(),
             mod_hints: Vec::new(),
@@ -584,7 +680,7 @@ pub(crate) async fn assemble_session(
     meter.m_delta = (request.tokenizer)(request.scene_ctx);
     if meter
         .m0
-        .saturating_add(meter.m1)
+        .saturating_add(meter.m1_hard)
         .saturating_add(meter.m_delta)
         > request.budget
     {
@@ -592,6 +688,63 @@ pub(crate) async fn assemble_session(
             "FRAME_MANDATORY_BUDGET_EXCEEDED: mandatory slots exceed the budget".into(),
         ));
     }
+    // SPS: the procedure part follows the hard part and precedes M2, inside `B_PROC` and whatever
+    // the mandatory slots left. It never halts: what does not fit is named, never refused.
+    let allowance = B_PROC.min(
+        hard_budget
+            .saturating_sub(hard_tokens)
+            .saturating_sub(meter.m0)
+            .saturating_sub(meter.m_delta),
+    );
+    let mut m1_proc = Vec::new();
+    let mut truncated = vec![
+        "unavailable:anchor-validation".into(),
+        "unavailable:revision-tail".into(),
+        "unavailable:source-bytes".into(),
+    ];
+    let mut remaining_proc = allowance;
+    let mut packed_proc = false;
+    let mut stopped = false;
+    for procedure in procedures {
+        if stopped {
+            truncated.push(procedure_continuation(&procedure));
+            continue;
+        }
+        let size = (request.tokenizer)(
+            &serde_json::to_string(&procedure)
+                .map_err(|error| SpiError::InvalidInput(error.to_string()))?,
+        );
+        if !packed_proc && size > B_PROC {
+            let descriptor = FrameProcedure {
+                body: None,
+                oversized: true,
+                ..procedure
+            };
+            let descriptor_size = (request.tokenizer)(
+                &serde_json::to_string(&descriptor)
+                    .map_err(|error| SpiError::InvalidInput(error.to_string()))?,
+            );
+            if descriptor_size <= remaining_proc {
+                remaining_proc -= descriptor_size;
+                m1_proc.push(descriptor);
+                packed_proc = true;
+                continue;
+            }
+            // Not even the descriptor fits, so the continuation cannot advance.
+            truncated.push(procedure_continuation(&descriptor));
+            stopped = true;
+            continue;
+        }
+        if size <= remaining_proc {
+            remaining_proc -= size;
+            m1_proc.push(procedure);
+            packed_proc = true;
+        } else {
+            truncated.push(procedure_continuation(&procedure));
+            stopped = true;
+        }
+    }
+    meter.m1_proc = allowance - remaining_proc;
     let verifier = session.memory_anchor_verifier();
     let mut verified_memory = Vec::new();
     for row in records {
@@ -701,14 +854,10 @@ pub(crate) async fn assemble_session(
         .budget
         .saturating_sub(request.min_reserve)
         .saturating_sub(hard_tokens)
+        .saturating_sub(meter.m1_proc)
         .saturating_sub(meter.m0)
         .saturating_sub(meter.m_delta);
     let mut remaining = meter.m2_remain;
-    let mut truncated = vec![
-        "unavailable:anchor-validation".into(),
-        "unavailable:revision-tail".into(),
-        "unavailable:source-bytes".into(),
-    ];
     let mut packed = Vec::new();
     for item in m2 {
         let serialized = serde_json::to_string(&item)
@@ -733,6 +882,7 @@ pub(crate) async fn assemble_session(
     Ok(MindFrame {
         m0: request.mind_id.to_owned(),
         m1,
+        m1_proc,
         m2: packed,
         m_delta: request.scene_ctx.to_owned(),
         mod_hints,
@@ -748,4 +898,402 @@ pub(crate) async fn assemble_session(
         watermark,
         host_ext_keys: request.host_ext.keys().cloned().collect(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frame_binding::FrameItem;
+    use crate::retrieval::VisibleSet;
+    use crate::{ChannelReadiness, RetrievalCandidate, RetrievalReadiness, RetrievalResponse};
+    use serde_json::json;
+    use std::sync::Mutex;
+
+    fn content() -> FrameContent {
+        FrameContent {
+            collection: "collection".into(),
+            grant_snapshot: "grant".into(),
+            knowledge_rev: 1,
+            projection: Vec::new(),
+            suppressed: Vec::new(),
+            conflicts: Vec::new(),
+            unanchored: Vec::new(),
+        }
+    }
+
+    fn rule(section_id: &str, body: &str) -> RuleSection {
+        RuleSection {
+            collection: "collection".into(),
+            entry_id: "spec.doc".into(),
+            section_id: section_id.into(),
+            kind: "rule".into(),
+            version: 1,
+            bytes: body.as_bytes().to_vec(),
+        }
+    }
+
+    fn procedure(section_id: &str, position: usize, body: &str) -> ProcedureSection {
+        ProcedureSection {
+            collection: "collection".into(),
+            entry_id: "spec.doc".into(),
+            section_id: section_id.into(),
+            kind: "procedure".into(),
+            version: 1,
+            byte_start: position,
+            byte_end: position + body.len(),
+            span_digest: "0".repeat(32),
+            bytes: body.as_bytes().to_vec(),
+        }
+    }
+
+    fn ruleset(rules: Vec<RuleSection>, procedures: Vec<ProcedureSection>) -> RuleSet {
+        RuleSet {
+            rules,
+            procedures,
+            facts: Vec::new(),
+            conflicts: Vec::new(),
+            unanchored: Vec::new(),
+        }
+    }
+
+    struct Snapshot {
+        content: FrameContent,
+        rules: RuleSet,
+    }
+
+    impl Clone for Snapshot {
+        fn clone(&self) -> Self {
+            Self {
+                content: FrameContent {
+                    collection: self.content.collection.clone(),
+                    grant_snapshot: self.content.grant_snapshot.clone(),
+                    knowledge_rev: self.content.knowledge_rev,
+                    projection: self.content.projection.clone(),
+                    suppressed: self.content.suppressed.clone(),
+                    conflicts: self.content.conflicts.clone(),
+                    unanchored: self.content.unanchored.clone(),
+                },
+                rules: self.rules.clone(),
+            }
+        }
+    }
+
+    #[async_trait]
+    impl FrameSnapshot for Snapshot {
+        fn content(&self) -> &FrameContent {
+            &self.content
+        }
+
+        async fn read_rules(&self) -> Result<RuleSet, SpiError> {
+            Ok(self.rules.clone())
+        }
+
+        async fn document_heads(&self) -> Result<Vec<(String, String)>, SpiError> {
+            Ok(Vec::new())
+        }
+
+        async fn search(
+            &self,
+            input: &RetrievalInput,
+        ) -> Result<crate::RetrievalResponse, SpiError> {
+            let _ = input;
+            Ok(RetrievalResponse {
+                candidates: vec![RetrievalCandidate {
+                    collection: "collection".into(),
+                    entry_id: "spec.doc".into(),
+                    section_id: "note".into(),
+                    score: 1.0,
+                }],
+                readiness: RetrievalReadiness {
+                    lexical: ChannelReadiness::Served,
+                    vector: ChannelReadiness::Unavailable,
+                    truncated: 0,
+                },
+            })
+        }
+
+        async fn recall(
+            &self,
+            _: &MemoryRecallRequest,
+            _: Option<&crate::VectorQuery>,
+        ) -> Result<crate::PageVectors, SpiError> {
+            Ok(Vec::new())
+        }
+    }
+
+    struct Session {
+        principal: Principal,
+        snapshot: Snapshot,
+    }
+
+    #[async_trait]
+    impl FrameSession for Session {
+        fn principal(&self) -> &Principal {
+            &self.principal
+        }
+
+        async fn admit(&self, _: &str) -> Result<Box<dyn FrameSnapshot + '_>, SpiError> {
+            Ok(Box::new(self.snapshot.clone()))
+        }
+    }
+
+    fn request<'a>(budget: usize) -> FrameRequest<'a> {
+        FrameRequest {
+            mind_id: "mind",
+            memory: serde_json::from_value(json!({
+                "space_id": "mind",
+                "subject_id": "subject",
+                "selection": { "mode": "shared_only" },
+                "budget": { "max_items": 1 }
+            }))
+            .unwrap(),
+            counterparty_id: "other",
+            scene_ctx: "scene",
+            collection: "collection",
+            retrieval: RetrievalInput {
+                text: "query".into(),
+                query: None,
+                k: 10,
+                per_document_cap: 10,
+                visible: VisibleSet::new(),
+            },
+            budget,
+            min_reserve: 0,
+            tokenizer: str::len,
+            host_ext: Default::default(),
+            watermark: None,
+        }
+    }
+
+    async fn assemble_with(rules: RuleSet, budget: usize) -> MindFrame {
+        let session = Session {
+            principal: serde_json::from_value(json!({
+                "principal_id": "principal",
+                "extensions": {}
+            }))
+            .unwrap(),
+            snapshot: Snapshot {
+                content: content(),
+                rules,
+            },
+        };
+        let request = request(budget);
+        let now = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 1, 1, 0, 0, 0).unwrap();
+        assemble_session(&session, &request, now, None)
+            .await
+            .expect("the frame assembles")
+    }
+
+    fn continued(truncated: &[String]) -> Vec<Value> {
+        truncated
+            .iter()
+            .filter_map(|entry| serde_json::from_str::<Value>(entry).ok())
+            .filter(|entry| entry.get("procedure").is_some())
+            .collect()
+    }
+
+    /// The hard part keeps its Phase 1A bytes and its own meter; the procedure part rides after
+    /// it, metered apart (SPS).
+    #[tokio::test]
+    async fn the_hard_part_is_byte_identical_beside_a_procedure_part() {
+        let phase1a = assemble_with(
+            ruleset(vec![rule("keep", "Keep thirty days.")], Vec::new()),
+            4096,
+        )
+        .await;
+        let with_procedures = assemble_with(
+            ruleset(
+                vec![rule("keep", "Keep thirty days.")],
+                vec![procedure("first", 10, "Do the first thing.")],
+            ),
+            4096,
+        )
+        .await;
+
+        assert_eq!(
+            serde_json::to_string(&phase1a.m1).unwrap(),
+            r#"[{"collection":"collection","entry_id":"spec.doc","section_id":"keep","kind":"rule","body":"Keep thirty days."}]"#
+        );
+        assert_eq!(
+            serde_json::to_string(&phase1a.m1).unwrap(),
+            serde_json::to_string(&with_procedures.m1).unwrap()
+        );
+        assert!(with_procedures.m1_proc[0].body.is_some());
+        assert_eq!(with_procedures.m1_proc[0].section_id, "first");
+        assert_eq!(
+            phase1a.completeness_flags.token_meter.m1_hard,
+            with_procedures.completeness_flags.token_meter.m1_hard
+        );
+        assert_eq!(phase1a.completeness_flags.token_meter.m1_proc, 0);
+        assert!(with_procedures.completeness_flags.token_meter.m1_proc > 0);
+        let meter = &with_procedures.completeness_flags.token_meter;
+        assert_eq!(
+            meter.m2_remain,
+            meter.total
+                - meter.min_reserve
+                - meter.m1_hard
+                - meter.m1_proc
+                - meter.m0
+                - meter.m_delta
+        );
+    }
+
+    /// An oversized first procedure answers the descriptor and the continuation advances, so the
+    /// later procedures still load; nothing halts (SPS).
+    #[tokio::test]
+    async fn an_oversized_first_procedure_advances_and_later_procedures_load() {
+        let oversized = "x".repeat(B_PROC + 100);
+        let frame = assemble_with(
+            ruleset(
+                Vec::new(),
+                vec![
+                    procedure("big", 0, &oversized),
+                    procedure("small", oversized.len() + 10, "ok"),
+                ],
+            ),
+            8192,
+        )
+        .await;
+
+        assert_eq!(frame.m1_proc.len(), 2);
+        assert!(frame.m1_proc[0].oversized);
+        assert!(frame.m1_proc[0].body.is_none());
+        assert_eq!(frame.m1_proc[0].byte_size, oversized.len());
+        assert_eq!(frame.m1_proc[0].handle.version, 1);
+        assert_eq!(frame.m1_proc[0].handle.span_digest, "0".repeat(32));
+        assert!(!frame.m1_proc[1].oversized);
+        assert!(frame.m1_proc[1].body.is_some());
+        assert!(!frame.completeness_flags.rule_overflow);
+        assert!(!frame.completeness_flags.overflow_halt);
+        assert!(continued(&frame.completeness_flags.truncated).is_empty());
+    }
+
+    /// Procedures over the part budget are named with their continuation position, never halt,
+    /// and never touch the hard part (SPS).
+    #[tokio::test]
+    async fn procedures_over_the_part_budget_are_named_and_never_halt() {
+        let second = "b".repeat(B_PROC);
+        let frame = assemble_with(
+            ruleset(
+                vec![rule("keep", "Keep thirty days.")],
+                vec![
+                    procedure("first", 10, "Do the first thing."),
+                    procedure("second", 100, &second),
+                    procedure("third", 100 + second.len() + 10, "and this"),
+                ],
+            ),
+            8192,
+        )
+        .await;
+
+        assert_eq!(
+            frame
+                .m1_proc
+                .iter()
+                .map(|procedure| procedure.section_id.as_str())
+                .collect::<Vec<_>>(),
+            ["first"]
+        );
+        assert!(!frame.completeness_flags.rule_overflow);
+        assert!(!frame.completeness_flags.overflow_halt);
+        let named = continued(&frame.completeness_flags.truncated);
+        assert_eq!(named.len(), 2, "{named:?}");
+        assert_eq!(named[0]["procedure"][2], "second");
+        assert_eq!(named[0]["continue_at"], 100);
+        assert_eq!(named[0]["handle"]["version"], 1);
+        assert_eq!(named[0]["handle"]["section_id"], "second");
+        assert_eq!(named[0]["handle"]["byte_start"], 100);
+        assert_eq!(named[1]["procedure"][2], "third");
+    }
+
+    /// Hard-rule overflow is the only halt: the halted frame carries the hard part and no
+    /// procedure part (SPS).
+    #[tokio::test]
+    async fn a_hard_overflow_halts_without_the_procedure_part() {
+        let frame = assemble_with(
+            ruleset(
+                vec![rule("keep", "Keep thirty days.")],
+                vec![procedure("first", 10, "Do the first thing.")],
+            ),
+            1,
+        )
+        .await;
+
+        assert!(frame.completeness_flags.rule_overflow);
+        assert!(frame.completeness_flags.overflow_halt);
+        assert_eq!(frame.m1.len(), 1);
+        assert!(frame.m1_proc.is_empty());
+        assert_eq!(frame.completeness_flags.token_meter.m1_proc, 0);
+        assert!(frame.m2.is_empty());
+    }
+
+    /// An applicable procedure the reader could not pin is named, not loaded (SPS).
+    #[tokio::test]
+    async fn an_unanchored_procedure_is_named_and_not_packed() {
+        let mut rules = ruleset(Vec::new(), Vec::new());
+        rules.unanchored.push(RuleConflict {
+            collection: "collection".into(),
+            entry_id: "spec.doc".into(),
+            section_id: "second".into(),
+        });
+        let frame = assemble_with(rules, 4096).await;
+
+        assert_eq!(
+            frame.completeness_flags.unanchored,
+            [json!(["collection", "spec.doc", "second"]).to_string()]
+        );
+        assert!(frame.m1_proc.is_empty());
+    }
+
+    struct RecordingMod {
+        seen: Mutex<Vec<String>>,
+    }
+
+    impl RetrievalMod for RecordingMod {
+        fn id(&self) -> &str {
+            "recording"
+        }
+
+        fn modify(&self, _: &RetrievalModContext<'_>, candidates: &[FrameItem]) -> Vec<FrameItem> {
+            *self.seen.lock().unwrap() = candidates
+                .iter()
+                .map(|item| match item {
+                    FrameItem::Knowledge { section_id, .. } => section_id.clone(),
+                    FrameItem::Memory { record_id, .. } => record_id.clone(),
+                })
+                .collect();
+            candidates.to_vec()
+        }
+    }
+
+    /// The one Mod seam sees the ranked M2 candidates only; the procedure part is unreachable.
+    #[tokio::test]
+    async fn a_retrieval_mod_never_reaches_the_procedure_part() {
+        let session = Session {
+            principal: serde_json::from_value(json!({
+                "principal_id": "principal",
+                "extensions": {}
+            }))
+            .unwrap(),
+            snapshot: Snapshot {
+                content: content(),
+                rules: ruleset(
+                    Vec::new(),
+                    vec![procedure("first", 10, "Do the first thing.")],
+                ),
+            },
+        };
+        let modifier = RecordingMod {
+            seen: Mutex::new(Vec::new()),
+        };
+        let request = request(4096);
+        let now = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 1, 1, 0, 0, 0).unwrap();
+        let frame = assemble_session(&session, &request, now, Some(&modifier))
+            .await
+            .expect("the frame assembles");
+
+        assert_eq!(*modifier.seen.lock().unwrap(), ["note"]);
+        assert_eq!(frame.m1_proc[0].section_id, "first");
+        assert_eq!(frame.mod_hints, ["recording"]);
+    }
 }

@@ -21,6 +21,7 @@ Current-state specifications of the Mindcore repository. Each page describes the
 | [`testing/test-invariants.md`](testing/test-invariants.md) | Non-obvious fixture premises, observed-state discipline and timing windows the crate test suites depend on |
 | [`testing/eval-contract.md`](testing/eval-contract.md) | Evaluation corpus buckets, manifest and derivation rules, question schema, validator, metric formulas and the status-quo baseline |
 | [`testing/router-benchmark-pre-registration.md`](testing/router-benchmark-pre-registration.md) | Router benchmark pre-registration: arms, probe source and licence, pinned models, budgets, tokeniser, thresholds, hardware class, abstention set, row definitions, the frozen routing contract artefacts and their digests |
+| [`testing/soft-procedure-slot-pre-registration.md`](testing/soft-procedure-slot-pre-registration.md) | Soft-procedure slot pre-registration: the reserved `procedure` kind, `B_proc` and its tokeniser, the `M1` part order, truncation and oversized-descriptor shapes, the collision scan and the Phase 1A exclusion |
 - [knowledge-projection-engine.md](architecture/knowledge-projection-engine.md) — the derived
   projection set, the per-document cursor, idempotent apply, catch-up, the compiler stamp,
   head-inventory adoption, read discipline and the rebuild path.

@@ -50,6 +50,7 @@ MindFrame { M0, M1, M2, M_delta, mod_hints, completeness_flags, watermark, host_
 |---|---|---|---|---|
 | `M0` | identity | none (kernel metadata) | the Mind's registry row | one item |
 | `M1` | the applicable hard constraints, whole | Knowledge | the loader of `2026-12-02-hard-constraint-reserve-and-rule-overflow.md` | document position, then Fact entry id |
+| `M1` procedure part | live `procedure` sections inside the admitted read set, under `B_proc` | Knowledge | the narrow reader's procedure read, reusing the L1 position order | document position, then section id; truncated entries carry a continuation position |
 | `M2` | recalled evidence | Knowledge (soft sections and soft Facts) and Memory (records) | the retrieval channel (`2026-11-27-hybrid-knowledge-index-strategy.md`); Knowledge sub-slot under reciprocal-rank fusion of the lexical and optional vector channels; Memory sub-slot under the delivered memory score with the supplied vector | rank, ties by stable id; then the optional `retrieval_mod` |
 | `M_delta` | revision tail and scene focus | Memory | the `N` most recent memory records at `now`, each with its own revision, then `scene_ctx` verbatim; `N` is frozen in the Stage 1 pre-registration | newest first |
 
@@ -91,7 +92,7 @@ It lists only the documents the frame read, plus one revision for the Facts: `kn
 | `suppressed[]` | the superseded items removed from the candidate set |
 | `unanchored[]` | the items refused for a missing or unverifiable anchor |
 | `truncated[]` | budget-dropped ranked items; every successful frame also seeds the fixed markers `unavailable:anchor-validation`, `unavailable:revision-tail` and `unavailable:source-bytes`, and a halted frame adds `unavailable:memory-anchor-enumeration`. These are fixed capability markers, not per-item absence signals; `unavailable:revision-tail` reports that the `M_delta` revision tail is not delivered in this baseline and is removed when Track U delivers it. After the gate, the oversized-procedure descriptor carrying its complete pinned handle (`2026-12-02-soft-procedure-slot.md`) |
-| `token_meter` | tokens per slot, `B_total`, `B_min_reserve`, `B_m2_remain` |
+| `token_meter` | tokens per slot, `B_total`, `B_min_reserve`, `B_m2_remain`; post-gate `M1` is metered as `M1_hard` and `M1_proc` apart |
 
 **`host_ext` audit rule.** The kernel accepts an empty `host_ext` or one whose keys are on the Phase 1A allowlist (`correlation_id`, `timestamp`), records the keys on `host_ext_keys`, reads none of the values for any decision, and refuses any other key with `HOST_EXT_DECISION_BEARING`. The key names no consumer: the first consumer passes its own identifier as the correlation id (`2026-12-02-generic-core-and-consumer-boundary.md`). Refusal over silent ignoring: a consumer whose guard logic was dropped must find out, not proceed as if it ran.
 
