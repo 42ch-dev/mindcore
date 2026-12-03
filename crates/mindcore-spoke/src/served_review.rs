@@ -15,8 +15,9 @@
 //!
 //! **A re-anchor is a decision plus an ordinary write, in one guarded transaction.** The reviewer
 //! states the anchor the owner should carry — the document's current version and section — and this
-//! face writes the owner with the same statement the ordinary Fact boundary runs
-//! (`mindcore_sqlite::write_entry`, CAS-fenced on the revision the reviewer read) and records the
+//! face writes the owner through the ordinary boundary, on the guard's own transaction
+//! (`MindKnowledgePort::put_scoped_knowledge_entry_in_tx`: the caller's grant, the route, the
+//! disclosure predicate and the revision fence, the same body the served put runs), and records the
 //! `reanchored` decision on the finding's own key, all inside one `BEGIN IMMEDIATE` transaction that
 //! also holds the operation's claim. A second re-anchor cannot enter until that transaction commits,
 //! and a crash or a refusal rolls the claim, the owner write and the decision back together. The
@@ -57,7 +58,9 @@ use sqlx::SqlitePool;
 
 use crate::entry::evidence::{rebuild, retained, Unclassifiable};
 use crate::entry::TenantRepos;
-use crate::served_knowledge::{authorize_knowledge, refuse, storage_unavailable};
+use crate::served_knowledge::{
+    authorize_knowledge, refuse, storage_unavailable, MindKnowledgePort,
+};
 use crate::{KNOWLEDGE_READ, KNOWLEDGE_WRITE};
 
 /// `details.reason` of a decision that names no finding the document's evidence carries.
@@ -358,27 +361,7 @@ impl MindReviewDecisions {
             Err(_) => return storage_unavailable(),
         };
         let fresh = match read_reanchor(&mut probe, key).await {
-            SpokeResult::Ok(operation) => {
-                if let Some(operation) = &operation {
-                    if operation.reviewer != reviewer {
-                        return invalid(
-                            REANCHOR_OWNED_ELSEWHERE,
-                            "another reviewer opened a re-anchor for this finding",
-                        );
-                    }
-                    if operation.owner_collection != owner.collection
-                        || operation.owner_entry_id != owner.entry_id
-                        || operation.target_version != target.version
-                        || operation.target_section != target.stored_section()
-                    {
-                        return invalid(
-                            REANCHOR_RECORDED,
-                            "this finding's recorded re-anchor names another owner or target",
-                        );
-                    }
-                }
-                operation.is_none()
-            }
+            SpokeResult::Ok(operation) => operation.is_none(),
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         drop(probe);
@@ -397,6 +380,8 @@ impl MindReviewDecisions {
             }
         }
 
+        #[cfg(test)]
+        faults::park_before_guard().await;
         // One immediate transaction holds the claim, the owner write, the head checks and the record.
         // A second call cannot enter it until this one commits, and a crash or an early return rolls
         // the whole thing back — the claim is the transaction, not a value written beside it.
@@ -406,6 +391,25 @@ impl MindReviewDecisions {
         };
         let generation = match read_reanchor(&mut tx, key).await {
             SpokeResult::Ok(Some(operation)) => {
+                // The row is read again inside the guard: a caller that probed before the operation
+                // existed must not consume the operation another caller opened, so the recorded
+                // reviewer, owner and target decide here and nothing records before they match.
+                if operation.reviewer != reviewer {
+                    return invalid(
+                        REANCHOR_OWNED_ELSEWHERE,
+                        "another reviewer opened a re-anchor for this finding",
+                    );
+                }
+                if operation.owner_collection != owner.collection
+                    || operation.owner_entry_id != owner.entry_id
+                    || operation.target_version != target.version
+                    || operation.target_section != target.stored_section()
+                {
+                    return invalid(
+                        REANCHOR_RECORDED,
+                        "this finding's recorded re-anchor names another owner or target",
+                    );
+                }
                 if operation.state == ReanchorState::Written {
                     let entry = match read_entry(&mut tx, &owner.collection, &owner.entry_id).await
                     {
@@ -553,13 +557,17 @@ impl MindReviewDecisions {
         if let SpokeResult::Reject(reject) = set_anchor(&mut entry, document, target, &generation) {
             return SpokeResult::Reject(reject);
         }
-        let written =
-            match mindcore_sqlite::write_entry(&mut tx, &owner.collection, entry, Some(revision))
-                .await
-            {
-                SpokeResult::Ok(written) => written.revision.unwrap_or(revision + 1),
-                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-            };
+        let written = match MindKnowledgePort::put_scoped_knowledge_entry_in_tx(
+            &mut tx,
+            scope,
+            entry,
+            Some(revision),
+        )
+        .await
+        {
+            SpokeResult::Ok(written) => written.revision.unwrap_or(revision + 1),
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
         // The two stores cannot share a transaction, so the head is read again after the write: a
         // publication that landed in between is answered by rolling the whole re-anchor back, which
         // undoes the owner write with it.
@@ -962,6 +970,8 @@ pub(crate) mod faults {
     static PARK: Mutex<Option<(UnboundedSender<()>, UnboundedReceiver<()>)>> = Mutex::new(None);
     static PARK_POST_WRITE: Mutex<Option<(UnboundedSender<()>, UnboundedReceiver<()>)>> =
         Mutex::new(None);
+    static PARK_BEFORE_GUARD: Mutex<Option<(UnboundedSender<()>, UnboundedReceiver<()>)>> =
+        Mutex::new(None);
 
     /// Arm the next re-anchor's write: `arrived` fires when it is parked, `release` lets it go.
     pub(crate) fn arm(arrived: UnboundedSender<()>, release: UnboundedReceiver<()>) {
@@ -971,6 +981,22 @@ pub(crate) mod faults {
     /// Park the calling write when armed, once.
     pub(crate) async fn park() {
         let taken = PARK.lock().expect("the re-anchor park").take();
+        let Some((arrived, mut release)) = taken else {
+            return;
+        };
+        let _ = arrived.send(());
+        let _ = release.recv().await;
+    }
+
+    /// Arm the next re-anchor's guard entry: `arrived` fires after its probe and before the
+    /// transaction opens, `release` lets it go.
+    pub(crate) fn arm_before_guard(arrived: UnboundedSender<()>, release: UnboundedReceiver<()>) {
+        *PARK_BEFORE_GUARD.lock().expect("the guard park") = Some((arrived, release));
+    }
+
+    /// Park the calling guard entry when armed, once.
+    pub(crate) async fn park_before_guard() {
+        let taken = PARK_BEFORE_GUARD.lock().expect("the guard park").take();
         let Some((arrived, mut release)) = taken else {
             return;
         };
@@ -1191,15 +1217,19 @@ mod tests {
         }
 
         async fn grant(&self) {
+            self.grant_named(OWNER).await;
+        }
+
+        async fn grant_named(&self, principal: &str) {
             sqlx::query(
                 "INSERT INTO memory_grants \
                  (grant_id, space_id, subject_id, principal_id, capabilities_json, \
                   context_ids_json, shared_access, expires_at, revoked_at, revision, created_at) \
                  VALUES (?, ?, NULL, ?, ?, '[]', 0, NULL, NULL, 1, ?)",
             )
-            .bind(format!("grt_{MIND}_{OWNER}"))
+            .bind(format!("grt_{MIND}_{principal}"))
             .bind(MIND)
-            .bind(OWNER)
+            .bind(principal)
             .bind(r#"["knowledge_write","knowledge_read"]"#)
             .bind("2026-12-04T09:00:00.000Z")
             .execute(&self.pool)
@@ -1339,17 +1369,25 @@ mod tests {
     }
 
     fn principal() -> Principal {
+        principal_named(OWNER)
+    }
+
+    fn principal_named(principal: &str) -> Principal {
         serde_json::from_value(json!({
-            "principal_id": OWNER,
+            "principal_id": principal,
             "extensions": { "mindcore": { "tenant": TENANT } },
         }))
         .expect("principal JSON matches the schema")
     }
 
     fn scope() -> Scope {
+        scope_named(OWNER)
+    }
+
+    fn scope_named(principal: &str) -> Scope {
         let mut scope: Scope =
             serde_json::from_value(json!({ "scope_id": MIND })).expect("scope JSON matches");
-        mindcore_sqlite::bind_caller(&mut scope, OWNER, TENANT, "1733328000000000000-1");
+        mindcore_sqlite::bind_caller(&mut scope, principal, TENANT, "1733328000000000000-1");
         scope
     }
 
@@ -1676,6 +1714,101 @@ mod tests {
             fixture.operation().await,
             Some(("written".to_owned(), Some(before + 1), None))
         );
+        assert_eq!(fixture.count("finding_review_decisions").await, 1);
+    }
+
+    /// Two reviewers that both probe before the operation exists: the one that enters the guard first
+    /// opens it, and the other — whose probe saw nothing — is refused by the recorded reviewer and
+    /// records nothing.
+    #[tokio::test]
+    async fn two_reviewers_probing_before_the_operation_exists_leave_one_operation() {
+        let _guard = fault_guard().await;
+        let fixture = Fixture::open().await;
+        let (key, target) = key_and_target(&fixture).await;
+        fixture.grant_named("p_other").await;
+        let review = fixture.review();
+        let document = fixture.document();
+
+        let (arrived, mut reached) = unbounded_channel();
+        let (release, parked) = unbounded_channel();
+        faults::arm_before_guard(arrived, parked);
+        let caller = principal();
+        let request_scope = scope();
+        let first = review.reanchor(&caller, &request_scope, &document, &key, &target);
+        let second = async {
+            let _ = reached.recv().await;
+            let answer = review
+                .reanchor(
+                    &principal_named("p_other"),
+                    &scope_named("p_other"),
+                    &document,
+                    &key,
+                    &target,
+                )
+                .await;
+            let _ = release.send(());
+            answer
+        };
+        let (first, second) = tokio::join!(first, second);
+        let second = expect_ok(second, "the caller that entered the guard first");
+        assert_eq!(second.revision, 2);
+        let refused = expect_refused(first, "the caller whose probe saw no operation");
+        assert_eq!(reason_of(&refused), REANCHOR_OWNED_ELSEWHERE, "{refused:?}");
+
+        let reviewer: String = sqlx::query_scalar(
+            "SELECT reviewer FROM finding_reanchor_operations WHERE owner_entry_id = 'ke_fact'",
+        )
+        .fetch_one(&fixture.pool)
+        .await
+        .expect("the operation's reviewer");
+        assert_eq!(reviewer, "p_other", "one operation, owned by its opener");
+        let deciders: Vec<String> =
+            sqlx::query_scalar("SELECT reviewer FROM finding_review_decisions")
+                .fetch_all(&fixture.pool)
+                .await
+                .expect("the decision reviewers");
+        assert_eq!(
+            deciders,
+            vec!["p_other".to_owned()],
+            "one decision, by its owner"
+        );
+        assert_eq!(fixture.owner_row("ke_fact").await.1, 2, "one write");
+    }
+
+    /// A recorded operation is bound to its target: the same reviewer naming another target refuses
+    /// instead of rewriting the row.
+    #[tokio::test]
+    async fn a_different_target_on_a_recorded_operation_is_refused() {
+        let _guard = fault_guard().await;
+        let fixture = Fixture::open().await;
+        let (key, target) = key_and_target(&fixture).await;
+        let review = fixture.review();
+        let document = fixture.document();
+        expect_ok(
+            review
+                .reanchor(&principal(), &scope(), &document, &key, &target)
+                .await,
+            "the recorded re-anchor",
+        );
+        let owner = fixture.owner_row("ke_fact").await;
+
+        let refused = expect_refused(
+            review
+                .reanchor(
+                    &principal(),
+                    &scope(),
+                    &document,
+                    &key,
+                    &AnchorTarget {
+                        version: 2,
+                        section: Some("beta".to_owned()),
+                    },
+                )
+                .await,
+            "a second target on a recorded operation",
+        );
+        assert_eq!(reason_of(&refused), REANCHOR_RECORDED, "{refused:?}");
+        assert_eq!(fixture.owner_row("ke_fact").await, owner);
         assert_eq!(fixture.count("finding_review_decisions").await, 1);
     }
 

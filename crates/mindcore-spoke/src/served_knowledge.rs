@@ -170,6 +170,40 @@ impl MindKnowledgePort {
         }
     }
 
+    /// The ordinary put on the caller's transaction: the served write's own body — the caller's live
+    /// grant, the route and disclosure rules, the store's revision fence — run without opening a
+    /// transaction of its own.
+    ///
+    /// A face that must hold one guard across the write and the records beside it (the review flow's
+    /// re-anchor, whose claim, write and decision are one commit) runs this inside its transaction.
+    /// One body, two transaction owners. A document refuses: its write is the gate's, and the gate
+    /// cannot join a caller's transaction.
+    pub async fn put_scoped_knowledge_entry_in_tx(
+        transaction: &mut Transaction<'_, Sqlite>,
+        scope: &Scope,
+        entry: KnowledgeEntry,
+        expected_base_revision: Option<u64>,
+    ) -> SpokeResult<KnowledgeEntry> {
+        if entry.entry_type == crate::entry::split::DOCUMENT_TYPE {
+            return crate::entry::split::document_in_transaction(&entry.entry_id);
+        }
+        let Some(principal) = mindcore_sqlite::bound_caller(scope) else {
+            return refuse();
+        };
+        let space = SpaceId::new(scope.scope_id.as_str());
+        if let SpokeResult::Reject(reject) = authorize_knowledge(
+            transaction,
+            principal,
+            &space,
+            &[KNOWLEDGE_WRITE, KNOWLEDGE_READ],
+        )
+        .await
+        {
+            return SpokeResult::Reject(reject);
+        }
+        mindcore_sqlite::put_entry_in(transaction, scope, entry, expected_base_revision).await
+    }
+
     /// The authenticated batch context: this port's own selected tenant authority and the
     /// admitted caller, after the live grant check.
     ///

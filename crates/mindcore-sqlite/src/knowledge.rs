@@ -814,50 +814,8 @@ impl RoutedKnowledgeStore {
             Ok(transaction) => transaction,
             Err(_) => return storage_unavailable(),
         };
-        let collection = match self.admit(&mut transaction, scope).await {
-            SpokeResult::Ok(collection) => collection,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-        };
-        match visible(&entry, scope) {
-            SpokeResult::Ok(true) => {}
-            SpokeResult::Ok(false) => return not_authorized(),
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-        }
-        let existing = read_stored_row(&mut transaction, &collection, &entry.entry_id, false).await;
-        let existing = match existing {
-            SpokeResult::Ok(existing) => Some(existing),
-            SpokeResult::Reject(reject)
-                if reject.code == SpokeRejectCode::KnowledgeEntryNotFound =>
-            {
-                None
-            }
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-        };
-        let mut stored_entry = None;
-        if let Some(existing) = existing {
-            if existing.superseded_by.is_some() || existing.revoked_at.is_some() {
-                return not_authorized();
-            }
-            let existing = match decode(&existing.payload) {
-                SpokeResult::Ok(existing) => existing,
-                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-            };
-            match visible(&existing, scope) {
-                SpokeResult::Ok(true) => {}
-                SpokeResult::Ok(false) => return not_authorized(),
-                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-            }
-            stored_entry = Some(existing);
-        }
-        if adoption_anchor_introduced(&entry, stored_entry.as_ref()) {
-            return adoption_anchor_reserved(&entry.entry_id);
-        }
-        if fact_put_needs_anchor(&entry, stored_entry.as_ref()) {
-            return source_anchor_required(&entry.entry_id);
-        }
-        let written =
-            write_entry(&mut transaction, &collection, entry, expected_base_revision).await;
-        let entry = match written {
+        let entry = match put_entry_in(&mut transaction, scope, entry, expected_base_revision).await
+        {
             SpokeResult::Ok(entry) => entry,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
@@ -1449,6 +1407,62 @@ fn stale<T>(entry_id: &str, expected: Option<u64>, stored: Option<u64>) -> Spoke
         format!("knowledge entry {entry_id} does not hold the expected revision"),
         Some(details),
     )
+}
+
+/// One served write on the caller's transaction: the registered route, the disclosure predicate and
+/// the anchor rules are judged before the store can reveal a revision.
+///
+/// This is the body [`RoutedKnowledgeStore::served_put`] runs inside the transaction it opens; a face
+/// that must hold one guard across the write and the records beside it (the review flow's re-anchor)
+/// runs the same body inside its own. One implementation, two transaction owners.
+pub async fn put_entry_in(
+    transaction: &mut Transaction<'_, Sqlite>,
+    scope: &Scope,
+    entry: KnowledgeEntry,
+    expected_base_revision: Option<u64>,
+) -> SpokeResult<KnowledgeEntry> {
+    let collection =
+        match crate::minds::registered_collection(&mut **transaction, &scope.scope_id).await {
+            SpokeResult::Ok(Some(collection)) => collection,
+            SpokeResult::Ok(None) => return not_authorized(),
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+    match visible(&entry, scope) {
+        SpokeResult::Ok(true) => {}
+        SpokeResult::Ok(false) => return not_authorized(),
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    }
+    let existing = read_stored_row(transaction, &collection, &entry.entry_id, false).await;
+    let existing = match existing {
+        SpokeResult::Ok(existing) => Some(existing),
+        SpokeResult::Reject(reject) if reject.code == SpokeRejectCode::KnowledgeEntryNotFound => {
+            None
+        }
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    let mut stored_entry = None;
+    if let Some(existing) = existing {
+        if existing.superseded_by.is_some() || existing.revoked_at.is_some() {
+            return not_authorized();
+        }
+        let existing = match decode(&existing.payload) {
+            SpokeResult::Ok(existing) => existing,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        match visible(&existing, scope) {
+            SpokeResult::Ok(true) => {}
+            SpokeResult::Ok(false) => return not_authorized(),
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        }
+        stored_entry = Some(existing);
+    }
+    if adoption_anchor_introduced(&entry, stored_entry.as_ref()) {
+        return adoption_anchor_reserved(&entry.entry_id);
+    }
+    if fact_put_needs_anchor(&entry, stored_entry.as_ref()) {
+        return source_anchor_required(&entry.entry_id);
+    }
+    write_entry(transaction, &collection, entry, expected_base_revision).await
 }
 
 /// One live entry of `collection`, read through the caller's transaction: the scoped
