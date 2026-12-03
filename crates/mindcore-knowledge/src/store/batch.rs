@@ -1158,6 +1158,30 @@ mod tests {
                 .await,
             Err(mindcore_spi::knowledge::KnowledgeError::StaleBase { .. })
         ));
+
+        // 8 before 9: an existing decision wins over a mismatched lineage id.
+        let decided_doc = entry("precedence-decided");
+        let decided = stage_one(&store, &live, &decided_doc, None, b"# Decided\n").await;
+        store
+            .publish_batch("op-decided", &live, &[decided], None, false)
+            .await
+            .expect("decide");
+        let fresh_doc = entry("precedence-fresh");
+        let fresh = stage_one(&store, &live, &fresh_doc, None, b"# Fresh\n").await;
+        let mismatched = record("op-different", &fresh_doc);
+        assert_eq!(
+            store
+                .publish_batch("op-decided", &live, &[fresh], Some(&mismatched), false)
+                .await,
+            Err(mindcore_spi::knowledge::KnowledgeError::AlreadyExists(
+                "op-decided".to_owned()
+            ))
+        );
+        assert!(store
+            .lineage("op-different")
+            .await
+            .expect("lineage")
+            .is_none());
     }
 
     #[tokio::test]
