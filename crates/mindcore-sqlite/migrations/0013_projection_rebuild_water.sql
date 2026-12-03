@@ -1,4 +1,4 @@
--- The high-water mark of the per-document rebuild stamp (`0011`), in a table the rebuild's drop
+-- The high-water mark of the per-document rebuild stamp (`0012`), in a table the rebuild's drop
 -- never takes: `entry::rebuild` drops `projection_cursors` together with the projection rows and
 -- replays, and a replayed cursor that restarted its stamp would repeat values an earlier read had
 -- already hashed, hiding an A→B→A move behind matching digests. Every replacement draws

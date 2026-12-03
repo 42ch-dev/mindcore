@@ -48,7 +48,7 @@ The host's authority requires a live `knowledge_read` grant for the named Mind a
 - `crates/mindcore-sqlite/src/retrieval.rs` — the ranking channel; `search_admitted` binds the
   candidate statement to the caller's admitted pairs, so a hidden row is never read, its tokens
   move no statistic and its vector is never loaded.
-- `crates/mindcore-sqlite/migrations/0013_document_metadata.sql` — the declared document `kind`,
+- `crates/mindcore-sqlite/migrations/0014_document_metadata.sql` — the declared document `kind`,
   `tags` and `byte_size` a layer card reads from `document_index`; it marks every pre-existing
   cursor not ready, so the next catch-up reindexes those rows before a card is served.
 - `crates/mindcore-spoke/src/entry/container.rs` — the deterministic container derivation

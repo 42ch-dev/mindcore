@@ -1447,7 +1447,7 @@ async fn l0_cards_carry_declared_metadata_and_rank_from_document_rows() {
     assert!(card.sections >= 1, "the card carries the section count");
 }
 
-/// F-009: a projection that predates `0013` is reindexed before a card serves its metadata. The
+/// F-009: a projection that predates `0014` is reindexed before a card serves its metadata. The
 /// migration leaves the old index row's defaults and marks the cursor not ready; the next catch-up
 /// reindexes the head from its pinned bytes, and the card then carries the declared metadata.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1459,7 +1459,7 @@ async fn an_upgraded_projection_is_reindexed_before_a_card_serves_its_metadata()
         .await;
     harness.project(&collection).await;
 
-    // The state `0013` leaves: the pre-migration index row and a cursor that is not ready.
+    // The state `0014` leaves: the pre-migration index row and a cursor that is not ready.
     sqlx::query(
         "UPDATE document_index SET kind = NULL, tags = '[]', byte_size = 0 \
          WHERE collection = ? AND entry_id = ?",
@@ -1468,7 +1468,7 @@ async fn an_upgraded_projection_is_reindexed_before_a_card_serves_its_metadata()
     .bind("spec.tagged")
     .execute(&harness.pool)
     .await
-    .expect("the pre-0013 row");
+    .expect("the pre-0014 row");
     sqlx::query(
         "UPDATE projection_cursors SET index_ready = 0 WHERE collection = ? AND entry_id = ?",
     )

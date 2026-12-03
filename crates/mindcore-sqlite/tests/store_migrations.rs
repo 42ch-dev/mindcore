@@ -356,7 +356,7 @@ async fn a_database_that_applied_0006_takes_0007_and_0008() {
             .expect("read the applied versions after the open");
     assert_eq!(
         applied,
-        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
         "everything appended after the base applied"
     );
     // The table 0007 adds exists and starts empty.
@@ -444,7 +444,7 @@ async fn a_database_that_applied_0007_takes_0008() {
             .expect("read the applied versions after the open");
     assert_eq!(
         applied,
-        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
         "everything appended after the base applied"
     );
 
@@ -507,11 +507,11 @@ async fn a_database_that_applied_0007_takes_0008() {
     store.close().await;
 }
 
-/// F-009: a projection that was already current before `0013` carries no metadata in its index
+/// F-009: a projection that was already current before `0014` carries no metadata in its index
 /// rows, and catch-up would answer `Current` for it. The migration marks the cursor not ready, so
 /// the next catch-up reindexes the head from its pinned bytes instead of serving the defaults.
 #[tokio::test]
-async fn a_projection_current_before_0013_is_marked_for_reindex() {
+async fn a_projection_current_before_0014_is_marked_for_reindex() {
     let temp = tempfile::tempdir().expect("private temporary root");
     let path = temp.path().join("mindcore.db");
     let embedded = sqlx::migrate!("./migrations");
@@ -529,7 +529,7 @@ async fn a_projection_current_before_0013_is_marked_for_reindex() {
         ..embedded
     };
     let pool = raw_pool(&path).await;
-    published.run(&pool).await.expect("write a 0012 database");
+    published.run(&pool).await.expect("write a 0013 database");
     let commit = "a".repeat(40);
     let digest = "b".repeat(32);
     sqlx::query(
@@ -549,7 +549,7 @@ async fn a_projection_current_before_0013_is_marked_for_reindex() {
     )
     .execute(&pool)
     .await
-    .expect("the pre-0013 index row");
+    .expect("the pre-0014 index row");
     sqlx::query(
         "INSERT INTO projection_cursors \
          (collection, entry_id, projected_version, projected_commit, compiler_version, \
@@ -564,7 +564,7 @@ async fn a_projection_current_before_0013_is_marked_for_reindex() {
 
     let store = MindStore::open(&path)
         .await
-        .expect("a 0012 database opens and takes 0013");
+        .expect("a 0013 database opens and takes 0014");
     let ready: i64 = sqlx::query_scalar(
         "SELECT index_ready FROM projection_cursors \
          WHERE collection = 'mind:wren' AND entry_id = 'spec.tagged'",
@@ -574,7 +574,7 @@ async fn a_projection_current_before_0013_is_marked_for_reindex() {
     .expect("the cursor row");
     assert_eq!(
         ready, 0,
-        "0013 marks a pre-existing projection for reindex, so its defaults are never served"
+        "0014 marks a pre-existing projection for reindex, so its defaults are never served"
     );
     let kind: Option<String> = sqlx::query_scalar(
         "SELECT kind FROM document_index \
