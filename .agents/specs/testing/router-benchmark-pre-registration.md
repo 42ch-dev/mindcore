@@ -352,8 +352,8 @@ the sub-items selected across any one group's selections summed against `max_sub
 or on directives; carries a directive outside the grammar, whose `.{2,80}` counts UTF-16 code units
 as ECMA-262's `.` does without the `u` flag and never spans a line terminator; or sets `abstain`
 with a non-empty selection or `grounded` or `tentative` with an empty one. One failed check refuses
-the whole decision. A change to any check, or to the grammar it enforces, is the next version: this
-one moved `v1` to `v2`.
+the whole decision. A change to any check, or to the grammar it enforces, moves this version: `v2`
+re-seals the presence and UTF-16 rules the validator began applying while the label still read `v1`.
 
 ### Contract digest
 
@@ -394,7 +394,7 @@ awk -v id=prompt-skeleton '$0 == "```text " id { f = 1; next } f && /^```$/ { f 
 
 ### Document digest
 
-Document digest: sha256:9f8aab958a2a298af1cffdc8e03f31593aa8532174391a83b0de32029252efdc
+Document digest: sha256:4c05502bdf933eb49b5b8696f70c5309d369e447b96bd00cd0d5664421bda6cc
 
 The document digest is the lowercase hex SHA-256 of this page's bytes with the 64 hex characters
 of the line above replaced by 64 zeros. It covers every frozen value on the page: the arms, the
@@ -417,12 +417,15 @@ awk 'BEGIN { z = sprintf("%064d", 0) }
 - **Later actions on the programme record, each dated and each citing the document digest:** the
   probe-set manifest at the probe set's freeze; the base-model selection after the general-model
   probe; the stay-general, train or drop decision; the router's ablation state per surface.
-- **Amendment, 2026-12-03 (latest, round 9):** the validator moves to `validate_recall_decision/v2`
-  because its directive-length check now counts UTF-16 code units, as the frozen grammar's `.` does,
-  which changes the accepted set and so the version the envelope record says lifts with a changed
-  check. The validator-version artefact, `contract_digest` and this page's document digest moved
-  with it, and every router arm is *not yet ablated* again on every surface; the prompt skeleton and
-  the schema template did not change. Earlier rounds: the hardware class is a validity gate and
+- **Amendment, 2026-12-03 (latest, round 9):** the validator version moves to
+  `validate_recall_decision/v2` to re-seal a validator whose behaviour had already changed while the
+  label still read `v1`: an empty `items` on a `text` group is refused, the directive length counts
+  UTF-16 code units as the frozen grammar's `.` does, and no line terminator is spanned. Those
+  preceding rounds changed the accepted set without moving the sealed version; this amendment seals
+  the validator those checks describe, so the accepted set and the sealed identity agree again. The
+  validator-version artefact and `contract_digest` moved, every router arm is *not yet ablated* again
+  on every surface, and this page's document digest moved; the prompt skeleton and the schema
+  template did not change. Earlier rounds: the hardware class is a validity gate and
   `A_ds` reports the trigger rate and the fast-path share without being scored on the realized-gold
   rows; the baselines `A0`/`A1` are named apart from the Step 0 router arms `A2`/`A3`; before those,
   `realized` requires delivery; router latency is a reference line; the pack item cap is
