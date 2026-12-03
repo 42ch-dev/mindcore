@@ -420,7 +420,6 @@ pub struct FactItem {
 /// automatically. Resume reads the journal row and, for a `prepared` row, the Fact itself.
 pub async fn facts(
     port: &MindKnowledgePort,
-    authority: &TenantDb,
     scope: &Scope,
     identity: &BatchIdentity,
     items: &[FactItem],
@@ -429,14 +428,10 @@ pub async fn facts(
         return invalid(BATCH_IDENTITY_INVALID, "the identity names another family");
     }
     // The journal identity is the authenticated scope's, never a caller argument: two principals
-    // that choose one batch id never read each other's rows, and the tenant must be the admitted
-    // one (a foreign authority would put the journal on another tenant's database).
+    // that choose one batch id never read each other's rows.
     let Some(principal_id) = mindcore_sqlite::bound_caller(scope) else {
         return not_authorized();
     };
-    if mindcore_sqlite::bound_tenant(scope) != Some(authority.tenant.as_str()) {
-        return not_authorized();
-    }
     let principal_id = principal_id.to_owned();
     let mut ids = Vec::with_capacity(items.len());
     for item in items {
@@ -459,12 +454,17 @@ pub async fn facts(
     };
     #[cfg(test)]
     faults::park_if_armed(&format!("facts-park:{}", identity.batch_id));
-    // The live grant is read before any journal row or boundary call, so a revoked grant never
-    // answers an old receipt; the submission guard already serialized this identity.
-    match port.batch_admission(scope).await {
-        SpokeResult::Ok(()) => {}
+    // The port's own selected authority and its live grant: the journal and every read-back run
+    // on that authority, and the admission is read before any journal row or boundary call, so a
+    // revoked grant never answers an old receipt and two roots with equal names cannot cross.
+    let (authority, admitted_principal) = match port.batch_context(scope).await {
+        SpokeResult::Ok(context) => context,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    if admitted_principal != principal_id {
+        return not_authorized();
     }
+    let authority = authority.as_ref();
     let collection = match mindcore_sqlite::minds::registered_collection(
         &authority.pool,
         scope.scope_id.as_str(),
@@ -1324,8 +1324,10 @@ fn document_digest(item: &DocumentItem<'_>) -> SpokeResult<String> {
 pub struct MemoryItem {
     pub item_id: String,
     pub content: Value,
-    pub kind_hint: Option<String>,
-    pub occurred_at: Option<String>,
+    /// Passed through verbatim: an item whose hint is not a string is refused alone.
+    pub kind_hint: Option<Value>,
+    /// Passed through verbatim: an item whose timestamp is not a string is refused alone.
+    pub occurred_at: Option<Value>,
     pub source_id: String,
     pub quote_span: Value,
 }
@@ -1371,10 +1373,10 @@ pub async fn memory(
             "quote_span": item.quote_span,
         });
         if let Some(kind_hint) = &item.kind_hint {
-            wire["kind_hint"] = json!(kind_hint);
+            wire["kind_hint"] = kind_hint.clone();
         }
         if let Some(occurred_at) = &item.occurred_at {
-            wire["occurred_at"] = json!(occurred_at);
+            wire["occurred_at"] = occurred_at.clone();
         }
         let digest = match digest(&wire) {
             SpokeResult::Ok(digest) => digest,
@@ -1998,7 +2000,6 @@ mod tests {
 
     struct FactsFixture {
         _dir: TempDir,
-        db: Arc<TenantDb>,
         pool: SqlitePool,
         port: MindKnowledgePort,
     }
@@ -2043,7 +2044,6 @@ mod tests {
         FactsFixture {
             _dir: dir,
             pool: db.pool.clone(),
-            db,
             port,
         }
     }
@@ -2073,25 +2073,11 @@ mod tests {
         let items = vec![fact_item("a"), fact_item("b")];
         faults::fail_once("facts-pre:crash-pre");
         assert!(matches!(
-            facts(
-                &fixture.port,
-                &fixture.db,
-                &facts_scope(),
-                &identity,
-                &items
-            )
-            .await,
+            facts(&fixture.port, &facts_scope(), &identity, &items).await,
             SpokeResult::Reject(_)
         ));
         assert!(fact_rows(&fixture.pool, "spec.fact_a").await.is_none());
-        let receipt = ok(facts(
-            &fixture.port,
-            &fixture.db,
-            &facts_scope(),
-            &identity,
-            &items,
-        )
-        .await);
+        let receipt = ok(facts(&fixture.port, &facts_scope(), &identity, &items).await);
         assert_eq!(receipt.committed.len(), 2);
         assert_eq!(fact_rows(&fixture.pool, "spec.fact_a").await, Some(1));
     }
@@ -2100,14 +2086,7 @@ mod tests {
     async fn a_crash_before_an_update_resumes_and_submits() {
         let fixture = facts_fixture().await;
         let seed = identity("update-seed", Family::Facts);
-        let created = ok(facts(
-            &fixture.port,
-            &fixture.db,
-            &facts_scope(),
-            &seed,
-            &[fact_item("a")],
-        )
-        .await);
+        let created = ok(facts(&fixture.port, &facts_scope(), &seed, &[fact_item("a")]).await);
         assert_eq!(created.committed.len(), 1);
         let update = identity("update-crash", Family::Facts);
         let update_items = vec![FactItem {
@@ -2117,25 +2096,11 @@ mod tests {
         }];
         faults::fail_once("facts-pre:update-crash");
         assert!(matches!(
-            facts(
-                &fixture.port,
-                &fixture.db,
-                &facts_scope(),
-                &update,
-                &update_items,
-            )
-            .await,
+            facts(&fixture.port, &facts_scope(), &update, &update_items,).await,
             SpokeResult::Reject(_)
         ));
         assert_eq!(fact_rows(&fixture.pool, "spec.fact_a").await, Some(1));
-        let receipt = ok(facts(
-            &fixture.port,
-            &fixture.db,
-            &facts_scope(),
-            &update,
-            &update_items,
-        )
-        .await);
+        let receipt = ok(facts(&fixture.port, &facts_scope(), &update, &update_items).await);
         assert_eq!(receipt.state, BatchState::Committed, "{receipt:?}");
         assert_eq!(
             fact_rows(&fixture.pool, "spec.fact_a").await,
@@ -2151,25 +2116,11 @@ mod tests {
         let items = vec![fact_item("a")];
         faults::fail_once("facts-post:crash-post");
         assert!(matches!(
-            facts(
-                &fixture.port,
-                &fixture.db,
-                &facts_scope(),
-                &identity,
-                &items
-            )
-            .await,
+            facts(&fixture.port, &facts_scope(), &identity, &items).await,
             SpokeResult::Reject(_)
         ));
         assert_eq!(fact_rows(&fixture.pool, "spec.fact_a").await, Some(1));
-        let receipt = ok(facts(
-            &fixture.port,
-            &fixture.db,
-            &facts_scope(),
-            &identity,
-            &items,
-        )
-        .await);
+        let receipt = ok(facts(&fixture.port, &facts_scope(), &identity, &items).await);
         assert_eq!(receipt.committed.len(), 1);
         assert_eq!(
             fact_rows(&fixture.pool, "spec.fact_a").await,
@@ -2182,23 +2133,14 @@ mod tests {
     async fn a_second_facts_call_of_one_identity_is_refused_in_flight() {
         let fixture = facts_fixture().await;
         let port = Arc::new(fixture.port);
-        let db = Arc::clone(&fixture.db);
         let identity = identity("inflight", Family::Facts);
         let items = vec![fact_item("a")];
         faults::arm("facts-park:inflight");
         let task_port = Arc::clone(&port);
-        let task_db = Arc::clone(&db);
         let task_identity = identity.clone();
         let task_items = items.clone();
         let running = tokio::spawn(async move {
-            facts(
-                &task_port,
-                &task_db,
-                &facts_scope(),
-                &task_identity,
-                &task_items,
-            )
-            .await
+            facts(&task_port, &facts_scope(), &task_identity, &task_items).await
         });
         for _ in 0..1_000 {
             if faults::is_parked("facts-park:inflight") {
@@ -2210,7 +2152,7 @@ mod tests {
             faults::is_parked("facts-park:inflight"),
             "the first call parked"
         );
-        let second = facts(&port, &db, &facts_scope(), &identity, &items).await;
+        let second = facts(&port, &facts_scope(), &identity, &items).await;
         faults::release("facts-park:inflight");
         match second {
             SpokeResult::Reject(reject) => {
