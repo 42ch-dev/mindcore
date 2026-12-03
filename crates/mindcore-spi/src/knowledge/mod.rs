@@ -547,7 +547,8 @@ pub trait ReadBinding: Send + Sync {
     fn read_capabilities(&self) -> ReadCapabilities;
 
     /// Open the admitted version only if it is still the current head.
-    /// A moved head answers `ViewStale`; a tombstone answers `NotFound`.
+    /// A moved head answers `ViewStale`; a requested version ahead of head or a tombstone answers
+    /// `NotFound`.
     async fn ensure_view(
         &self,
         scope: &ReadScope,
