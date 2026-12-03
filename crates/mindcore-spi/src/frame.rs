@@ -307,9 +307,14 @@ pub trait FrameSnapshot: Send + Sync {
     /// The release checkpoint, run after content, rules, memory and document heads: a snapshot
     /// that carries a layered read re-asks live authority for its admitted set here, so a grant
     /// revoked, expired or narrowed between admission and release refuses the frame instead of
-    /// releasing it. A snapshot with no layered read accepts by default.
+    /// releasing it.
+    ///
+    /// The default refuses, with the same bodyless admission refusal a revoked knowledge scope
+    /// gives: a `FrameSession` implementer that forgets this hook releases nothing. The one
+    /// production override is the runtime frame composition's admitted snapshot
+    /// (`crates/mindcore-runtime/src/frame.rs`).
     async fn revalidate_release(&self) -> Result<(), SpiError> {
-        Ok(())
+        Err(release_refused())
     }
 }
 
@@ -485,6 +490,16 @@ fn moved_frame() -> SpiError {
     SpiError::Settlement(SpokeReject {
         code: SpokeRejectCode::RevisionConflict,
         message: "frame snapshot moved; retry assembly".into(),
+        details: None,
+    })
+}
+
+/// The bodyless refusal a snapshot that cannot prove its release gives: the same words and code
+/// a revoked knowledge scope answers with, naming no caller, capability or space.
+fn release_refused() -> SpiError {
+    SpiError::Settlement(SpokeReject {
+        code: SpokeRejectCode::NotAuthorized,
+        message: "knowledge scope not authorized".into(),
         details: None,
     })
 }
@@ -1031,6 +1046,12 @@ mod tests {
             _: Option<&crate::VectorQuery>,
         ) -> Result<crate::PageVectors, SpiError> {
             Ok(Vec::new())
+        }
+
+        /// This fixture carries no served read, so it opts in to the release checkpoint: the
+        /// default refuses, and only a snapshot that can prove its authority may accept.
+        async fn revalidate_release(&self) -> Result<(), SpiError> {
+            Ok(())
         }
     }
 

@@ -21,7 +21,7 @@ use mindcore_knowledge::store::GitDocumentStore;
 use mindcore_knowledge::CanonicalCompiler;
 use mindcore_spi::knowledge::{
     AdmittedReadBinding, Compiler, DocumentRef, DocumentStore, DocumentVersion, KnowledgeError,
-    ReadBinding, SectionHandle, StageRequest,
+    SectionHandle, StageRequest,
 };
 use mindcore_spoke::entry::catchup::catch_up_collection;
 use mindcore_spoke::entry::TenantRepos;
@@ -42,11 +42,10 @@ const OWNER: &str = "p_wren";
 const READER: &str = "p_reader";
 const STRANGER: &str = "p_stranger";
 const SHARED: &str = "shared:design";
-const PROBE_REPO: &str = "MINDCORE_LAYERED_READ_PROBE_REPO";
+const PROBE_ROOT: &str = "MINDCORE_LAYERED_READ_PROBE_ROOT";
 const PROBE_COLLECTION: &str = "MINDCORE_LAYERED_READ_PROBE_COLLECTION";
-const PROBE_ENTRY: &str = "MINDCORE_LAYERED_READ_PROBE_ENTRY";
-const PROBE_VERSION: &str = "MINDCORE_LAYERED_READ_PROBE_VERSION";
-const PROBE_MARKER: &str = "MINDCORE_LAYERED_READ_PROBE_MARKER";
+const PROBE_MIND: &str = "MINDCORE_LAYERED_READ_PROBE_MIND";
+const PROBE_PRINCIPAL: &str = "MINDCORE_LAYERED_READ_PROBE_PRINCIPAL";
 const SESSION: &str = "1733020800000000000-1";
 
 /// One canonical document whose `marker` revision carries distinct bytes and distinct index
@@ -671,6 +670,60 @@ async fn two_mind_scopes_read_their_own_admitted_subsets_of_one_shared_container
         "the hidden child never occupies the reader's slot"
     );
 
+    // Container L1 is bounded child navigation under the same authority: each scope navigates
+    // only the children its own disclosure admits.
+    let owner_children = expect_read_ok(owner.container(SHARED).await, "the owner's container L1");
+    assert_eq!(
+        owner_children
+            .iter()
+            .map(|child| child.entry_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["spec.a_private", "spec.brief"],
+        "the owner navigates both admitted children"
+    );
+    let reader_children =
+        expect_read_ok(reader.container(SHARED).await, "the reader's container L1");
+    assert_eq!(
+        reader_children
+            .iter()
+            .map(|child| child.entry_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["spec.brief"],
+        "the other caller's navigation omits the child it does not admit"
+    );
+    let reader_cards = expect_read_ok(reader.l0(SHARED).await, "the reader's L0");
+    assert_eq!(
+        reader_cards.len(),
+        1,
+        "an L0 card is admitted through the same disclosure"
+    );
+    assert_eq!(reader_cards[0].entry_id, "spec.brief");
+    assert_eq!(reader_cards[0].version, 1);
+    assert_eq!(reader_cards[0].canonical_path, "docs/spec.brief.md");
+
+    // Document L1 is the section outline of the admitted, pinned version; the private child's
+    // outline is absent-like for the other caller.
+    let outline = expect_read_ok(
+        owner.outline(SHARED, "spec.a_private", 1).await,
+        "the owner's outline",
+    );
+    assert!(
+        outline.iter().any(|entry| entry.section_id == "rule"),
+        "the outline names the section without its body"
+    );
+    assert!(
+        outline
+            .iter()
+            .all(|entry| entry.byte_end >= entry.byte_start),
+        "every outline entry carries its byte range"
+    );
+    match reader.outline(SHARED, "spec.a_private", 1).await {
+        Err(KnowledgeError::NotFound(label)) => {
+            assert_eq!(label, format!("{SHARED}/spec.a_private"))
+        }
+        other => panic!("a private outline must be absent-like: {other:?}"),
+    }
+
     // Hydration of the hidden child is absent-like, never a refusal that confirms it exists.
     let private = handle_of(SHARED, "spec.a_private", 1, "shared");
     match reader
@@ -939,10 +992,11 @@ async fn a_high_privilege_prewarm_cannot_change_a_lower_privilege_result() {
     assert_eq!(cached, 0, "no served read prewarms a container view");
 }
 
-/// AC: L0/L1 bytes are identical across two processes. Each child is a real second process of
-/// this test binary; it serializes its own L0 bytes and L1 handle, and the parent compares the two
-/// outputs byte for byte. Cross-host parity is not physically available in a single-machine test
-/// run and is reported as infeasible rather than simulated (see the wp2 report).
+/// AC: L0 and L1 for the same admitted set are byte-identical across processes. Each child is a
+/// real second process of this test binary that opens the production served read and serializes
+/// its own L0 cards and container L1 navigation; the parent compares the two outputs byte for byte
+/// and against its own served read. Cross-host parity is not physically available in a
+/// single-machine test run and is reported as infeasible rather than simulated.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn l0_and_l1_bytes_are_identical_across_two_processes() {
     let harness = Harness::open(&[MIND]).await;
@@ -950,6 +1004,14 @@ async fn l0_and_l1_bytes_are_identical_across_two_processes() {
         .publish(&collection_of(MIND), "spec.rules", &["alpha"])
         .await;
     harness.project(&collection_of(MIND)).await;
+    harness.grant(MIND, READER, &["knowledge_read"]).await;
+    let collection = collection_of(MIND);
+    let root = harness
+        .authority()
+        .directory
+        .parent()
+        .and_then(std::path::Path::parent)
+        .expect("the authority root above the tenant");
     let executable = std::env::current_exe().expect("the test binary");
     let probe = |executable: &std::path::Path| {
         std::process::Command::new(executable)
@@ -959,11 +1021,10 @@ async fn l0_and_l1_bytes_are_identical_across_two_processes() {
                 "--ignored",
                 "--nocapture",
             ])
-            .env(PROBE_REPO, &harness.authority().repo_path)
-            .env(PROBE_COLLECTION, collection_of(MIND))
-            .env(PROBE_ENTRY, "spec.rules")
-            .env(PROBE_VERSION, "1")
-            .env(PROBE_MARKER, "alpha")
+            .env(PROBE_ROOT, root)
+            .env(PROBE_COLLECTION, &collection)
+            .env(PROBE_MIND, MIND)
+            .env(PROBE_PRINCIPAL, READER)
             .output()
             .expect("the child process runs")
     };
@@ -979,92 +1040,110 @@ async fn l0_and_l1_bytes_are_identical_across_two_processes() {
     }
     let first = String::from_utf8_lossy(&first.stdout);
     let second = String::from_utf8_lossy(&second.stdout);
+    assert_eq!(
+        first, second,
+        "two processes serialize byte-identical L0/L1 output for the same admitted set"
+    );
     let l0 = first
         .lines()
         .find_map(|line| line.strip_prefix("L0:"))
-        .expect("the first process serialized its L0 bytes");
-    assert!(!l0.is_empty(), "the pinned span has bytes");
-    assert!(
-        first.lines().any(|line| line.starts_with("L1:")),
-        "the first process serialized its L1 handle"
+        .expect("the first process serialized its L0 cards");
+    let l1 = first
+        .lines()
+        .find_map(|line| line.strip_prefix("L1:"))
+        .expect("the first process serialized its container L1");
+    assert!(!l0.is_empty() && !l1.is_empty(), "both layers carry rows");
+
+    // The parent's own served read is the same bytes, so the probe measures the production
+    // interface rather than a fixture of it.
+    let served = expect_ok(
+        harness
+            .port()
+            .layered_read(&bound_scope(READER, MIND))
+            .await,
+        "the admitted read",
+    );
+    let cards = expect_read_ok(served.l0(&collection).await, "the parent's L0 cards");
+    let children = expect_read_ok(
+        served.container(&collection).await,
+        "the parent's container L1",
     );
     assert_eq!(
-        first, second,
-        "two processes serialize byte-identical L0/L1 output for the same pinned handle"
+        hex(&serde_json::to_vec(&cards).expect("the L0 bytes")),
+        l0,
+        "the child's L0 cards are the parent's"
     );
-
-    // The parent's own answer is the same bytes, so the probe is not measuring something else.
-    let handle = handle_of(&collection_of(MIND), "spec.rules", 1, "alpha");
-    let binding = mindcore_spi::knowledge::MemoryReadBinding::new(
-        harness.store.clone() as Arc<dyn DocumentStore>,
-        Arc::new(CanonicalCompiler),
+    assert_eq!(
+        hex(&serde_json::to_vec(&children).expect("the L1 bytes")),
+        l1,
+        "the child's container L1 is the parent's"
     );
-    let in_process = expect_read_ok(
-        binding
-            .hydrate(
-                &mindcore_spi::knowledge::ReadScope {
-                    mind: MIND.to_owned(),
-                    collection: collection_of(MIND),
-                },
-                &handle,
-            )
-            .await,
-        "the parent's own hydration",
-    );
-    let hex: String = in_process
-        .bytes
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    assert_eq!(l0, hex, "the child's L0 bytes are the parent's");
+    assert_eq!(cards.len(), 1, "one admitted card");
+    assert_eq!(cards[0].entry_id, "spec.rules");
+    assert_eq!(cards[0].canonical_path, "docs/spec.rules.md");
+    assert_eq!(cards[0].summary, "the alpha revision");
+    assert_eq!(cards[0].version, 1);
+    assert_eq!(children.len(), 1, "one admitted child");
+    assert_eq!(children[0].entry_id, "spec.rules");
+    assert_eq!(children[0].canonical_path, "docs/spec.rules.md");
+    // Neither layer carries body prose: the section body never leaves L2.
+    let body = String::from_utf8_lossy(&bytes("spec.rules", "alpha")).to_lowercase();
+    let body_line = body
+        .lines()
+        .find(|line| line.starts_with("keep "))
+        .expect("the fixture's body prose");
+    for layer in [l0, l1] {
+        let decoded = String::from_utf8(
+            (0..layer.len())
+                .step_by(2)
+                .map(|index| u8::from_str_radix(&layer[index..index + 2], 16).expect("hex"))
+                .collect(),
+        )
+        .expect("the layer bytes are text");
+        assert!(
+            !decoded.to_lowercase().contains(body_line.trim()),
+            "a layer must not carry body prose: {decoded}"
+        );
+    }
 }
 
-/// The child half of [`l0_and_l1_bytes_are_identical_across_two_processes`]: read one pinned
-/// handle from the named repository and print its serialized L0 bytes and L1 handle.
+/// The child half of [`l0_and_l1_bytes_are_identical_across_two_processes`]: open the production
+/// served read from the named authority root and print its serialized L0 cards and container L1.
 #[tokio::test]
 #[ignore = "re-executed by l0_and_l1_bytes_are_identical_across_two_processes"]
 async fn layered_read_byte_probe() {
-    let Ok(repo) = std::env::var(PROBE_REPO) else {
+    let Ok(root) = std::env::var(PROBE_ROOT) else {
         return;
     };
     let collection = std::env::var(PROBE_COLLECTION).expect("the probe collection");
-    let entry_id = std::env::var(PROBE_ENTRY).expect("the probe entry");
-    let version: u64 = std::env::var(PROBE_VERSION)
-        .expect("the probe version")
-        .parse()
-        .expect("a numeric version");
-    let marker = std::env::var(PROBE_MARKER).expect("the probe marker");
-    let store = Arc::new(GitDocumentStore::open(repo).expect("the store handle"));
-    let binding =
-        mindcore_spi::knowledge::MemoryReadBinding::new(store, Arc::new(CanonicalCompiler));
-    let handle = handle_of(&collection, &entry_id, version, &marker);
-    let hydrated = binding
-        .hydrate(
-            &mindcore_spi::knowledge::ReadScope {
-                mind: "probe".to_owned(),
-                collection: collection.clone(),
-            },
-            &handle,
-        )
-        .await
-        .expect("the pinned hydration");
-    let hex: String = hydrated
-        .bytes
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    println!("L0:{hex}");
+    let mind = std::env::var(PROBE_MIND).expect("the probe Mind");
+    let principal = std::env::var(PROBE_PRINCIPAL).expect("the probe principal");
+    let authorities = Arc::new(expect_ok(
+        TenantAuthorities::open(std::path::PathBuf::from(root)).await,
+        "the authority root",
+    ));
+    let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
+    let routed = Arc::new(RoutedKnowledgeStore::new(Arc::clone(&authorities)));
+    let port = MindKnowledgePort::new(Arc::clone(&authorities), repos, routed.clone(), routed);
+    let served = expect_ok(
+        port.layered_read(&bound_scope(&principal, &mind)).await,
+        "the admitted read",
+    );
+    let cards = expect_read_ok(served.l0(&collection).await, "L0");
+    let children = expect_read_ok(served.container(&collection).await, "L1");
+    println!(
+        "L0:{}",
+        hex(&serde_json::to_vec(&cards).expect("the L0 bytes"))
+    );
     println!(
         "L1:{}",
-        json!({
-            "collection": hydrated.handle.document.collection,
-            "entry_id": hydrated.handle.document.entry_id,
-            "version": hydrated.handle.version,
-            "section": hydrated.handle.section,
-            "span": [hydrated.handle.span.start, hydrated.handle.span.end],
-            "span_digest": hydrated.handle.span_digest,
-        })
+        hex(&serde_json::to_vec(&children).expect("the L1 bytes"))
     );
+}
+
+/// The bytes of one value as lowercase hex, the probe's wire form.
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// AC: ranking and limiting run inside the admitted candidate set. Under `limit = 1`, a hidden

@@ -2604,6 +2604,11 @@ async fn admitted_collections_on(
         SpokeResult::Ok(primary) => primary,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
+    // No registry row, no read set: a leftover `shared_collection_access` row for a space nobody
+    // registered admits nothing. Only a registered Mind can hold a shared container.
+    let Some(primary) = primary else {
+        return SpokeResult::Ok(Vec::new());
+    };
     let shared: Vec<String> = match sqlx::query_scalar(
         "SELECT collection FROM shared_collection_access WHERE space_id = ? ORDER BY collection",
     )
@@ -2616,7 +2621,7 @@ async fn admitted_collections_on(
             return internal(format!("shared collection rows could not be read: {error}"))
         }
     };
-    let mut collections = primary.into_iter().collect::<Vec<_>>();
+    let mut collections = vec![primary];
     collections.extend(shared);
     SpokeResult::Ok(collections)
 }
@@ -2637,6 +2642,30 @@ pub async fn candidate_versions(
     collections: &[String],
     principal: &str,
 ) -> SpokeResult<Vec<mindcore_spi::knowledge::DocumentVersion>> {
+    let mut conn = match pool.acquire().await {
+        Ok(conn) => conn,
+        Err(error) => return internal(format!("the read set could not be read: {error}")),
+    };
+    candidate_versions_on(&mut conn, collections, principal).await
+}
+
+/// The same candidate set on the caller's transaction, so one read derives the collections and
+/// every disclosed head from one committed authority state. The served read's candidate boundary
+/// uses it: a set and a grant that changed between two pool reads would otherwise leave an item in
+/// the ranking input that the caller no longer holds.
+pub async fn candidate_versions_in(
+    transaction: &mut Transaction<'_, Sqlite>,
+    collections: &[String],
+    principal: &str,
+) -> SpokeResult<Vec<mindcore_spi::knowledge::DocumentVersion>> {
+    candidate_versions_on(transaction, collections, principal).await
+}
+
+async fn candidate_versions_on(
+    conn: &mut SqliteConnection,
+    collections: &[String],
+    principal: &str,
+) -> SpokeResult<Vec<mindcore_spi::knowledge::DocumentVersion>> {
     use mindcore_spi::knowledge::{DocumentRef, DocumentVersion};
     use sqlx::Row;
 
@@ -2646,7 +2675,7 @@ pub async fn candidate_versions(
     for collection in collections {
         let rows = match sqlx::query(DISCLOSED_HEADS)
             .bind(collection)
-            .fetch_all(pool)
+            .fetch_all(&mut *conn)
             .await
         {
             Ok(rows) => rows,
@@ -2656,8 +2685,9 @@ pub async fn candidate_versions(
         };
         for row in rows {
             let payload: Option<String> = row.get("payload");
-            let retired: i64 = row.get("retired");
-            if !disclosed_to(payload.as_deref(), retired != 0, principal) {
+            // The statement already excluded a missing or retired record; the decision left is
+            // the caller's viewpoint.
+            if !disclosed_to(payload.as_deref(), false, principal) {
                 continue;
             }
             let entry_id: String = row.get("entry_id");
@@ -2674,16 +2704,18 @@ pub async fn candidate_versions(
     SpokeResult::Ok(candidates)
 }
 
-/// One projected head and the entry-level disclosure fields beside it, in collection order.
+/// One live, projected head and its own disclosure record, in collection order. A head whose
+/// record is missing, superseded or revoked is filtered by the statement, so a hidden document is
+/// never materialized as a candidate; `disclosed_to` still decides the caller's viewpoint.
 const DISCLOSED_HEADS: &str = "\
-SELECT d.entry_id, d.version, e.payload, \
-       CASE WHEN e.payload IS NOT NULL \
-             AND (e.revoked_at IS NOT NULL OR e.superseded_by IS NOT NULL) \
-            THEN 1 ELSE 0 END AS retired \
+SELECT d.entry_id, d.version, e.payload \
 FROM documents d \
-LEFT JOIN knowledge_entries e \
+JOIN knowledge_entries e \
   ON e.collection = d.collection AND e.entry_id = d.entry_id \
 WHERE d.collection = ?1 \
+  AND e.payload IS NOT NULL \
+  AND e.revoked_at IS NULL \
+  AND e.superseded_by IS NULL \
 ORDER BY d.entry_id";
 
 /// The one document-level disclosure decision: a retired row hides the document, a live row

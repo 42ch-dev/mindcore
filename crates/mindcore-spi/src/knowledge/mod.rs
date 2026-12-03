@@ -661,6 +661,14 @@ impl AdmittedReadBinding<'_> {
             .binding
             .search(scope, &candidates, query, limit)
             .await?;
+        // The ranking boundary re-derives the complete candidate set on live authority. A
+        // candidate that lost its grant, collection or disclosure after the set was built may
+        // have ranked, taken a limit slot or shaped the lexical statistics, and dropping its hit
+        // below cannot restore what it displaced — so a set that moved refuses the page instead
+        // of answering one shaped by it.
+        if self.admission.candidates(scope).await? != candidates {
+            return Err(KnowledgeError::ViewStale);
+        }
         let mut visible = Vec::new();
         for hit in hits {
             let target = DocumentVersion {

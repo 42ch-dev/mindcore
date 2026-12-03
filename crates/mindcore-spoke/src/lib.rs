@@ -30,8 +30,8 @@ pub use reject::is_mind_admission_refusal;
 pub use serve::{ServedMemory, TransferService};
 pub use served_history::MindHistoryPort;
 pub use served_knowledge::{
-    authorize_knowledge, authorize_knowledge_at, MindKnowledgePort, ProjectionReadBinding,
-    ServedLayeredRead, SqliteReadAdmission,
+    authorize_knowledge, authorize_knowledge_at, ContainerChild, L0Card, MindKnowledgePort,
+    OutlineEntry, ProjectionReadBinding, ServedLayeredRead, SqliteReadAdmission, B_CONTAINER,
 };
 pub use transfer::OPERATIONS as TRANSFER_OPERATIONS;
 pub use workflows::{
