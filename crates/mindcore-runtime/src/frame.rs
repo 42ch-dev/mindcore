@@ -822,8 +822,9 @@ mod tests {
         assert_eq!(composition.principal().principal_id.as_str(), "test");
     }
 
-    /// A caller whose grant lacks `knowledge_read` causes no projection write: the grant is
-    /// verified before the catch-up, so an unauthorized caller never triggers one.
+    /// A caller whose grant lacks `knowledge_read` is refused before the catch-up attempt. This
+    /// covers the no-grant path only; a revocation between the check and the write is the release
+    /// checkpoint's race, documented above.
     #[tokio::test]
     async fn an_unauthorized_caller_causes_no_projection_write() {
         use mindcore_base::boundary::CallerId;
