@@ -394,7 +394,7 @@ awk -v id=prompt-skeleton '$0 == "```text " id { f = 1; next } f && /^```$/ { f 
 
 ### Document digest
 
-Document digest: sha256:67edb6bb208b4e44a7900b628be2afad4f6ab7cc3b9a9961933861e960d93562
+Document digest: sha256:25147db52fa8920fa9d0ed93a8a5e330099865a00a55402cfe6b42555bc8da71
 
 The document digest is the lowercase hex SHA-256 of this page's bytes with the 64 hex characters
 of the line above replaced by 64 zeros. It covers every frozen value on the page: the arms, the
@@ -423,18 +423,19 @@ awk 'BEGIN { z = sprintf("%064d", 0) }
   length counted in UTF-16 code units as the frozen grammar's `.` does, no line terminator spanned —
   had already changed in the rounds before that while the label still read `v1`, so `v2` re-seals
   the validator those checks describe and the accepted set and the sealed identity agree again;
-  every router arm is *not yet ablated* again on every surface. This document-only change then
-  re-sealed this amendment text and the Document digest (a stale digest line was corrected with no other change) (`9f8aab95…` → `4c05502b…` → the value
-  sealed above); the four frozen artefacts and `contract_digest` are unchanged by it. Earlier
-  rounds: the hardware class is a validity gate and `A_ds` reports the trigger rate and the
-  fast-path share without being scored on the realized-gold rows; the baselines `A0`/`A1` are named
-  apart from the Step 0 router arms `A2`/`A3`; before those, `realized` requires delivery; router
-  latency is a reference line; the pack item cap is `max(12, A0_soft_count)`; byte-budget drops are
-  recorded apart from false blocks; gold items are classified by one decision-stage precedence, by
-  decision presence before any degrade code; a fast-path turn is classified before the routed
-  classes; a validator refusal is a diagnostic and only an `A1`-delivered gold item absent from the
-  final answer is a false block. Each of those rounds moved the document digest only; the v2 action
-  above also moved `contract_digest`.
+  every router arm is *not yet ablated* again on every surface. Document-only corrections then
+  re-sealed this page without touching any artefact: the Document digest moved `9f8aab95…` →
+  `4c05502b…` → `99b92022…` → `67edb6bb…` and then to the value sealed above, the `99b92022` and
+  `67edb6bb` steps being digest-only corrections of this record; the four frozen artefacts and
+  `contract_digest` are unchanged throughout. Earlier rounds: the hardware class is a validity gate
+  and `A_ds` reports the trigger rate and the fast-path share without being scored on the
+  realized-gold rows; the baselines `A0`/`A1` are named apart from the Step 0 router arms `A2`/`A3`;
+  before those, `realized` requires delivery; router latency is a reference line; the pack item cap
+  is `max(12, A0_soft_count)`; byte-budget drops are recorded apart from false blocks; gold items are
+  classified by one decision-stage precedence, by decision presence before any degrade code; a
+  fast-path turn is classified before the routed classes; a validator refusal is a diagnostic and
+  only an `A1`-delivered gold item absent from the final answer is a false block. Each of those
+  rounds moved the document digest only; the v2 action above also moved `contract_digest`.
 - **Amendment rule:** any later change to a frozen value or artefact is a new document digest with
   a stated reason, recorded as a new dated line in place of the amendment line above; the page is
   never edited in place without one. A changed artefact is also a new `contract_digest`, and the
