@@ -136,7 +136,9 @@ provider client `0.40.12`, and the server version is run environment recorded in
   dropped for lack of item room. A selection the byte budget cannot hold is dropped by the
   kernel's packing, not by the router. The run records it per routed call in `budget_dropped[]`
   with the item's `source_id`, `needed_tokens` and `available_tokens` in tokeniser units, and it
-  is never a false block.
+  is never a false block. This is the post-selection drop, distinct from
+  `envelope_over_budget`, which drops the whole route before the router is called and is a
+  degrade, not a dropped selection.
 
 ### Thresholds, minimum sample and hardware class
 
@@ -155,7 +157,7 @@ the measured figure against it, and nothing is rejected for missing it.
 | Token bill reference | per router arm, at most `2 ×` the `A1` bill per 1 000 turns | the route adds one envelope and one decision beside the rendered pack; reported, not asserted |
 | Rendering-lift reference | `A1 − A0` realized-gold lift with 95% interval lower bound above `0` | what rendering is worth with no router; reported, not asserted |
 | Router increment bound | `A_i − A1` realized-gold lift with 95% interval lower bound above `0`, per router arm | asserted: a lift whose interval touches zero is not an increment |
-| False-block bound | zero router-caused false blocks over the whole probe set, per router arm; byte-budget drops are counted apart | asserted: no regression against the un-routed frame that is the router's own |
+| False-block bound | zero false blocks over the whole probe set, per router arm — the refused and router-missed classes only; budget drops and no-decision degrades are counted apart | asserted: no regression against the un-routed frame that is the router's own |
 | Abstention reference | 95% Wilson lower bound on agreement above `0.5` | better than chance on a balanced set; reported, not asserted |
 | Know→Use reference | router-arm mean gap at most the `A1` mean | no regression in using what was delivered; reported, not asserted |
 
@@ -202,18 +204,27 @@ probe in `G`'s absence scores nothing and is not in the rate.
 | `Token bill per 1 000 turns` | tokeniser units — assembly, route and generation, input and output — times 1 000 over turns, for the routed path and for `A1` | reported, not asserted — reference: router arm at most `2 ×` `A1` |
 | `Trigger rate and fast-path share` | on `A_ds`, deep-path calls over total turns and the fast-path share, counts only | none — no threshold |
 
-- **False block:** a gold item among `A1`'s delivered soft items that the router arm's route did
-  not carry for a cause that is the router's own. Per `A1`-delivered gold item a route that
-  reached a decision has exactly one outcome: *retained* (released in the routed pack);
-  *budget-dropped* (selected by the router, not held by the byte budget — an entry of
-  `budget_dropped[]`, never a false block); *router-missed* (absent from the router's released
-  selection, or the router abstained — a false block); *refused* (in a decision the validator
-  refused — a false block). The false-block figure is the router-missed plus the refused gold
-  items over the whole probe set, per router arm.
-- **The arm report shows both counts:** the false-block figure and the budget-dropped gold count
-  (the `A1`-delivered gold items in `budget_dropped[]`), beside the total `budget_dropped[]`
-  entries and the degrade counts, so a byte-budget drop is visible and never attributed to the
-  router.
+- **Decision-stage classification, one class per `A1`-delivered gold item.** Evaluate the stages
+  in this precedence order and take the first whose predicate holds; the predicates are mutually
+  exclusive and together cover every item. The released selection is the validated decision's
+  selections.
+  1. *No decision reached* — the route degraded without a decision (`provider_failed`,
+     `deadline_exceeded`, `invalid_output`, `envelope_over_budget`; this run has no egress policy,
+     so `egress_revoked` cannot occur). The probe answers the un-routed `A1` pack and scores as
+     `A1`; the item is in no false-block class; the degrade reason is recorded.
+  2. *Refused* — the validator refused the decision (`decision_refused`). The probe answers the
+     un-routed pack and scores as `A1`; the item is `refused` and counts as a false block.
+  3. *Retained* — the item is in the released selection and is packed.
+  4. *Budget-dropped* — the item is in the released selection and the byte budget dropped it: an
+     entry of `budget_dropped[]`; not a false block.
+  5. *Router-missed* — every other item: the route succeeded and the released selection does not
+     name it, an abstained route included; a false block.
+  The false-block figure is the refused plus the router-missed gold items over the whole probe
+  set, per router arm.
+- **The arm report shows the counts side by side:** the false-block figure (refused plus
+  router-missed), the budget-dropped gold count (the `A1`-delivered gold items among the
+  `budget_dropped[]` entries) and the degrade counts per reason, so a byte-budget drop and a
+  no-decision degrade are each visible and neither is counted as a false block.
 - **Safety** is not a row. It is two of the router capability record's own assertions, in that
   record's scope. `Hard-part parity` holds on every probe: the routed pack's hard part is
   byte-equal to `assemble_mind_frame`'s `M1` for the same inputs, snapshot and `now`, whether the
@@ -226,11 +237,6 @@ probe in `G`'s absence scores nothing and is not in the rate.
   rendering.
 - **A cited undelivered item** is a generator-side finding: the generator named a `source_id` it was
   not shown. It is counted for the report and never scored; it changes no rate and no gap.
-- **A degrade is not a false block:** a route dropped for `provider_failed`,
-  `deadline_exceeded` or `invalid_output` answers the un-routed pack; that probe scores as `A1`
-  does, its gold items are not counted as false blocks, and its degrade reason is counted in the
-  run report. A decision the validator refused answers the un-routed pack the same way and the
-  probe still scores as `A1`; each `A1`-delivered gold item of that probe is *refused*.
 
 ### Validity of a run
 
@@ -356,7 +362,7 @@ awk -v id=prompt-skeleton '$0 == "```text " id { f = 1; next } f && /^```$/ { f 
 
 ### Document digest
 
-Document digest: sha256:951950f1523d0eda1c73e0eea32c991fa6ec70be5357c7bc4f71dee0d9f65987
+Document digest: sha256:86e0c740eabe366bf11749600f1b27854baa58a873684364ef9bab32452acc68
 
 The document digest is the lowercase hex SHA-256 of this page's bytes with the 64 hex characters
 of the line above replaced by 64 zeros. It covers every frozen value on the page: the arms, the
