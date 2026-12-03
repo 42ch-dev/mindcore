@@ -400,10 +400,11 @@ impl Drop for Submission {
     }
 }
 
-/// Test-only observability seam: whether an execution guard for this identity is currently
-/// held by an in-flight invocation. Read-only — it observes the guard's own state and mutates
-/// nothing; production code never calls it, and it changes no locking or semantics.
-#[doc(hidden)]
+/// Test-only observability seam (feature `test-util`): whether an execution guard for this
+/// identity is currently held by an in-flight invocation. Read-only — it observes the guard's
+/// own state and mutates nothing; it is compiled only under the dev/test feature and is absent
+/// from ordinary production builds.
+#[cfg(feature = "test-util")]
 pub fn execution_guard_held(scope: &Scope, identity: &BatchIdentity) -> bool {
     match document_submission_key(scope, identity) {
         SpokeResult::Ok(key) => IN_FLIGHT
