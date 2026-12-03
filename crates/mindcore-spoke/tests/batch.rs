@@ -1915,6 +1915,174 @@ mod documents {
     }
 
     #[tokio::test]
+    async fn a_gate_batch_declares_the_identity_the_sequence_runs_under() {
+        let fixture = open().await;
+        let batch = identity("cross-gate-first");
+        expect_ok(
+            documents(
+                &fixture.split,
+                &scope(),
+                &batch,
+                &[item("spec.alpha", "one")],
+                None,
+            )
+            .await,
+            "the gate run",
+        );
+        assert_eq!(head(&fixture, "spec.alpha").await.expect("head").version, 1);
+        // The gate's run bound the identity: the same identity with another item on the sequence is
+        // the same declaration breach, refused before the added item's first write.
+        let grown = vec![item("spec.alpha", "one"), item("spec.beta", "two")];
+        let reject = expect_refused(
+            documents_fallback(
+                &fixture.split,
+                &scope(),
+                &batch,
+                &grown,
+                None,
+                BatchRequirement::PerItem,
+            )
+            .await,
+            "the grown sequence",
+        );
+        assert_eq!(
+            reject.code,
+            spoke_operations::SpokeRejectCode::IdempotencyConflict
+        );
+        assert_eq!(reason(&reject), Some(REQUEST_DIGEST_MISMATCH));
+        assert!(
+            head(&fixture, "spec.beta").await.is_none(),
+            "the added item was not written"
+        );
+        assert_eq!(head(&fixture, "spec.alpha").await.expect("head").version, 1);
+    }
+
+    #[tokio::test]
+    async fn a_sequence_declares_the_identity_the_gate_run_respects() {
+        let fixture = open().await;
+        let batch = identity("cross-seq-first");
+        expect_ok(
+            documents_fallback(
+                &fixture.split,
+                &scope(),
+                &batch,
+                &[item("spec.alpha", "one")],
+                None,
+                BatchRequirement::PerItem,
+            )
+            .await,
+            "the sequence",
+        );
+        assert_eq!(head(&fixture, "spec.alpha").await.expect("head").version, 1);
+        // The reverse direction: a gate run of the grown list under the same identity refuses on
+        // the same declaration, before its decision point — nothing stages, nothing publishes.
+        let grown = vec![item("spec.alpha", "one"), item("spec.beta", "two")];
+        let reject = expect_refused(
+            documents(&fixture.split, &scope(), &batch, &grown, None).await,
+            "the grown gate run",
+        );
+        assert_eq!(
+            reject.code,
+            spoke_operations::SpokeRejectCode::IdempotencyConflict
+        );
+        assert_eq!(reason(&reject), Some(REQUEST_DIGEST_MISMATCH));
+        assert!(
+            head(&fixture, "spec.beta").await.is_none(),
+            "the added item was not published"
+        );
+        assert_eq!(head(&fixture, "spec.alpha").await.expect("head").version, 1);
+    }
+
+    #[tokio::test]
+    async fn the_same_identity_with_changed_item_bytes_conflicts_before_any_write() {
+        // The bytes of an existing item are part of the declared operation: the same identity with
+        // one item's bytes changed is another declaration, whichever mechanism runs it.
+        let fixture = open().await;
+        let batch = identity("cross-bytes");
+        expect_ok(
+            documents(
+                &fixture.split,
+                &scope(),
+                &batch,
+                &[item("spec.alpha", "one")],
+                None,
+            )
+            .await,
+            "the batch",
+        );
+        assert_eq!(head(&fixture, "spec.alpha").await.expect("head").version, 1);
+        let changed = vec![item("spec.alpha", "one, corrected")];
+        let reject = expect_refused(
+            documents(&fixture.split, &scope(), &batch, &changed, None).await,
+            "the changed bytes on the gate run",
+        );
+        assert_eq!(
+            reject.code,
+            spoke_operations::SpokeRejectCode::IdempotencyConflict
+        );
+        assert_eq!(reason(&reject), Some(REQUEST_DIGEST_MISMATCH));
+        // The sequence refuses the same changed bytes the same way.
+        let reject = expect_refused(
+            documents_fallback(
+                &fixture.split,
+                &scope(),
+                &batch,
+                &changed,
+                None,
+                BatchRequirement::PerItem,
+            )
+            .await,
+            "the changed bytes on the sequence",
+        );
+        assert_eq!(
+            reject.code,
+            spoke_operations::SpokeRejectCode::IdempotencyConflict
+        );
+        assert_eq!(head(&fixture, "spec.alpha").await.expect("head").version, 1);
+    }
+
+    #[tokio::test]
+    async fn concurrent_submissions_keep_one_declaration_per_identity() {
+        let fixture = open().await;
+        let batch = identity("cross-concurrent");
+        let split = fixture.split.clone();
+        let scope_a = scope();
+        let scope_b = scope();
+        // One gate run and one sequence, same identity, different declarations, submitted together:
+        // the declaration record serializes them, so exactly one declares and writes its item and
+        // the other refuses before writing — whatever the order turns out to be.
+        let gate_items = [item("spec.alpha", "one")];
+        let sequence_items = [item("spec.beta", "two")];
+        let first = documents(&split, &scope_a, &batch, &gate_items, None);
+        let second = documents_fallback(
+            &split,
+            &scope_b,
+            &batch,
+            &sequence_items,
+            None,
+            BatchRequirement::PerItem,
+        );
+        let (first, second) = tokio::join!(first, second);
+        let gate_won = matches!(first, SpokeResult::Ok(_));
+        let sequence_won = matches!(second, SpokeResult::Ok(_));
+        assert!(
+            gate_won ^ sequence_won,
+            "exactly one submission declares the identity: gate {gate_won:?}, sequence {sequence_won:?}"
+        );
+        let loser = match (first, second) {
+            (_, SpokeResult::Reject(reject)) | (SpokeResult::Reject(reject), _) => reject,
+            _ => unreachable!("checked above"),
+        };
+        assert_eq!(
+            loser.code,
+            spoke_operations::SpokeRejectCode::IdempotencyConflict
+        );
+        assert_eq!(reason(&loser), Some(REQUEST_DIGEST_MISMATCH));
+        assert_eq!(head(&fixture, "spec.alpha").await.is_some(), gate_won);
+        assert_eq!(head(&fixture, "spec.beta").await.is_some(), sequence_won);
+    }
+
+    #[tokio::test]
     async fn a_tombstone_clears_stale_intent_members() {
         let fixture = open().await;
         let batch = identity("fallback-tombstone");

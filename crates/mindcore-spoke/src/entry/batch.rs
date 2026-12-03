@@ -12,10 +12,12 @@
 //! feature name [`BATCH_FEATURE`] a carrier declares — the declared-list digest the gate run
 //! publishes and a producer's own load of the same declared list answers
 //! ([`documents_declared_digest`]), and the backfill coverage computed from receipts
-//! ([`backfill_coverage`]). The fallback binds its complete declaration before it writes a byte, so
-//! one identity names one declaration, and it refuses a strict requirement instead of running the
-//! weaker sequence under it. Facts, Memory and Cognition need no fallback entry point: one boundary
-//! call per item is their native mechanism, and their drivers already answer `Mode::Sequential`.
+//! ([`backfill_coverage`]). Both document mechanisms — the gate run and the fallback — bind the
+//! batch's declaration in one record before they write, so one identity names one declared
+//! operation whichever mechanism runs it, and the fallback refuses a strict requirement instead of
+//! running the weaker sequence under it. Facts, Memory and Cognition need no fallback entry point:
+//! one boundary call per item is their native mechanism, and their drivers already answer
+//! `Mode::Sequential`.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -1132,6 +1134,10 @@ pub struct DocumentItem<'a> {
 
 /// One batch document write: one gate request, one decision point, per-target outcomes.
 ///
+/// The batch identity's declaration is bound before the decision point — the same record the
+/// sequential fallback binds — so one identity names one declared operation whichever mechanism
+/// runs it, and a run under a list another mechanism already declared conflicts and writes nothing.
+///
 /// A refusal before the decision point publishes nothing and is answered as the gate answered it;
 /// only `Committed`, `Incomplete`, `InFlight` and the gate's `WRITE_UNSETTLED` build a receipt
 /// (`wp1-design.md` §10.1).
@@ -1190,6 +1196,17 @@ pub async fn documents(
     // receipt.
     let request_digest = match document_request_digest(identity, &declared, dependencies) {
         SpokeResult::Ok(digest) => digest,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    // The declaration is bound before the decision point, exactly as the fallback binds it before
+    // its first item: one batch identity names one declared operation whichever mechanism runs
+    // it, so a gate run under a list the fallback already declared — or the reverse — conflicts
+    // and writes nothing.
+    match port
+        .declare_documents(scope, identity, &request_digest)
+        .await
+    {
+        SpokeResult::Ok(()) => {}
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
     let request_id = match identity.request_id(scope.scope_id.as_str(), "") {
@@ -1439,9 +1456,13 @@ impl BatchRequirement {
 /// an item written before another item's write moves a fenced version answers preconditions the
 /// decision point did not have.
 ///
-/// The complete declaration is bound before the first item is written: the batch identity's own
-/// digest record answers a replay of the same declaration and `IDEMPOTENCY_CONFLICT` for any other,
-/// so one identity never names two lists and a reused identity writes nothing.
+/// The complete declaration is bound before the first item is written, in the same record the gate
+/// run binds before its decision point: a replay of the same declaration — from either mechanism —
+/// answers, and `IDEMPOTENCY_CONFLICT` answers any other, so one identity never names two lists
+/// and a reused identity writes nothing. The record fixes identity to declaration only; it is not
+/// a resume authority, and no receipt crosses mechanisms: a set started on one mechanism keeps
+/// that mechanism's own per-item and batch records, and an item the other mechanism already
+/// published is answered by the delivered boundary rules, never replayed from a foreign receipt.
 ///
 /// Each item is one ordinary single put through the same gate, under the item's own derived
 /// request id ([`BatchIdentity::request_id`]) — the same identity the single-item retry of

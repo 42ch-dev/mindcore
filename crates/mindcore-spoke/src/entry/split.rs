@@ -188,15 +188,17 @@ impl SplitKnowledgePort {
         gate::write(&admitted.authority.pool, &store, &request).await
     }
 
-    /// Bind the declaration a sequential fallback runs under, or refuse a changed one.
+    /// Bind a document batch's declaration, or refuse a changed one.
     ///
-    /// A sequence writes its items one boundary call at a time, so the batch's own identity record
-    /// is the only durable statement that one identity names this declaration: an equal digest is a
-    /// replay, and a different one is refused — before any item is written — with the gate's own
-    /// `IDEMPOTENCY_CONFLICT`. `request_digest` covers the declared list and fence exactly as the
-    /// gate request digest does, so a changed membership, order or fence is a different
-    /// declaration. The record reserves nothing: no document claim, head or lease comes from it,
-    /// and the batch path's own decision point is untouched.
+    /// Both mechanisms — the gate run, before its decision point, and the sequential fallback,
+    /// before its first item — bind the batch identity's declaration here: an equal digest is a
+    /// replay and a different one is refused with the gate's own `IDEMPOTENCY_CONFLICT`, so one
+    /// identity names one declared operation whichever mechanism runs it, and a reused identity
+    /// writes nothing. Concurrent submissions serialize on the record's own immediate transaction:
+    /// exactly one declaration per identity wins and the other caller refuses. `request_digest`
+    /// covers the declared list and fence exactly as the gate request digest does. The record
+    /// reserves nothing — no document claim, head or lease — and it is an identity record, not a
+    /// resume authority: receipts and per-item outcomes stay with each mechanism's own authority.
     pub(crate) async fn declare_documents(
         &self,
         scope: &Scope,
