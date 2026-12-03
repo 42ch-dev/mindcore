@@ -1,5 +1,5 @@
 use mindcore_reference::{
-    probe::{probe, CognitiveMod, HostConfig, ProbeInput, ReadPath},
+    probe::{probe, CognitiveMod, HostConfig, ProbeFeatures, ProbeInput, ReadPath},
     render, render_pack,
 };
 use mindcore_spi::{
@@ -329,7 +329,7 @@ fn intent_equal_to_a_heading_does_not_duplicate_it() {
 }
 
 #[test]
-fn host_path_comes_from_declared_features_only() {
+fn host_path_comes_from_the_declared_features_only() {
     let base = || ProbeInput {
         query: "red blue",
         candidates: &["red green"],
@@ -337,24 +337,45 @@ fn host_path_comes_from_declared_features_only() {
         host_flag: false,
         cognitive_mod: Some(&Vitals),
     };
-    let config = HostConfig::default();
     // The projected vital is carried, never a trigger on its own.
-    assert_eq!(config.path(&probe(&base(), &config)), ReadPath::Fast);
+    let quiet = probe(&base(), &HostConfig::default());
+    assert_eq!(HostConfig::path(&quiet), ReadPath::Fast);
+    // `always_active` reaches the decision through the features `probe` copied.
+    let always = HostConfig {
+        always_active: true,
+    };
+    assert_eq!(HostConfig::path(&probe(&base(), &always)), ReadPath::Deep);
+    // The decision reads the feature it is handed, not some other configuration.
+    let features = ProbeFeatures {
+        candidate_overlap: 4,
+        recent_overlap: 2,
+        host_flag: false,
+        always_active: true,
+        vitals: None,
+    };
+    assert_eq!(HostConfig::path(&features), ReadPath::Deep);
     assert_eq!(
-        HostConfig {
-            always_active: true
-        }
-        .path(&probe(&base(), &config)),
-        ReadPath::Deep
+        HostConfig::path(&ProbeFeatures {
+            always_active: false,
+            ..features
+        }),
+        ReadPath::Fast
     );
+    // The explicit host flag and an empty overlap each open the deep path.
     let flagged = ProbeInput {
         host_flag: true,
         ..base()
     };
-    assert_eq!(config.path(&probe(&flagged, &config)), ReadPath::Deep);
+    assert_eq!(
+        HostConfig::path(&probe(&flagged, &HostConfig::default())),
+        ReadPath::Deep
+    );
     let unmatched = ProbeInput {
         query: "nothing",
         ..base()
     };
-    assert_eq!(config.path(&probe(&unmatched, &config)), ReadPath::Deep);
+    assert_eq!(
+        HostConfig::path(&probe(&unmatched, &HostConfig::default())),
+        ReadPath::Deep
+    );
 }

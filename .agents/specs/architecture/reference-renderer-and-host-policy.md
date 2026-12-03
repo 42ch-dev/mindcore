@@ -24,12 +24,15 @@ decision validator, and the router benchmark that reports the measured trigger r
 
 ### The rendered layout
 
-`render(&MindFrame)` emits part 1 alone. `render_pack(&RoutedPack)` emits part 1, then the pack's
-evidence, then the route's two parts.
+`render(&MindFrame)` emits part 1, then the frame's `M2` evidence in the frame's own order.
+`render_pack(&RoutedPack)` emits the same part 1, then the pack's evidence and host selections in
+`delivery` order, then the route's two parts.
 
 **Part 1 — `[Confirmed Evidence & Hard Boundaries]`.** Every `M1` hard rule and `m1_proc`
-procedure as one JSON line each, whole and unmodified. This part is the same for a frame and for
-a pack over that frame: a route changes nothing in it.
+procedure as one JSON line each, whole and unmodified. Part 1 is exactly those lines: it carries
+no evidence, and `render` appends the frame's `M2` items after it while `render_pack` appends the
+pack's delivery-ordered ones. The block itself is the same in both functions, and a route changes
+nothing in it.
 
 **Evidence.** In `RoutedPack::delivery` order, so a host-named record the route placed first
 renders first. `Delivered::Ranked(i)` renders `frame.m2[i]`: a memory item by `record_id`, `body`,
@@ -73,9 +76,10 @@ and keeps no history; with no mod, vitals are absent rather than defaulted.
 
 ### Read-path policy
 
-`HostConfig::path` answers `ReadPath::Fast` or `ReadPath::Deep` from the declared features only:
-the host's `always_active` configuration, its explicit flag, or no candidate overlap with the
-query. This rule is the reference crate's, not the kernel's, and a host replaces it with its own.
+`HostConfig::path(&features)` answers `ReadPath::Fast` or `ReadPath::Deep` from the features
+`probe` derived, and from nothing else: the `always_active` configuration as `probe` copied it
+into the features, the explicit host flag, or no candidate overlap with the query. A
+configuration the features did not come from decides nothing. This rule is the reference crate's, not the kernel's, and a host replaces it with its own.
 `always_active` is host configuration, not a Profile slot and not a request key. The fast path
 makes no router call; the deep path is one explicit `route_recall` call.
 

@@ -14,12 +14,12 @@ pub struct HostConfig {
 }
 
 impl HostConfig {
-    /// The host's own choice of path for one turn, over the declared features
-    /// only: `always_active`, an explicit flag, or no admitted candidate matching
-    /// the query. This reference policy is the host's, not the kernel's; a host
-    /// replaces it with its own.
-    pub fn path(&self, features: &ProbeFeatures) -> ReadPath {
-        if self.always_active || features.host_flag || features.candidate_overlap == 0 {
+    /// The host's own choice of path for one turn, over the features `probe`
+    /// derived under this configuration: `always_active` as `probe` copied it,
+    /// an explicit flag, or no admitted candidate matching the query. This
+    /// reference policy is the host's, not the kernel's; a host replaces it.
+    pub fn path(features: &ProbeFeatures) -> ReadPath {
+        if features.always_active || features.host_flag || features.candidate_overlap == 0 {
             ReadPath::Deep
         } else {
             ReadPath::Fast
