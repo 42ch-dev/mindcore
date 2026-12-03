@@ -227,18 +227,17 @@ the operation's generation is a write the operation made. An anchor another writ
 target carries no generation, so the call writes its own anchor before it records anything; an anchor
 that names the target with no operation behind it refuses (`ALREADY_AT_TARGET`).
 
-The operation has three states. It is opened `pending` (no write attempted), its write is claimed as
-`writing` with the claim's instant, a lease and a fencing token, and it is finished `written`. Only
-the holder of the live claim writes or finishes: a second call meets the live claim and stands back
-(`REANCHOR_IN_FLIGHT`) even when the owner already names the target, and only a claim past its lease
-may be taken over by the same reviewer. The claim is re-validated immediately before the write **and again immediately before any
-compensating write**, so a holder whose claim was taken over refuses (`REANCHOR_TAKEN_OVER`) instead
-of writing — or restoring — into its successor's operation; release, clear and finish compare the
-token, so a former holder cannot touch that operation either, and a finish whose token no longer
-matches answers the same refusal rather than the receipt. A boundary refusal releases the claim and keeps the operation; a landed
-compensation clears it; a failed compensation, and any head check that refuses, keep it. The record is
-the only evidence of a write that may have landed, so it is never deleted while that is unknown, and
-the operation and its decision are marked written in one transaction.
+The whole re-anchor runs inside one `BEGIN IMMEDIATE` transaction that holds the claim: the claim is
+taken, the owner is written, the head is checked and the record is written, and only then does the
+transaction commit. A second call cannot enter those steps until it does — the claim is the
+transaction, not a value written beside it — so a check-then-act window no longer exists. A crash or a
+refusal rolls the claim, the owner write and the decision back together: nothing is finished that was
+not committed, and no compensating write is ever needed (the head read after the write answers a
+publication by rolling the write back with the rest). The operation's states are therefore `pending`
+before the guard and `written` after it; a `writing` row is only what an older build left behind, and
+a lease past its expiry is what reopens one. The token and the generation stay as defence in depth:
+`finish` compares the token, release and clear are a rollback, and a former holder can neither write
+nor restore.
 
 An operation that is not written but whose anchor proves the write is finished only against the head
 it was written at. When the document has advanced since, the operation is not finished and no
