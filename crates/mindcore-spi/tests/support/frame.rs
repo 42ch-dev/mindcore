@@ -99,11 +99,11 @@ impl RuleReader for Probes {
 
 #[async_trait]
 impl RuleVersionFence for Probes {
-    async fn head(&self, _: &str, _: &str) -> SpokeResult<RuleHead> {
-        SpokeResult::Ok(RuleHead {
+    async fn head(&self, _: &str, _: &str) -> SpokeResult<Option<RuleHead>> {
+        SpokeResult::Ok(Some(RuleHead {
             version: 1,
             commit: "commit".into(),
-        })
+        }))
     }
 }
 

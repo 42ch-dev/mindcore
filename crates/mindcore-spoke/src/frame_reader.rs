@@ -32,8 +32,9 @@
 //! **Soft procedures are read beside the rules, under the soft rule.** A section whose `kind` is
 //! `procedure` is returned in [`RuleSet::procedures`], in document position then section id, for
 //! the frame's procedure part. It is soft content: a span that cannot be proven at the published
-//! head — a missing blob, a disagreeing cursor or digest — is named in [`RuleSet::unanchored`] and
-//! skipped, never a refusal, because a procedure must not halt the frame (SPS).
+//! head — no live head, a missing blob, a disagreeing cursor or digest — is named in
+//! [`RuleSet::unanchored`] and skipped, never a refusal, because a procedure must not halt the
+//! frame (SPS). Only a failure to read the head at all refuses.
 //!
 //! The reader names one collection — the admitted scope's primary collection — and every statement
 //! is bound to it. A rule in a shared collection is not the primary collection's and is not read
@@ -44,7 +45,7 @@ use std::collections::BTreeMap;
 use mindcore_spi::frame::{
     FrameAdmission, ProcedureSection, RuleConflict, RuleFact, RuleSection, RuleSet,
 };
-use mindcore_spi::knowledge::{DocumentRef, DocumentStore, DocumentVersion};
+use mindcore_spi::knowledge::{DocumentRef, DocumentStore, DocumentVersion, KnowledgeError};
 use mindcore_spi::retrieval::{
     RuleSuppression, RuleVersionFence, Suppression, HARD_RULE_ENTRY_TYPE, HARD_RULE_KINDS,
     PROCEDURE_KIND,
@@ -60,26 +61,30 @@ pub struct StoreRuleVersionFence<'a> {
 
 #[async_trait::async_trait]
 impl RuleVersionFence for StoreRuleVersionFence<'_> {
-    async fn head(&self, collection: &str, entry_id: &str) -> SpokeResult<mindcore_spi::RuleHead> {
+    async fn head(
+        &self,
+        collection: &str,
+        entry_id: &str,
+    ) -> SpokeResult<Option<mindcore_spi::RuleHead>> {
         let document = DocumentRef {
             collection: collection.to_owned(),
             entry_id: entry_id.to_owned(),
         };
         match self.documents.changes(&document).await {
-            Ok(history) => match history.into_iter().last() {
-                Some(head) if !head.deleted => SpokeResult::Ok(mindcore_spi::RuleHead {
-                    version: head.version,
-                    commit: head.commit.0,
-                }),
-                _ => spoke_reject(
-                    SpokeRejectCode::InternalError,
-                    "the rule document has no live published head",
-                    None,
-                ),
-            },
-            Err(_) => spoke_reject(
+            // Absent or tombstoned: a state, not a failure. The caller decides what it costs — a
+            // rule set is incomplete without it, a procedure is named and skipped.
+            Ok(history) => {
+                SpokeResult::Ok(history.into_iter().last().filter(|head| !head.deleted).map(
+                    |head| mindcore_spi::RuleHead {
+                        version: head.version,
+                        commit: head.commit.0,
+                    },
+                ))
+            }
+            Err(KnowledgeError::NotFound(_)) => SpokeResult::Ok(None),
+            Err(error) => spoke_reject(
                 SpokeRejectCode::InternalError,
-                "the rule document's published head is unavailable",
+                format!("the document's published head is unavailable: {error}"),
                 None,
             ),
         }
@@ -190,9 +195,21 @@ pub async fn load_hard_rules(
         };
         // Cursor and row can be stale together, so their agreement alone is not freshness: the
         // document's published head — version and commit — is the authority an applicable rule is
-        // checked against. The compiler stamp stays with the cursor/document agreement above.
+        // checked against. The compiler stamp stays with the cursor/document agreement above. A
+        // document with no live published head cannot carry a rule: the rule set would silently
+        // lose it, so the load refuses by name.
         let head = match fence.head(collection, &entry_id).await {
-            SpokeResult::Ok(head) => head,
+            SpokeResult::Ok(Some(head)) => head,
+            SpokeResult::Ok(None) => {
+                return spoke_reject(
+                    SpokeRejectCode::InternalError,
+                    format!(
+                        "rule section {collection}/{entry_id}/{section_id} has no live published \
+                         head, so the rule set would be incomplete"
+                    ),
+                    None,
+                );
+            }
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         let commit: String = row.get("commit_sha");
@@ -379,7 +396,13 @@ pub async fn load_hard_rules(
             }
         };
         let head = match fence.head(collection, &entry_id).await {
-            SpokeResult::Ok(head) => head,
+            SpokeResult::Ok(Some(head)) => head,
+            // No live published head: the span cannot be pinned, so the procedure is named and
+            // skipped. A procedure never halts, and a global head-read failure still propagates.
+            SpokeResult::Ok(None) => {
+                unanchored.push(section(collection, &entry_id, &section_id));
+                continue;
+            }
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         let commit: String = row.get("commit_sha");

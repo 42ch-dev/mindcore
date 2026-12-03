@@ -66,14 +66,17 @@ pub struct RuleHead {
     pub commit: String,
 }
 
-/// The published head of one rule document, as the caller knows it.
+/// The published head of one document, as the caller knows it.
 ///
 /// A document row and its projection cursor can fall behind the published head together, so their
 /// agreement does not prove freshness. An applicable rule compiled from a version or commit other
-/// than this head is refused, never served. An implementation that cannot name the head refuses.
+/// than this head is refused, never served. `Ok(None)` is the state "no live published head" — the
+/// document is absent or tombstoned — and is distinct from a refusal, which means the head could
+/// not be read. A document with no live head cannot carry a rule; a procedure is named and skipped
+/// instead (SPS).
 #[async_trait]
 pub trait RuleVersionFence: Send + Sync {
-    async fn head(&self, collection: &str, entry_id: &str) -> SpokeResult<RuleHead>;
+    async fn head(&self, collection: &str, entry_id: &str) -> SpokeResult<Option<RuleHead>>;
 }
 
 /// The sections one query may disclose, as the serving face decided them.

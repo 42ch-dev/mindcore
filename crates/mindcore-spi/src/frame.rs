@@ -1243,6 +1243,8 @@ mod tests {
             [json!(["collection", "spec.doc", "second"]).to_string()]
         );
         assert!(frame.m1_proc.is_empty());
+        assert!(!frame.completeness_flags.rule_overflow);
+        assert!(!frame.completeness_flags.overflow_halt);
     }
 
     struct RecordingMod {

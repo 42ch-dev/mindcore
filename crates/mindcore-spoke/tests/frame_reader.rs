@@ -41,6 +41,13 @@ const PROCEDURE_BYTES: &[u8] = b"---\ncanonical_path: docs/spec.proc\nsummary: P
 ## First {#first kind=procedure}\n\nDo the first thing.\n\n\
 ## Second {#second kind=procedure}\n\nDo the second thing.\n";
 
+/// A procedure-only document: no hard rule, so a frame built from it has no hard part.
+const PROCEDURE_ONLY_BYTES: &[u8] =
+    b"---\ncanonical_path: docs/spec.proc-only\nsummary: Procedures\n---\n\n\
+# Procedures\n\n\
+## First {#first kind=procedure}\n\nDo the first thing.\n\n\
+## Second {#second kind=procedure}\n\nDo the second thing.\n";
+
 /// The caller's section suppression decision, keyed by `(entry_id, section_id)`; anything absent
 /// is applicable. The real implementation is the T-W-backed index the frame assembly supplies.
 struct SyntheticSuppression(BTreeMap<(String, String), Suppression>);
@@ -75,8 +82,9 @@ impl RuleSuppression for SyntheticSuppression {
 }
 
 /// The authoritative published head the caller supplies. The fixtures publish version one at
-/// `COMMIT`; a case that names a document overrides what the fence reports for it.
-struct SyntheticFence(BTreeMap<(String, String), RuleHead>);
+/// `COMMIT`; a case that names a document overrides what the fence reports for it, and a case that
+/// names none reports no live head.
+struct SyntheticFence(BTreeMap<(String, String), Option<RuleHead>>);
 
 impl SyntheticFence {
     fn new() -> Self {
@@ -85,22 +93,28 @@ impl SyntheticFence {
 
     fn with(mut self, collection: &str, entry_id: &str, head: RuleHead) -> Self {
         self.0
-            .insert((collection.to_string(), entry_id.to_string()), head);
+            .insert((collection.to_string(), entry_id.to_string()), Some(head));
+        self
+    }
+
+    fn without(mut self, collection: &str, entry_id: &str) -> Self {
+        self.0
+            .insert((collection.to_string(), entry_id.to_string()), None);
         self
     }
 }
 
 #[async_trait]
 impl RuleVersionFence for SyntheticFence {
-    async fn head(&self, collection: &str, entry_id: &str) -> SpokeResult<RuleHead> {
+    async fn head(&self, collection: &str, entry_id: &str) -> SpokeResult<Option<RuleHead>> {
         SpokeResult::Ok(
             self.0
                 .get(&(collection.to_string(), entry_id.to_string()))
                 .cloned()
-                .unwrap_or(RuleHead {
+                .unwrap_or(Some(RuleHead {
                     version: 1,
                     commit: COMMIT.to_string(),
-                }),
+                })),
         )
     }
 }
@@ -117,7 +131,7 @@ async fn store_fence_tracks_the_published_commit_and_version() {
     };
     assert!(matches!(
         fence.head("mind_a", "rules").await,
-        SpokeResult::Reject(_)
+        SpokeResult::Ok(None)
     ));
     let attempt = documents.begin_attempt().await.unwrap();
     let first = documents
@@ -144,7 +158,7 @@ async fn store_fence_tracks_the_published_commit_and_version() {
     documents.publish(&attempt, &second).await.unwrap();
     assert!(matches!(
         fence.head("mind_a", "rules").await,
-        SpokeResult::Ok(head) if head.version == 2 && head.commit == second.commit.0
+        SpokeResult::Ok(Some(head)) if head.version == 2 && head.commit == second.commit.0
     ));
 }
 
@@ -520,6 +534,72 @@ async fn an_unprovable_procedure_is_named_and_skipped_not_refused() {
             .collect::<Vec<_>>(),
         [("spec.proc", "second")]
     );
+}
+
+/// A procedure whose document has no live published head is named in `unanchored[]` and skipped;
+/// the load still succeeds because a procedure never halts the frame. A rule in the same state
+/// still refuses: a rule set that silently lost it is the failure the reader exists to prevent
+/// (SPS, HCR).
+#[tokio::test]
+async fn a_procedure_without_an_obtainable_head_is_named_and_the_load_succeeds() {
+    let temp = TempDir::new().expect("temporary root");
+    let store = store(&temp).await;
+    let pool = store.pool();
+    let documents = MemoryDocumentStore::new();
+    let version = publish_bytes(&documents, "mind_a", "spec.proc-only", PROCEDURE_ONLY_BYTES).await;
+    let compiled = compile_of(PROCEDURE_ONLY_BYTES);
+    seed(
+        &pool,
+        &rows(
+            "mind_a",
+            "spec.proc-only",
+            version,
+            PROCEDURE_ONLY_BYTES,
+            &compiled,
+        ),
+    )
+    .await;
+
+    let suppression = SyntheticSuppression::new();
+    let procedure_admission = admission(&pool, "mind_a", &suppression).await;
+    let absent = SyntheticFence::new().without("mind_a", "spec.proc-only");
+    let rules =
+        match load_hard_rules(&pool, &documents, "mind_a", &procedure_admission, &absent).await {
+            SpokeResult::Ok(rules) => rules,
+            SpokeResult::Reject(reject) => {
+                panic!("a procedure without a published head refused the load: {reject:?}")
+            }
+        };
+    assert!(rules.rules.is_empty());
+    assert!(rules.procedures.is_empty());
+    assert_eq!(
+        rules
+            .unanchored
+            .iter()
+            .map(|section| section.section_id.as_str())
+            .collect::<Vec<_>>(),
+        ["first", "second"]
+    );
+
+    let version = publish_bytes(&documents, "mind_a", "spec.rules", BYTES).await;
+    let compiled = compile();
+    seed(
+        &pool,
+        &rows("mind_a", "spec.rules", version, BYTES, &compiled),
+    )
+    .await;
+    let rules_admission = admission(&pool, "mind_a", &suppression).await;
+    let absent = SyntheticFence::new().without("mind_a", "spec.rules");
+    match load_hard_rules(&pool, &documents, "mind_a", &rules_admission, &absent).await {
+        SpokeResult::Ok(rules) => panic!("a rule without a published head was served: {rules:?}"),
+        SpokeResult::Reject(reject) => {
+            assert!(
+                reject.message.contains("no live published head")
+                    && reject.message.contains("keep"),
+                "{reject:?}"
+            );
+        }
+    }
 }
 
 /// A suppressed procedure — a superseded or revoked one in the caller's decision — is not loaded,

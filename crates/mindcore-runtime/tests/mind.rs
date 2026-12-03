@@ -2420,7 +2420,7 @@ mod frame_refusal {
     }
     #[async_trait]
     impl RuleVersionFence for Unreachable {
-        async fn head(&self, _: &str, _: &str) -> SpokeResult<RuleHead> {
+        async fn head(&self, _: &str, _: &str) -> SpokeResult<Option<RuleHead>> {
             panic!("a refused frame must not read versions")
         }
     }
