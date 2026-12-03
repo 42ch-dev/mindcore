@@ -25,12 +25,13 @@ pub use adoption::{
 };
 pub use frame::{FrameDeps, FrameRequest, MindFrame, RetrievalMod};
 pub use knowledge::{
-    AnchoredEntry, AttemptCredential, BatchCredential, BatchOutcome, ChangeEntry, CommitRef,
-    Compilation, Compiler, CurrentView, DocumentDiff, DocumentHead, DocumentRef, DocumentStore,
-    DocumentVersion, Finding, HydratedSpan, KnowledgeError, LineageBinding, LineageKind,
-    LineageRecord, MetadataCard, PublishOutcome, ReadBinding, ReadScope, SearchHit, Section,
-    SectionHandle, StageRequest, StagedCandidate, StagingCredential, StoreCapabilities,
-    UnpublishedReason, Violation,
+    AdmittedReadBinding, AnchoredEntry, AttemptCredential, BatchCredential, BatchOutcome,
+    ChangeEntry, CommitRef, Compilation, Compiler, CurrentView, DocumentDiff, DocumentHead,
+    DocumentRef, DocumentStore, DocumentVersion, Finding, HydratedSpan, KnowledgeError,
+    LineageBinding, LineageKind, LineageRecord, MetadataCard, PublishOutcome, ReadAdmission,
+    ReadBinding, ReadCapabilities, ReadScope, ReadTarget, SearchHit, Section, SectionHandle,
+    StageRequest, StagedCandidate, StagingCredential, StoreCapabilities, UnpublishedReason,
+    Violation,
 };
 pub use mindcore_base::knowledge::AdoptionWritePort;
 pub use retrieval::{

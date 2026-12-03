@@ -687,6 +687,9 @@ impl ReadBinding for MemoryReadBinding {
             .filter(|head| !head.deleted);
         let head =
             head.ok_or_else(|| KnowledgeError::NotFound(document_label(&version.document)))?;
+        if version.version > head.version {
+            return Err(KnowledgeError::NotFound(document_label(&version.document)));
+        }
         if head.version != version.version {
             return Err(KnowledgeError::ViewStale);
         }

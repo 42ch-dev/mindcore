@@ -1,7 +1,8 @@
 //! group: read — current view, versioned blob, changes, log, diff, binding surface.
 
 use mindcore_spi::{
-    CurrentView, DocumentHead, DocumentStore, KnowledgeError, ReadBinding, SectionHandle,
+    CurrentView, DocumentHead, DocumentStore, DocumentVersion, KnowledgeError, ReadBinding,
+    SectionHandle,
 };
 
 use super::{
@@ -89,6 +90,14 @@ pub(super) async fn read_group(store: &dyn DocumentStore, reader: &dyn ReadBindi
         reader.ensure_view(&scope, &v2).await,
         Err(KnowledgeError::ViewStale)
     );
+    let ahead = DocumentVersion {
+        document: v3.document.clone(),
+        version: 4,
+    };
+    assert!(matches!(
+        reader.ensure_view(&scope, &ahead).await,
+        Err(KnowledgeError::NotFound(_))
+    ));
     assert_eq!(view.head, 3);
     assert_eq!(view.document, document);
     assert_eq!(reader.revalidate(&view).await, Ok(()));

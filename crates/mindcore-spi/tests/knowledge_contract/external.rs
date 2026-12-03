@@ -551,6 +551,9 @@ impl ReadBinding for ExternalStore {
                 head: head.version,
                 compiler_version: self.compiler.version().to_owned(),
             }),
+            Some(head) if !head.deleted && version.version > head.version => {
+                Err(KnowledgeError::NotFound(label(&version.document)))
+            }
             Some(head) if !head.deleted => Err(KnowledgeError::ViewStale),
             _ => Err(KnowledgeError::NotFound(label(&version.document))),
         }

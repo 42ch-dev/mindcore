@@ -22,15 +22,17 @@ The host's authority must require a live `knowledge_read` grant for the named Mi
   read refuses with no content from the moved version.
 - A missing scope is refused; there is no default scope.
 - Post-filtering of an already-ranked result is not a substitute for an authorized candidate set.
-- The LKR handle always carries collection, document, version, section id, byte range, span digest,
-  `ReadScope` and provider capabilities; a provider that cannot supply one refuses.
+- The LKR `SectionHandle` always carries document, version, section id, byte range and span digest.
+  `ReadScope` is an admission input and provider capabilities are declared by the binding, not held
+  on the handle; a provider that cannot supply a required field refuses.
 - `recall_context` public bytes are unchanged.
 
 ## Where it lives
 
 - `crates/mindcore-spi/src/knowledge/mod.rs` — handle, `ReadScope`, admission port and candidate-set
   contract.
-- `crates/mindcore-spi/src/knowledge/memory.rs` and `readonly.rs` — binding implementations.
+- `crates/mindcore-spi/src/knowledge/memory.rs` — in-crate `ReadBinding` implementation;
+  `readonly.rs` — read-only `DocumentStore` provider, composed into a binding rather than implementing one.
 - `crates/mindcore-spi/tests/knowledge_contract/` — contract and admission/version-binding tests.
 - Served-path wiring, candidate-set generation and release revalidation are wp2 work outside SPI.
 
