@@ -358,9 +358,13 @@ be busy costs one lock and no write. A fence that cannot be taken leaves the dec
 pass — the answer stays `in_flight`, never a write that silently advanced.
 
 Opening a tenant's store runs recovery, which also moves refs. That is the boot path, not a request
-path: the daemon warms every tenant before it accepts (`open_all`, `## 5.4`) and the per-tenant cache
-opens each store once, so recovery has no concurrent guarded write to interleave with. A new caller
-that opens a store lazily for a tenant already serving writes is outside this contract.
+path: `serve::run` calls `activate_tenants` (`crates/mindcore-daemon/src/serve.rs`) before the
+surface exists and before the socket is bound, and that function opens every configured tenant and
+every tenant the authority root already registers through `TenantRepos::for_tenant` — the call that
+runs this recovery (`serve.rs:307`, `serve.rs:504-543`). The per-tenant cache then opens each store
+once, so recovery has no concurrent guarded write to interleave with: a tenant created after startup
+has no decisions to recover, and a tenant that could have one was warmed. A caller that opens a known
+tenant's store lazily while it already serves writes is outside this contract.
 
 #### 3. Commit trailers
 

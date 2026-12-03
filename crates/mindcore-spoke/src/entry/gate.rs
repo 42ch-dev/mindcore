@@ -2247,10 +2247,16 @@ mod tests {
             "the held head never moved"
         );
 
-        let key = format!("sweep-settle:{}", fixture.db.repo_path.display());
-        sweep::gate::arm(&key);
-        // A fixture that fails before its release must not leave a later pass parked at this key.
-        let _released = sweep::gate::ReleaseOnDrop(&key);
+        // Two boundaries, both keyed by the store this pass settles: the start barrier a running
+        // pass parks at before it asks for the fence, and the entered boundary it can only reach
+        // with the fence in hand.
+        let start = format!("sweep-settle:{}", fixture.db.repo_path.display());
+        let entered = format!("sweep-settle-entered:{}", fixture.db.repo_path.display());
+        sweep::gate::arm(&start);
+        sweep::gate::arm(&entered);
+        // A fixture that fails before releasing must not leave a later pass parked at either key.
+        let _start = sweep::gate::ReleaseOnDrop(&start);
+        let _entered = sweep::gate::ReleaseOnDrop(&entered);
         let sweeper = Arc::new(crate::entry::sweep::Sweeper::new(
             Arc::clone(&fixture.authorities),
             Arc::clone(&fixture.repos),
@@ -2258,7 +2264,7 @@ mod tests {
             64,
         ));
         let running = tokio::task::spawn_blocking(move || sweeper.run_once());
-        sweep::gate::wait_until_parked(&key, std::time::Duration::from_secs(10))
+        sweep::gate::wait_until_parked(&start, std::time::Duration::from_secs(10))
             .expect("the pass parked before its settlement");
         // The guard a row-writing face holds while it reads a head and commits against it.
         let fence = expect_ok(
@@ -2267,28 +2273,28 @@ mod tests {
         );
         // The head lock was the only other reason the roll-forward stayed busy.
         std::fs::remove_file(&head_lock).expect("the released head lock");
-        sweep::gate::release(&key);
+        // The start barrier has held the worker at the settlement, so releasing it now proves the
+        // worker is running: from here it either waits for the fence or enters without it.
+        sweep::gate::release(&start);
 
-        // The pass has entered its settlement and attempted the fence while this one is held, so a
-        // head that is still absent now was not moved by a late wakeup.
-        sweep::gate::wait_until_settlement_attempted(&key, std::time::Duration::from_secs(10))
-            .expect("the settlement attempted the fence while it was held");
+        // A settlement that took the fence cannot reach the entered boundary while the test holds
+        // it; one that skipped the fence parks here instead, which is the failure.
+        assert!(
+            sweep::gate::wait_until_parked(&entered, std::time::Duration::from_secs(1)).is_err(),
+            "the settlement entered while the fence was held"
+        );
         assert!(
             head(&fixture, "spec.b").await.is_none(),
             "the settlement moved a head inside the fence"
         );
-        // A fenced settlement can never reach its head move while the fence is held; an unfenced
-        // one answers `Ok` here as soon as it starts, and that is the failure.
-        assert!(
-            sweep::gate::wait_until_settlement_started(&key, std::time::Duration::from_secs(1))
-                .is_err(),
-            "the settlement rolled forward while the fence was held"
-        );
-        assert!(
-            !running.is_finished(),
-            "the settlement ran inside the fence"
-        );
         drop(fence);
+
+        // The same worker now takes the fence and reaches the entered boundary: that is the proof
+        // it was live at the fence while the test held it, and that the wait above was not a
+        // descheduled worker. A settlement that never reaches it never settles.
+        sweep::gate::wait_until_parked(&entered, std::time::Duration::from_secs(10))
+            .expect("the settlement enters only once the fence is released");
+        sweep::gate::release(&entered);
 
         let report = running.await.expect("the sweep task").expect("the pass");
         assert!(report.settled.contains(&operation.key()), "{report:?}");

@@ -179,21 +179,19 @@ impl Sweeper {
         };
         // The roll-forward moves document heads, so it takes the publication fence the gate and a
         // guarded row write take: a settlement cannot advance a head between a guarded write's
-        // head check and its commit. The fixture's key is the store it settles, so no other
-        // tenant's pass can satisfy or block it, and the hooks mark the two boundaries a held
-        // fence must own: the attempt, and the head move behind it.
+        // head check and its commit. The fixture's keys are the store it settles, so no other
+        // tenant's pass can satisfy or block it, and the second key marks the one boundary a held
+        // fence must own: the point a settlement reaches only with the fence in hand.
         #[cfg(test)]
         let sweep_key = format!("sweep-settle:{}", db.repo_path.display());
         #[cfg(test)]
         gate::park(&sweep_key);
-        #[cfg(test)]
-        gate::settlement_attempted(&sweep_key);
         let fence = match super::gate::publish_fence(&db.pool).await {
             SpokeResult::Ok(fence) => fence,
             SpokeResult::Reject(reject) => return Err(reject),
         };
         #[cfg(test)]
-        gate::settlement_started(&sweep_key);
+        gate::park(&format!("sweep-settle-entered:{}", db.repo_path.display()));
         let settled = store.settle_pending();
         drop(fence);
         let settled = match settled {
@@ -554,10 +552,6 @@ pub(crate) mod gate {
         armed: BTreeSet<String>,
         parked: BTreeSet<String>,
         released: BTreeSet<String>,
-        /// Settlements that reached their publication-fence attempt, by key.
-        attempted: BTreeSet<String>,
-        /// Settlements that were about to roll heads forward, by key.
-        started: BTreeSet<String>,
     }
 
     static STATE: LazyLock<(Mutex<State>, Condvar)> =
@@ -590,23 +584,6 @@ pub(crate) mod gate {
         }
     }
 
-    /// Record that one settlement reached its publication-fence attempt for `key`.
-    pub(crate) fn settlement_attempted(key: &str) {
-        record(key, |state| &mut state.attempted);
-    }
-
-    /// Record that one settlement is about to roll heads forward for `key`.
-    pub(crate) fn settlement_started(key: &str) {
-        record(key, |state| &mut state.started);
-    }
-
-    fn record(key: &str, set: fn(&mut State) -> &mut BTreeSet<String>) {
-        let (lock, wake) = state();
-        let mut state = lock.lock().expect("sweep gate");
-        set(&mut state).insert(key.to_string());
-        wake.notify_all();
-    }
-
     /// Block until a thread is parked at this key, failing after `timeout`.
     ///
     /// The bound is what keeps a pass that exits before parking from hanging the suite; the
@@ -617,38 +594,6 @@ pub(crate) mod gate {
             timeout,
             |state| state.parked.contains(key),
             "reached gate",
-        )
-    }
-
-    /// Block until a settlement attempted its fence for `key`, failing after `timeout`.
-    ///
-    /// This is the boundary a held publication fence must hold: the pass has entered its
-    /// settlement, so a head that still has not moved was not moved by a late wakeup.
-    pub(crate) fn wait_until_settlement_attempted(
-        key: &str,
-        timeout: std::time::Duration,
-    ) -> Result<(), String> {
-        wait_until(
-            key,
-            timeout,
-            |state| state.attempted.contains(key),
-            "attempted the settlement fence at",
-        )
-    }
-
-    /// Block until a settlement starts moving heads for `key`, failing after `timeout`.
-    ///
-    /// A settlement that is fenced can never answer `Ok` while the fence is held, so the caller
-    /// asserts on the error: a success is a settlement that ignored the fence.
-    pub(crate) fn wait_until_settlement_started(
-        key: &str,
-        timeout: std::time::Duration,
-    ) -> Result<(), String> {
-        wait_until(
-            key,
-            timeout,
-            |state| state.started.contains(key),
-            "started settling at",
         )
     }
 
