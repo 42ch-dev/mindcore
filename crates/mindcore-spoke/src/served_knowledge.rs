@@ -789,31 +789,22 @@ fn read_refusal(reject: SpokeReject) -> KnowledgeError {
     }
 }
 
-#[async_trait]
-impl ReadAdmission for SqliteReadAdmission {
-    async fn admit(&self, scope: &ReadScope, target: ReadTarget<'_>) -> Result<(), KnowledgeError> {
-        match target {
-            ReadTarget::Discovery => self.verify(&scope.mind, &[]).await,
-            ReadTarget::Version(version) => {
-                self.verify(&scope.mind, std::slice::from_ref(version))
-                    .await
-            }
-        }
-    }
-
-    /// The admitted candidate set before any provider read: the Mind's own collection and only
-    /// its explicitly granted shared containers, at their projected heads. Post-filtering of an
-    /// already-ranked result is not a substitute for this set (`knowledge-layered-read-contract.md`).
-    /// The grant, the collections and every disclosed head are read in one transaction, so the set
-    /// is one committed authority state; the ranking boundary re-derives it and refuses a set that
-    /// moved.
-    async fn candidates(&self, scope: &ReadScope) -> Result<Vec<DocumentVersion>, KnowledgeError> {
+impl SqliteReadAdmission {
+    /// The admitted candidate set at an explicit trusted instant: the same one-transaction
+    /// evaluation as [`ReadAdmission::candidates`], with the caller's grant read at `now`. A frame
+    /// admission passes the host clock it authorized at, never the wall clock.
+    pub async fn candidates_at(
+        &self,
+        scope: &ReadScope,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<DocumentVersion>, KnowledgeError> {
         let mut tx = self.pool.begin().await.map_err(|_| read_unavailable())?;
-        if let SpokeResult::Reject(reject) = authorize_knowledge(
+        if let SpokeResult::Reject(reject) = authorize_knowledge_at(
             &mut tx,
             &self.principal,
             &SpaceId::new(scope.mind.as_str()),
             &[KNOWLEDGE_READ],
+            now,
         )
         .await
         {
@@ -837,6 +828,29 @@ impl ReadAdmission for SqliteReadAdmission {
                 Err(read_refusal(reject))
             }
         }
+    }
+}
+
+#[async_trait]
+impl ReadAdmission for SqliteReadAdmission {
+    async fn admit(&self, scope: &ReadScope, target: ReadTarget<'_>) -> Result<(), KnowledgeError> {
+        match target {
+            ReadTarget::Discovery => self.verify(&scope.mind, &[]).await,
+            ReadTarget::Version(version) => {
+                self.verify(&scope.mind, std::slice::from_ref(version))
+                    .await
+            }
+        }
+    }
+
+    /// The admitted candidate set before any provider read: the Mind's own collection and only
+    /// its explicitly granted shared containers, at their projected heads. Post-filtering of an
+    /// already-ranked result is not a substitute for this set (`knowledge-layered-read-contract.md`).
+    /// The grant, the collections and every disclosed head are read in one transaction, so the set
+    /// is one committed authority state; the ranking boundary re-derives it and refuses a set that
+    /// moved.
+    async fn candidates(&self, scope: &ReadScope) -> Result<Vec<DocumentVersion>, KnowledgeError> {
+        self.candidates_at(scope, Utc::now()).await
     }
 }
 
@@ -1105,6 +1119,25 @@ type RankingProbe = (
 pub(crate) static RANKING_PAUSE: std::sync::Mutex<Option<RankingProbe>> =
     std::sync::Mutex::new(None);
 
+/// Test-only: the pause between the pinned outline statement and its pinned-bytes fallback.
+#[cfg(test)]
+type OutlineProbe = (
+    tokio::sync::mpsc::UnboundedSender<()>,
+    Arc<tokio::sync::Notify>,
+);
+
+#[cfg(test)]
+pub(crate) static OUTLINE_PAUSE: std::sync::Mutex<Option<OutlineProbe>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn outline_probe() -> Option<OutlineProbe> {
+    OUTLINE_PAUSE
+        .lock()
+        .ok()
+        .and_then(|installed| installed.clone())
+}
+
 #[cfg(test)]
 fn ranking_probe() -> Option<RankingProbe> {
     RANKING_PAUSE
@@ -1334,14 +1367,17 @@ JOIN json_each(?2) AS pin \
 WHERE d.collection = ?1 \
 ORDER BY d.path, d.entry_id";
 
-/// One document's projected sections in position order. The projection holds the document's
-/// current head, so the caller checks the pin against it first; an older pin is compiled from the
-/// store instead.
+/// One document's sections at exactly the requested pinned version, in position order. The
+/// statement binds the pin to the document row it joins, so the version it answers and the rows it
+/// returns are one snapshot: a concurrent reprojection cannot mix a newer row under the pin. When
+/// the projection no longer holds the pin the statement is empty and the caller compiles the pinned
+/// bytes instead.
 const OUTLINE_SECTIONS: &str = "\
-SELECT section_id, kind, title, byte_start, byte_end, span_digest \
-FROM sections \
-WHERE collection = ?1 AND entry_id = ?2 \
-ORDER BY byte_start, section_id";
+SELECT s.section_id, s.kind, s.title, s.byte_start, s.byte_end, s.span_digest \
+FROM sections s \
+JOIN documents d ON d.collection = s.collection AND d.entry_id = s.entry_id \
+WHERE s.collection = ?1 AND s.entry_id = ?2 AND d.version = ?3 \
+ORDER BY s.byte_start, s.section_id";
 
 /// The admitted pairs whose projection is not ready to serve a card: no cursor, a cursor that is
 /// not ready, or one naming another version, commit or compiler. A layer refuses rather than
@@ -1725,33 +1761,24 @@ impl ServedLayeredRead {
                 }),
             )
             .await?;
-        let projected: Option<i64> = sqlx::query_scalar(
-            "SELECT version FROM documents WHERE collection = ? AND entry_id = ?",
-        )
-        .bind(collection)
-        .bind(entry_id)
-        .fetch_optional(&self.binding.pool)
-        .await
-        .map_err(|_| read_unavailable())?;
-        let sections: Vec<PinnedSection> = if projected == Some(version as i64) {
-            // The projection holds the pinned head: its rows are the pinned version's own.
-            sqlx::query(OUTLINE_SECTIONS)
-                .bind(collection)
-                .bind(entry_id)
-                .fetch_all(&self.binding.pool)
-                .await
-                .map_err(|_| read_unavailable())?
-                .into_iter()
-                .map(|row| PinnedSection {
-                    section_id: row.get("section_id"),
-                    kind: row.get("kind"),
-                    title: row.get("title"),
-                    byte_start: row.get::<i64, _>("byte_start").max(0) as u64,
-                    byte_end: row.get::<i64, _>("byte_end").max(0) as u64,
-                    span_digest: row.get("span_digest"),
-                })
-                .collect()
-        } else {
+        // Test-only: a unit test reprojects the document here, between the pinned statement and
+        // its fallback.
+        #[cfg(test)]
+        if let Some((arrived, release)) = outline_probe() {
+            let _ = arrived.send(());
+            release.notified().await;
+        }
+        let rows = sqlx::query(OUTLINE_SECTIONS)
+            .bind(collection)
+            .bind(entry_id)
+            .bind(version as i64)
+            .fetch_all(&self.binding.pool)
+            .await
+            .map_err(|_| read_unavailable())?;
+        let sections: Vec<PinnedSection> = if rows.is_empty() {
+            // The projection does not hold the pinned version (an older pin, or a reprojection
+            // that moved the head): compile the pinned bytes, so the answer is always the pin's
+            // own outline and never a newer version's rows under the old handles.
             // The pin is not the projected head: compile the pinned bytes, so an admitted older
             // version still answers its own outline instead of an empty one.
             let bytes = self
@@ -1775,6 +1802,17 @@ impl ServedLayeredRead {
                     byte_start: section.span.start as u64,
                     byte_end: section.span.end as u64,
                     span_digest: section.span_digest.clone(),
+                })
+                .collect()
+        } else {
+            rows.into_iter()
+                .map(|row| PinnedSection {
+                    section_id: row.get("section_id"),
+                    kind: row.get("kind"),
+                    title: row.get("title"),
+                    byte_start: row.get::<i64, _>("byte_start").max(0) as u64,
+                    byte_end: row.get::<i64, _>("byte_end").max(0) as u64,
+                    span_digest: row.get("span_digest"),
                 })
                 .collect()
         };
@@ -2639,8 +2677,13 @@ mod tests {
 
     /// The authority a served search needs: a registered Mind whose collection holds two published
     /// and projected documents, each with its own live disclosure record, and the reader's grant.
-    async fn admitted_ranking_fixture(
-    ) -> (tempfile::TempDir, ProjectionReadBinding, SqlitePool, String) {
+    async fn admitted_ranking_fixture() -> (
+        tempfile::TempDir,
+        Arc<mindcore_knowledge::store::GitDocumentStore>,
+        ProjectionReadBinding,
+        SqlitePool,
+        String,
+    ) {
         use mindcore_base::boundary::CallerId;
         use mindcore_base::ids::MindId;
         use mindcore_spi::knowledge::StageRequest;
@@ -2739,9 +2782,108 @@ mod tests {
         }
         let binding = ProjectionReadBinding::new(
             pool.clone(),
-            store as Arc<dyn mindcore_spi::knowledge::DocumentStore>,
+            store.clone() as Arc<dyn mindcore_spi::knowledge::DocumentStore>,
         );
-        (dir, binding, pool, collection)
+        (dir, store, binding, pool, collection)
+    }
+
+    /// A concurrent reprojection cannot mix versions into an outline: the statement answers only
+    /// the pinned version, and when the projection has moved the pinned bytes are compiled.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_outline_is_one_pinned_snapshot_under_a_concurrent_reprojection() {
+        use mindcore_spi::knowledge::StageRequest;
+
+        let (_dir, store, binding, pool, collection) = admitted_ranking_fixture().await;
+        let document = DocumentRef {
+            collection: collection.clone(),
+            entry_id: "spec.first".to_owned(),
+        };
+        let body = |marker: &str| {
+            format!(
+                "---\ncanonical_path: docs/spec.first.md\nsummary: the {marker} revision\n---\n\n\
+                 # spec.first\n\n## rule {{#rule kind=policy}}\n\nkeep {marker} days.\n"
+            )
+            .into_bytes()
+        };
+        // The fixture published v1; publish v2 and project it, so the head is v2.
+        let attempt = store.begin_attempt().await.expect("an attempt");
+        let second = store
+            .stage(StageRequest {
+                document: &document,
+                path: "docs/spec.first.md",
+                bytes: &body("beta"),
+                expected_base: Some(1),
+                attempt: &attempt,
+            })
+            .await
+            .expect("a staged second version");
+        store
+            .publish(&attempt, &second)
+            .await
+            .expect("the second head");
+        match crate::entry::catchup::catch_up_collection(&pool, store.as_ref(), &collection).await {
+            SpokeResult::Ok(_) => {}
+            SpokeResult::Reject(reject) => panic!("the projection: {reject:?}"),
+        }
+        let admission = SqliteReadAdmission::new(pool.clone(), "p_reader");
+        let served = ServedLayeredRead {
+            binding,
+            admission,
+            mind: "spc_wren".to_owned(),
+            documents: store.clone() as Arc<dyn mindcore_spi::knowledge::DocumentStore>,
+        };
+
+        let (arrived, mut reached) = tokio::sync::mpsc::unbounded_channel();
+        let release = Arc::new(tokio::sync::Notify::new());
+        *OUTLINE_PAUSE.lock().expect("the probe") = Some((arrived, release.clone()));
+        let outline = served.outline(&collection, "spec.first", 1, None, B_L1);
+        let reproject = async {
+            let _ = reached.recv().await;
+            // A third version lands while the outline is paused, before its pinned read.
+            let attempt = store.begin_attempt().await.expect("an attempt");
+            let third = store
+                .stage(StageRequest {
+                    document: &document,
+                    path: "docs/spec.first.md",
+                    bytes: &body("gamma"),
+                    expected_base: Some(2),
+                    attempt: &attempt,
+                })
+                .await
+                .expect("a staged third version");
+            store
+                .publish(&attempt, &third)
+                .await
+                .expect("the third head");
+            match crate::entry::catchup::catch_up_collection(&pool, store.as_ref(), &collection)
+                .await
+            {
+                SpokeResult::Ok(_) => {}
+                SpokeResult::Reject(reject) => panic!("the reprojection: {reject:?}"),
+            }
+            release.notify_one();
+        };
+        let (answer, ()) = tokio::join!(outline, reproject);
+        *OUTLINE_PAUSE.lock().expect("the probe") = None;
+        let view = match answer {
+            Ok(view) => view,
+            Err(error) => panic!("the pinned outline: {error:?}"),
+        };
+        assert!(!view.sections.is_empty(), "the pinned version has sections");
+        assert!(view.sections.iter().all(|entry| entry.handle.version == 1));
+        let handle = view.sections[0].handle.clone();
+        let hydrated = match served
+            .reader()
+            .hydrate(Some(&served.scope(&collection)), &handle)
+            .await
+        {
+            Ok(hydrated) => hydrated,
+            Err(error) => panic!("the pinned hydration: {error:?}"),
+        };
+        assert!(
+            String::from_utf8_lossy(&hydrated.bytes).contains("alpha"),
+            "the pinned version's bytes, not the reprojected head's"
+        );
     }
 
     /// Retire one document's disclosure record: the authority that admitted it is gone.
@@ -2764,7 +2906,7 @@ mod tests {
     /// answering a page that candidate decided.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_candidate_deauthorized_under_the_ranking_read_refuses() {
-        let (_dir, binding, pool, collection) = admitted_ranking_fixture().await;
+        let (_dir, _store, binding, pool, collection) = admitted_ranking_fixture().await;
         let admission = SqliteReadAdmission::new(pool.clone(), "p_reader");
         let first_pool = pool.clone();
         let first_collection = collection.clone();

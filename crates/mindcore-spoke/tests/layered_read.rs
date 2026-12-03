@@ -1441,7 +1441,7 @@ async fn an_older_pinned_version_answers_its_own_outline() {
         "the older version's bytes, not the head's"
     );
 
-    // A version the store does not hold refuses by name, never as an empty outline.
+    // A version ahead of the head is refused by the admission, naming the document.
     match served
         .outline(&collection, "spec.rules", 9, None, B_L1)
         .await
@@ -1449,7 +1449,18 @@ async fn an_older_pinned_version_answers_its_own_outline() {
         Err(KnowledgeError::NotFound(label)) => {
             assert_eq!(label, format!("{collection}/spec.rules"))
         }
-        other => panic!("a missing version must refuse by name: {other:?}"),
+        other => panic!("a version ahead of the head must refuse by name: {other:?}"),
+    }
+    // A version the store does not hold refuses with the store's own label, never an empty
+    // outline.
+    match served
+        .outline(&collection, "spec.rules", 0, None, B_L1)
+        .await
+    {
+        Err(KnowledgeError::NotFound(label)) => {
+            assert_eq!(label, format!("{collection}/spec.rules@0"))
+        }
+        other => panic!("a version the store does not hold must refuse by name: {other:?}"),
     }
 }
 
