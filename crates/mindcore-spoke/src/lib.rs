@@ -222,6 +222,23 @@ impl MemoryAdapter {
         }
     }
 
+    /// A batch capture's replay: the recorded body as recorded.
+    ///
+    /// The delivered capture response schema has no batch shape, and the batch member is an
+    /// in-process entry, so its replay is not validated against that schema.
+    pub(crate) fn replay_batch(receipt: &ReviewReceiptIr) -> AResult<MemoryStage> {
+        match &receipt.state {
+            ReceiptState::Committed { .. } => {
+                Ok(MemoryStage::Ready(project::receipt_body(receipt)))
+            }
+            ReceiptState::Failed { error, .. } => Err(recorded_failure(error)),
+            ReceiptState::Pending => Err(Reject::uncertain(format!(
+                "receipt {} is still pending",
+                receipt.receipt_id
+            ))),
+        }
+    }
+
     /// Project one op's request facts; the digest binds the original request.
     pub(crate) fn op<'a>(
         space: &str,

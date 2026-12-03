@@ -10,7 +10,9 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use spoke_operations::{jcs_sha256_hex, ScopedKnowledgePort, SpokeReject, SpokeRejectCode, SpokeResult};
+use spoke_operations::{
+    jcs_sha256_hex, ScopedKnowledgePort, SpokeReject, SpokeRejectCode, SpokeResult,
+};
 use spoke_schemas::{KnowledgeEntry, Scope};
 
 use mindcore_sqlite::batch::{ItemKey, ItemState, JournalFamily};
@@ -444,7 +446,11 @@ pub async fn facts(
         SpokeResult::Ok(None) => return not_authorized(),
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
-    let _submission = match submit(submission_key(principal_id, scope.scope_id.as_str(), identity)) {
+    let _submission = match submit(submission_key(
+        principal_id,
+        scope.scope_id.as_str(),
+        identity,
+    )) {
         SpokeResult::Ok(submission) => submission,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
@@ -456,8 +462,7 @@ pub async fn facts(
             SpokeResult::Ok(digest) => digest,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let request_id = match identity.request_id(scope.scope_id.as_str(), item.item_id.as_str())
-        {
+        let request_id = match identity.request_id(scope.scope_id.as_str(), item.item_id.as_str()) {
             SpokeResult::Ok(request_id) => request_id,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
@@ -480,7 +485,18 @@ pub async fn facts(
         SpokeResult::Ok(digest) => digest,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
-    match admit(principal_id, scope, identity, JournalFamily::Facts, &declared, &prepared, &list_digest, &authority.pool).await {
+    match admit(
+        principal_id,
+        scope,
+        identity,
+        JournalFamily::Facts,
+        &declared,
+        &prepared,
+        &list_digest,
+        &authority.pool,
+    )
+    .await
+    {
         SpokeResult::Ok(()) => {}
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     }
@@ -550,16 +566,12 @@ pub async fn facts(
             .await
             {
                 SpokeResult::Ok(true) => {}
-                SpokeResult::Ok(false) => {
-                    return internal("the journal row moved under this call")
-                }
+                SpokeResult::Ok(false) => return internal("the journal row moved under this call"),
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             }
         }
         let expected_version = item.base.map_or(1, |base| base + 1);
-        let payload_digest = declared[position]
-            .item_digest
-            .clone();
+        let payload_digest = declared[position].item_digest.clone();
         match classify_fact(
             &authority.pool,
             &collection,
@@ -767,7 +779,10 @@ fn fact_evidence(
     Map::from_iter([
         ("collection".to_owned(), json!(collection)),
         ("entry_id".to_owned(), json!(entry_id)),
-        ("base".to_owned(), base.map_or(Value::Null, |base| json!(base))),
+        (
+            "base".to_owned(),
+            base.map_or(Value::Null, |base| json!(base)),
+        ),
         ("expected_version".to_owned(), json!(expected_version)),
         ("payload_digest".to_owned(), json!(payload_digest)),
     ])
@@ -809,12 +824,11 @@ async fn classify_fact(
         Ok(transaction) => transaction,
         Err(_) => return internal("mind storage is unavailable"),
     };
-    let stored = match mindcore_sqlite::batch::read_fact(&mut transaction, collection, entry_id)
-        .await
-    {
-        SpokeResult::Ok(stored) => stored,
-        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-    };
+    let stored =
+        match mindcore_sqlite::batch::read_fact(&mut transaction, collection, entry_id).await {
+            SpokeResult::Ok(stored) => stored,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
     let ancestor = match &stored {
         Some((revision, _)) if *revision != expected_version => {
             match mindcore_sqlite::batch::read_fact_ancestor(
@@ -913,4 +927,361 @@ fn internal<T>(message: impl Into<String>) -> SpokeResult<T> {
         message: message.into(),
         details: None,
     })
+}
+
+/// One document a batch writes.
+#[derive(Clone, Debug)]
+pub struct DocumentItem<'a> {
+    pub item_id: String,
+    pub entry: KnowledgeEntry,
+    /// `document_ref.collection`, or `None` for the Mind's registered collection.
+    pub collection: Option<&'a str>,
+    /// The version the writer read; `None` for a create.
+    pub base: Option<u64>,
+    /// The document bytes; `None` is a tombstone (a delete).
+    pub bytes: Option<Vec<u8>>,
+}
+
+/// One batch document write: one gate request, one decision point, per-target outcomes.
+///
+/// A refusal before the decision point publishes nothing and is answered as the gate answered it;
+/// only `Committed`, `Incomplete`, `InFlight` and the gate's `WRITE_UNSETTLED` build a receipt
+/// (`wp1-design.md` §10.1).
+pub async fn documents(
+    port: &crate::entry::split::SplitKnowledgePort,
+    scope: &Scope,
+    identity: &BatchIdentity,
+    items: &[DocumentItem<'_>],
+    dependencies: Option<&Value>,
+) -> SpokeResult<BatchReceipt> {
+    if identity.family != Family::Documents {
+        return invalid(BATCH_IDENTITY_INVALID, "the identity names another family");
+    }
+    let mut ids = Vec::with_capacity(items.len());
+    for item in items {
+        ids.push(item.item_id.as_str());
+    }
+    match validate_items(ids) {
+        SpokeResult::Ok(()) => {}
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    }
+    let mut declared = Vec::with_capacity(items.len());
+    let mut targets = Vec::with_capacity(items.len());
+    for (position, item) in items.iter().enumerate() {
+        let digest = match document_digest(item) {
+            SpokeResult::Ok(digest) => digest,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let request_id = match identity.request_id(scope.scope_id.as_str(), item.item_id.as_str()) {
+            SpokeResult::Ok(request_id) => request_id,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        declared.push(DeclaredItem {
+            position,
+            item_id: item.item_id.clone(),
+            request_id,
+            item_digest: digest,
+            skip: None,
+        });
+        targets.push(crate::entry::split::DocumentTarget {
+            entry: &item.entry,
+            collection: item.collection,
+            expected_base: item.base,
+            bytes: item.bytes.as_deref(),
+        });
+    }
+    let list_digest = match declared_digest(identity, &declared) {
+        SpokeResult::Ok(digest) => digest,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    let request_id = match identity.request_id(scope.scope_id.as_str(), "") {
+        SpokeResult::Ok(request_id) => request_id,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    let receipt = match port
+        .publish_documents(scope, &request_id, &list_digest, &targets, dependencies)
+        .await
+    {
+        SpokeResult::Ok(receipt) => receipt,
+        SpokeResult::Reject(reject)
+            if reject.code == SpokeRejectCode::RevisionConflict
+                && reject
+                    .details
+                    .as_ref()
+                    .and_then(|details| details.get("reason"))
+                    .and_then(Value::as_str)
+                    == Some(crate::entry::gate::WRITE_UNSETTLED) =>
+        {
+            return BatchReceipt::derive(
+                identity,
+                Mode::Gate,
+                items.len(),
+                list_digest,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                GateAnswer::Unknown,
+            );
+        }
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    let outcomes = match receipt {
+        crate::entry::receipt::Receipt::Committed(outcomes)
+        | crate::entry::receipt::Receipt::Incomplete(outcomes) => outcomes,
+        crate::entry::receipt::Receipt::InFlight => {
+            return BatchReceipt::derive(
+                identity,
+                Mode::Gate,
+                items.len(),
+                list_digest,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                GateAnswer::InFlight,
+            )
+        }
+        crate::entry::receipt::Receipt::Unknown => {
+            return BatchReceipt::derive(
+                identity,
+                Mode::Gate,
+                items.len(),
+                list_digest,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                GateAnswer::Unknown,
+            )
+        }
+    };
+    let mut committed = Vec::with_capacity(outcomes.len());
+    let mut incomplete = Vec::new();
+    for (position, outcome) in outcomes.iter().enumerate() {
+        let Some(item) = items.get(position) else {
+            return internal("the gate answered a target this batch did not declare");
+        };
+        if outcome.published {
+            let Some(version) = outcome.version else {
+                return internal("a published outcome names no version");
+            };
+            let Some(commit) = outcome.commit.clone() else {
+                return internal("a published outcome names no commit");
+            };
+            committed.push(CommittedItem {
+                position,
+                item_id: item.item_id.clone(),
+                identity: CommittedIdentity::Document {
+                    collection: outcome.collection.clone(),
+                    entry_id: outcome.entry_id.clone(),
+                    version,
+                    commit,
+                },
+            });
+        } else {
+            incomplete.push(RefusedItem {
+                position,
+                item_id: item.item_id.clone(),
+                code: None,
+                reason: outcome
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| "unpublished".to_owned()),
+                retry: Retry::Alone,
+            });
+        }
+    }
+    BatchReceipt::derive(
+        identity,
+        Mode::Gate,
+        items.len(),
+        list_digest,
+        committed,
+        incomplete,
+        Vec::new(),
+        GateAnswer::Decided,
+    )
+}
+
+/// One document's operation digest: what the boundary is asked to write, without the caller's
+/// host namespace (`wp1-design.md` §5.2).
+fn document_digest(item: &DocumentItem<'_>) -> SpokeResult<String> {
+    let mut entry = match serde_json::to_value(&item.entry) {
+        Ok(entry) => entry,
+        Err(error) => return internal(format!("the entry could not be encoded: {error}")),
+    };
+    if let Some(extensions) = entry.get_mut("extensions").and_then(Value::as_object_mut) {
+        extensions.remove("mindcore");
+    }
+    digest(&json!({
+        "collection": item.collection,
+        "entry": entry,
+        "base": item.base,
+        "bytes": item.bytes,
+    }))
+}
+
+/// One Memory item a batch captures.
+#[derive(Clone, Debug)]
+pub struct MemoryItem {
+    pub item_id: String,
+    pub content: Value,
+    pub kind_hint: Option<String>,
+    pub occurred_at: Option<String>,
+    pub source_id: String,
+    pub quote_span: Value,
+}
+
+/// One `memory.capture` staging `n` candidates under one identity (`wp1-design.md` §10.3).
+///
+/// The capture receipt is the resume authority: a replay answers the recorded `items` and stages
+/// nothing. Each candidate's `review` is a separate write whose idempotency key is
+/// `identity.request_id(space_id, item_id)`.
+pub async fn memory(
+    adapter: &crate::MemoryAdapter,
+    tx: &mut crate::Tx<'_>,
+    principal: &spoke_schemas::Principal,
+    identity: &BatchIdentity,
+    space_id: &str,
+    subject_id: &str,
+    capture_scope: &Value,
+    items: &[MemoryItem],
+) -> SpokeResult<BatchReceipt> {
+    if identity.family != Family::Memory {
+        return invalid(BATCH_IDENTITY_INVALID, "the identity names another family");
+    }
+    let mut ids = Vec::with_capacity(items.len());
+    for item in items {
+        ids.push(item.item_id.as_str());
+    }
+    match validate_items(ids) {
+        SpokeResult::Ok(()) => {}
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    }
+    let request_id = match identity.request_id(space_id, "") {
+        SpokeResult::Ok(request_id) => request_id,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    let mut declared = Vec::with_capacity(items.len());
+    let mut wire_items = Vec::with_capacity(items.len());
+    for (position, item) in items.iter().enumerate() {
+        let mut wire = json!({
+            "item_id": item.item_id,
+            "content": item.content,
+            "source_id": item.source_id,
+            "quote_span": item.quote_span,
+        });
+        if let Some(kind_hint) = &item.kind_hint {
+            wire["kind_hint"] = json!(kind_hint);
+        }
+        if let Some(occurred_at) = &item.occurred_at {
+            wire["occurred_at"] = json!(occurred_at);
+        }
+        let digest = match digest(&wire) {
+            SpokeResult::Ok(digest) => digest,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        declared.push(DeclaredItem {
+            position,
+            item_id: item.item_id.clone(),
+            request_id: match identity.request_id(space_id, item.item_id.as_str()) {
+                SpokeResult::Ok(request_id) => request_id,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            },
+            item_digest: digest,
+            skip: None,
+        });
+        wire_items.push(wire);
+    }
+    let list_digest = match declared_digest(identity, &declared) {
+        SpokeResult::Ok(digest) => digest,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    let request = json!({
+        "space_id": space_id,
+        "subject_id": subject_id,
+        "capture_scope": capture_scope,
+        "content": { "text": "" },
+        "idempotency_key": request_id,
+        "extensions": {
+            "mindcore": {
+                "batch": {
+                    "batch_id": identity.batch_id,
+                    "correction_round": identity.correction_round,
+                    "items": wire_items,
+                }
+            }
+        },
+    });
+    let (stage, _replayed) = match adapter.capture_with_replay(tx, principal, request).await {
+        SpokeResult::Ok(stage) => stage,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    let body = match stage {
+        crate::MemoryStage::Ready(body) => body,
+        other => {
+            return internal(format!(
+                "memory.capture staged an unserveable answer: {other:?}"
+            ))
+        }
+    };
+    let Some(rows) = body
+        .get("result")
+        .and_then(|result| result.get("items"))
+        .and_then(Value::as_array)
+    else {
+        return internal("the capture receipt carries no per-item outcomes");
+    };
+    let mut committed = Vec::with_capacity(rows.len());
+    let mut incomplete = Vec::new();
+    let mut skipped = Vec::new();
+    for (position, row) in rows.iter().enumerate() {
+        let Some(item) = items.get(position) else {
+            return internal("the capture receipt names an undeclared item");
+        };
+        if let Some(candidate_id) = row.get("candidate_id").and_then(Value::as_str) {
+            committed.push(CommittedItem {
+                position,
+                item_id: item.item_id.clone(),
+                identity: CommittedIdentity::Candidate {
+                    candidate_id: candidate_id.to_owned(),
+                },
+            });
+        } else if let Some(skip) = row.get("skip").and_then(Value::as_object) {
+            skipped.push(SkippedItem {
+                position,
+                item_id: item.item_id.clone(),
+                reason: skip
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("drop")
+                    .to_owned(),
+            });
+        } else if let Some(refusal) = row.get("refusal").and_then(Value::as_object) {
+            incomplete.push(RefusedItem {
+                position,
+                item_id: item.item_id.clone(),
+                code: refusal
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                reason: refusal
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("refused")
+                    .to_owned(),
+                retry: Retry::Alone,
+            });
+        } else {
+            return internal("a capture item outcome names no state");
+        }
+    }
+    BatchReceipt::derive(
+        identity,
+        Mode::Sequential,
+        items.len(),
+        list_digest,
+        committed,
+        incomplete,
+        skipped,
+        GateAnswer::Decided,
+    )
 }

@@ -294,6 +294,7 @@ mod facts {
 
     use mindcore_base::boundary::CallerId;
     use mindcore_base::ids::MindId;
+    use mindcore_spi::DocumentStore;
     use mindcore_spoke::entry::batch::{facts, BatchIdentity, FactItem};
     use mindcore_spoke::entry::split::SplitKnowledgePort;
     use mindcore_spoke::entry::TenantRepos;
@@ -347,12 +348,7 @@ mod facts {
             Arc::clone(&repos),
         ));
         let store: Arc<dyn ScopedKnowledgePort + Send + Sync> = split;
-        let port = MindKnowledgePort::new(
-            Arc::clone(&authorities),
-            repos,
-            store,
-            legacy,
-        );
+        let port = MindKnowledgePort::new(Arc::clone(&authorities), repos, store, legacy);
         Fixture {
             _dir: dir,
             pool: db.pool.clone(),
@@ -456,8 +452,15 @@ mod facts {
             item("f3", "three", true),
         ];
         let receipt = expect_ok(
-            facts(&fixture.port, &fixture.db, PRINCIPAL, &scope(), &identity("flush-facts-create"), &items)
-                .await,
+            facts(
+                &fixture.port,
+                &fixture.db,
+                PRINCIPAL,
+                &scope(),
+                &identity("flush-facts-create"),
+                &items,
+            )
+            .await,
             "the batch",
         );
         assert_eq!(receipt.state, BatchState::Committed);
@@ -498,8 +501,15 @@ mod facts {
             item("f3", "three", true),
         ];
         let receipt = expect_ok(
-            facts(&fixture.port, &fixture.db, PRINCIPAL, &scope(), &identity("flush-facts-anchor"), &items)
-                .await,
+            facts(
+                &fixture.port,
+                &fixture.db,
+                PRINCIPAL,
+                &scope(),
+                &identity("flush-facts-anchor"),
+                &items,
+            )
+            .await,
             "the batch",
         );
         assert_eq!(receipt.state, BatchState::Incomplete);
@@ -516,8 +526,15 @@ mod facts {
 
         // A replay answers 1 and 3 from their rows and resubmits 2 alone.
         let replay = expect_ok(
-            facts(&fixture.port, &fixture.db, PRINCIPAL, &scope(), &identity("flush-facts-conflict"), &items)
-                .await,
+            facts(
+                &fixture.port,
+                &fixture.db,
+                PRINCIPAL,
+                &scope(),
+                &identity("flush-facts-conflict"),
+                &items,
+            )
+            .await,
             "the replay",
         );
         assert_eq!(replay.incomplete.len(), 1);
@@ -534,8 +551,15 @@ mod facts {
         let fixture = open().await;
         let items = vec![item("f1", "one", true), item("f2", "two", true)];
         expect_ok(
-            facts(&fixture.port, &fixture.db, PRINCIPAL, &scope(), &identity("flush"), &items)
-                .await,
+            facts(
+                &fixture.port,
+                &fixture.db,
+                PRINCIPAL,
+                &scope(),
+                &identity("flush"),
+                &items,
+            )
+            .await,
             "the batch",
         );
         let mut changed = items.clone();
@@ -565,5 +589,555 @@ mod facts {
             [1, 1],
             "nothing was written"
         );
+    }
+}
+
+mod documents {
+    use super::*;
+
+    use std::sync::Arc;
+
+    use mindcore_base::boundary::CallerId;
+    use mindcore_base::ids::MindId;
+    use mindcore_spi::DocumentStore;
+    use mindcore_spoke::entry::batch::{documents, BatchIdentity, DocumentItem};
+    use mindcore_spoke::entry::split::SplitKnowledgePort;
+    use mindcore_spoke::entry::TenantRepos;
+    use mindcore_sqlite::minds::CreateMind;
+    use mindcore_sqlite::{bind_caller, RoutedKnowledgeStore, TenantAuthorities, TenantDb};
+    use spoke_operations::ScopedKnowledgePort;
+    use spoke_schemas::{KnowledgeEntry, Scope};
+    use sqlx::SqlitePool;
+    use tempfile::TempDir;
+
+    const MIND: &str = "spc_batch_docs";
+    const TENANT: &str = "acme";
+    const PRINCIPAL: &str = "p_docs";
+    const SESSION: &str = "1733020800000000000-1";
+
+    struct Fixture {
+        _dir: TempDir,
+        db: Arc<TenantDb>,
+        pool: SqlitePool,
+        split: Arc<SplitKnowledgePort>,
+        repos: Arc<TenantRepos>,
+    }
+
+    async fn open() -> Fixture {
+        let dir = TempDir::new().expect("temporary directory");
+        let authorities = Arc::new(expect_ok(
+            TenantAuthorities::open(dir.path().join("authority")).await,
+            "authority root",
+        ));
+        let db = expect_ok(authorities.for_tenant(TENANT).await, "tenant");
+        let mut transaction = db.pool.begin().await.expect("begin");
+        expect_ok(
+            mindcore_sqlite::minds::create(
+                &mut transaction,
+                &CreateMind {
+                    mind_id: Some(MindId::new(MIND)),
+                    display_name: None,
+                    owner: CallerId::new(PRINCIPAL),
+                },
+            )
+            .await,
+            "the Mind",
+        );
+        transaction.commit().await.expect("commit");
+        seed_grant(&db.pool, &["knowledge_read", "knowledge_write"]).await;
+        expect_ok(
+            mindcore_sqlite::entry::activate(&db.pool).await,
+            "activation",
+        );
+        let legacy: Arc<dyn ScopedKnowledgePort + Send + Sync> =
+            Arc::new(RoutedKnowledgeStore::new(Arc::clone(&authorities)));
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
+        let split = Arc::new(SplitKnowledgePort::new(
+            Arc::clone(&authorities),
+            legacy,
+            Arc::clone(&repos),
+        ));
+        Fixture {
+            _dir: dir,
+            pool: db.pool.clone(),
+            db,
+            split,
+            repos,
+        }
+    }
+
+    async fn seed_grant(pool: &SqlitePool, capabilities: &[&str]) {
+        sqlx::query(
+            "INSERT INTO memory_grants \
+             (grant_id, space_id, subject_id, principal_id, capabilities_json, context_ids_json, \
+              shared_access, expires_at, revoked_at, revision, created_at) \
+             VALUES (?, ?, NULL, ?, ?, '[]', 0, NULL, NULL, 1, ?)",
+        )
+        .bind(format!("grt_{PRINCIPAL}"))
+        .bind(MIND)
+        .bind(PRINCIPAL)
+        .bind(serde_json::to_string(capabilities).expect("capabilities"))
+        .bind("2026-12-03T00:00:00.000Z")
+        .execute(pool)
+        .await
+        .expect("the grant");
+    }
+
+    fn scope() -> Scope {
+        let mut scope: Scope =
+            serde_json::from_value(serde_json::json!({ "scope_id": MIND })).expect("scope");
+        bind_caller(&mut scope, PRINCIPAL, TENANT, SESSION);
+        scope
+    }
+
+    fn entry(entry_id: &str) -> KnowledgeEntry {
+        serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "entry_id": entry_id,
+            "entry_type": "spec",
+            "canonical_name": format!("{entry_id} name"),
+            "status": "confirmed",
+            "body": {},
+            "extensions": {},
+        }))
+        .expect("entry")
+    }
+
+    fn bytes(entry_id: &str, body: &str) -> Vec<u8> {
+        format!(
+            "---\ncanonical_path: docs/{entry_id}\nsummary: Test\n---\n\n# Test\n\n\
+             ## rule {{#rule kind=note}}\n\n{body}\n"
+        )
+        .into_bytes()
+    }
+
+    fn identity(batch_id: &str) -> BatchIdentity {
+        BatchIdentity {
+            batch_id: batch_id.to_owned(),
+            family: Family::Documents,
+            correction_round: 0,
+        }
+    }
+
+    fn item(entry_id: &str, body: &str) -> DocumentItem<'static> {
+        DocumentItem {
+            item_id: entry_id.trim_start_matches("spec.").to_owned(),
+            entry: entry(entry_id),
+            collection: None,
+            base: None,
+            bytes: Some(bytes(entry_id, body)),
+        }
+    }
+
+    async fn intent_rows(fixture: &Fixture, request_id: &str) -> i64 {
+        sqlx::query_scalar(
+            "SELECT COUNT(*) FROM write_intents WHERE principal_id = ? AND request_id = ?",
+        )
+        .bind(PRINCIPAL)
+        .bind(request_id)
+        .fetch_one(&fixture.pool)
+        .await
+        .expect("the intent rows")
+    }
+
+    async fn head(
+        fixture: &Fixture,
+        entry_id: &str,
+    ) -> Option<mindcore_spi::knowledge::DocumentHead> {
+        let store = fixture.repos.for_tenant(TENANT).await;
+        let store = match store {
+            SpokeResult::Ok(store) => store,
+            SpokeResult::Reject(reject) => panic!("{reject:?}"),
+        };
+        let document = mindcore_spi::knowledge::DocumentRef {
+            collection: format!("mind:{MIND}"),
+            entry_id: entry_id.to_owned(),
+        };
+        store.head(&document).await.expect("head")
+    }
+
+    #[tokio::test]
+    async fn three_documents_publish_through_one_gate_decision() {
+        let fixture = open().await;
+        let items = vec![
+            item("spec.alpha", "one"),
+            item("spec.beta", "two"),
+            item("spec.gamma", "three"),
+        ];
+        let batch = identity("docs-one");
+        let receipt = expect_ok(
+            documents(&fixture.split, &scope(), &batch, &items, None).await,
+            "the batch",
+        );
+        assert_eq!(receipt.state, BatchState::Committed);
+        assert_eq!(receipt.mode, Mode::Gate);
+        assert_eq!(receipt.committed.len(), 3);
+        let positions: Vec<usize> = receipt.committed.iter().map(|item| item.position).collect();
+        assert_eq!(positions, [0, 1, 2]);
+
+        let request_id = batch.request_id(MIND, "").unwrap_ok("digest");
+        assert_eq!(intent_rows(&fixture, &request_id).await, 1);
+        let targets: String =
+            sqlx::query_scalar("SELECT targets FROM write_intents WHERE request_id = ?")
+                .bind(&request_id)
+                .fetch_one(&fixture.pool)
+                .await
+                .expect("the intent");
+        let targets: Value = serde_json::from_str(&targets).expect("targets json");
+        assert_eq!(targets.as_array().map(Vec::len), Some(3));
+        for entry_id in ["spec.alpha", "spec.beta", "spec.gamma"] {
+            assert!(head(&fixture, entry_id).await.is_some(), "{entry_id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_replay_answers_from_the_gate_without_staging_again() {
+        let fixture = open().await;
+        let items = vec![item("spec.alpha", "one"), item("spec.beta", "two")];
+        let batch = identity("docs-replay");
+        let first = expect_ok(
+            documents(&fixture.split, &scope(), &batch, &items, None).await,
+            "the batch",
+        );
+        let second = expect_ok(
+            documents(&fixture.split, &scope(), &batch, &items, None).await,
+            "the replay",
+        );
+        assert_eq!(first, second);
+        let request_id = batch.request_id(MIND, "").unwrap_ok("digest");
+        assert_eq!(intent_rows(&fixture, &request_id).await, 1);
+    }
+
+    #[tokio::test]
+    async fn the_same_identity_with_different_bytes_writes_nothing() {
+        let fixture = open().await;
+        let items = vec![item("spec.alpha", "one"), item("spec.beta", "two")];
+        let batch = identity("docs-conflict");
+        expect_ok(
+            documents(&fixture.split, &scope(), &batch, &items, None).await,
+            "the batch",
+        );
+        let changed = vec![
+            item("spec.alpha", "one"),
+            item("spec.beta", "different bytes"),
+        ];
+        let reject = match documents(&fixture.split, &scope(), &batch, &changed, None).await {
+            SpokeResult::Reject(reject) => reject,
+            SpokeResult::Ok(_) => panic!("the conflicting batch was accepted"),
+        };
+        assert_eq!(
+            reject.code,
+            spoke_operations::SpokeRejectCode::IdempotencyConflict
+        );
+        assert_eq!(reason(&reject), Some("REQUEST_DIGEST_MISMATCH"));
+        let head = head(&fixture, "spec.beta").await.expect("head");
+        assert_eq!(head.version, 1, "the head did not move");
+    }
+
+    #[tokio::test]
+    async fn a_duplicate_authority_create_refuses_the_whole_batch() {
+        let fixture = open().await;
+        // Seed one document through the batch path.
+        expect_ok(
+            documents(
+                &fixture.split,
+                &scope(),
+                &identity("docs-seed"),
+                &[item("spec.alpha", "one")],
+                None,
+            )
+            .await,
+            "the seed",
+        );
+        // A second create over the occupied id with different bytes, beside a fresh target.
+        let items = vec![item("spec.fresh", "new"), item("spec.alpha", "replacement")];
+        let duplicate = identity("docs-duplicate");
+        let reject = match documents(&fixture.split, &scope(), &duplicate, &items, None).await {
+            SpokeResult::Reject(reject) => reject,
+            SpokeResult::Ok(_) => panic!("the duplicate create was accepted"),
+        };
+        assert_eq!(
+            reject.code,
+            spoke_operations::SpokeRejectCode::KnowledgeEntryAlreadyExists
+        );
+        assert!(
+            head(&fixture, "spec.fresh").await.is_none(),
+            "the batch published nothing"
+        );
+        let request_id = duplicate.request_id(MIND, "").unwrap_ok("digest");
+        let state: String =
+            sqlx::query_scalar("SELECT state FROM write_intents WHERE request_id = ?")
+                .bind(&request_id)
+                .fetch_one(&fixture.pool)
+                .await
+                .expect("the refused intent");
+        assert_eq!(state, "released", "the refusal released its reservation");
+    }
+}
+
+mod memory {
+    use super::*;
+
+    use mindcore_spoke::entry::batch::{memory, BatchIdentity, MemoryItem};
+    use mindcore_spoke::{MemoryAdapter, MemoryStage};
+    use mindcore_sqlite::MindStore;
+    use spoke_schemas::Principal;
+    use sqlx::SqlitePool;
+    use tempfile::TempDir;
+
+    const SPACE: &str = "spc_batch_memory";
+    const SUBJECT: &str = "subj_batch";
+    const PRINCIPAL: &str = "p_memory";
+    const NOW: &str = "2026-12-03T00:00:00.000Z";
+
+    struct Fixture {
+        _dir: TempDir,
+        pool: SqlitePool,
+    }
+
+    async fn open() -> Fixture {
+        let dir = TempDir::new().expect("temporary directory");
+        let pool = MindStore::open(&dir.path().join("memory.db"))
+            .await
+            .expect("store")
+            .pool();
+        let mut transaction = pool.begin().await.expect("begin");
+        mindcore_sqlite::SqliteMemoryRepository
+            .insert_space(
+                &mut transaction,
+                &mindcore_base::ir::MemorySpaceRow {
+                    space_id: mindcore_base::ids::SpaceId::new(SPACE),
+                    display_name: Some("space".to_owned()),
+                    authority_host_id: "host".to_owned(),
+                    authority_generation: 1,
+                    status: "active".to_owned(),
+                    revision: serde_json::Number::from(1),
+                    created_at: NOW.to_owned(),
+                    pending_receipts: 0,
+                },
+            )
+            .await
+            .expect("space");
+        transaction.commit().await.expect("commit the space");
+        sqlx::query(
+            "INSERT INTO memory_subjects \
+             (space_id, subject_id, kind_ns, kind_id, status, fenced_contexts_json, revision, \
+              created_at) \
+             VALUES (?, ?, NULL, NULL, 'active', '[]', 1, ?)",
+        )
+        .bind(SPACE)
+        .bind(SUBJECT)
+        .bind(NOW)
+        .execute(&pool)
+        .await
+        .expect("subject");
+        sqlx::query(
+            "INSERT INTO memory_grants \
+             (grant_id, space_id, subject_id, principal_id, capabilities_json, context_ids_json, \
+              shared_access, expires_at, revoked_at, revision, created_at) \
+             VALUES ('grt_capture', ?, NULL, ?, '[\"capture\"]', '[]', 1, NULL, NULL, 1, ?)",
+        )
+        .bind(SPACE)
+        .bind(PRINCIPAL)
+        .bind(NOW)
+        .execute(&pool)
+        .await
+        .expect("grant");
+        Fixture { _dir: dir, pool }
+    }
+
+    fn principal() -> Principal {
+        serde_json::from_value(serde_json::json!({ "principal_id": PRINCIPAL, "extensions": {} }))
+            .expect("principal")
+    }
+
+    fn identity(batch_id: &str) -> BatchIdentity {
+        BatchIdentity {
+            batch_id: batch_id.to_owned(),
+            family: Family::Memory,
+            correction_round: 0,
+        }
+    }
+
+    fn item(id: &str, text: &str) -> MemoryItem {
+        MemoryItem {
+            item_id: id.to_owned(),
+            content: serde_json::json!({ "text": text }),
+            kind_hint: Some("episode".to_owned()),
+            occurred_at: None,
+            source_id: format!("docs/{id}"),
+            quote_span: serde_json::json!({ "start": 0, "end": text.len() }),
+        }
+    }
+
+    async fn candidates(fixture: &Fixture) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM memory_candidates")
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("candidates")
+    }
+
+    async fn receipts(fixture: &Fixture) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM memory_receipts WHERE op = 'memory.capture'")
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("receipts")
+    }
+
+    async fn run(
+        fixture: &Fixture,
+        batch: &BatchIdentity,
+        items: &[MemoryItem],
+    ) -> SpokeResult<BatchReceipt> {
+        let adapter = MemoryAdapter::new(true);
+        let mut tx = fixture.pool.begin().await.expect("begin");
+        let answer = memory(
+            &adapter,
+            &mut tx,
+            &principal(),
+            batch,
+            SPACE,
+            SUBJECT,
+            &serde_json::json!({ "visibility": "shared" }),
+            items,
+        )
+        .await;
+        match &answer {
+            SpokeResult::Ok(_) => tx.commit().await.expect("commit"),
+            SpokeResult::Reject(_) => drop(tx),
+        }
+        answer
+    }
+
+    #[tokio::test]
+    async fn three_items_stage_three_candidates_in_declared_order() {
+        let fixture = open().await;
+        let items = vec![
+            item("m-1", "the north gate is closed at dusk"),
+            item("m-2", "wren keeps a ledger of visitors"),
+            item("m-3", "the miller owns the east field"),
+        ];
+        let receipt = expect_ok(run(&fixture, &identity("mem-one"), &items).await, "batch");
+        assert_eq!(receipt.state, BatchState::Committed);
+        assert_eq!(receipt.mode, Mode::Sequential);
+        assert_eq!(receipt.committed.len(), 3);
+        let positions: Vec<usize> = receipt.committed.iter().map(|item| item.position).collect();
+        assert_eq!(positions, [0, 1, 2]);
+        assert_eq!(candidates(&fixture).await, 3);
+        assert_eq!(receipts(&fixture).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_replay_answers_the_recorded_candidates() {
+        let fixture = open().await;
+        let items = vec![
+            item("m-1", "the north gate is closed at dusk"),
+            item("m-2", "wren keeps a ledger of visitors"),
+        ];
+        let first = expect_ok(
+            run(&fixture, &identity("mem-replay"), &items).await,
+            "batch",
+        );
+        let second = expect_ok(
+            run(&fixture, &identity("mem-replay"), &items).await,
+            "replay",
+        );
+        assert_eq!(first, second);
+        assert_eq!(candidates(&fixture).await, 2, "nothing was captured twice");
+    }
+
+    #[tokio::test]
+    async fn an_anchorless_item_is_refused_alone() {
+        let fixture = open().await;
+        let mut anchorless = item("m-2", "wren keeps a ledger of visitors");
+        anchorless.quote_span = serde_json::Value::Null;
+        let items = vec![
+            item("m-1", "the north gate is closed at dusk"),
+            anchorless,
+            item("m-3", "the miller owns the east field"),
+        ];
+        let receipt = expect_ok(
+            run(&fixture, &identity("mem-anchor"), &items).await,
+            "batch",
+        );
+        assert_eq!(receipt.committed.len(), 2);
+        assert_eq!(receipt.incomplete.len(), 1);
+        assert_eq!(receipt.incomplete[0].position, 1);
+        assert_eq!(receipt.incomplete[0].reason, "SOURCE_ANCHOR_REQUIRED");
+        assert_eq!(candidates(&fixture).await, 2);
+    }
+
+    #[tokio::test]
+    async fn an_empty_item_is_a_skip_with_its_reason() {
+        let fixture = open().await;
+        let items = vec![
+            item("m-1", "the north gate is closed at dusk"),
+            item("m-2", ""),
+            item("m-3", "the miller owns the east field"),
+        ];
+        let receipt = expect_ok(run(&fixture, &identity("mem-skip"), &items).await, "batch");
+        assert_eq!(receipt.skipped.len(), 1);
+        assert_eq!(receipt.skipped[0].position, 1);
+        assert_eq!(receipt.skipped[0].reason, "drop");
+        assert_eq!(receipt.state, BatchState::Committed);
+        assert_eq!(candidates(&fixture).await, 2);
+    }
+
+    #[tokio::test]
+    async fn the_same_identity_with_different_bytes_is_an_idempotency_conflict() {
+        let fixture = open().await;
+        let items = vec![item("m-1", "the north gate is closed at dusk")];
+        expect_ok(
+            run(&fixture, &identity("mem-conflict"), &items).await,
+            "batch",
+        );
+        let changed = vec![item("m-1", "the north gate is open at dawn")];
+        let reject = match run(&fixture, &identity("mem-conflict"), &changed).await {
+            SpokeResult::Reject(reject) => reject,
+            SpokeResult::Ok(_) => panic!("the conflicting batch was accepted"),
+        };
+        assert_eq!(
+            reject.code,
+            spoke_operations::SpokeRejectCode::IdempotencyConflict
+        );
+        assert_eq!(candidates(&fixture).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_capture_without_the_batch_member_is_unchanged() {
+        let fixture = open().await;
+        let request: spoke_schemas::MemoryCaptureRequest = serde_json::from_value(serde_json::json!({
+            "space_id": SPACE,
+            "subject_id": SUBJECT,
+            "capture_scope": { "visibility": "shared" },
+            "content": { "text": "the north gate is closed at dusk" },
+            "extensions": { "mindcore": { "source_id": "docs/one", "quote_span": { "start": 0, "end": 5 } } },
+            "idempotency_key": "single",
+        }))
+        .expect("request");
+        let adapter = MemoryAdapter::new(true);
+        let mut tx = fixture.pool.begin().await.expect("begin");
+        let stage = expect_ok(
+            adapter
+                .capture(
+                    &mut tx,
+                    &principal(),
+                    serde_json::to_value(request).expect("request json"),
+                )
+                .await,
+            "the single capture",
+        );
+        tx.commit().await.expect("commit");
+        let MemoryStage::Ready(body) = stage else {
+            panic!("the single capture staged an unserveable answer");
+        };
+        assert_eq!(
+            body.get("result")
+                .and_then(|result| result.get("candidate_ids"))
+                .and_then(Value::as_array)
+                .map(Vec::len),
+            Some(1)
+        );
+        assert_eq!(candidates(&fixture).await, 1);
     }
 }
