@@ -77,7 +77,7 @@ fn unexpected_write_declarations(root: &Path) -> Vec<String> {
         ),
         (
             "mindcore-spoke/src/served_knowledge.rs",
-            "put_scoped_knowledge_entry_in_tx",
+            "put_scoped_knowledge_entry_in_tx put_scoped_knowledge_entry_tx",
         ),
         ("mindcore-sqlite/src/repository.rs", "delete_import_chunks insert_export insert_export_chunk insert_import insert_import_chunk insert_space"),
         ("mindcore-sqlite/src/store.rs", "pool"),

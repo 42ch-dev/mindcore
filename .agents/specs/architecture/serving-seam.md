@@ -85,6 +85,21 @@ The admitted Mind's grants read/write knowledge access within its scope, not unc
 - `a_peer_supplied_caller_namespace_does_not_override_the_admitted_caller`. A peer whose grant covers `knowledge_read` only sends list, get and put carrying `"extensions": {"mindcore_caller": {"principal": <another principal>}}` in its own request scope. List and get succeed on its own grant; put answers the fixed `NOT_AUTHORIZED` and writes nothing, while the named principal's own peer then creates the same entry. The no-scope put it also sends proves the admission boundary, not the binding rule: a missing selector reaches the callback as the empty id, so `admitted_mind` refuses before any scope is constructed or bound. It is a control for "no request scope still refuses", and the merge behaviour is tripped only by the forged-scope calls above.
 - `no_wire_response_carries_the_caller`. Every answer to both peers — list, get, put, the refusals above, an absent entry, a widening scope and an unadmitted or unknown Mind — is serialized whole and asserted to name neither principal id nor the `mindcore_caller` namespace.
 
+**The transaction-capable scoped put.** A face that must write records beside a put — the review
+flow's re-anchor, whose claim, owner write, head check and decision are one commit — uses
+`mindcore_spoke::ScopedKnowledgeTx::put_scoped_knowledge_entry_tx(scope, entry, guard)` on the port
+instance it already holds, never a writer of its own and never a transaction handed outward. The
+boundary owns the transaction (`BEGIN IMMEDIATE`), runs the same order the ordinary put runs — the
+scope's shape, the caller's own live grant, then the wrapped store's put body and its receipt — and
+gives the caller exactly one guarded seam inside it: `ScopedPutGuard::before` answers the revision the
+put fences against and may refuse, `after` runs once the row is written and before the commit. Both
+are object-safe (`&mut dyn ScopedPutGuard`), so the port stays one installable `dyn` object; a refusal
+from either rolls the whole put back, so a caller's claim, row and records commit together or not at
+all. The stored entry is the receipt, exactly as the ordinary method returns it. The in-transaction
+write the boundary reaches is the wrapped store's own (`ScopedKnowledgePortInTx`, implemented by
+`RoutedKnowledgeStore` and by `SplitKnowledgePort`, which still refuses a document because the write
+gate is the document writer), so a wrapper around the configured store sees both entry points.
+
 ### History
 
 The `spoke-history` family publishes two operations over the same signed session: `history.revisions.get` returns a `RevisionSnapshot`, `history.revisions.prune` returns `HistoryPruneResult { deleted, floor_revision }` where `floor_revision` is the local report's floor.
@@ -513,5 +528,12 @@ The runtime serves a **protocol-shaped** store: the memory tables the workflows 
 - `crates/mindcore-runtime/src/lib.rs` owns `ServeFaces` (manifest metadata, the memory service, the knowledge, history and adoption switches, the peer-to-principal admission, providers and host tools), the runtime's `MindPorts`, `MindcoreServe::scoped_knowledge`, `MindcoreServe::served_history` and `MindcoreServe::served_adoption` (the three faces, the shared `admit_peer` admission and `adoption_assembly`'s five refusals), the retired-id filter and `face_capabilities`; the composed faces are `ServeFaces.knowledge`, `ServeFaces.history` and `ServeFaces.adoption`, and `crates/mindcore-runtime/src/adoption.rs` owns the adoption transaction (`AdoptionService`, `AdoptionRoute`) while `crates/mindcore-runtime/src/history_dedup.rs` owns `SqliteHistoryDedupStore`. `spoke-connect`'s `AdoptionPortService` supplies the wire decode, effective-scope check and dedup seam around that port; `crates/mindcore-runtime/src/tools.rs` owns the served workflow tool registrations and their advertised ABI. `crates/mindcore-runtime/tests/loopback.rs` asserts each advertisement against a signed session — the knowledge face's served ops and its two adversarial loopbacks, the history face's per-Mind replay and prune with its grant and admission cases, and the adoption face's adopt-and-read-back, grant, target-free and `NOT_FOUND` cases over the composed surface; `crates/mindcore-runtime/tests/surface.rs` asserts the three knowledge capabilities exactly when `ServeFaces.knowledge` is true, `spoke-history` exactly when `ServeFaces.history` is, `spoke-knowledge-adoption` exactly when `ServeFaces.adoption` is `Some`, and the assembly refusals of `history` or `adoption` without `knowledge`.
 
 ## Change obligations
+
+A new write entry point is not a new boundary: the ordinary put and the transaction-capable put share
+one store body, one grant order and one receipt, and a face that needs a transaction uses
+`ScopedKnowledgeTx` rather than exporting a writer. The guard seam stays object-safe (no generic
+parameter on the boundary method), and neither `before` nor `after` may run outside the boundary's
+transaction. A test that installs a recording wrapper around the configured store must observe both
+entry points.
 
 Changing an advertised face, tool id, argument/result shape, or scope admission rule updates this spec and the signed loopback assertions in the same change. This page is the served history contract's only home: a change to the refusal set, its `details` members, the `RevisionSnapshot` projection, the dedup store, its claiming rule, its namespace, its bound, its retention or its lifetime updates this page; a change to the local replay or retention semantics those answers carry updates `.agents/specs/data/knowledge-lifecycle.md` as well. This page is also the served adoption contract's only home: a change to the scope mapping, the terminal-anchor rule, the refusal vocabulary, the copy's inherited governance or the idempotency envelope updates this page, `serving-principal-routing.md` and the signed loopback assertions in the same change.

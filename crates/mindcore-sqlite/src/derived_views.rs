@@ -453,6 +453,20 @@ pub async fn read_review_items(
     document_collection: &str,
     document_entry_id: &str,
 ) -> SpokeResult<Vec<ReviewItem>> {
+    let mut connection = match pool.acquire().await {
+        Ok(connection) => connection,
+        Err(error) => return storage("the review items could not be read", &error),
+    };
+    read_review_items_on(&mut connection, document_collection, document_entry_id).await
+}
+
+/// The review items on the caller's connection: a face that already holds the tenant's connection
+/// (the re-anchor's guard) reads them there rather than reaching for a second one.
+pub async fn read_review_items_on(
+    connection: &mut SqliteConnection,
+    document_collection: &str,
+    document_entry_id: &str,
+) -> SpokeResult<Vec<ReviewItem>> {
     let rows = sqlx::query(
         "SELECT e.collection, e.owner_kind, e.owner_identity, e.document_collection, \
                 e.document_entry_id, e.section_id, e.finding_kind, e.document_version, \
@@ -473,7 +487,7 @@ pub async fn read_review_items(
     )
     .bind(document_collection)
     .bind(document_entry_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *connection)
     .await;
     let rows = match rows {
         Ok(rows) => rows,
