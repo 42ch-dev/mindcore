@@ -388,7 +388,10 @@ pub(crate) async fn assemble_session(
                 body: fact.payload,
             });
         } else {
-            unanchored.push(fact.entry_id);
+            return Err(SpiError::InvalidInput(format!(
+                "UNANCHORED_HARD_RULE: source verification unavailable or failed for {}",
+                fact.entry_id
+            )));
         }
     }
     let input = &request.retrieval;

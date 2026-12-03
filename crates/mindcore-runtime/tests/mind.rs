@@ -2859,57 +2859,29 @@ mod frame_refusal {
             payload["source_anchor"] = anchor;
             sqlx::query("INSERT INTO knowledge_entries (collection, entry_id, revision, payload, created_at, updated_at) VALUES (?, ?, 1, ?, '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z')")
                 .bind(&collection).bind(id).bind(payload.to_string()).execute(&authority.pool).await.unwrap();
+            if id == "valid-anchor" {
+                let verified = workflows
+                    .assemble_mind_frame(&owner, &frame_request, &deps, now, None)
+                    .await
+                    .unwrap();
+                assert!(verified.m1.iter().any(|rule| rule.entry_id == id));
+                assert!(matches!(
+                    absent.assemble_mind_frame(&owner, &frame_request, &deps, now, None).await,
+                    Err(SpiError::InvalidInput(message)) if message.contains("UNANCHORED_HARD_RULE") && message.contains(id)
+                ));
+            } else {
+                assert!(matches!(
+                    workflows.assemble_mind_frame(&owner, &frame_request, &deps, now, None).await,
+                    Err(SpiError::InvalidInput(message)) if message.contains("UNANCHORED_HARD_RULE") && message.contains(id)
+                ));
+            }
+            sqlx::query("DELETE FROM knowledge_entries WHERE collection = ? AND entry_id = ?")
+                .bind(&collection)
+                .bind(id)
+                .execute(&authority.pool)
+                .await
+                .unwrap();
         }
-        let unverified = workflows
-            .assemble_mind_frame(&owner, &frame_request, &deps, now, None)
-            .await
-            .unwrap();
-        for id in [
-            "missing-anchor",
-            "invalid-anchor",
-            "invalid-range",
-            "wrong-source",
-            "wrong-digest",
-            "unavailable-source",
-        ] {
-            assert!(unverified
-                .completeness_flags
-                .unanchored
-                .contains(&id.to_owned()));
-            assert!(!unverified.m1.iter().any(|rule| rule.entry_id == id));
-        }
-        assert!(unverified
-            .m1
-            .iter()
-            .any(|rule| rule.entry_id == "valid-anchor"));
-        assert!(!unverified
-            .completeness_flags
-            .unanchored
-            .contains(&"valid-anchor".to_owned()));
-        let no_verifier = absent
-            .assemble_mind_frame(&owner, &frame_request, &deps, now, None)
-            .await
-            .unwrap();
-        assert!(!no_verifier
-            .m1
-            .iter()
-            .any(|rule| rule.entry_id == "valid-anchor"));
-        assert!(no_verifier
-            .completeness_flags
-            .unanchored
-            .contains(&"valid-anchor".to_owned()));
-        assert!(unverified
-            .completeness_flags
-            .truncated
-            .iter()
-            .any(|marker| marker == "unavailable:source-bytes"));
-        assert!(unverified
-            .completeness_flags
-            .truncated
-            .iter()
-            .any(|marker| marker.contains("unavailable:anchor-validation")));
-        sqlx::query("DELETE FROM knowledge_entries WHERE collection = ? AND entry_id IN ('missing-anchor', 'invalid-anchor', 'invalid-range', 'valid-anchor', 'wrong-source', 'wrong-digest', 'unavailable-source')")
-            .bind(&collection).execute(&authority.pool).await.unwrap();
         let reversed = workflows
             .assemble_mind_frame(&owner, &frame_request, &deps, now, Some(&Reverse))
             .await
