@@ -1,0 +1,27 @@
+# Knowledge layered read contract
+
+## Scope
+
+This contract defines the SPI admission boundary and the lifecycle rules for layered Knowledge reads. It does not assert served integration.
+
+## Current state
+
+`AdmittedReadBinding` checks the host-supplied `ReadAdmission` before invoking a trusted `ReadBinding`. An absent scope is refused. Discovery is admitted before search; the admission port supplies a versioned candidate set to the provider before ranking and limiting, and each returned version is independently admitted. The host identifies the caller in its admission implementation; `ReadScope` is routing data, not proof of authority. `ReadCapabilities` describes available provider operations. A section handle identifies a collection-qualified document, version, section, half-open byte range and BLAKE3-128 digest. Hydration verifies the exact range and digest against the pinned version.
+
+Post-filtering alone cannot protect ranking or limits from hidden candidates. The host must generate the admitted candidate set before retrieval, and a search provider must rank and limit only that set. The contract defines those obligations; production candidate generation and ranking isolation are not implemented here.
+
+The host's authority must require a live `knowledge_read` grant for the named Mind and admit the Mind's own collection plus only its explicitly authorized shared collections. Each requested item and version must pass disclosure. A hidden item is indistinguishable from an absent one; no scope is inferred from a shared collection. The host must install the boundary on every served read and revalidate live authority in the frame release transaction. Neither served installation nor release revalidation is implemented by this SPI contract.
+
+## Lifecycle
+
+The six stages are production, storage, projection, consumption, feedback and reproduction. Facts take 1→2→4; documents take 1→2→3→4. Feedback re-enters through production, never by writing backwards. A refused write stores nothing; document projections are disposable and never fence writes. Consumption admits before reads, suppresses revoked candidates, verifies anchors before packing and revalidates at release. Reproduction is deterministic from named inputs and time; no cross-document snapshot isolation is promised.
+
+A revocation committed before admission excludes the item. One committed between admission and the release check refuses the frame. After release the consumer must reassemble; at most one in-flight frame is the bound. Fact revision replay, document version replay, projection rebuild, frame reproduction and set reproduction have distinct scopes and do not imply a cross-document snapshot.
+
+## Interfaces
+
+The provider is a trusted internal seam; only the admitted wrapper is suitable for a host-facing path. A versioned handle is not a capability and does not resolve to a newer version. `ViewStale` belongs to current views, not pinned hydration. Provider capabilities do not confer authority.
+
+## Constraints
+
+There is no pipeline object, event bus, seventh stage or new shared-collection copy. Phase 1B egress, quarantine and cache behavior and peer carriers are outside this contract.

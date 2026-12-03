@@ -101,6 +101,8 @@ pub(super) async fn read_group(store: &dyn DocumentStore, reader: &dyn ReadBindi
         document: document.clone(),
         version: 2,
         section: "Alpha".to_owned(),
+        span: 0..V2_BETA_OFFSET,
+        span_digest: blake3::hash(&V2[..V2_BETA_OFFSET]).to_hex()[..32].to_owned(),
     };
     let hydrated = reader
         .hydrate(&scope, &alpha)
@@ -113,6 +115,8 @@ pub(super) async fn read_group(store: &dyn DocumentStore, reader: &dyn ReadBindi
         document: document.clone(),
         version: 2,
         section: "Beta".to_owned(),
+        span: V2_BETA_OFFSET..V2.len(),
+        span_digest: blake3::hash(V2_BETA).to_hex()[..32].to_owned(),
     };
     let hydrated = reader
         .hydrate(&scope, &beta)
@@ -120,6 +124,18 @@ pub(super) async fn read_group(store: &dyn DocumentStore, reader: &dyn ReadBindi
         .expect("the non-first span hydrates");
     assert_eq!(hydrated.bytes, V2_BETA.to_vec());
     assert_eq!(hydrated.handle, beta);
+    let mut tampered = beta.clone();
+    tampered.span.start -= 1;
+    assert!(matches!(
+        reader.hydrate(&scope, &tampered).await,
+        Err(KnowledgeError::NotFound(_))
+    ));
+    let mut tampered = beta.clone();
+    tampered.span_digest = "0".repeat(32);
+    assert!(matches!(
+        reader.hydrate(&scope, &tampered).await,
+        Err(KnowledgeError::NotFound(_))
+    ));
     assert_eq!(
         reader
             .hydrate(
@@ -128,6 +144,8 @@ pub(super) async fn read_group(store: &dyn DocumentStore, reader: &dyn ReadBindi
                     document: document.clone(),
                     version: 2,
                     section: "Missing".to_owned(),
+                    span: 0..0,
+                    span_digest: String::new(),
                 },
             )
             .await,
@@ -146,7 +164,10 @@ pub(super) async fn read_group(store: &dyn DocumentStore, reader: &dyn ReadBindi
     // empty set today — but emptiness is this provider's state, not the contract.
     // Assert only that they answer: a later projection returns real rows here, and
     // pinning `is_empty()` would turn that into a suite failure.
-    reader.search(&scope, "alpha", 10).await.expect("search");
+    reader
+        .search(&scope, &[], "alpha", 10)
+        .await
+        .expect("search");
     reader.anchored(&scope, &beta).await.expect("anchored");
     reader.findings(&scope, &document).await.expect("findings");
 }

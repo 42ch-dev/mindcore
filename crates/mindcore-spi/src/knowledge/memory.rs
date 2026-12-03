@@ -666,6 +666,15 @@ impl MemoryReadBinding {
 
 #[async_trait]
 impl ReadBinding for MemoryReadBinding {
+    fn read_capabilities(&self) -> super::ReadCapabilities {
+        super::ReadCapabilities {
+            search: false,
+            hydrate: true,
+            anchored: false,
+            findings: false,
+        }
+    }
+
     async fn ensure_view(
         &self,
         _scope: &ReadScope,
@@ -701,6 +710,7 @@ impl ReadBinding for MemoryReadBinding {
     async fn search(
         &self,
         _scope: &ReadScope,
+        _candidates: &[DocumentVersion],
         _query: &str,
         _limit: usize,
     ) -> Result<Vec<SearchHit>, KnowledgeError> {
@@ -727,11 +737,15 @@ impl ReadBinding for MemoryReadBinding {
             .iter()
             .find(|section| section.id == handle.section)
             .ok_or_else(|| KnowledgeError::NotFound(handle.section.clone()))?;
-        let span = bytes.get(section.span.clone()).ok_or_else(|| {
-            KnowledgeError::ProviderFailed(
-                "compiled section span is outside the version bytes".to_owned(),
-            )
-        })?;
+        if section.span != handle.span || section.span_digest != handle.span_digest {
+            return Err(KnowledgeError::NotFound(handle.section.clone()));
+        }
+        let span = bytes
+            .get(handle.span.clone())
+            .ok_or_else(|| KnowledgeError::NotFound(handle.section.clone()))?;
+        if blake3::hash(span).to_hex()[..32] != handle.span_digest {
+            return Err(KnowledgeError::NotFound(handle.section.clone()));
+        }
         Ok(HydratedSpan {
             handle: handle.clone(),
             bytes: span.to_vec(),
@@ -814,7 +828,8 @@ mod tests {
                             level: *level,
                             kind: "section".to_owned(),
                             span: *start..end,
-                            span_digest: digest(&text[*start..end]),
+                            span_digest: blake3::hash(&bytes[*start..end]).to_hex()[..32]
+                                .to_owned(),
                             fingerprint: digest(&text[*line_end..end]),
                         }
                     },
@@ -1906,6 +1921,8 @@ mod tests {
             document: doc.clone(),
             version: 1,
             section: "Alpha".to_owned(),
+            span: 0..b"# Alpha\n\nfirst body\n".len(),
+            span_digest: blake3::hash(b"# Alpha\n\nfirst body\n").to_hex()[..32].to_owned(),
         };
 
         let second = stage(&store, &attempt, &doc, Some(1), "# Alpha\n\nsecond body\n").await;
@@ -1921,7 +1938,9 @@ mod tests {
                     &SectionHandle {
                         document: doc,
                         version: 1,
-                        section: "Missing".to_owned()
+                        section: "Missing".to_owned(),
+                        span: 0..0,
+                        span_digest: String::new(),
                     }
                 )
                 .await,
