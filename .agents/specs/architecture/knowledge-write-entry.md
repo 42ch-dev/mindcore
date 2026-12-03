@@ -734,11 +734,21 @@ on, so no store or entry symbol can become a compile input.
 
 `entry/intent.rs`, `entry/receipt.rs`, `entry/deps.rs`, `entry/sweep.rs`, `entry/activation.rs`, `mindcore-sqlite/src/entry.rs`, migrations 0003 and 0004. Compass decisions D19–D43 record the tradeoffs; the ADRs `machine-owned-knowledge-writes` and `per-document-versioning` carry the constraints.
 
+The publication's fence is the tenant's own write lock. Step 6 takes a `BEGIN IMMEDIATE`
+transaction on the tenant's authority and holds it across the Git publish, then rolls it back; the
+guarded row write (`serving-seam.md`) holds the same transaction for its whole guard. A document
+publish therefore cannot advance a head inside a guarded row write, and a guarded row write cannot
+commit inside a publish. This is the single cross-store serialization point: neither store gains a
+second lock, and the fence carries no state.
+
 ## Change obligations
 
 Any change to the decider's read order or to a transaction must keep `unknown` unreachable for a landed write (D39, D43), keep the witness append-only (D40), and carry a fixture that fails when the rule is reverted. Test counts must not decrease.
 
-The scoped put has one boundary, `put_scoped_knowledge_entry_guarded` (`serving-seam.md`): the
+The publication fence above and the guarded row write's transaction are the same lock; a change to
+either must keep them on one tenant database, or the head-at-commit rule of the re-anchor
+(`knowledge-derived-views.md` §4.1.1) is lost. The scoped put has one boundary,
+`put_scoped_knowledge_entry_guarded` (`serving-seam.md`): the
 configured store owns the transaction, runs the row write and its rules, and calls the caller's
 object-safe guard before and after the write. The ordinary put is the same method with `NoGuard`, so
 there is no ordinary-only implementation and no second writer. A flow that must record rows beside a

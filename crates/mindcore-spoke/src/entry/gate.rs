@@ -459,6 +459,18 @@ async fn steps(
             return SpokeResult::Reject(reject);
         }
     };
+    // The publication's fence. A document's head and a guarded row write share one lock: the row
+    // write holds the tenant's `BEGIN IMMEDIATE` for its whole guard, so a publish takes the same
+    // transaction across the Git publish. A re-anchor's after-hook check and its commit therefore
+    // see one head — a publish cannot advance it in between — and this publish cannot land while a
+    // guarded write runs. The fence carries no state: dropping it rolls back.
+    let fence = match pool.begin_with("BEGIN IMMEDIATE").await {
+        Ok(fence) => fence,
+        Err(_) => {
+            ok!(unwind(pool, store, &observed).await);
+            return internal("the publication could not take the tenant's write lock");
+        }
+    };
     let outcomes = if let [candidate] = &candidates[..] {
         match store.publish(&attempt, candidate).await {
             Ok(version) => vec![Outcome {
@@ -470,6 +482,7 @@ async fn steps(
                 reason: None,
             }],
             Err(error) => {
+                drop(fence);
                 ok!(unwind(pool, store, &observed).await);
                 return SpokeResult::Reject(store_refusal(error, "the publication"));
             }
@@ -516,8 +529,9 @@ async fn steps(
         }
     };
 
+    drop(fence);
     // Step 7: I2. The moved set is observed before the transaction opens, so the tenant's single
-    // connection is never held across a Git read.
+    // connection is never held across a Git read beyond the publication's own fence.
     let moves = ok!(deps::observe_dependency_moves(store, &observed).await);
     let state = if outcomes.iter().all(|outcome| outcome.published) {
         ReceiptState::Committed

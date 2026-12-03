@@ -1154,6 +1154,93 @@ async fn a_foreign_owner_is_not_review_state() {
     assert!(harness.decision_rows().await.is_empty());
 }
 
+/// A hidden owner row is not listed and cannot be decided: the listing and the decision apply the
+/// owner's own disclosure, exactly as the re-anchor does before it writes.
+#[tokio::test]
+async fn a_hidden_owner_is_not_listed_or_decided() {
+    let harness = Harness::open().await;
+    harness
+        .seed_owner("ke_fact", &anchor(1, Some("alpha")))
+        .await;
+    harness
+        .seed_owner("ke_hidden", &anchor(1, Some("alpha")))
+        .await;
+    harness
+        .hide_document(&harness.collection, "ke_hidden", "p_other")
+        .await;
+    harness
+        .grant(REVIEWER, &["knowledge_write", "knowledge_read"])
+        .await;
+
+    let findings = expect_ok(
+        harness
+            .review()
+            .findings(
+                &principal_of(REVIEWER),
+                &bound_scope(REVIEWER),
+                &harness.document(),
+            )
+            .await,
+        "the filtered findings",
+    );
+    assert_eq!(
+        findings.items.len(),
+        1,
+        "the hidden owner is not listed: {:?}",
+        findings
+            .items
+            .iter()
+            .map(|item| item.evidence.key.owner_identity.clone())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        findings.items[0].evidence.key.owner_identity,
+        json!([harness.collection, "ke_fact"])
+    );
+
+    let hidden = key_of(
+        &harness.collection,
+        "ke_hidden",
+        &harness.document(),
+        "alpha",
+    );
+    let refused = expect_refused(
+        harness
+            .review()
+            .decide(
+                &principal_of(REVIEWER),
+                &bound_scope(REVIEWER),
+                &harness.document(),
+                &hidden,
+                DecisionStatus::Dismissed,
+                None,
+            )
+            .await,
+        "a decision on a hidden owner",
+    );
+    assert_eq!(refused.code, SpokeRejectCode::NotFound, "{refused:?}");
+    assert_eq!(reason_of(&refused), "FINDING_NOT_FOUND");
+    let refused = expect_refused(
+        harness
+            .review()
+            .reanchor(
+                &harness.port(),
+                &principal_of(REVIEWER),
+                &bound_scope(REVIEWER),
+                &harness.document(),
+                &hidden,
+                &AnchorTarget {
+                    version: 2,
+                    section: Some("alpha".to_owned()),
+                },
+            )
+            .await,
+        "a re-anchor of a hidden owner",
+    );
+    assert_eq!(refused.code, SpokeRejectCode::NotFound, "{refused:?}");
+    assert!(harness.decision_rows().await.is_empty());
+}
+
 /// A document disclosed to another viewpoint is hidden from this caller's review state.
 #[tokio::test]
 async fn a_hidden_document_has_no_review_state() {

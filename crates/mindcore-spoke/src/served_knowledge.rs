@@ -81,14 +81,18 @@ impl ScopedKnowledgeTx for MindKnowledgePort {
         guard: &mut dyn ScopedPutGuard,
     ) -> SpokeResult<KnowledgeEntry> {
         let mut authorizing = Authorizing { scope, guard };
-        self.store
-            .put_scoped_knowledge_entry_guarded(
-                scope,
-                entry,
-                expected_base_revision,
-                &mut authorizing,
-            )
-            .await
+        // The boundary answers with the fixed storage refusal, never a raw detail: the same
+        // sanitization the ordinary put always had, now on the one row-put path this port owns.
+        mindcore_sqlite::served(
+            self.store
+                .put_scoped_knowledge_entry_guarded(
+                    scope,
+                    entry,
+                    expected_base_revision,
+                    &mut authorizing,
+                )
+                .await,
+        )
     }
 }
 
@@ -262,6 +266,18 @@ impl MindKnowledgePort {
             store,
             revocation,
         }
+    }
+
+    /// The authority root this port reads and writes: a review face proves it is paired with the
+    /// port it writes through before it records anything against it.
+    pub fn authorities(&self) -> &Arc<TenantAuthorities> {
+        &self.authorities
+    }
+
+    /// The document-store cache this port shares with its authority root; `None` when the port was
+    /// built with a cache from another root.
+    pub fn repos(&self) -> Option<&Arc<TenantRepos>> {
+        self.repos.as_ref()
     }
 
     /// The authenticated batch context: this port's own selected tenant authority and the
