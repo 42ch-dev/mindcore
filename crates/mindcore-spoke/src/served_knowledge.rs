@@ -783,7 +783,7 @@ impl ReadAdmission for SqliteReadAdmission {
 /// even read.
 const ADMITTED_SECTIONS: &str = "\
 SELECT s.entry_id, s.section_id, s.kind, s.byte_start, s.byte_end, s.span_digest, d.version, \
-       d.commit_sha, c.compiler_version, si.tokens \
+       d.commit_sha, c.compiler_version, c.rebuild_seq, si.tokens \
 FROM sections s \
 JOIN section_index si \
   ON si.collection = s.collection AND si.entry_id = s.entry_id \
@@ -833,9 +833,11 @@ impl ProjectionReadBinding {
 
     /// One collection's admitted sections for the pinned versions: the sections the provider may
     /// see, the handle facts they map back to, and a digest of every value ranking reads — the
-    /// pinned version, the commit, the compiler stamp, the section kind (retrieval drops reserved
-    /// hard-rule kinds before scoring), the tokens and the span. Two passes that agree on the
-    /// digest ranked the same projection state.
+    /// pinned version, the commit, the compiler stamp, the document's monotonic rebuild stamp, the
+    /// section kind (retrieval drops reserved hard-rule kinds before scoring), the tokens and the
+    /// span. Two passes that agree on the digest read a projection state between which no rebuild
+    /// committed, and a rebuild is the only writer of these rows, so the ranking statement ranked
+    /// exactly the rows both passes saw.
     async fn admitted_sections(
         &self,
         collection: &str,
@@ -867,14 +869,15 @@ impl ProjectionReadBinding {
             let kind: String = row.get("kind");
             let commit: String = row.get("commit_sha");
             let compiler: String = row.get("compiler_version");
+            let rebuild_seq: i64 = row.get("rebuild_seq");
             let tokens: String = row.get("tokens");
             let byte_start: i64 = row.get("byte_start");
             let byte_end: i64 = row.get("byte_end");
             let span_digest: String = row.get("span_digest");
             canonical.push_str(&format!(
                 "{entry_id}\u{1f}{section_id}\u{1f}{kind}\u{1f}{version}\u{1f}{commit}\
-                 \u{1f}{compiler}\u{1f}{byte_start}\u{1f}{byte_end}\u{1f}{span_digest}\
-                 \u{1f}{tokens}\n"
+                 \u{1f}{compiler}\u{1f}{rebuild_seq}\u{1f}{byte_start}\u{1f}{byte_end}\
+                 \u{1f}{span_digest}\u{1f}{tokens}\n"
             ));
             sections.visible.admit(entry_id.clone(), section_id.clone());
             sections.facts.insert(
@@ -933,10 +936,13 @@ impl ProjectionReadBinding {
             let sections = self.admitted_sections(collection, &pinned).await?;
             sets.insert(collection.clone(), sections);
         }
-        // Test-only: a unit test reprojects a document here, between the pass that was ranked and
-        // the pass that witnesses it.
+        // Test-only: a unit test mutates the projection here, between the pass that was ranked and
+        // the ranking read.
         #[cfg(test)]
-        pause_ranking_probe().await;
+        if let Some((arrived, pauses)) = ranking_probe() {
+            let _ = arrived.send(());
+            pauses[0].notified().await;
+        }
 
         let retrieval = SqliteRetrieval::new(self.pool.clone());
         let mut ranked: Vec<(f64, String, String, String)> = Vec::new();
@@ -962,6 +968,13 @@ impl ProjectionReadBinding {
                     candidate.section_id,
                 ));
             }
+        }
+        // Test-only: a unit test mutates the projection here, between the ranking read and the
+        // pass that witnesses it.
+        #[cfg(test)]
+        if let Some((arrived, pauses)) = ranking_probe() {
+            let _ = arrived.send(());
+            pauses[1].notified().await;
         }
         for collection in &collections {
             let again = self.admitted_sections(collection, &pinned).await?;
@@ -1009,23 +1022,25 @@ struct AdmittedSections {
     digest: String,
 }
 
-/// Test-only: the pause between the section pass and the ranking read, so a unit test can
-/// reproject a document under it deterministically.
+/// Test-only: the three pauses of a ranked read — after the facts pass, after the ranking read,
+/// before the witnessing pass. `notify_one` before `notified()` stores a permit, so the search can
+/// never miss a release and the test never starts a mutation before the search arrived.
 #[cfg(test)]
-pub(crate) static RANKING_PAUSE: std::sync::Mutex<
-    Option<(Arc<tokio::sync::Barrier>, Arc<tokio::sync::Barrier>)>,
-> = std::sync::Mutex::new(None);
+type RankingProbe = (
+    tokio::sync::mpsc::UnboundedSender<()>,
+    [Arc<tokio::sync::Notify>; 3],
+);
 
 #[cfg(test)]
-async fn pause_ranking_probe() {
-    let pair = RANKING_PAUSE
+pub(crate) static RANKING_PAUSE: std::sync::Mutex<Option<RankingProbe>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn ranking_probe() -> Option<RankingProbe> {
+    RANKING_PAUSE
         .lock()
         .ok()
-        .and_then(|installed| installed.clone());
-    if let Some((reached, resume)) = pair {
-        reached.wait().await;
-        resume.wait().await;
-    }
+        .and_then(|installed| installed.clone())
 }
 
 /// The named refusal of a layer this served read does not carry: an unsupported surface answers
@@ -1725,14 +1740,14 @@ mod tests {
         );
     }
 
-    /// Finding 2: the ranked rows and the returned spans must be one projection state. Both a
-    /// version reprojection and a same-version rebuild that changes a section's kind (retrieval
-    /// drops reserved hard-rule kinds before scoring) have to refuse, not re-rank under the old
-    /// handle.
+    /// Finding 2: the ranked rows and the returned spans must be one projection state. A version
+    /// reprojection, a same-version kind rebuild, and an A→B→A restore that leaves every content
+    /// hash identical must all refuse instead of re-rank under the old handle.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_projection_move_under_the_ranking_read_refuses_instead_of_mixing_versions() {
         reprojection_under_ranking_refuses().await;
         kind_rebuild_under_ranking_refuses().await;
+        aba_restore_under_ranking_refuses().await;
     }
 
     /// One tenant, one published `spec.rules` (v1, `alpha`), projected, and the binding over it.
@@ -1796,13 +1811,29 @@ mod tests {
         (dir, store, binding, pool, document)
     }
 
-    /// Run one search paused between its facts pass and its ranking read; the caller mutates the
-    /// projection under it and answers whether the search refused as it should.
-    async fn search_paused(
+    /// Run one search through its three pauses — after the facts pass, after the ranking read,
+    /// before the witnessing pass — mutating the projection between them. The mutation futures run
+    /// on this task only after the search reported it reached that phase, so every interleaving is
+    /// deterministic.
+    async fn search_paused<F, G>(
         binding: ProjectionReadBinding,
         document: &DocumentRef,
-        mutate: impl std::future::Future<Output = ()>,
-    ) -> Result<Vec<SearchHit>, KnowledgeError> {
+        first: F,
+        second: G,
+    ) -> Result<Vec<SearchHit>, KnowledgeError>
+    where
+        F: std::future::Future<Output = ()>,
+        G: std::future::Future<Output = ()>,
+    {
+        // Each mutation runs at most once, so pinning keeps the loop's repeated polls legal.
+        tokio::pin!(first, second);
+        let (tx, mut arrived) = tokio::sync::mpsc::unbounded_channel();
+        let pauses = [
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        ];
+        *RANKING_PAUSE.lock().expect("the probe") = Some((tx, pauses.clone()));
         let candidates = vec![DocumentVersion {
             document: document.clone(),
             version: 1,
@@ -1812,21 +1843,46 @@ mod tests {
             mind: "spc_wren".to_owned(),
             collection,
         };
-        let reached = Arc::new(tokio::sync::Barrier::new(2));
-        let resume = Arc::new(tokio::sync::Barrier::new(2));
-        *RANKING_PAUSE.lock().expect("the probe") =
-            Some((Arc::clone(&reached), Arc::clone(&resume)));
-        let search =
+        let mut search =
             tokio::spawn(async move { binding.search(&scope, &candidates, "keep", 10).await });
-        tokio::time::timeout(std::time::Duration::from_secs(10), reached.wait())
-            .await
-            .expect("the search reached the pause");
-        mutate.await;
-        tokio::time::timeout(std::time::Duration::from_secs(10), resume.wait())
-            .await
-            .expect("the search resumed");
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            // The search may refuse before reaching a later pause, so the arrival signal races its
+            // completion; whichever comes first drives the next mutation or ends the probe.
+            let mut phase = 0usize;
+            loop {
+                tokio::select! {
+                    biased;
+                    answer = &mut search => break answer.expect("the search task"),
+                    arrived = arrived.recv() => {
+                        if arrived.is_none() {
+                            // The search task ended without another pause.
+                            break tokio::time::timeout(std::time::Duration::from_secs(4), search)
+                                .await
+                                .expect("the ranked read finished")
+                                .expect("the search task");
+                        }
+                        match phase {
+                            0 => {
+                                first.as_mut().await;
+                                pauses[0].notify_one();
+                            }
+                            1 => {
+                                second.as_mut().await;
+                                pauses[1].notify_one();
+                            }
+                            _ => {
+                                pauses[2].notify_one();
+                            }
+                        }
+                        phase += 1;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the ranked read finished in time");
         *RANKING_PAUSE.lock().expect("the probe") = None;
-        search.await.expect("the search task")
+        answer
     }
 
     /// A second version with the same section id and different tokens and spans.
@@ -1835,32 +1891,37 @@ mod tests {
 
         let (_dir, store, binding, pool, document) = ranking_fixture().await;
         let attempt = store.begin_attempt().await.expect("an attempt");
-        let answer = search_paused(binding, &document, async {
-            let second = store
-                .stage(StageRequest {
-                    document: &document,
-                    path: "docs/spec.rules.md",
-                    bytes: &bytes("beta"),
-                    expected_base: Some(1),
-                    attempt: &attempt,
-                })
+        let answer = search_paused(
+            binding,
+            &document,
+            async {
+                let second = store
+                    .stage(StageRequest {
+                        document: &document,
+                        path: "docs/spec.rules.md",
+                        bytes: &bytes("beta"),
+                        expected_base: Some(1),
+                        attempt: &attempt,
+                    })
+                    .await
+                    .expect("a staged second version");
+                store
+                    .publish(&attempt, &second)
+                    .await
+                    .expect("the second head");
+                match crate::entry::catchup::catch_up_collection(
+                    &pool,
+                    store.as_ref(),
+                    &document.collection,
+                )
                 .await
-                .expect("a staged second version");
-            store
-                .publish(&attempt, &second)
-                .await
-                .expect("the second head");
-            match crate::entry::catchup::catch_up_collection(
-                &pool,
-                store.as_ref(),
-                &document.collection,
-            )
-            .await
-            {
-                SpokeResult::Ok(_) => {}
-                SpokeResult::Reject(reject) => panic!("the second projection: {reject:?}"),
-            }
-        })
+                {
+                    SpokeResult::Ok(_) => {}
+                    SpokeResult::Reject(reject) => panic!("the second projection: {reject:?}"),
+                }
+            },
+            async {},
+        )
         .await;
         match answer {
             Err(KnowledgeError::ViewStale) => {}
@@ -1876,36 +1937,97 @@ mod tests {
         use mindcore_sqlite::projection::{read_document, replace_document, ProjectionRows};
 
         let (_dir, _store, binding, pool, document) = ranking_fixture().await;
-        let answer = search_paused(binding, &document, async {
-            let stored = match read_document(&pool, &document.collection, &document.entry_id).await
-            {
-                SpokeResult::Ok(Some(stored)) => stored,
-                SpokeResult::Ok(None) => panic!("the fixture's projection"),
-                SpokeResult::Reject(reject) => panic!("the projection read: {reject:?}"),
-            };
-            let cursor = stored.cursor.expect("the fixture's cursor");
-            let mut rows = ProjectionRows {
-                document: stored.document,
-                sections: stored.sections,
-                document_index: stored.document_index,
-                section_index: stored.section_index,
-                vectors: stored.vectors,
-            };
-            for section in &mut rows.sections {
-                section.kind = "rule".to_owned();
-            }
-            match replace_document(&pool, Some(&cursor.fence()), &rows).await {
-                SpokeResult::Ok(true) => {}
-                SpokeResult::Ok(false) => panic!("the kind rebuild was fenced out"),
-                SpokeResult::Reject(reject) => panic!("the kind rebuild: {reject:?}"),
-            }
-        })
+        let answer = search_paused(
+            binding,
+            &document,
+            async {
+                let stored =
+                    match read_document(&pool, &document.collection, &document.entry_id).await {
+                        SpokeResult::Ok(Some(stored)) => stored,
+                        SpokeResult::Ok(None) => panic!("the fixture's projection"),
+                        SpokeResult::Reject(reject) => panic!("the projection read: {reject:?}"),
+                    };
+                let cursor = stored.cursor.expect("the fixture's cursor");
+                let mut rows = ProjectionRows {
+                    document: stored.document,
+                    sections: stored.sections,
+                    document_index: stored.document_index,
+                    section_index: stored.section_index,
+                    vectors: stored.vectors,
+                };
+                for section in &mut rows.sections {
+                    section.kind = "rule".to_owned();
+                }
+                match replace_document(&pool, Some(&cursor.fence()), &rows).await {
+                    SpokeResult::Ok(true) => {}
+                    SpokeResult::Ok(false) => panic!("the kind rebuild was fenced out"),
+                    SpokeResult::Reject(reject) => panic!("the kind rebuild: {reject:?}"),
+                }
+            },
+            async {},
+        )
         .await;
         match answer {
             Err(KnowledgeError::ViewStale) => {}
             other => {
                 panic!("a same-version kind rebuild under the ranking read must refuse: {other:?}")
             }
+        }
+    }
+
+    /// Round 3: an A→B→A restore. The excluded kind is in place during the ranking read and the
+    /// admitted kind is back before the witnessing pass, so every content hash matches and only
+    /// the rebuild stamps differ. The read must still refuse.
+    async fn aba_restore_under_ranking_refuses() {
+        use mindcore_sqlite::projection::{read_document, replace_document, ProjectionRows};
+
+        let (_dir, _store, binding, pool, document) = ranking_fixture().await;
+        let stored = match read_document(&pool, &document.collection, &document.entry_id).await {
+            SpokeResult::Ok(Some(stored)) => stored,
+            SpokeResult::Ok(None) => panic!("the fixture's projection"),
+            SpokeResult::Reject(reject) => panic!("the projection read: {reject:?}"),
+        };
+        let fence = stored.cursor.expect("the fixture's cursor").fence();
+        let mut excluded = ProjectionRows {
+            document: stored.document.clone(),
+            sections: stored.sections.clone(),
+            document_index: stored.document_index.clone(),
+            section_index: stored.section_index.clone(),
+            vectors: stored.vectors.clone(),
+        };
+        for section in &mut excluded.sections {
+            section.kind = "rule".to_owned();
+        }
+        let admitted = ProjectionRows {
+            document: stored.document,
+            sections: stored.sections,
+            document_index: stored.document_index,
+            section_index: stored.section_index,
+            vectors: stored.vectors,
+        };
+        let answer = search_paused(
+            binding,
+            &document,
+            async {
+                match replace_document(&pool, Some(&fence), &excluded).await {
+                    SpokeResult::Ok(true) => {}
+                    other => panic!("the flip to the excluded kind: {other:?}"),
+                }
+            },
+            async {
+                match replace_document(&pool, Some(&fence), &admitted).await {
+                    SpokeResult::Ok(true) => {}
+                    other => panic!("the restore to the admitted kind: {other:?}"),
+                }
+            },
+        )
+        .await;
+        match answer {
+            Err(KnowledgeError::ViewStale) => {}
+            other => panic!(
+                "an A→B→A restore under the ranking read must refuse, not answer the gap: \
+                 {other:?}"
+            ),
         }
     }
 

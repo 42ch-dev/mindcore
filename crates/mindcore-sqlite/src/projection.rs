@@ -444,12 +444,14 @@ pub async fn advance_cursor(
     let (collection, entry_id) = document;
     let next_version = ok!(stored_integer(next.version, "version"));
     let index_ready = i64::from(next.index_ready);
+    // The rebuild stamp advances on every replacement, including one that writes the triple it
+    // already names: equal stamps mean this document's rows were not rebuilt between two reads.
     let held = match predecessor {
         None => sqlx::query(
             "INSERT INTO projection_cursors \
              (collection, entry_id, projected_version, projected_commit, compiler_version, \
-              index_ready) \
-             VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (collection, entry_id) DO NOTHING",
+              index_ready, rebuild_seq) \
+             VALUES (?, ?, ?, ?, ?, ?, 1) ON CONFLICT (collection, entry_id) DO NOTHING",
         )
         .bind(collection)
         .bind(entry_id)
@@ -464,7 +466,7 @@ pub async fn advance_cursor(
             let fence_version = ok!(stored_integer(fence.version, "projected_version"));
             sqlx::query(
                 "UPDATE projection_cursors SET projected_version = ?, projected_commit = ?, \
-                 compiler_version = ?, index_ready = ? \
+                 compiler_version = ?, index_ready = ?, rebuild_seq = rebuild_seq + 1 \
                  WHERE collection = ? AND entry_id = ? AND projected_version = ? \
                    AND projected_commit = ? AND compiler_version = ?",
             )
