@@ -2717,6 +2717,51 @@ fn disclosed_to(payload: Option<&str>, retired: bool, principal: &str) -> bool {
     }
 }
 
+/// The `knowledge_entries` columns the cold path's admission selects: payload and both markers.
+type DisclosureRecord = (String, Option<String>, Option<String>);
+
+/// Whether one document's versions are replayable under `collections`, the admitted read set of
+/// the Mind the request scope named, by `principal`.
+///
+/// The cold path's admission, and the same two decisions the ranked surface makes: the document's
+/// collection must be in the read set, and the document must carry its own disclosure record
+/// disclosing it to this caller. It reads the authority row rather than the projection — a
+/// projection is disposable and a rebuild must not erase a history — so a document whose
+/// projection has not caught up is still replayable, and a missing record, a retired record and a
+/// record disclosed to another viewpoint are the one absence.
+pub async fn history_document_admitted_in(
+    transaction: &mut Transaction<'_, Sqlite>,
+    collections: &[String],
+    document: &mindcore_spi::knowledge::DocumentRef,
+    principal: &str,
+) -> SpokeResult<bool> {
+    if !collections
+        .iter()
+        .any(|collection| collection == &document.collection)
+    {
+        return SpokeResult::Ok(false);
+    }
+    let record: Result<Option<DisclosureRecord>, sqlx::Error> = sqlx::query_as(
+        "SELECT payload, revoked_at, superseded_by FROM knowledge_entries \
+         WHERE collection = ? AND entry_id = ?",
+    )
+    .bind(&document.collection)
+    .bind(&document.entry_id)
+    .fetch_optional(&mut **transaction)
+    .await;
+    match record {
+        Ok(Some((payload, revoked_at, superseded_by))) => SpokeResult::Ok(disclosed_to(
+            Some(&payload),
+            revoked_at.is_some() || superseded_by.is_some(),
+            principal,
+        )),
+        Ok(None) => SpokeResult::Ok(false),
+        Err(error) => internal(format!(
+            "the document disclosure record could not be read: {error}"
+        )),
+    }
+}
+
 /// The disclosed head of one projected document, on the caller's transaction: `None` when the
 /// document is absent, carries no disclosure record, is retired, or is not disclosed to
 /// `principal`. The hydration and release checks read it through the same rule

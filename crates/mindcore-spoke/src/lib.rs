@@ -28,7 +28,7 @@ pub mod frame_reader;
 
 pub use reject::is_mind_admission_refusal;
 pub use serve::{ServedMemory, TransferService};
-pub use served_history::MindHistoryPort;
+pub use served_history::{MindHistoryPort, MindHistoryReads, ServedRevision};
 pub use served_knowledge::{
     authorize_knowledge, authorize_knowledge_at, ContainerCard, ContainerChild, ContainerCursor,
     ContainerView, L0Card, MindKnowledgePort, NodeKind, OutlineEntry, OutlineView, OversizedEntry,
