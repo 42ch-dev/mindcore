@@ -181,6 +181,7 @@ impl Mind {
     }
 
     /// Open a Mind bound to the host-authenticated principal and its tenant repositories.
+    /// Frame grant expiry uses the trusted system clock at each operation, not caller time.
     pub async fn open_authenticated(
         store: &MindStore,
         principal: Principal,
@@ -197,7 +198,8 @@ impl Mind {
         .await
     }
 
-    /// Open with an authorization instant from a trusted host clock.
+    /// Open with a trusted host clock queried for each frame authorization operation.
+    /// The host must not supply a clock controlled by the frame caller.
     pub async fn open_authenticated_with_clock(
         store: &MindStore,
         principal: Principal,

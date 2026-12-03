@@ -196,10 +196,15 @@ recall and refuses a changed snapshot. These are separate reads, not an atomic c
 changes after their respective checks can race the return. Without a trusted Fact verifier, admitted
 hard-rule Facts refuse the frame; without a trusted Memory verifier, unverified Memory is excluded
 and reported. The incomplete memory revision tail is identified in `truncated`.
-The authenticated host supplies the authorization clock when constructing a frame session; the
-session fixes that instant for admission, Memory reads and release revalidation, independently of
-the caller's frame timestamp. The watermark records both instants. A host must create a fresh
-session for a fresh authorization instant; revocations remain checked from live stored grant state.
+The authenticated host supplies the trusted authorization clock when constructing a frame session.
+Admission, each Memory read and release revalidation query that clock at their operation boundaries,
+independently of the caller's assembly timestamp. The watermark records the admission instant and
+the caller's timestamp. A retained session refuses an expired or revoked grant without renewal.
+The host must not let a frame caller control the authorization clock.
+For section-level `supersedes_index` edges, a target outside the visible section inventory,
+including a missing target in the same collection, is dropped and its source remains applicable.
+Structural conflicts are reported independently; declared-key conflicts group only sections that
+survive structural suppression and conflicts.
 
 Connect owns the signed `{ "arguments": {…} }` request and `{ "result": … }` success wrappers. The following keys define closed argument objects; `request` and `target` use the corresponding existing SPOKE DTOs. Results use the listed fields and snake-case branch tags:
 

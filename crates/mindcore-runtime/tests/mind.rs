@@ -2456,6 +2456,13 @@ mod frame_refusal {
         }
     }
 
+    struct ManualClock(std::sync::Mutex<DateTime<Utc>>);
+    impl mindcore_spi::frame::FrameClock for ManualClock {
+        fn now(&self) -> DateTime<Utc> {
+            *self.0.lock().unwrap()
+        }
+    }
+
     struct VerifiedSession(Arc<dyn mindcore_spi::frame::FrameSession>, bool);
 
     impl mindcore_spi::frame::FactAnchorVerifier for VerifiedSession {
@@ -2494,9 +2501,6 @@ mod frame_refusal {
         fn principal(&self) -> &Principal {
             self.0.principal()
         }
-        fn authorization_time(&self) -> DateTime<Utc> {
-            self.0.authorization_time()
-        }
         fn fact_anchor_verifier(&self) -> Option<&dyn mindcore_spi::frame::FactAnchorVerifier> {
             Some(self)
         }
@@ -2522,9 +2526,6 @@ mod frame_refusal {
     impl mindcore_spi::frame::FrameSession for MovingSession {
         fn principal(&self) -> &Principal {
             self.inner.principal()
-        }
-        fn authorization_time(&self) -> DateTime<Utc> {
-            self.inner.authorization_time()
         }
 
         async fn admit(
@@ -2559,9 +2560,6 @@ mod frame_refusal {
     impl mindcore_spi::frame::FrameSession for FillingSession {
         fn principal(&self) -> &Principal {
             self.inner.principal()
-        }
-        fn authorization_time(&self) -> DateTime<Utc> {
-            self.inner.authorization_time()
         }
         fn memory_anchor_verifier(&self) -> Option<&dyn mindcore_spi::frame::MemoryAnchorVerifier> {
             self.inner.memory_anchor_verifier()
@@ -2601,9 +2599,6 @@ mod frame_refusal {
     impl mindcore_spi::frame::FrameSession for PublishingSession {
         fn principal(&self) -> &Principal {
             self.inner.principal()
-        }
-        fn authorization_time(&self) -> DateTime<Utc> {
-            self.inner.authorization_time()
         }
 
         async fn admit(
@@ -2830,12 +2825,13 @@ mod frame_refusal {
         }))
         .unwrap();
         let now = Utc::now();
+        let clock = Arc::new(ManualClock(std::sync::Mutex::new(now)));
         let handle = ok(Mind::open_authenticated_with_clock(
             &store,
             owner.clone(),
             created.id.as_str(),
             &repos,
-            Arc::new(FixedClock(now)),
+            clock.clone(),
         )
         .await)
         .with_journal_publisher(journal_dir(dir.path()));
@@ -2936,10 +2932,7 @@ mod frame_refusal {
         let serve =
             mindcore_runtime::MindcoreServe::new(store, authorities, repos, false, |_| Ok(()));
         let session = ok(serve
-            .frame_session_for_authenticated_principal_with_clock(
-                owner.clone(),
-                Arc::new(FixedClock(now)),
-            )
+            .frame_session_for_authenticated_principal_with_clock(owner.clone(), clock.clone())
             .await);
         assert!(matches!(
             session.admit(foreign.id.as_str()).await,
@@ -2999,23 +2992,24 @@ mod frame_refusal {
             .await
             .unwrap();
         frame_request.watermark = Some(before_expiry.watermark.clone());
-        assert!(absent
+        let repeated = absent
             .assemble_mind_frame(&owner, &frame_request, &deps, now, None)
             .await
-            .is_ok());
-        let expired_session = ok(serve
-            .frame_session_for_authenticated_principal_with_clock(
-                owner.clone(),
-                Arc::new(FixedClock(expiry + chrono::Duration::seconds(1))),
-            )
-            .await);
-        let expired =
-            SpiMindWorkflows::new(MemoryWorkflowBinding::new(authority.pool.clone(), false))
-                .with_frame_session(expired_session);
+            .unwrap();
+        assert_eq!(
+            serde_json::to_vec(&before_expiry).unwrap(),
+            serde_json::to_vec(&repeated).unwrap()
+        );
+        *clock.0.lock().unwrap() = expiry + chrono::Duration::seconds(1);
         assert!(matches!(
-            expired.assemble_mind_frame(&owner, &frame_request, &deps, now, None).await,
+            absent.assemble_mind_frame(&owner, &frame_request, &deps, now, None).await,
             Err(SpiError::Settlement(refusal)) if refusal.code == SpokeRejectCode::NotAuthorized
         ));
+        assert!(matches!(
+            handle.assemble_mind_frame(&frame_request, &deps, now, None).await,
+            SpokeResult::Reject(refusal) if refusal.code == SpokeRejectCode::NotAuthorized
+        ));
+        *clock.0.lock().unwrap() = now;
         sqlx::query("UPDATE memory_grants SET revoked_at = ? WHERE space_id = ?")
             .bind(now.to_rfc3339())
             .bind(created.id.as_str())

@@ -162,6 +162,7 @@ impl MindcoreServe {
     }
 
     /// Create a frame session from a principal authenticated by the host.
+    /// Grant expiry is checked at each operation using the trusted system clock, not caller time.
     pub async fn frame_session_for_authenticated_principal(
         &self,
         principal: Principal,
@@ -173,7 +174,8 @@ impl MindcoreServe {
         .await
     }
 
-    /// Create a session with an authorization instant from a trusted host clock.
+    /// Create a session using a trusted host clock queried for each authorization operation.
+    /// The host must not supply a clock controlled by the frame caller.
     pub async fn frame_session_for_authenticated_principal_with_clock(
         &self,
         principal: Principal,

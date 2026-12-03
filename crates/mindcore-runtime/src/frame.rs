@@ -24,7 +24,7 @@ pub(crate) struct FrameComposition {
     authority: Arc<TenantDb>,
     documents: Arc<GitDocumentStore>,
     retrieval: SqliteRetrieval,
-    authorization_time: chrono::DateTime<chrono::Utc>,
+    clock: Arc<dyn mindcore_spi::frame::FrameClock>,
 }
 
 pub(crate) struct FrameAdmissionDecision {
@@ -76,7 +76,7 @@ impl FrameComposition {
             principal,
             authority: db,
             documents,
-            authorization_time: clock.now(),
+            clock,
         })
     }
 
@@ -103,8 +103,7 @@ impl FrameComposition {
         &self,
         mind_id: &str,
     ) -> SpokeResult<FrameAdmissionDecision> {
-        self.admit_frame_content_at(mind_id, self.authorization_time)
-            .await
+        self.admit_frame_content_at(mind_id, self.clock.now()).await
     }
 
     async fn admit_frame_content_at(
@@ -226,7 +225,8 @@ impl FrameComposition {
         let mut declared = DeclaredRules::new();
         for (key, (kind, path, digest)) in &sections {
             if HARD_RULE_KINDS.contains(&kind.as_str())
-                && (!edges.contains_key(key) || conflicts.contains(key))
+                && !edges.contains_key(key)
+                && !conflicts.contains(key)
             {
                 declared
                     .entry((path, kind, &key.2))
@@ -410,15 +410,11 @@ impl mindcore_spi::frame::FrameSession for FrameComposition {
         &self.principal
     }
 
-    fn authorization_time(&self) -> chrono::DateTime<chrono::Utc> {
-        self.authorization_time
-    }
-
     async fn admit(
         &self,
         mind_id: &str,
     ) -> Result<Box<dyn mindcore_spi::frame::FrameSnapshot + '_>, mindcore_spi::SpiError> {
-        let authorization_time = self.authorization_time;
+        let authorization_time = self.clock.now();
         let decision = match self
             .admit_frame_content_at(mind_id, authorization_time)
             .await
@@ -512,6 +508,10 @@ impl mindcore_spi::frame::FrameSnapshot for AdmittedFrame<'_> {
         &self.content
     }
 
+    fn authorization_time(&self) -> chrono::DateTime<chrono::Utc> {
+        self.authorization_time
+    }
+
     async fn document_heads(&self) -> Result<Vec<(String, String)>, mindcore_spi::SpiError> {
         let mut heads = Vec::new();
         for head in self
@@ -572,12 +572,17 @@ impl mindcore_spi::frame::FrameSnapshot for AdmittedFrame<'_> {
     ) -> Result<mindcore_spi::PageVectors, mindcore_spi::SpiError> {
         let binding =
             mindcore_spoke::MemoryWorkflowBinding::new(self.session.authority.pool.clone(), false)
-                .with_frame_authorization_time(self.authorization_time);
+                .with_frame_authorization_time(self.session.clock.now());
         let records = binding
             .frame_memory_page(&self.session.principal, request)
             .await?;
         if let Some(query) = query {
             let expected = mindcore_spi::page_fact(&records);
+            let binding = mindcore_spoke::MemoryWorkflowBinding::new(
+                self.session.authority.pool.clone(),
+                false,
+            )
+            .with_frame_authorization_time(self.session.clock.now());
             mindcore_spi::WorkflowBinding::recall_vectors(
                 &binding,
                 &self.session.principal,
@@ -925,6 +930,20 @@ mod tests {
             decision.admission.sections[&(collection.clone(), "spec.rules".into(), "keep".into())],
             Suppression::Applicable
         );
+        sqlx::query("INSERT INTO supersedes_index VALUES (?, 'spec.rules', 'keep', 'outside-same', ?, 'missing', 'section')")
+            .bind(&collection).bind(&collection).execute(pool).await.unwrap();
+        let decision = match composition.admit_frame_content(mind.id.as_str()).await {
+            SpokeResult::Ok(value) => value,
+            SpokeResult::Reject(error) => panic!("{error:?}"),
+        };
+        assert_eq!(
+            decision.admission.sections[&(collection.clone(), "spec.rules".into(), "keep".into())],
+            Suppression::Applicable
+        );
+        sqlx::query("DELETE FROM supersedes_index WHERE binding_id = 'outside-same'")
+            .execute(pool)
+            .await
+            .unwrap();
         sqlx::query("DELETE FROM supersedes_index WHERE binding_id = 'outside'")
             .execute(pool)
             .await
@@ -995,7 +1014,7 @@ mod tests {
         let updated = composition.documents.stage(StageRequest {
             document: &document,
             path: "docs/spec.rules",
-            bytes: b"---\ncanonical_path: docs/spec.rules\nsummary: Rules\n---\n\n# Rules\n\n## Keep {#keep kind=rule}\n\nChanged.\n",
+            bytes: b"---\ncanonical_path: docs/spec.rules\nsummary: Rules\n---\n\n# Rules\n\n## Keep {#keep kind=rule}\n\nChanged.\n\n## Note {#note kind=note}\n\nNote.\n",
             expected_base: Some(staged.version),
             attempt: &attempt,
         }).await.unwrap();
@@ -1069,6 +1088,29 @@ mod tests {
             Suppression::Applicable
         );
         sqlx::query("DELETE FROM supersedes_index WHERE binding_id = 'same-key'")
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO supersedes_index VALUES (?, 'spec.rules', 'keep', 'cycle-a', ?, 'spec.rules', 'note'), (?, 'spec.rules', 'note', 'cycle-b', ?, 'spec.rules', 'keep')")
+            .bind(&collection).bind(&collection).bind(&collection).bind(&collection)
+            .execute(pool).await.unwrap();
+        let decision = match composition.admit_frame_content(mind.id.as_str()).await {
+            SpokeResult::Ok(value) => value,
+            SpokeResult::Reject(error) => panic!("{error:?}"),
+        };
+        assert_eq!(
+            decision.admission.sections[&(collection.clone(), "spec.rules".into(), "keep".into())],
+            Suppression::Conflict
+        );
+        assert_eq!(
+            decision.admission.sections[&(collection.clone(), "spec.rules".into(), "note".into())],
+            Suppression::Conflict
+        );
+        assert_eq!(
+            decision.admission.sections[&(collection.clone(), "spec.other".into(), "keep".into())],
+            Suppression::Applicable
+        );
+        sqlx::query("DELETE FROM supersedes_index WHERE binding_id IN ('cycle-a', 'cycle-b')")
             .execute(pool)
             .await
             .unwrap();

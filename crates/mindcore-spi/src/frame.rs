@@ -233,6 +233,8 @@ pub struct FrameContent {
 #[async_trait]
 pub trait FrameSnapshot: Send + Sync {
     fn content(&self) -> &FrameContent;
+    /// The trusted host clock instant used for this admission.
+    fn authorization_time(&self) -> DateTime<Utc>;
     async fn read_rules(&self) -> Result<RuleSet, SpiError>;
     async fn document_heads(&self) -> Result<Vec<(String, String)>, SpiError>;
     async fn search(&self, input: &RetrievalInput) -> Result<crate::RetrievalResponse, SpiError>;
@@ -257,6 +259,21 @@ pub trait MemoryAnchorVerifier: Send + Sync {
         body: &str,
         revision: u64,
     ) -> Result<bool, SpiError>;
+}
+
+/// Trusted host clock for grant expiry, independent of caller-supplied frame time.
+/// The host must keep this clock outside the frame caller's control.
+pub trait FrameClock: Send + Sync {
+    fn now(&self) -> DateTime<Utc>;
+}
+
+/// Default host wall clock.
+pub struct SystemFrameClock;
+
+impl FrameClock for SystemFrameClock {
+    fn now(&self) -> DateTime<Utc> {
+        Utc::now()
+    }
 }
 
 /// The storage-independent capabilities bound to one authenticated principal.
@@ -291,30 +308,17 @@ pub trait MemoryAnchorVerifier: Send + Sync {
 /// use mindcore_spi::frame::FrameSession;
 /// fn access(session: &dyn FrameSession) { session.freshness(); }
 /// ```
-/// Trusted host clock for grant expiry, independent of caller-supplied frame time.
-pub trait FrameClock: Send + Sync {
-    fn now(&self) -> DateTime<Utc>;
-}
-
-/// Default host wall clock.
-pub struct SystemFrameClock;
-
-impl FrameClock for SystemFrameClock {
-    fn now(&self) -> DateTime<Utc> {
-        Utc::now()
-    }
-}
-
 #[async_trait]
 pub trait FrameSession: Send + Sync {
     fn principal(&self) -> &Principal;
-    fn authorization_time(&self) -> DateTime<Utc>;
     fn fact_anchor_verifier(&self) -> Option<&dyn FactAnchorVerifier> {
         None
     }
     fn memory_anchor_verifier(&self) -> Option<&dyn MemoryAnchorVerifier> {
         None
     }
+    /// Admit at a fresh trusted-host clock instant; caller assembly time cannot authorize.
+    /// Release revalidation must repeat admission with a fresh instant.
     async fn admit(&self, mind_id: &str) -> Result<Box<dyn FrameSnapshot + '_>, SpiError>;
 }
 
@@ -431,8 +435,8 @@ pub(crate) async fn assemble_session(
             )));
         }
     }
-    let authorization_time = session.authorization_time();
     let admitted = session.admit(request.mind_id).await?;
+    let authorization_time = admitted.authorization_time();
     let document_heads = admitted.document_heads().await?;
     let content = admitted.content();
     if request.collection != content.collection {
