@@ -8,8 +8,12 @@
 //! from `M2` alone, and a halt answers the halted frame with no router call.
 //!
 //! The assembly's release re-verification runs again after the provider call, so
-//! a grant revoked while the router ran refuses the release instead of releasing
-//! admitted content — on every path, a dropped route included.
+//! a frame grant revoked while the router ran refuses the release instead of
+//! releasing admitted content, on a route that succeeded and on one that was
+//! dropped alike. That check covers the frame's own content, rules and watermark;
+//! the records a host-named group carries were admitted by the caller and are
+//! not re-read by id, so a host record retired during the call can still be
+//! released (residual I-000256).
 //!
 //! A dropped route is never silent: the pack is the un-routed authorized pack and
 //! [`RoutedPack::route_degrade`] names exactly one cause.
@@ -136,7 +140,9 @@ pub struct HostSelection {
     pub record_id: String,
     /// The revision the caller admitted.
     pub revision: u64,
-    /// The record's provenance anchor, carried for release re-verification.
+    /// The record's provenance anchor, as the caller admitted it. It is not
+    /// re-read at release: host records are caller-admitted, so one retired
+    /// during the provider call can still be released (residual I-000256).
     pub anchor: Value,
     /// What the main model is shown in place of the record.
     pub summary: String,
@@ -210,10 +216,13 @@ pub(crate) fn required_router<'a>(
 /// Assemble the substrate and run one router call on an authenticated session.
 ///
 /// The assembly's release re-verification runs again after the provider call,
-/// so a grant revoked, expired or narrowed while the router ran refuses the
+/// so a frame grant revoked, expired or narrowed while the router ran refuses the
 /// release instead of releasing admitted content. The halted frame is the one
 /// path without a second check: its own release check ran inside the assembly
-/// and no provider call followed it.
+/// and no provider call followed it. The check covers the frame's content, rules
+/// and watermark only: host-named records are caller-admitted and are not
+/// re-read by id, so one retired during the call can still be released (residual
+/// I-000256).
 pub(crate) async fn route_session(
     session: &dyn FrameSession,
     request: &RouteRecallRequest<'_>,
