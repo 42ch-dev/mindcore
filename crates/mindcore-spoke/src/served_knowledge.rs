@@ -162,6 +162,18 @@ impl MindKnowledgePort {
         }
     }
 
+    /// The batch entry's admission: the same live grant a single put requires, read before any
+    /// journal row is consulted so a revoked grant never answers an old receipt.
+    pub async fn batch_admission(&self, scope: &Scope) -> SpokeResult<()> {
+        match self
+            .authorize(scope, &[KNOWLEDGE_WRITE, KNOWLEDGE_READ])
+            .await
+        {
+            SpokeResult::Ok(_) => SpokeResult::Ok(()),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
+    }
+
     /// Withdraw one live Fact in the admitted scope, authorized on `knowledge_write` and answered
     /// with its new revision.
     ///

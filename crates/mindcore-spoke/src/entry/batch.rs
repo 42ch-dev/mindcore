@@ -421,7 +421,6 @@ pub struct FactItem {
 pub async fn facts(
     port: &MindKnowledgePort,
     authority: &TenantDb,
-    principal_id: &str,
     scope: &Scope,
     identity: &BatchIdentity,
     items: &[FactItem],
@@ -429,6 +428,16 @@ pub async fn facts(
     if identity.family != Family::Facts {
         return invalid(BATCH_IDENTITY_INVALID, "the identity names another family");
     }
+    // The journal identity is the authenticated scope's, never a caller argument: two principals
+    // that choose one batch id never read each other's rows, and the tenant must be the admitted
+    // one (a foreign authority would put the journal on another tenant's database).
+    let Some(principal_id) = mindcore_sqlite::bound_caller(scope) else {
+        return not_authorized();
+    };
+    if mindcore_sqlite::bound_tenant(scope) != Some(authority.tenant.as_str()) {
+        return not_authorized();
+    }
+    let principal_id = principal_id.to_owned();
     let mut ids = Vec::with_capacity(items.len());
     for item in items {
         ids.push(item.item_id.as_str());
@@ -441,7 +450,7 @@ pub async fn facts(
     // must be refused before it touches storage, and the crash reentry path never holds a
     // connection across the guard.
     let _submission = match submit(submission_key(
-        principal_id,
+        &principal_id,
         scope.scope_id.as_str(),
         identity,
     )) {
@@ -450,6 +459,12 @@ pub async fn facts(
     };
     #[cfg(test)]
     faults::park_if_armed(&format!("facts-park:{}", identity.batch_id));
+    // The live grant is read before any journal row or boundary call, so a revoked grant never
+    // answers an old receipt; the submission guard already serialized this identity.
+    match port.batch_admission(scope).await {
+        SpokeResult::Ok(()) => {}
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    }
     let collection = match mindcore_sqlite::minds::registered_collection(
         &authority.pool,
         scope.scope_id.as_str(),
@@ -468,6 +483,17 @@ pub async fn facts(
             SpokeResult::Ok(digest) => digest,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
+        // The operation digest names the target and the fence too: the same content under a
+        // different base is a different operation and must conflict on replay, not resume.
+        let operation_digest = match fact_operation_digest(
+            &collection,
+            item.entry.entry_id.as_str(),
+            &item.entry,
+            item.base,
+        ) {
+            SpokeResult::Ok(digest) => digest,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
         let request_id = match identity.request_id(scope.scope_id.as_str(), item.item_id.as_str()) {
             SpokeResult::Ok(request_id) => request_id,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -476,7 +502,7 @@ pub async fn facts(
             position,
             item_id: item.item_id.clone(),
             request_id,
-            item_digest: payload_digest.clone(),
+            item_digest: operation_digest,
             skip: None,
         });
         prepared.push(fact_evidence(
@@ -492,7 +518,7 @@ pub async fn facts(
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
     match admit(
-        principal_id,
+        &principal_id,
         scope.scope_id.as_str(),
         identity,
         JournalFamily::Facts,
@@ -508,7 +534,7 @@ pub async fn facts(
     }
     let rows = match mindcore_sqlite::batch::read_batch(
         &authority.pool,
-        principal_id,
+        &principal_id,
         scope.scope_id.as_str(),
         JournalFamily::Facts,
         identity.batch_id.as_str(),
@@ -530,7 +556,7 @@ pub async fn facts(
             return internal("the journal lost a declared item");
         };
         let key = ItemKey {
-            principal_id,
+            principal_id: &principal_id,
             scope_id: scope.scope_id.as_str(),
             family: JournalFamily::Facts,
             batch_id: identity.batch_id.as_str(),
@@ -581,11 +607,16 @@ pub async fn facts(
             }
         }
         let expected_version = item.base.map_or(1, |base| base + 1);
-        let payload_digest = declared[position].item_digest.clone();
+        let payload_digest = prepared[position]
+            .get("payload_digest")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
         match classify_fact(
             &authority.pool,
             &collection,
             &entry_id,
+            item.base,
             expected_version,
             &payload_digest,
         )
@@ -911,6 +942,7 @@ async fn classify_fact(
     pool: &sqlx::SqlitePool,
     collection: &str,
     entry_id: &str,
+    base: Option<u64>,
     expected_version: u64,
     payload_digest: &str,
 ) -> SpokeResult<FactClassification> {
@@ -952,8 +984,18 @@ async fn classify_fact(
                 SpokeResult::Ok(FactClassification::Settled(expected_version))
             }
             SpokeResult::Ok(_) => SpokeResult::Ok(FactClassification::Conflict(revision)),
-            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+            SpokeResult::Reject(_) => {
+                SpokeResult::Ok(FactClassification::Unconfirmed(Some(revision)))
+            }
         };
+    }
+    // An update whose base is still the live revision has not been applied: submit it, never
+    // report an unattributable later revision for a write that simply has not happened yet.
+    if base == Some(revision) {
+        return SpokeResult::Ok(FactClassification::NotWritten);
+    }
+    if revision < expected_version {
+        return SpokeResult::Ok(FactClassification::Unconfirmed(Some(revision)));
     }
     match ancestor {
         Some(payload) => match stored_digest(&payload) {
@@ -961,7 +1003,9 @@ async fn classify_fact(
                 SpokeResult::Ok(FactClassification::Settled(expected_version))
             }
             SpokeResult::Ok(_) => SpokeResult::Ok(FactClassification::Conflict(revision)),
-            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+            SpokeResult::Reject(_) => {
+                SpokeResult::Ok(FactClassification::Unconfirmed(Some(revision)))
+            }
         },
         None => SpokeResult::Ok(FactClassification::Unconfirmed(observed)),
     }
@@ -980,6 +1024,35 @@ fn stored_digest(payload: &str) -> SpokeResult<String> {
 /// carrier's `modules.cognition.records` empty, so the submitted entry and the stored payload
 /// digest to one value (`wp1-design.md` §9.3).
 fn as_stored_digest(entry: &KnowledgeEntry) -> SpokeResult<String> {
+    let value = match as_stored_value(entry) {
+        SpokeResult::Ok(value) => value,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    digest(&value)
+}
+
+/// The operation digest of one Fact: its target, its fence and its normalized content.
+fn fact_operation_digest(
+    collection: &str,
+    entry_id: &str,
+    entry: &KnowledgeEntry,
+    base: Option<u64>,
+) -> SpokeResult<String> {
+    let stored = match as_stored_value(entry) {
+        SpokeResult::Ok(value) => value,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    digest(&json!({
+        "collection": collection,
+        "entry_id": entry_id,
+        "entry": stored,
+        "base": base,
+    }))
+}
+
+/// An entry as the boundary stores it: `revision` and `created_at` removed and a carrier's
+/// `modules.cognition.records` empty.
+fn as_stored_value(entry: &KnowledgeEntry) -> SpokeResult<Value> {
     let mut value = match serde_json::to_value(entry) {
         Ok(value) => value,
         Err(error) => return internal(format!("the entry could not be encoded: {error}")),
@@ -993,7 +1066,7 @@ fn as_stored_digest(entry: &KnowledgeEntry) -> SpokeResult<String> {
             }
         }
     }
-    digest(&value)
+    SpokeResult::Ok(value)
 }
 
 fn idempotency_conflict<T>() -> SpokeResult<T> {
@@ -1088,12 +1161,19 @@ pub async fn documents(
         SpokeResult::Ok(digest) => digest,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
+    // The gate's identity covers the declared dependencies too: the same targets under a
+    // different fence are a different write and must conflict instead of answering the old
+    // receipt.
+    let request_digest = match document_request_digest(identity, &declared, dependencies) {
+        SpokeResult::Ok(digest) => digest,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
     let request_id = match identity.request_id(scope.scope_id.as_str(), "") {
         SpokeResult::Ok(request_id) => request_id,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
     let receipt = match port
-        .publish_documents(scope, &request_id, &list_digest, &targets, dependencies)
+        .publish_documents(scope, &request_id, &request_digest, &targets, dependencies)
         .await
     {
         SpokeResult::Ok(receipt) => receipt,
@@ -1193,6 +1273,32 @@ pub async fn documents(
         Vec::new(),
         GateAnswer::Decided,
     )
+}
+
+/// The gate request digest of one document batch: the declared list plus the declared
+/// dependencies, so a changed fence is a different write under the same identity.
+fn document_request_digest(
+    identity: &BatchIdentity,
+    declared: &[DeclaredItem],
+    dependencies: Option<&Value>,
+) -> SpokeResult<String> {
+    let items: Vec<Value> = declared
+        .iter()
+        .map(|item| {
+            json!({
+                "position": item.position,
+                "item_id": item.item_id,
+                "digest": if item.skip.is_some() { None } else { Some(item.item_digest.clone()) },
+                "skip": item.skip,
+            })
+        })
+        .collect();
+    digest(&json!({
+        "family": identity.family,
+        "correction_round": identity.correction_round,
+        "items": items,
+        "dependencies": dependencies,
+    }))
 }
 
 /// One document's operation digest: what the boundary is asked to write, without the caller's
@@ -1301,7 +1407,7 @@ pub async fn memory(
                 "batch": {
                     "batch_id": identity.batch_id,
                     "correction_round": identity.correction_round,
-                    "items": wire_items,
+                    "items": wire_items.clone(),
                 }
             }
         },
@@ -1326,47 +1432,52 @@ pub async fn memory(
         return internal("the capture receipt carries no candidate ids");
     };
     // The capture response schema has no per-item shape, so a replay reconstructs each item's
-    // outcome from the recorded candidate ids and the same declared list: the classifier and the
-    // anchor rule are pure, so a replay answers exactly what the first call answered.
+    // outcome from the recorded candidate ids and the same declared list under the same pure
+    // rules the staging branch applied.
     let mut committed = Vec::with_capacity(candidate_ids.len());
     let mut incomplete = Vec::new();
     let mut skipped = Vec::new();
     let mut next_candidate = 0usize;
-    for (position, item) in items.iter().enumerate() {
-        if item.source_id.is_empty() || !item.quote_span.is_object() {
-            incomplete.push(RefusedItem {
-                position,
-                item_id: item.item_id.clone(),
-                code: Some("INVALID_INPUT".to_owned()),
-                reason: "SOURCE_ANCHOR_REQUIRED".to_owned(),
-                retry: Retry::Alone,
-            });
-            continue;
-        }
-        let text = item
-            .content
-            .get("text")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if crate::policy::classify(text, item.kind_hint.as_deref()).disposition == "drop" {
-            skipped.push(SkippedItem {
-                position,
-                item_id: item.item_id.clone(),
-                reason: "drop".to_owned(),
-            });
-            continue;
-        }
-        let Some(candidate_id) = candidate_ids.get(next_candidate).and_then(Value::as_str) else {
-            return internal("the capture receipt names fewer candidates than its items");
+    for (position, wire) in wire_items.iter().enumerate() {
+        let Some(item) = wire.as_object() else {
+            return internal("a declared Memory item is not an object");
         };
-        next_candidate += 1;
-        committed.push(CommittedItem {
-            position,
-            item_id: item.item_id.clone(),
-            identity: CommittedIdentity::Candidate {
-                candidate_id: candidate_id.to_owned(),
-            },
-        });
+        let item_id = items
+            .get(position)
+            .map(|item| item.item_id.clone())
+            .unwrap_or_default();
+        match crate::content::batch_item_disposition(item, None) {
+            crate::content::BatchItemDisposition::Refused { code, reason } => {
+                incomplete.push(RefusedItem {
+                    position,
+                    item_id,
+                    code: Some(code),
+                    reason,
+                    retry: Retry::Alone,
+                });
+            }
+            crate::content::BatchItemDisposition::Skipped { reason, .. } => {
+                skipped.push(SkippedItem {
+                    position,
+                    item_id,
+                    reason,
+                });
+            }
+            crate::content::BatchItemDisposition::Candidate { .. } => {
+                let Some(candidate_id) = candidate_ids.get(next_candidate).and_then(Value::as_str)
+                else {
+                    return internal("the capture receipt names fewer candidates than its items");
+                };
+                next_candidate += 1;
+                committed.push(CommittedItem {
+                    position,
+                    item_id,
+                    identity: CommittedIdentity::Candidate {
+                        candidate_id: candidate_id.to_owned(),
+                    },
+                });
+            }
+        }
     }
     if next_candidate != candidate_ids.len() {
         return internal("the capture receipt names candidates no item accounts for");
@@ -1965,7 +2076,6 @@ mod tests {
             facts(
                 &fixture.port,
                 &fixture.db,
-                PRINCIPAL,
                 &facts_scope(),
                 &identity,
                 &items
@@ -1977,7 +2087,6 @@ mod tests {
         let receipt = ok(facts(
             &fixture.port,
             &fixture.db,
-            PRINCIPAL,
             &facts_scope(),
             &identity,
             &items,
@@ -1985,6 +2094,54 @@ mod tests {
         .await);
         assert_eq!(receipt.committed.len(), 2);
         assert_eq!(fact_rows(&fixture.pool, "spec.fact_a").await, Some(1));
+    }
+
+    #[tokio::test]
+    async fn a_crash_before_an_update_resumes_and_submits() {
+        let fixture = facts_fixture().await;
+        let seed = identity("update-seed", Family::Facts);
+        let created = ok(facts(
+            &fixture.port,
+            &fixture.db,
+            &facts_scope(),
+            &seed,
+            &[fact_item("a")],
+        )
+        .await);
+        assert_eq!(created.committed.len(), 1);
+        let update = identity("update-crash", Family::Facts);
+        let update_items = vec![FactItem {
+            item_id: "a".to_owned(),
+            entry: fact_entry("spec.fact_a"),
+            base: Some(1),
+        }];
+        faults::fail_once("facts-pre:update-crash");
+        assert!(matches!(
+            facts(
+                &fixture.port,
+                &fixture.db,
+                &facts_scope(),
+                &update,
+                &update_items,
+            )
+            .await,
+            SpokeResult::Reject(_)
+        ));
+        assert_eq!(fact_rows(&fixture.pool, "spec.fact_a").await, Some(1));
+        let receipt = ok(facts(
+            &fixture.port,
+            &fixture.db,
+            &facts_scope(),
+            &update,
+            &update_items,
+        )
+        .await);
+        assert_eq!(receipt.state, BatchState::Committed, "{receipt:?}");
+        assert_eq!(
+            fact_rows(&fixture.pool, "spec.fact_a").await,
+            Some(2),
+            "the unchanged base proves the update had not been applied"
+        );
     }
 
     #[tokio::test]
@@ -1997,7 +2154,6 @@ mod tests {
             facts(
                 &fixture.port,
                 &fixture.db,
-                PRINCIPAL,
                 &facts_scope(),
                 &identity,
                 &items
@@ -2009,7 +2165,6 @@ mod tests {
         let receipt = ok(facts(
             &fixture.port,
             &fixture.db,
-            PRINCIPAL,
             &facts_scope(),
             &identity,
             &items,
@@ -2039,7 +2194,6 @@ mod tests {
             facts(
                 &task_port,
                 &task_db,
-                PRINCIPAL,
                 &facts_scope(),
                 &task_identity,
                 &task_items,
@@ -2056,7 +2210,7 @@ mod tests {
             faults::is_parked("facts-park:inflight"),
             "the first call parked"
         );
-        let second = facts(&port, &db, PRINCIPAL, &facts_scope(), &identity, &items).await;
+        let second = facts(&port, &db, &facts_scope(), &identity, &items).await;
         faults::release("facts-park:inflight");
         match second {
             SpokeResult::Reject(reject) => {

@@ -435,6 +435,179 @@ mod facts {
         revisions
     }
 
+    fn scope_as(principal: &str) -> Scope {
+        let mut scope: Scope =
+            serde_json::from_value(serde_json::json!({ "scope_id": MIND })).expect("scope");
+        bind_caller(&mut scope, principal, TENANT, SESSION);
+        scope
+    }
+
+    async fn grant_for(pool: &SqlitePool, principal: &str) {
+        sqlx::query(
+            "INSERT INTO memory_grants \
+             (grant_id, space_id, subject_id, principal_id, capabilities_json, context_ids_json, \
+              shared_access, expires_at, revoked_at, revision, created_at) \
+             VALUES (?, ?, NULL, ?, '[\"knowledge_read\", \"knowledge_write\"]', '[]', 0, NULL, \
+                     NULL, 1, '2026-12-03T00:00:00.000Z')",
+        )
+        .bind(format!("grt_{principal}"))
+        .bind(MIND)
+        .bind(principal)
+        .execute(pool)
+        .await
+        .expect("grant");
+    }
+
+    fn fact_as(entry_id: &str, summary: &str) -> KnowledgeEntry {
+        fact(entry_id, summary, true)
+    }
+
+    fn item_with(entry_id: &str, summary: &str, base: Option<u64>) -> FactItem {
+        FactItem {
+            item_id: entry_id.to_owned(),
+            entry: fact_as(entry_id, summary),
+            base,
+        }
+    }
+
+    #[tokio::test]
+    async fn an_update_commits_at_the_next_revision() {
+        let fixture = open().await;
+        let created = expect_ok(
+            facts(
+                &fixture.port,
+                &fixture.db,
+                &scope(),
+                &identity("facts-create"),
+                &[item_with("spec.fact_a", "one", None)],
+            )
+            .await,
+            "the create",
+        );
+        assert_eq!(created.committed.len(), 1);
+        let updated = expect_ok(
+            facts(
+                &fixture.port,
+                &fixture.db,
+                &scope(),
+                &identity("facts-update"),
+                &[item_with("spec.fact_a", "two", Some(1))],
+            )
+            .await,
+            "the update",
+        );
+        assert_eq!(updated.state, BatchState::Committed, "{updated:?}");
+        match &updated.committed[0].identity {
+            mindcore_spoke::entry::batch::CommittedIdentity::Fact { revision, .. } => {
+                assert_eq!(*revision, 2)
+            }
+            other => panic!("unexpected identity {other:?}"),
+        }
+        assert_eq!(
+            revisions(&fixture, &["spec.fact_a"]).await,
+            [2],
+            "the update advanced the row"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_changed_base_with_the_same_content_conflicts() {
+        let fixture = open().await;
+        expect_ok(
+            facts(
+                &fixture.port,
+                &fixture.db,
+                &scope(),
+                &identity("facts-base"),
+                &[item_with("spec.fact_a", "one", None)],
+            )
+            .await,
+            "the create",
+        );
+        let reject = expect_reject(
+            facts(
+                &fixture.port,
+                &fixture.db,
+                &scope(),
+                &identity("facts-base"),
+                &[item_with("spec.fact_a", "one", Some(1))],
+            )
+            .await,
+            "the changed base",
+        );
+        assert_eq!(
+            reject.code,
+            spoke_operations::SpokeRejectCode::IdempotencyConflict
+        );
+        assert_eq!(reason(&reject), Some("REQUEST_DIGEST_MISMATCH"));
+        assert_eq!(revisions(&fixture, &["spec.fact_a"]).await, [1]);
+    }
+
+    #[tokio::test]
+    async fn another_principal_never_reads_this_journals_rows() {
+        let fixture = open().await;
+        grant_for(&fixture.pool, "p_other").await;
+        let first = expect_ok(
+            facts(
+                &fixture.port,
+                &fixture.db,
+                &scope(),
+                &identity("shared"),
+                &[item_with("spec.fact_a", "one", None)],
+            )
+            .await,
+            "the first principal",
+        );
+        assert_eq!(first.committed.len(), 1);
+        let other = expect_ok(
+            facts(
+                &fixture.port,
+                &fixture.db,
+                &scope_as("p_other"),
+                &identity("shared"),
+                &[item_with("spec.fact_b", "two", None)],
+            )
+            .await,
+            "the second principal",
+        );
+        // The second principal answers its own item, never the first principal's receipt.
+        match &other.committed[0].identity {
+            mindcore_spoke::entry::batch::CommittedIdentity::Fact { entry_id, .. } => {
+                assert_eq!(entry_id, "spec.fact_b")
+            }
+            other => panic!("unexpected identity {other:?}"),
+        }
+        let rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM batch_items WHERE batch_id = 'shared'")
+                .fetch_one(&fixture.pool)
+                .await
+                .expect("rows");
+        assert_eq!(rows, 2, "each principal has its own journal row");
+    }
+
+    #[tokio::test]
+    async fn a_revoked_grant_does_not_answer_an_old_receipt() {
+        let fixture = open().await;
+        let batch = identity("facts-revoked");
+        let items = vec![item_with("spec.fact_a", "one", None)];
+        expect_ok(
+            facts(&fixture.port, &fixture.db, &scope(), &batch, &items).await,
+            "the batch",
+        );
+        sqlx::query("UPDATE memory_grants SET revoked_at = '2026-12-03T00:00:00.000Z'")
+            .execute(&fixture.pool)
+            .await
+            .expect("revoke");
+        let reject = expect_reject(
+            facts(&fixture.port, &fixture.db, &scope(), &batch, &items).await,
+            "the revoked replay",
+        );
+        assert_eq!(
+            reject.code,
+            spoke_operations::SpokeRejectCode::NotAuthorized
+        );
+    }
+
     fn expect_reject<T: std::fmt::Debug>(result: SpokeResult<T>, context: &str) -> SpokeReject {
         match result {
             SpokeResult::Reject(reject) => reject,
@@ -454,7 +627,6 @@ mod facts {
             facts(
                 &fixture.port,
                 &fixture.db,
-                PRINCIPAL,
                 &scope(),
                 &identity("flush-facts-create"),
                 &items,
@@ -503,7 +675,6 @@ mod facts {
             facts(
                 &fixture.port,
                 &fixture.db,
-                PRINCIPAL,
                 &scope(),
                 &identity("flush-facts-anchor"),
                 &items,
@@ -528,9 +699,8 @@ mod facts {
             facts(
                 &fixture.port,
                 &fixture.db,
-                PRINCIPAL,
                 &scope(),
-                &identity("flush-facts-conflict"),
+                &identity("flush-facts-anchor"),
                 &items,
             )
             .await,
@@ -553,7 +723,6 @@ mod facts {
             facts(
                 &fixture.port,
                 &fixture.db,
-                PRINCIPAL,
                 &scope(),
                 &identity("flush"),
                 &items,
@@ -567,7 +736,6 @@ mod facts {
             facts(
                 &fixture.port,
                 &fixture.db,
-                PRINCIPAL,
                 &scope(),
                 &identity("flush"),
                 &changed,
@@ -922,6 +1090,44 @@ mod documents {
     }
 
     #[tokio::test]
+    async fn changed_dependencies_conflict_under_the_same_identity() {
+        let fixture = open().await;
+        let batch = identity("docs-deps");
+        let items = vec![item("spec.alpha", "one")];
+        expect_ok(
+            documents(&fixture.split, &scope(), &batch, &items, None).await,
+            "the batch",
+        );
+        let dependencies = serde_json::json!([{
+            "collection": format!("mind:{MIND}"),
+            "entry_id": "spec.other",
+            "version": 1
+        }]);
+        let reject = match documents(
+            &fixture.split,
+            &scope(),
+            &batch,
+            &items,
+            Some(&dependencies),
+        )
+        .await
+        {
+            SpokeResult::Reject(reject) => reject,
+            SpokeResult::Ok(_) => panic!("the changed dependencies answered the old receipt"),
+        };
+        assert_eq!(
+            reject.code,
+            spoke_operations::SpokeRejectCode::IdempotencyConflict
+        );
+        assert_eq!(reason(&reject), Some("REQUEST_DIGEST_MISMATCH"));
+        assert_eq!(
+            head(&fixture, "spec.alpha").await.expect("head").version,
+            1,
+            "nothing moved"
+        );
+    }
+
+    #[tokio::test]
     async fn a_duplicate_authority_create_refuses_the_whole_batch() {
         let fixture = open().await;
         // Seed one document through the batch path.
@@ -1155,11 +1361,32 @@ mod memory {
     }
 
     #[tokio::test]
-    async fn an_empty_item_is_a_skip_with_its_reason() {
+    async fn an_empty_item_is_refused_by_the_single_item_rule() {
         let fixture = open().await;
         let items = vec![
             item("m-1", "the north gate is closed at dusk"),
             item("m-2", ""),
+            item("m-3", "the miller owns the east field"),
+        ];
+        let receipt = expect_ok(run(&fixture, &identity("mem-empty"), &items).await, "batch");
+        assert_eq!(receipt.state, BatchState::Incomplete);
+        assert_eq!(receipt.committed.len(), 2);
+        assert_eq!(receipt.incomplete.len(), 1);
+        assert_eq!(receipt.incomplete[0].position, 1);
+        assert_eq!(receipt.incomplete[0].code.as_deref(), Some("INVALID_INPUT"));
+        assert!(
+            receipt.skipped.is_empty(),
+            "a malformed item is never an empty skip"
+        );
+        assert_eq!(candidates(&fixture).await, 2);
+    }
+
+    #[tokio::test]
+    async fn a_whitespace_item_is_a_skip_with_its_reason() {
+        let fixture = open().await;
+        let items = vec![
+            item("m-1", "the north gate is closed at dusk"),
+            item("m-2", "   "),
             item("m-3", "the miller owns the east field"),
         ];
         let receipt = expect_ok(run(&fixture, &identity("mem-skip"), &items).await, "batch");
@@ -1167,6 +1394,27 @@ mod memory {
         assert_eq!(receipt.skipped[0].position, 1);
         assert_eq!(receipt.skipped[0].reason, "drop");
         assert_eq!(receipt.state, BatchState::Committed);
+        assert_eq!(candidates(&fixture).await, 2);
+    }
+
+    #[tokio::test]
+    async fn a_malformed_middle_item_is_refused_and_the_batch_continues() {
+        let fixture = open().await;
+        let mut malformed = item("m-2", "unused");
+        malformed.content = serde_json::json!({});
+        let items = vec![
+            item("m-1", "the north gate is closed at dusk"),
+            malformed,
+            item("m-3", "the miller owns the east field"),
+        ];
+        let receipt = expect_ok(
+            run(&fixture, &identity("mem-malformed"), &items).await,
+            "batch",
+        );
+        assert_eq!(receipt.committed.len(), 2);
+        assert_eq!(receipt.incomplete.len(), 1);
+        assert_eq!(receipt.incomplete[0].position, 1);
+        assert_eq!(receipt.incomplete[0].code.as_deref(), Some("INVALID_INPUT"));
         assert_eq!(candidates(&fixture).await, 2);
     }
 
@@ -2023,7 +2271,6 @@ mod cross {
             facts(
                 &fixture.port,
                 &fixture.db,
-                PRINCIPAL,
                 &scope(),
                 &batch(Family::Facts),
                 &[fact()],
