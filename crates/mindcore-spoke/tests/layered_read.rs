@@ -1291,6 +1291,43 @@ async fn an_empty_layer_page_still_must_fit_the_budget() {
         }
         other => panic!("an empty outline page's envelope must fit: {other:?}"),
     }
+
+    // A budget that fits the header but not the first child must refuse: a child is navigation
+    // with no body to hydrate, so a page truncated without a cursor could never make progress.
+    let whole = expect_read_ok(
+        served.container(&collection, "docs", None, B_L1).await,
+        "the whole container",
+    );
+    let header = ContainerView {
+        card: whole.card.clone(),
+        children: Vec::new(),
+        truncated: true,
+        omitted: 1,
+        continuation: None,
+    };
+    let header_size = serde_json::to_vec(&header).expect("the header bytes").len();
+    match served
+        .container(&collection, "docs", None, header_size)
+        .await
+    {
+        Err(KnowledgeError::InvalidDocument(reason)) => {
+            assert_eq!(reason, "LAYER_BUDGET_TOO_SMALL")
+        }
+        other => panic!("a page that cannot carry its first child must refuse: {other:?}"),
+    }
+    // No budget ever answers truncation without a way to resume.
+    for budget in [header_size, header_size + 1, header_size + 20, 600] {
+        match served.container(&collection, "docs", None, budget).await {
+            Ok(page) => assert!(
+                !(page.truncated && page.continuation.is_none()),
+                "budget {budget} answered truncation without a continuation"
+            ),
+            Err(KnowledgeError::InvalidDocument(reason)) => {
+                assert_eq!(reason, "LAYER_BUDGET_TOO_SMALL")
+            }
+            Err(other) => panic!("budget {budget}: {other:?}"),
+        }
+    }
 }
 
 /// F-012: the container card is bounded independently of the corpus. A hundred admitted children

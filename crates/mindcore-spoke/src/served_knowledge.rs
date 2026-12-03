@@ -1671,6 +1671,12 @@ impl ServedLayeredRead {
         let take = fit_prefix(total, budget, envelope, |index| {
             encoded_len(&children[index])
         })?;
+        if take == 0 && total > 0 {
+            // The envelope fits but the first child does not. A child is navigation with no body to
+            // hydrate, so there is no descriptor to emit and a page truncated without a cursor
+            // could never make progress: the caller's budget is the answer.
+            return Err(budget_too_small());
+        }
         Ok(ContainerView {
             children: children[..take].to_vec(),
             ..envelope(take)
