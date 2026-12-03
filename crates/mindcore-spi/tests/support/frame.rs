@@ -119,6 +119,13 @@ pub async fn assert_refusal(workflow: Option<&dyn MindWorkflows>) {
     let now = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 0).unwrap();
     let request = FrameRequest {
         mind_id: "mind",
+        memory: serde_json::from_value(json!({
+            "space_id": "mind",
+            "subject_id": "subject",
+            "selection": { "mode": "shared_only" },
+            "budget": { "max_items": 10 }
+        }))
+        .unwrap(),
         counterparty_id: "other",
         scene_ctx: "scene",
         collection: "collection",

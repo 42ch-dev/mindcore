@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
-use spoke_schemas::Principal;
+use spoke_schemas::{MemoryRecallRequest, Principal};
 
 use crate::frame_binding::{FrameItem, FrameRule, HostExt};
 use crate::{
@@ -62,6 +62,7 @@ pub struct CompletenessFlags {
 /// Host inputs to assembly; time is supplied explicitly.
 pub struct FrameRequest<'a> {
     pub mind_id: &'a str,
+    pub memory: MemoryRecallRequest,
     pub counterparty_id: &'a str,
     pub scene_ctx: &'a str,
     pub collection: &'a str,

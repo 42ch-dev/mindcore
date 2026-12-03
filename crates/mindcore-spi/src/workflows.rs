@@ -1133,6 +1133,11 @@ impl MindWorkflows for SpiMindWorkflows {
         retrieval_mod: Option<&dyn crate::RetrievalMod>,
     ) -> Result<crate::MindFrame, SpiError> {
         self.binding.admit_frame(principal, request.mind_id).await?;
+        if request.memory.space_id.as_str() != request.mind_id {
+            return Err(SpiError::InvalidInput(
+                "frame memory request must name the frame Mind".to_owned(),
+            ));
+        }
         crate::frame::assemble(deps, principal, request, now, retrieval_mod).await
     }
 }

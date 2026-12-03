@@ -55,12 +55,21 @@ impl<'de> Deserialize<'de> for MindFrame {
 /// Host-owned extension values, ordered by key.
 pub type HostExt = BTreeMap<String, Value>;
 
-/// Identity of an admitted soft section; scores remain internal to the channel.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FrameItem {
-    pub collection: String,
-    pub entry_id: String,
-    pub section_id: String,
+/// An admitted evidence item and its source-specific provenance.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "source", rename_all = "snake_case")]
+pub enum FrameItem {
+    Knowledge {
+        collection: String,
+        entry_id: String,
+        section_id: String,
+    },
+    Memory {
+        record_id: String,
+        body: Value,
+        version: u64,
+        anchor: Value,
+    },
 }
 
 /// A hard rule loaded whole by the narrow reader.

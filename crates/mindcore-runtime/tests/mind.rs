@@ -2394,8 +2394,15 @@ mod frame_refusal {
         let now = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
             .unwrap()
             .with_timezone(&Utc);
-        let request = FrameRequest {
+        let mut request = FrameRequest {
             mind_id: created.id.as_str(),
+            memory: serde_json::from_value(json!({
+                "space_id": created.id.as_str(),
+                "subject_id": "subject",
+                "selection": { "mode": "shared_only" },
+                "budget": { "max_items": 1 }
+            }))
+            .unwrap(),
             counterparty_id: "counterparty",
             scene_ctx: "scene",
             collection: "collection",
@@ -2432,6 +2439,19 @@ mod frame_refusal {
         assert!(matches!(
             workflows.assemble_mind_frame(&outsider, &request, &deps, now, None).await,
             Err(SpiError::Settlement(refusal)) if refusal.code == SpokeRejectCode::NotAuthorized
+        ));
+        request.memory = serde_json::from_value(json!({
+            "space_id": "different_mind",
+            "subject_id": "subject",
+            "selection": { "mode": "shared_only" },
+            "budget": { "max_items": 1 }
+        }))
+        .unwrap();
+        assert!(matches!(
+            workflows
+                .assemble_mind_frame(&owner, &request, &deps, now, None)
+                .await,
+            Err(SpiError::InvalidInput(_))
         ));
     }
 }
