@@ -104,6 +104,15 @@ pub struct RecordFill {
 #[async_trait]
 #[allow(clippy::too_many_arguments)]
 pub trait WorkflowBinding: Send + Sync {
+    /// Admit a frame request before any frame dependency can be read.
+    async fn admit_frame(&self, _principal: &Principal, _mind_id: &str) -> Result<(), SpiError> {
+        Err(SpiError::Settlement(SpokeReject {
+            code: SpokeRejectCode::CapabilityPortMissing,
+            message: "frame admission is unavailable on this workflow binding".to_owned(),
+            details: None,
+        }))
+    }
+
     /// Read the current authorized snapshot for `request`.
     async fn recall_snapshot(
         &self,
@@ -1123,6 +1132,7 @@ impl MindWorkflows for SpiMindWorkflows {
         now: chrono::DateTime<chrono::Utc>,
         retrieval_mod: Option<&dyn crate::RetrievalMod>,
     ) -> Result<crate::MindFrame, SpiError> {
+        self.binding.admit_frame(principal, request.mind_id).await?;
         crate::frame::assemble(deps, principal, request, now, retrieval_mod).await
     }
 }

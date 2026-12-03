@@ -128,7 +128,7 @@ pub struct FrameDeps<'a> {
     pub documents: &'a dyn DocumentStore,
 }
 
-/// Refuse until live admission and release are available.
+/// Refuse until frame content and production document bindings are available.
 pub async fn assemble(
     _deps: &FrameDeps<'_>,
     _principal: &Principal,
@@ -138,7 +138,7 @@ pub async fn assemble(
 ) -> Result<MindFrame, SpiError> {
     Err(SpiError::Settlement(SpokeReject {
         code: SpokeRejectCode::CapabilityPortMissing,
-        message: "frame admission and content release are unavailable".to_owned(),
+        message: "frame content requires the memory DTO and production document, rule admission and freshness bindings".to_owned(),
         details: None,
     }))
 }

@@ -877,19 +877,30 @@ impl Mind {
         }))
     }
 
-    /// Refuse until live frame admission and content release are available.
+    /// Admit the handle's Mind, then refuse until frame assembly is available.
     pub async fn assemble_mind_frame(
         &self,
-        _request: &mindcore_spi::FrameRequest<'_>,
-        _deps: &mindcore_spi::FrameDeps<'_>,
-        _now: DateTime<Utc>,
-        _retrieval_mod: Option<&dyn mindcore_spi::RetrievalMod>,
+        request: &mindcore_spi::FrameRequest<'_>,
+        deps: &mindcore_spi::FrameDeps<'_>,
+        now: DateTime<Utc>,
+        retrieval_mod: Option<&dyn mindcore_spi::RetrievalMod>,
     ) -> SpokeResult<mindcore_spi::MindFrame> {
-        reject(
-            SpokeRejectCode::CapabilityPortMissing,
-            "frame admission and document-store injection are unavailable",
-            "not_retryable",
-        )
+        if request.mind_id != self.row.id.as_str() {
+            return reject(
+                SpokeRejectCode::InvalidInput,
+                "frame request does not name this Mind",
+                "not_retryable",
+            );
+        }
+        let binding = MemoryWorkflowBinding::new(self.pool.clone(), false);
+        let workflows = SpiMindWorkflows::new(binding);
+        match workflows
+            .assemble_mind_frame(&principal(&self.caller), request, deps, now, retrieval_mod)
+            .await
+        {
+            Ok(frame) => SpokeResult::Ok(frame),
+            Err(error) => SpokeResult::Reject(workflow_reject(error)),
+        }
     }
 
     /// Deliberate one target over the evidence: `SpiMindWorkflows::deliberate`

@@ -606,6 +606,13 @@ impl MemoryWorkflowBinding {
 
 #[async_trait]
 impl WorkflowBinding for MemoryWorkflowBinding {
+    async fn admit_frame(&self, principal: &Principal, mind_id: &str) -> Result<(), SpiError> {
+        admitted_mind(&self.pool, principal_id(principal), mind_id)
+            .await
+            .map(|_| ())
+            .map_err(SpiError::Settlement)
+    }
+
     async fn recall_snapshot(
         &self,
         principal: &Principal,

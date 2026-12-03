@@ -2347,6 +2347,9 @@ mod frame_refusal {
         DocumentStore, RetrievalChannel, RetrievalInput, RetrievalResponse, RuleHead,
         RuleSuppression, RuleVersionFence, VisibleSet,
     };
+    use mindcore_spi::{MindWorkflows, SpiMindWorkflows};
+    use mindcore_spoke::MemoryWorkflowBinding;
+    use spoke_schemas::Principal;
 
     struct Unreachable;
     #[async_trait]
@@ -2416,5 +2419,19 @@ mod frame_refusal {
             reject_code(handle.assemble_mind_frame(&request, &deps, now, None).await),
             SpokeRejectCode::CapabilityPortMissing
         );
+        let workflows = SpiMindWorkflows::new(MemoryWorkflowBinding::new(store.pool(), false));
+        let owner: Principal =
+            serde_json::from_value(json!({"principal_id": OWNER, "extensions": {}})).unwrap();
+        let outsider: Principal =
+            serde_json::from_value(json!({"principal_id": "caller_else", "extensions": {}}))
+                .unwrap();
+        assert!(matches!(
+            workflows.assemble_mind_frame(&owner, &request, &deps, now, None).await,
+            Err(SpiError::Settlement(refusal)) if refusal.code == SpokeRejectCode::CapabilityPortMissing
+        ));
+        assert!(matches!(
+            workflows.assemble_mind_frame(&outsider, &request, &deps, now, None).await,
+            Err(SpiError::Settlement(refusal)) if refusal.code == SpokeRejectCode::NotAuthorized
+        ));
     }
 }
