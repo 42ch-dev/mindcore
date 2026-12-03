@@ -2451,6 +2451,31 @@ mod frame_refusal {
             Err(SpiError::ReasonerUnavailable)
         }
     }
+    struct Reverse;
+    impl mindcore_spi::RetrievalMod for Reverse {
+        fn modify(
+            &self,
+            _: &mindcore_spi::frame::RetrievalModContext<'_>,
+            candidates: &[mindcore_spi::frame_binding::FrameItem],
+        ) -> Vec<mindcore_spi::frame_binding::FrameItem> {
+            candidates.iter().rev().cloned().collect()
+        }
+    }
+
+    struct Inject;
+    impl mindcore_spi::RetrievalMod for Inject {
+        fn modify(
+            &self,
+            _: &mindcore_spi::frame::RetrievalModContext<'_>,
+            _: &[mindcore_spi::frame_binding::FrameItem],
+        ) -> Vec<mindcore_spi::frame_binding::FrameItem> {
+            vec![mindcore_spi::frame_binding::FrameItem::Knowledge {
+                collection: "foreign".into(),
+                entry_id: "foreign".into(),
+                section_id: "foreign".into(),
+            }]
+        }
+    }
 
     #[tokio::test]
     async fn facade_refuses_before_caller_supplied_dependencies() {
@@ -2489,6 +2514,8 @@ mod frame_refusal {
                 visible: VisibleSet::new(),
             },
             budget: 100,
+            min_reserve: 0,
+            tokenizer: str::len,
             host_ext: Default::default(),
             watermark: Watermark {
                 memory_snapshot: vec![],
@@ -2622,6 +2649,8 @@ mod frame_refusal {
                 visible: VisibleSet::new(),
             },
             budget: 1000,
+            min_reserve: 0,
+            tokenizer: str::len,
             host_ext: Default::default(),
             watermark: Watermark {
                 memory_snapshot: vec![],
@@ -2650,11 +2679,7 @@ mod frame_refusal {
             .frame_session_for_authenticated_principal(owner.clone())
             .await);
         assert!(matches!(
-            session.read_rules(foreign.id.as_str()).await,
-            Err(SpiError::Settlement(refusal)) if refusal.code == SpokeRejectCode::NotAuthorized
-        ));
-        assert!(matches!(
-            session.search(foreign.id.as_str(), &frame_request.retrieval).await,
+            session.admit(foreign.id.as_str()).await,
             Err(SpiError::Settlement(refusal)) if refusal.code == SpokeRejectCode::NotAuthorized
         ));
         let workflows = SpiMindWorkflows::new(binding).with_frame_session(session);
@@ -2663,19 +2688,85 @@ mod frame_refusal {
             .await
             .unwrap();
         assert_eq!(direct, frame);
+        let reversed = workflows
+            .assemble_mind_frame(&owner, &frame_request, &deps, now, Some(&Reverse))
+            .await
+            .unwrap();
+        assert_eq!(reversed.m1, direct.m1);
+        assert_eq!(
+            reversed.m2,
+            direct.m2.iter().rev().cloned().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            reversed.completeness_flags.suppressed,
+            direct.completeness_flags.suppressed
+        );
+        assert!(matches!(
+            workflows.assemble_mind_frame(&owner, &frame_request, &deps, now, Some(&Inject)).await,
+            Err(SpiError::InvalidInput(message)) if message.contains("RETRIEVAL_MOD_OUTSIDE_CANDIDATES")
+        ));
+        frame_request
+            .host_ext
+            .insert("decision".into(), json!(true));
+        assert!(matches!(
+            workflows.assemble_mind_frame(&owner, &frame_request, &deps, now, None).await,
+            Err(SpiError::InvalidInput(message)) if message.contains("HOST_EXT_DECISION_BEARING")
+        ));
+        frame_request.host_ext.clear();
+        frame_request.budget = 1;
+        let halted = workflows
+            .assemble_mind_frame(&owner, &frame_request, &deps, now, Some(&Inject))
+            .await
+            .unwrap();
+        assert!(halted.completeness_flags.rule_overflow);
+        assert!(halted.completeness_flags.overflow_halt);
+        assert_eq!(halted.m1, direct.m1);
+        assert!(halted.m2.is_empty());
+        assert!(!halted.completeness_flags.overflowed_rule_ids.is_empty());
+        assert_eq!(halted.completeness_flags.overflow_budget, 1);
+        assert_eq!(
+            halted.completeness_flags.token_meter.m1,
+            halted.completeness_flags.overflow_needed_tokens
+        );
+        assert_eq!(halted.completeness_flags.token_meter.total, 1);
+        frame_request.budget = direct
+            .m1
+            .iter()
+            .map(|rule| serde_json::to_string(rule).unwrap().len())
+            .sum::<usize>()
+            + frame_request.mind_id.len()
+            + frame_request.scene_ctx.len();
+        let squeezed = workflows
+            .assemble_mind_frame(&owner, &frame_request, &deps, now, None)
+            .await
+            .unwrap();
+        assert!(!squeezed.completeness_flags.overflow_halt);
+        assert!(squeezed.m2.is_empty());
+        assert!(squeezed.completeness_flags.truncated.len() > 1);
+        frame_request.budget = 1000;
         assert_eq!(providers.0.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert!(frame
             .completeness_flags
             .truncated
             .iter()
-            .any(|marker| marker
-                == "unavailable:overflow,suppression,unanchored,budget,replay,release"));
+            .any(|marker| marker == "unavailable:anchor-validation,revision-tail,replay,release"));
         assert!(!frame.completeness_flags.conflict_pending);
-        for (binding_id, target) in [("frame-conflict-a", "note"), ("frame-conflict-b", "rule")] {
-            sqlx::query("INSERT INTO supersedes_index VALUES (?, 'frame.doc', 'rule', ?, ?, 'frame.doc', ?)")
-                .bind(&collection).bind(binding_id).bind(&collection).bind(target)
-                .execute(&authority.pool).await.unwrap();
-        }
+        sqlx::query("INSERT INTO supersedes_index VALUES (?, 'frame.doc', 'rule', 'frame-conflict-a', ?, 'frame.doc', 'note')")
+            .bind(&collection).bind(&collection).execute(&authority.pool).await.unwrap();
+        let suppressed = workflows
+            .assemble_mind_frame(&owner, &frame_request, &deps, now, None)
+            .await
+            .unwrap();
+        assert!(suppressed
+            .completeness_flags
+            .suppressed
+            .contains(&json!([collection, "frame.doc", "rule"]).to_string()));
+        assert!(!suppressed
+            .m1
+            .iter()
+            .any(|rule| rule.section_id.as_deref() == Some("rule")));
+        sqlx::query("INSERT INTO supersedes_index VALUES (?, 'frame.doc', 'rule', 'frame-conflict-b', ?, 'frame.doc', 'rule')")
+            .bind(&collection).bind(&collection).execute(&authority.pool).await.unwrap();
         let conflict_frame = workflows
             .assemble_mind_frame(&owner, &frame_request, &deps, now, None)
             .await
@@ -2683,7 +2774,10 @@ mod frame_refusal {
         assert!(conflict_frame.completeness_flags.conflict_pending);
         assert_eq!(
             conflict_frame.completeness_flags.conflict_ids,
-            vec![json!([collection, "frame.doc", "rule"]).to_string()]
+            vec![
+                json!([collection, "frame.doc", "note"]).to_string(),
+                json!([collection, "frame.doc", "rule"]).to_string(),
+            ]
         );
         assert!(!conflict_frame
             .m1

@@ -47,21 +47,34 @@ pub struct MindFrame {
     pub host_ext_keys: Vec<String>,
 }
 
+/// Token accounting under the request's explicit tokenizer and reserve.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenMeter {
+    pub total: usize,
+    pub min_reserve: usize,
+    pub m0: usize,
+    pub m1: usize,
+    pub m2: usize,
+    pub m_delta: usize,
+    pub m2_remain: usize,
+}
+
 /// Decisions and omissions reported beside the slots.
 ///
-/// `truncated` contains `unavailable:overflow,suppression,unanchored,budget,replay,release`
-/// until those decisions and release checks are available. Empty individual fields must not be
-/// interpreted as confirmation that no such omission exists while that marker is present.
+/// Replay and release remain unavailable until their snapshot checks are implemented.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompletenessFlags {
     pub rule_overflow: bool,
     pub overflow_halt: bool,
     pub overflowed_rule_ids: Vec<String>,
+    pub overflow_needed_tokens: usize,
+    pub overflow_budget: usize,
     pub conflict_pending: bool,
     pub conflict_ids: Vec<String>,
     pub suppressed: Vec<String>,
     pub unanchored: Vec<String>,
     pub truncated: Vec<String>,
+    pub token_meter: TokenMeter,
 }
 
 /// Host inputs to assembly; time is supplied explicitly.
@@ -73,6 +86,8 @@ pub struct FrameRequest<'a> {
     pub collection: &'a str,
     pub retrieval: RetrievalInput,
     pub budget: usize,
+    pub min_reserve: usize,
+    pub tokenizer: fn(&str) -> usize,
     pub host_ext: HostExt,
     pub watermark: Watermark,
 }
@@ -204,6 +219,22 @@ pub struct FrameContent {
     pub collection: String,
     pub knowledge_rev: u64,
     pub projection: Vec<ProjectionWatermark>,
+    pub suppressed: Vec<String>,
+    pub conflicts: Vec<String>,
+    pub unanchored: Vec<String>,
+}
+
+/// Read operations bound to one admission decision.
+#[async_trait]
+pub trait FrameSnapshot: Send + Sync {
+    fn content(&self) -> &FrameContent;
+    async fn read_rules(&self) -> Result<RuleSet, SpiError>;
+    async fn search(&self, input: &RetrievalInput) -> Result<crate::RetrievalResponse, SpiError>;
+    async fn recall(
+        &self,
+        request: &MemoryRecallRequest,
+        query: Option<&crate::VectorQuery>,
+    ) -> Result<crate::PageVectors, SpiError>;
 }
 
 /// The storage-independent capabilities bound to one authenticated principal.
@@ -241,18 +272,7 @@ pub struct FrameContent {
 #[async_trait]
 pub trait FrameSession: Send + Sync {
     fn principal(&self) -> &Principal;
-    async fn read_rules(&self, mind_id: &str) -> Result<RuleSet, SpiError>;
-    async fn search(
-        &self,
-        mind_id: &str,
-        input: &RetrievalInput,
-    ) -> Result<crate::RetrievalResponse, SpiError>;
-    async fn admit(&self, mind_id: &str) -> Result<FrameContent, SpiError>;
-    async fn recall(
-        &self,
-        request: &MemoryRecallRequest,
-        query: Option<&crate::VectorQuery>,
-    ) -> Result<crate::PageVectors, SpiError>;
+    async fn admit(&self, mind_id: &str) -> Result<Box<dyn FrameSnapshot + '_>, SpiError>;
 }
 
 /// Assemble using only capabilities obtained from the authenticated session.
@@ -262,33 +282,27 @@ pub(crate) async fn assemble_session(
     now: DateTime<Utc>,
     retrieval_mod: Option<&dyn RetrievalMod>,
 ) -> Result<MindFrame, SpiError> {
-    if retrieval_mod.is_some() {
-        return Err(SpiError::InvalidInput(
-            "frame modifiers are not available".into(),
-        ));
-    }
     for key in request.host_ext.keys() {
         if key != "correlation_id" && key != "timestamp" {
             return Err(SpiError::InvalidInput(format!(
-                "unsupported host_ext key: {key}"
+                "HOST_EXT_DECISION_BEARING: unsupported host_ext key: {key}"
             )));
         }
     }
-    let content = session.admit(request.mind_id).await?;
+    let admitted = session.admit(request.mind_id).await?;
+    let content = admitted.content();
     if request.collection != content.collection {
         return Err(SpiError::InvalidInput(
             "frame collection does not match the admitted Mind".into(),
         ));
     }
-    let rules = session.read_rules(request.mind_id).await?;
-    let conflict_ids: Vec<_> = rules
-        .conflicts
-        .iter()
-        .map(|conflict| {
-            serde_json::json!([conflict.collection, conflict.entry_id, conflict.section_id])
-                .to_string()
-        })
-        .collect();
+    let rules = admitted.read_rules().await?;
+    let mut conflict_ids = content.conflicts.clone();
+    conflict_ids.extend(rules.conflicts.iter().map(|conflict| {
+        serde_json::json!([conflict.collection, conflict.entry_id, conflict.section_id]).to_string()
+    }));
+    conflict_ids.sort();
+    conflict_ids.dedup();
     let mut m1 = Vec::new();
     for rule in rules.rules {
         let body = String::from_utf8(rule.bytes)
@@ -311,8 +325,7 @@ pub(crate) async fn assemble_session(
         });
     }
     let input = &request.retrieval;
-    let knowledge = session.search(request.mind_id, input).await?.candidates;
-    let records = session
+    let records = admitted
         .recall(&request.memory, input.query.as_ref())
         .await?;
     let snapshot = records
@@ -324,9 +337,67 @@ pub(crate) async fn assemble_session(
             )
         })
         .collect();
+    let hard_budget = request.budget.saturating_sub(request.min_reserve);
+    let mut hard_tokens = 0usize;
+    let mut overflowed_rule_ids = Vec::new();
+    for rule in &m1 {
+        let serialized = serde_json::to_string(rule)
+            .map_err(|error| SpiError::InvalidInput(error.to_string()))?;
+        hard_tokens = hard_tokens.saturating_add((request.tokenizer)(&serialized));
+        if hard_tokens > hard_budget {
+            overflowed_rule_ids.push(
+                serde_json::json!([rule.collection, rule.entry_id, rule.section_id]).to_string(),
+            );
+        }
+    }
+    let mut meter = TokenMeter {
+        total: request.budget,
+        min_reserve: request.min_reserve,
+        m0: (request.tokenizer)(request.mind_id),
+        m1: hard_tokens,
+        ..TokenMeter::default()
+    };
+    let overflow = hard_tokens > hard_budget;
+    if overflow {
+        return Ok(MindFrame {
+            m0: request.mind_id.to_owned(),
+            m1,
+            m2: Vec::new(),
+            m_delta: String::new(),
+            mod_hints: Vec::new(),
+            completeness_flags: CompletenessFlags {
+                rule_overflow: true,
+                overflow_halt: true,
+                overflowed_rule_ids,
+                overflow_needed_tokens: hard_tokens,
+                overflow_budget: hard_budget,
+                conflict_pending: !conflict_ids.is_empty(),
+                conflict_ids,
+                suppressed: content.suppressed.clone(),
+                unanchored: content.unanchored.clone(),
+                token_meter: meter,
+                truncated: vec!["unavailable:anchor-validation,revision-tail,replay,release".into()],
+            },
+            watermark: Watermark {
+                memory_snapshot: snapshot,
+                knowledge_rev: content.knowledge_rev,
+                projection: content.projection.clone(),
+                now,
+            },
+            host_ext_keys: request.host_ext.keys().cloned().collect(),
+        });
+    }
+    let knowledge = admitted.search(input).await?.candidates;
+    let mut unanchored = content.unanchored.clone();
     let mut admitted: Vec<_> = records
         .into_iter()
         .filter_map(|row| match row.record {
+            spoke_schemas::RetainedRecord::LiveRecord(record)
+                if record.provenance.anchors.is_empty() =>
+            {
+                unanchored.push(record.record_id.as_str().to_owned());
+                None
+            }
             spoke_schemas::RetainedRecord::LiveRecord(record) => Some((record, row.vector)),
             spoke_schemas::RetainedRecord::TombstonedRecord(_) => None,
         })
@@ -372,24 +443,72 @@ pub(crate) async fn assemble_session(
         m2.extend(k);
         m2.extend(m);
     }
+    if let Some(modifier) = retrieval_mod {
+        let modified = modifier.modify(
+            &RetrievalModContext {
+                counterparty_id: request.counterparty_id,
+                scene_ctx: request.scene_ctx,
+            },
+            &m2,
+        );
+        let mut remaining = m2.as_slice().iter().collect::<Vec<_>>();
+        for item in &modified {
+            let Some(index) = remaining.iter().position(|candidate| *candidate == item) else {
+                return Err(SpiError::InvalidInput(
+                    "RETRIEVAL_MOD_OUTSIDE_CANDIDATES: modifier must return a sub-list".into(),
+                ));
+            };
+            remaining.swap_remove(index);
+        }
+        m2 = modified;
+    }
+    meter.m_delta = (request.tokenizer)(request.scene_ctx);
+    meter.m2_remain = request
+        .budget
+        .saturating_sub(hard_tokens)
+        .saturating_sub(meter.m0)
+        .saturating_sub(meter.m_delta);
+    let mut remaining = meter.m2_remain;
+    let mut truncated = vec!["unavailable:anchor-validation,revision-tail,replay,release".into()];
+    let mut packed = Vec::new();
+    for item in m2 {
+        let serialized = serde_json::to_string(&item)
+            .map_err(|error| SpiError::InvalidInput(error.to_string()))?;
+        let size = (request.tokenizer)(&serialized);
+        if size > remaining {
+            truncated.push(match &item {
+                FrameItem::Knowledge {
+                    collection,
+                    entry_id,
+                    section_id,
+                } => serde_json::json!([collection, entry_id, section_id]).to_string(),
+                FrameItem::Memory { record_id, .. } => record_id.clone(),
+            });
+        } else {
+            remaining -= size;
+            meter.m2 += size;
+            packed.push(item);
+        }
+    }
     Ok(MindFrame {
         m0: request.mind_id.to_owned(),
         m1,
-        m2,
+        m2: packed,
         m_delta: request.scene_ctx.to_owned(),
         mod_hints: Vec::new(),
         completeness_flags: CompletenessFlags {
             conflict_pending: !conflict_ids.is_empty(),
             conflict_ids,
-            truncated: vec![
-                "unavailable:overflow,suppression,unanchored,budget,replay,release".into(),
-            ],
+            suppressed: content.suppressed.clone(),
+            unanchored,
+            truncated,
+            token_meter: meter,
             ..CompletenessFlags::default()
         },
         watermark: Watermark {
             memory_snapshot: snapshot,
             knowledge_rev: content.knowledge_rev,
-            projection: content.projection,
+            projection: content.projection.clone(),
             now,
         },
         host_ext_keys: request.host_ext.keys().cloned().collect(),

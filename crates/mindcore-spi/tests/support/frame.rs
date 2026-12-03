@@ -143,6 +143,8 @@ pub async fn assert_refusal(workflow: Option<&dyn MindWorkflows>) {
             visible: VisibleSet::new(),
         },
         budget: 100,
+        min_reserve: 0,
+        tokenizer: str::len,
         host_ext: Default::default(),
         watermark: Watermark {
             memory_snapshot: vec![],

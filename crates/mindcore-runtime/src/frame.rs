@@ -34,6 +34,9 @@ pub(crate) struct FrameAdmissionDecision {
     pub(crate) admission: FrameAdmission,
     pub(crate) visible: VisibleSet,
     pub(crate) suppressed: Vec<SectionKey>,
+    pub(crate) suppressed_facts: Vec<String>,
+    pub(crate) unanchored_facts: Vec<String>,
+    pub(crate) fact_conflicts: Vec<String>,
 }
 
 #[allow(dead_code)]
@@ -231,9 +234,8 @@ impl FrameComposition {
             admission.sections.insert(key, decision);
         }
         let facts = match sqlx::query(
-            "SELECT entry_id, revision, payload FROM knowledge_entries WHERE collection = ? \
-             AND superseded_by IS NULL AND revoked_at IS NULL \
-             AND json_extract(payload, '$.entry_type') = 'rule' ORDER BY entry_id",
+            "SELECT entry_id, revision, payload, superseded_by, revoked_at FROM knowledge_entries WHERE collection = ? \
+             ORDER BY entry_id",
         )
         .bind(&mind.collection)
         .fetch_all(pool)
@@ -243,6 +245,7 @@ impl FrameComposition {
             Err(_) => return frame_storage_error(),
         };
         let scope = crate::base_scope(mind_id.to_owned());
+        let mut admitted_facts = BTreeMap::new();
         for row in facts {
             let payload: String = row.get("payload");
             let fact: KnowledgeEntry = match serde_json::from_str(&payload) {
@@ -251,16 +254,59 @@ impl FrameComposition {
             };
             match filter_knowledge_entries_by_scope(std::slice::from_ref(&fact), &scope) {
                 SpokeResult::Ok(visible) if !visible.is_empty() => {
-                    admission.facts.insert(
-                        (mind.collection.clone(), row.get("entry_id")),
-                        (
-                            row.get("revision"),
-                            *blake3::hash(payload.as_bytes()).as_bytes(),
-                        ),
-                    );
+                    admitted_facts.insert(row.get::<String, _>("entry_id"), (row, fact, payload));
                 }
                 SpokeResult::Ok(_) => {}
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            }
+        }
+        let mut fact_conflicts = BTreeSet::new();
+        for (id, (row, _, _)) in &admitted_facts {
+            if row.get::<Option<String>, _>("superseded_by").is_none() {
+                continue;
+            }
+            let mut path = Vec::new();
+            let mut current = id;
+            while let Some((row, _, _)) = admitted_facts.get(current) {
+                if path.contains(&current) || row.get::<Option<String>, _>("revoked_at").is_some() {
+                    fact_conflicts.extend(path.into_iter().cloned());
+                    fact_conflicts.insert(current.clone());
+                    break;
+                }
+                path.push(current);
+                match row.get::<Option<String>, _>("superseded_by") {
+                    Some(next) => match admitted_facts.get_key_value(&next) {
+                        Some((key, _)) => current = key,
+                        None => break,
+                    },
+                    None => break,
+                }
+            }
+        }
+        let mut suppressed_facts = Vec::new();
+        let mut unanchored_facts = Vec::new();
+        for (id, (row, fact, payload)) in admitted_facts {
+            if fact_conflicts.contains(&id) {
+                continue;
+            }
+            if row.get::<Option<String>, _>("superseded_by").is_some() {
+                suppressed_facts.push(id);
+                continue;
+            }
+            if row.get::<Option<String>, _>("revoked_at").is_some() {
+                continue;
+            }
+            if fact.source_anchor.is_none() {
+                unanchored_facts.push(id.clone());
+            }
+            if fact.entry_type == "rule" {
+                admission.facts.insert(
+                    (mind.collection.clone(), id),
+                    (
+                        row.get("revision"),
+                        *blake3::hash(payload.as_bytes()).as_bytes(),
+                    ),
+                );
             }
         }
         SpokeResult::Ok(FrameAdmissionDecision {
@@ -268,6 +314,9 @@ impl FrameComposition {
             admission,
             visible,
             suppressed,
+            suppressed_facts,
+            unanchored_facts,
+            fact_conflicts: fact_conflicts.into_iter().collect(),
         })
     }
 }
@@ -300,53 +349,22 @@ impl RuleReader for FrameComposition {
     }
 }
 
+struct AdmittedFrame<'a> {
+    session: &'a FrameComposition,
+    decision: FrameAdmissionDecision,
+    content: mindcore_spi::frame::FrameContent,
+}
+
 #[async_trait::async_trait]
 impl mindcore_spi::frame::FrameSession for FrameComposition {
     fn principal(&self) -> &Principal {
         &self.principal
     }
-    async fn read_rules(&self, mind_id: &str) -> Result<RuleSet, mindcore_spi::SpiError> {
-        let decision = match self.admit_frame_content(mind_id).await {
-            SpokeResult::Ok(decision) => decision,
-            SpokeResult::Reject(reject) => return Err(mindcore_spi::SpiError::Settlement(reject)),
-        };
-        match RuleReader::read_rules(
-            self,
-            self.documents(),
-            &decision.collection,
-            &decision.admission,
-            &self.rule_version_fence(),
-        )
-        .await
-        {
-            SpokeResult::Ok(rules) => Ok(rules),
-            SpokeResult::Reject(reject) => Err(mindcore_spi::SpiError::Settlement(reject)),
-        }
-    }
-
-    async fn search(
-        &self,
-        mind_id: &str,
-        input: &mindcore_spi::RetrievalInput,
-    ) -> Result<mindcore_spi::RetrievalResponse, mindcore_spi::SpiError> {
-        let decision = match self.admit_frame_content(mind_id).await {
-            SpokeResult::Ok(decision) => decision,
-            SpokeResult::Reject(reject) => return Err(mindcore_spi::SpiError::Settlement(reject)),
-        };
-        let mut input = input.clone();
-        input.visible = decision.visible;
-        match mindcore_spi::RetrievalChannel::search(&self.retrieval, &decision.collection, &input)
-            .await
-        {
-            SpokeResult::Ok(response) => Ok(response),
-            SpokeResult::Reject(reject) => Err(mindcore_spi::SpiError::Settlement(reject)),
-        }
-    }
 
     async fn admit(
         &self,
         mind_id: &str,
-    ) -> Result<mindcore_spi::frame::FrameContent, mindcore_spi::SpiError> {
+    ) -> Result<Box<dyn mindcore_spi::frame::FrameSnapshot + '_>, mindcore_spi::SpiError> {
         let decision = match self.admit_frame_content(mind_id).await {
             SpokeResult::Ok(decision) => decision,
             SpokeResult::Reject(reject) => return Err(mindcore_spi::SpiError::Settlement(reject)),
@@ -367,11 +385,77 @@ impl mindcore_spi::frame::FrameSession for FrameComposition {
                 compiler_version: row.get("compiler_version"),
             })
             .collect();
-        Ok(mindcore_spi::frame::FrameContent {
-            collection: decision.collection,
+        let mut suppressed: Vec<String> = decision
+            .suppressed
+            .iter()
+            .map(|(collection, entry, section)| {
+                serde_json::json!([collection, entry, section]).to_string()
+            })
+            .collect();
+        suppressed.extend(decision.suppressed_facts.iter().cloned());
+        let mut conflicts: Vec<String> = decision
+            .admission
+            .sections
+            .iter()
+            .filter(|(_, decision)| **decision == Suppression::Conflict)
+            .map(|((collection, entry, section), _)| {
+                serde_json::json!([collection, entry, section]).to_string()
+            })
+            .collect();
+        conflicts.extend(decision.fact_conflicts.iter().cloned());
+        let content = mindcore_spi::frame::FrameContent {
+            collection: decision.collection.clone(),
             knowledge_rev: rev as u64,
             projection,
-        })
+            suppressed,
+            conflicts,
+            unanchored: decision.unanchored_facts.clone(),
+        };
+        Ok(Box::new(AdmittedFrame {
+            session: self,
+            decision,
+            content,
+        }))
+    }
+}
+
+#[async_trait::async_trait]
+impl mindcore_spi::frame::FrameSnapshot for AdmittedFrame<'_> {
+    fn content(&self) -> &mindcore_spi::frame::FrameContent {
+        &self.content
+    }
+
+    async fn read_rules(&self) -> Result<RuleSet, mindcore_spi::SpiError> {
+        match RuleReader::read_rules(
+            self.session,
+            self.session.documents(),
+            &self.decision.collection,
+            &self.decision.admission,
+            &self.session.rule_version_fence(),
+        )
+        .await
+        {
+            SpokeResult::Ok(rules) => Ok(rules),
+            SpokeResult::Reject(reject) => Err(mindcore_spi::SpiError::Settlement(reject)),
+        }
+    }
+
+    async fn search(
+        &self,
+        input: &mindcore_spi::RetrievalInput,
+    ) -> Result<mindcore_spi::RetrievalResponse, mindcore_spi::SpiError> {
+        let mut input = input.clone();
+        input.visible = self.decision.visible.clone();
+        match mindcore_spi::RetrievalChannel::search(
+            &self.session.retrieval,
+            &self.decision.collection,
+            &input,
+        )
+        .await
+        {
+            SpokeResult::Ok(response) => Ok(response),
+            SpokeResult::Reject(reject) => Err(mindcore_spi::SpiError::Settlement(reject)),
+        }
     }
 
     async fn recall(
@@ -380,15 +464,18 @@ impl mindcore_spi::frame::FrameSession for FrameComposition {
         query: Option<&mindcore_spi::VectorQuery>,
     ) -> Result<mindcore_spi::PageVectors, mindcore_spi::SpiError> {
         let binding =
-            mindcore_spoke::MemoryWorkflowBinding::new(self.authority.pool.clone(), false);
-        let snapshot =
-            mindcore_spi::WorkflowBinding::recall_snapshot(&binding, &self.principal, request)
-                .await?;
+            mindcore_spoke::MemoryWorkflowBinding::new(self.session.authority.pool.clone(), false);
+        let snapshot = mindcore_spi::WorkflowBinding::recall_snapshot(
+            &binding,
+            &self.session.principal,
+            request,
+        )
+        .await?;
         if let Some(query) = query {
             let expected = mindcore_spi::page_fact(&snapshot.records);
             mindcore_spi::WorkflowBinding::recall_vectors(
                 &binding,
-                &self.principal,
+                &self.session.principal,
                 request,
                 &query.identity,
                 &expected,
@@ -662,10 +749,14 @@ mod tests {
         for (id, successor, revoked) in [
             ("old", Some("spec.rules"), None),
             ("revoked", None, Some("2020-01-01T00:00:00Z")),
+            ("cycle-a", None, None),
+            ("cycle-b", None, None),
         ] {
             sqlx::query("INSERT INTO knowledge_entries (collection, entry_id, revision, payload, created_at, updated_at, superseded_by, revoked_at) VALUES (?, ?, 1, json_set(?, '$.entry_id', ?, '$.entry_type', 'rule'), '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z', ?, ?)")
                 .bind(&collection).bind(id).bind(&template).bind(id).bind(successor).bind(revoked).execute(pool).await.unwrap();
         }
+        sqlx::query("UPDATE knowledge_entries SET superseded_by = CASE entry_id WHEN 'cycle-a' THEN 'cycle-b' ELSE 'cycle-a' END WHERE collection = ? AND entry_id IN ('cycle-a', 'cycle-b')")
+            .bind(&collection).execute(pool).await.unwrap();
         sqlx::query("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 513) \
             INSERT INTO knowledge_entries (collection, entry_id, revision, payload, created_at, updated_at) \
             SELECT ?, 'soft-' || i, 1, json_set(?, '$.entry_id', 'soft-' || i, '$.entry_type', 'note'), '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z' FROM n")
@@ -680,6 +771,10 @@ mod tests {
         assert!(!decision.admission.fact_admitted(&collection, "private"));
         assert!(!decision.admission.fact_admitted(&collection, "old"));
         assert!(!decision.admission.fact_admitted(&collection, "revoked"));
+        assert!(decision
+            .unanchored_facts
+            .contains(&"spec.rules".to_string()));
+        assert_eq!(decision.fact_conflicts, ["cycle-a", "cycle-b"]);
         let fence = composition.rule_version_fence();
         let loaded = composition
             .read_rules(
