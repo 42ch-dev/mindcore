@@ -49,3 +49,13 @@ The provider is a trusted internal seam; only the admitted wrapper is suitable f
 ## Constraints
 
 There is no pipeline object, event bus, seventh stage or new shared-collection copy. Phase 1B egress, quarantine and cache behavior and peer carriers are outside this contract.
+
+## Change obligations
+
+- A change to admission, the authorized candidate set, the LKR handle fields or refusal codes updates
+  this spec and the owning ADR together and adds a contract test for every binding.
+- No change may alter `recall_context` public bytes; the masked golden is the guard.
+- A new provider capability updates `ReadCapabilities` and the refusal tests; capabilities never confer
+  authority.
+- Supersession, revocation or replay changes require the corresponding contract and replay tests.
+- Served-path wiring and release revalidation land with the served-read owner, not in this SPI contract.
