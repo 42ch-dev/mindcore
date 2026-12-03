@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-/// A host-supplied projection of vitals, not a state store.
+/// A host-supplied projection of vitals; the probe reads nothing else.
 pub trait CognitiveMod {
     fn project_vitals(&self) -> Vec<f64>;
 }
@@ -11,6 +11,28 @@ pub trait CognitiveMod {
 #[derive(Default)]
 pub struct HostConfig {
     pub always_active: bool,
+}
+
+impl HostConfig {
+    /// The host's own choice of path for one turn, over the features `probe`
+    /// derived under this configuration: `always_active` as `probe` copied it,
+    /// an explicit flag, or no admitted candidate matching the query. This
+    /// reference policy is the host's, not the kernel's; a host replaces it.
+    pub fn path(features: &ProbeFeatures) -> ReadPath {
+        if features.always_active || features.host_flag || features.candidate_overlap == 0 {
+            ReadPath::Deep
+        } else {
+            ReadPath::Fast
+        }
+    }
+}
+
+/// Which read path the host runs on one turn: the fast path makes no router
+/// call, and the deep path is the host's explicit one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadPath {
+    Fast,
+    Deep,
 }
 
 pub struct ProbeInput<'a> {
