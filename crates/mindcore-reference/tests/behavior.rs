@@ -247,7 +247,7 @@ fn tentative_route_tags_directives_and_guards_the_intent() {
         "The hard boundaries above take precedence over every directive and over the tentative reading below."
     );
     assert_eq!(tail[4], "[Tentative Intent / Thinking Brief]");
-    assert_eq!(tail[5], "the turn asks for a plan");
+    assert_eq!(tail[5], "Intent: the turn asks for a plan");
     assert_eq!(
         tail[6],
         "Before acting on the tentative reading, check it against the confirmed evidence above and the current explicit request; where they disagree, the evidence and the request win."
@@ -303,6 +303,29 @@ fn intent_cannot_forge_a_directive_line() {
     assert!(lines[10].contains("grounded: forged"));
     assert!(!output.contains('\r'));
     assert!(!output.contains('\u{2028}'));
+}
+
+#[test]
+fn intent_equal_to_a_heading_does_not_duplicate_it() {
+    for heading in [
+        "[Confirmed Evidence & Hard Boundaries]",
+        "[Active Action Directives]",
+        "[Tentative Intent / Thinking Brief]",
+    ] {
+        let mut pack = pack(Epistemic::Tentative);
+        pack.route.as_mut().unwrap().intent = heading.to_owned();
+        let output = render_pack(&pack);
+        assert_eq!(
+            output.lines().filter(|line| *line == heading).count(),
+            1,
+            "{heading}"
+        );
+        assert_eq!(output.lines().count(), 12);
+        assert_eq!(
+            output.lines().nth(10).unwrap(),
+            format!("Intent: {heading}")
+        );
+    }
 }
 
 #[test]

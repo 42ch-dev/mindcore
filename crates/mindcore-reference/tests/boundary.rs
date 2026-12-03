@@ -116,8 +116,38 @@ fn reference_has_no_io_state_time_or_store_terms() {
             "sqlite",
             "sqlx",
             "database",
+            "env",
+            "thread",
+            "ureq",
+            "reqwest",
+            "hyper",
+            "isahc",
+            "curl",
+            "tokio",
         ] {
             assert!(!words.contains(&banned), "{}: {banned}", path.display());
         }
     });
+}
+
+#[test]
+fn crate_dependencies_are_the_two_declared_ones() {
+    let manifest =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml")).unwrap();
+    let mut section = "";
+    let mut dependencies = Vec::new();
+    for line in manifest.lines().map(str::trim) {
+        if line.starts_with('[') {
+            section = line;
+        } else if section == "[dependencies]" && !line.is_empty() && !line.starts_with('#') {
+            dependencies.push(
+                line.split(|c: char| c == '=' || c == '.' || c.is_whitespace())
+                    .next()
+                    .unwrap()
+                    .to_owned(),
+            );
+        }
+    }
+    dependencies.sort();
+    assert_eq!(dependencies, ["mindcore-spi", "serde_json"]);
 }

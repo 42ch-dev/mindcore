@@ -42,14 +42,15 @@ carries no delivery, so its un-routed candidates render in the frame's own order
 route's epistemic label, then one line stating that the hard boundaries above take precedence over
 every directive and over the tentative reading below.
 
-**Part 3 — `[Tentative Intent / Thinking Brief]`.** The route's `intent` when the epistemic is
-`tentative`, then the fixed reverse grounding check: before acting on the reading, check it
-against the confirmed evidence and the current explicit request, and let those win where they
-disagree. The check is prompt text; it is not enforceable here.
+**Part 3 — `[Tentative Intent / Thinking Brief]`.** The route's `intent` on one line prefixed
+`Intent: ` when the epistemic is `tentative`, then the fixed reverse grounding check: before
+acting on the reading, check it against the confirmed evidence and the current explicit request,
+and let those win where they disagree. The check is prompt text; it is not enforceable here.
 
 Route text is emitted on one line: every line terminator (LF, CR, U+2028, U+2029) and other
 control character in the `intent` or in a directive becomes a space, so neither can start a line
-that passes for a directive or a heading.
+that passes for a directive or a heading. The `Intent: ` prefix keeps an intent whose text equals
+a section heading from duplicating that heading.
 
 A halted frame or pack renders part 1 alone. A dropped pack (`route_degrade` set) and an
 `abstain` route leave parts 2 and 3 empty.
@@ -57,9 +58,10 @@ A halted frame or pack renders part 1 alone. A dropped pack (`route_degrade` set
 ### Purity
 
 Both functions are pure over their arguments: the same input yields byte-identical text, which a
-test asserts by rendering in two child processes and comparing. The crate's boundary test refuses
-store, model, clock and network terms in this module, and refuses any kernel crate signature that
-returns prompt text for a `MindFrame` or a `RoutedPack`.
+test asserts by rendering in two child processes and comparing. The crate's boundary tests refuse
+store, model, clock, network, file-system, process, thread, environment and HTTP/async client
+terms in this module, pin the crate's `[dependencies]` to `mindcore-spi` and `serde_json`, and
+refuse any kernel crate signature that returns prompt text for a `MindFrame` or a `RoutedPack`.
 
 ### Probe inputs
 
@@ -83,6 +85,7 @@ makes no router call; the deep path is one explicit `route_recall` call.
 | --- | --- |
 | No kernel crate returns prompt text for a frame or a pack | `tests/boundary.rs`, signature scan of the eight kernel crates |
 | No kernel dual-speed trigger, mode or `always_active` read | `tests/boundary.rs`, identifier scan of the same crates |
-| No store, model, clock, network or state term in this module; no forged route line | `tests/boundary.rs` token scan of `src/`, `tests/behavior.rs` `intent_cannot_forge_a_directive_line` |
+| No store, model, clock, network, process, thread, environment or async client term in this module; no forged or duplicate route line | `tests/boundary.rs` token scan of `src/`, `tests/behavior.rs` `intent_cannot_forge_a_directive_line` and `intent_equal_to_a_heading_does_not_duplicate_it` |
+| The crate's `[dependencies]` stay `mindcore-spi` and `serde_json` | `tests/boundary.rs` `crate_dependencies_are_the_two_declared_ones` |
 | Delivery order, halt, drop, abstain and the two route parts | `tests/behavior.rs` |
 | Byte-identical text across runs | `tests/behavior.rs`, two child processes |

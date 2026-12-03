@@ -80,7 +80,7 @@ pub fn render_pack(pack: &RoutedPack) -> String {
     writeln!(text, "{PRECEDENCE}").unwrap();
     writeln!(text, "{INTENT_HEADING}").unwrap();
     if route.epistemic == Epistemic::Tentative {
-        writeln!(text, "{}", one_line(&route.intent)).unwrap();
+        writeln!(text, "Intent: {}", one_line(&route.intent)).unwrap();
     }
     writeln!(text, "{GROUNDING_CHECK}").unwrap();
     text
