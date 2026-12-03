@@ -93,6 +93,16 @@ fn provenance_value(
             ))
         }
     };
+    // Every supplied anchor is validated with the wire's own anchor rule before it can reach a
+    // stored provenance: an invalid element refuses the request (and, for a batch, the whole
+    // batch) instead of surfacing later as a per-item candidate failure.
+    for (index, supplied) in supplied.iter().enumerate() {
+        if let Err(error) = mindcore_base::ir::wire::validate_anchor(supplied) {
+            return Err(Reject::invalid(format!(
+                "request anchor {index} is invalid: {error}"
+            )));
+        }
+    }
     let mut anchors = supplied;
     if let Some(anchor) = anchor {
         // The capture's validated extension anchor is required, so an explicit list can only add

@@ -1632,6 +1632,90 @@ mod memory {
     }
 
     #[tokio::test]
+    async fn an_invalid_anchor_element_refuses_the_whole_batch() {
+        let fixture = open().await;
+        let adapter = MemoryAdapter::new(true);
+        let items = serde_json::json!([
+            {
+                "item_id": "m-1",
+                "content": { "text": "the north gate is closed at dusk" },
+                "source_id": "docs/x",
+                "quote_span": { "start": 0, "end": 5 }
+            },
+            {
+                "item_id": "m-2",
+                "content": { "text": "the miller owns the east field" },
+                "source_id": "docs/y",
+                "quote_span": { "start": 0, "end": 5 }
+            }
+        ]);
+        let valid = serde_json::json!({
+            "schema_version": 1,
+            "source_id": "docs/ok",
+            "extensions": { "mindcore": { "quote_span": { "start": 0, "end": 1 } } }
+        });
+        // Valid-shaped array whose second element breaks the wire's anchor rule (no extensions).
+        let bad_anchor = serde_json::json!({
+            "space_id": SPACE,
+            "subject_id": SUBJECT,
+            "capture_scope": { "visibility": "shared" },
+            "content": { "text": "" },
+            "anchors": [
+                valid.clone(),
+                { "schema_version": 1, "source_id": "docs/missing-extensions" }
+            ],
+            "idempotency_key": "prov-bad-anchor",
+            "extensions": {
+                "mindcore": {
+                    "batch": {
+                        "batch_id": "prov-bad-anchor",
+                        "correction_round": 0,
+                        "items": items.clone()
+                    }
+                }
+            },
+        });
+        let mut tx = fixture.pool.begin().await.expect("begin");
+        let refused = adapter.capture(&mut tx, &principal(), bad_anchor).await;
+        drop(tx);
+        assert!(
+            matches!(refused, SpokeResult::Reject(_)),
+            "an invalid anchor element refuses the whole batch: {refused:?}"
+        );
+        assert_eq!(candidates(&fixture).await, 0);
+        assert_eq!(receipts(&fixture).await, 0);
+
+        // A non-string source_context_ids element is the same whole-batch refusal.
+        let bad_context = serde_json::json!({
+            "space_id": SPACE,
+            "subject_id": SUBJECT,
+            "capture_scope": { "visibility": "shared" },
+            "content": { "text": "" },
+            "anchors": [valid],
+            "source_context_ids": ["ctx_ok", 42],
+            "idempotency_key": "prov-bad-context",
+            "extensions": {
+                "mindcore": {
+                    "batch": {
+                        "batch_id": "prov-bad-context",
+                        "correction_round": 0,
+                        "items": items
+                    }
+                }
+            },
+        });
+        let mut tx = fixture.pool.begin().await.expect("begin");
+        let refused = adapter.capture(&mut tx, &principal(), bad_context).await;
+        drop(tx);
+        assert!(
+            matches!(refused, SpokeResult::Reject(_)),
+            "a non-string context id refuses the whole batch: {refused:?}"
+        );
+        assert_eq!(candidates(&fixture).await, 0);
+        assert_eq!(receipts(&fixture).await, 0);
+    }
+
+    #[tokio::test]
     async fn a_batch_capture_preserves_the_requests_own_provenance() {
         let fixture = open().await;
         let adapter = MemoryAdapter::new(true);
