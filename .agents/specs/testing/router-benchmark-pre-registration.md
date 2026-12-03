@@ -51,6 +51,8 @@ same hardware class.
 | `A3` — `M0` + rendering + router `2b` | as `A2` with candidate two | Step 0, candidate two |
 | `A_ds` — dual speed | the host's probe decides per turn between `A1` and the Step 0 winner | the trigger rate and the fast-path share |
 
+- `A0` and `A1` are the measurement baselines; `A2` and `A3` are the Step 0 router arms, one per
+  candidate general model. `A_ds` is the dual-speed stage and is not scored on the realized-gold rows.
 - `A2` and `A3` route every probe: Step 0 measures what the router does when it is always asked.
 - The Step 0 winner is the candidate whose arm has the greater realized-gold rate (row definitions
   below); a tie goes to the smaller parameter count. The rule stages the run only; it is not the
@@ -186,7 +188,8 @@ are not comparable within a row.
 
 ### Row definitions
 
-The primary metric is the **realized-gold rate**, read on the Step 0 arms `A0`, `A1`, `A2` and `A3`.
+The primary metric is the **realized-gold rate**, read on `A0` and `A1`, the measurement baselines,
+and on `A2` and `A3`, the Step 0 router arms.
 Per probe with gold set `G` (the `source_id`s of its real-source gold items): `delivered` = the gold
 items present in the arm's soft items (the frame's `M2` for `A0` and `A1`, the routed pack's
 selection for `A2` and `A3`); `cited` = the gold items the generator cites; `realized` = `delivered ∩ cited`.
@@ -194,8 +197,8 @@ selection for `A2` and `A3`); `cited` = the gold items the generator cites; `rea
 realized and does not enlarge `delivered`; it is reported on its own as `cited_undelivered[]` =
 `cited − delivered`. `count(X)` is the size of set `X`. The probe scores `count(realized) / count(G)`;
 an arm's rate is the mean over probes. A probe in `G`'s absence scores nothing and is not in the
-rate. `A_ds` is not scored on it: the dual-speed stage reports the trigger rate and the fast-path
-share only, and no realized-gold, split or gap figure is read for it.
+rate. `A_ds` is not scored on it: no realized-gold, split or gap figure is read for it; the
+dual-speed stage reports the trigger rate and the fast-path share.
 
 | Row | Definition | Bound |
 | --- | --- | --- |
@@ -204,11 +207,11 @@ share only, and no realized-gold, split or gap figure is read for it.
 | `Router ablation` | `A_i − A1`, `i` in `{2, 3}`, on the paired realized-gold difference, with false blocks | asserted — interval lower bound above `0`, and zero false blocks |
 | `Router latency` | the three medians per triggered call on `H` | reported, not asserted — reference: median route at most `0.5 ×` median generation |
 | `Abstention` | agreement on the abstention subset, per Step 0 router arm | reported, not asserted — reference: 95% Wilson lower bound above `0.5` |
-| `SMR (standalone probe)` | each Step 0 arm's realized-gold rate on the probe set | none — reported |
-| `Recall-Miss vs Realization-Failure split` | per Step 0 arm, every gold item of every probe falls in exactly one class: *realized* (delivered, cited), *recall miss* (not delivered, not cited), *realization failure* (delivered, not cited) or *cited undelivered* (not delivered, cited — the items of `cited_undelivered[]`); reported as four counts per Step 0 arm that sum to the gold items run | none — reported |
+| `SMR (standalone probe)` | each measured arm's realized-gold rate on the probe set (`A0`, `A1`, `A2`, `A3`; `A_ds` is not scored) | none — reported |
+| `Recall-Miss vs Realization-Failure split` | per measured arm (`A0`, `A1`, `A2`, `A3`), every gold item of every probe falls in exactly one class: *realized* (delivered, cited), *recall miss* (not delivered, not cited), *realization failure* (delivered, not cited) or *cited undelivered* (not delivered, cited — the items of `cited_undelivered[]`); reported as four counts per measured arm that sum to the gold items run | none — reported |
 | `Know→Use Gap` | per probe with `delivered` non-empty, `1 − count(realized) / count(delivered) = count(delivered − realized) / count(delivered)`, a figure in `[0, 1]` because `realized` is a subset of `delivered`; `cited_undelivered[]` enters neither term; the arm's mean | reported, not asserted — reference: router-arm mean at most the `A1` mean |
 | `Token bill per 1 000 turns` | tokeniser units — assembly, route and generation, input and output — times 1 000 over turns, for the routed path and for `A1` | reported, not asserted — reference: router arm at most `2 ×` `A1` |
-| `Trigger rate and fast-path share` | on `A_ds`, deep-path calls over total turns and the fast-path share, counts only — the only row `A_ds` reports | none — no threshold |
+| `Trigger rate and fast-path share` | on `A_ds`, deep-path calls over total turns and the fast-path share, counts only; `A_ds` is not scored on the realized-gold rows | none — no threshold |
 
 - **Decision-stage classification, one class per `A1`-delivered gold item.** The final answer of a
   probe is the pack the arm hands the generator: the routed pack when a route succeeded, otherwise
@@ -388,7 +391,7 @@ awk -v id=prompt-skeleton '$0 == "```text " id { f = 1; next } f && /^```$/ { f 
 
 ### Document digest
 
-Document digest: sha256:4c9e30f96955fb6aee1e0cf2458a1460186c6795f8f93f5dcbf59ebae9758347
+Document digest: sha256:599bce7b4606ceb08dab5f9f0b855171ed19ac183d8aa5e7697bf86fda30ca50
 
 The document digest is the lowercase hex SHA-256 of this page's bytes with the 64 hex characters
 of the line above replaced by 64 zeros. It covers every frozen value on the page: the arms, the
@@ -411,14 +414,16 @@ awk 'BEGIN { z = sprintf("%064d", 0) }
 - **Later actions on the programme record, each dated and each citing the document digest:** the
   probe-set manifest at the probe set's freeze; the base-model selection after the general-model
   probe; the stay-general, train or drop decision; the router's ablation state per surface.
-- **Amendment, 2026-12-03:** frozen-value corrections before any router is built — `realized`
-  requires delivery; router latency is a reference line; the pack item cap is `max(12,
-  A0_soft_count)`; byte-budget drops are recorded apart from false blocks; gold items are
-  classified by one decision-stage precedence, by decision presence before any degrade code; a
-  fast-path turn is classified before the routed classes; a validator refusal is a diagnostic and
-  only an `A1`-delivered gold item absent from the final answer is a false block. Each change
-  moved the document digest; the current value is the one sealed in the Document digest section.
-  `contract_digest` and the four artefacts did not change.
+- **Amendment, 2026-12-03 (latest, round 8):** frozen-value corrections before any router is built.
+  This round: the hardware class is a validity gate and `A_ds` reports the trigger rate and the
+  fast-path share without being scored on the realized-gold rows; the baselines `A0`/`A1` are named
+  apart from the Step 0 router arms `A2`/`A3`. Earlier rounds: `realized` requires delivery; router
+  latency is a reference line; the pack item cap is `max(12, A0_soft_count)`; byte-budget drops are
+  recorded apart from false blocks; gold items are classified by one decision-stage precedence, by
+  decision presence before any degrade code; a fast-path turn is classified before the routed
+  classes; a validator refusal is a diagnostic and only an `A1`-delivered gold item absent from the
+  final answer is a false block. Each change moved the document digest; the current value is the one
+  sealed in the Document digest section. `contract_digest` and the four artefacts did not change.
 - **Amendment rule:** any later change to a frozen value or artefact is a new document digest with
   a stated reason, recorded as a new dated line in place of the amendment line above; the page is
   never edited in place without one. A changed artefact is also a new `contract_digest`, and the
