@@ -785,6 +785,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn two_principals_declare_one_batch_id_independently() {
+        // Same scope, batch id, round and gate request id — different principals: the declaration
+        // key is principal-qualified, so both bind, both replay, and neither consult answers for
+        // the other.
+        let dir = tempfile::tempdir().expect("dir");
+        let store = crate::MindStore::open(&dir.path().join("two-principals.db"))
+            .await
+            .expect("store");
+        let pool = store.pool();
+        let first: &'static str = Box::leak("a".repeat(64).into_boxed_str());
+        let shared_gate_id: &'static str =
+            Box::leak(format!("b.{}", "a".repeat(64)).into_boxed_str());
+        let declaration = |principal_id: &'static str, mechanism: &'static str| Declaration {
+            principal_id,
+            scope_id: "mind_one",
+            batch_id: "batch",
+            correction_round: 0,
+            request_digest: first,
+            mechanism,
+            gate_request_id: shared_gate_id,
+        };
+        assert_eq!(
+            ok(declare_batch(&pool, &declaration("p1", GATE_MECHANISM)).await),
+            Declared::Fresh
+        );
+        assert_eq!(
+            ok(declare_batch(&pool, &declaration("p2", SEQUENCE_MECHANISM)).await),
+            Declared::Fresh
+        );
+        assert_eq!(
+            ok(declare_batch(&pool, &declaration("p1", GATE_MECHANISM)).await),
+            Declared::Replayed
+        );
+        assert_eq!(
+            ok(declare_batch(&pool, &declaration("p2", SEQUENCE_MECHANISM)).await),
+            Declared::Replayed
+        );
+        let consulted = ok(declaration_mechanism(
+            &mut store.pool().acquire().await.expect("conn"),
+            "p2",
+            shared_gate_id,
+        )
+        .await);
+        assert_eq!(consulted.as_deref(), Some(SEQUENCE_MECHANISM));
+        let consulted = ok(declaration_mechanism(
+            &mut store.pool().acquire().await.expect("conn"),
+            "p1",
+            shared_gate_id,
+        )
+        .await);
+        assert_eq!(consulted.as_deref(), Some(GATE_MECHANISM));
+    }
+
+    #[tokio::test]
     async fn a_first_declaration_is_coordinated_with_the_gate_intent() {
         use crate::entry::{insert_intent, AdmittedTarget, NewIntent, TargetOperation};
 

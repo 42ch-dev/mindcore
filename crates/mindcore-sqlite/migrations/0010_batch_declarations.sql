@@ -22,8 +22,12 @@ CREATE TABLE batch_declarations (
     batch_id         TEXT NOT NULL CHECK (length(batch_id) BETWEEN 1 AND 128),
     correction_round INTEGER NOT NULL CHECK (correction_round >= 0),
     request_digest   TEXT NOT NULL CHECK (length(request_digest) = 64),
-    gate_request_id  TEXT NOT NULL UNIQUE CHECK (length(gate_request_id) BETWEEN 1 AND 128),
+    gate_request_id  TEXT NOT NULL CHECK (length(gate_request_id) BETWEEN 1 AND 128),
     mechanism        TEXT NOT NULL CHECK (mechanism IN ('gate', 'sequence')),
     created_at       TEXT NOT NULL,
-    PRIMARY KEY (principal_id, scope_id, batch_id, correction_round)
+    PRIMARY KEY (principal_id, scope_id, batch_id, correction_round),
+    -- The gate request id hashes the identity without the principal, so uniqueness is
+    -- principal-qualified: two authorized principals of one tenant that choose the same batch id
+    -- declare two independent batches, and neither collides on the other's row.
+    UNIQUE (principal_id, gate_request_id)
 ) WITHOUT ROWID;
