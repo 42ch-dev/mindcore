@@ -152,6 +152,7 @@ async fn the_seven_derived_tables_carry_the_declared_columns() {
                 "projected_commit",
                 "compiler_version",
                 "index_ready",
+                "rebuild_seq",
             ],
         ),
         ("projection_meta", vec!["key", "value", "updated_at"]),

@@ -1748,6 +1748,7 @@ mod tests {
         reprojection_under_ranking_refuses().await;
         kind_rebuild_under_ranking_refuses().await;
         aba_restore_under_ranking_refuses().await;
+        drop_replay_under_ranking_refuses().await;
     }
 
     /// One tenant, one published `spec.rules` (v1, `alpha`), projected, and the binding over it.
@@ -2026,6 +2027,58 @@ mod tests {
             Err(KnowledgeError::ViewStale) => {}
             other => panic!(
                 "an A→B→A restore under the ranking read must refuse, not answer the gap: \
+                 {other:?}"
+            ),
+        }
+    }
+
+    /// Round 4: a rebuild's drop-and-replay reset. The drop commits before the ranking read, so
+    /// ranking sees nothing, and the replay recreates the identical document before the witnessing
+    /// pass. The read must refuse: a drop may reset the cursor, never the stamp.
+    async fn drop_replay_under_ranking_refuses() {
+        use mindcore_sqlite::projection::{
+            drop_derived, read_document, replace_document, ProjectionRows,
+        };
+
+        let (_dir, _store, binding, pool, document) = ranking_fixture().await;
+        let stored = match read_document(&pool, &document.collection, &document.entry_id).await {
+            SpokeResult::Ok(Some(stored)) => stored,
+            SpokeResult::Ok(None) => panic!("the fixture's projection"),
+            SpokeResult::Reject(reject) => panic!("the projection read: {reject:?}"),
+        };
+        let rows = ProjectionRows {
+            document: stored.document,
+            sections: stored.sections,
+            document_index: stored.document_index,
+            section_index: stored.section_index,
+            vectors: stored.vectors,
+        };
+        let answer = search_paused(
+            binding,
+            &document,
+            async {
+                match drop_derived(&pool).await {
+                    SpokeResult::Ok(dropped) => {
+                        assert!(
+                            dropped.contains(&"projection_cursors".to_owned()),
+                            "the drop took the cursors: {dropped:?}"
+                        );
+                    }
+                    SpokeResult::Reject(reject) => panic!("the drop: {reject:?}"),
+                }
+            },
+            async {
+                match replace_document(&pool, None, &rows).await {
+                    SpokeResult::Ok(true) => {}
+                    other => panic!("the replay: {other:?}"),
+                }
+            },
+        )
+        .await;
+        match answer {
+            Err(KnowledgeError::ViewStale) => {}
+            other => panic!(
+                "a drop-and-replay under the ranking read must refuse, not answer the gap: \
                  {other:?}"
             ),
         }

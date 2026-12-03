@@ -445,13 +445,32 @@ pub async fn advance_cursor(
     let next_version = ok!(stored_integer(next.version, "version"));
     let index_ready = i64::from(next.index_ready);
     // The rebuild stamp advances on every replacement, including one that writes the triple it
-    // already names: equal stamps mean this document's rows were not rebuilt between two reads.
+    // already names, and it draws from the persistent high-water the rebuild's drop never takes:
+    // a replayed cursor after `drop_derived` must continue above every stamp an earlier read has
+    // hashed, not restart at one. The water update and the stamped cursor commit in this one
+    // transaction, so stamps are strictly increasing across drops and replays.
+    let water: Result<i64, sqlx::Error> =
+        sqlx::query_scalar("SELECT seq FROM projection_rebuild_water WHERE id = 1")
+            .fetch_one(&mut *conn)
+            .await;
+    let stamp = match water {
+        Ok(water) => water + 1,
+        Err(error) => return storage("the rebuild stamp could not be read", &error),
+    };
+    match sqlx::query("UPDATE projection_rebuild_water SET seq = ? WHERE id = 1")
+        .bind(stamp)
+        .execute(&mut *conn)
+        .await
+    {
+        Ok(_) => {}
+        Err(error) => return storage("the rebuild stamp could not advance", &error),
+    }
     let held = match predecessor {
         None => sqlx::query(
             "INSERT INTO projection_cursors \
              (collection, entry_id, projected_version, projected_commit, compiler_version, \
               index_ready, rebuild_seq) \
-             VALUES (?, ?, ?, ?, ?, ?, 1) ON CONFLICT (collection, entry_id) DO NOTHING",
+             VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (collection, entry_id) DO NOTHING",
         )
         .bind(collection)
         .bind(entry_id)
@@ -459,6 +478,7 @@ pub async fn advance_cursor(
         .bind(&next.commit)
         .bind(&next.compiler)
         .bind(index_ready)
+        .bind(stamp)
         .execute(&mut *conn)
         .await
         .map(|result| result.rows_affected() == 1),
@@ -466,7 +486,7 @@ pub async fn advance_cursor(
             let fence_version = ok!(stored_integer(fence.version, "projected_version"));
             sqlx::query(
                 "UPDATE projection_cursors SET projected_version = ?, projected_commit = ?, \
-                 compiler_version = ?, index_ready = ?, rebuild_seq = rebuild_seq + 1 \
+                 compiler_version = ?, index_ready = ?, rebuild_seq = ? \
                  WHERE collection = ? AND entry_id = ? AND projected_version = ? \
                    AND projected_commit = ? AND compiler_version = ?",
             )
@@ -474,6 +494,7 @@ pub async fn advance_cursor(
             .bind(&next.commit)
             .bind(&next.compiler)
             .bind(index_ready)
+            .bind(stamp)
             .bind(collection)
             .bind(entry_id)
             .bind(fence_version)

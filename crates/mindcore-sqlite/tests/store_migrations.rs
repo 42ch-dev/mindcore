@@ -356,8 +356,8 @@ async fn a_database_that_applied_0006_takes_0007_and_0008() {
             .expect("read the applied versions after the open");
     assert_eq!(
         applied,
-        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
-        "0007, 0008, 0009 and 0010 applied on top of the already-applied 0006"
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
+        "everything appended after the base applied"
     );
     // The table 0007 adds exists and starts empty.
     let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM projection_refresh_pending")
@@ -444,8 +444,8 @@ async fn a_database_that_applied_0007_takes_0008() {
             .expect("read the applied versions after the open");
     assert_eq!(
         applied,
-        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
-        "0008, 0009 and 0010 applied on top of the already-applied 0007"
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
+        "everything appended after the base applied"
     );
 
     let revoked: i64 = sqlx::query_scalar(
