@@ -17,10 +17,11 @@ use mindcore_base::ids::MindId;
 use mindcore_knowledge::store::{Attribution, GitDocumentStore};
 use mindcore_spi::knowledge::{AttemptCredential, DocumentRef, DocumentStore, StageRequest};
 use mindcore_spoke::entry::split::{
-    request_digest, SplitKnowledgePort, DOCUMENT_LABEL_INVALID, DOCUMENT_TYPE,
+    request_digest, SplitKnowledgePort, DOCUMENT_IN_TRANSACTION, DOCUMENT_LABEL_INVALID,
+    DOCUMENT_TYPE,
 };
 use mindcore_spoke::entry::{intent, TenantRepos};
-use mindcore_spoke::ScopedKnowledgeBoundary;
+use mindcore_spoke::{MindKnowledgePort, ScopedKnowledgeBoundary};
 use mindcore_sqlite::entry::{
     read_claim, read_intent, AdmittedTarget, ClaimState, IntentState, NewIntent, TargetOperation,
     LEGACY_OCCUPIED,
@@ -117,6 +118,23 @@ impl Fixture {
 
     fn collection(&self) -> String {
         knowledge_collection_of(&MindId::new(MIND))
+    }
+
+    /// The served face's own boundary over this fixture's production split.
+    fn port(&self) -> MindKnowledgePort {
+        let authorities = Arc::clone(self.repos.authorities());
+        let routed = Arc::new(RoutedKnowledgeStore::new(Arc::clone(&authorities)));
+        let split = SplitKnowledgePort::new(
+            Arc::clone(&authorities),
+            routed.clone(),
+            Arc::clone(&self.repos),
+        );
+        MindKnowledgePort::new(
+            authorities,
+            Arc::clone(&self.repos),
+            Arc::new(split),
+            routed,
+        )
     }
 
     /// One put as `principal`, through the production split.
@@ -486,6 +504,91 @@ async fn a_published_id_takes_the_gate_update_path() {
     );
     assert_eq!(update.revision, Some(2), "the update publishes version 2");
     assert_eq!(receipt_state(&update), Some("committed"));
+}
+
+// ── the port's document path: create and update still reach the gate ────────
+
+/// A document put through `MindKnowledgePort` stays on the gate path — create and update alike — while
+/// the guarded boundary refuses a document, because the gate cannot join a caller's transaction.
+#[tokio::test]
+async fn a_document_put_through_the_port_reaches_the_gate_and_the_guarded_put_refuses_it() {
+    use mindcore_spoke::{NoGuard, ScopedKnowledgeTx};
+
+    let fixture = Fixture::open(true).await;
+    let port = fixture.port();
+    let scope = bound_scope(WRITER);
+
+    let created = expect_ok(
+        port.put_scoped_knowledge_entry(
+            &scope,
+            entry(
+                "spec.policy",
+                DOCUMENT_TYPE,
+                intent_bag("req-port-1", Some(BYTES)),
+                true,
+            ),
+            None,
+        )
+        .await,
+        "the create through the port",
+    );
+    assert_eq!(created.revision, Some(1));
+    assert_eq!(
+        fixture.head("spec.policy").await.map(|head| head.version),
+        Some(1),
+        "the gate published version 1"
+    );
+
+    let update = expect_ok(
+        port.put_scoped_knowledge_entry(
+            &scope,
+            entry(
+                "spec.policy",
+                DOCUMENT_TYPE,
+                intent_bag("req-port-2", Some(BYTES)),
+                true,
+            ),
+            Some(1),
+        )
+        .await,
+        "the update through the port",
+    );
+    assert_eq!(update.revision, Some(2), "the gate published version 2");
+
+    let refused = expect_refused(
+        port.put_scoped_knowledge_entry_guarded(
+            &scope,
+            entry(
+                "spec.policy",
+                DOCUMENT_TYPE,
+                intent_bag("req-port-3", Some(BYTES)),
+                true,
+            ),
+            Some(2),
+            &mut NoGuard,
+        )
+        .await,
+        "a guarded document put",
+    );
+    assert_eq!(
+        reason(&refused),
+        Some(DOCUMENT_IN_TRANSACTION),
+        "{refused:?}"
+    );
+    assert_eq!(
+        fixture.head("spec.policy").await.map(|head| head.version),
+        Some(2),
+        "the refusal published nothing"
+    );
+
+    // A row keeps the guarded boundary through the same port, with the gate untouched.
+    let row = expect_ok(
+        port.put_scoped_knowledge_entry(&scope, plain_entry("note.port", "a row"), None)
+            .await,
+        "a row through the port",
+    );
+    assert_eq!(row.revision, Some(1));
+    assert_eq!(fixture.rows("note.port").await, 1);
 }
 
 // ── §3.3 row 6: an absent claim is a create ─────────────────────────────────

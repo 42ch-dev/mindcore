@@ -95,13 +95,18 @@ it: `ScopedPutGuard::before` runs before the row is written (it may change the e
 back, so a caller's claim, row and records commit together or not at all. The stored entry is the
 receipt.
 
-**The ordinary put is a provided delegation.** `ScopedKnowledgePort::put_scoped_knowledge_entry` — and
-every other scoped-put entry — is the guarded method with `NoGuard`, which changes nothing. A store
-or wrapper therefore implements the guarded method once and its policy, audit or refusal covers both
-the ordinary write and a face that writes records beside it (the review flow's re-anchor); no second
-in-transaction writer and no ordinary-only implementation exists. `SplitKnowledgePort` still refuses a
-document in the guarded method, because the write gate is the document writer and it cannot join a
-caller's transaction.
+**The ordinary row put is a provided delegation.** `ScopedKnowledgePort::put_scoped_knowledge_entry` —
+for every non-document entry — is the guarded method with `NoGuard`, which changes nothing. A store or
+wrapper therefore implements the guarded method once and its policy, audit or refusal covers both the
+ordinary row write and a face that writes records beside it (the review flow's re-anchor); no second
+in-transaction writer and no ordinary-only implementation exists.
+
+**Documents take the gate path; guarded transactions are for rows.** A document is not a row: the write
+gate is its only writer, it stamps its own intent and receipt, and it cannot join a caller's
+transaction. The ordinary put therefore routes a document to `SplitKnowledgePort`'s document branch
+exactly as before, and the guarded method refuses a document-typed entry
+(`DOCUMENT_IN_TRANSACTION`) — the re-anchor's owner is always a row. This is the one inherent
+exception to the single-boundary rule, and it is a routing exception, not a second row writer.
 
 ### History
 
@@ -532,11 +537,14 @@ The runtime serves a **protocol-shaped** store: the memory tables the workflows 
 
 ## Change obligations
 
-A new scoped-put entry point is not a new boundary: there is exactly one required scoped-put method
-(`put_scoped_knowledge_entry_guarded`), and every ordinary or transaction-carrying entry is a
-delegation to it with `NoGuard` — never a second implementation, never an exported writer. The guard
-seam stays object-safe (no generic parameter on the boundary method), and neither `before` nor `after`
-may run outside the boundary's transaction. A wrapper that implements only the guarded method must
-observe both the ordinary put and a guarded one; a test installs one and proves it.
+A new scoped-put entry point is not a new boundary: there is exactly one required row-put method
+(`put_scoped_knowledge_entry_guarded`), and every ordinary row entry or transaction-carrying entry is a
+delegation to it with `NoGuard` — never a second implementation, never an exported writer. Documents
+are the recorded exception: their ordinary path is the gate's document branch, and the guarded method
+refuses them rather than writing a row or joining a transaction the gate cannot use. The guard seam
+stays object-safe (no generic parameter on the boundary method), and neither `before` nor `after` may
+run outside the boundary's transaction. A wrapper that implements only the guarded method must observe
+both the ordinary row put and a guarded one; a test installs one and proves it, and the document path
+keeps its own create/update tests.
 
 Changing an advertised face, tool id, argument/result shape, or scope admission rule updates this spec and the signed loopback assertions in the same change. This page is the served history contract's only home: a change to the refusal set, its `details` members, the `RevisionSnapshot` projection, the dedup store, its claiming rule, its namespace, its bound, its retention or its lifetime updates this page; a change to the local replay or retention semantics those answers carry updates `.agents/specs/data/knowledge-lifecycle.md` as well. This page is also the served adoption contract's only home: a change to the scope mapping, the terminal-anchor rule, the refusal vocabulary, the copy's inherited governance or the idempotency envelope updates this page, `serving-principal-routing.md` and the signed loopback assertions in the same change.
