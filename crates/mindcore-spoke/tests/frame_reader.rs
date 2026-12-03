@@ -20,7 +20,7 @@ use mindcore_spi::retrieval::{
     RuleHead, RuleSuppression, RuleVersionFence, Suppression, HARD_RULE_ENTRY_TYPE,
 };
 use mindcore_spoke::frame_reader::{
-    load_hard_rules, HardRules, RuleConflict, RuleFact, RuleSection,
+    load_hard_rules, HardRules, RuleConflict, RuleFact, RuleSection, StoreRuleVersionFence,
 };
 use mindcore_sqlite::projection::{
     replace_document, DocumentIndexRow, DocumentRow, ProjectionRows, SectionIndexRow, SectionRow,
@@ -97,6 +97,77 @@ impl RuleVersionFence for SyntheticFence {
                 }),
         )
     }
+}
+
+#[tokio::test]
+async fn store_fence_tracks_the_published_commit_and_version() {
+    let documents = MemoryDocumentStore::new();
+    let document = DocumentRef {
+        collection: "mind_a".to_owned(),
+        entry_id: "rules".to_owned(),
+    };
+    let fence = StoreRuleVersionFence {
+        documents: &documents,
+    };
+    assert!(matches!(
+        fence.head("mind_a", "rules").await,
+        SpokeResult::Reject(_)
+    ));
+    let attempt = documents.begin_attempt().await.unwrap();
+    let first = documents
+        .stage(StageRequest {
+            document: &document,
+            path: "docs/rules.md",
+            bytes: BYTES,
+            expected_base: None,
+            attempt: &attempt,
+        })
+        .await
+        .unwrap();
+    documents.publish(&attempt, &first).await.unwrap();
+    let second = documents
+        .stage(StageRequest {
+            document: &document,
+            path: "docs/rules.md",
+            bytes: b"new rules",
+            expected_base: Some(1),
+            attempt: &attempt,
+        })
+        .await
+        .unwrap();
+    documents.publish(&attempt, &second).await.unwrap();
+    assert!(matches!(
+        fence.head("mind_a", "rules").await,
+        SpokeResult::Ok(head) if head.version == 2 && head.commit == second.commit.0
+    ));
+}
+
+#[tokio::test]
+async fn rule_reader_rejects_projection_from_another_commit_at_the_same_version() {
+    let temp = TempDir::new().unwrap();
+    let store = store(&temp).await;
+    let pool = store.pool();
+    let documents = MemoryDocumentStore::new();
+    let version = publish(&documents, "mind_a", "spec.rules").await;
+    seed(
+        &pool,
+        &rows("mind_a", "spec.rules", version, BYTES, &compile()),
+    )
+    .await;
+    let fence = StoreRuleVersionFence {
+        documents: &documents,
+    };
+    assert!(matches!(
+        load_hard_rules(
+            &pool,
+            &documents,
+            "mind_a",
+            &SyntheticSuppression::new(),
+            &fence,
+        )
+        .await,
+        SpokeResult::Reject(_)
+    ));
 }
 
 async fn store(temp: &TempDir) -> MindStore {

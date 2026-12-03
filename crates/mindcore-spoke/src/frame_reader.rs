@@ -45,6 +45,39 @@ use serde_json::Value;
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
 use sqlx::{Row, SqlitePool};
 
+/// Reads the published version and commit from one document history snapshot.
+pub struct StoreRuleVersionFence<'a> {
+    pub documents: &'a dyn DocumentStore,
+}
+
+#[async_trait::async_trait]
+impl RuleVersionFence for StoreRuleVersionFence<'_> {
+    async fn head(&self, collection: &str, entry_id: &str) -> SpokeResult<mindcore_spi::RuleHead> {
+        let document = DocumentRef {
+            collection: collection.to_owned(),
+            entry_id: entry_id.to_owned(),
+        };
+        match self.documents.changes(&document).await {
+            Ok(history) => match history.into_iter().last() {
+                Some(head) if !head.deleted => SpokeResult::Ok(mindcore_spi::RuleHead {
+                    version: head.version,
+                    commit: head.commit.0,
+                }),
+                _ => spoke_reject(
+                    SpokeRejectCode::InternalError,
+                    "the rule document has no live published head",
+                    None,
+                ),
+            },
+            Err(_) => spoke_reject(
+                SpokeRejectCode::InternalError,
+                "the rule document's published head is unavailable",
+                None,
+            ),
+        }
+    }
+}
+
 /// One reserved-kind section, hydrated at the pinned projection version.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RuleSection {
