@@ -620,10 +620,38 @@ pub struct ReanchorOperation {
     pub target_version: u64,
     /// The anchor's section; the empty string anchors the whole document.
     pub target_section: String,
+    /// Where the operation is: opened, its write claimed, or written.
+    pub state: ReanchorState,
+    /// The instant the current write attempt was claimed; `None` while only opened.
+    pub attempted_at: Option<String>,
     /// The revision the boundary write settled at; `None` until the operation is written.
     pub revision: Option<u64>,
     pub started_at: String,
     pub finished_at: Option<String>,
+}
+
+/// One re-anchor operation's state.
+///
+/// `Pending` is "opened, no boundary write attempted"; `Writing` is "one caller claimed the write
+/// and a put may or may not have landed"; `Written` is "the put landed and its decision is
+/// recorded". The middle state is what a retry reads to finish an interrupted call without a second
+/// put, and what a concurrent caller reads to stand back instead of racing it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReanchorState {
+    Pending,
+    Writing,
+    Written,
+}
+
+impl ReanchorState {
+    fn parse(text: &str) -> Option<Self> {
+        match text {
+            "pending" => Some(Self::Pending),
+            "writing" => Some(Self::Writing),
+            "written" => Some(Self::Written),
+            _ => None,
+        }
+    }
 }
 
 /// Opens one re-anchor operation, answering whether this call inserted it.
@@ -637,9 +665,9 @@ pub async fn begin_reanchor(pool: &SqlitePool, operation: &ReanchorOperation) ->
         "INSERT INTO finding_reanchor_operations (\
              collection, owner_kind, owner_identity, document_collection, document_entry_id, \
              section_id, finding_kind, document_version, reviewer, owner_collection, \
-             owner_entry_id, target_version, target_section, state, revision, started_at, \
-             finished_at\
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, NULL) \
+             owner_entry_id, target_version, target_section, state, attempted_at, revision, \
+             started_at, finished_at\
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, ?, NULL) \
          ON CONFLICT (collection, owner_kind, owner_identity, document_collection, \
                       document_entry_id, section_id, finding_kind, document_version) \
          DO NOTHING",
@@ -678,7 +706,8 @@ pub async fn read_reanchor(
     let row = sqlx::query(
         "SELECT collection, owner_kind, owner_identity, document_collection, document_entry_id, \
                 section_id, finding_kind, document_version, reviewer, owner_collection, \
-                owner_entry_id, target_version, target_section, revision, started_at, finished_at \
+                owner_entry_id, target_version, target_section, state, attempted_at, revision, \
+                started_at, finished_at \
          FROM finding_reanchor_operations \
          WHERE collection = ? AND owner_kind = ? AND owner_identity = ? \
            AND document_collection = ? AND document_entry_id = ? AND section_id = ? \
@@ -711,6 +740,11 @@ pub async fn read_reanchor(
             "target_version"
         )),
         target_section: ok!(column(&row, "target_section")),
+        state: match ReanchorState::parse(&ok!(column(&row, "state"))) {
+            Some(state) => state,
+            None => return corrupt("state", "it is not a re-anchor state this layer writes"),
+        },
+        attempted_at: row.get("attempted_at"),
         revision: row
             .get::<Option<i64>, _>("revision")
             .map(|revision| revision as u64),
@@ -736,10 +770,10 @@ pub async fn finish_reanchor(
     let stored_revision = ok!(stored_integer(revision, "revision"));
     let finished = sqlx::query(
         "UPDATE finding_reanchor_operations \
-         SET state = 'written', revision = ?, finished_at = ? \
+         SET state = 'written', revision = ?, finished_at = ?, attempted_at = NULL \
          WHERE collection = ? AND owner_kind = ? AND owner_identity = ? \
            AND document_collection = ? AND document_entry_id = ? AND section_id = ? \
-           AND finding_kind = ? AND document_version = ? AND state = 'pending'",
+           AND finding_kind = ? AND document_version = ? AND state IN ('pending', 'writing')",
     )
     .bind(stored_revision)
     .bind(&decision.decided_at)
@@ -769,15 +803,15 @@ pub async fn finish_reanchor(
     commit(tx, "the re-anchor finish transaction").await
 }
 
-/// Removes one pending re-anchor operation: the write it was opened for was compensated, so it
-/// never happened. A written operation is never removed.
+/// Removes one un-written re-anchor operation: its write was compensated, so it never happened, or it
+/// never began. A written operation is never removed.
 pub async fn clear_reanchor(pool: &SqlitePool, key: &FindingKey) -> SpokeResult<()> {
     let identity = key.owner_identity.to_string();
     let removed = sqlx::query(
         "DELETE FROM finding_reanchor_operations \
          WHERE collection = ? AND owner_kind = ? AND owner_identity = ? \
            AND document_collection = ? AND document_entry_id = ? AND section_id = ? \
-           AND finding_kind = ? AND document_version = ? AND state = 'pending'",
+           AND finding_kind = ? AND document_version = ? AND state IN ('pending', 'writing')",
     )
     .bind(&key.collection)
     .bind(&key.owner_kind)
@@ -793,6 +827,111 @@ pub async fn clear_reanchor(pool: &SqlitePool, key: &FindingKey) -> SpokeResult<
         Ok(_) => SpokeResult::Ok(()),
         Err(error) => storage("the re-anchor operation could not be cleared", &error),
     }
+}
+
+/// Claims one operation's write for `reviewer`: a fresh `pending` row, or a `writing` row whose claim
+/// is older than `cutoff` (a caller that stopped without finishing).
+///
+/// Answers `Some(was_writing)` when this call took the claim — `was_writing` says a previous attempt
+/// may already have written, which is what a caller must not forget when it decides whether an
+/// operation may be cleared. `None` means another caller holds a live claim and this one must stand
+/// back.
+pub async fn claim_reanchor(
+    pool: &SqlitePool,
+    key: &FindingKey,
+    reviewer: &str,
+    cutoff: &str,
+) -> SpokeResult<Option<bool>> {
+    let identity = key.owner_identity.to_string();
+    let claimed_at = now_stamp();
+    let fresh = sqlx::query(
+        "UPDATE finding_reanchor_operations \
+         SET state = 'writing', attempted_at = ? \
+         WHERE collection = ? AND owner_kind = ? AND owner_identity = ? \
+           AND document_collection = ? AND document_entry_id = ? AND section_id = ? \
+           AND finding_kind = ? AND document_version = ? AND reviewer = ? AND state = 'pending'",
+    )
+    .bind(&claimed_at)
+    .bind(&key.collection)
+    .bind(&key.owner_kind)
+    .bind(&identity)
+    .bind(&key.document_collection)
+    .bind(&key.document_entry_id)
+    .bind(&key.section_id)
+    .bind(&key.finding_kind)
+    .bind(key.document_version)
+    .bind(reviewer)
+    .execute(pool)
+    .await;
+    match fresh {
+        Ok(done) if done.rows_affected() == 1 => return SpokeResult::Ok(Some(false)),
+        Ok(_) => {}
+        Err(error) => return storage("the re-anchor operation could not be claimed", &error),
+    }
+    let stale = sqlx::query(
+        "UPDATE finding_reanchor_operations \
+         SET state = 'writing', attempted_at = ? \
+         WHERE collection = ? AND owner_kind = ? AND owner_identity = ? \
+           AND document_collection = ? AND document_entry_id = ? AND section_id = ? \
+           AND finding_kind = ? AND document_version = ? AND reviewer = ? AND state = 'writing' \
+           AND (attempted_at IS NULL OR attempted_at <= ?)",
+    )
+    .bind(&claimed_at)
+    .bind(&key.collection)
+    .bind(&key.owner_kind)
+    .bind(&identity)
+    .bind(&key.document_collection)
+    .bind(&key.document_entry_id)
+    .bind(&key.section_id)
+    .bind(&key.finding_kind)
+    .bind(key.document_version)
+    .bind(reviewer)
+    .bind(cutoff)
+    .execute(pool)
+    .await;
+    match stale {
+        Ok(done) if done.rows_affected() == 1 => SpokeResult::Ok(Some(true)),
+        Ok(_) => SpokeResult::Ok(None),
+        Err(error) => storage("the re-anchor operation could not be claimed", &error),
+    }
+}
+
+/// Releases one claimed write that refused before landing: the operation stays open for a retry and
+/// is never deleted.
+pub async fn release_reanchor(
+    pool: &SqlitePool,
+    key: &FindingKey,
+    reviewer: &str,
+) -> SpokeResult<()> {
+    let identity = key.owner_identity.to_string();
+    let released = sqlx::query(
+        "UPDATE finding_reanchor_operations \
+         SET state = 'pending', attempted_at = NULL \
+         WHERE collection = ? AND owner_kind = ? AND owner_identity = ? \
+           AND document_collection = ? AND document_entry_id = ? AND section_id = ? \
+           AND finding_kind = ? AND document_version = ? AND reviewer = ? AND state = 'writing'",
+    )
+    .bind(&key.collection)
+    .bind(&key.owner_kind)
+    .bind(&identity)
+    .bind(&key.document_collection)
+    .bind(&key.document_entry_id)
+    .bind(&key.section_id)
+    .bind(&key.finding_kind)
+    .bind(key.document_version)
+    .bind(reviewer)
+    .execute(pool)
+    .await;
+    match released {
+        Ok(_) => SpokeResult::Ok(()),
+        Err(error) => storage("the re-anchor operation could not be released", &error),
+    }
+}
+
+/// The instant one stamp is written at: RFC 3339 with nanoseconds, so two stamps compare as text in
+/// the order they were taken.
+fn now_stamp() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
 }
 
 /// The whole inbound index in one transaction: the index is a function of the retained records, so
