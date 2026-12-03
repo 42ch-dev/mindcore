@@ -474,8 +474,9 @@ pub fn validate_recall_decision(
     Ok(decision)
 }
 
-/// The frozen grammar `^(USE|AVOID|CHECK): .{2,80}$` under ECMA-262, where `.`
-/// excludes every line terminator: LF, CR, U+2028 and U+2029.
+/// The frozen grammar `^(USE|AVOID|CHECK): .{2,80}$` under ECMA-262: `.` counts
+/// UTF-16 code units, so one non-BMP character is two, and it excludes every
+/// line terminator (LF, CR, U+2028, U+2029).
 fn directive_matches(directive: &str) -> bool {
     let Some(rest) = ["USE", "AVOID", "CHECK"]
         .iter()
@@ -483,7 +484,7 @@ fn directive_matches(directive: &str) -> bool {
     else {
         return false;
     };
-    (2..=80).contains(&rest.chars().count())
+    (2..=80).contains(&rest.encode_utf16().count())
         && !rest
             .chars()
             .any(|character| matches!(character, '\n' | '\r' | '\u{2028}' | '\u{2029}'))
@@ -892,6 +893,33 @@ mod tests {
     }
 
     #[test]
+    fn the_grammar_counts_utf16_code_units() {
+        // ECMA-262's `.` without the `u` flag counts UTF-16 code units, so one
+        // non-BMP character is two of them.
+        for accepted in [
+            format!("USE: {}", "\u{1f600}"),
+            format!("USE: {}\u{1f600}", "x".repeat(78)),
+        ] {
+            assert!(
+                validate(&answer(
+                    "grounded",
+                    json!([accepted]),
+                    json!([{ "id": "A0" }])
+                ))
+                .is_ok(),
+                "{accepted}"
+            );
+        }
+
+        // 79 + 2 = 81 code units, one over the bound though only 80 scalars.
+        let over = format!("USE: {}\u{1f600}", "x".repeat(79));
+        assert_eq!(
+            validate(&answer("grounded", json!([over]), json!([{ "id": "A0" }]))).unwrap_err(),
+            DecisionRefusal::MalformedDirective
+        );
+    }
+
+    #[test]
     fn the_abstention_and_selection_pair_must_agree() {
         assert_eq!(
             validate(&answer("abstain", json!([]), json!([{ "id": "A0" }]))).unwrap_err(),
@@ -917,14 +945,19 @@ mod tests {
     }
 
     #[test]
-    fn route_is_a_lens_task_kind_with_text_only_fragments() {
+    fn route_is_a_lens_task_kind_that_never_reaches_the_frozen_skeleton() {
+        // The provider-facing name of the kind the host's lens is asked about.
+        assert_eq!(
+            serde_json::to_value(CognitiveTaskKind::Route).expect("the kind serializes"),
+            json!("route")
+        );
+
         struct RouteLens;
 
         impl DomainLens for RouteLens {
-            fn describe(&self, task_kind: CognitiveTaskKind) -> LensOutput<'_> {
-                assert_eq!(task_kind, CognitiveTaskKind::Route);
+            fn describe(&self, _task_kind: CognitiveTaskKind) -> LensOutput<'_> {
                 LensOutput {
-                    persona_and_stance: "a careful archivist",
+                    persona_and_stance: "a host-supplied route persona",
                     salience_criteria: "what this turn needs",
                     evidence_bar: "one named anchor",
                     redlines: &["never invent a handle"],
@@ -940,13 +973,23 @@ mod tests {
             }
         }
 
-        assert_eq!(
-            serde_json::to_value(CognitiveTaskKind::Route).expect("the kind serializes"),
-            json!("route")
-        );
-        let lens = RouteLens.describe(CognitiveTaskKind::Route);
-        assert_eq!(lens.persona_and_stance, "a careful archivist");
-        assert_eq!(lens.redlines, ["never invent a handle"]);
+        // The seam the workflows use: a trait object asked for the route kind.
+        // Its fragments are guidance beside the frozen skeleton, never text
+        // inside it.
+        let lens: &dyn DomainLens = &RouteLens;
+        let fragments = lens.describe(CognitiveTaskKind::Route);
+        let mut host_text = vec![
+            fragments.persona_and_stance,
+            fragments.salience_criteria,
+            fragments.evidence_bar,
+        ];
+        host_text.extend(fragments.redlines.iter().copied());
+        for text in host_text {
+            assert!(
+                !PROMPT_SKELETON.contains(text),
+                "the frozen skeleton carries host text: {text}"
+            );
+        }
     }
 
     #[test]
