@@ -14,6 +14,18 @@ Post-filtering alone cannot protect ranking or limits from hidden candidates. Th
 
 The host's authority must require a live `knowledge_read` grant for the named Mind and admit the Mind's own collection plus only its explicitly authorized shared collections. Each requested item and version must pass disclosure. A hidden item is indistinguishable from an absent one; no scope is inferred from a shared collection. The host must install the boundary on every served read and revalidate live authority in the frame release transaction. Neither served installation nor release revalidation is implemented by this SPI contract.
 
+## Invariants
+
+- Every read is admitted before bytes are served; a caller without `knowledge_read` reaches neither
+  `search` nor `hydrate`.
+- Admission and the read are bound to the same admitted document version; a head move before the
+  read refuses with no content from the moved version.
+- A missing scope is refused; there is no default scope.
+- Post-filtering of an already-ranked result is not a substitute for an authorized candidate set.
+- The LKR handle always carries collection, document, version, section id, byte range, span digest,
+  `ReadScope` and provider capabilities; a provider that cannot supply one refuses.
+- `recall_context` public bytes are unchanged.
+
 ## Lifecycle
 
 The six stages are production, storage, projection, consumption, feedback and reproduction. Facts take 1→2→4; documents take 1→2→3→4. Feedback re-enters through production, never by writing backwards. A refused write stores nothing; document projections are disposable and never fence writes. Consumption admits before reads, suppresses revoked candidates, verifies anchors before packing and revalidates at release. Reproduction is deterministic from named inputs and time; no cross-document snapshot isolation is promised.

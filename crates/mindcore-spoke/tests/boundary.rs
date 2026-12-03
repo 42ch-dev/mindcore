@@ -63,6 +63,7 @@ fn unexpected_write_declarations(root: &Path) -> Vec<String> {
         ("mindcore-spi/src/knowledge/mod.rs", "publish publish_batch write_lineage"),
         ("mindcore-spi/src/workflows.rs", "admit_frame commit_cognition recorded_update settle_recall update_candidate"),
         ("mindcore-spi/src/retrieval.rs", "admit"),
+        ("mindcore-spi/src/knowledge/mod.rs", "admit"),
         ("mindcore-runtime/src/mind.rs", "knowledge_put knowledge_put_carrier"),
         ("mindcore-sqlite/src/cognition.rs", "write_carrier"),
         ("mindcore-sqlite/src/derived_views.rs", "write_cache_identity write_cited_shapes write_decision"),
