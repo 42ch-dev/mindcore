@@ -1367,17 +1367,14 @@ JOIN json_each(?2) AS pin \
 WHERE d.collection = ?1 \
 ORDER BY d.path, d.entry_id";
 
-/// One document's sections at exactly the requested pinned version, in position order. The
-/// statement binds the pin to the document row it joins, so the version it answers and the rows it
-/// returns are one snapshot: a concurrent reprojection cannot mix a newer row under the pin. When
-/// the projection no longer holds the pin the statement is empty and the caller compiles the pinned
-/// bytes instead.
+/// One document's projected sections in position order. The version decision is a separate read
+/// in the same transaction, so the two see one snapshot; a caller outside that transaction would
+/// mix a newer projection's rows under the old pin.
 const OUTLINE_SECTIONS: &str = "\
-SELECT s.section_id, s.kind, s.title, s.byte_start, s.byte_end, s.span_digest \
-FROM sections s \
-JOIN documents d ON d.collection = s.collection AND d.entry_id = s.entry_id \
-WHERE s.collection = ?1 AND s.entry_id = ?2 AND d.version = ?3 \
-ORDER BY s.byte_start, s.section_id";
+SELECT section_id, kind, title, byte_start, byte_end, span_digest \
+FROM sections \
+WHERE collection = ?1 AND entry_id = ?2 \
+ORDER BY byte_start, section_id";
 
 /// The admitted pairs whose projection is not ready to serve a card: no cursor, a cursor that is
 /// not ready, or one naming another version, commit or compiler. A layer refuses rather than
@@ -1761,20 +1758,40 @@ impl ServedLayeredRead {
                 }),
             )
             .await?;
-        // Test-only: a unit test reprojects the document here, between the pinned statement and
-        // its fallback.
+        // One read transaction: the version decision and the section read see one snapshot, so a
+        // concurrent reprojection cannot answer a newer version's rows under the pin.
+        let mut tx = self
+            .binding
+            .pool
+            .begin()
+            .await
+            .map_err(|_| read_unavailable())?;
+        let projected: Option<i64> = sqlx::query_scalar(
+            "SELECT version FROM documents WHERE collection = ? AND entry_id = ?",
+        )
+        .bind(collection)
+        .bind(entry_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| read_unavailable())?;
+        // Test-only: a unit test reprojects the document here, between the version decision and
+        // the section read.
         #[cfg(test)]
         if let Some((arrived, release)) = outline_probe() {
             let _ = arrived.send(());
             release.notified().await;
         }
-        let rows = sqlx::query(OUTLINE_SECTIONS)
-            .bind(collection)
-            .bind(entry_id)
-            .bind(version as i64)
-            .fetch_all(&self.binding.pool)
-            .await
-            .map_err(|_| read_unavailable())?;
+        let rows = if projected == Some(version as i64) {
+            sqlx::query(OUTLINE_SECTIONS)
+                .bind(collection)
+                .bind(entry_id)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|_| read_unavailable())?
+        } else {
+            Vec::new()
+        };
+        tx.commit().await.map_err(|_| read_unavailable())?;
         let sections: Vec<PinnedSection> = if rows.is_empty() {
             // The projection does not hold the pinned version (an older pin, or a reprojection
             // that moved the head): compile the pinned bytes, so the answer is always the pin's
@@ -2679,6 +2696,7 @@ mod tests {
     /// and projected documents, each with its own live disclosure record, and the reader's grant.
     async fn admitted_ranking_fixture() -> (
         tempfile::TempDir,
+        std::path::PathBuf,
         Arc<mindcore_knowledge::store::GitDocumentStore>,
         ProjectionReadBinding,
         SqlitePool,
@@ -2784,7 +2802,8 @@ mod tests {
             pool.clone(),
             store.clone() as Arc<dyn mindcore_spi::knowledge::DocumentStore>,
         );
-        (dir, store, binding, pool, collection)
+        let database = authority.directory.join("authority.sqlite3");
+        (dir, database, store, binding, pool, collection)
     }
 
     /// A concurrent reprojection cannot mix versions into an outline: the statement answers only
@@ -2793,7 +2812,7 @@ mod tests {
     async fn an_outline_is_one_pinned_snapshot_under_a_concurrent_reprojection() {
         use mindcore_spi::knowledge::StageRequest;
 
-        let (_dir, store, binding, pool, collection) = admitted_ranking_fixture().await;
+        let (_dir, database, store, binding, pool, collection) = admitted_ranking_fixture().await;
         let document = DocumentRef {
             collection: collection.clone(),
             entry_id: "spec.first".to_owned(),
@@ -2833,10 +2852,15 @@ mod tests {
             documents: store.clone() as Arc<dyn mindcore_spi::knowledge::DocumentStore>,
         };
 
+        // The outline holds the fixture pool's only connection inside its read transaction, so the
+        // reprojection lands on a second connection to the same database.
+        let second = mindcore_sqlite::MindStore::open(&database)
+            .await
+            .expect("a second connection");
         let (arrived, mut reached) = tokio::sync::mpsc::unbounded_channel();
         let release = Arc::new(tokio::sync::Notify::new());
         *OUTLINE_PAUSE.lock().expect("the probe") = Some((arrived, release.clone()));
-        let outline = served.outline(&collection, "spec.first", 1, None, B_L1);
+        let outline = served.outline(&collection, "spec.first", 2, None, B_L1);
         let reproject = async {
             let _ = reached.recv().await;
             // A third version lands while the outline is paused, before its pinned read.
@@ -2855,8 +2879,12 @@ mod tests {
                 .publish(&attempt, &third)
                 .await
                 .expect("the third head");
-            match crate::entry::catchup::catch_up_collection(&pool, store.as_ref(), &collection)
-                .await
+            match crate::entry::catchup::catch_up_collection(
+                &second.pool(),
+                store.as_ref(),
+                &collection,
+            )
+            .await
             {
                 SpokeResult::Ok(_) => {}
                 SpokeResult::Reject(reject) => panic!("the reprojection: {reject:?}"),
@@ -2870,7 +2898,7 @@ mod tests {
             Err(error) => panic!("the pinned outline: {error:?}"),
         };
         assert!(!view.sections.is_empty(), "the pinned version has sections");
-        assert!(view.sections.iter().all(|entry| entry.handle.version == 1));
+        assert!(view.sections.iter().all(|entry| entry.handle.version == 2));
         let handle = view.sections[0].handle.clone();
         let hydrated = match served
             .reader()
@@ -2881,7 +2909,7 @@ mod tests {
             Err(error) => panic!("the pinned hydration: {error:?}"),
         };
         assert!(
-            String::from_utf8_lossy(&hydrated.bytes).contains("alpha"),
+            String::from_utf8_lossy(&hydrated.bytes).contains("beta"),
             "the pinned version's bytes, not the reprojected head's"
         );
     }
@@ -2906,7 +2934,7 @@ mod tests {
     /// answering a page that candidate decided.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_candidate_deauthorized_under_the_ranking_read_refuses() {
-        let (_dir, _store, binding, pool, collection) = admitted_ranking_fixture().await;
+        let (_dir, _database, _store, binding, pool, collection) = admitted_ranking_fixture().await;
         let admission = SqliteReadAdmission::new(pool.clone(), "p_reader");
         let first_pool = pool.clone();
         let first_collection = collection.clone();

@@ -429,6 +429,27 @@ impl mindcore_spi::frame::FrameSession for FrameComposition {
             Ok(mind) => mind.collection,
             Err(reject) => return Err(mindcore_spi::SpiError::Settlement(reject)),
         };
+        // The caller's `knowledge_read` grant is verified before any projection write: a catch-up
+        // is a write, and an unauthorized caller must not cause one. The decision re-runs the same
+        // check.
+        let mut tx = match self.authority.pool.begin().await {
+            Ok(tx) => tx,
+            Err(_) => return Err(frame_spi_error()),
+        };
+        if let SpokeResult::Reject(reject) = authorize_knowledge_at(
+            &mut tx,
+            self.principal.principal_id.as_str(),
+            &SpaceId::new(mind_id),
+            &["knowledge_read"],
+            authorization_time,
+        )
+        .await
+        {
+            return Err(mindcore_spi::SpiError::Settlement(reject));
+        }
+        if tx.commit().await.is_err() {
+            return Err(frame_spi_error());
+        }
         // The collection's projection must exist before the first snapshot: the decision ensures
         // it too, and a projection created between the two derivations would read as a moved set.
         if let SpokeResult::Reject(reject) = MindKnowledgePort::ensure_collection(
@@ -799,6 +820,100 @@ mod tests {
         };
         assert_eq!(composition.authority().tenant, "acme");
         assert_eq!(composition.principal().principal_id.as_str(), "test");
+    }
+
+    /// A caller whose grant lacks `knowledge_read` causes no projection write: the grant is
+    /// verified before the catch-up, so an unauthorized caller never triggers one.
+    #[tokio::test]
+    async fn an_unauthorized_caller_causes_no_projection_write() {
+        use mindcore_base::boundary::CallerId;
+        use mindcore_base::ids::MindId;
+        use mindcore_spi::frame::FrameSession;
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let authorities = Arc::new(
+            match TenantAuthorities::open(temp.path().join("root")).await {
+                SpokeResult::Ok(value) => value,
+                SpokeResult::Reject(error) => panic!("{error:?}"),
+            },
+        );
+        let authority = match authorities.for_tenant("acme").await {
+            SpokeResult::Ok(value) => value,
+            SpokeResult::Reject(error) => panic!("{error:?}"),
+        };
+        let _store =
+            mindcore_sqlite::MindStore::open(&authority.directory.join("authority.sqlite3"))
+                .await
+                .unwrap();
+        let mut tx = authority.pool.begin().await.unwrap();
+        match mindcore_sqlite::minds::create(
+            &mut tx,
+            &mindcore_sqlite::minds::CreateMind {
+                mind_id: Some(MindId::new("mind")),
+                display_name: None,
+                owner: CallerId::new("test"),
+            },
+        )
+        .await
+        {
+            SpokeResult::Ok(_) => {}
+            SpokeResult::Reject(reject) => panic!("{reject:?}"),
+        }
+        tx.commit().await.unwrap();
+        let collection = mindcore_sqlite::minds::knowledge_collection_of(&MindId::new("mind"));
+        // A document the collection's catch-up would project, if it were ever allowed to run.
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
+        let documents = match repos.for_tenant("acme").await {
+            SpokeResult::Ok(store) => store,
+            SpokeResult::Reject(reject) => panic!("{reject:?}"),
+        };
+        let document = DocumentRef {
+            collection: collection.clone(),
+            entry_id: "spec.doc".into(),
+        };
+        let attempt = documents.begin_attempt().await.unwrap();
+        let staged = documents
+            .stage(StageRequest {
+                document: &document,
+                path: "docs/spec.doc.md",
+                bytes: b"---\ncanonical_path: docs/spec.doc.md\nsummary: Spec\n---\n\n# Spec\n\n## Rule {#rule kind=rule}\n\nKeep this.\n",
+                expected_base: None,
+                attempt: &attempt,
+            })
+            .await
+            .unwrap();
+        documents.publish(&attempt, &staged).await.unwrap();
+        // The caller keeps a live grant, but not `knowledge_read`.
+        sqlx::query(
+            "UPDATE memory_grants SET capabilities_json = '[\"recall\"]' \
+             WHERE space_id = 'mind' AND principal_id = 'test'",
+        )
+        .execute(&authority.pool)
+        .await
+        .expect("the narrowed grant");
+
+        let composition =
+            match FrameComposition::for_authenticated_principal(principal("acme"), &repos).await {
+                SpokeResult::Ok(value) => value,
+                SpokeResult::Reject(error) => panic!("{error:?}"),
+            };
+        match composition.admit("mind").await {
+            Err(mindcore_spi::SpiError::Settlement(refusal)) => {
+                assert_eq!(refusal.code, SpokeRejectCode::NotAuthorized)
+            }
+            Ok(_) => panic!("a caller without knowledge_read must be refused"),
+            Err(other) => panic!("{other:?}"),
+        }
+        let projected: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM documents WHERE collection = ?")
+                .bind(&collection)
+                .fetch_one(&authority.pool)
+                .await
+                .expect("the projection count");
+        assert_eq!(
+            projected, 0,
+            "an unauthorized caller must not cause a projection write"
+        );
     }
 
     /// SEC-01: a disclosure retired between the admission decision and the read-set snapshot
