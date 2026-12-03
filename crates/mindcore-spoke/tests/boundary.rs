@@ -111,10 +111,12 @@ fn unexpected_write_declarations(root: &Path) -> Vec<String> {
                 .map(|line| line.split("//").next().unwrap())
                 .collect::<Vec<_>>()
                 .join("\n");
-            let tokens: Vec<_> = identifiers(&code).chain(std::iter::once("")).collect();
-            for tokens in tokens.windows(4) {
+            let tokens: Vec<_> = identifiers(&code).chain(["", ""]).collect();
+            for tokens in tokens.windows(5) {
                 let declaration = match tokens {
-                    ["pub", "fn", name, ..] | ["pub", "async", "fn", name] => name
+                    ["pub", "fn", name, ..]
+                    | ["pub", "async" | "unsafe" | "const", "fn", name, ..]
+                    | ["pub", "async" | "const", "unsafe", "fn", name] => name
                         .split('_')
                         .any(|part| verbs.contains(&part))
                         .then_some(*name),
@@ -198,11 +200,12 @@ fn all_kernel_sources_reject_new_write_declarations() {
     for name in CRATES {
         fs::create_dir_all(temp.path().join(name).join("src")).unwrap();
     }
-    fs::write(temp.path().join("mindcore-base/src/other.rs"), "pub async fn publish_secret() {}\npub fn database() -> SqlitePool { todo!() }\npub struct Storage { pub file: File }\npub trait Extra { fn write_extra(&self); }").unwrap();
+    fs::write(temp.path().join("mindcore-base/src/other.rs"), "pub async fn publish_secret() {}\npub unsafe fn delete_secret() {}\npub fn database() -> SqlitePool { todo!() }\npub struct Storage { pub file: File }\npub trait Extra { fn write_extra(&self); }").unwrap();
     assert_eq!(
         unexpected_write_declarations(temp.path()),
         [
             "mindcore-base/src/other.rs: publish_secret",
+            "mindcore-base/src/other.rs: delete_secret",
             "mindcore-base/src/other.rs: file",
             "mindcore-base/src/other.rs: database",
             "mindcore-base/src/other.rs: write_extra",
