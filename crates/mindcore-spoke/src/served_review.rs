@@ -309,6 +309,7 @@ impl MindReviewDecisions {
     /// advanced in between, the owner is put back and the call refuses.
     pub async fn reanchor(
         &self,
+        port: &MindKnowledgePort,
         principal: &Principal,
         scope: &Scope,
         document: &DocumentRef,
@@ -557,13 +558,9 @@ impl MindReviewDecisions {
         if let SpokeResult::Reject(reject) = set_anchor(&mut entry, document, target, &generation) {
             return SpokeResult::Reject(reject);
         }
-        let written = match MindKnowledgePort::put_scoped_knowledge_entry_in_tx(
-            &mut tx,
-            scope,
-            entry,
-            Some(revision),
-        )
-        .await
+        let written = match port
+            .put_scoped_knowledge_entry_in_tx(&mut tx, scope, entry, Some(revision))
+            .await
         {
             SpokeResult::Ok(written) => written.revision.unwrap_or(revision + 1),
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -1034,12 +1031,16 @@ mod tests {
     use mindcore_base::ids::MindId;
     use mindcore_spi::knowledge::{DocumentRef, DocumentStore, StageRequest};
     use mindcore_sqlite::minds::{knowledge_collection_of, CreateMind};
-    use mindcore_sqlite::{MindStore, TenantAuthorities};
+    use mindcore_sqlite::{MindStore, RoutedKnowledgeStore, TenantAuthorities};
     use spoke_schemas::knowledge_entry::{KnowledgeEntryBody, KnowledgeEntryCanonicalName};
     use spoke_schemas::{KnowledgeEntry, Principal, Scope};
 
     use super::*;
     use crate::entry::TenantRepos;
+    use crate::ScopedKnowledgeBoundary;
+    use async_trait::async_trait;
+    use mindcore_sqlite::ScopedKnowledgePortInTx;
+    use spoke_operations::ScopedKnowledgePort;
 
     const TENANT: &str = "acme";
     const MIND: &str = "spc_wren";
@@ -1176,6 +1177,17 @@ mod tests {
 
         fn review(&self) -> MindReviewDecisions {
             MindReviewDecisions::new(Arc::clone(&self.authorities), Arc::clone(&self.repos))
+        }
+
+        /// The configured boundary the re-anchor writes through.
+        fn port(&self) -> MindKnowledgePort {
+            let routed = Arc::new(RoutedKnowledgeStore::new(Arc::clone(&self.authorities)));
+            MindKnowledgePort::new(
+                Arc::clone(&self.authorities),
+                Arc::clone(&self.repos),
+                routed.clone(),
+                routed,
+            )
         }
 
         async fn seed_owner(&self, anchor: Value) {
@@ -1461,6 +1473,7 @@ mod tests {
         let fixture = Fixture::open().await;
         let (key, target) = key_and_target(&fixture).await;
         let review = fixture.review();
+        let port = fixture.port();
         let caller = principal();
         let request_scope = scope();
         let document = fixture.document();
@@ -1468,7 +1481,7 @@ mod tests {
         let (arrived, mut reached) = unbounded_channel();
         let (release, parked) = unbounded_channel();
         faults::arm(arrived, parked);
-        let reanchor = review.reanchor(&caller, &request_scope, &document, &key, &target);
+        let reanchor = review.reanchor(&port, &caller, &request_scope, &document, &key, &target);
         let publish = async {
             let _ = reached.recv().await;
             fixture.publish(&bytes("alpha body, revised again")).await;
@@ -1499,6 +1512,7 @@ mod tests {
         let fixture = Fixture::open().await;
         let (key, target) = key_and_target(&fixture).await;
         let review = fixture.review();
+        let port = fixture.port();
         let caller = principal();
         let request_scope = scope();
         let document = fixture.document();
@@ -1506,7 +1520,7 @@ mod tests {
         let (arrived, mut reached) = unbounded_channel();
         let (release, parked) = unbounded_channel();
         faults::arm_post_write(arrived, parked);
-        let reanchor = review.reanchor(&caller, &request_scope, &document, &key, &target);
+        let reanchor = review.reanchor(&port, &caller, &request_scope, &document, &key, &target);
         let publish = async {
             let _ = reached.recv().await;
             fixture.publish(&bytes("alpha body, revised again")).await;
@@ -1537,6 +1551,7 @@ mod tests {
         let fixture = Fixture::open().await;
         let (key, target) = key_and_target(&fixture).await;
         let review = fixture.review();
+        let port = fixture.port();
         let caller = principal();
         let request_scope = scope();
         let document = fixture.document();
@@ -1546,7 +1561,7 @@ mod tests {
         faults::arm_post_write(arrived, parked);
         let crash = tokio::time::timeout(
             std::time::Duration::from_millis(50),
-            review.reanchor(&caller, &request_scope, &document, &key, &target),
+            review.reanchor(&port, &caller, &request_scope, &document, &key, &target),
         )
         .await;
         assert!(crash.is_err(), "the call was dropped inside its guard");
@@ -1567,7 +1582,7 @@ mod tests {
 
         let reanchored = expect_ok(
             review
-                .reanchor(&caller, &request_scope, &document, &key, &target)
+                .reanchor(&port, &caller, &request_scope, &document, &key, &target)
                 .await,
             "the retry after the crash",
         );
@@ -1596,6 +1611,7 @@ mod tests {
         faults::arm(arrived, parked);
         let first = {
             let review = fixture.review();
+            let port = fixture.port();
             let caller = caller.clone();
             let request_scope = request_scope.clone();
             let document = document.clone();
@@ -1603,13 +1619,14 @@ mod tests {
             let target = target.clone();
             tokio::spawn(async move {
                 review
-                    .reanchor(&caller, &request_scope, &document, &key, &target)
+                    .reanchor(&port, &caller, &request_scope, &document, &key, &target)
                     .await
             })
         };
         let _ = reached.recv().await;
         let mut second = {
             let review = fixture.review();
+            let port = fixture.port();
             let caller = caller.clone();
             let request_scope = request_scope.clone();
             let document = document.clone();
@@ -1617,7 +1634,7 @@ mod tests {
             let target = target.clone();
             tokio::spawn(async move {
                 review
-                    .reanchor(&caller, &request_scope, &document, &key, &target)
+                    .reanchor(&port, &caller, &request_scope, &document, &key, &target)
                     .await
             })
         };
@@ -1666,7 +1683,14 @@ mod tests {
         let refused = expect_refused(
             fixture
                 .review()
-                .reanchor(&principal(), &scope(), &fixture.document(), &key, &target)
+                .reanchor(
+                    &fixture.port(),
+                    &principal(),
+                    &scope(),
+                    &fixture.document(),
+                    &key,
+                    &target,
+                )
                 .await,
             "a foreign anchor at the target",
         );
@@ -1694,7 +1718,14 @@ mod tests {
         let reanchored = expect_ok(
             fixture
                 .review()
-                .reanchor(&principal(), &scope(), &fixture.document(), &key, &target)
+                .reanchor(
+                    &fixture.port(),
+                    &principal(),
+                    &scope(),
+                    &fixture.document(),
+                    &key,
+                    &target,
+                )
                 .await,
             "the retry of a migrated operation",
         );
@@ -1717,6 +1748,100 @@ mod tests {
         assert_eq!(fixture.count("finding_review_decisions").await, 1);
     }
 
+    /// One store wrapper that counts the in-transaction writes reaching it.
+    struct Recording {
+        inner: Arc<dyn ScopedKnowledgeBoundary>,
+        seen: Arc<std::sync::Mutex<usize>>,
+    }
+
+    #[async_trait]
+    impl ScopedKnowledgePort for Recording {
+        async fn get_scoped_knowledge_entry(
+            &self,
+            scope: &Scope,
+            entry_id: &str,
+        ) -> SpokeResult<KnowledgeEntry> {
+            self.inner.get_scoped_knowledge_entry(scope, entry_id).await
+        }
+
+        async fn put_scoped_knowledge_entry(
+            &self,
+            scope: &Scope,
+            entry: KnowledgeEntry,
+            expected_base_revision: Option<u64>,
+        ) -> SpokeResult<KnowledgeEntry> {
+            self.inner
+                .put_scoped_knowledge_entry(scope, entry, expected_base_revision)
+                .await
+        }
+
+        async fn list_scoped_knowledge_entries(
+            &self,
+            scope: &Scope,
+        ) -> SpokeResult<Vec<KnowledgeEntry>> {
+            self.inner.list_scoped_knowledge_entries(scope).await
+        }
+    }
+
+    #[async_trait]
+    impl ScopedKnowledgePortInTx for Recording {
+        async fn put_scoped_knowledge_entry_in_tx(
+            &self,
+            transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+            scope: &Scope,
+            entry: KnowledgeEntry,
+            expected_base_revision: Option<u64>,
+        ) -> SpokeResult<KnowledgeEntry> {
+            *self.seen.lock().expect("the recorder") += 1;
+            self.inner
+                .put_scoped_knowledge_entry_in_tx(transaction, scope, entry, expected_base_revision)
+                .await
+        }
+    }
+
+    /// The re-anchor writes through the configured port's wrapped store: a wrapper around that store
+    /// sees the in-transaction write, so the path is the boundary and not a bypass.
+    #[tokio::test]
+    async fn a_configured_wrapper_observes_the_reanchors_write() {
+        let _guard = fault_guard().await;
+        let fixture = Fixture::open().await;
+        let (key, target) = key_and_target(&fixture).await;
+        let seen = Arc::new(std::sync::Mutex::new(0usize));
+        let routed = Arc::new(RoutedKnowledgeStore::new(Arc::clone(&fixture.authorities)));
+        let wrapper: Arc<dyn ScopedKnowledgeBoundary> = Arc::new(Recording {
+            inner: routed.clone(),
+            seen: Arc::clone(&seen),
+        });
+        let port = MindKnowledgePort::new(
+            Arc::clone(&fixture.authorities),
+            Arc::clone(&fixture.repos),
+            wrapper,
+            routed.clone(),
+        );
+
+        let reanchored = expect_ok(
+            fixture
+                .review()
+                .reanchor(
+                    &port,
+                    &principal(),
+                    &scope(),
+                    &fixture.document(),
+                    &key,
+                    &target,
+                )
+                .await,
+            "the re-anchor through the configured wrapper",
+        );
+        assert_eq!(reanchored.revision, 2);
+        assert_eq!(
+            *seen.lock().expect("the recorder"),
+            1,
+            "the configured wrapper's in-transaction write received the re-anchor"
+        );
+        assert_eq!(fixture.owner_row("ke_fact").await.1, 2);
+    }
+
     /// Two reviewers that both probe before the operation exists: the one that enters the guard first
     /// opens it, and the other — whose probe saw nothing — is refused by the recorded reviewer and
     /// records nothing.
@@ -1727,6 +1852,7 @@ mod tests {
         let (key, target) = key_and_target(&fixture).await;
         fixture.grant_named("p_other").await;
         let review = fixture.review();
+        let port = fixture.port();
         let document = fixture.document();
 
         let (arrived, mut reached) = unbounded_channel();
@@ -1734,11 +1860,12 @@ mod tests {
         faults::arm_before_guard(arrived, parked);
         let caller = principal();
         let request_scope = scope();
-        let first = review.reanchor(&caller, &request_scope, &document, &key, &target);
+        let first = review.reanchor(&port, &caller, &request_scope, &document, &key, &target);
         let second = async {
             let _ = reached.recv().await;
             let answer = review
                 .reanchor(
+                    &port,
                     &principal_named("p_other"),
                     &scope_named("p_other"),
                     &document,
@@ -1783,10 +1910,11 @@ mod tests {
         let fixture = Fixture::open().await;
         let (key, target) = key_and_target(&fixture).await;
         let review = fixture.review();
+        let port = fixture.port();
         let document = fixture.document();
         expect_ok(
             review
-                .reanchor(&principal(), &scope(), &document, &key, &target)
+                .reanchor(&port, &principal(), &scope(), &document, &key, &target)
                 .await,
             "the recorded re-anchor",
         );
@@ -1795,6 +1923,7 @@ mod tests {
         let refused = expect_refused(
             review
                 .reanchor(
+                    &port,
                     &principal(),
                     &scope(),
                     &document,
@@ -1825,7 +1954,14 @@ mod tests {
         let refused = expect_refused(
             fixture
                 .review()
-                .reanchor(&principal(), &scope(), &fixture.document(), &key, &target)
+                .reanchor(
+                    &fixture.port(),
+                    &principal(),
+                    &scope(),
+                    &fixture.document(),
+                    &key,
+                    &target,
+                )
                 .await,
             "a crashed operation whose head advanced",
         );

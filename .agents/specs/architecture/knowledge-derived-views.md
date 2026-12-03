@@ -229,11 +229,14 @@ that names the target with no operation behind it refuses (`ALREADY_AT_TARGET`).
 
 The whole re-anchor runs inside one `BEGIN IMMEDIATE` transaction that holds the claim: the claim is
 taken, the owner is written, the head is checked and the record is written, and only then does the
-transaction commit. The owner write is the ordinary boundary's —
-`MindKnowledgePort::put_scoped_knowledge_entry_in_tx` runs the served put's own body (the caller's
-grant, the registered route, the disclosure predicate and the revision fence) on the guard's
-transaction, so the review flow adds no second served write path; a document-typed entry refuses
-there, because the write gate is the document writer and it cannot join a caller's transaction. A second call cannot enter those steps until it does — the claim is the
+transaction commit. The owner write is the ordinary boundary's, on the guard's transaction:
+`MindKnowledgePort::put_scoped_knowledge_entry_in_tx` is the port instance's own method — it checks the
+caller's grant and dispatches to the configured store's in-transaction write
+(`ScopedKnowledgePortInTx`, implemented by the routed store and by the split port that routes to it),
+which runs the served put's body (registered route, disclosure predicate, revision fence). A wrapper
+around the configured store therefore sees the re-anchor's write, and the review flow adds no second
+served write path. A document-typed entry refuses there, because the write gate is the document
+writer and it cannot join a caller's transaction. A second call cannot enter those steps until it does — the claim is the
 transaction, not a value written beside it — so a check-then-act window no longer exists. A crash or a
 refusal rolls the claim, the owner write and the decision back together: nothing is finished that was
 not committed, and no compensating write is ever needed (the head read after the write answers a
@@ -358,8 +361,9 @@ binding does not depend on a ref that publication cleans up.
   the core plan's `0005` (compass D17).
 - Statements: `crates/mindcore-sqlite/src/derived_views.rs` (a new module; `lib.rs:3-11` declares
   none today). The served put's body is `knowledge.rs::put_entry_in`, run by
-  `RoutedKnowledgeStore::served_put` inside the transaction it opens and by
-  `MindKnowledgePort::put_scoped_knowledge_entry_in_tx` inside the re-anchor's guard.
+  `RoutedKnowledgeStore::served_put` inside the transaction it opens and by the store's
+  `ScopedKnowledgePortInTx` implementation, which the port's
+  `put_scoped_knowledge_entry_in_tx` reaches inside the re-anchor's guard.
 - Container derivation and cache identity: `crates/mindcore-spoke/src/entry/container.rs` (new;
   `entry/mod.rs:4-13` declares none).
 - Evidence computation and successor refresh: `crates/mindcore-spoke/src/entry/evidence.rs` (new).

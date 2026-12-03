@@ -1409,6 +1409,38 @@ fn stale<T>(entry_id: &str, expected: Option<u64>, stored: Option<u64>) -> Spoke
     )
 }
 
+/// The served write boundary, carried onto a transaction the caller already holds.
+///
+/// The same put [`ScopedKnowledgePort::put_scoped_knowledge_entry`] runs, for a face that must hold
+/// one guard across the write and the records beside it (the review flow's re-anchor). It is an
+/// instance method of the configured store, so a wrapper around that store sees the call and the
+/// face keeps the boundary's contract rather than reaching for a writer of its own.
+#[async_trait]
+pub trait ScopedKnowledgePortInTx: Send + Sync {
+    async fn put_scoped_knowledge_entry_in_tx(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        scope: &Scope,
+        entry: KnowledgeEntry,
+        expected_base_revision: Option<u64>,
+    ) -> SpokeResult<KnowledgeEntry>;
+}
+
+#[async_trait]
+impl ScopedKnowledgePortInTx for RoutedKnowledgeStore {
+    /// The routed store's put, on the caller's transaction: the registered collection, the
+    /// disclosure predicate, the anchor rules and the store's revision fence.
+    async fn put_scoped_knowledge_entry_in_tx(
+        &self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        scope: &Scope,
+        entry: KnowledgeEntry,
+        expected_base_revision: Option<u64>,
+    ) -> SpokeResult<KnowledgeEntry> {
+        put_entry_in(transaction, scope, entry, expected_base_revision).await
+    }
+}
+
 /// One served write on the caller's transaction: the registered route, the disclosure predicate and
 /// the anchor rules are judged before the store can reveal a revision.
 ///

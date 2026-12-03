@@ -20,6 +20,7 @@ use mindcore_spoke::entry::split::{
     request_digest, SplitKnowledgePort, DOCUMENT_LABEL_INVALID, DOCUMENT_TYPE,
 };
 use mindcore_spoke::entry::{intent, TenantRepos};
+use mindcore_spoke::ScopedKnowledgeBoundary;
 use mindcore_sqlite::entry::{
     read_claim, read_intent, AdmittedTarget, ClaimState, IntentState, NewIntent, TargetOperation,
     LEGACY_OCCUPIED,
@@ -102,7 +103,7 @@ impl Fixture {
                 "activate the tenant",
             );
         }
-        let legacy: Arc<dyn ScopedKnowledgePort + Send + Sync> =
+        let legacy: Arc<dyn ScopedKnowledgeBoundary> =
             Arc::new(RoutedKnowledgeStore::new(Arc::clone(&authorities)));
         let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
         Self {

@@ -2576,11 +2576,11 @@ mod tests {
     };
     use mindcore_sqlite::minds::{knowledge_collection_of, CreateMind};
     use mindcore_sqlite::{bind_caller, RoutedKnowledgeStore, TenantAuthorities, TenantDb};
-    use spoke_operations::ScopedKnowledgePort;
     use tempfile::TempDir;
 
     use crate::entry::split::SplitKnowledgePort;
     use crate::entry::TenantRepos;
+    use crate::served_knowledge::ScopedKnowledgeBoundary;
     use crate::MemoryWorkflowBinding;
 
     const TENANT: &str = "acme";
@@ -2668,7 +2668,7 @@ mod tests {
             legacy.clone(),
             Arc::clone(&repos),
         ));
-        let store: Arc<dyn ScopedKnowledgePort + Send + Sync> = split;
+        let store: Arc<dyn ScopedKnowledgeBoundary> = split;
         let port = MindKnowledgePort::new(Arc::clone(&authorities), repos, store, legacy);
         FactsFixture {
             _dir: dir,

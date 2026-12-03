@@ -17,10 +17,10 @@ use mindcore_base::ids::MindId;
 use mindcore_knowledge::store::GitDocumentStore;
 use mindcore_spi::knowledge::{DocumentRef, DocumentStore, StageRequest};
 use mindcore_spoke::entry::TenantRepos;
-use mindcore_spoke::{AnchorTarget, MindReviewDecisions, Reanchored};
+use mindcore_spoke::{AnchorTarget, MindKnowledgePort, MindReviewDecisions, Reanchored};
 use mindcore_sqlite::derived_views::{read_decisions, Decision, DecisionStatus, FindingKey};
 use mindcore_sqlite::minds::{knowledge_collection_of, CreateMind};
-use mindcore_sqlite::{MindStore, TenantAuthorities};
+use mindcore_sqlite::{MindStore, RoutedKnowledgeStore, TenantAuthorities};
 use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
 use spoke_schemas::knowledge_entry::{KnowledgeEntryBody, KnowledgeEntryCanonicalName};
 use spoke_schemas::{KnowledgeEntry, Principal, Scope};
@@ -142,6 +142,17 @@ impl Harness {
     /// The served review face over this harness's authority and document-store caches.
     fn review(&self) -> MindReviewDecisions {
         MindReviewDecisions::new(Arc::clone(&self.authorities), Arc::clone(&self.repos))
+    }
+
+    /// The configured boundary the re-anchor writes through.
+    fn port(&self) -> MindKnowledgePort {
+        let routed = Arc::new(RoutedKnowledgeStore::new(Arc::clone(&self.authorities)));
+        MindKnowledgePort::new(
+            Arc::clone(&self.authorities),
+            Arc::clone(&self.repos),
+            routed.clone(),
+            routed,
+        )
     }
 
     async fn publish(&self, body: &[u8]) -> u64 {
@@ -646,6 +657,7 @@ async fn a_reanchor_writes_the_owner_through_the_boundary_and_records_the_decisi
         harness
             .review()
             .reanchor(
+                &harness.port(),
                 &principal_of(REVIEWER),
                 &bound_scope(REVIEWER),
                 &harness.document(),
@@ -709,6 +721,7 @@ async fn a_reanchor_writes_the_owner_through_the_boundary_and_records_the_decisi
         harness
             .review()
             .reanchor(
+                &harness.port(),
                 &principal_of(REVIEWER),
                 &bound_scope(REVIEWER),
                 &harness.document(),
@@ -774,6 +787,7 @@ async fn a_reanchor_refuses_a_stale_target_and_a_record_owner() {
         harness
             .review()
             .reanchor(
+                &harness.port(),
                 &principal_of(REVIEWER),
                 &bound_scope(REVIEWER),
                 &harness.document(),
@@ -798,6 +812,7 @@ async fn a_reanchor_refuses_a_stale_target_and_a_record_owner() {
         harness
             .review()
             .reanchor(
+                &harness.port(),
                 &principal_of(REVIEWER),
                 &bound_scope(REVIEWER),
                 &harness.document(),
@@ -823,6 +838,7 @@ async fn a_reanchor_refuses_a_stale_target_and_a_record_owner() {
         harness
             .review()
             .reanchor(
+                &harness.port(),
                 &principal_of(REVIEWER),
                 &bound_scope(READER),
                 &harness.document(),
@@ -926,6 +942,7 @@ async fn a_reanchored_decision_survives_a_full_rebuild() {
         harness
             .review()
             .reanchor(
+                &harness.port(),
                 &principal_of(REVIEWER),
                 &bound_scope(REVIEWER),
                 &harness.document(),
@@ -1037,6 +1054,7 @@ async fn a_document_outside_the_read_set_has_no_review_state() {
         harness
             .review()
             .reanchor(
+                &harness.port(),
                 &principal_of(REVIEWER),
                 &bound_scope(REVIEWER),
                 &document,
@@ -1114,6 +1132,7 @@ async fn a_foreign_owner_is_not_review_state() {
         harness
             .review()
             .reanchor(
+                &harness.port(),
                 &principal_of(REVIEWER),
                 &bound_scope(REVIEWER),
                 &harness.document(),
@@ -1180,6 +1199,7 @@ async fn a_reanchor_refuses_a_forged_key_and_an_unrelated_anchor_move() {
         harness
             .review()
             .reanchor(
+                &harness.port(),
                 &principal_of(REVIEWER),
                 &bound_scope(REVIEWER),
                 &harness.document(),
@@ -1204,6 +1224,7 @@ async fn a_reanchor_refuses_a_forged_key_and_an_unrelated_anchor_move() {
         harness
             .review()
             .reanchor(
+                &harness.port(),
                 &principal_of(REVIEWER),
                 &bound_scope(REVIEWER),
                 &harness.document(),
@@ -1244,6 +1265,7 @@ async fn another_reviewer_cannot_replay_a_reanchor() {
         harness
             .review()
             .reanchor(
+                &harness.port(),
                 &principal_of(REVIEWER),
                 &bound_scope(REVIEWER),
                 &harness.document(),
@@ -1258,6 +1280,7 @@ async fn another_reviewer_cannot_replay_a_reanchor() {
         harness
             .review()
             .reanchor(
+                &harness.port(),
                 &principal_of(READER),
                 &bound_scope(READER),
                 &harness.document(),

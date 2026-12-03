@@ -36,7 +36,7 @@ use mindcore_sqlite::entry::{read_claim, Claim, ClaimTarget};
 use mindcore_sqlite::retrieval::SqliteRetrieval;
 use mindcore_sqlite::{
     admitted_collections_in, bound_caller, bound_tenant, candidate_versions_in, disclosed_head_in,
-    validate_admission_scope, TenantAuthorities, TenantDb,
+    validate_admission_scope, ScopedKnowledgePortInTx, TenantAuthorities, TenantDb,
 };
 use spoke_operations::{
     filter_knowledge_entries_by_scope, spoke_reject, GrantRequirement, ScopedKnowledgePort,
@@ -52,6 +52,21 @@ use crate::entry::evidence::{self, Gap, Unclassifiable};
 use crate::entry::routing::{self, Reading};
 use crate::entry::TenantRepos;
 use crate::{KNOWLEDGE_READ, KNOWLEDGE_WRITE};
+
+/// The served write boundary a face holds: the three-method scoped port and the transaction-carrying
+/// write in one object.
+///
+/// A Rust trait object may name only one non-auto trait, so the two served capabilities are combined
+/// once here and every configured store speaks through it; an implementation of both is a boundary.
+pub trait ScopedKnowledgeBoundary:
+    ScopedKnowledgePort + ScopedKnowledgePortInTx + Send + Sync
+{
+}
+
+impl<T: ScopedKnowledgePort + ScopedKnowledgePortInTx + Send + Sync + ?Sized>
+    ScopedKnowledgeBoundary for T
+{
+}
 
 /// The one answer every authorization failure of the served faces gives: Connect's own
 /// admission-deny message, so a refusal for want of a capability is the same bytes as a refusal
@@ -140,7 +155,7 @@ pub struct MindKnowledgePort {
     /// the pair is judged once, at construction, and a cache over another root leaves no store to
     /// project through rather than two roots to read across (`entry/split.rs`, QC1-R2-01).
     repos: Option<Arc<TenantRepos>>,
-    store: Arc<dyn ScopedKnowledgePort + Send + Sync>,
+    store: Arc<dyn ScopedKnowledgeBoundary>,
     /// The one-method revocation seam beside the three-method scoped port. Revocation is Fact-only,
     /// so it reaches the routed storage store directly rather than the document write split.
     revocation: Arc<dyn KnowledgeRevocation + Send + Sync>,
@@ -158,7 +173,7 @@ impl MindKnowledgePort {
     pub fn new(
         authorities: Arc<TenantAuthorities>,
         repos: Arc<TenantRepos>,
-        store: Arc<dyn ScopedKnowledgePort + Send + Sync>,
+        store: Arc<dyn ScopedKnowledgeBoundary>,
         revocation: Arc<dyn KnowledgeRevocation + Send + Sync>,
     ) -> Self {
         let repos = Arc::ptr_eq(&authorities, repos.authorities()).then_some(repos);
@@ -170,23 +185,21 @@ impl MindKnowledgePort {
         }
     }
 
-    /// The ordinary put on the caller's transaction: the served write's own body — the caller's live
-    /// grant, the route and disclosure rules, the store's revision fence — run without opening a
-    /// transaction of its own.
+    /// The ordinary put on the caller's transaction: the same boundary `put_scoped_knowledge_entry`
+    /// runs — this port's own grant check, then the configured store's write — executed on a
+    /// transaction the caller already holds.
     ///
     /// A face that must hold one guard across the write and the records beside it (the review flow's
-    /// re-anchor, whose claim, write and decision are one commit) runs this inside its transaction.
-    /// One body, two transaction owners. A document refuses: its write is the gate's, and the gate
-    /// cannot join a caller's transaction.
+    /// re-anchor, whose claim, write and decision are one commit) calls it on its port instance, so the
+    /// configured store — and every wrapper around it — sees the write. One body, two transaction
+    /// owners.
     pub async fn put_scoped_knowledge_entry_in_tx(
+        &self,
         transaction: &mut Transaction<'_, Sqlite>,
         scope: &Scope,
         entry: KnowledgeEntry,
         expected_base_revision: Option<u64>,
     ) -> SpokeResult<KnowledgeEntry> {
-        if entry.entry_type == crate::entry::split::DOCUMENT_TYPE {
-            return crate::entry::split::document_in_transaction(&entry.entry_id);
-        }
         let Some(principal) = mindcore_sqlite::bound_caller(scope) else {
             return refuse();
         };
@@ -201,7 +214,9 @@ impl MindKnowledgePort {
         {
             return SpokeResult::Reject(reject);
         }
-        mindcore_sqlite::put_entry_in(transaction, scope, entry, expected_base_revision).await
+        self.store
+            .put_scoped_knowledge_entry_in_tx(transaction, scope, entry, expected_base_revision)
+            .await
     }
 
     /// The authenticated batch context: this port's own selected tenant authority and the
@@ -2341,6 +2356,19 @@ mod tests {
             &self,
             _scope: &Scope,
         ) -> SpokeResult<Vec<KnowledgeEntry>> {
+            refuse()
+        }
+    }
+
+    #[async_trait]
+    impl ScopedKnowledgePortInTx for UnusedStore {
+        async fn put_scoped_knowledge_entry_in_tx(
+            &self,
+            _transaction: &mut Transaction<'_, Sqlite>,
+            _scope: &Scope,
+            _entry: KnowledgeEntry,
+            _expected_base_revision: Option<u64>,
+        ) -> SpokeResult<KnowledgeEntry> {
             refuse()
         }
     }

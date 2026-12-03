@@ -25,9 +25,9 @@ pub use knowledge::{
     load_retirement_entry, principal_tenant, prune_entry_history, put_entry_in,
     read_carrier_header, read_entry, read_entry_at_revision, retirement_successors_of,
     validate_admission_scope, write_entry, CarrierHeader, KnowledgeEntryLifecycle, PruneReport,
-    RoutedKnowledgeStore, ScopedKnowledgeStore, CALLER_MEMBER, CALLER_NAMESPACE,
-    DOCUMENT_NAMESPACE_RESERVED, DOCUMENT_PREFIX, PRINCIPAL_NAMESPACE, SERVED_KNOWLEDGE_LIST_LIMIT,
-    SESSION_MEMBER, TENANT_MEMBER,
+    RoutedKnowledgeStore, ScopedKnowledgePortInTx, ScopedKnowledgeStore, CALLER_MEMBER,
+    CALLER_NAMESPACE, DOCUMENT_NAMESPACE_RESERVED, DOCUMENT_PREFIX, PRINCIPAL_NAMESPACE,
+    SERVED_KNOWLEDGE_LIST_LIMIT, SESSION_MEMBER, TENANT_MEMBER,
 };
 pub use repository::{
     decodable_grants, MemoryExportRow, MemoryImportRow, MemoryReceiptSummary,
