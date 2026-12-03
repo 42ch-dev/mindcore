@@ -12,11 +12,11 @@ use sqlx::{AssertSqlSafe, SqlitePool};
 use tempfile::TempDir;
 
 use mindcore_sqlite::derived_views::{
-    begin_reanchor, claim_reanchor, clear_reanchor, finish_reanchor, read_cache_identity,
-    read_decisions, read_inbound, read_inbound_by_source, read_reanchor, read_review_items,
-    release_reanchor, replace_evidence, replace_inbound, replace_supersedes, write_cache_identity,
-    write_cited_shapes, write_decision, CacheIdentity, Cited, CitedShape, Decision, DecisionStatus,
-    Evidence, FindingKey, Inbound, Owner, ReanchorOperation, ReanchorState, Supersedes,
+    begin_reanchor, claim_reanchor, finish_reanchor, read_cache_identity, read_decisions,
+    read_inbound, read_inbound_by_source, read_reanchor, read_review_items, replace_evidence,
+    replace_inbound, replace_supersedes, write_cache_identity, write_cited_shapes, write_decision,
+    CacheIdentity, Cited, CitedShape, Decision, DecisionStatus, Evidence, FindingKey, Inbound,
+    Owner, ReanchorOperation, ReanchorState, Supersedes,
 };
 use mindcore_sqlite::projection::{drop_derived, record_refresh, DERIVED_SET};
 use mindcore_sqlite::MindStore;
@@ -646,10 +646,10 @@ async fn migration_0016_adds_the_operation_record_beside_the_decisions() {
     pool.close().await;
 }
 
-/// One operation is claimed once, each claim carries its own fencing token, and a written operation is
-/// never claimed, released or cleared.
+/// One operation is claimed once *inside the caller's transaction*, each claim carries its own
+/// fencing token, a former token finishes nothing, and a written operation is never claimed again.
 #[tokio::test]
-async fn a_reanchor_operation_is_claimed_once_and_a_written_one_is_never_cleared() {
+async fn a_reanchor_operation_is_claimed_once_inside_the_callers_transaction() {
     let (_temp, pool) = store().await;
     let key = FindingKey::new(
         &Owner::Fact {
@@ -677,97 +677,78 @@ async fn a_reanchor_operation_is_claimed_once_and_a_written_one_is_never_cleared
         started_at: "2026-12-01T10:00:00.000000000Z".to_string(),
         finished_at: None,
     };
-    assert!(
-        begin_reanchor(&pool, &operation)
-            .await
-            .expect_result("the opening write"),
-        "the key was open"
-    );
-    assert!(
-        !begin_reanchor(&pool, &operation)
-            .await
-            .expect_result("the repeated opening write"),
-        "a second caller never reopens the key"
-    );
 
-    // A cutoff after the attempt's own instant reads it as abandoned and takes it over.
+    // A cutoff after the attempt's own instant reads it as abandoned; before, as live.
     let future = "2100-01-01T00:00:00.000000000Z";
     let past = "2000-01-01T00:00:00.000000000Z";
-    let first = claim_reanchor(&pool, &key, "caller_wren", future)
-        .await
-        .expect_result("the first claim")
-        .expect("a pending operation is claimed");
-    assert_eq!(
-        claim_reanchor(&pool, &key, "caller_wren", past)
+
+    let first = {
+        let mut tx = pool.begin().await.expect("begin");
+        assert!(
+            begin_reanchor(&mut tx, &operation)
+                .await
+                .expect_result("the opening write"),
+            "the key was open"
+        );
+        assert!(
+            !begin_reanchor(&mut tx, &operation)
+                .await
+                .expect_result("the repeated opening write"),
+            "a second caller never reopens the key"
+        );
+        let first = claim_reanchor(&mut tx, &key, "caller_wren", future)
             .await
-            .expect_result("a claim beside a live one"),
-        None,
-        "a live claim is not taken"
-    );
-    assert_eq!(
-        claim_reanchor(&pool, &key, "someone_else", future)
+            .expect_result("the first claim")
+            .expect("a pending operation is claimed");
+        assert_eq!(
+            claim_reanchor(&mut tx, &key, "caller_wren", past)
+                .await
+                .expect_result("a claim beside a live one"),
+            None,
+            "a live claim is not taken"
+        );
+        assert_eq!(
+            claim_reanchor(&mut tx, &key, "someone_else", future)
+                .await
+                .expect_result("another reviewer's claim"),
+            None,
+            "a claim belongs to its reviewer"
+        );
+        let second = claim_reanchor(&mut tx, &key, "caller_wren", future)
             .await
-            .expect_result("another reviewer's claim"),
-        None,
-        "a claim belongs to its reviewer"
-    );
-    let second = claim_reanchor(&pool, &key, "caller_wren", future)
-        .await
-        .expect_result("a claim over a lease-expired one")
-        .expect("a lease-expired claim is taken over");
-    assert_ne!(first, second, "each claim carries its own token");
+            .expect_result("a claim over a lease-expired one")
+            .expect("a lease-expired claim is taken over");
+        assert_ne!(first, second, "each claim carries its own token");
+        assert!(
+            !finish_reanchor(
+                &mut tx,
+                &key,
+                &first,
+                3,
+                &decision(key.clone(), DecisionStatus::Reanchored),
+            )
+            .await
+            .expect_result("a former holder's finish"),
+            "a former holder cannot finish the successor's operation"
+        );
+        assert!(
+            finish_reanchor(
+                &mut tx,
+                &key,
+                &second,
+                3,
+                &decision(key.clone(), DecisionStatus::Reanchored),
+            )
+            .await
+            .expect_result("the holder's finish"),
+            "the holder finishes the operation"
+        );
+        tx.commit().await.expect("commit the claim and the record");
+        second
+    };
 
-    // The former holder's token no longer matches the operation's.
-    release_reanchor(&pool, &key, &first)
-        .await
-        .expect_result("the former holder's release");
-    let held = read_reanchor(&pool, &key)
-        .await
-        .expect_result("the operation after the former holder's release")
-        .expect("the operation row");
-    assert_eq!(held.state, ReanchorState::Writing);
-    assert_eq!(held.claim_token.as_deref(), Some(second.as_str()));
-
-    release_reanchor(&pool, &key, &second)
-        .await
-        .expect_result("the holder's release");
-    let released = read_reanchor(&pool, &key)
-        .await
-        .expect_result("the released operation")
-        .expect("the operation row");
-    assert_eq!(released.state, ReanchorState::Pending);
-    assert_eq!(released.attempted_at, None);
-    assert_eq!(released.claim_token, None);
-
-    let holder = claim_reanchor(&pool, &key, "caller_wren", future)
-        .await
-        .expect_result("the third claim")
-        .expect("a released operation is claimable again");
-    assert!(
-        !finish_reanchor(
-            &pool,
-            &key,
-            &first,
-            3,
-            &decision(key.clone(), DecisionStatus::Reanchored),
-        )
-        .await
-        .expect_result("a former holder's finish"),
-        "a former holder cannot finish the successor's operation"
-    );
-    assert!(
-        finish_reanchor(
-            &pool,
-            &key,
-            &holder,
-            3,
-            &decision(key.clone(), DecisionStatus::Reanchored),
-        )
-        .await
-        .expect_result("the holder's finish"),
-        "the holder finishes the operation"
-    );
-    let written = read_reanchor(&pool, &key)
+    let mut conn = pool.acquire().await.expect("a connection");
+    let written = read_reanchor(&mut conn, &key)
         .await
         .expect_result("the written operation")
         .expect("the operation row");
@@ -775,22 +756,22 @@ async fn a_reanchor_operation_is_claimed_once_and_a_written_one_is_never_cleared
     assert_eq!(written.revision, Some(3));
     assert_eq!(written.claim_token, None);
     assert_eq!(
-        claim_reanchor(&pool, &key, "caller_wren", future)
+        claim_reanchor(&mut conn, &key, "caller_wren", future)
             .await
             .expect_result("a claim of a written operation"),
         None,
         "a written operation is never claimed again"
     );
-    clear_reanchor(&pool, &key, &holder)
-        .await
-        .expect_result("a clear of a written operation");
-    assert!(
-        read_reanchor(&pool, &key)
+    drop(conn);
+    assert_eq!(
+        read_decisions(&pool, "c1", "spec.source")
             .await
-            .expect_result("the operation after the clear")
-            .is_some(),
-        "a written operation is never removed"
+            .expect_result("the decisions")
+            .len(),
+        1,
+        "the holder's finish recorded one decision"
     );
+    assert!(!first.is_empty());
     pool.close().await;
 }
 
@@ -863,17 +844,23 @@ async fn migration_0018_mints_a_generation_for_every_migrated_row() {
         "section_modified",
         2,
     );
-    let operation = read_reanchor(&pool, &key)
+    let mut tx = pool.begin().await.expect("begin");
+    let operation = read_reanchor(&mut tx, &key)
         .await
         .expect_result("the migrated operation")
         .expect("the operation row");
     assert!(!operation.generation.is_empty());
-    let token = claim_reanchor(&pool, &key, "p_reviewer", "2100-01-01T00:00:00.000000000Z")
-        .await
-        .expect_result("the claim of a migrated operation")
-        .expect("a reopened operation is claimable");
+    let token = claim_reanchor(
+        &mut tx,
+        &key,
+        "p_reviewer",
+        "2100-01-01T00:00:00.000000000Z",
+    )
+    .await
+    .expect_result("the claim of a migrated operation")
+    .expect("a reopened operation is claimable");
     assert!(finish_reanchor(
-        &pool,
+        &mut tx,
         &key,
         &token,
         2,
@@ -881,6 +868,7 @@ async fn migration_0018_mints_a_generation_for_every_migrated_row() {
     )
     .await
     .expect_result("the finish of a migrated operation"));
+    tx.commit().await.expect("commit the upgraded operation");
     pool.close().await;
 }
 

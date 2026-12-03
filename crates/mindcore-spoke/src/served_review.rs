@@ -13,12 +13,14 @@
 //! history path makes, through the same helper. A finding whose owner lives in a collection outside
 //! the read set is filtered out of the listing, and a decision about it refuses.
 //!
-//! **A re-anchor is a decision plus an ordinary write.** The reviewer states the anchor the owner
-//! should carry — the document's current version and section — and this face writes the owner
-//! through the boundary that already owns it (`ScopedKnowledgePort::put_scoped_knowledge_entry`,
-//! CAS-fenced on the revision the reviewer read), then records the `reanchored` decision on the
-//! finding's own key. No fifth writer exists: a re-anchor is one Fact write plus one decision row,
-//! and the write's own answer (the row and the revision it settled at) is its receipt.
+//! **A re-anchor is a decision plus an ordinary write, in one guarded transaction.** The reviewer
+//! states the anchor the owner should carry — the document's current version and section — and this
+//! face writes the owner with the same statement the ordinary Fact boundary runs
+//! (`mindcore_sqlite::write_entry`, CAS-fenced on the revision the reviewer read) and records the
+//! `reanchored` decision on the finding's own key, all inside one `BEGIN IMMEDIATE` transaction that
+//! also holds the operation's claim. A second re-anchor cannot enter until that transaction commits,
+//! and a crash or a refusal rolls the claim, the owner write and the decision back together. The
+//! write's own answer (the row and the revision it settled at) is its receipt.
 //!
 //! Three facts hold the operation together. The owner must be a row the scope may write (the Mind's
 //! registered collection); the document head is checked before the write and again after it, so a
@@ -37,25 +39,25 @@ use mindcore_base::ids::{mint, SpaceId};
 use mindcore_knowledge::store::GitDocumentStore;
 use mindcore_spi::knowledge::{DocumentRef, DocumentStore};
 use mindcore_sqlite::derived_views::{
-    begin_reanchor, claim_reanchor, clear_reanchor, finish_reanchor, read_reanchor,
-    read_review_items, release_reanchor, write_decision, Decision, DecisionStatus, FindingKey,
-    ReanchorOperation, ReanchorState, ReviewItem,
+    begin_reanchor, claim_reanchor, finish_reanchor, read_reanchor, read_review_items,
+    record_decision, write_decision, Decision, DecisionStatus, FindingKey, ReanchorOperation,
+    ReanchorState, ReviewItem,
 };
 use mindcore_sqlite::{
     admitted_collections_in, bound_caller, bound_tenant, history_document_admitted_in,
     principal_tenant, read_entry, TenantAuthorities, TenantDb,
 };
 use serde_json::{json, Map, Value};
-use spoke_operations::{spoke_reject, ScopedKnowledgePort, SpokeRejectCode, SpokeResult};
+use spoke_operations::{
+    filter_knowledge_entries_by_scope, spoke_reject, SpokeRejectCode, SpokeResult,
+};
 use spoke_schemas::knowledge_entry::ExtensionKey;
 use spoke_schemas::{KnowledgeEntry, Principal, Scope};
 use sqlx::SqlitePool;
 
 use crate::entry::evidence::{rebuild, retained, Unclassifiable};
 use crate::entry::TenantRepos;
-use crate::served_knowledge::{
-    authorize_knowledge, refuse, storage_unavailable, MindKnowledgePort,
-};
+use crate::served_knowledge::{authorize_knowledge, refuse, storage_unavailable};
 use crate::{KNOWLEDGE_READ, KNOWLEDGE_WRITE};
 
 /// `details.reason` of a decision that names no finding the document's evidence carries.
@@ -304,7 +306,6 @@ impl MindReviewDecisions {
     /// advanced in between, the owner is put back and the call refuses.
     pub async fn reanchor(
         &self,
-        port: &MindKnowledgePort,
         principal: &Principal,
         scope: &Scope,
         document: &DocumentRef,
@@ -339,8 +340,8 @@ impl MindReviewDecisions {
             SpokeResult::Ok(owner) => owner,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        // The boundary write lands in the Mind's registered collection, so an owner named elsewhere
-        // would be read from one collection and written into another.
+        // The owner write lands in the Mind's registered collection, so an owner named elsewhere would
+        // be read from one collection and written into another.
         match &admitted.writable {
             Some(writable) if *writable == owner.collection => {}
             Some(_) => {
@@ -352,33 +353,68 @@ impl MindReviewDecisions {
             None => return review_absent(document),
         }
         let reviewer = crate::principal_id(principal).to_owned();
-        let operation = match read_reanchor(&admitted.db.pool, key).await {
-            SpokeResult::Ok(operation) => operation,
+        let mut probe = match admitted.db.pool.acquire().await {
+            Ok(connection) => connection,
+            Err(_) => return storage_unavailable(),
+        };
+        let fresh = match read_reanchor(&mut probe, key).await {
+            SpokeResult::Ok(operation) => {
+                if let Some(operation) = &operation {
+                    if operation.reviewer != reviewer {
+                        return invalid(
+                            REANCHOR_OWNED_ELSEWHERE,
+                            "another reviewer opened a re-anchor for this finding",
+                        );
+                    }
+                    if operation.owner_collection != owner.collection
+                        || operation.owner_entry_id != owner.entry_id
+                        || operation.target_version != target.version
+                        || operation.target_section != target.stored_section()
+                    {
+                        return invalid(
+                            REANCHOR_RECORDED,
+                            "this finding's recorded re-anchor names another owner or target",
+                        );
+                    }
+                }
+                operation.is_none()
+            }
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let generation = match operation {
-            Some(operation) => {
-                if operation.reviewer != reviewer {
-                    return invalid(
-                        REANCHOR_OWNED_ELSEWHERE,
-                        "another reviewer opened a re-anchor for this finding",
-                    );
-                }
-                if operation.owner_collection != owner.collection
-                    || operation.owner_entry_id != owner.entry_id
-                    || operation.target_version != target.version
-                    || operation.target_section != target.stored_section()
-                {
-                    return invalid(
-                        REANCHOR_RECORDED,
-                        "this finding's recorded re-anchor names another owner or target",
-                    );
-                }
+        drop(probe);
+        // A first attempt needs the finding to still be evidence of the document; a forged key can
+        // never open an operation. This read is of disposable evidence, not of the guarded state.
+        if fresh {
+            if !admitted.collections.contains(&key.collection) {
+                return not_found(
+                    "no finding of this document carries the key the re-anchor names",
+                );
+            }
+            if let SpokeResult::Reject(reject) =
+                require_finding(&admitted.db.pool, document, key).await
+            {
+                return SpokeResult::Reject(reject);
+            }
+        }
+
+        // One immediate transaction holds the claim, the owner write, the head checks and the record.
+        // A second call cannot enter it until this one commits, and a crash or an early return rolls
+        // the whole thing back — the claim is the transaction, not a value written beside it.
+        let mut tx = match admitted.db.pool.begin_with("BEGIN IMMEDIATE").await {
+            Ok(tx) => tx,
+            Err(_) => return storage_unavailable(),
+        };
+        let generation = match read_reanchor(&mut tx, key).await {
+            SpokeResult::Ok(Some(operation)) => {
                 if operation.state == ReanchorState::Written {
-                    let entry = match read_owner(&admitted.db.pool, &owner).await {
+                    let entry = match read_entry(&mut tx, &owner.collection, &owner.entry_id).await
+                    {
                         SpokeResult::Ok(entry) => entry,
                         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
                     };
+                    if let SpokeResult::Reject(reject) = visible_to(&entry, scope) {
+                        return SpokeResult::Reject(reject);
+                    }
                     let Some(stored) = stored_anchor(&entry, document) else {
                         return not_found(
                             "the finding's owner no longer carries this document's anchor",
@@ -399,46 +435,22 @@ impl MindReviewDecisions {
                     };
                     // The replay answers the operation's own receipt: it re-states the decision with
                     // the operation's timestamp, so a repeated call neither re-stamps nor writes.
-                    return match write_decision(&admitted.db.pool, &decision).await {
-                        SpokeResult::Ok(()) => SpokeResult::Ok(Reanchored {
-                            owner,
-                            revision: operation.revision.unwrap_or(0),
-                            decision,
-                        }),
-                        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
-                    };
+                    if let SpokeResult::Reject(reject) = record_decision(&mut tx, &decision).await {
+                        return SpokeResult::Reject(reject);
+                    }
+                    let revision = operation.revision.unwrap_or(0);
+                    if tx.commit().await.is_err() {
+                        return storage_unavailable();
+                    }
+                    return SpokeResult::Ok(Reanchored {
+                        owner,
+                        revision,
+                        decision,
+                    });
                 }
                 operation.generation
             }
-            None => {
-                // First attempt: the finding must still be evidence of the document (a forged key can
-                // never open an operation) and the anchor must not already name the target (no
-                // operation proves that write).
-                if !admitted.collections.contains(&key.collection) {
-                    return not_found(
-                        "no finding of this document carries the key the re-anchor names",
-                    );
-                }
-                if let SpokeResult::Reject(reject) =
-                    require_finding(&admitted.db.pool, document, key).await
-                {
-                    return SpokeResult::Reject(reject);
-                }
-                let entry = match read_owner(&admitted.db.pool, &owner).await {
-                    SpokeResult::Ok(entry) => entry,
-                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-                };
-                let Some(stored) = stored_anchor(&entry, document) else {
-                    return not_found(
-                        "the finding's owner no longer carries this document's anchor",
-                    );
-                };
-                if stored.version == target.version && stored.section == target.section {
-                    return invalid(
-                        ALREADY_AT_TARGET,
-                        "the owner already names the target and no re-anchor recorded that write",
-                    );
-                }
+            SpokeResult::Ok(None) => {
                 let generation = mint("rgn");
                 let opened = ReanchorOperation {
                     key: key.clone(),
@@ -455,7 +467,7 @@ impl MindReviewDecisions {
                     started_at: decided_at(),
                     finished_at: None,
                 };
-                match begin_reanchor(&admitted.db.pool, &opened).await {
+                match begin_reanchor(&mut tx, &opened).await {
                     SpokeResult::Ok(true) => {}
                     SpokeResult::Ok(false) => {
                         return invalid(
@@ -467,12 +479,11 @@ impl MindReviewDecisions {
                 }
                 generation
             }
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-
-        // The write is claimed before anything is finished or written: only the holder of the live
-        // claim may do either, and the claim is the fence a delayed holder is refused by.
+        // The claim is taken inside the guard, so no other call can hold it while this one runs.
         let cutoff = reanchor_cutoff();
-        let token = match claim_reanchor(&admitted.db.pool, key, &reviewer, &cutoff).await {
+        let token = match claim_reanchor(&mut tx, key, &reviewer, &cutoff).await {
             SpokeResult::Ok(Some(token)) => token,
             SpokeResult::Ok(None) => {
                 return invalid(
@@ -482,12 +493,13 @@ impl MindReviewDecisions {
             }
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        // The owner is read again after the claim: another writer may have moved the anchor while this
-        // call waited, and that move is exactly what decides whether this operation's write landed.
-        let entry = match read_owner(&admitted.db.pool, &owner).await {
+        let entry = match read_entry(&mut tx, &owner.collection, &owner.entry_id).await {
             SpokeResult::Ok(entry) => entry,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
+        if let SpokeResult::Reject(reject) = visible_to(&entry, scope) {
+            return SpokeResult::Reject(reject);
+        }
         let Some(revision) = entry.revision else {
             return spoke_reject(
                 SpokeRejectCode::InternalError,
@@ -499,69 +511,37 @@ impl MindReviewDecisions {
             return not_found("the finding's owner no longer carries this document's anchor");
         };
         // The operation's own write, proven by its marker: the anchor names the target *and* carries
-        // this operation's generation. An anchor that names the target without it was moved by some
-        // other path and proves nothing.
+        // this operation's generation. An anchor naming the target without it was moved by another
+        // path and proves nothing.
         let proven = stored.version == target.version
             && stored.section == target.section
             && stored.generation.as_deref() == Some(generation.as_str());
         if proven {
-            // A write exists, so it must be finished only against the head it was written at.
+            // A write exists, so it may only be finished against the head it was written at.
             if let SpokeResult::Reject(reject) =
                 require_head(&admitted.store, document, target, HEAD_MOVED).await
             {
                 return SpokeResult::Reject(reject);
             }
-            return finish(
-                &admitted.db.pool,
+            return commit_receipt(
+                tx,
                 key,
                 &token,
                 &reviewer,
                 revision,
-                owner,
-                decided_at(),
+                DocumentRef {
+                    collection: owner.collection,
+                    entry_id: owner.entry_id,
+                },
             )
             .await;
         }
-        self.write_and_finish(
-            port,
-            scope,
-            &admitted,
-            document,
-            key,
-            target,
-            &reviewer,
-            &token,
-            &generation,
-            entry,
-            revision,
-        )
-        .await
-    }
-
-    /// Writes the owner under the claim, verifies the head, and finishes.
-    ///
-    /// The claim is re-validated immediately before the write, because a lease can expire while this
-    /// call waits: a caller whose claim was taken over must not write into its successor's operation.
-    /// The head is checked before the write and read again after it — the two stores cannot share a
-    /// transaction — and a publication that landed between them is compensated. The operation is only
-    /// ever removed by the holder that compensated it, and only a landed compensation removes it; a
-    /// failed compensation and a boundary refusal keep the record, which is the only evidence of a
-    /// write that may have landed.
-    #[allow(clippy::too_many_arguments)]
-    async fn write_and_finish(
-        &self,
-        port: &MindKnowledgePort,
-        scope: &Scope,
-        admitted: &Admitted,
-        document: &DocumentRef,
-        key: &FindingKey,
-        target: &AnchorTarget,
-        reviewer: &str,
-        token: &str,
-        generation: &str,
-        mut entry: KnowledgeEntry,
-        revision: u64,
-    ) -> SpokeResult<Reanchored> {
+        if fresh && stored.version == target.version && stored.section == target.section {
+            return invalid(
+                ALREADY_AT_TARGET,
+                "the owner already names the target and no re-anchor recorded that write",
+            );
+        }
         if let SpokeResult::Reject(reject) =
             require_head(&admitted.store, document, target, TARGET_NOT_HEAD).await
         {
@@ -569,105 +549,39 @@ impl MindReviewDecisions {
         }
         #[cfg(test)]
         faults::park().await;
-        match read_reanchor(&admitted.db.pool, key).await {
-            SpokeResult::Ok(Some(operation)) if operation.claim_token.as_deref() == Some(token) => {
-            }
-            SpokeResult::Ok(_) => {
-                return invalid(
-                    REANCHOR_TAKEN_OVER,
-                    "this re-anchor's claim was taken over; retry to continue it afresh",
-                )
-            }
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-        }
-        let previous = entry.clone();
-        if let SpokeResult::Reject(reject) = set_anchor(&mut entry, document, target, generation) {
+        let mut entry = entry;
+        if let SpokeResult::Reject(reject) = set_anchor(&mut entry, document, target, &generation) {
             return SpokeResult::Reject(reject);
         }
-        let written = match port
-            .put_scoped_knowledge_entry(scope, entry, Some(revision))
-            .await
-        {
-            SpokeResult::Ok(written) => written.revision.unwrap_or(revision + 1),
-            SpokeResult::Reject(reject) => {
-                // Nothing landed, so the claim is released and the operation stays for a retry.
-                let _ = release_reanchor(&admitted.db.pool, key, token).await;
-                return SpokeResult::Reject(reject);
-            }
-        };
+        let written =
+            match mindcore_sqlite::write_entry(&mut tx, &owner.collection, entry, Some(revision))
+                .await
+            {
+                SpokeResult::Ok(written) => written.revision.unwrap_or(revision + 1),
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            };
+        // The two stores cannot share a transaction, so the head is read again after the write: a
+        // publication that landed in between is answered by rolling the whole re-anchor back, which
+        // undoes the owner write with it.
         #[cfg(test)]
         faults::park_post_write().await;
         if let SpokeResult::Reject(reject) =
             require_head(&admitted.store, document, target, HEAD_MOVED).await
         {
-            // The document advanced under the write. A compensation restores a payload, so it is only
-            // the claim holder's to make: a holder whose claim was taken over leaves the successor's
-            // write alone and refuses.
-            if let SpokeResult::Reject(reject) = self.holds_claim(admitted, key, token).await {
-                return SpokeResult::Reject(reject);
-            }
-            #[cfg(test)]
-            let expected = if faults::restore_stale() {
-                revision
-            } else {
-                written
-            };
-            #[cfg(not(test))]
-            let expected = written;
-            let restored = port
-                .put_scoped_knowledge_entry(scope, previous, Some(expected))
-                .await;
-            match restored {
-                SpokeResult::Ok(_) => {
-                    let _ = clear_reanchor(&admitted.db.pool, key, token).await;
-                    return SpokeResult::Reject(reject);
-                }
-                SpokeResult::Reject(_) => {}
-            }
-            return invalid(
-                HEAD_MOVED,
-                "the document advanced under the write and the owner could not be put back; \
-                 the operation is kept for a retry",
-            );
+            return SpokeResult::Reject(reject);
         }
-        #[cfg(test)]
-        faults::park_finish().await;
-        finish(
-            &admitted.db.pool,
+        commit_receipt(
+            tx,
             key,
-            token,
-            reviewer,
+            &token,
+            &reviewer,
             written,
             DocumentRef {
-                collection: key.collection.clone(),
-                entry_id: owner_id(key),
+                collection: owner.collection,
+                entry_id: owner.entry_id,
             },
-            decided_at(),
         )
         .await
-    }
-
-    /// Requires `token` to be the operation's live claim right now.
-    ///
-    /// Read immediately before a boundary write and again before a compensating write: a lease can
-    /// expire while a call waits, and a caller that lost its claim must not write — or restore — into
-    /// its successor's operation.
-    async fn holds_claim(
-        &self,
-        admitted: &Admitted,
-        key: &FindingKey,
-        token: &str,
-    ) -> SpokeResult<()> {
-        match read_reanchor(&admitted.db.pool, key).await {
-            SpokeResult::Ok(Some(operation)) if operation.claim_token.as_deref() == Some(token) => {
-                SpokeResult::Ok(())
-            }
-            SpokeResult::Ok(_) => invalid(
-                REANCHOR_TAKEN_OVER,
-                "this re-anchor's claim was taken over; retry to continue it afresh",
-            ),
-            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
-        }
     }
 
     /// Selection, the scope's shape, the caller's own live grant, the Mind's read set and the
@@ -754,36 +668,52 @@ impl MindReviewDecisions {
     }
 }
 
-/// Marks a pending operation written and records its decision, answering the receipt.
-#[allow(clippy::too_many_arguments)]
-async fn finish(
-    pool: &SqlitePool,
+/// Finishes one claimed operation inside the caller's transaction and answers its receipt.
+///
+/// The owner write, the operation's written marking and the decision are one commit: a crash or an
+/// early return rolls all of them back, so nothing pretends to be finished unless it is.
+async fn commit_receipt(
+    mut tx: sqlx::Transaction<'_, sqlx::Sqlite>,
     key: &FindingKey,
     claim_token: &str,
     reviewer: &str,
     revision: u64,
     owner: DocumentRef,
-    decided_at: String,
 ) -> SpokeResult<Reanchored> {
     let decision = Decision {
         key: key.clone(),
         status: DecisionStatus::Reanchored,
         reviewer: reviewer.to_owned(),
-        decided_at,
+        decided_at: decided_at(),
         note: None,
     };
-    match finish_reanchor(pool, key, claim_token, revision, &decision).await {
-        SpokeResult::Ok(true) => SpokeResult::Ok(Reanchored {
+    match finish_reanchor(&mut tx, key, claim_token, revision, &decision).await {
+        SpokeResult::Ok(true) => {}
+        // The claim was taken over inside the guard's own window, which the lock should make
+        // impossible; the fence answers it anyway and the transaction rolls back untouched.
+        SpokeResult::Ok(false) => {
+            return invalid(
+                REANCHOR_TAKEN_OVER,
+                "this re-anchor's claim was taken over; the operation belongs to another call",
+            )
+        }
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    }
+    match tx.commit().await {
+        Ok(()) => SpokeResult::Ok(Reanchored {
             owner,
             revision,
             decision,
         }),
-        // The claim was taken over (or the operation already finished) between the write and the
-        // record: the successor owns the receipt now, and this call writes nothing.
-        SpokeResult::Ok(false) => invalid(
-            REANCHOR_TAKEN_OVER,
-            "this re-anchor's claim was taken over; the operation belongs to another call",
-        ),
+        Err(_) => storage_unavailable(),
+    }
+}
+
+/// Refuses an owner row this caller cannot see, as the ordinary put would.
+fn visible_to(entry: &KnowledgeEntry, scope: &Scope) -> SpokeResult<()> {
+    match filter_knowledge_entries_by_scope(std::slice::from_ref(entry), scope) {
+        SpokeResult::Ok(visible) if !visible.is_empty() => SpokeResult::Ok(()),
+        SpokeResult::Ok(_) => not_found("the finding's owner is not visible to this caller"),
         SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
     }
 }
@@ -844,29 +774,6 @@ fn owner_row(key: &FindingKey) -> SpokeResult<DocumentRef> {
         collection: collection.to_owned(),
         entry_id: entry_id.to_owned(),
     })
-}
-
-/// The owner's entry id, as the key's identity names it.
-fn owner_id(key: &FindingKey) -> String {
-    key.owner_identity
-        .as_array()
-        .and_then(|identity| identity.get(1))
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned()
-}
-
-/// The live owner row the key names, through the review's own transaction.
-async fn read_owner(pool: &SqlitePool, owner: &DocumentRef) -> SpokeResult<KnowledgeEntry> {
-    let mut tx = match pool.begin().await {
-        Ok(tx) => tx,
-        Err(_) => return storage_unavailable(),
-    };
-    let entry = read_entry(&mut tx, &owner.collection, &owner.entry_id).await;
-    if tx.commit().await.is_err() {
-        return storage_unavailable();
-    }
-    entry
 }
 
 /// The anchor the owner's source carries for this document: its version, its section (none anchors
@@ -1053,11 +960,8 @@ pub(crate) mod faults {
     use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
     static PARK: Mutex<Option<(UnboundedSender<()>, UnboundedReceiver<()>)>> = Mutex::new(None);
-    static PARK_FINISH: Mutex<Option<(UnboundedSender<()>, UnboundedReceiver<()>)>> =
-        Mutex::new(None);
     static PARK_POST_WRITE: Mutex<Option<(UnboundedSender<()>, UnboundedReceiver<()>)>> =
         Mutex::new(None);
-    static RESTORE_STALE: Mutex<bool> = Mutex::new(false);
 
     /// Arm the next re-anchor's write: `arrived` fires when it is parked, `release` lets it go.
     pub(crate) fn arm(arrived: UnboundedSender<()>, release: UnboundedReceiver<()>) {
@@ -1067,24 +971,6 @@ pub(crate) mod faults {
     /// Park the calling write when armed, once.
     pub(crate) async fn park() {
         let taken = PARK.lock().expect("the re-anchor park").take();
-        let Some((arrived, mut release)) = taken else {
-            return;
-        };
-        let _ = arrived.send(());
-        let _ = release.recv().await;
-    }
-
-    /// Arm the next re-anchor's finish (after its write, before its record), once.
-    pub(crate) fn arm_finish(arrived: UnboundedSender<()>, release: UnboundedReceiver<()>) {
-        *PARK_FINISH.lock().expect("the re-anchor finish park") = Some((arrived, release));
-    }
-
-    /// Park the calling finish when armed, once.
-    pub(crate) async fn park_finish() {
-        let taken = PARK_FINISH
-            .lock()
-            .expect("the re-anchor finish park")
-            .take();
         let Some((arrived, mut release)) = taken else {
             return;
         };
@@ -1107,20 +993,6 @@ pub(crate) mod faults {
         let _ = arrived.send(());
         let _ = release.recv().await;
     }
-
-    /// Make the next compensating write name the pre-write revision, so its CAS genuinely refuses:
-    /// the owner moved under the compensation.
-    pub(crate) fn arm_restore_stale() {
-        *RESTORE_STALE.lock().expect("the restore fault") = true;
-    }
-
-    /// Whether the compensating write must fail its fence, consuming the arm.
-    pub(crate) fn restore_stale() -> bool {
-        let mut armed = RESTORE_STALE.lock().expect("the restore fault");
-        let was = *armed;
-        *armed = false;
-        was
-    }
 }
 
 #[cfg(test)]
@@ -1136,7 +1008,7 @@ mod tests {
     use mindcore_base::ids::MindId;
     use mindcore_spi::knowledge::{DocumentRef, DocumentStore, StageRequest};
     use mindcore_sqlite::minds::{knowledge_collection_of, CreateMind};
-    use mindcore_sqlite::{MindStore, RoutedKnowledgeStore, TenantAuthorities};
+    use mindcore_sqlite::{MindStore, TenantAuthorities};
     use spoke_schemas::knowledge_entry::{KnowledgeEntryBody, KnowledgeEntryCanonicalName};
     use spoke_schemas::{KnowledgeEntry, Principal, Scope};
 
@@ -1280,16 +1152,6 @@ mod tests {
             MindReviewDecisions::new(Arc::clone(&self.authorities), Arc::clone(&self.repos))
         }
 
-        fn port(&self) -> MindKnowledgePort {
-            let routed = Arc::new(RoutedKnowledgeStore::new(Arc::clone(&self.authorities)));
-            MindKnowledgePort::new(
-                Arc::clone(&self.authorities),
-                Arc::clone(&self.repos),
-                routed.clone(),
-                routed,
-            )
-        }
-
         async fn seed_owner(&self, anchor: Value) {
             let entry = KnowledgeEntry {
                 adoption_anchor: None,
@@ -1374,17 +1236,6 @@ mod tests {
             .fetch_optional(&self.pool)
             .await
             .expect("the operation row")
-        }
-
-        /// Ages the live claim so a retry may take it over, as sixty seconds of staleness would.
-        async fn age_claim(&self) {
-            sqlx::query(
-                "UPDATE finding_reanchor_operations SET attempted_at = '2000-01-01T00:00:00.000000000Z' \
-                 WHERE owner_entry_id = 'ke_fact'",
-            )
-            .execute(&self.pool)
-            .await
-            .expect("the aged claim");
         }
 
         /// Moves the owner's anchor without the review path: another writer's put.
@@ -1564,16 +1415,14 @@ mod tests {
         }
     }
 
-    /// A publication that lands between the head check and the boundary write must not leave the
-    /// anchor citing a version that is no longer the head: the write is compensated, the operation is
-    /// cleared by the claim that compensated it, and the call refuses.
+    /// A publication that lands before the boundary write is answered by a refusal that records
+    /// nothing: the claim, the operation row and the write are all inside the rolled-back guard.
     #[tokio::test]
-    async fn a_publication_inside_the_write_window_compensates_the_reanchor() {
+    async fn a_publication_before_the_write_refuses_and_records_nothing() {
         let _guard = fault_guard().await;
         let fixture = Fixture::open().await;
         let (key, target) = key_and_target(&fixture).await;
         let review = fixture.review();
-        let port = fixture.port();
         let caller = principal();
         let request_scope = scope();
         let document = fixture.document();
@@ -1581,7 +1430,7 @@ mod tests {
         let (arrived, mut reached) = unbounded_channel();
         let (release, parked) = unbounded_channel();
         faults::arm(arrived, parked);
-        let reanchor = review.reanchor(&port, &caller, &request_scope, &document, &key, &target);
+        let reanchor = review.reanchor(&caller, &request_scope, &document, &key, &target);
         let publish = async {
             let _ = reached.recv().await;
             fixture.publish(&bytes("alpha body, revised again")).await;
@@ -1592,330 +1441,26 @@ mod tests {
         assert_eq!(refused.code, SpokeRejectCode::InvalidInput, "{refused:?}");
         assert_eq!(reason_of(&refused), HEAD_MOVED);
         assert_eq!(
-            fixture.owner_payload().await["source_anchor"]["extensions"]["mindcore"]
-                ["document_anchor"],
-            anchor(1),
-            "the owner is put back where the reviewer found it"
+            fixture.owner_row("ke_fact").await.1,
+            1,
+            "the owner write never lands"
         );
         assert_eq!(fixture.count("finding_review_decisions").await, 0);
         assert_eq!(
             fixture.count("finding_reanchor_operations").await,
             0,
-            "a landed compensation clears the operation"
+            "the operation row the call opened is rolled back with it"
         );
     }
 
-    /// A crash after the boundary put and before the record leaves the operation claimed and the
-    /// anchor carrying the operation's own generation: once the claim is old enough to take over, the
-    /// retry proves that write and finishes it, with no second put.
+    /// A publication that lands after the write rolls the write back: the owner row, the operation and
+    /// the decision are one transaction, so a refused call changed nothing.
     #[tokio::test]
-    async fn a_crash_after_the_put_finishes_without_a_second_write() {
+    async fn a_publication_after_the_write_rolls_the_write_back() {
         let _guard = fault_guard().await;
         let fixture = Fixture::open().await;
         let (key, target) = key_and_target(&fixture).await;
         let review = fixture.review();
-        let port = fixture.port();
-        let caller = principal();
-        let request_scope = scope();
-        let document = fixture.document();
-
-        let (arrived, mut reached) = unbounded_channel();
-        let (_release, parked) = unbounded_channel();
-        faults::arm_finish(arrived, parked);
-        let crash = tokio::time::timeout(
-            std::time::Duration::from_millis(50),
-            review.reanchor(&port, &caller, &request_scope, &document, &key, &target),
-        )
-        .await;
-        assert!(crash.is_err(), "the call was dropped before its record");
-        let _ = reached.try_recv();
-        let (state, revision, token) = fixture.operation().await.expect("the operation");
-        assert_eq!(state, "writing", "the claim survives the crash");
-        assert!(revision.is_none());
-        assert!(token.is_some());
-        let (payload, owner_revision) = fixture.owner_row("ke_fact").await;
-        assert_eq!(owner_revision, 2, "the put landed");
-        assert_eq!(
-            payload["source_anchor"]["extensions"]["mindcore"]["document_anchor"]["version"],
-            json!(2)
-        );
-        assert_eq!(fixture.count("finding_review_decisions").await, 0);
-
-        fixture.age_claim().await;
-        let reanchored = expect_ok(
-            review
-                .reanchor(&port, &caller, &request_scope, &document, &key, &target)
-                .await,
-            "the retry after the crash",
-        );
-        assert_eq!(reanchored.revision, 2, "the retry writes nothing new");
-        assert_eq!(fixture.owner_row("ke_fact").await.1, 2);
-        assert_eq!(
-            fixture.operation().await,
-            Some(("written".to_owned(), Some(2), None)),
-            "the record now names the write it proved"
-        );
-        assert_eq!(fixture.count("finding_review_decisions").await, 1);
-    }
-
-    /// Two retries of one operation: the second stands back while the first holds the claim, and only
-    /// one boundary put happens.
-    #[tokio::test]
-    async fn two_concurrent_retries_enter_the_write_branch_once() {
-        let _guard = fault_guard().await;
-        let fixture = Fixture::open().await;
-        let (key, target) = key_and_target(&fixture).await;
-        let review = fixture.review();
-        let port = fixture.port();
-        let caller = principal();
-        let request_scope = scope();
-        let document = fixture.document();
-
-        let (arrived, mut reached) = unbounded_channel();
-        let (release, parked) = unbounded_channel();
-        faults::arm(arrived, parked);
-        let first = review.reanchor(&port, &caller, &request_scope, &document, &key, &target);
-        let second = async {
-            let _ = reached.recv().await;
-            let answer = review
-                .reanchor(&port, &caller, &request_scope, &document, &key, &target)
-                .await;
-            let _ = release.send(());
-            answer
-        };
-        let (first, second) = tokio::join!(first, second);
-        let first = expect_ok(first, "the call that holds the claim");
-        assert_eq!(first.revision, 2);
-        let refused = expect_refused(second, "the concurrent retry");
-        assert_eq!(refused.code, SpokeRejectCode::InvalidInput, "{refused:?}");
-        assert_eq!(reason_of(&refused), REANCHOR_IN_FLIGHT);
-        assert_eq!(
-            fixture.owner_row("ke_fact").await.1,
-            2,
-            "one boundary put, not two"
-        );
-        assert_eq!(
-            fixture.operation().await,
-            Some(("written".to_owned(), Some(2), None))
-        );
-        assert_eq!(fixture.count("finding_review_decisions").await, 1);
-    }
-
-    /// A live claim is never finished by another call, even when the owner already names the target:
-    /// only the holder finishes.
-    #[tokio::test]
-    async fn a_live_claim_cannot_be_finished_even_at_the_target() {
-        let _guard = fault_guard().await;
-        let fixture = Fixture::open().await;
-        let (key, target) = key_and_target(&fixture).await;
-        let review = fixture.review();
-        let port = fixture.port();
-        let caller = principal();
-        let request_scope = scope();
-        let document = fixture.document();
-
-        let (arrived, mut reached) = unbounded_channel();
-        let (release, parked) = unbounded_channel();
-        faults::arm_finish(arrived, parked);
-        let holder = review.reanchor(&port, &caller, &request_scope, &document, &key, &target);
-        let elsewhere = async {
-            let _ = reached.recv().await;
-            let answer = review
-                .reanchor(&port, &caller, &request_scope, &document, &key, &target)
-                .await;
-            let _ = release.send(());
-            answer
-        };
-        let (holder, elsewhere) = tokio::join!(holder, elsewhere);
-        let refused = expect_refused(elsewhere, "a second call beside a live claim");
-        assert_eq!(reason_of(&refused), REANCHOR_IN_FLIGHT);
-        let holder = expect_ok(holder, "the claim holder");
-        assert_eq!(holder.revision, 2);
-        assert_eq!(fixture.count("finding_review_decisions").await, 1);
-        assert_eq!(
-            fixture.operation().await,
-            Some(("written".to_owned(), Some(2), None))
-        );
-    }
-
-    /// A failed compensation is not turned into success by a retry: once the head has advanced, the
-    /// retry refuses with the operation intact and never records `reanchored` for the stale target.
-    #[tokio::test]
-    async fn a_failed_compensation_is_not_finished_once_the_head_advances() {
-        let _guard = fault_guard().await;
-        let fixture = Fixture::open().await;
-        let (key, target) = key_and_target(&fixture).await;
-        let review = fixture.review();
-        let port = fixture.port();
-        let caller = principal();
-        let request_scope = scope();
-        let document = fixture.document();
-
-        let (arrived, mut reached) = unbounded_channel();
-        let (release, parked) = unbounded_channel();
-        faults::arm(arrived, parked);
-        faults::arm_restore_stale();
-        let reanchor = review.reanchor(&port, &caller, &request_scope, &document, &key, &target);
-        let publish = async {
-            let _ = reached.recv().await;
-            fixture.publish(&bytes("alpha body, revised again")).await;
-            let _ = release.send(());
-        };
-        let (answer, ()) = tokio::join!(reanchor, publish);
-        let refused = expect_refused(answer, "a re-anchor whose compensation fails");
-        assert_eq!(reason_of(&refused), HEAD_MOVED, "{refused:?}");
-        let (state, revision, token) = fixture.operation().await.expect("the operation");
-        assert_eq!(state, "writing", "a failed compensation keeps the record");
-        assert!(revision.is_none());
-        assert!(token.is_some());
-        assert_eq!(
-            fixture.owner_payload().await["source_anchor"]["extensions"]["mindcore"]
-                ["document_anchor"]["version"],
-            json!(2),
-            "the write stands; only a landed compensation puts it back"
-        );
-        assert_eq!(fixture.count("finding_review_decisions").await, 0);
-
-        let owner = fixture.owner_row("ke_fact").await;
-        fixture.age_claim().await;
-        let refused = expect_refused(
-            review
-                .reanchor(&port, &caller, &request_scope, &document, &key, &target)
-                .await,
-            "the retry over a compensated operation after the head advanced",
-        );
-        assert_eq!(reason_of(&refused), HEAD_MOVED, "{refused:?}");
-        assert_eq!(
-            fixture.operation().await.map(|row| row.0),
-            Some("writing".to_owned()),
-            "the operation is not finished for a stale target"
-        );
-        assert_eq!(fixture.owner_row("ke_fact").await, owner);
-        assert_eq!(
-            fixture.count("finding_review_decisions").await,
-            0,
-            "no decision is recorded for a stale target"
-        );
-    }
-
-    /// An anchor another writer moved to the target carries no generation of this operation, so a
-    /// retry never finishes on it: the call writes its own anchor before it records anything.
-    #[tokio::test]
-    async fn a_retry_never_finishes_on_another_writers_anchor() {
-        let _guard = fault_guard().await;
-        let fixture = Fixture::open().await;
-        let (key, target) = key_and_target(&fixture).await;
-        let review = fixture.review();
-        let port = fixture.port();
-        let caller = principal();
-        let request_scope = scope();
-        let document = fixture.document();
-
-        let (arrived, mut reached) = unbounded_channel();
-        let (_release, parked) = unbounded_channel();
-        faults::arm(arrived, parked);
-        let crash = tokio::time::timeout(
-            std::time::Duration::from_millis(50),
-            review.reanchor(&port, &caller, &request_scope, &document, &key, &target),
-        )
-        .await;
-        assert!(crash.is_err(), "the call was dropped before its write");
-        let _ = reached.try_recv();
-
-        // Another writer lands the very target, without this operation's generation.
-        fixture.move_anchor_by_another_writer(anchor(2)).await;
-        let (_, before) = fixture.owner_row("ke_fact").await;
-        assert_eq!(fixture.count("finding_review_decisions").await, 0);
-
-        fixture.age_claim().await;
-        let reanchored = expect_ok(
-            review
-                .reanchor(&port, &caller, &request_scope, &document, &key, &target)
-                .await,
-            "the retry over another writer's anchor",
-        );
-        assert_eq!(
-            fixture.owner_row("ke_fact").await.1,
-            before + 1,
-            "the retry writes its own anchor instead of claiming the foreign one"
-        );
-        assert_eq!(reanchored.revision, before as u64 + 1);
-        let generation = fixture.owner_payload().await["source_anchor"]["extensions"]["mindcore"]
-            ["document_anchor"]["generation"]
-            .as_str()
-            .expect("the anchor carries a generation")
-            .to_owned();
-        let recorded: String = sqlx::query_scalar(
-            "SELECT generation FROM finding_reanchor_operations WHERE owner_entry_id = 'ke_fact'",
-        )
-        .fetch_one(&fixture.pool)
-        .await
-        .expect("the operation's generation");
-        assert_eq!(
-            generation, recorded,
-            "the anchor now carries the operation's own generation"
-        );
-        assert_eq!(fixture.count("finding_review_decisions").await, 1);
-    }
-
-    /// A caller whose claim was taken over cannot touch the successor's operation: it refuses before
-    /// it writes, and the successor's record stands.
-    #[tokio::test]
-    async fn a_delayed_holder_cannot_touch_the_successors_operation() {
-        let _guard = fault_guard().await;
-        let fixture = Fixture::open().await;
-        let (key, target) = key_and_target(&fixture).await;
-        let review = fixture.review();
-        let port = fixture.port();
-        let caller = principal();
-        let request_scope = scope();
-        let document = fixture.document();
-
-        let (arrived, mut reached) = unbounded_channel();
-        let (release, parked) = unbounded_channel();
-        faults::arm(arrived, parked);
-        let delayed = async {
-            review
-                .reanchor(&port, &caller, &request_scope, &document, &key, &target)
-                .await
-        };
-        let take_over = async {
-            let _ = reached.recv().await;
-            fixture.age_claim().await;
-            let successor = review
-                .reanchor(&port, &caller, &request_scope, &document, &key, &target)
-                .await;
-            let _ = release.send(());
-            successor
-        };
-        let (delayed, successor) = tokio::join!(delayed, take_over);
-        let successor = expect_ok(successor, "the call that took the claim over");
-        assert_eq!(successor.revision, 2);
-        let refused = expect_refused(delayed, "the delayed holder");
-        assert_eq!(reason_of(&refused), REANCHOR_TAKEN_OVER, "{refused:?}");
-        assert_eq!(
-            fixture.owner_row("ke_fact").await.1,
-            2,
-            "the delayed holder never wrote"
-        );
-        assert_eq!(
-            fixture.operation().await,
-            Some(("written".to_owned(), Some(2), None)),
-            "the successor's record stands"
-        );
-        assert_eq!(fixture.count("finding_review_decisions").await, 1);
-    }
-
-    /// A former holder never compensates the successor's write: A's put lands, A stalls past its
-    /// lease, B takes the claim over and finishes, the document advances, and A — resuming at its
-    /// post-write check — refuses instead of restoring the anchor B recorded.
-    #[tokio::test]
-    async fn a_former_holder_never_compensates_the_successors_write() {
-        let _guard = fault_guard().await;
-        let fixture = Fixture::open().await;
-        let (key, target) = key_and_target(&fixture).await;
-        let review = fixture.review();
-        let port = fixture.port();
         let caller = principal();
         let request_scope = scope();
         let document = fixture.document();
@@ -1923,41 +1468,174 @@ mod tests {
         let (arrived, mut reached) = unbounded_channel();
         let (release, parked) = unbounded_channel();
         faults::arm_post_write(arrived, parked);
-        let delayed = async {
-            review
-                .reanchor(&port, &caller, &request_scope, &document, &key, &target)
-                .await
-        };
-        let take_over = async {
+        let reanchor = review.reanchor(&caller, &request_scope, &document, &key, &target);
+        let publish = async {
             let _ = reached.recv().await;
-            fixture.age_claim().await;
-            let successor = review
-                .reanchor(&port, &caller, &request_scope, &document, &key, &target)
-                .await;
             fixture.publish(&bytes("alpha body, revised again")).await;
             let _ = release.send(());
-            successor
         };
-        let (delayed, successor) = tokio::join!(delayed, take_over);
-        let successor = expect_ok(successor, "the successor finishing the proved write");
-        assert_eq!(successor.revision, 2);
-
-        let refused = expect_refused(delayed, "the former holder resuming");
-        assert_eq!(reason_of(&refused), REANCHOR_TAKEN_OVER, "{refused:?}");
-        let anchor = fixture.owner_payload().await["source_anchor"]["extensions"]["mindcore"]
-            ["document_anchor"]
-            .clone();
+        let (answer, ()) = tokio::join!(reanchor, publish);
+        let refused = expect_refused(answer, "a re-anchor whose head moved after its write");
+        assert_eq!(reason_of(&refused), HEAD_MOVED, "{refused:?}");
         assert_eq!(
-            anchor["version"],
-            json!(2),
-            "the former holder restored nothing: {anchor}"
+            fixture.owner_row("ke_fact").await.1,
+            1,
+            "the written row is rolled back, not compensated"
         );
+        assert_eq!(
+            fixture.owner_payload().await["source_anchor"]["extensions"]["mindcore"]
+                ["document_anchor"]["version"],
+            json!(1)
+        );
+        assert_eq!(fixture.count("finding_review_decisions").await, 0);
+        assert_eq!(fixture.count("finding_reanchor_operations").await, 0);
+    }
+
+    /// A crash inside the guard rolls the claim and the owner write back: the operation is absent and
+    /// the row untouched, so the retry is the first attempt and writes once.
+    #[tokio::test]
+    async fn a_crash_rolls_back_the_claim_and_the_owner_write() {
+        let _guard = fault_guard().await;
+        let fixture = Fixture::open().await;
+        let (key, target) = key_and_target(&fixture).await;
+        let review = fixture.review();
+        let caller = principal();
+        let request_scope = scope();
+        let document = fixture.document();
+
+        let (arrived, mut reached) = unbounded_channel();
+        let (_release, parked) = unbounded_channel();
+        faults::arm_post_write(arrived, parked);
+        let crash = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            review.reanchor(&caller, &request_scope, &document, &key, &target),
+        )
+        .await;
+        assert!(crash.is_err(), "the call was dropped inside its guard");
+        let _ = reached.try_recv();
+        // The dropped transaction's rollback is scheduled by the driver; let it settle.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert_eq!(
+            fixture.count("finding_reanchor_operations").await,
+            0,
+            "the claim is rolled back with the crash"
+        );
+        assert_eq!(
+            fixture.owner_row("ke_fact").await.1,
+            1,
+            "the write is rolled back with it"
+        );
+        assert_eq!(fixture.count("finding_review_decisions").await, 0);
+
+        let reanchored = expect_ok(
+            review
+                .reanchor(&caller, &request_scope, &document, &key, &target)
+                .await,
+            "the retry after the crash",
+        );
+        assert_eq!(reanchored.revision, 2, "the retry writes once");
         assert_eq!(fixture.owner_row("ke_fact").await.1, 2);
+        assert_eq!(
+            fixture.operation().await,
+            Some(("written".to_owned(), Some(2), None))
+        );
+        assert_eq!(fixture.count("finding_review_decisions").await, 1);
+    }
+
+    /// A second call cannot enter while the holder's transaction is open: it waits, then answers the
+    /// receipt the holder committed.
+    #[tokio::test]
+    async fn a_second_call_waits_for_the_holder_and_then_answers_its_receipt() {
+        let _guard = fault_guard().await;
+        let fixture = Fixture::open().await;
+        let (key, target) = key_and_target(&fixture).await;
+        let caller = principal();
+        let request_scope = scope();
+        let document = fixture.document();
+
+        let (arrived, mut reached) = unbounded_channel();
+        let (release, parked) = unbounded_channel();
+        faults::arm(arrived, parked);
+        let first = {
+            let review = fixture.review();
+            let caller = caller.clone();
+            let request_scope = request_scope.clone();
+            let document = document.clone();
+            let key = key.clone();
+            let target = target.clone();
+            tokio::spawn(async move {
+                review
+                    .reanchor(&caller, &request_scope, &document, &key, &target)
+                    .await
+            })
+        };
+        let _ = reached.recv().await;
+        let mut second = {
+            let review = fixture.review();
+            let caller = caller.clone();
+            let request_scope = request_scope.clone();
+            let document = document.clone();
+            let key = key.clone();
+            let target = target.clone();
+            tokio::spawn(async move {
+                review
+                    .reanchor(&caller, &request_scope, &document, &key, &target)
+                    .await
+            })
+        };
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(150), &mut second)
+                .await
+                .is_err(),
+            "the second call cannot enter the guard the first one holds"
+        );
+        let _ = release.send(());
+        let first = expect_ok(
+            first.await.expect("the first call's task"),
+            "the call that held the guard",
+        );
+        let second = expect_ok(
+            second.await.expect("the second call's task"),
+            "the call that waited",
+        );
+        assert_eq!(first.revision, 2);
+        assert_eq!(
+            second.revision, 2,
+            "the waiter answers the committed receipt"
+        );
+        assert_eq!(
+            fixture.owner_row("ke_fact").await.1,
+            2,
+            "one write, not two"
+        );
         assert_eq!(fixture.count("finding_review_decisions").await, 1);
         assert_eq!(
             fixture.operation().await,
             Some(("written".to_owned(), Some(2), None))
         );
+    }
+
+    /// An anchor another writer moved to the target carries no generation of this operation, so a
+    /// fresh call refuses it rather than claiming a write nobody recorded.
+    #[tokio::test]
+    async fn a_foreign_anchor_is_never_claimed_as_the_operations_write() {
+        let _guard = fault_guard().await;
+        let fixture = Fixture::open().await;
+        let (key, target) = key_and_target(&fixture).await;
+        fixture.move_anchor_by_another_writer(anchor(2)).await;
+        let before = fixture.owner_row("ke_fact").await.1;
+
+        let refused = expect_refused(
+            fixture
+                .review()
+                .reanchor(&principal(), &scope(), &fixture.document(), &key, &target)
+                .await,
+            "a foreign anchor at the target",
+        );
+        assert_eq!(reason_of(&refused), ALREADY_AT_TARGET, "{refused:?}");
+        assert_eq!(fixture.owner_row("ke_fact").await.1, before);
+        assert_eq!(fixture.count("finding_review_decisions").await, 0);
+        assert_eq!(fixture.count("finding_reanchor_operations").await, 0);
     }
 
     /// An operation migrated with a generation its anchor never carried cannot prove a write: the
@@ -1978,14 +1656,7 @@ mod tests {
         let reanchored = expect_ok(
             fixture
                 .review()
-                .reanchor(
-                    &fixture.port(),
-                    &principal(),
-                    &scope(),
-                    &fixture.document(),
-                    &key,
-                    &target,
-                )
+                .reanchor(&principal(), &scope(), &fixture.document(), &key, &target)
                 .await,
             "the retry of a migrated operation",
         );
@@ -2021,14 +1692,7 @@ mod tests {
         let refused = expect_refused(
             fixture
                 .review()
-                .reanchor(
-                    &fixture.port(),
-                    &principal(),
-                    &scope(),
-                    &fixture.document(),
-                    &key,
-                    &target,
-                )
+                .reanchor(&principal(), &scope(), &fixture.document(), &key, &target)
                 .await,
             "a crashed operation whose head advanced",
         );

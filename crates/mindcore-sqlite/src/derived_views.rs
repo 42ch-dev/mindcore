@@ -18,7 +18,7 @@ use mindcore_base::ids::mint;
 use serde_json::{json, Value};
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
 use sqlx::sqlite::Sqlite;
-use sqlx::{Row, SqlitePool};
+use sqlx::{Row, SqliteConnection, SqlitePool};
 
 /// An anchor's owner, one fixed identity shape per kind (`derived-views-and-review.md` §3.3).
 ///
@@ -533,10 +533,21 @@ pub async fn write_decision(pool: &SqlitePool, decision: &Decision) -> SpokeResu
     commit(tx, "the review decision transaction").await
 }
 
+/// Writes one decision on the caller's open transaction, replacing an earlier one on the same key.
+///
+/// The re-anchor's replay uses it: the decision it re-states and the operation it reads are one
+/// commit, so a replay can never restate a decision beside an operation it did not read.
+pub async fn record_decision(conn: &mut SqliteConnection, decision: &Decision) -> SpokeResult<()> {
+    match upsert_decision(conn, decision).await {
+        Ok(()) => SpokeResult::Ok(()),
+        Err(error) => storage("the review decision could not be written", &error),
+    }
+}
+
 /// One decision's upsert on the caller's connection: the one statement both the plain decision
 /// write and a re-anchor's finishing transaction run.
 async fn upsert_decision(
-    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    conn: &mut SqliteConnection,
     decision: &Decision,
 ) -> Result<(), sqlx::Error> {
     let identity = decision.key.owner_identity.to_string();
@@ -562,7 +573,7 @@ async fn upsert_decision(
     .bind(&decision.reviewer)
     .bind(&decision.decided_at)
     .bind(&decision.note)
-    .execute(&mut **tx)
+    .execute(&mut *conn)
     .await
     .map(|_| ())
 }
@@ -666,7 +677,10 @@ impl ReanchorState {
 /// A row already present under the key is left untouched: the caller re-reads it and decides whether
 /// the call continues it or refuses. `false` is therefore "someone else (or an earlier attempt) owns
 /// this key", never "nothing happened".
-pub async fn begin_reanchor(pool: &SqlitePool, operation: &ReanchorOperation) -> SpokeResult<bool> {
+pub async fn begin_reanchor(
+    conn: &mut SqliteConnection,
+    operation: &ReanchorOperation,
+) -> SpokeResult<bool> {
     let identity = operation.key.owner_identity.to_string();
     let inserted = sqlx::query(
         "INSERT INTO finding_reanchor_operations (\
@@ -698,7 +712,7 @@ pub async fn begin_reanchor(pool: &SqlitePool, operation: &ReanchorOperation) ->
     .bind(&operation.target_section)
     .bind(&operation.generation)
     .bind(&operation.started_at)
-    .execute(pool)
+    .execute(&mut *conn)
     .await;
     match inserted {
         Ok(done) => SpokeResult::Ok(done.rows_affected() == 1),
@@ -708,7 +722,7 @@ pub async fn begin_reanchor(pool: &SqlitePool, operation: &ReanchorOperation) ->
 
 /// The re-anchor operation recorded for one finding key, if one is.
 pub async fn read_reanchor(
-    pool: &SqlitePool,
+    conn: &mut SqliteConnection,
     key: &FindingKey,
 ) -> SpokeResult<Option<ReanchorOperation>> {
     let identity = key.owner_identity.to_string();
@@ -730,7 +744,7 @@ pub async fn read_reanchor(
     .bind(&key.section_id)
     .bind(&key.finding_kind)
     .bind(key.document_version)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await;
     let row = match row {
         Ok(row) => row,
@@ -772,13 +786,12 @@ pub async fn read_reanchor(
 /// `claim_token`: `false` means this claim no longer owns the operation — it was taken over, or already
 /// finished — and nothing was written.
 pub async fn finish_reanchor(
-    pool: &SqlitePool,
+    tx: &mut SqliteConnection,
     key: &FindingKey,
     claim_token: &str,
     revision: u64,
     decision: &Decision,
 ) -> SpokeResult<bool> {
-    let mut tx = ok!(begin(pool, "the re-anchor finish transaction").await);
     let identity = key.owner_identity.to_string();
     let stored_revision = ok!(stored_integer(revision, "revision"));
     let finished = sqlx::query(
@@ -808,45 +821,10 @@ pub async fn finish_reanchor(
         Ok(_) => return SpokeResult::Ok(false),
         Err(error) => return storage("the re-anchor operation could not be finished", &error),
     }
-    if let Err(error) = upsert_decision(&mut tx, decision).await {
+    if let Err(error) = upsert_decision(tx, decision).await {
         return storage("the review decision could not be written", &error);
     }
-    match commit(tx, "the re-anchor finish transaction").await {
-        SpokeResult::Ok(()) => SpokeResult::Ok(true),
-        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
-    }
-}
-
-/// Removes one un-written re-anchor operation whose write was compensated: fenced on the claim token,
-/// so only the holder that compensated it can clear it. A written operation is never removed.
-pub async fn clear_reanchor(
-    pool: &SqlitePool,
-    key: &FindingKey,
-    claim_token: &str,
-) -> SpokeResult<()> {
-    let identity = key.owner_identity.to_string();
-    let removed = sqlx::query(
-        "DELETE FROM finding_reanchor_operations \
-         WHERE collection = ? AND owner_kind = ? AND owner_identity = ? \
-           AND document_collection = ? AND document_entry_id = ? AND section_id = ? \
-           AND finding_kind = ? AND document_version = ? AND state = 'writing' \
-           AND claim_token = ?",
-    )
-    .bind(&key.collection)
-    .bind(&key.owner_kind)
-    .bind(&identity)
-    .bind(&key.document_collection)
-    .bind(&key.document_entry_id)
-    .bind(&key.section_id)
-    .bind(&key.finding_kind)
-    .bind(key.document_version)
-    .bind(claim_token)
-    .execute(pool)
-    .await;
-    match removed {
-        Ok(_) => SpokeResult::Ok(()),
-        Err(error) => storage("the re-anchor operation could not be cleared", &error),
-    }
+    SpokeResult::Ok(true)
 }
 
 /// Claims one operation's write for `reviewer`, answering the fencing token this claim owns.
@@ -855,7 +833,7 @@ pub async fn clear_reanchor(
 /// `cutoff` (a caller that stopped without finishing). `None` means another caller holds a live claim
 /// and this one must stand back — the anchor alone never lets a second caller finish a live operation.
 pub async fn claim_reanchor(
-    pool: &SqlitePool,
+    conn: &mut SqliteConnection,
     key: &FindingKey,
     reviewer: &str,
     cutoff: &str,
@@ -881,7 +859,7 @@ pub async fn claim_reanchor(
     .bind(&key.finding_kind)
     .bind(key.document_version)
     .bind(reviewer)
-    .execute(pool)
+    .execute(&mut *conn)
     .await;
     match fresh {
         Ok(done) if done.rows_affected() == 1 => return SpokeResult::Ok(Some(token)),
@@ -908,45 +886,12 @@ pub async fn claim_reanchor(
     .bind(key.document_version)
     .bind(reviewer)
     .bind(cutoff)
-    .execute(pool)
+    .execute(&mut *conn)
     .await;
     match stale {
         Ok(done) if done.rows_affected() == 1 => SpokeResult::Ok(Some(token)),
         Ok(_) => SpokeResult::Ok(None),
         Err(error) => storage("the re-anchor operation could not be claimed", &error),
-    }
-}
-
-/// Releases one claimed write that refused before landing: the operation stays open for a retry and is
-/// never deleted. Fenced on the claim token, so a former holder cannot release its successor's claim.
-pub async fn release_reanchor(
-    pool: &SqlitePool,
-    key: &FindingKey,
-    claim_token: &str,
-) -> SpokeResult<()> {
-    let identity = key.owner_identity.to_string();
-    let released = sqlx::query(
-        "UPDATE finding_reanchor_operations \
-         SET state = 'pending', attempted_at = NULL, claim_token = NULL \
-         WHERE collection = ? AND owner_kind = ? AND owner_identity = ? \
-           AND document_collection = ? AND document_entry_id = ? AND section_id = ? \
-           AND finding_kind = ? AND document_version = ? AND state = 'writing' \
-           AND claim_token = ?",
-    )
-    .bind(&key.collection)
-    .bind(&key.owner_kind)
-    .bind(&identity)
-    .bind(&key.document_collection)
-    .bind(&key.document_entry_id)
-    .bind(&key.section_id)
-    .bind(&key.finding_kind)
-    .bind(key.document_version)
-    .bind(claim_token)
-    .execute(pool)
-    .await;
-    match released {
-        Ok(_) => SpokeResult::Ok(()),
-        Err(error) => storage("the re-anchor operation could not be released", &error),
     }
 }
 
