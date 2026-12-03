@@ -162,6 +162,22 @@ impl MindKnowledgePort {
         }
     }
 
+    /// The authenticated batch context: this port's own selected tenant authority and the
+    /// admitted caller, after the live grant check.
+    ///
+    /// Every journal and read-back query of a batch runs on this authority, never on a
+    /// caller-supplied handle, and the admission is read before any journal row so a revoked
+    /// grant never answers an old receipt.
+    pub async fn batch_context(&self, scope: &Scope) -> SpokeResult<(Arc<TenantDb>, String)> {
+        match self
+            .authorize(scope, &[KNOWLEDGE_WRITE, KNOWLEDGE_READ])
+            .await
+        {
+            SpokeResult::Ok(admitted) => SpokeResult::Ok((admitted.authority, admitted.principal)),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
+    }
+
     /// Withdraw one live Fact in the admitted scope, authorized on `knowledge_write` and answered
     /// with its new revision.
     ///

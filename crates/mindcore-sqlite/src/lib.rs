@@ -4,6 +4,7 @@ mod knowledge;
 mod repository;
 mod store;
 
+pub mod batch;
 pub mod cognition;
 pub mod derived_views;
 pub mod entry;

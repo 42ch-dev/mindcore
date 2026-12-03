@@ -107,6 +107,87 @@ pub struct SplitKnowledgePort {
     repos: Option<Arc<TenantRepos>>,
 }
 
+/// One document a batch writes, after the caller's own anchor and identity validation.
+pub(crate) struct DocumentTarget<'a> {
+    pub entry: &'a KnowledgeEntry,
+    /// `document_ref.collection`, or `None` for the Mind's registered collection.
+    pub collection: Option<&'a str>,
+    /// The version the writer read; `None` for a create.
+    pub expected_base: Option<u64>,
+    /// The document bytes; `None` is a tombstone (a delete), as omission is today.
+    pub bytes: Option<&'a [u8]>,
+}
+
+impl SplitKnowledgePort {
+    /// One batch document write: the same addressing and the same gate as a single put, over the
+    /// declared targets in declared order.
+    ///
+    /// `request_digest` is the batch's `item_list_digest`, so the gate's own
+    /// `REQUEST_DIGEST_MISMATCH` refusal is the batch identity conflict. The gate takes the
+    /// decision point once for the whole list: a refusal on any target publishes nothing.
+    pub(crate) async fn publish_documents(
+        &self,
+        scope: &Scope,
+        request_id: &str,
+        request_digest: &str,
+        targets: &[DocumentTarget<'_>],
+        dependencies: Option<&Value>,
+    ) -> SpokeResult<Receipt> {
+        let Some(repos) = self.repos.as_ref() else {
+            return unpaired();
+        };
+        let admitted = match self.admitted(scope).await {
+            SpokeResult::Ok(admitted) => admitted,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        if let SpokeResult::Reject(reject) =
+            activation::require_activated(&admitted.authority.pool).await
+        {
+            return SpokeResult::Reject(reject);
+        }
+        let registered =
+            match registered_collection(&admitted.authority.pool, &scope.scope_id).await {
+                SpokeResult::Ok(Some(collection)) => collection,
+                SpokeResult::Ok(None) => return not_authorized(),
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            };
+        let mut written = Vec::with_capacity(targets.len());
+        for target in targets {
+            let referenced = target
+                .collection
+                .map(|collection| (collection.to_string(), target.entry.entry_id.to_string()));
+            let addressed = match addressed(referenced, &registered, target.entry.entry_id.as_str())
+            {
+                SpokeResult::Ok(addressed) => addressed,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            };
+            written.push(gate::Target {
+                collection: addressed.collection,
+                entry_id: addressed.entry_id,
+                base: target.expected_base,
+                bytes: target.bytes.map(<[u8]>::to_vec).unwrap_or_default(),
+            });
+        }
+        let store = match repos.for_tenant(&admitted.tenant).await {
+            SpokeResult::Ok(store) => store,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let lease = (Utc::now() + Duration::seconds(LEASE_SECONDS))
+            .to_rfc3339_opts(SecondsFormat::Nanos, true);
+        let request = GateRequest {
+            principal_id: &admitted.principal,
+            session_id: &admitted.session,
+            request_id,
+            request_digest,
+            tool: TOOL,
+            targets: written,
+            dependencies,
+            lease_expires_at: &lease,
+        };
+        gate::write(&admitted.authority.pool, &store, &request).await
+    }
+}
+
 impl SplitKnowledgePort {
     pub fn new(
         authorities: Arc<TenantAuthorities>,

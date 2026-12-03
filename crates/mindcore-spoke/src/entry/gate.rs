@@ -529,6 +529,9 @@ async fn steps(
     // a clean write. The row is repaired by the **next** receipt read, which is why the read-repair
     // path has a real caller; nothing here retries or masks the failure.
     ok!(terminal(pool, request, state, &outcomes, &moves).await);
+    if candidates.len() == 1 {
+        let _ = store.discard(&attempt).await;
+    }
     SpokeResult::Ok(outcome_receipt(state, outcomes))
 }
 
@@ -1543,6 +1546,16 @@ mod tests {
         assert_eq!(
             row(&fixture, "req-create").await.state,
             IntentState::Settled
+        );
+        let markers = attempt_refs(&fixture);
+        assert_eq!(markers.len(), 1);
+        let marker = markers[0]
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap();
+        assert_eq!(
+            fixture.store.attempt_state(marker).expect("the marker"),
+            Some(mindcore_knowledge::store::AttemptState::Revoked)
         );
         assert!(
             staging_refs(&fixture).is_empty(),

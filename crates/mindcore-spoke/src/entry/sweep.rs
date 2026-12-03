@@ -599,6 +599,15 @@ pub(crate) mod gate {
         state.released.insert(key.to_string());
         wake.notify_all();
     }
+
+    /// Hold an armed gate across a fallible operation; dropping releases it, including on unwind.
+    pub(crate) struct ReleaseOnDrop<'a>(pub(crate) &'a str);
+
+    impl Drop for ReleaseOnDrop<'_> {
+        fn drop(&mut self) {
+            release(self.0);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1555,21 +1564,19 @@ mod tests {
         // Park the pass after its batch read, decide the batch, then let it continue into release.
         let key = format!("sweep:{PRINCIPAL}:req-late");
         gate::arm(&key);
+        let release = gate::ReleaseOnDrop(&key);
         let sweeper = sweeper(&world, 64);
         let running = tokio::task::spawn_blocking(move || match sweeper.run_once() {
             Ok(report) => report,
             Err(reject) => panic!("the sweep: {reject:?}"),
         });
-        if let Err(error) = gate::wait_until_parked(&key, Duration::from_secs(10)) {
-            gate::release(&key);
-            panic!("{error}");
-        }
+        gate::wait_until_parked(&key, Duration::from_secs(10)).expect("the pass parked");
         // Release before asserting: a failed decision must not leave the parked pass running.
         let decided = tenant
             .store
             .publish_batch_typed(&operation, &attempt, &[alpha, beta], None, false)
             .await;
-        gate::release(&key);
+        drop(release);
         decided.expect("the late decision");
 
         let report = running.await.expect("the sweep task");
@@ -2200,15 +2207,13 @@ mod tests {
         let guard = lock_head(tenant, "beta");
         let key = format!("sweep:{PRINCIPAL}:req-late2");
         gate::arm(&key);
+        let release = gate::ReleaseOnDrop(&key);
         let pass = sweeper(&world, 64);
         let running = tokio::task::spawn_blocking(move || match pass.run_once() {
             Ok(report) => report,
             Err(reject) => panic!("the sweep: {reject:?}"),
         });
-        if let Err(error) = gate::wait_until_parked(&key, Duration::from_secs(10)) {
-            gate::release(&key);
-            panic!("{error}");
-        }
+        gate::wait_until_parked(&key, Duration::from_secs(10)).expect("the pass parked");
         let decided = tenant
             .store
             .publish_batch_typed(&operation, &attempt, &[alpha, beta], None, false)
@@ -2218,7 +2223,7 @@ mod tests {
         // live reservation. The unlock result is captured, not asserted: waking the parked task
         // comes first, so a failed unlock fails the test instead of hanging it on a parked pass.
         let unlock = std::fs::remove_file(&guard);
-        gate::release(&key);
+        drop(release);
         decided.expect("the late decision");
         unlock.expect("release the head lock");
 

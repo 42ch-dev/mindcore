@@ -1,0 +1,527 @@
+//! The product producer journal: one row per non-skipped item of a Facts or Cognition batch
+//! (`wp1-design.md` §7).
+//!
+//! A rule is the atomic unit: [`admit_batch`] (J1) and [`settle_item`] (J2) each open one
+//! `BEGIN IMMEDIATE` and compose their statements over that transaction's connection. No journal
+//! transaction is open while a boundary call runs, so the tenant's single connection is never held
+//! across a boundary write.
+//!
+//! The tables carry no tenant column — the database file is the tenant — so every function takes
+//! the tenant's pool and nothing else selects rows.
+
+use chrono::Utc;
+use serde_json::{Map, Value};
+use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
+use sqlx::sqlite::SqliteRow;
+use sqlx::{Row, Sqlite, SqlitePool, Transaction};
+
+macro_rules! ok {
+    ($result:expr) => {
+        match $result {
+            SpokeResult::Ok(value) => value,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        }
+    };
+}
+
+/// The families whose boundary answers no request receipt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JournalFamily {
+    Facts,
+    Cognition,
+}
+
+impl JournalFamily {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Facts => "facts",
+            Self::Cognition => "cognition",
+        }
+    }
+
+    fn parse(value: &str) -> SpokeResult<Self> {
+        match value {
+            "facts" => SpokeResult::Ok(Self::Facts),
+            "cognition" => SpokeResult::Ok(Self::Cognition),
+            other => internal(format!("unknown journal family {other}")),
+        }
+    }
+}
+
+/// One item's journal state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItemState {
+    Prepared,
+    Settled,
+    Refused,
+    Conflict,
+    Unconfirmed,
+}
+
+impl ItemState {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Prepared => "prepared",
+            Self::Settled => "settled",
+            Self::Refused => "refused",
+            Self::Conflict => "conflict",
+            Self::Unconfirmed => "unconfirmed",
+        }
+    }
+
+    fn parse(value: &str) -> SpokeResult<Self> {
+        match value {
+            "prepared" => SpokeResult::Ok(Self::Prepared),
+            "settled" => SpokeResult::Ok(Self::Settled),
+            "refused" => SpokeResult::Ok(Self::Refused),
+            "conflict" => SpokeResult::Ok(Self::Conflict),
+            "unconfirmed" => SpokeResult::Ok(Self::Unconfirmed),
+            other => internal(format!("unknown journal state {other}")),
+        }
+    }
+}
+
+/// One journal row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ItemRow {
+    pub principal_id: String,
+    pub scope_id: String,
+    pub family: JournalFamily,
+    pub batch_id: String,
+    pub correction_round: i64,
+    pub position: i64,
+    pub item_id: String,
+    pub request_id: String,
+    pub item_digest: String,
+    pub list_digest: String,
+    pub state: ItemState,
+    pub evidence: Map<String, Value>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// One item as J1 admits it; `evidence` is the family's `prepared` shape.
+pub struct NewItem<'a> {
+    pub principal_id: &'a str,
+    pub scope_id: &'a str,
+    pub family: JournalFamily,
+    pub batch_id: &'a str,
+    pub correction_round: i64,
+    pub position: i64,
+    pub item_id: &'a str,
+    pub request_id: &'a str,
+    pub item_digest: &'a str,
+    pub list_digest: &'a str,
+    pub evidence: &'a Map<String, Value>,
+}
+
+/// One row's full key, as J2 addresses it.
+pub struct ItemKey<'a> {
+    pub principal_id: &'a str,
+    pub scope_id: &'a str,
+    pub family: JournalFamily,
+    pub batch_id: &'a str,
+    pub correction_round: i64,
+    pub position: i64,
+}
+
+/// J1's answer: fresh rows were admitted, or the batch already exists.
+pub enum Admit {
+    Fresh,
+    Existing(Box<ItemRow>),
+}
+
+const SELECT_BATCH: &str =
+    "SELECT principal_id, scope_id, family, batch_id, correction_round, position, item_id, \
+     request_id, item_digest, list_digest, state, evidence, created_at, updated_at FROM batch_items \
+     WHERE principal_id = ? AND scope_id = ? AND family = ? AND batch_id = ? \
+       AND correction_round = ? ORDER BY position";
+
+const SELECT_ONE: &str =
+    "SELECT principal_id, scope_id, family, batch_id, correction_round, position, item_id, \
+     request_id, item_digest, list_digest, state, evidence, created_at, updated_at FROM batch_items \
+     WHERE principal_id = ? AND scope_id = ? AND family = ? AND batch_id = ? \
+       AND correction_round = ? ORDER BY position LIMIT 1";
+
+/// J1. Insert one `prepared` row per item in one `BEGIN IMMEDIATE`.
+///
+/// A batch whose full key set already exists writes nothing and answers [`Admit::Existing`] with
+/// its first row, so the caller compares `list_digest`: equal is a resume, different is an
+/// identity conflict. J1 is all-or-nothing, so an existing row means every row of that batch
+/// exists.
+pub async fn admit_batch(pool: &SqlitePool, rows: &[NewItem<'_>]) -> SpokeResult<Admit> {
+    let Some(first) = rows.first() else {
+        return invalid("the batch declares no item");
+    };
+    let mut transaction = match pool.begin_with("BEGIN IMMEDIATE").await {
+        Ok(transaction) => transaction,
+        Err(_) => return storage(),
+    };
+    let existing: Result<Option<i64>, sqlx::Error> = sqlx::query_scalar(
+        "SELECT position FROM batch_items \
+         WHERE principal_id = ? AND scope_id = ? AND family = ? AND batch_id = ? \
+           AND correction_round = ? ORDER BY position LIMIT 1",
+    )
+    .bind(first.principal_id)
+    .bind(first.scope_id)
+    .bind(first.family.name())
+    .bind(first.batch_id)
+    .bind(first.correction_round)
+    .fetch_optional(&mut *transaction)
+    .await;
+    match existing {
+        Ok(Some(_)) => {
+            let row = fetch_one(
+                &mut transaction,
+                first.principal_id,
+                first.scope_id,
+                first.family,
+                first.batch_id,
+                first.correction_round,
+            )
+            .await;
+            let row = ok!(row);
+            if let Err(error) = transaction.commit().await {
+                return internal(format!("the journal read could not commit: {error}"));
+            }
+            return SpokeResult::Ok(Admit::Existing(Box::new(row)));
+        }
+        Ok(None) => {}
+        Err(error) => return internal(format!("the journal could not be read: {error}")),
+    }
+    let now = timestamp();
+    for row in rows {
+        let evidence = match serde_json::to_string(row.evidence) {
+            Ok(evidence) => evidence,
+            Err(error) => return internal(format!("the evidence could not be encoded: {error}")),
+        };
+        let inserted = sqlx::query(
+            "INSERT INTO batch_items (principal_id, scope_id, family, batch_id, correction_round, \
+             position, item_id, request_id, item_digest, list_digest, state, evidence, created_at, \
+             updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'prepared', ?, ?, ?)",
+        )
+        .bind(row.principal_id)
+        .bind(row.scope_id)
+        .bind(row.family.name())
+        .bind(row.batch_id)
+        .bind(row.correction_round)
+        .bind(row.position)
+        .bind(row.item_id)
+        .bind(row.request_id)
+        .bind(row.item_digest)
+        .bind(row.list_digest)
+        .bind(evidence)
+        .bind(&now)
+        .bind(&now)
+        .execute(&mut *transaction)
+        .await;
+        if let Err(error) = inserted {
+            return internal(format!("the journal row could not be written: {error}"));
+        }
+    }
+    if let Err(error) = transaction.commit().await {
+        return internal(format!("the journal could not commit: {error}"));
+    }
+    SpokeResult::Ok(Admit::Fresh)
+}
+
+/// J2. Move one row to its next state under its evidence.
+///
+/// `false` when the row was neither `prepared` nor `refused` — a caller that moved it owns it, and
+/// the caller answers from a re-read.
+pub async fn settle_item(
+    pool: &SqlitePool,
+    key: &ItemKey<'_>,
+    state: ItemState,
+    evidence: &Map<String, Value>,
+) -> SpokeResult<bool> {
+    let encoded = match serde_json::to_string(evidence) {
+        Ok(encoded) => encoded,
+        Err(error) => return internal(format!("the evidence could not be encoded: {error}")),
+    };
+    let now = timestamp();
+    let mut transaction = match pool.begin_with("BEGIN IMMEDIATE").await {
+        Ok(transaction) => transaction,
+        Err(_) => return storage(),
+    };
+    let updated = sqlx::query(
+        "UPDATE batch_items SET state = ?, evidence = ?, updated_at = ? \
+         WHERE principal_id = ? AND scope_id = ? AND family = ? AND batch_id = ? \
+           AND correction_round = ? AND position = ? AND state IN ('prepared', 'refused')",
+    )
+    .bind(state.name())
+    .bind(encoded)
+    .bind(&now)
+    .bind(key.principal_id)
+    .bind(key.scope_id)
+    .bind(key.family.name())
+    .bind(key.batch_id)
+    .bind(key.correction_round)
+    .bind(key.position)
+    .execute(&mut *transaction)
+    .await;
+    let moved = match updated {
+        Ok(result) => result.rows_affected() == 1,
+        Err(error) => return internal(format!("the journal row could not be updated: {error}")),
+    };
+    if let Err(error) = transaction.commit().await {
+        return internal(format!("the journal could not commit: {error}"));
+    }
+    SpokeResult::Ok(moved)
+}
+
+/// Every row of one batch in declared order.
+pub async fn read_batch(
+    pool: &SqlitePool,
+    principal_id: &str,
+    scope_id: &str,
+    family: JournalFamily,
+    batch_id: &str,
+    correction_round: i64,
+) -> SpokeResult<Vec<ItemRow>> {
+    let rows: Result<Vec<SqliteRow>, sqlx::Error> = sqlx::query(SELECT_BATCH)
+        .bind(principal_id)
+        .bind(scope_id)
+        .bind(family.name())
+        .bind(batch_id)
+        .bind(correction_round)
+        .fetch_all(pool)
+        .await;
+    match rows {
+        Ok(rows) => {
+            let mut items = Vec::with_capacity(rows.len());
+            for row in &rows {
+                items.push(ok!(item_row(row)));
+            }
+            SpokeResult::Ok(items)
+        }
+        Err(error) => internal(format!("the journal could not be read: {error}")),
+    }
+}
+
+/// The live Fact row's revision and stored payload, or `None`.
+pub async fn read_fact(
+    transaction: &mut Transaction<'_, Sqlite>,
+    collection: &str,
+    entry_id: &str,
+) -> SpokeResult<Option<(u64, String)>> {
+    let row: Result<Option<(i64, String)>, sqlx::Error> = sqlx::query_as(
+        "SELECT revision, payload FROM knowledge_entries \
+         WHERE collection = ? AND entry_id = ? AND superseded_by IS NULL AND revoked_at IS NULL",
+    )
+    .bind(collection)
+    .bind(entry_id)
+    .fetch_optional(&mut **transaction)
+    .await;
+    match row {
+        Ok(Some((revision, payload))) => match u64::try_from(revision) {
+            Ok(revision) => SpokeResult::Ok(Some((revision, payload))),
+            Err(_) => internal("the stored revision is not a version"),
+        },
+        Ok(None) => SpokeResult::Ok(None),
+        Err(error) => internal(format!("the Fact row could not be read: {error}")),
+    }
+}
+
+/// The payload `revision` replaced, or `None` (never written, or pruned below the floor).
+pub async fn read_fact_ancestor(
+    transaction: &mut Transaction<'_, Sqlite>,
+    collection: &str,
+    entry_id: &str,
+    revision: u64,
+) -> SpokeResult<Option<String>> {
+    let Ok(revision) = i64::try_from(revision) else {
+        return SpokeResult::Ok(None);
+    };
+    let payload: Result<Option<String>, sqlx::Error> = sqlx::query_scalar(
+        "SELECT payload FROM knowledge_entry_revisions \
+         WHERE collection = ? AND entry_id = ? AND revision = ?",
+    )
+    .bind(collection)
+    .bind(entry_id)
+    .bind(revision)
+    .fetch_optional(&mut **transaction)
+    .await;
+    match payload {
+        Ok(payload) => SpokeResult::Ok(payload),
+        Err(error) => internal(format!("the Fact history could not be read: {error}")),
+    }
+}
+
+async fn fetch_one(
+    transaction: &mut Transaction<'_, Sqlite>,
+    principal_id: &str,
+    scope_id: &str,
+    family: JournalFamily,
+    batch_id: &str,
+    correction_round: i64,
+) -> SpokeResult<ItemRow> {
+    let row: Result<Option<SqliteRow>, sqlx::Error> = sqlx::query(SELECT_ONE)
+        .bind(principal_id)
+        .bind(scope_id)
+        .bind(family.name())
+        .bind(batch_id)
+        .bind(correction_round)
+        .fetch_optional(&mut **transaction)
+        .await;
+    match row {
+        Ok(Some(row)) => item_row(&row),
+        Ok(None) => internal("the journal row vanished inside its own transaction"),
+        Err(error) => internal(format!("the journal could not be read: {error}")),
+    }
+}
+
+fn item_row(row: &SqliteRow) -> SpokeResult<ItemRow> {
+    let evidence: String = row.get("evidence");
+    let evidence = match serde_json::from_str::<Map<String, Value>>(&evidence) {
+        Ok(evidence) => evidence,
+        Err(error) => return internal(format!("the journal evidence is unreadable: {error}")),
+    };
+    let family = ok!(JournalFamily::parse(
+        row.get::<String, _>("family").as_str()
+    ));
+    let state = ok!(ItemState::parse(row.get::<String, _>("state").as_str()));
+    SpokeResult::Ok(ItemRow {
+        principal_id: row.get("principal_id"),
+        scope_id: row.get("scope_id"),
+        family,
+        batch_id: row.get("batch_id"),
+        correction_round: row.get("correction_round"),
+        position: row.get("position"),
+        item_id: row.get("item_id"),
+        request_id: row.get("request_id"),
+        item_digest: row.get("item_digest"),
+        list_digest: row.get("list_digest"),
+        state,
+        evidence,
+        created_at: row.get("created_at"),
+        updated_at: row.get("updated_at"),
+    })
+}
+
+fn timestamp() -> String {
+    Utc::now().format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+}
+
+fn internal<T>(message: impl Into<String>) -> SpokeResult<T> {
+    spoke_reject(SpokeRejectCode::InternalError, message, None)
+}
+
+fn invalid<T>(message: &str) -> SpokeResult<T> {
+    spoke_reject(SpokeRejectCode::InvalidInput, message, None)
+}
+
+fn storage<T>() -> SpokeResult<T> {
+    internal("mind storage is unavailable")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn evidence(marker: &str) -> Map<String, Value> {
+        Map::from_iter([("marker".to_owned(), Value::String(marker.to_owned()))])
+    }
+
+    fn ok<T>(result: SpokeResult<T>) -> T {
+        match result {
+            SpokeResult::Ok(value) => value,
+            SpokeResult::Reject(reject) => panic!("{reject:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn admit_settle_and_read_back_a_batch() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = crate::MindStore::open(&dir.path().join("journal.db"))
+            .await
+            .expect("store");
+        let pool = store.pool();
+        let digest = "a".repeat(64);
+        let item = |position: i64, item_id: &'static str| NewItem {
+            principal_id: "p",
+            scope_id: "mind_one",
+            family: JournalFamily::Facts,
+            batch_id: "batch",
+            correction_round: 0,
+            position,
+            item_id,
+            request_id: "b.0",
+            item_digest: &digest,
+            list_digest: &digest,
+            evidence: Box::leak(Box::new(evidence(item_id))),
+        };
+        let declared = vec![item(0, "a"), item(1, "b")];
+        assert!(matches!(
+            admit_batch(&pool, &declared).await,
+            SpokeResult::Ok(Admit::Fresh)
+        ));
+        let existing = match admit_batch(&pool, &declared).await {
+            SpokeResult::Ok(Admit::Existing(row)) => row,
+            SpokeResult::Ok(Admit::Fresh) => panic!("the admitted batch was admitted again"),
+            SpokeResult::Reject(reject) => panic!("{reject:?}"),
+        };
+        assert_eq!(existing.list_digest, digest);
+
+        let batch = ok(read_batch(&pool, "p", "mind_one", JournalFamily::Facts, "batch", 0).await);
+        let order: Vec<&str> = batch.iter().map(|row| row.item_id.as_str()).collect();
+        assert_eq!(order, ["a", "b"]);
+
+        let key = ItemKey {
+            principal_id: "p",
+            scope_id: "mind_one",
+            family: JournalFamily::Facts,
+            batch_id: "batch",
+            correction_round: 0,
+            position: 0,
+        };
+        let mut settled = evidence("a");
+        settled.insert("revision".to_owned(), serde_json::json!(1));
+        assert!(matches!(
+            settle_item(&pool, &key, ItemState::Settled, &settled).await,
+            SpokeResult::Ok(true)
+        ));
+        assert!(
+            matches!(
+                settle_item(&pool, &key, ItemState::Settled, &settled).await,
+                SpokeResult::Ok(false)
+            ),
+            "a terminal row never leaves its state"
+        );
+        let batch = ok(read_batch(&pool, "p", "mind_one", JournalFamily::Facts, "batch", 0).await);
+        assert_eq!(batch[0].state, ItemState::Settled);
+        assert_eq!(batch[1].state, ItemState::Prepared);
+    }
+
+    #[tokio::test]
+    async fn a_fact_and_its_ancestor_are_readable() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = crate::MindStore::open(&dir.path().join("journal.db"))
+            .await
+            .expect("store");
+        let pool = store.pool();
+        sqlx::query(
+            "INSERT INTO knowledge_entries \
+             (collection, entry_id, revision, payload, created_at, updated_at) \
+             VALUES ('mind:m', 'ke', 2, 'live', '2026-12-03T00:00:00.000Z', \
+                     '2026-12-03T00:00:00.000Z')",
+        )
+        .execute(&pool)
+        .await
+        .expect("entry");
+        sqlx::query(
+            "INSERT INTO knowledge_entry_revisions \
+             (collection, entry_id, revision, payload, recorded_at) \
+             VALUES ('mind:m', 'ke', 1, 'first', '2026-12-03T00:00:00.000Z')",
+        )
+        .execute(&pool)
+        .await
+        .expect("revision");
+        let mut tx = pool.begin().await.expect("begin");
+        let live = read_fact(&mut tx, "mind:m", "ke").await;
+        let ancestor = read_fact_ancestor(&mut tx, "mind:m", "ke", 1).await;
+        tx.commit().await.expect("commit");
+        assert_eq!(ok(live), Some((2, "live".to_owned())));
+        assert_eq!(ok(ancestor), Some("first".to_owned()));
+    }
+}

@@ -212,7 +212,7 @@ fn only_keys(object: &Object, keys: &[&str], name: &'static str) -> Result<(), W
     Ok(())
 }
 
-fn validate_anchor(value: &Value) -> Result<(), WireError> {
+pub fn validate_anchor(value: &Value) -> Result<(), WireError> {
     const NAME: &str = "source_anchor";
     let anchor = value.as_object().ok_or(WireError::ExpectedObject(NAME))?;
     only_keys(
