@@ -53,6 +53,58 @@ use crate::entry::routing::{self, Reading};
 use crate::entry::TenantRepos;
 use crate::{KNOWLEDGE_READ, KNOWLEDGE_WRITE};
 
+/// The caller's own work inside one transaction-capable scoped put.
+///
+/// `before` runs on the boundary's transaction before the row is written: it answers the revision the
+/// put fences against, and may refuse (rolling the whole put back). `after` runs once the row is
+/// written and before the commit; what either writes commits with the put, and a refusal from either
+/// rolls all of it back. Object-safe: the boundary takes one `&mut dyn ScopedPutGuard`, never a
+/// generic parameter.
+#[async_trait]
+pub trait ScopedPutGuard: Send {
+    async fn before(
+        &mut self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        entry: &mut KnowledgeEntry,
+    ) -> SpokeResult<Option<u64>>;
+
+    async fn after(
+        &mut self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        stored: &KnowledgeEntry,
+    ) -> SpokeResult<()>;
+}
+
+/// The official transaction-capable scoped put.
+///
+/// The same grant, the same configured store's put and the same receipt as
+/// [`ScopedKnowledgePort::put_scoped_knowledge_entry`], on a transaction this boundary owns, with the
+/// caller's own work inside it ([`ScopedPutGuard`]). One boundary, one receipt, one writer: a face that
+/// must write records beside the put (the review flow's re-anchor) commits them with it rather than
+/// opening a transaction of its own.
+#[async_trait]
+pub trait ScopedKnowledgeTx: Send + Sync {
+    async fn put_scoped_knowledge_entry_tx(
+        &self,
+        scope: &Scope,
+        entry: KnowledgeEntry,
+        guard: &mut dyn ScopedPutGuard,
+    ) -> SpokeResult<KnowledgeEntry>;
+}
+
+#[async_trait]
+impl ScopedKnowledgeTx for MindKnowledgePort {
+    async fn put_scoped_knowledge_entry_tx(
+        &self,
+        scope: &Scope,
+        entry: KnowledgeEntry,
+        guard: &mut dyn ScopedPutGuard,
+    ) -> SpokeResult<KnowledgeEntry> {
+        self.put_scoped_knowledge_entry_guarded(scope, entry, guard)
+            .await
+    }
+}
+
 /// The served write boundary a face holds: the three-method scoped port and the transaction-carrying
 /// write in one object.
 ///
@@ -185,27 +237,35 @@ impl MindKnowledgePort {
         }
     }
 
-    /// The ordinary put on the caller's transaction: the same boundary `put_scoped_knowledge_entry`
-    /// runs — this port's own grant check, then the configured store's write — executed on a
-    /// transaction the caller already holds.
+    /// The transaction-capable scoped put's own half, called by [`ScopedKnowledgeTx::put_scoped_knowledge_entry_tx`].
     ///
-    /// A face that must hold one guard across the write and the records beside it (the review flow's
-    /// re-anchor, whose claim, write and decision are one commit) calls it on its port instance, so the
-    /// configured store — and every wrapper around it — sees the write. One body, two transaction
-    /// owners.
-    pub async fn put_scoped_knowledge_entry_in_tx(
+    /// The boundary owns the transaction: it checks the caller's grant on it, gives the caller's guard
+    /// the row it may write and the revision it fences against, runs the configured store's ordinary
+    /// put body, and lets the guard's `after` run before the commit. Nothing here opens a second path:
+    /// the store call is the same one the ordinary put reaches.
+    async fn put_scoped_knowledge_entry_guarded(
         &self,
-        transaction: &mut Transaction<'_, Sqlite>,
         scope: &Scope,
         entry: KnowledgeEntry,
-        expected_base_revision: Option<u64>,
+        guard: &mut dyn ScopedPutGuard,
     ) -> SpokeResult<KnowledgeEntry> {
         let Some(principal) = mindcore_sqlite::bound_caller(scope) else {
             return refuse();
         };
+        let Some(tenant) = mindcore_sqlite::bound_tenant(scope) else {
+            return refuse();
+        };
+        let db = match self.authorities.for_tenant(tenant).await {
+            SpokeResult::Ok(db) => db,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let mut transaction = match db.pool.begin_with("BEGIN IMMEDIATE").await {
+            Ok(transaction) => transaction,
+            Err(_) => return storage_unavailable(),
+        };
         let space = SpaceId::new(scope.scope_id.as_str());
         if let SpokeResult::Reject(reject) = authorize_knowledge(
-            transaction,
+            &mut transaction,
             principal,
             &space,
             &[KNOWLEDGE_WRITE, KNOWLEDGE_READ],
@@ -214,9 +274,26 @@ impl MindKnowledgePort {
         {
             return SpokeResult::Reject(reject);
         }
-        self.store
-            .put_scoped_knowledge_entry_in_tx(transaction, scope, entry, expected_base_revision)
+        let mut entry = entry;
+        let base = match guard.before(&mut transaction, &mut entry).await {
+            SpokeResult::Ok(base) => base,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let stored = match self
+            .store
+            .put_scoped_knowledge_entry_in_tx(&mut transaction, scope, entry, base)
             .await
+        {
+            SpokeResult::Ok(stored) => stored,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        if let SpokeResult::Reject(reject) = guard.after(&mut transaction, &stored).await {
+            return SpokeResult::Reject(reject);
+        }
+        if transaction.commit().await.is_err() {
+            return storage_unavailable();
+        }
+        SpokeResult::Ok(stored)
     }
 
     /// The authenticated batch context: this port's own selected tenant authority and the

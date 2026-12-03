@@ -229,14 +229,15 @@ that names the target with no operation behind it refuses (`ALREADY_AT_TARGET`).
 
 The whole re-anchor runs inside one `BEGIN IMMEDIATE` transaction that holds the claim: the claim is
 taken, the owner is written, the head is checked and the record is written, and only then does the
-transaction commit. The owner write is the ordinary boundary's, on the guard's transaction:
-`MindKnowledgePort::put_scoped_knowledge_entry_in_tx` is the port instance's own method — it checks the
-caller's grant and dispatches to the configured store's in-transaction write
-(`ScopedKnowledgePortInTx`, implemented by the routed store and by the split port that routes to it),
-which runs the served put's body (registered route, disclosure predicate, revision fence). A wrapper
-around the configured store therefore sees the re-anchor's write, and the review flow adds no second
-served write path. A document-typed entry refuses there, because the write gate is the document
-writer and it cannot join a caller's transaction. A second call cannot enter those steps until it does — the claim is the
+transaction commit. The owner write is the ordinary boundary's, through its transaction-capable entry
+(`serving-seam.md`): `ScopedKnowledgeTx::put_scoped_knowledge_entry_tx` on the configured port owns the
+transaction, runs the ordinary put's order (the caller's grant, the wrapped store's put body — registered
+route, disclosure predicate, revision fence — and its receipt), and calls the re-anchor's
+`ScopedPutGuard` twice inside it: `before` re-reads and re-validates the operation, claims it, checks the
+head immediately before the write and stamps the anchor with the operation's generation; `after` reads
+the head again, marks the operation written and records the decision. Either refusal rolls the whole put
+back. The review flow therefore adds no second served write path and opens no transaction of its own,
+and a wrapper around the configured store sees the write. A second call cannot enter those steps until it does — the claim is the
 transaction, not a value written beside it — so a check-then-act window no longer exists. A crash or a
 refusal rolls the claim, the owner write and the decision back together: nothing is finished that was
 not committed, and no compensating write is ever needed (the head read after the write answers a
@@ -363,7 +364,7 @@ binding does not depend on a ref that publication cleans up.
   none today). The served put's body is `knowledge.rs::put_entry_in`, run by
   `RoutedKnowledgeStore::served_put` inside the transaction it opens and by the store's
   `ScopedKnowledgePortInTx` implementation, which the port's
-  `put_scoped_knowledge_entry_in_tx` reaches inside the re-anchor's guard.
+  `ScopedKnowledgeTx::put_scoped_knowledge_entry_tx` reaches inside the re-anchor's guard.
 - Container derivation and cache identity: `crates/mindcore-spoke/src/entry/container.rs` (new;
   `entry/mod.rs:4-13` declares none).
 - Evidence computation and successor refresh: `crates/mindcore-spoke/src/entry/evidence.rs` (new).

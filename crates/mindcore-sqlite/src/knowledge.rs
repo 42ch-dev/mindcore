@@ -1447,7 +1447,7 @@ impl ScopedKnowledgePortInTx for RoutedKnowledgeStore {
 /// This is the body [`RoutedKnowledgeStore::served_put`] runs inside the transaction it opens; a face
 /// that must hold one guard across the write and the records beside it (the review flow's re-anchor)
 /// runs the same body inside its own. One implementation, two transaction owners.
-pub async fn put_entry_in(
+pub(crate) async fn put_entry_in(
     transaction: &mut Transaction<'_, Sqlite>,
     scope: &Scope,
     entry: KnowledgeEntry,

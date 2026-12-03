@@ -791,3 +791,10 @@ on, so no store or entry symbol can become a compile input.
   that fence may await the pool: the tenant owns one connection and the fence transaction is its
   holder.
 - Any change to the decider's read order or to a transaction must keep `unknown` unreachable for a landed write (D39, D43), keep the witness append-only (D40), and carry a fixture that fails when the rule is reverted. Test counts must not decrease.
+
+The write boundary's transaction-capable entry is `ScopedKnowledgeTx::put_scoped_knowledge_entry_tx`
+(`serving-seam.md`): one guard seam inside the boundary's own transaction, sharing the ordinary put's
+grant order, store body and receipt. A flow that must record rows beside a write uses it; it does not
+open its own transaction over the store, and it does not gain a second writer. Any such flow keeps the
+guard object-safe and refuses rather than committing a partial write, so a caller's claim, row and
+records land together or not at all.
