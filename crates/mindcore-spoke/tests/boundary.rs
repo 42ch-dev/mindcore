@@ -425,6 +425,8 @@ fn four_write_boundaries_are_present() {
                 "admitted_collections_in",
                 "candidate_versions_in",
                 "disclosed_head_in",
+                // M23 wp1 cold-path admission helper.
+                "history_document_admitted_in",
             ],
         ),
         (
