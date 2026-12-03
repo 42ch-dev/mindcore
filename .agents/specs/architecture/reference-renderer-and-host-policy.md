@@ -79,7 +79,8 @@ and keeps no history; with no mod, vitals are absent rather than defaulted.
 `HostConfig::path(&features)` answers `ReadPath::Fast` or `ReadPath::Deep` from the features
 `probe` derived, and from nothing else: the `always_active` configuration as `probe` copied it
 into the features, the explicit host flag, or no candidate overlap with the query. A
-configuration the features did not come from decides nothing. This rule is the reference crate's, not the kernel's, and a host replaces it with its own.
+configuration the features did not come from decides nothing. This rule is the reference crate's,
+not the kernel's, and a host replaces it with its own.
 `always_active` is host configuration, not a Profile slot and not a request key. The fast path
 makes no router call; the deep path is one explicit `route_recall` call.
 
@@ -96,7 +97,8 @@ makes no router call; the deep path is one explicit `route_recall` call.
 
 ## Invariants
 
-- Part 1 is the frame's hard part and is byte-identical to `render(&MindFrame)`.
+- Part 1 is the rules-and-procedures block (`hard_part`) both renderers start with; `render` then
+  appends the frame's `M2` evidence, which part 1 does not include.
 - Evidence follows `RoutedPack::delivery` order; host selections carry their admitted anchor/revision/
   subitems; a halted frame renders part 1 alone; a drop/abstain renders no parts 2–3.
 - Intent and directives are one line each; the intent carries the fixed `Intent: ` prefix, so it can
