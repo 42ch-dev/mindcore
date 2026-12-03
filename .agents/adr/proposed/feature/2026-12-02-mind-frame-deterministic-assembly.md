@@ -1,6 +1,6 @@
 # ADR: MindFrame is assembled by a zero-provider deterministic kernel path, separate from recall_context
 
-Status: proposed — the assembly, its watermark and its completeness flags do not exist; the pure scoring split and the in-process entry point are built in Phase 1A, and the latency target is unmeasured until Track U runs
+Status: proposed — an authenticated in-process baseline returns frames, watermarks and partial completeness flags; reserve, packing, replay and release semantics remain proposed, and latency is unmeasured until Track U runs
 Date: 2026-12-02
 Scope: The `assemble_mind_frame` contract — its inputs, the one `RetrievalMod` seam, the slot map onto the Knowledge, Memory and Cognition ledgers, the zero-provider fast path, the determinism conditions, the watermark, `completeness_flags`, the `host_ext` audit rule, the delivery forms that reach it before the gate, and the Track U suite that verifies it
 Related: `2026-12-02-generic-core-and-consumer-boundary.md`, `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-mindframe-consumption-and-delivery-contract.md`, `2026-12-02-soft-procedure-slot.md`, `2026-12-02-host-profile-contract.md`, `2026-12-02-mod-lifecycle-and-data-sovereignty.md`, `2026-12-02-end-to-end-knowledge-lifecycle.md`, `2026-12-02-consumption-acceptance-and-evaluation.md`, `2026-12-02-knowledge-production-and-admission.md`, `2026-12-02-batch-production-and-capability-degrade.md`, `2026-12-02-hard-constraint-reserve-and-rule-overflow.md`, `2026-12-02-read-path-supersession-and-revocation.md`, `2026-12-02-provenance-anchors-across-kmc.md`, `2026-12-02-stage-1-paired-benchmark-and-stop-or-go-gate.md`, `2026-12-02-gated-knowledge-lifecycle-after-s5.md`, `2026-12-02-production-hardening-and-data-control.md`, `2026-11-27-hybrid-knowledge-index-strategy.md`, `2026-11-27-dual-store-knowledge-boundary.md`, `2026-11-25-three-delivery-forms.md`, `2026-11-27-per-document-versioning.md`, `2026-12-02-active-recall-router-capability.md`, `2026-12-02-recall-envelope-short-id-validation.md`, `2026-12-02-dual-speed-recall-orchestration.md`
@@ -14,7 +14,7 @@ The product direction needs a different object: a frame with fixed slots, a repr
 ## Proposal
 
 The in-process entry binds an authenticated `FrameSession`: the session generates section and
-Fact admission and supplies document, rule, retrieval, freshness and authorized memory handles.
+Fact admission and exposes only admitted rule reads, scoped retrieval and authorized memory.
 Memory recall uses the explicit subject and selection in `MemoryRecallRequest`; its live records
 carry content, revision and anchor into `FrameItem::Memory`. The session supplies stored vectors
 under the requested identity to the pure scorer, without invoking a provider. The process-wide

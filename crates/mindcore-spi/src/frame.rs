@@ -48,6 +48,10 @@ pub struct MindFrame {
 }
 
 /// Decisions and omissions reported beside the slots.
+///
+/// `truncated` contains `unavailable:overflow,suppression,unanchored,budget,replay,release`
+/// until those decisions and release checks are available. Empty individual fields must not be
+/// interpreted as confirmation that no such omission exists while that marker is present.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompletenessFlags {
     pub rule_overflow: bool,
@@ -198,20 +202,51 @@ pub struct FrameDeps<'a> {
 /// An authenticated session's per-request content decisions.
 pub struct FrameContent {
     pub collection: String,
-    pub admission: FrameAdmission,
-    pub visible: crate::VisibleSet,
     pub knowledge_rev: u64,
     pub projection: Vec<ProjectionWatermark>,
 }
 
 /// The storage-independent capabilities bound to one authenticated principal.
+///
+/// A session holder cannot obtain a document store or its write operations:
+///
+/// ```compile_fail
+/// use mindcore_spi::frame::FrameSession;
+/// fn access(session: &dyn FrameSession) { session.documents(); }
+/// ```
+/// ```compile_fail
+/// use mindcore_spi::frame::FrameSession;
+/// fn access(session: &dyn FrameSession) { session.begin_attempt(); }
+/// ```
+/// ```compile_fail
+/// use mindcore_spi::frame::FrameSession;
+/// fn access(session: &dyn FrameSession) { session.stage(todo!()); }
+/// ```
+/// ```compile_fail
+/// use mindcore_spi::frame::FrameSession;
+/// fn access(session: &dyn FrameSession) { session.publish(todo!(), todo!()); }
+/// ```
+/// ```compile_fail
+/// use mindcore_spi::frame::FrameSession;
+/// fn access(session: &dyn FrameSession) { session.rule_reader(); }
+/// ```
+/// ```compile_fail
+/// use mindcore_spi::frame::FrameSession;
+/// fn access(session: &dyn FrameSession) { session.retrieval(); }
+/// ```
+/// ```compile_fail
+/// use mindcore_spi::frame::FrameSession;
+/// fn access(session: &dyn FrameSession) { session.freshness(); }
+/// ```
 #[async_trait]
 pub trait FrameSession: Send + Sync {
     fn principal(&self) -> &Principal;
-    fn retrieval(&self) -> &dyn RetrievalChannel;
-    fn rule_reader(&self) -> &dyn RuleReader;
-    fn freshness(&self) -> &dyn RuleVersionFence;
-    fn documents(&self) -> &dyn DocumentStore;
+    async fn read_rules(&self, mind_id: &str) -> Result<RuleSet, SpiError>;
+    async fn search(
+        &self,
+        mind_id: &str,
+        input: &RetrievalInput,
+    ) -> Result<crate::RetrievalResponse, SpiError>;
     async fn admit(&self, mind_id: &str) -> Result<FrameContent, SpiError>;
     async fn recall(
         &self,
@@ -245,19 +280,15 @@ pub(crate) async fn assemble_session(
             "frame collection does not match the admitted Mind".into(),
         ));
     }
-    let rules = match session
-        .rule_reader()
-        .read_rules(
-            session.documents(),
-            &content.collection,
-            &content.admission,
-            session.freshness(),
-        )
-        .await
-    {
-        SpokeResult::Ok(rules) => rules,
-        SpokeResult::Reject(reject) => return Err(SpiError::Settlement(reject)),
-    };
+    let rules = session.read_rules(request.mind_id).await?;
+    let conflict_ids: Vec<_> = rules
+        .conflicts
+        .iter()
+        .map(|conflict| {
+            serde_json::json!([conflict.collection, conflict.entry_id, conflict.section_id])
+                .to_string()
+        })
+        .collect();
     let mut m1 = Vec::new();
     for rule in rules.rules {
         let body = String::from_utf8(rule.bytes)
@@ -279,16 +310,8 @@ pub(crate) async fn assemble_session(
             body: fact.payload,
         });
     }
-    let mut input = request.retrieval.clone();
-    input.visible = content.visible;
-    let knowledge = match session
-        .retrieval()
-        .search(&content.collection, &input)
-        .await
-    {
-        SpokeResult::Ok(result) => result.candidates,
-        SpokeResult::Reject(reject) => return Err(SpiError::Settlement(reject)),
-    };
+    let input = &request.retrieval;
+    let knowledge = session.search(request.mind_id, input).await?.candidates;
     let records = session
         .recall(&request.memory, input.query.as_ref())
         .await?;
@@ -355,7 +378,14 @@ pub(crate) async fn assemble_session(
         m2,
         m_delta: request.scene_ctx.to_owned(),
         mod_hints: Vec::new(),
-        completeness_flags: CompletenessFlags::default(),
+        completeness_flags: CompletenessFlags {
+            conflict_pending: !conflict_ids.is_empty(),
+            conflict_ids,
+            truncated: vec![
+                "unavailable:overflow,suppression,unanchored,budget,replay,release".into(),
+            ],
+            ..CompletenessFlags::default()
+        },
         watermark: Watermark {
             memory_snapshot: snapshot,
             knowledge_rev: content.knowledge_rev,

@@ -184,10 +184,13 @@ The host's peer resolver supplies the `Principal` from the authenticated respond
 
 The authenticated frame session factory selects tenant authority and document storage from one
 repository cache after principal resolution. A session binds the authenticated principal and
-provides generated admission, rule, document, retrieval and authorized memory handles. The workflow
-ignores caller-supplied frame dependencies when a session is bound. `MindcoreServe::surface` holds
+provides admitted rule reads, scoped retrieval and authorized memory recall, not a document store.
+The workflow ignores caller-supplied frame dependencies when a session is bound. `MindcoreServe::surface` holds
 no frame session, existing workflow tools do not construct one, and no SPOKE frame carrier is
 advertised.
+Baseline frames report unresolved rule conflicts and include
+`unavailable:overflow,suppression,unanchored,budget,replay,release` in `truncated`; empty fields
+for those unavailable decisions do not attest completeness.
 
 Connect owns the signed `{ "arguments": {…} }` request and `{ "result": … }` success wrappers. The following keys define closed argument objects; `request` and `target` use the corresponding existing SPOKE DTOs. Results use the listed fields and snake-case branch tags:
 

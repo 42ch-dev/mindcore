@@ -301,28 +301,46 @@ impl RuleReader for FrameComposition {
 }
 
 #[async_trait::async_trait]
-impl mindcore_spi::RuleVersionFence for FrameComposition {
-    async fn head(&self, collection: &str, entry_id: &str) -> SpokeResult<mindcore_spi::RuleHead> {
-        mindcore_spi::RuleVersionFence::head(&self.rule_version_fence(), collection, entry_id).await
-    }
-}
-
-#[async_trait::async_trait]
 impl mindcore_spi::frame::FrameSession for FrameComposition {
     fn principal(&self) -> &Principal {
         &self.principal
     }
-    fn retrieval(&self) -> &dyn mindcore_spi::RetrievalChannel {
-        &self.retrieval
+    async fn read_rules(&self, mind_id: &str) -> Result<RuleSet, mindcore_spi::SpiError> {
+        let decision = match self.admit_frame_content(mind_id).await {
+            SpokeResult::Ok(decision) => decision,
+            SpokeResult::Reject(reject) => return Err(mindcore_spi::SpiError::Settlement(reject)),
+        };
+        match RuleReader::read_rules(
+            self,
+            self.documents(),
+            &decision.collection,
+            &decision.admission,
+            &self.rule_version_fence(),
+        )
+        .await
+        {
+            SpokeResult::Ok(rules) => Ok(rules),
+            SpokeResult::Reject(reject) => Err(mindcore_spi::SpiError::Settlement(reject)),
+        }
     }
-    fn rule_reader(&self) -> &dyn RuleReader {
-        self
-    }
-    fn freshness(&self) -> &dyn mindcore_spi::RuleVersionFence {
-        self
-    }
-    fn documents(&self) -> &dyn DocumentStore {
-        self.documents.as_ref()
+
+    async fn search(
+        &self,
+        mind_id: &str,
+        input: &mindcore_spi::RetrievalInput,
+    ) -> Result<mindcore_spi::RetrievalResponse, mindcore_spi::SpiError> {
+        let decision = match self.admit_frame_content(mind_id).await {
+            SpokeResult::Ok(decision) => decision,
+            SpokeResult::Reject(reject) => return Err(mindcore_spi::SpiError::Settlement(reject)),
+        };
+        let mut input = input.clone();
+        input.visible = decision.visible;
+        match mindcore_spi::RetrievalChannel::search(&self.retrieval, &decision.collection, &input)
+            .await
+        {
+            SpokeResult::Ok(response) => Ok(response),
+            SpokeResult::Reject(reject) => Err(mindcore_spi::SpiError::Settlement(reject)),
+        }
     }
 
     async fn admit(
@@ -351,8 +369,6 @@ impl mindcore_spi::frame::FrameSession for FrameComposition {
             .collect();
         Ok(mindcore_spi::frame::FrameContent {
             collection: decision.collection,
-            admission: decision.admission,
-            visible: decision.visible,
             knowledge_rev: rev as u64,
             projection,
         })

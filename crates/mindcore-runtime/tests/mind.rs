@@ -2545,6 +2545,7 @@ mod frame_refusal {
             .await
             .unwrap();
         let created = ok(minds::create(&store, &request(OWNER)).await);
+        let foreign = ok(minds::create(&store, &request("foreign_owner")).await);
         ensure_subject(&store, created.id.as_str()).await;
         let repos = Arc::new(mindcore_spoke::entry::TenantRepos::new(authorities.clone()));
         let owner: Principal = serde_json::from_value(json!({
@@ -2576,6 +2577,22 @@ mod frame_refusal {
             expected_base: None, attempt: &attempt,
         }).await.unwrap();
         documents.publish(&attempt, &staged).await.unwrap();
+        let foreign_doc = DocumentRef {
+            collection: mindcore_sqlite::minds::knowledge_collection_of(&foreign.id),
+            entry_id: "private.doc".into(),
+        };
+        let foreign_attempt = documents.begin_attempt().await.unwrap();
+        let foreign_staged = documents.stage(StageRequest {
+            document: &foreign_doc,
+            path: "docs/private.md",
+            bytes: b"---\ncanonical_path: docs/private.md\nsummary: Private\n---\n\n# Private\n\n## Secret {#secret kind=rule}\n\nPrivate rule.\n",
+            expected_base: None,
+            attempt: &foreign_attempt,
+        }).await.unwrap();
+        documents
+            .publish(&foreign_attempt, &foreign_staged)
+            .await
+            .unwrap();
 
         let admission = FrameAdmission::default();
         let documents_stub = MemoryDocumentStore::default();
@@ -2632,6 +2649,14 @@ mod frame_refusal {
         let session = ok(serve
             .frame_session_for_authenticated_principal(owner.clone())
             .await);
+        assert!(matches!(
+            session.read_rules(foreign.id.as_str()).await,
+            Err(SpiError::Settlement(refusal)) if refusal.code == SpokeRejectCode::NotAuthorized
+        ));
+        assert!(matches!(
+            session.search(foreign.id.as_str(), &frame_request.retrieval).await,
+            Err(SpiError::Settlement(refusal)) if refusal.code == SpokeRejectCode::NotAuthorized
+        ));
         let workflows = SpiMindWorkflows::new(binding).with_frame_session(session);
         let direct = workflows
             .assemble_mind_frame(&owner, &frame_request, &deps, now, None)
@@ -2639,6 +2664,31 @@ mod frame_refusal {
             .unwrap();
         assert_eq!(direct, frame);
         assert_eq!(providers.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(frame
+            .completeness_flags
+            .truncated
+            .iter()
+            .any(|marker| marker
+                == "unavailable:overflow,suppression,unanchored,budget,replay,release"));
+        assert!(!frame.completeness_flags.conflict_pending);
+        for (binding_id, target) in [("frame-conflict-a", "note"), ("frame-conflict-b", "rule")] {
+            sqlx::query("INSERT INTO supersedes_index VALUES (?, 'frame.doc', 'rule', ?, ?, 'frame.doc', ?)")
+                .bind(&collection).bind(binding_id).bind(&collection).bind(target)
+                .execute(&authority.pool).await.unwrap();
+        }
+        let conflict_frame = workflows
+            .assemble_mind_frame(&owner, &frame_request, &deps, now, None)
+            .await
+            .unwrap();
+        assert!(conflict_frame.completeness_flags.conflict_pending);
+        assert_eq!(
+            conflict_frame.completeness_flags.conflict_ids,
+            vec![json!([collection, "frame.doc", "rule"]).to_string()]
+        );
+        assert!(!conflict_frame
+            .m1
+            .iter()
+            .any(|rule| rule.section_id.as_deref() == Some("rule")));
         let outsider: Principal =
             serde_json::from_value(json!({"principal_id": "outsider", "extensions": {}})).unwrap();
         assert!(
