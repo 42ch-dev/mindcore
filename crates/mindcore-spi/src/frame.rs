@@ -515,7 +515,10 @@ pub(crate) async fn assemble_session(
         projection: content.projection.clone(),
         document_heads,
         now,
-        authorization_time,
+        authorization_time: request
+            .watermark
+            .as_ref()
+            .map_or(authorization_time, |expected| expected.authorization_time),
     };
     if request
         .watermark

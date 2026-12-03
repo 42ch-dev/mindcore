@@ -2992,6 +2992,7 @@ mod frame_refusal {
             .await
             .unwrap();
         frame_request.watermark = Some(before_expiry.watermark.clone());
+        *clock.0.lock().unwrap() = now + chrono::Duration::seconds(5);
         let repeated = absent
             .assemble_mind_frame(&owner, &frame_request, &deps, now, None)
             .await
@@ -2999,6 +3000,13 @@ mod frame_refusal {
         assert_eq!(
             serde_json::to_vec(&before_expiry).unwrap(),
             serde_json::to_vec(&repeated).unwrap()
+        );
+        let handle_replay = ok(handle
+            .assemble_mind_frame(&frame_request, &deps, now, None)
+            .await);
+        assert_eq!(
+            serde_json::to_vec(&before_expiry).unwrap(),
+            serde_json::to_vec(&handle_replay).unwrap()
         );
         *clock.0.lock().unwrap() = expiry + chrono::Duration::seconds(1);
         assert!(matches!(
