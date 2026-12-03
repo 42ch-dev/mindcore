@@ -143,17 +143,19 @@ provider client `0.40.12`, and the server version is run environment recorded in
 ### Thresholds, minimum sample and hardware class
 
 No threshold is inherited from either input. Every figure below is this registration's own, fixed
-before any result exists. They are of three kinds. *Validity gates* — the minimum sample and the
-abstention subset — decide whether a run may be read at all: a run below them is invalid and
-authorizes no reading. *Asserted bounds* — the router increment bound and the false-block bound —
-decide whether a router increment stands. Every other figure is a *reference line*: its row reports
-the measured figure against it, and nothing is rejected for missing it.
+before any result exists. Three kinds of figure gate or bound, and one fixes the statistic.
+*Validity gates* — the minimum sample, the abstention subset and the hardware class — decide
+whether a run may be read at all: a run below the sample figures, or one whose arms do not share
+`H`, is invalid and authorizes no reading. *Asserted bounds* — the router increment bound and the
+false-block bound — decide whether a router increment stands. Every other bound is a *reference
+line*: its row reports the measured figure against it, and nothing is rejected for missing it. The
+bootstrap row is no bound at all: it fixes the statistic the bounds are computed with.
 
 | Quantity | Value | Basis |
 | --- | --- | --- |
 | Minimum sample, per arm — validity gate | `N >= 200` probes, every probe run in every arm | worst-case 95% half-width of a proportion near 0.069; a run below it is invalid |
 | Abstention subset — validity gate | at least `60` probes, at least `30` `should_abstain` and `30` `should_select` | worst-case 95% half-width near 0.127; a balanced set has chance agreement 0.5; a run below it is invalid |
-| Hardware class `H` | Apple M1 Max, `arm64`, 10-core CPU (8 performance, 2 efficiency), 64 GiB unified memory, macOS | the registered host; latency figures do not port across classes |
+| Hardware class `H` — validity gate | Apple M1 Max, `arm64`, 10-core CPU (8 performance, 2 efficiency), 64 GiB unified memory, macOS | the registered host; all arms of a run share it and a run whose arms differ in `H` is invalid; latency figures do not port across classes |
 | Bootstrap | paired, `10 000` draws, 95% percentile interval, seed `20261203` | the Stage 1 statistic, kept apart per row |
 | Router latency reference | per router arm, the median route time read against `0.5 ×` the median generation time, per triggered call on `H` | a reference line, reported, not asserted: it rejects no arm and chooses no candidate |
 | Token bill reference | per router arm, at most `2 ×` the `A1` bill per 1 000 turns | the route adds one envelope and one decision beside the rendered pack; reported, not asserted |
@@ -184,14 +186,16 @@ are not comparable within a row.
 
 ### Row definitions
 
-The primary metric is the **realized-gold rate**. Per probe with gold set `G` (the `source_id`s of
-its real-source gold items): `delivered` = the gold items present in the arm's soft items (the
-frame's `M2` for `A0` and `A1`, the routed pack's selection for `A2` and `A3`); `cited` = the gold
-items the generator cites; `realized` = `delivered ∩ cited`. `realized` is a subset of `delivered`.
-A citation of a gold item the arm did not deliver is not realized and does not enlarge `delivered`;
-it is reported on its own as `cited_undelivered[]` = `cited − delivered`. `count(X)` is the size of
-set `X`. The probe scores `count(realized) / count(G)`; an arm's rate is the mean over probes. A
-probe in `G`'s absence scores nothing and is not in the rate.
+The primary metric is the **realized-gold rate**, read on the Step 0 arms `A0`, `A1`, `A2` and `A3`.
+Per probe with gold set `G` (the `source_id`s of its real-source gold items): `delivered` = the gold
+items present in the arm's soft items (the frame's `M2` for `A0` and `A1`, the routed pack's
+selection for `A2` and `A3`); `cited` = the gold items the generator cites; `realized` = `delivered ∩ cited`.
+`realized` is a subset of `delivered`. A citation of a gold item the arm did not deliver is not
+realized and does not enlarge `delivered`; it is reported on its own as `cited_undelivered[]` =
+`cited − delivered`. `count(X)` is the size of set `X`. The probe scores `count(realized) / count(G)`;
+an arm's rate is the mean over probes. A probe in `G`'s absence scores nothing and is not in the
+rate. `A_ds` is not scored on it: the dual-speed stage reports the trigger rate and the fast-path
+share only, and no realized-gold, split or gap figure is read for it.
 
 | Row | Definition | Bound |
 | --- | --- | --- |
@@ -199,12 +203,12 @@ probe in `G`'s absence scores nothing and is not in the rate.
 | `M0 baseline and rendering lift` | `A1 − A0` on the paired realized-gold difference | reported, not asserted — reference: 95% interval lower bound above `0` |
 | `Router ablation` | `A_i − A1`, `i` in `{2, 3}`, on the paired realized-gold difference, with false blocks | asserted — interval lower bound above `0`, and zero false blocks |
 | `Router latency` | the three medians per triggered call on `H` | reported, not asserted — reference: median route at most `0.5 ×` median generation |
-| `Abstention` | agreement on the abstention subset | reported, not asserted — reference: 95% Wilson lower bound above `0.5` |
-| `SMR (standalone probe)` | each arm's realized-gold rate on the probe set | none — reported |
-| `Recall-Miss vs Realization-Failure split` | per arm, every gold item of every probe falls in exactly one class: *realized* (delivered, cited), *recall miss* (not delivered, not cited), *realization failure* (delivered, not cited) or *cited undelivered* (not delivered, cited — the items of `cited_undelivered[]`); reported as four counts per arm that sum to the gold items run | none — reported |
+| `Abstention` | agreement on the abstention subset, per Step 0 router arm | reported, not asserted — reference: 95% Wilson lower bound above `0.5` |
+| `SMR (standalone probe)` | each Step 0 arm's realized-gold rate on the probe set | none — reported |
+| `Recall-Miss vs Realization-Failure split` | per Step 0 arm, every gold item of every probe falls in exactly one class: *realized* (delivered, cited), *recall miss* (not delivered, not cited), *realization failure* (delivered, not cited) or *cited undelivered* (not delivered, cited — the items of `cited_undelivered[]`); reported as four counts per Step 0 arm that sum to the gold items run | none — reported |
 | `Know→Use Gap` | per probe with `delivered` non-empty, `1 − count(realized) / count(delivered) = count(delivered − realized) / count(delivered)`, a figure in `[0, 1]` because `realized` is a subset of `delivered`; `cited_undelivered[]` enters neither term; the arm's mean | reported, not asserted — reference: router-arm mean at most the `A1` mean |
 | `Token bill per 1 000 turns` | tokeniser units — assembly, route and generation, input and output — times 1 000 over turns, for the routed path and for `A1` | reported, not asserted — reference: router arm at most `2 ×` `A1` |
-| `Trigger rate and fast-path share` | on `A_ds`, deep-path calls over total turns and the fast-path share, counts only | none — no threshold |
+| `Trigger rate and fast-path share` | on `A_ds`, deep-path calls over total turns and the fast-path share, counts only — the only row `A_ds` reports | none — no threshold |
 
 - **Decision-stage classification, one class per `A1`-delivered gold item.** The final answer of a
   probe is the pack the arm hands the generator: the routed pack when a route succeeded, otherwise
@@ -214,18 +218,22 @@ probe in `G`'s absence scores nothing and is not in the rate.
   — stage 0; a decision object reached the validator — its verdict decides, accept going on to
   stages 3 to 5 and reject being stage 2 whatever the refusal code, `invalid_output` included; no
   decision object was produced — stage 1. The predicates are mutually exclusive and together cover
-  every item. The released selection is the accepted decision's selections.
+  every item. The released selection is the accepted decision's selections. The classification
+  decides the false-block figure of the Step 0 router arms `A2` and `A3`. `A_ds` turns are
+  classified and their reason recorded, but no realized-gold row is read for them.
   0. *Fast path* — an `A_ds` turn the host's probe sent to `A1`: no route attempted, no router
-     call. Final answer the `A1` pack; scores as `A1`; no false block; reason `fast_path` recorded.
+     call. Final answer the `A1` pack; no false block; the turn is counted in the trigger-rate row
+     with reason `fast_path`; no realized-gold figure is read for it.
   1. *No decision reached* — the router produced no decision object: `provider_failed`,
      `deadline_exceeded`, `envelope_over_budget`, or `invalid_output` raised before validation
      because the output could not be parsed into a decision object (this run has no egress policy,
-     so `egress_revoked` cannot occur). Final answer the un-routed `A1` pack; scores as `A1`; no
-     false block; the degrade reason is recorded.
+     so `egress_revoked` cannot occur). Final answer the un-routed `A1` pack; on a Step 0 router arm
+     the probe scores as `A1`; no false block; the degrade reason is recorded.
   2. *Refused* (diagnostic) — a decision object reached the validator and the validator rejected
      it, under `decision_refused` or under `invalid_output` (a parseable decision that fails the
-     schema or a validator check). Final answer the un-routed `A1` pack; scores as `A1`; the item
-     is counted as `refused`; not a false block, because the `A1` fallback delivers it.
+     schema or a validator check). Final answer the un-routed `A1` pack; on a Step 0 router arm the
+     probe scores as `A1`; the item is counted as `refused`; not a false block, because the `A1`
+     fallback delivers it.
   3. *Retained* — the item is in the released selection and is packed: in the final answer.
   4. *Budget-dropped* — the item is in the released selection and the byte budget dropped it: an
      entry of `budget_dropped[]`; absent from the final answer; not a false block.
@@ -263,9 +271,11 @@ action.
    states is zero.
 3. `N >= 200` in every arm with no arm "not run", and the abstention subset holds at least `60`
    balanced probes.
-4. Every arm reads the same probe-set digest, generator identity, frame constants, tokeniser,
-   budgets and hardware class `H`.
-5. Every routed call's `identity()` equals the pinned identity.
+4. Every arm reads the same probe-set digest, generator identity, frame constants, tokeniser and
+   budgets.
+5. Every arm runs on hardware class `H`; arms on different machines are not comparable within a row,
+   and a run whose arms differ in `H` is invalid.
+6. Every routed call's `identity()` equals the pinned identity.
 
 ### Frozen contract artefacts
 
@@ -378,7 +388,7 @@ awk -v id=prompt-skeleton '$0 == "```text " id { f = 1; next } f && /^```$/ { f 
 
 ### Document digest
 
-Document digest: sha256:5db6ea94e570d0b260d900c724017e1ace0b94041df71aa4e58bb74d66fc8fb2
+Document digest: sha256:4c9e30f96955fb6aee1e0cf2458a1460186c6795f8f93f5dcbf59ebae9758347
 
 The document digest is the lowercase hex SHA-256 of this page's bytes with the 64 hex characters
 of the line above replaced by 64 zeros. It covers every frozen value on the page: the arms, the
