@@ -303,6 +303,14 @@ pub trait FrameSnapshot: Send + Sync {
         request: &MemoryRecallRequest,
         query: Option<&crate::VectorQuery>,
     ) -> Result<crate::PageVectors, SpiError>;
+
+    /// The release checkpoint, run after content, rules, memory and document heads: a snapshot
+    /// that carries a layered read re-asks live authority for its admitted set here, so a grant
+    /// revoked, expired or narrowed between admission and release refuses the frame instead of
+    /// releasing it. A snapshot with no layered read accepts by default.
+    async fn revalidate_release(&self) -> Result<(), SpiError> {
+        Ok(())
+    }
 }
 
 /// Trusted host verification of a Fact anchor against its source bytes.
@@ -470,7 +478,7 @@ async fn revalidate(
     if current.document_heads().await? != watermark.document_heads {
         return Err(moved_frame());
     }
-    Ok(())
+    current.revalidate_release().await
 }
 
 fn moved_frame() -> SpiError {

@@ -2547,6 +2547,95 @@ mod frame_refusal {
         }
     }
 
+    /// Revokes the Mind's knowledge grant after the release window's own admission and after
+    /// every earlier comparison has read its inputs: only the served read set can stop the frame.
+    struct RevokingSession {
+        inner: Arc<dyn mindcore_spi::frame::FrameSession>,
+        pool: sqlx::SqlitePool,
+        principal: String,
+        admissions: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl mindcore_spi::frame::FrameSession for RevokingSession {
+        fn principal(&self) -> &Principal {
+            self.inner.principal()
+        }
+
+        async fn admit(
+            &self,
+            mind_id: &str,
+        ) -> Result<Box<dyn mindcore_spi::frame::FrameSnapshot + '_>, SpiError> {
+            let snapshot = self.inner.admit(mind_id).await?;
+            if self
+                .admissions
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                == 1
+            {
+                return Ok(Box::new(RevokingSnapshot {
+                    inner: snapshot,
+                    pool: &self.pool,
+                    mind: mind_id.to_owned(),
+                    principal: &self.principal,
+                }));
+            }
+            Ok(snapshot)
+        }
+    }
+
+    struct RevokingSnapshot<'a> {
+        inner: Box<dyn mindcore_spi::frame::FrameSnapshot + 'a>,
+        pool: &'a sqlx::SqlitePool,
+        mind: String,
+        principal: &'a str,
+    }
+
+    #[async_trait]
+    impl mindcore_spi::frame::FrameSnapshot for RevokingSnapshot<'_> {
+        fn content(&self) -> &mindcore_spi::frame::FrameContent {
+            self.inner.content()
+        }
+
+        async fn read_rules(&self) -> Result<RuleSet, SpiError> {
+            self.inner.read_rules().await
+        }
+
+        async fn document_heads(&self) -> Result<Vec<(String, String)>, SpiError> {
+            let heads = self.inner.document_heads().await?;
+            // The last check before the release checkpoint; a revocation landing here is what
+            // the served read set must catch, since no earlier comparison reads the grant again.
+            sqlx::query(
+                "UPDATE memory_grants SET revoked_at = '2020-01-01T00:00:00Z' \
+                 WHERE space_id = ? AND principal_id = ? AND capabilities_json LIKE '%knowledge_read%'",
+            )
+            .bind(&self.mind)
+            .bind(self.principal)
+            .execute(self.pool)
+            .await
+            .unwrap();
+            Ok(heads)
+        }
+
+        async fn search(
+            &self,
+            input: &mindcore_spi::RetrievalInput,
+        ) -> Result<mindcore_spi::RetrievalResponse, SpiError> {
+            self.inner.search(input).await
+        }
+
+        async fn recall(
+            &self,
+            request: &spoke_schemas::MemoryRecallRequest,
+            query: Option<&mindcore_spi::VectorQuery>,
+        ) -> Result<mindcore_spi::PageVectors, SpiError> {
+            self.inner.recall(request, query).await
+        }
+
+        async fn revalidate_release(&self) -> Result<(), SpiError> {
+            self.inner.revalidate_release().await
+        }
+    }
+
     struct FillingSession {
         inner: Arc<dyn mindcore_spi::frame::FrameSession>,
         pool: sqlx::SqlitePool,
@@ -3104,6 +3193,31 @@ mod frame_refusal {
                 .await
                 .unwrap();
         }
+        frame_request.budget = 1000;
+        let releasing =
+            SpiMindWorkflows::new(MemoryWorkflowBinding::new(authority.pool.clone(), false))
+                .with_frame_session(Arc::new(RevokingSession {
+                    inner: session.clone(),
+                    pool: authority.pool.clone(),
+                    principal: owner.principal_id.as_str().to_owned(),
+                    admissions: std::sync::atomic::AtomicUsize::new(0),
+                }));
+        assert!(matches!(
+            releasing.assemble_mind_frame(&owner, &frame_request, &deps, now, None).await,
+            Err(SpiError::Settlement(refusal)) if refusal.code == SpokeRejectCode::NotAuthorized
+        ));
+        assert!(
+            frame
+                .m1
+                .iter()
+                .any(|rule| rule.section_id.as_deref() == Some("rule")),
+            "the refused frame would have released a rule body"
+        );
+        sqlx::query("UPDATE memory_grants SET revoked_at = NULL WHERE space_id = ?")
+            .bind(created.id.as_str())
+            .execute(&authority.pool)
+            .await
+            .unwrap();
         let new_doc = DocumentRef {
             collection: collection.clone(),
             entry_id: "unprojected.doc".into(),

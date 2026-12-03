@@ -401,6 +401,7 @@ struct AdmittedFrame<'a> {
     session: &'a FrameComposition,
     decision: FrameAdmissionDecision,
     content: mindcore_spi::frame::FrameContent,
+    mind: String,
 }
 
 #[async_trait::async_trait]
@@ -496,6 +497,7 @@ impl mindcore_spi::frame::FrameSession for FrameComposition {
             session: self,
             decision,
             content,
+            mind: mind_id.to_owned(),
         }))
     }
 }
@@ -593,6 +595,36 @@ impl mindcore_spi::frame::FrameSnapshot for AdmittedFrame<'_> {
                     vector: None,
                 })
                 .collect())
+        }
+    }
+
+    /// The release checkpoint over the served read's live authority: the admission port re-derives
+    /// the Mind's read set for this frame's collection, so a `knowledge_read` grant revoked,
+    /// expired or narrowed between admission and release refuses here, before any rule, procedure
+    /// or item body is released. The clock is the host clock, never the caller's assembly time.
+    async fn revalidate_release(&self) -> Result<(), mindcore_spi::SpiError> {
+        let admission = mindcore_spoke::SqliteReadAdmission::new(
+            self.session.authority.pool.clone(),
+            self.session.principal.principal_id.as_str().to_owned(),
+        );
+        match admission
+            .release(
+                &self.mind,
+                &self.content.collection,
+                self.session.clock.now(),
+            )
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(mindcore_spi::knowledge::KnowledgeError::CapabilityUnavailable(_))
+            | Err(mindcore_spi::knowledge::KnowledgeError::NotFound(_)) => {
+                Err(mindcore_spi::SpiError::Settlement(SpokeReject {
+                    code: SpokeRejectCode::NotAuthorized,
+                    message: "knowledge scope not authorized".into(),
+                    details: None,
+                }))
+            }
+            Err(_) => Err(frame_spi_error()),
         }
     }
 }

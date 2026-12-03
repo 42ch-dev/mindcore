@@ -10,6 +10,7 @@
 
 use std::sync::Arc;
 
+use chrono::Utc;
 use serde_json::json;
 use sqlx::SqlitePool;
 use tempfile::TempDir;
@@ -524,6 +525,47 @@ async fn the_release_primitive_refuses_a_revocation_that_landed_after_the_read()
     match served.release(&frame).await {
         Err(KnowledgeError::CapabilityUnavailable("knowledge_read")) => {}
         other => panic!("the revocation must stop the frame: {other:?}"),
+    }
+}
+
+/// AC #2's served leg: the frame release checkpoint re-derives the Mind's read set on live
+/// authority, so a grant revoked after admission refuses the frame and a collection that left the
+/// set is absent-like. The frame assembly reaches this port from
+/// `mindcore_spi::frame::FrameSnapshot::revalidate_release`.
+#[tokio::test]
+async fn the_release_checkpoint_refuses_a_grant_revoked_after_admission() {
+    let harness = Harness::open(&[MIND]).await;
+    harness.grant(MIND, READER, &["knowledge_read"]).await;
+    let admission = SqliteReadAdmission::new(harness.pool.clone(), READER);
+    let collection = collection_of(MIND);
+    expect_read_ok(
+        admission.release(MIND, &collection, Utc::now()).await,
+        "the live grant and read set",
+    );
+
+    sqlx::query("UPDATE memory_grants SET revoked_at = ? WHERE principal_id = ? AND space_id = ?")
+        .bind("2020-01-01T00:00:00.000Z")
+        .bind(READER)
+        .bind(MIND)
+        .execute(&harness.pool)
+        .await
+        .expect("revoke the grant");
+    match admission.release(MIND, &collection, Utc::now()).await {
+        Err(KnowledgeError::CapabilityUnavailable("knowledge_read")) => {}
+        other => panic!("the revocation must stop the frame: {other:?}"),
+    }
+
+    sqlx::query(
+        "UPDATE memory_grants SET revoked_at = NULL WHERE principal_id = ? AND space_id = ?",
+    )
+    .bind(READER)
+    .bind(MIND)
+    .execute(&harness.pool)
+    .await
+    .expect("restore the grant");
+    match admission.release(MIND, "mind:elsewhere", Utc::now()).await {
+        Err(KnowledgeError::NotFound(_)) => {}
+        other => panic!("a collection outside the read set is absent-like: {other:?}"),
     }
 }
 

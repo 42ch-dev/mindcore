@@ -724,6 +724,45 @@ impl SqliteReadAdmission {
         }
         tx.commit().await.map_err(|_| read_unavailable())
     }
+
+    /// The frame release checkpoint: re-derive the Mind's admitted read set on live authority in
+    /// one transaction — the caller's `knowledge_read` grant at `now` and every collection that
+    /// grant names — and require the frame's own `collection` to still be in it. A grant
+    /// revoked, expired or narrowed between admission and release refuses here, and a collection
+    /// that left the re-derived set answers `NotFound`, exactly like an absent document. It is
+    /// the evaluation [`Self::verify`] runs, without a version list to disclose.
+    pub async fn release(
+        &self,
+        mind: &str,
+        collection: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), KnowledgeError> {
+        let mut tx = self.pool.begin().await.map_err(|_| read_unavailable())?;
+        if let SpokeResult::Reject(reject) = authorize_knowledge_at(
+            &mut tx,
+            &self.principal,
+            &SpaceId::new(mind),
+            &[KNOWLEDGE_READ],
+            now,
+        )
+        .await
+        {
+            let _ = tx.rollback().await;
+            return Err(read_refusal(reject));
+        }
+        let collections = match admitted_collections_in(&mut tx, mind).await {
+            SpokeResult::Ok(collections) => collections,
+            SpokeResult::Reject(reject) => {
+                let _ = tx.rollback().await;
+                return Err(read_refusal(reject));
+            }
+        };
+        if !collections.iter().any(|admitted| admitted == collection) {
+            let _ = tx.rollback().await;
+            return Err(KnowledgeError::NotFound(collection.to_owned()));
+        }
+        tx.commit().await.map_err(|_| read_unavailable())
+    }
 }
 
 /// The diagnostic spelling of an address. Never a key and never an existence signal: a refusal
@@ -1149,13 +1188,11 @@ impl ServedLayeredRead {
     /// became undisclosed or moved behind its pinned head answers `NotFound`, exactly like an
     /// absent document. It reuses the reader's own evaluation, so the two cannot drift.
     ///
-    /// This is **not installed on any release path yet**. The frame release boundary is
-    /// `mindcore_spi::frame::revalidate` (`crates/mindcore-spi/src/frame.rs:380`, called from
-    /// `assemble_session`) and its `FrameSession` implementation is
-    /// `crates/mindcore-runtime/src/frame.rs:407`; both are outside this crate's served-read
-    /// scope, and the SPI frame types are frozen. Until the assembly binds these versions into
-    /// that checkpoint, a revocation after a read still stops no frame by itself: that is the
-    /// M19 wp2 release-integration blocker, not a property of this method.
+    /// The frame's release checkpoint is `mindcore_spi::frame::revalidate_release`, called from
+    /// `mindcore_spi::frame::revalidate` after content, rules, memory and document heads; the
+    /// runtime's `FrameSnapshot` implementation reaches the same live authority through
+    /// [`SqliteReadAdmission::release`], which re-derives the Mind's read set for the frame's
+    /// collection instead of a version list.
     pub async fn release(&self, frame: &[DocumentVersion]) -> Result<(), KnowledgeError> {
         self.admission.verify(&self.mind, frame).await
     }

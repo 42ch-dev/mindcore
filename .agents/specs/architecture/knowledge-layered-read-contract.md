@@ -12,7 +12,7 @@ Current-view and findings requests carry the exact document version to admission
 
 Post-filtering alone cannot protect ranking or limits from hidden candidates. The host generates the admitted candidate set before retrieval: the Mind's registered collection plus only the shared containers a `shared_collection_access` row grants it, at their projected heads, minus every document whose own disclosure record is missing, retired, or declares `owner-private` to another viewpoint. A projected document with no disclosure record is absent-like, exactly as a hidden one is. The served binding ranks and limits inside that set, per collection, so a hidden candidate never takes a rank slot, and it repeats the facts pass after ranking: a reprojection that moved a version, tokens or span between the two reads refuses the search (`ViewStale`) instead of scoring one version under another version's handle. Candidate generation, ranking isolation and the projection-backed binding live in `mindcore-sqlite::knowledge` and `mindcore-spoke::served_knowledge`, outside this contract.
 
-The host's authority requires a live `knowledge_read` grant for the named Mind and admits the Mind's own collection plus only its explicitly authorized shared collections. Each requested item and version passes disclosure — collection membership, the document's own entry-level disclosure, and the projected head at or ahead of the pinned version — before ranking, at hydration, and again when a version set is released. A hidden item is indistinguishable from an absent one; no scope is inferred from a shared collection. The served path installs the boundary on every read and exposes one re-admission primitive for a frame's complete version set. That primitive is not yet called by the frame assembly: the release checkpoint is `mindcore_spi::frame::revalidate` (frozen SPI) and its `FrameSession` implementation lives in the runtime assembly, so installing it is open work, not a property of the served read.
+The host's authority requires a live `knowledge_read` grant for the named Mind and admits the Mind's own collection plus only its explicitly authorized shared collections. Each requested item and version passes disclosure — collection membership, the document's own entry-level disclosure, and the projected head at or ahead of the pinned version — before ranking, at hydration, and again when a version set is released. A hidden item is indistinguishable from an absent one; no scope is inferred from a shared collection. The served path installs the boundary on every read and exposes two re-admission primitives: one for a frame's complete version set, and one for a releasing frame's read set. The release checkpoint is `FrameSnapshot::revalidate_release`, which `mindcore_spi::frame::revalidate` runs after content, rules, memory and document heads and before assembly returns. The runtime's `FrameSnapshot` implementation reaches the served admission port, which re-derives the Mind's admitted collections and re-checks the `knowledge_read` grant at the host clock in one transaction; a grant revoked, expired or narrowed between admission and release refuses the frame with no rule body. The default `FrameSnapshot` accepts, so a snapshot with no layered read is unaffected.
 
 ## Invariants
 
@@ -36,7 +36,8 @@ The host's authority requires a live `knowledge_read` grant for the named Mind a
 - `crates/mindcore-spi/src/retrieval.rs` — the reserved `procedure` section kind
   (`PROCEDURE_KIND`) and its membership predicate (`is_reserved_kind`) beside `HARD_RULE_KINDS`.
 - `crates/mindcore-spi/src/frame.rs` — `B_PROC` and the `M1` procedure part (`FrameProcedure`,
-  `ProcedureHandle`, `MindFrame.m1_proc`).
+  `ProcedureHandle`, `MindFrame.m1_proc`); the release checkpoint `FrameSnapshot::revalidate_release`
+  and its call from `revalidate`.
 - `crates/mindcore-spoke/src/frame_reader.rs` — the procedure read beside the rules, with head and
   span proof and `unanchored` naming.
 - `crates/mindcore-spi/tests/knowledge_contract/` — contract and admission/version-binding tests.
@@ -71,4 +72,4 @@ There is no pipeline object, event bus, seventh stage or new shared-collection c
   authority.
 - Supersession, revocation or replay changes follow
   `2026-12-02-read-path-supersession-and-revocation.md` and require its contract and replay tests.
-- Served-path wiring and release revalidation land with the served-read owner, not in this SPI contract.
+- The SPI contract owns the release checkpoint's shape (a default-accepting `FrameSnapshot::revalidate_release` that `revalidate` runs last); the served-read owner owns its live-authority implementation. A change to either updates both.
