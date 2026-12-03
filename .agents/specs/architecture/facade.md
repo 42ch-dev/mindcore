@@ -19,9 +19,10 @@ about grants: it caches no grant and acts on no status from the row, so a frozen
 every later operation re-reads the live state on its own transaction. The handle is not a grant:
 it confers no access beyond what the caller's live grants admit on every operation.
 
-`Mind::open_authenticated(store, principal, mind_id, repos)` opens the registry using the
-authenticated principal's id and binds same-origin tenant storage to the handle. The principal
-must name a tenant; the handle caches no grant. This binding does not release frame content:
+`Mind::open_authenticated(store, principal, mind_id, repos)` resolves the principal's tenant and
+requires `store` to name that tenant's authority database before reading the registry. A mismatch
+is refused. It opens the registry using the authenticated principal's id and binds the tenant
+storage to the handle. The handle caches no grant. This binding does not release frame content:
 both authenticated and ordinary opens still refuse the frame entry with `CapabilityPortMissing`.
 
 Two inputs are the host's and the handle never invents them, as on the served surface: the journal

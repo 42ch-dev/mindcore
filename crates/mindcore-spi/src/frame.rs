@@ -1,6 +1,6 @@
 //! In-process frame assembly contracts.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -144,14 +144,26 @@ pub type FactKey = (String, String);
 #[derive(Default)]
 pub struct FrameAdmission {
     pub sections: BTreeMap<SectionKey, Suppression>,
-    pub facts: BTreeSet<FactKey>,
+    pub facts: BTreeMap<FactKey, (i64, [u8; 32])>,
 }
 
 impl FrameAdmission {
     pub fn fact_admitted(&self, collection: &str, entry_id: &str) -> bool {
         self.facts
             .iter()
-            .any(|(c, e)| c == collection && e == entry_id)
+            .any(|((c, e), _)| c == collection && e == entry_id)
+    }
+
+    pub fn fact_matches(
+        &self,
+        collection: &str,
+        entry_id: &str,
+        revision: i64,
+        digest: &[u8; 32],
+    ) -> bool {
+        self.facts.iter().any(|((c, e), (r, p))| {
+            c == collection && e == entry_id && *r == revision && p == digest
+        })
     }
 }
 

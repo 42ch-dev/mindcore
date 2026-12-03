@@ -32,9 +32,10 @@ and the store call do not share a snapshot, so a grant revoked between them can 
 write through (`I-000154`).
 
 Frame rule Facts are admitted independently of document-section suppression: only live Facts
-visible under the admitted scope reach the rule reader. Revoked, superseded and undisclosed Facts
-are excluded; a section decision never grants or removes Fact visibility. Public frame content
-remains unavailable.
+visible under the admitted scope reach the rule reader. Admission binds each Fact's revision and
+BLAKE3 payload digest; the reader refuses a changed row instead of returning a payload that was not
+checked for disclosure. Revoked, superseded and undisclosed Facts are excluded; a section decision
+never grants or removes Fact visibility. Public frame content remains unavailable.
 
 ### Revision history
 

@@ -321,15 +321,22 @@ async fn admission(
             .sections
             .insert((collection.to_string(), entry, section), decision);
     }
-    let facts = sqlx::query("SELECT entry_id FROM knowledge_entries WHERE collection = ?")
-        .bind(collection)
-        .fetch_all(pool)
-        .await
-        .unwrap();
+    let facts = sqlx::query(
+        "SELECT entry_id, revision, payload FROM knowledge_entries WHERE collection = ?",
+    )
+    .bind(collection)
+    .fetch_all(pool)
+    .await
+    .unwrap();
     for row in facts {
-        admission
-            .facts
-            .insert((collection.to_string(), row.get("entry_id")));
+        let payload: String = row.get("payload");
+        admission.facts.insert(
+            (collection.to_string(), row.get("entry_id")),
+            (
+                row.get("revision"),
+                *blake3::hash(payload.as_bytes()).as_bytes(),
+            ),
+        );
     }
     admission
 }
@@ -863,7 +870,10 @@ async fn fact_admission_is_independent_of_section_suppression() {
     )
     .await;
     let mut decision = admission(&pool, "mind_a", &SyntheticSuppression::new()).await;
-    decision.facts.clear();
+    let admitted = decision
+        .facts
+        .remove(&("mind_a".into(), "spec.rules".into()))
+        .unwrap();
     let result = load_hard_rules(
         &pool,
         &documents,
@@ -877,7 +887,7 @@ async fn fact_admission_is_independent_of_section_suppression() {
     );
     decision
         .facts
-        .insert(("mind_a".into(), "spec.rules".into()));
+        .insert(("mind_a".into(), "spec.rules".into()), admitted);
     decision
         .sections
         .values_mut()
@@ -893,6 +903,20 @@ async fn fact_admission_is_independent_of_section_suppression() {
     assert!(
         matches!(&result, SpokeResult::Ok(rules) if rules.rules.is_empty() && rules.facts.len() == 1)
     );
+
+    sqlx::query("UPDATE knowledge_entries SET payload = json_set(payload, '$.disclosure', 'owner-private'), revision = revision + 1 WHERE collection = 'mind_a' AND entry_id = 'spec.rules'")
+        .execute(&pool).await.unwrap();
+    assert!(matches!(
+        load_hard_rules(
+            &pool,
+            &documents,
+            "mind_a",
+            &decision,
+            &SyntheticFence::new()
+        )
+        .await,
+        SpokeResult::Reject(_)
+    ));
 }
 
 /// The reader names one collection: a rule section and a rule Fact of another collection are

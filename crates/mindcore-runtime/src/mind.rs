@@ -188,15 +188,44 @@ impl Mind {
         mind_id: &str,
         repos: &Arc<mindcore_spoke::entry::TenantRepos>,
     ) -> SpokeResult<Self> {
+        let composition =
+            match FrameComposition::for_authenticated_principal(principal.clone(), repos).await {
+                SpokeResult::Ok(composition) => composition,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            };
+        let store_path: Result<String, _> =
+            sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name = 'main'")
+                .fetch_one(&store.pool())
+                .await;
+        let authority_path: Result<String, _> =
+            sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name = 'main'")
+                .fetch_one(&composition.authority().pool)
+                .await;
+        let (store_path, authority_path) = match (store_path, authority_path) {
+            (Ok(store_path), Ok(authority_path)) => (store_path, authority_path),
+            _ => {
+                return reject(
+                    SpokeRejectCode::InternalError,
+                    "knowledge storage is unavailable",
+                    "retryable",
+                )
+            }
+        };
+        if store_path.is_empty()
+            || !matches!((std::fs::canonicalize(store_path), std::fs::canonicalize(authority_path)), (Ok(store), Ok(authority)) if store == authority)
+        {
+            return SpokeResult::Reject(SpokeReject {
+                code: SpokeRejectCode::NotAuthorized,
+                message: "knowledge scope not authorized".into(),
+                details: None,
+            });
+        }
         let caller = CallerId::new(principal.principal_id.as_str());
         let mut mind = match Self::open(store, &caller, &MindId::new(mind_id)).await {
             SpokeResult::Ok(mind) => mind,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        mind.frame = match FrameComposition::for_authenticated_principal(principal, repos).await {
-            SpokeResult::Ok(composition) => Some(composition),
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-        };
+        mind.frame = Some(composition);
         SpokeResult::Ok(mind)
     }
     /// Publish journaled file targets into the host's medium.

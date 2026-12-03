@@ -153,6 +153,14 @@ impl MindcoreServe {
         Arc::new(SpiMindWorkflows::new(binding))
     }
 
+    #[allow(dead_code)]
+    pub(crate) async fn frame_composition_for_authenticated_principal(
+        &self,
+        principal: Principal,
+    ) -> SpokeResult<frame::FrameComposition> {
+        frame::FrameComposition::for_authenticated_principal(principal, &self.repos).await
+    }
+
     /// Assemble the ports, manifest and tool registrations for `ConnectResponderOptions`.
     ///
     /// Nothing is served until the host creates its responder and calls

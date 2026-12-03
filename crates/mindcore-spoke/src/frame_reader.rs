@@ -100,7 +100,7 @@ ORDER BY s.entry_id, s.byte_start, s.section_id";
 /// not loaded even though its row and payload stay (RPS). `revoked_at` arrives with migration
 /// `0008`, which this database carries.
 const RULE_FACTS: &str = "\
-SELECT collection, entry_id, payload FROM knowledge_entries \
+SELECT collection, entry_id, revision, payload FROM knowledge_entries \
 WHERE collection = ?1 AND superseded_by IS NULL AND revoked_at IS NULL \
   AND json_extract(payload, '$.entry_type') = ?2 \
 ORDER BY entry_id";
@@ -275,6 +275,19 @@ pub async fn load_hard_rules(
             continue;
         }
         let payload: String = row.get("payload");
+        let revision: i64 = row.get("revision");
+        if !admission.fact_matches(
+            collection,
+            &entry_id,
+            revision,
+            blake3::hash(payload.as_bytes()).as_bytes(),
+        ) {
+            return spoke_reject(
+                SpokeRejectCode::InternalError,
+                "the admitted rule fact changed",
+                None,
+            );
+        }
         let payload: Value = match serde_json::from_str(&payload) {
             Ok(payload) => payload,
             Err(error) => {

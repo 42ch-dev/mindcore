@@ -95,12 +95,21 @@ async fn open_returns_the_handle_of_the_mind_the_caller_may_see() {
 
 #[tokio::test]
 async fn authenticated_open_binds_the_registry_caller_and_requires_a_tenant() {
-    let (dir, store) = fixture().await;
-    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let (dir, _host_store) = fixture().await;
     let authorities = Arc::new(ok(mindcore_sqlite::TenantAuthorities::open(
         dir.path().join("tenants"),
     )
     .await));
+    let authority = ok(authorities.for_tenant("acme").await);
+    let store = MindStore::open(&authority.directory.join("authority.sqlite3"))
+        .await
+        .unwrap();
+    let foreign_authority = ok(authorities.for_tenant("other").await);
+    let foreign_store = MindStore::open(&foreign_authority.directory.join("authority.sqlite3"))
+        .await
+        .unwrap();
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let foreign = ok(minds::create(&foreign_store, &request(OWNER)).await);
     let repos = Arc::new(mindcore_spoke::entry::TenantRepos::new(authorities));
     let principal = serde_json::from_value(json!({
         "principal_id": OWNER, "extensions": {"mindcore": {"tenant": "acme"}}
@@ -108,6 +117,16 @@ async fn authenticated_open_binds_the_registry_caller_and_requires_a_tenant() {
     .unwrap();
     let handle = ok(Mind::open_authenticated(&store, principal, created.id.as_str(), &repos).await);
     assert_eq!(handle.row(), &created);
+    let principal = serde_json::from_value(json!({
+        "principal_id": OWNER, "extensions": {"mindcore": {"tenant": "acme"}}
+    }))
+    .unwrap();
+    assert_eq!(
+        reject_code(
+            Mind::open_authenticated(&foreign_store, principal, foreign.id.as_str(), &repos).await
+        ),
+        SpokeRejectCode::NotAuthorized
+    );
     let bare = serde_json::from_value(json!({"principal_id": OWNER, "extensions": {}})).unwrap();
     assert_eq!(
         reject_code(Mind::open_authenticated(&store, bare, created.id.as_str(), &repos).await),

@@ -1300,6 +1300,65 @@ fn assert_wire_deny<T: std::fmt::Debug>(result: SpokeResult<T>, op: &str, wire_c
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tenantless_principal_uses_existing_tools_without_opening_frame_repository() {
+    let fixture = Fixture::open().await;
+    anchor_record(&fixture.store.pool(), "rec_north_gate").await;
+    sqlx::query("UPDATE memory_grants SET capabilities_json = '[\"recall\",\"capture\"]', shared_access = 1 WHERE grant_id = 'grt_recall'")
+        .execute(&fixture.store.pool()).await.unwrap();
+    let (dir, serve) = fixture.serve();
+    let repo = tenant_root(dir.path())
+        .join("tenants")
+        .join(TENANT)
+        .join("knowledge.git");
+    assert!(!repo.exists());
+    let mut options = faces(
+        hello("runtime", &["spoke-baseline"]),
+        None,
+        MindProviders {
+            reasoner: Some(Arc::new(NoChangeReasoner)),
+            ..Default::default()
+        },
+    );
+    let peer = dialer_peer_id();
+    options.principals = Arc::new(move |id| {
+        if id == peer {
+            spoke_ok(
+                serde_json::from_value(json!({"principal_id": PRINCIPAL, "extensions": {}}))
+                    .unwrap(),
+            )
+        } else {
+            spoke_reject(SpokeRejectCode::NotAuthorized, "unknown peer", None)
+        }
+    });
+    let surface = surface(&serve, options).await;
+    let session = connect(
+        &surface,
+        &[RECALL_CONTEXT, ABSORB, DELIBERATE, READ_COGNITION],
+    )
+    .await;
+    for (tool, args) in [
+        (RECALL_CONTEXT, recall_arguments()),
+        (DELIBERATE, deliberate_arguments()),
+        (READ_COGNITION, cognition_arguments(SPACE)),
+        (ABSORB, absorb_arguments_in(SPACE)),
+    ] {
+        let result = session.adapter.invoke_tool(tool, args).await;
+        if tool == ABSORB {
+            assert!(matches!(
+                result,
+                SpokeResult::Reject(SpokeReject {
+                    code: SpokeRejectCode::NotFound,
+                    ..
+                })
+            ));
+        } else {
+            expect_ok(result, tool);
+        }
+        assert!(!repo.exists(), "{tool} opened the frame repository");
+    }
+}
+
 /// A remote consumer reaches the store: `recall_context` runs the real workflow over the fixture's
 /// protocol memory tables, admitted from the responder's authenticated peer, and the manifest
 /// advertises exactly the tools it installs.

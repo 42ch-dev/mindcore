@@ -230,7 +230,7 @@ impl FrameComposition {
             admission.sections.insert(key, decision);
         }
         let facts = match sqlx::query(
-            "SELECT entry_id, payload FROM knowledge_entries WHERE collection = ? \
+            "SELECT entry_id, revision, payload FROM knowledge_entries WHERE collection = ? \
              AND superseded_by IS NULL AND revoked_at IS NULL \
              AND json_extract(payload, '$.entry_type') = 'rule' ORDER BY entry_id",
         )
@@ -250,9 +250,13 @@ impl FrameComposition {
             };
             match filter_knowledge_entries_by_scope(std::slice::from_ref(&fact), &scope) {
                 SpokeResult::Ok(visible) if !visible.is_empty() => {
-                    admission
-                        .facts
-                        .insert((mind.collection.clone(), row.get("entry_id")));
+                    admission.facts.insert(
+                        (mind.collection.clone(), row.get("entry_id")),
+                        (
+                            row.get("revision"),
+                            *blake3::hash(payload.as_bytes()).as_bytes(),
+                        ),
+                    );
                 }
                 SpokeResult::Ok(_) => {}
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -311,6 +315,31 @@ mod tests {
             "extensions": { "mindcore": { "tenant": tenant } }
         }))
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn serve_factory_uses_its_tenant_repositories() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let authorities = Arc::new(
+            match TenantAuthorities::open(temp.path().join("root")).await {
+                SpokeResult::Ok(value) => value,
+                SpokeResult::Reject(error) => panic!("{error:?}"),
+            },
+        );
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
+        let store = mindcore_sqlite::MindStore::open(&temp.path().join("host.db"))
+            .await
+            .unwrap();
+        let serve = crate::MindcoreServe::new(store, authorities, repos, false, |_| Ok(()));
+        let composition = match serve
+            .frame_composition_for_authenticated_principal(principal("acme"))
+            .await
+        {
+            SpokeResult::Ok(value) => value,
+            SpokeResult::Reject(error) => panic!("{error:?}"),
+        };
+        assert_eq!(composition.authority().tenant, "acme");
+        assert_eq!(composition.principal().principal_id.as_str(), "test");
     }
 
     #[tokio::test]
@@ -546,6 +575,23 @@ mod tests {
         assert!(
             matches!(loaded, SpokeResult::Ok(rules) if rules.rules.iter().any(|rule| rule.section_id == "keep"))
         );
+        let original: String = sqlx::query_scalar("SELECT payload FROM knowledge_entries WHERE collection = ? AND entry_id = 'spec.rules'")
+            .bind(&collection).fetch_one(pool).await.unwrap();
+        sqlx::query("UPDATE knowledge_entries SET revision = revision + 1, payload = json_set(payload, '$.disclosure', 'owner-private', '$.owner', 'other') WHERE collection = ? AND entry_id = 'spec.rules'")
+            .bind(&collection).execute(pool).await.unwrap();
+        assert!(matches!(
+            composition
+                .read_rules(
+                    composition.documents(),
+                    &collection,
+                    &decision.admission,
+                    &fence
+                )
+                .await,
+            SpokeResult::Reject(_)
+        ));
+        sqlx::query("UPDATE knowledge_entries SET revision = revision + 1, payload = ? WHERE collection = ? AND entry_id = 'spec.rules'")
+            .bind(original).bind(&collection).execute(pool).await.unwrap();
         sqlx::query("INSERT INTO supersedes_index VALUES (?, 'spec.rules', 'keep', 'outside', 'other', 'hidden', 'section')")
             .bind(&collection).execute(pool).await.unwrap();
         let decision = match composition.admit_frame_content(mind.id.as_str()).await {
@@ -682,6 +728,49 @@ mod tests {
         assert_eq!(
             decision.admission.sections[&(collection.clone(), "spec.other".into(), "keep".into())],
             Suppression::Conflict
+        );
+        let lineage_document = DocumentRef {
+            collection: collection.clone(),
+            entry_id: "lineage.rules".into(),
+        };
+        let attempt = composition.documents.begin_attempt().await.unwrap();
+        let candidate = composition.documents.stage(StageRequest {
+            document: &lineage_document,
+            path: "docs/lineage.rules",
+            bytes: b"---\ncanonical_path: docs/lineage.rules\nsummary: Lineage\n---\n\n# Rules\n\n## Old {#old kind=rule}\n\nOld.\n\n## New {#new kind=note}\n\nNew.\n",
+            expected_base: None,
+            attempt: &attempt,
+        }).await.unwrap();
+        let record = mindcore_spi::knowledge::LineageRecord {
+            operation_id: "frame-lineage".into(),
+            bindings: vec![mindcore_spi::knowledge::LineageBinding {
+                document: lineage_document,
+                from_section: "old".into(),
+                to_section: "new".into(),
+                kind: mindcore_spi::knowledge::LineageKind::Supersedes,
+                target: None,
+            }],
+        };
+        composition
+            .documents
+            .publish_batch(
+                "frame-lineage",
+                &attempt,
+                &[candidate],
+                Some(&record),
+                false,
+            )
+            .await
+            .unwrap();
+        composition.documents.settle_pending().unwrap();
+        let decision = match composition.admit_frame_content(mind.id.as_str()).await {
+            SpokeResult::Ok(value) => value,
+            SpokeResult::Reject(error) => panic!("{error:?}"),
+        };
+        assert_eq!(
+            decision.admission.sections
+                [&(collection.clone(), "lineage.rules".into(), "old".into())],
+            Suppression::Suppressed
         );
         sqlx::query(
             "UPDATE memory_grants SET capabilities_json = '[\"recall\"]' WHERE space_id = ?",

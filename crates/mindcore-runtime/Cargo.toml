@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 async-trait.workspace = true
+blake3 = "1"
 chrono.workspace = true
 mindcore-base = { path = "../mindcore-base" }
 mindcore-knowledge = { path = "../mindcore-knowledge" }
