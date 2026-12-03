@@ -18,6 +18,7 @@ pub mod frame_binding;
 pub mod judgment;
 pub mod knowledge;
 pub mod retrieval;
+pub mod routing;
 pub mod workflows;
 
 pub use adoption::{
@@ -38,6 +39,13 @@ pub use retrieval::{
     ChannelReadiness, RetrievalCandidate, RetrievalChannel, RetrievalInput, RetrievalReadiness,
     RetrievalResponse, RuleHead, RuleSuppression, RuleVersionFence, Suppression, VectorQuery,
     VisibleSet,
+};
+pub use routing::{
+    contract_digest, decision_schema, validate_recall_decision, ActiveRecallDecision, CodecRefusal,
+    DecisionRefusal, EnvelopeGroup, EnvelopeItem, EphemeralShortIdCodec, Epistemic, RecallEnvelope,
+    RecallEnvelopeRequest, RecallGroup, RecallRecord, RecallSelectionBudget, RouteGroupKind,
+    Selection, ShortIdEntry, ShortIdTable, CONTRACT_DIGEST, DECISION_SCHEMA_TEMPLATE,
+    DIRECTIVE_GRAMMAR, PROMPT_SKELETON, VALIDATOR_VERSION,
 };
 pub use workflows::{
     page_fact, snapshot_fact, AbsorbSnapshot, CandidateLifecycle, CaptureOutcome,
@@ -156,6 +164,9 @@ pub enum CognitiveTaskKind {
     Deliberate,
     /// Reordering an authorized candidate set for recall.
     Rerank,
+    /// Selecting which authorized memory items the main model is shown for the
+    /// current turn: hints only, decided by the frozen routing contract.
+    Route,
 }
 
 /// One structured reasoning request. All content is already authorized —

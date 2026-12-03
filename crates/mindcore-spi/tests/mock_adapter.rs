@@ -131,6 +131,7 @@ impl DomainLens for MockLens {
             CognitiveTaskKind::Absorb => "absorb persona",
             CognitiveTaskKind::Deliberate => "deliberate persona",
             CognitiveTaskKind::Rerank => "rerank persona",
+            CognitiveTaskKind::Route => "route persona",
         };
         LensOutput {
             persona_and_stance: persona,
