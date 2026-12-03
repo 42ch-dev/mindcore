@@ -229,12 +229,20 @@ that names the target with no operation behind it refuses (`ALREADY_AT_TARGET`).
 
 The whole re-anchor runs inside one `BEGIN IMMEDIATE` transaction that holds the claim: the claim is
 taken, the owner is written, the head is checked and the record is written, and only then does the
-transaction commit. A second call cannot enter those steps until it does — the claim is the
+transaction commit. The owner write is the ordinary boundary's —
+`MindKnowledgePort::put_scoped_knowledge_entry_in_tx` runs the served put's own body (the caller's
+grant, the registered route, the disclosure predicate and the revision fence) on the guard's
+transaction, so the review flow adds no second served write path; a document-typed entry refuses
+there, because the write gate is the document writer and it cannot join a caller's transaction. A second call cannot enter those steps until it does — the claim is the
 transaction, not a value written beside it — so a check-then-act window no longer exists. A crash or a
 refusal rolls the claim, the owner write and the decision back together: nothing is finished that was
 not committed, and no compensating write is ever needed (the head read after the write answers a
-publication by rolling the write back with the rest). The operation's states are therefore `pending`
-before the guard and `written` after it; a `writing` row is only what an older build left behind, and
+publication by rolling the write back with the rest). The operation row is read again inside the guard, and the recorded reviewer, owner and target are
+checked against the call before any replay, write or decision: a caller whose probe ran before the
+operation existed cannot consume the operation another caller opened (a different reviewer refuses
+`REANCHOR_OWNED_ELSEWHERE`, and the same reviewer naming another target refuses
+`REANCHOR_RECORDED`). The operation's states are therefore `pending` before the guard and `written`
+after it; a `writing` row is only what an older build left behind, and
 a lease past its expiry is what reopens one. The token and the generation stay as defence in depth:
 `finish` compares the token, release and clear are a rollback, and a former holder can neither write
 nor restore.
@@ -349,7 +357,9 @@ binding does not depend on a ref that publication cleans up.
 - Migrations: `crates/mindcore-sqlite/migrations/0006_derived_views.sql`, a separate migration from
   the core plan's `0005` (compass D17).
 - Statements: `crates/mindcore-sqlite/src/derived_views.rs` (a new module; `lib.rs:3-11` declares
-  none today).
+  none today). The served put's body is `knowledge.rs::put_entry_in`, run by
+  `RoutedKnowledgeStore::served_put` inside the transaction it opens and by
+  `MindKnowledgePort::put_scoped_knowledge_entry_in_tx` inside the re-anchor's guard.
 - Container derivation and cache identity: `crates/mindcore-spoke/src/entry/container.rs` (new;
   `entry/mod.rs:4-13` declares none).
 - Evidence computation and successor refresh: `crates/mindcore-spoke/src/entry/evidence.rs` (new).

@@ -69,7 +69,16 @@ fn unexpected_write_declarations(root: &Path) -> Vec<String> {
         ("mindcore-sqlite/src/derived_views.rs", "write_cache_identity write_cited_shapes write_decision"),
         ("mindcore-sqlite/src/batch.rs", "admit_batch settle_item"),
         ("mindcore-sqlite/src/entry.rs", "admit_claim_row insert_intent insert_intent_row publish_claim publish_claim_row settle_intent settle_intent_row"),
-        ("mindcore-sqlite/src/knowledge.rs", "append_cognition write_carrier_entry write_entry"),
+        // The served put's body, run by the routed store inside its own transaction and by the
+        // review flow's re-anchor inside its guard: one implementation, two transaction owners.
+        (
+            "mindcore-sqlite/src/knowledge.rs",
+            "append_cognition put_entry_in write_carrier_entry write_entry",
+        ),
+        (
+            "mindcore-spoke/src/served_knowledge.rs",
+            "put_scoped_knowledge_entry_in_tx",
+        ),
         ("mindcore-sqlite/src/repository.rs", "delete_import_chunks insert_export insert_export_chunk insert_import insert_import_chunk insert_space"),
         ("mindcore-sqlite/src/store.rs", "pool"),
         ("mindcore-sqlite/src/tenants.rs", "commit pool regular_file_leaf"),
@@ -419,6 +428,7 @@ fn four_write_boundaries_are_present() {
                 "read_entry_at_revision",
                 "read_carrier_header",
                 "write_entry",
+                "put_entry_in",
                 "append_cognition",
                 // The S6 admitted read set: the served read's candidate boundary and the frame
                 // release checkpoint derive these on one transaction.
