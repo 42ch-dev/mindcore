@@ -1,6 +1,9 @@
 //! Workflow behaviour over a pinned binding double: the recall page order,
 //! hybrid rerank, pack budget and snapshot revalidation, with no storage.
 
+#[path = "support/frame.rs"]
+mod frame_support;
+
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -611,6 +614,12 @@ fn ids(pack: &mindcore_spi::ContextPack) -> Vec<&str> {
 
 fn budget(tokens: usize) -> NonZeroUsize {
     NonZeroUsize::new(tokens).expect("non-zero budget")
+}
+
+#[tokio::test]
+async fn workflow_frame_refuses_before_dependencies() {
+    let workflows = SpiMindWorkflows::new(StubBinding::new(vec![snapshot(vec![], vec![])]));
+    frame_support::assert_refusal(Some(&workflows)).await;
 }
 
 #[tokio::test]

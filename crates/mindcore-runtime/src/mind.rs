@@ -877,7 +877,7 @@ impl Mind {
         }))
     }
 
-    /// Assemble a frame with host-supplied dependencies.
+    /// Refuse until live frame admission and content release are available.
     pub async fn assemble_mind_frame(
         &self,
         _request: &mindcore_spi::FrameRequest<'_>,
@@ -886,7 +886,7 @@ impl Mind {
         _retrieval_mod: Option<&dyn mindcore_spi::RetrievalMod>,
     ) -> SpokeResult<mindcore_spi::MindFrame> {
         reject(
-            SpokeRejectCode::InternalError,
+            SpokeRejectCode::CapabilityPortMissing,
             "frame admission and document-store injection are unavailable",
             "not_retryable",
         )

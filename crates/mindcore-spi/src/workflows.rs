@@ -2739,43 +2739,6 @@ mod tests {
         assert_eq!(legacy, [0, 1, 2]);
     }
 
-    #[test]
-    fn recall_wire_matches_legacy_ranking_fixture() {
-        let records: Vec<RetainedRecord> = [("rec_b", "market"), ("rec_a", "north gate")]
-            .into_iter()
-            .map(|(id, text)| {
-                serde_json::from_value(json!({
-                    "schema_version": 1, "record_id": id, "space_id": "spc_1",
-                    "subject_id": "subj_1", "kind": "fact", "content": { "text": text },
-                    "scope": { "visibility": "shared" },
-                    "provenance": { "source_context_ids": ["ctx_a"], "anchors": [],
-                        "captured_by": "prn_1", "captured_at": "2026-11-20T09:00:00Z" },
-                    "created_at": "2026-11-20T09:00:00Z", "updated_at": "2026-11-20T09:00:00Z",
-                    "revision": 1, "extensions": {}
-                }))
-                .expect("record")
-            })
-            .collect();
-        let texts: Vec<&str> = records.iter().map(record_text).collect();
-        let vectors = vec![Some(vec![0.0, 1.0]), Some(vec![1.0, 0.0])];
-        let scores = hybrid_scores(&texts, "north gate", &[1.0, 0.0], &vectors);
-        let mut before: Vec<usize> = (0..records.len()).collect();
-        before.sort_by(|&left, &right| scores[right].total_cmp(&scores[left]));
-        let after = score(&texts, "north gate", &[1.0, 0.0], &vectors);
-        let wire = |order: &[usize]| {
-            let result = pack(
-                reorder(records.clone(), order),
-                vec![],
-                NonZeroUsize::new(4096).unwrap(),
-            )
-            .unwrap();
-            serde_json::to_vec(&json!({
-                "records": result.records, "knowledge": result.knowledge, "tokens_used": result.tokens_used
-            })).unwrap()
-        };
-        assert_eq!(wire(&before), wire(&after));
-    }
-
     /// A caller that passes fewer vectors than texts gets a defined score
     /// instead of a panic.
     #[test]

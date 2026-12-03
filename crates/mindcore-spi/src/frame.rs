@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use spoke_operations::SpokeResult;
+use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
 use spoke_schemas::Principal;
 
 use crate::frame_binding::{FrameItem, FrameRule, HostExt};
@@ -128,65 +128,17 @@ pub struct FrameDeps<'a> {
     pub documents: &'a dyn DocumentStore,
 }
 
-/// Assemble the admitted skeleton over the narrow reader and retrieval channel.
+/// Refuse until live admission and release are available.
 pub async fn assemble(
-    deps: &FrameDeps<'_>,
+    _deps: &FrameDeps<'_>,
     _principal: &Principal,
-    request: &FrameRequest<'_>,
-    now: DateTime<Utc>,
-    retrieval_mod: Option<&dyn RetrievalMod>,
+    _request: &FrameRequest<'_>,
+    _now: DateTime<Utc>,
+    _retrieval_mod: Option<&dyn RetrievalMod>,
 ) -> Result<MindFrame, SpiError> {
-    if retrieval_mod.is_some() {
-        return Err(SpiError::InvalidInput(
-            "frame Mod evaluation is unavailable".into(),
-        ));
-    }
-    let rules = match deps
-        .rule_reader
-        .read_rules(
-            deps.documents,
-            request.collection,
-            deps.admission,
-            deps.freshness,
-        )
-        .await
-    {
-        SpokeResult::Ok(rules) => rules,
-        SpokeResult::Reject(error) => return Err(SpiError::Settlement(error)),
-    };
-    let mut input = request.retrieval.clone();
-    input.visible = deps
-        .admission
-        .sections
-        .iter()
-        .filter(|((collection, _, _), decision)| {
-            collection == request.collection && **decision == Suppression::Applicable
-        })
-        .map(|((_, entry, section), _)| (entry.clone(), section.clone()))
-        .collect();
-    let result = match deps.retrieval.search(request.collection, &input).await {
-        SpokeResult::Ok(result) => result,
-        SpokeResult::Reject(error) => return Err(SpiError::Settlement(error)),
-    };
-    Ok(MindFrame {
-        m0: request.mind_id.to_owned(),
-        m1: rules,
-        m2: result
-            .candidates
-            .into_iter()
-            .map(|candidate| FrameItem {
-                collection: candidate.collection,
-                entry_id: candidate.entry_id,
-                section_id: candidate.section_id,
-            })
-            .collect(),
-        m_delta: request.scene_ctx.to_owned(),
-        mod_hints: Vec::new(),
-        completeness_flags: CompletenessFlags::default(),
-        watermark: Watermark {
-            now,
-            ..request.watermark.clone()
-        },
-        host_ext_keys: request.host_ext.keys().cloned().collect(),
-    })
+    Err(SpiError::Settlement(SpokeReject {
+        code: SpokeRejectCode::CapabilityPortMissing,
+        message: "frame admission and content release are unavailable".to_owned(),
+        details: None,
+    }))
 }

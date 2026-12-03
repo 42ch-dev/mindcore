@@ -2335,3 +2335,86 @@ async fn a_public_anchored_put_cannot_reshape_the_carrier() {
         "the refused put left the carrier's type, anchor, revision and cognition unchanged"
     );
 }
+
+mod frame_refusal {
+    use super::*;
+    use async_trait::async_trait;
+    use chrono::DateTime;
+    use mindcore_spi::frame::{FrameAdmission, FrameDeps, FrameRequest, RuleReader, Watermark};
+    use mindcore_spi::frame_binding::FrameRule;
+    use mindcore_spi::knowledge::memory::MemoryDocumentStore;
+    use mindcore_spi::{
+        DocumentStore, RetrievalChannel, RetrievalInput, RetrievalResponse, RuleHead,
+        RuleSuppression, RuleVersionFence, VisibleSet,
+    };
+
+    struct Unreachable;
+    #[async_trait]
+    impl RetrievalChannel for Unreachable {
+        async fn search(&self, _: &str, _: &RetrievalInput) -> SpokeResult<RetrievalResponse> {
+            panic!("a refused frame must not read candidates")
+        }
+    }
+    #[async_trait]
+    impl RuleReader for Unreachable {
+        async fn read_rules(
+            &self,
+            _: &dyn DocumentStore,
+            _: &str,
+            _: &dyn RuleSuppression,
+            _: &dyn RuleVersionFence,
+        ) -> SpokeResult<Vec<FrameRule>> {
+            panic!("a refused frame must not read rules")
+        }
+    }
+    #[async_trait]
+    impl RuleVersionFence for Unreachable {
+        async fn head(&self, _: &str, _: &str) -> SpokeResult<RuleHead> {
+            panic!("a refused frame must not read versions")
+        }
+    }
+
+    #[tokio::test]
+    async fn facade_refuses_before_caller_supplied_dependencies() {
+        let (_dir, store) = fixture().await;
+        let created = ok(minds::create(&store, &request(OWNER)).await);
+        let handle = ok(Mind::open(&store, &CallerId::new(OWNER), &created.id).await);
+        let document_store = MemoryDocumentStore::default();
+        let admission = FrameAdmission::default();
+        let deps = FrameDeps {
+            retrieval: &Unreachable,
+            rule_reader: &Unreachable,
+            admission: &admission,
+            freshness: &Unreachable,
+            documents: &document_store,
+        };
+        let now = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let request = FrameRequest {
+            mind_id: created.id.as_str(),
+            counterparty_id: "counterparty",
+            scene_ctx: "scene",
+            collection: "collection",
+            retrieval: RetrievalInput {
+                text: "query".into(),
+                query: None,
+                k: 1,
+                per_document_cap: 1,
+                visible: VisibleSet::new(),
+            },
+            budget: 100,
+            host_ext: Default::default(),
+            watermark: Watermark {
+                memory_snapshot: vec![],
+                knowledge_rev: 0,
+                projection: vec![],
+                now,
+            },
+        };
+        assert_eq!(
+            reject_code(handle.assemble_mind_frame(&request, &deps, now, None).await),
+            SpokeRejectCode::CapabilityPortMissing
+        );
+    }
+}

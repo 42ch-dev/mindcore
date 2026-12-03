@@ -8830,3 +8830,38 @@ async fn adoption_fault_at_any_statement_leaves_both_collections_unchanged() {
     );
     assert_eq!(stored.entry_id, "ke_fault");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recall_context_wire_matches_cdb5990() {
+    let fixture = Fixture::open().await;
+    let (_dir, serve) = fixture.serve();
+    let embedder = Arc::new(RotatingEmbedder::new(
+        axes_identity("1"),
+        axes_identity("2"),
+    ));
+    let surface = surface(
+        &serve,
+        faces(
+            hello("runtime", &[]),
+            None,
+            MindProviders {
+                embedder: Some(embedder.clone()),
+                ..MindProviders::default()
+            },
+        ),
+    )
+    .await;
+    let session = connect(&surface, &[RECALL_CONTEXT]).await;
+    let value = expect_ok(
+        session
+            .adapter
+            .invoke_tool(RECALL_CONTEXT, query_recall_arguments())
+            .await,
+        "recall",
+    );
+    assert!(embedder.embedded().iter().any(|text| text == "north gate"));
+    assert_eq!(
+        serde_json::to_vec(&value).unwrap(),
+        include_bytes!("recall_context_base_cdb5990.json")
+    );
+}
