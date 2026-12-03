@@ -3901,6 +3901,7 @@ mod cognition {
         let reasoner = FixedReasoner(verdict());
         let policy = AutoPolicy;
         let caps = MindCapabilities {
+            router: None,
             reasoner: Some(&reasoner),
             policy_hook: Some(&policy),
             ..Default::default()
@@ -4438,6 +4439,7 @@ mod cross {
         let reasoner = Reasoner0;
         let policy = AutoPolicy;
         let caps = MindCapabilities {
+            router: None,
             reasoner: Some(&reasoner),
             policy_hook: Some(&policy),
             ..Default::default()

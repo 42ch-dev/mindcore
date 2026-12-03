@@ -828,6 +828,7 @@ async fn knowledge_slot_reads_only_the_bound_collection() {
             &request(None, 10),
             budget(),
             &MindCapabilities {
+                router: None,
                 embedder: Some(&embedder),
                 ..MindCapabilities::default()
             },
@@ -862,6 +863,7 @@ async fn knowledge_slot_refuses_a_collection_over_the_served_bound() {
     }
     let (workflows, embedder) = harness.binding(SideEffect::None);
     let capabilities = MindCapabilities {
+        router: None,
         embedder: Some(&embedder),
         ..MindCapabilities::default()
     };
@@ -923,6 +925,7 @@ async fn knowledge_slot_hides_owner_private_entries() {
             &request(None, 10),
             budget(),
             &MindCapabilities {
+                router: None,
                 embedder: Some(&embedder),
                 ..MindCapabilities::default()
             },
@@ -974,6 +977,7 @@ async fn knowledge_slot_omits_a_superseded_entry() {
             &request(None, 10),
             budget(),
             &MindCapabilities {
+                router: None,
                 embedder: Some(&embedder),
                 ..MindCapabilities::default()
             },
@@ -1094,6 +1098,7 @@ async fn tombstoning_a_record_prunes_its_vector_rows() {
             &request(Some("north gate"), 10),
             budget(),
             &MindCapabilities {
+                router: None,
                 embedder: Some(&embedder),
                 ..MindCapabilities::default()
             },
@@ -1152,6 +1157,7 @@ async fn revoked_grant_during_provider_work_refuses_the_pack() {
             &request(Some("north gate"), 10),
             budget(),
             &MindCapabilities {
+                router: None,
                 embedder: Some(&embedder),
                 ..MindCapabilities::default()
             },
@@ -1185,6 +1191,7 @@ async fn pending_intent_during_provider_work_refuses_the_pack() {
             &request(Some("north gate"), 10),
             budget(),
             &MindCapabilities {
+                router: None,
                 embedder: Some(&embedder),
                 ..MindCapabilities::default()
             },
@@ -1226,6 +1233,7 @@ async fn changed_revision_during_provider_work_refuses_the_pack() {
             &request(Some("north gate"), 10),
             budget(),
             &MindCapabilities {
+                router: None,
                 embedder: Some(&embedder),
                 ..MindCapabilities::default()
             },
@@ -1259,6 +1267,7 @@ async fn memory_grant_alone_leaves_the_knowledge_slot_empty() {
             &request(None, 10),
             budget(),
             &MindCapabilities {
+                router: None,
                 embedder: Some(&embedder),
                 ..MindCapabilities::default()
             },
@@ -1296,6 +1305,7 @@ async fn a_caller_without_knowledge_read_recalls_with_an_empty_slot() {
             &request(None, 10),
             budget(),
             &MindCapabilities {
+                router: None,
                 embedder: Some(&embedder),
                 ..MindCapabilities::default()
             },
@@ -1335,6 +1345,7 @@ async fn revoked_knowledge_admission_during_provider_work_is_a_revision_conflict
             &request(Some("north gate"), 10),
             budget(),
             &MindCapabilities {
+                router: None,
                 embedder: Some(&embedder),
                 ..MindCapabilities::default()
             },
@@ -1389,6 +1400,7 @@ async fn promote_settles_one_record_and_consumes_the_candidate() {
     );
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -1452,6 +1464,7 @@ async fn update_replaces_the_target_in_place_and_consumes_the_candidate() {
     );
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -1517,6 +1530,7 @@ async fn dismiss_drops_the_candidate_without_a_record() {
     );
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -1573,6 +1587,7 @@ async fn replay_returns_the_recorded_outcome_without_a_second_write() {
     );
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -1622,6 +1637,7 @@ async fn stale_target_revision_rejects_without_a_second_write() {
     .bumping();
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -1672,6 +1688,7 @@ async fn default_policy_leaves_the_candidate_pending() {
         &harness.pool,
     );
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         ..MindCapabilities::default()
     };
@@ -1788,6 +1805,7 @@ async fn fabricated_evidence_leaves_the_captured_candidate_unchanged() {
     );
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -1837,6 +1855,7 @@ async fn replay_of_an_update_reports_the_record_it_settled() {
     );
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -1882,6 +1901,7 @@ async fn no_reasoner_replay_reports_the_recorded_outcome() {
     );
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -1957,6 +1977,7 @@ async fn a_changed_non_target_citation_refuses_the_settlement() {
     .bumping_only("rec_gate");
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -2003,6 +2024,7 @@ async fn a_citation_that_loses_its_admission_refuses_the_settlement() {
     .revoking();
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -2057,6 +2079,7 @@ async fn a_binding_without_a_publisher_refuses_before_staging_anything() {
     ] {
         let reasoner = FixedReasoner::new(verdict, &harness.pool);
         let caps = MindCapabilities {
+            router: None,
             reasoner: Some(&reasoner),
             policy_hook: Some(&policy),
             ..MindCapabilities::default()
@@ -2109,6 +2132,7 @@ async fn a_publisher_that_fails_after_staging_reports_an_uncertain_outcome() {
     );
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -2159,6 +2183,7 @@ async fn a_settlement_that_cannot_begin_after_staging_reports_an_uncertain_outco
     );
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -2213,6 +2238,7 @@ async fn a_replay_never_settles_what_a_policy_left_pending() {
             &request,
             None,
             &MindCapabilities {
+                router: None,
                 reasoner: Some(&reasoner),
                 ..MindCapabilities::default()
             },
@@ -2232,6 +2258,7 @@ async fn a_replay_never_settles_what_a_policy_left_pending() {
             &request,
             None,
             &MindCapabilities {
+                router: None,
                 reasoner: Some(&bumping),
                 policy_hook: Some(&policy),
                 ..MindCapabilities::default()
@@ -2277,6 +2304,7 @@ async fn a_held_then_externally_resolved_capture_replays_as_pending() {
             &request,
             None,
             &MindCapabilities {
+                router: None,
                 reasoner: Some(&reasoner),
                 ..MindCapabilities::default()
             },
@@ -2309,6 +2337,7 @@ async fn a_held_then_externally_resolved_capture_replays_as_pending() {
                 &request,
                 None,
                 &MindCapabilities {
+                    router: None,
                     reasoner: Some(&bumping),
                     policy_hook: Some(&policy),
                     ..MindCapabilities::default()
@@ -2545,6 +2574,7 @@ async fn a_direct_capture_replay_projects_the_external_resolution() {
             &request,
             None,
             &MindCapabilities {
+                router: None,
                 reasoner: Some(&bumping),
                 policy_hook: Some(&policy),
                 ..MindCapabilities::default()
@@ -2588,6 +2618,7 @@ async fn a_policy_rejection_revalidates_the_cited_evidence_it_consumes() {
     .bumping_only("rec_wall");
     let policy = RejectPolicy;
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -2871,6 +2902,7 @@ async fn a_principal_without_grants_cannot_write_the_carrier() {
     let calls = reasoner.calls();
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -2900,6 +2932,7 @@ async fn deliberate_commits_a_cognition_record_onto_the_carrier() {
         DeliberateReasoner::new(promote_verdict(), DeliberateEffect::None, &harness.pool);
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -2962,6 +2995,7 @@ async fn a_captured_record_carries_the_anchor_a_deliberation_reads() {
         &harness.pool,
     );
     let absorb_caps = MindCapabilities {
+        router: None,
         reasoner: Some(&absorb_reasoner),
         policy_hook: Some(&AutoPolicy),
         ..MindCapabilities::default()
@@ -3002,6 +3036,7 @@ async fn a_captured_record_carries_the_anchor_a_deliberation_reads() {
     let reasoner = DeliberateReasoner::new(verdict, DeliberateEffect::None, &harness.pool);
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -3024,6 +3059,7 @@ async fn an_explicit_assessment_context_id_reaches_the_stored_record() {
         DeliberateReasoner::new(promote_verdict(), DeliberateEffect::None, &harness.pool);
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -3057,6 +3093,7 @@ async fn default_policy_holds_the_verdict_without_writing() {
     let reasoner =
         DeliberateReasoner::new(promote_verdict(), DeliberateEffect::None, &harness.pool);
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         ..MindCapabilities::default()
     };
@@ -3088,6 +3125,7 @@ async fn a_cited_record_that_moved_during_reasoning_is_retried() {
     let calls = reasoner.calls();
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -3125,6 +3163,7 @@ async fn an_unsettled_citation_conflict_surfaces_without_writing() {
     let calls = reasoner.calls();
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -3159,6 +3198,7 @@ async fn a_revoked_knowledge_grant_refuses_the_carrier_write() {
     let calls = reasoner.calls();
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -3194,6 +3234,7 @@ async fn a_read_only_caller_refuses_the_carrier_write() {
     let calls = reasoner.calls();
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -3232,6 +3273,7 @@ async fn a_revoked_carrier_grant_refuses_the_carrier_write() {
     let calls = reasoner.calls();
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -3291,6 +3333,7 @@ async fn a_revoked_subject_grant_refuses_a_write_that_cites_nothing() {
     let calls = reasoner.calls();
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -3329,6 +3372,7 @@ async fn a_subject_withheld_during_reasoning_refuses_the_carrier_write() {
     let calls = reasoner.calls();
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -3371,6 +3415,7 @@ async fn promote_with(
     );
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         embedder,
@@ -3478,6 +3523,7 @@ async fn an_updated_settlement_warms_the_new_revision() {
     let policy = AutoPolicy;
     let embedder = harness.embedder(SideEffect::None);
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         embedder: Some(&embedder),
@@ -3707,6 +3753,7 @@ fn axes_identity(model_version: &str) -> EmbeddingIdentity {
 
 fn embedding_caps(embedder: &dyn Embedder) -> MindCapabilities<'_> {
     MindCapabilities {
+        router: None,
         embedder: Some(embedder),
         ..MindCapabilities::default()
     }
@@ -4729,6 +4776,7 @@ async fn a_request_naming_neither_subject_nor_context_is_refused_before_the_verd
     let calls = Arc::new(AtomicUsize::new(0));
     let reasoner = NoRecordReasoner(Arc::clone(&calls));
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         ..MindCapabilities::default()
     };

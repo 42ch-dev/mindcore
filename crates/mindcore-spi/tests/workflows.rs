@@ -643,6 +643,7 @@ async fn no_embeddings_preserves_lexical_order_and_provenance() {
     );
     let workflows = SpiMindWorkflows::new(StubBinding::new(vec![page]));
     let caps = MindCapabilities {
+        router: None,
         embedder: Some(&NoEmbeddings),
         ..MindCapabilities::default()
     };
@@ -682,6 +683,7 @@ async fn planted_vectors_rerank_only_the_page() {
     let workflows = SpiMindWorkflows::new(StubBinding::new(vec![page]));
     let embedder = planted_embedder();
     let caps = MindCapabilities {
+        router: None,
         embedder: Some(&embedder),
         ..MindCapabilities::default()
     };
@@ -760,6 +762,7 @@ fn vector_page(guards_revision: u64) -> Vec<RetainedRecord> {
 
 fn embedding_caps(embedder: &dyn Embedder) -> MindCapabilities<'_> {
     MindCapabilities {
+        router: None,
         embedder: Some(embedder),
         ..MindCapabilities::default()
     }
@@ -1242,6 +1245,7 @@ async fn reasoner_permutation_reranks_the_hybrid_page() {
             &request(Some("north gate")),
             budget(4096),
             &MindCapabilities {
+                router: None,
                 embedder: Some(&embedder),
                 ..MindCapabilities::default()
             },
@@ -1260,6 +1264,7 @@ async fn reasoner_permutation_reranks_the_hybrid_page() {
             &request(Some("north gate")),
             budget(4096),
             &MindCapabilities {
+                router: None,
                 embedder: Some(&embedder),
                 reasoner: Some(&reasoner),
                 ..MindCapabilities::default()
@@ -1291,6 +1296,7 @@ async fn reasoner_may_not_widen_or_repeat_the_page() {
             &request(Some("north gate")),
             budget(4096),
             &MindCapabilities {
+                router: None,
                 embedder: Some(&embedder),
                 reasoner: Some(&reasoner),
                 ..MindCapabilities::default()
@@ -1821,6 +1827,7 @@ async fn promote_settles_through_one_review() {
     };
     let verdict = json!({ "action": "promote", "evidence_ids": ["rec_gate"] });
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&FixedVerdict(verdict)),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -1868,6 +1875,7 @@ async fn the_warm_embeds_the_settled_revision() {
         seen: Arc::new(Mutex::new(Vec::new())),
     };
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&FixedVerdict(
             json!({ "action": "promote", "evidence_ids": ["rec_gate"] }),
         )),
@@ -1912,6 +1920,7 @@ async fn a_record_that_moved_before_the_live_read_warms_nothing() {
         seen: Arc::new(Mutex::new(Vec::new())),
     };
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&FixedVerdict(
             json!({ "action": "promote", "evidence_ids": ["rec_gate"] }),
         )),
@@ -1955,6 +1964,7 @@ async fn update_hands_policy_the_typed_target_and_settles_it() {
         "evidence_ids": ["rec_gate"]
     });
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&FixedVerdict(verdict)),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -2006,6 +2016,7 @@ async fn dismiss_submits_a_drop_review() {
         "evidence_ids": ["rec_gate"]
     });
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&FixedVerdict(verdict)),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -2044,6 +2055,7 @@ async fn fabricated_evidence_never_reaches_policy_or_a_write() {
     };
     let verdict = json!({ "action": "promote", "evidence_ids": ["rec_ghost"] });
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&FixedVerdict(verdict)),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -2073,6 +2085,7 @@ async fn an_update_must_cite_the_record_it_targets() {
         "evidence_ids": []
     });
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&FixedVerdict(verdict)),
         ..MindCapabilities::default()
     };
@@ -2172,6 +2185,7 @@ async fn default_policy_leaves_the_candidate_pending() {
     let (workflows, recorded, _) = absorb(pending_candidate());
     let verdict = json!({ "action": "promote", "evidence_ids": ["rec_gate"] });
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&FixedVerdict(verdict)),
         ..MindCapabilities::default()
     };
@@ -2209,6 +2223,7 @@ async fn a_replay_never_settles_what_a_policy_held() {
             &capture_request(),
             None,
             &MindCapabilities {
+                router: None,
                 reasoner: Some(&reasoner),
                 ..MindCapabilities::default()
             },
@@ -2232,6 +2247,7 @@ async fn a_replay_never_settles_what_a_policy_held() {
             &capture_request(),
             None,
             &MindCapabilities {
+                router: None,
                 reasoner: Some(&reasoner),
                 policy_hook: Some(&policy),
                 ..MindCapabilities::default()
@@ -2261,6 +2277,7 @@ async fn a_policy_rejection_drops_over_the_cited_evidence() {
         "evidence_ids": ["rec_gate"]
     });
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&FixedVerdict(verdict)),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -2294,6 +2311,7 @@ async fn a_policy_rejection_drops_over_the_cited_evidence() {
 async fn a_consumed_candidate_reports_its_recorded_outcome() {
     let (workflows, recorded, _) = absorb(consumed_candidate());
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&UnreachableReasoner),
         ..MindCapabilities::default()
     };
@@ -2337,6 +2355,7 @@ async fn no_reasoner_replay_reports_the_recorded_outcome() {
 async fn a_dismissed_candidate_reports_the_record_it_updated() {
     let (workflows, recorded, _) = absorb_after_update(dismissed_candidate(), Some("rec_gate"));
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&UnreachableReasoner),
         ..MindCapabilities::default()
     };
@@ -2362,6 +2381,7 @@ async fn a_dismissed_candidate_reports_the_record_it_updated() {
 async fn a_dismissed_candidate_without_a_settled_update_is_dropped() {
     let (workflows, recorded, _) = absorb(dismissed_candidate());
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&UnreachableReasoner),
         ..MindCapabilities::default()
     };
@@ -2431,6 +2451,7 @@ async fn a_lens_adds_its_domain_guidance_to_the_absorb_prompt() {
     };
     let reasoner = LensAwareReasoner(Arc::clone(&prompt));
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -2855,6 +2876,7 @@ async fn deliberate_refuses_a_basis_record_without_a_source_anchor() {
     };
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -2914,6 +2936,7 @@ async fn deliberate_refuses_an_unanchored_record_cited_only_in_record_ids() {
     };
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -2976,6 +2999,7 @@ async fn deliberate_refuses_an_unanchored_record_cited_in_a_none_verdict() {
     };
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -3037,6 +3061,7 @@ async fn deliberate_refuses_a_record_whose_anchor_omits_the_quote_span() {
     };
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -3085,6 +3110,7 @@ async fn deliberate_settles_the_stamped_record_onto_the_committed_carrier() {
     };
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -3193,6 +3219,7 @@ async fn deliberate_hands_the_binding_its_request_deadline() {
     );
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -3271,6 +3298,7 @@ async fn an_empty_explicit_assessment_context_is_a_caller_input_error() {
     };
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -3354,6 +3382,7 @@ async fn deliberate_refuses_fabricated_references_before_any_write() {
         };
         let policy = AutoPolicy;
         let caps = MindCapabilities {
+            router: None,
             reasoner: Some(&reasoner),
             policy_hook: Some(&policy),
             ..MindCapabilities::default()
@@ -3399,6 +3428,7 @@ async fn deliberate_lens_violation_refuses_before_policy_and_write() {
     let lens = RefusingAdrLens(Arc::new(Mutex::new(None)));
     let policy = UnreachablePolicy;
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -3487,6 +3517,7 @@ async fn deliberate_lens_refuses_a_none_recommendation() {
     let lens = RefusingNoneLens(Arc::new(Mutex::new(None)));
     let policy = UnreachablePolicy;
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -3599,6 +3630,7 @@ async fn deliberate_drops_a_hung_reasoner_at_the_deadline() {
     let reasoner = HungReasoner;
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -3642,6 +3674,7 @@ async fn deliberate_starts_no_write_after_the_policy_overran_the_deadline() {
     };
     let policy = HungPolicy;
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -3697,6 +3730,7 @@ async fn deliberate_retries_a_stale_carrier_twice_then_surfaces_it() {
     };
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -3750,6 +3784,7 @@ async fn deliberate_retries_a_stale_carrier_until_the_snapshot_holds() {
     };
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -3814,6 +3849,7 @@ async fn deliberate_does_not_retry_a_refusal_or_an_uncertain_write() {
     };
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -3851,6 +3887,7 @@ async fn deliberate_does_not_retry_a_refusal_or_an_uncertain_write() {
         timeout: std::time::Duration::from_secs(30),
     };
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -3886,6 +3923,7 @@ async fn deliberate_none_recommendation_writes_nothing() {
     };
     let policy = UnreachablePolicy;
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -3939,6 +3977,7 @@ async fn deliberate_needs_review_carries_the_pending_judgment_and_writes_nothing
     };
     let policy = HoldingPolicy;
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -4005,6 +4044,7 @@ async fn deliberate_refuses_a_cited_revision_the_released_validator_rejects() {
     };
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -4089,6 +4129,7 @@ async fn deliberate_starts_no_attempt_once_the_deadline_passed() {
     };
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -4134,6 +4175,7 @@ async fn deliberate_clamps_an_absurd_timeout_and_still_settles() {
     };
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -4209,6 +4251,7 @@ async fn an_absorb_lens_violation_refuses_before_policy_and_write() {
     };
     let reasoner = FixedVerdict(json!({ "action": "promote", "evidence_ids": ["rec_gate"] }));
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -4282,6 +4325,7 @@ async fn an_absorb_lens_enforces_a_redline_on_the_dismissal_rationale() {
         "evidence_ids": ["rec_gate"],
     }));
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -4441,6 +4485,7 @@ async fn only_the_lens_differs_across_the_narrative_and_engineering_deliberation
     };
     let narrative_policy = AutoPolicy;
     let narrative_caps = MindCapabilities {
+        router: None,
         reasoner: Some(&narrative_reasoner),
         policy_hook: Some(&narrative_policy),
         ..MindCapabilities::default()
@@ -4467,6 +4512,7 @@ async fn only_the_lens_differs_across_the_narrative_and_engineering_deliberation
     };
     let engineering_policy = AutoPolicy;
     let engineering_caps = MindCapabilities {
+        router: None,
         reasoner: Some(&engineering_reasoner),
         policy_hook: Some(&engineering_policy),
         ..MindCapabilities::default()
@@ -4525,6 +4571,7 @@ async fn an_engineering_adr_needs_a_verified_citation_before_the_hook() {
     };
     let policy = UnreachablePolicy;
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -4562,6 +4609,7 @@ async fn an_engineering_adr_needs_a_verified_citation_before_the_hook() {
     };
     let policy = AutoPolicy;
     let caps = MindCapabilities {
+        router: None,
         reasoner: Some(&reasoner),
         policy_hook: Some(&policy),
         ..MindCapabilities::default()
@@ -4590,6 +4638,7 @@ async fn only_the_lens_differs_across_the_narrative_and_engineering_absorb() {
     let narrative_reasoner = LensAwareReasoner(Arc::clone(&narrative_prompt));
     let narrative_policy = AutoPolicy;
     let narrative_caps = MindCapabilities {
+        router: None,
         reasoner: Some(&narrative_reasoner),
         policy_hook: Some(&narrative_policy),
         ..MindCapabilities::default()
@@ -4614,6 +4663,7 @@ async fn only_the_lens_differs_across_the_narrative_and_engineering_absorb() {
     let engineering_reasoner = LensAwareReasoner(Arc::clone(&engineering_prompt));
     let engineering_policy = AutoPolicy;
     let engineering_caps = MindCapabilities {
+        router: None,
         reasoner: Some(&engineering_reasoner),
         policy_hook: Some(&engineering_policy),
         ..MindCapabilities::default()

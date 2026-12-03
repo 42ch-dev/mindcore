@@ -3035,6 +3035,7 @@ mod tests {
         let reasoner = FixedReasoner;
         let policy = AutoPolicy;
         let caps = MindCapabilities {
+            router: None,
             reasoner: Some(&reasoner),
             policy_hook: Some(&policy),
             ..Default::default()
@@ -3081,6 +3082,7 @@ mod tests {
         let reasoner = FixedReasoner;
         let policy = AutoPolicy;
         let caps = MindCapabilities {
+            router: None,
             reasoner: Some(&reasoner),
             policy_hook: Some(&policy),
             ..Default::default()
@@ -3139,6 +3141,7 @@ mod tests {
             let reasoner = FixedReasoner;
             let policy = AutoPolicy;
             let caps = MindCapabilities {
+                router: None,
                 reasoner: Some(&reasoner),
                 policy_hook: Some(&policy),
                 ..Default::default()
@@ -3173,6 +3176,7 @@ mod tests {
         let reasoner = FixedReasoner;
         let policy = AutoPolicy;
         let caps = MindCapabilities {
+            router: None,
             reasoner: Some(&reasoner),
             policy_hook: Some(&policy),
             ..Default::default()

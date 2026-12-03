@@ -500,6 +500,65 @@ impl SpiMindWorkflows {
         }
     }
 
+    /// The authenticated frame session a frame-bearing call runs against.
+    ///
+    /// A session-less call still runs the binding's own frame admission first,
+    /// so a principal without a frame is refused by admission rather than by the
+    /// missing session; the request must then name the frame's Mind and the
+    /// caller must be the session's principal.
+    async fn authenticated_session<'a>(
+        &'a self,
+        principal: &Principal,
+        request: &crate::FrameRequest<'_>,
+    ) -> Result<&'a dyn crate::frame::FrameSession, SpiError> {
+        if self.frame_session.is_none() {
+            self.binding.admit_frame(principal, request.mind_id).await?;
+        }
+        if request.memory.space_id.as_str() != request.mind_id {
+            return Err(SpiError::InvalidInput(
+                "frame memory request must name the frame Mind".to_owned(),
+            ));
+        }
+        let session = self.frame_session.as_ref().ok_or_else(|| {
+            SpiError::Settlement(SpokeReject {
+                code: SpokeRejectCode::CapabilityPortMissing,
+                message: "an authenticated frame session is required".to_owned(),
+                details: None,
+            })
+        })?;
+        if serde_json::to_value(principal)
+            .map_err(|error| SpiError::InvalidInput(error.to_string()))?
+            != serde_json::to_value(session.principal())
+                .map_err(|error| SpiError::InvalidInput(error.to_string()))?
+        {
+            return Err(SpiError::Settlement(SpokeReject {
+                code: SpokeRejectCode::NotAuthorized,
+                message: "frame principal does not match the authenticated session".to_owned(),
+                details: None,
+            }));
+        }
+        Ok(&**session)
+    }
+
+    /// Assemble a routed pack: the frame's substrate and one router call over
+    /// the authorized soft candidates.
+    ///
+    /// Without a router the deep path refuses with
+    /// [`SpiError::RouterUnavailable`]; the fast path is never served silently.
+    pub async fn route_recall(
+        &self,
+        principal: &Principal,
+        request: &crate::routing::RouteRecallRequest<'_>,
+        lens: Option<&dyn DomainLens>,
+        caps: &MindCapabilities<'_>,
+    ) -> Result<crate::routing::RoutedPack, SpiError> {
+        let router = crate::routing::required_router(caps)?;
+        let session = self
+            .authenticated_session(principal, &request.frame)
+            .await?;
+        crate::routing::route_session(session, request, lens, router).await
+    }
+
     /// Pack an authorized context pack under `max_tokens`.
     ///
     /// One recall page is read, reranked by the injected capabilities, then
@@ -1132,6 +1191,16 @@ impl MindWorkflows for SpiMindWorkflows {
         SpiMindWorkflows::deliberate(self, principal, request, lens, caps).await
     }
 
+    async fn route_recall(
+        &self,
+        principal: &Principal,
+        request: &crate::routing::RouteRecallRequest<'_>,
+        lens: Option<&dyn DomainLens>,
+        caps: &MindCapabilities<'_>,
+    ) -> Result<crate::routing::RoutedPack, SpiError> {
+        SpiMindWorkflows::route_recall(self, principal, request, lens, caps).await
+    }
+
     async fn assemble_mind_frame(
         &self,
         principal: &Principal,
@@ -1140,33 +1209,8 @@ impl MindWorkflows for SpiMindWorkflows {
         now: chrono::DateTime<chrono::Utc>,
         retrieval_mod: Option<&dyn crate::RetrievalMod>,
     ) -> Result<crate::MindFrame, SpiError> {
-        if self.frame_session.is_none() {
-            self.binding.admit_frame(principal, request.mind_id).await?;
-        }
-        if request.memory.space_id.as_str() != request.mind_id {
-            return Err(SpiError::InvalidInput(
-                "frame memory request must name the frame Mind".to_owned(),
-            ));
-        }
-        let session = self.frame_session.as_ref().ok_or_else(|| {
-            SpiError::Settlement(SpokeReject {
-                code: SpokeRejectCode::CapabilityPortMissing,
-                message: "an authenticated frame session is required".to_owned(),
-                details: None,
-            })
-        })?;
-        if serde_json::to_value(principal)
-            .map_err(|error| SpiError::InvalidInput(error.to_string()))?
-            != serde_json::to_value(session.principal())
-                .map_err(|error| SpiError::InvalidInput(error.to_string()))?
-        {
-            return Err(SpiError::Settlement(SpokeReject {
-                code: SpokeRejectCode::NotAuthorized,
-                message: "frame principal does not match the authenticated session".to_owned(),
-                details: None,
-            }));
-        }
-        crate::frame::assemble_session(session.as_ref(), request, now, retrieval_mod).await
+        let session = self.authenticated_session(principal, request).await?;
+        crate::frame::assemble_session(session, request, now, retrieval_mod).await
     }
 }
 
@@ -1197,7 +1241,7 @@ const MAX_TIMEOUT: Duration = Duration::from_secs(100 * 365 * 24 * 60 * 60);
 /// The clamp keeps the deadline a real instant for any caller-supplied
 /// duration; a residual instant overflow fails closed at "now" (every phase
 /// refuses) rather than dropping the bound.
-fn deadline_after(timeout: Duration) -> Instant {
+pub(crate) fn deadline_after(timeout: Duration) -> Instant {
     let now = Instant::now();
     now.checked_add(timeout.min(MAX_TIMEOUT))
         .or_else(|| now.checked_add(MAX_TIMEOUT))
@@ -1218,7 +1262,7 @@ fn ensure_time_left(deadline: Instant) -> Result<(), SpiError> {
 /// so a hung or late reasoner or policy surfaces as a deadline refusal instead
 /// of blocking the caller forever. A provider result that is already ready is
 /// kept; only a write that already began is never cancelled.
-async fn before_deadline<T>(
+pub(crate) async fn before_deadline<T>(
     deadline: Instant,
     work: impl Future<Output = Result<T, SpiError>>,
 ) -> Result<T, SpiError> {
@@ -1301,7 +1345,7 @@ const DELIBERATE_PROMPT: &str = "Deliberate what one cognition holder should rec
 
 /// The fixed skeleton plus a lens's named domain-guidance block, inserted
 /// after the instructions for either workflow's task kind.
-fn task_prompt(
+pub(crate) fn task_prompt(
     skeleton: &str,
     task_kind: CognitiveTaskKind,
     lens: Option<&dyn DomainLens>,
@@ -2731,6 +2775,7 @@ mod tests {
         });
         let embedder = StubEmbedder(identity);
         let caps = MindCapabilities {
+            router: None,
             embedder: Some(&embedder),
             ..MindCapabilities::default()
         };
