@@ -89,3 +89,34 @@ makes no router call; the deep path is one explicit `route_recall` call.
 | The crate's `[dependencies]` stay `mindcore-spi` and `serde_json` | `tests/boundary.rs` `crate_dependencies_are_the_two_declared_ones` |
 | Delivery order, halt, drop, abstain and the two route parts | `tests/behavior.rs` |
 | Byte-identical text across runs | `tests/behavior.rs`, two child processes |
+
+## Invariants
+
+- Part 1 is the frame's hard part and is byte-identical to `render(&MindFrame)`.
+- Evidence follows `RoutedPack::delivery` order; host selections carry their admitted anchor/revision/
+  subitems; a halted frame renders part 1 alone; a drop/abstain renders no parts 2–3.
+- Intent and directives are one line each; the intent carries the fixed `Intent: ` prefix, so it can
+  never duplicate a section heading.
+- The renderer is pure: no store, model, clock, network, async client or process state.
+- The host probe reads declared features only; `always_active` is host configuration; no `mod_state`
+  read and no vital decides the path without a `CognitiveMod`.
+- No kernel dual-speed trigger, mode, `host_ext` key or prompt-text signature exists.
+
+## Where it lives
+
+- `crates/mindcore-reference/src/lib.rs` — `render` / `render_pack` and the shared hard part.
+- `crates/mindcore-reference/src/probe.rs` — `HostConfig::path` and `ProbeFeatures`.
+- `crates/mindcore-reference/tests/{behavior,boundary}.rs` — rendering, two-process parity, purity and
+  dependency-pin gates.
+- The M29 SPI (`RoutedPack`, `Delivered`, `HostSelection`) is the input contract; this crate adds no
+  kernel type.
+
+## Change obligations
+
+- A change to the rendered layout, the `Intent: ` prefix or the delivery ordering updates this spec
+  and its tests together.
+- A new dependency in `crates/mindcore-reference/Cargo.toml` updates the pinned dependency gate; I/O,
+  async, store, model or clock dependencies are refused.
+- A new kernel trigger/mode/key or prompt-text signature is out of scope and requires its own ADR.
+- Any change that renders host selections must keep the caller-admitted anchor/revision semantics and
+  I-000254's `anchor_status: "unavailable"` for unanchored knowledge.
