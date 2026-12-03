@@ -204,16 +204,22 @@ probe in `G`'s absence scores nothing and is not in the rate.
 | `Token bill per 1 000 turns` | tokeniser units — assembly, route and generation, input and output — times 1 000 over turns, for the routed path and for `A1` | reported, not asserted — reference: router arm at most `2 ×` `A1` |
 | `Trigger rate and fast-path share` | on `A_ds`, deep-path calls over total turns and the fast-path share, counts only | none — no threshold |
 
-- **Decision-stage classification, one class per `A1`-delivered gold item.** Evaluate the stages
-  in this precedence order and take the first whose predicate holds; the predicates are mutually
-  exclusive and together cover every item. The released selection is the validated decision's
-  selections.
-  1. *No decision reached* — the route degraded without a decision (`provider_failed`,
-     `deadline_exceeded`, `invalid_output`, `envelope_over_budget`; this run has no egress policy,
+- **Decision-stage classification, one class per `A1`-delivered gold item.** Classify by the
+  presence of a decision object before any degrade code. A decision object is the router's output
+  parsed into one JSON object, before any schema or validator check. The precedence is: a decision
+  object reached the validator — its verdict decides, accept going on to stages 3 to 5 and reject
+  being stage 2 whatever the refusal code, `invalid_output` included; no decision object was
+  produced — stage 1. The predicates are mutually exclusive and together cover every item. The
+  released selection is the accepted decision's selections.
+  1. *No decision reached* — the router produced no decision object: `provider_failed`,
+     `deadline_exceeded`, `envelope_over_budget`, or `invalid_output` raised before validation
+     because the output could not be parsed into a decision object (this run has no egress policy,
      so `egress_revoked` cannot occur). The probe answers the un-routed `A1` pack and scores as
      `A1`; the item is in no false-block class; the degrade reason is recorded.
-  2. *Refused* — the validator refused the decision (`decision_refused`). The probe answers the
-     un-routed pack and scores as `A1`; the item is `refused` and counts as a false block.
+  2. *Refused* — a decision object reached the validator and the validator rejected it, under
+     `decision_refused` or under `invalid_output` (a parseable decision that fails the schema or
+     a validator check). The probe answers the un-routed pack and scores as `A1`; the item is
+     `refused` and counts as a false block.
   3. *Retained* — the item is in the released selection and is packed.
   4. *Budget-dropped* — the item is in the released selection and the byte budget dropped it: an
      entry of `budget_dropped[]`; not a false block.
@@ -362,7 +368,7 @@ awk -v id=prompt-skeleton '$0 == "```text " id { f = 1; next } f && /^```$/ { f 
 
 ### Document digest
 
-Document digest: sha256:86e0c740eabe366bf11749600f1b27854baa58a873684364ef9bab32452acc68
+Document digest: sha256:90d21e08fc8d2bcbe7c8b519b0077e19496b257906ed09058c71be97c2ee64d9
 
 The document digest is the lowercase hex SHA-256 of this page's bytes with the 64 hex characters
 of the line above replaced by 64 zeros. It covers every frozen value on the page: the arms, the
