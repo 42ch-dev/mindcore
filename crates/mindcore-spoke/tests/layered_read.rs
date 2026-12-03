@@ -1382,6 +1382,77 @@ async fn a_large_container_still_navigates_under_a_bounded_card() {
     assert_eq!(seen, 100, "every child is reachable across the pages");
 }
 
+/// An admitted older pinned version answers its own outline: the projection holds the head, so the
+/// pinned bytes are compiled rather than the answer coming back empty. A version the store does not
+/// hold refuses by name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_older_pinned_version_answers_its_own_outline() {
+    let harness = Harness::open(&[MIND]).await;
+    harness
+        .publish(&collection_of(MIND), "spec.rules", &["alpha", "beta"])
+        .await;
+    harness.project(&collection_of(MIND)).await;
+    harness.grant(MIND, READER, &["knowledge_read"]).await;
+    let collection = collection_of(MIND);
+    let served = expect_ok(
+        harness
+            .port()
+            .layered_read(&bound_scope(READER, MIND))
+            .await,
+        "the admitted read",
+    );
+
+    let head = expect_read_ok(
+        served
+            .outline(&collection, "spec.rules", 2, None, B_L1)
+            .await,
+        "the head outline",
+    );
+    assert!(
+        !head.sections.is_empty(),
+        "the projected head answers its outline"
+    );
+    assert!(head.sections.iter().all(|entry| entry.handle.version == 2));
+
+    let older = expect_read_ok(
+        served
+            .outline(&collection, "spec.rules", 1, None, B_L1)
+            .await,
+        "the older pinned outline",
+    );
+    assert!(
+        !older.sections.is_empty(),
+        "an older pin answers its own outline, not an empty one"
+    );
+    assert!(older.sections.iter().all(|entry| entry.handle.version == 1));
+
+    // The listed handle hydrates the older version's own bytes.
+    let handle = older.sections[0].handle.clone();
+    let hydrated = expect_read_ok(
+        served
+            .reader()
+            .hydrate(Some(&served.scope(&collection)), &handle)
+            .await,
+        "the older handle hydrates",
+    );
+    assert_eq!(hydrated.handle, handle);
+    assert!(
+        String::from_utf8_lossy(&hydrated.bytes).contains("alpha"),
+        "the older version's bytes, not the head's"
+    );
+
+    // A version the store does not hold refuses by name, never as an empty outline.
+    match served
+        .outline(&collection, "spec.rules", 9, None, B_L1)
+        .await
+    {
+        Err(KnowledgeError::NotFound(label)) => {
+            assert_eq!(label, format!("{collection}/spec.rules"))
+        }
+        other => panic!("a missing version must refuse by name: {other:?}"),
+    }
+}
+
 /// AC: L0 ranks from document-level rows, not from row order, and the card carries the declared
 /// metadata the layer contract lists.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

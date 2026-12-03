@@ -484,6 +484,20 @@ impl mindcore_spi::frame::FrameSession for FrameComposition {
             })
             .collect();
         conflicts.extend(decision.fact_conflicts.iter().cloned());
+        // The layered read set the frame carries, derived on live authority at admission: a
+        // document that leaves disclosure before release moves it, and the release refuses.
+        let admission = mindcore_spoke::SqliteReadAdmission::new(
+            self.authority.pool.clone(),
+            self.principal.principal_id.as_str().to_owned(),
+        );
+        let read_set = admitted_read_set(
+            &admission,
+            &mindcore_spi::knowledge::ReadScope {
+                mind: mind_id.to_owned(),
+                collection: decision.collection.clone(),
+            },
+        )
+        .await?;
         let content = mindcore_spi::frame::FrameContent {
             collection: decision.collection.clone(),
             grant_snapshot,
@@ -492,6 +506,7 @@ impl mindcore_spi::frame::FrameSession for FrameComposition {
             suppressed,
             conflicts,
             unanchored: decision.unanchored_facts.clone(),
+            read_set,
         };
         Ok(Box::new(AdmittedFrame {
             session: self,
@@ -607,25 +622,80 @@ impl mindcore_spi::frame::FrameSnapshot for AdmittedFrame<'_> {
             self.session.authority.pool.clone(),
             self.session.principal.principal_id.as_str().to_owned(),
         );
-        match admission
+        admission
             .release(
                 &self.mind,
                 &self.content.collection,
                 self.session.clock.now(),
             )
             .await
-        {
-            Ok(()) => Ok(()),
-            Err(mindcore_spi::knowledge::KnowledgeError::CapabilityUnavailable(_))
-            | Err(mindcore_spi::knowledge::KnowledgeError::NotFound(_)) => {
-                Err(mindcore_spi::SpiError::Settlement(SpokeReject {
-                    code: SpokeRejectCode::NotAuthorized,
-                    message: "knowledge scope not authorized".into(),
-                    details: None,
-                }))
-            }
-            Err(_) => Err(frame_spi_error()),
+            .map_err(knowledge_refusal)?;
+        // Re-derive the admitted versioned read set: a document that left disclosure after the
+        // release window's admission moves it, and the frame is refused rather than released.
+        let live = admitted_read_set(
+            &admission,
+            &mindcore_spi::knowledge::ReadScope {
+                mind: self.mind.clone(),
+                collection: self.content.collection.clone(),
+            },
+        )
+        .await?;
+        if live != self.content.read_set {
+            return Err(moved_frame());
         }
+        Ok(())
+    }
+}
+
+/// The refusal a frame whose snapshot moved gives: retry assembly.
+fn moved_frame() -> mindcore_spi::SpiError {
+    mindcore_spi::SpiError::Settlement(SpokeReject {
+        code: SpokeRejectCode::RevisionConflict,
+        message: "frame snapshot moved; retry assembly".into(),
+        details: None,
+    })
+}
+
+/// The admitted layered read set of one frame collection, from the served admission port: the
+/// disclosed documents at their projected heads, ordered by `(collection, entry_id)`. Admission
+/// derives it, and the release checkpoint derives it again.
+async fn admitted_read_set(
+    admission: &mindcore_spoke::SqliteReadAdmission,
+    scope: &mindcore_spi::knowledge::ReadScope,
+) -> Result<Vec<(String, String, u64)>, mindcore_spi::SpiError> {
+    use mindcore_spi::knowledge::ReadAdmission;
+
+    let mut set: Vec<(String, String, u64)> = admission
+        .candidates(scope)
+        .await
+        .map_err(knowledge_refusal)?
+        .into_iter()
+        .filter(|version| version.document.collection == scope.collection)
+        .map(|version| {
+            (
+                version.document.collection,
+                version.document.entry_id,
+                version.version,
+            )
+        })
+        .collect();
+    set.sort();
+    Ok(set)
+}
+
+/// A served-read refusal as the frame's answer: a capability or absence refusal is the plain
+/// admission refusal; anything else is the fixed storage error.
+fn knowledge_refusal(error: mindcore_spi::knowledge::KnowledgeError) -> mindcore_spi::SpiError {
+    match error {
+        mindcore_spi::knowledge::KnowledgeError::CapabilityUnavailable(_)
+        | mindcore_spi::knowledge::KnowledgeError::NotFound(_) => {
+            mindcore_spi::SpiError::Settlement(SpokeReject {
+                code: SpokeRejectCode::NotAuthorized,
+                message: "knowledge scope not authorized".into(),
+                details: None,
+            })
+        }
+        _ => frame_spi_error(),
     }
 }
 

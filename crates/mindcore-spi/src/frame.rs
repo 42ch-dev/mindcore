@@ -289,6 +289,10 @@ pub struct FrameContent {
     pub suppressed: Vec<String>,
     pub conflicts: Vec<String>,
     pub unanchored: Vec<String>,
+    /// The layered read set the frame was admitted with: the disclosed `(collection, entry_id,
+    /// version)` triples of the frame's collection, ordered. A frame whose set moved before release
+    /// refuses, so a document that left disclosure cannot be released.
+    pub read_set: Vec<(String, String, u64)>,
 }
 
 /// Read operations bound to one admission decision.
@@ -946,6 +950,7 @@ mod tests {
             suppressed: Vec::new(),
             conflicts: Vec::new(),
             unanchored: Vec::new(),
+            read_set: Vec::new(),
         }
     }
 
@@ -1000,6 +1005,7 @@ mod tests {
                     suppressed: self.content.suppressed.clone(),
                     conflicts: self.content.conflicts.clone(),
                     unanchored: self.content.unanchored.clone(),
+                    read_set: self.content.read_set.clone(),
                 },
                 rules: self.rules.clone(),
             }

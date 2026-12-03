@@ -1291,6 +1291,16 @@ pub struct OversizedEntry {
     pub handle: SectionHandle,
 }
 
+/// One section of the requested pinned version, from the projection or from the compiled blob.
+struct PinnedSection {
+    section_id: String,
+    kind: String,
+    title: String,
+    byte_start: u64,
+    byte_end: u64,
+    span_digest: String,
+}
+
 /// One document L1 answer: the entries that fit, the omitted count and where to resume.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct OutlineView {
@@ -1324,13 +1334,14 @@ JOIN json_each(?2) AS pin \
 WHERE d.collection = ?1 \
 ORDER BY d.path, d.entry_id";
 
-/// One pinned document's sections in position order: the outline's rows.
+/// One document's projected sections in position order. The projection holds the document's
+/// current head, so the caller checks the pin against it first; an older pin is compiled from the
+/// store instead.
 const OUTLINE_SECTIONS: &str = "\
-SELECT s.section_id, s.kind, s.title, s.byte_start, s.byte_end, s.span_digest \
-FROM sections s \
-JOIN documents d ON d.collection = s.collection AND d.entry_id = s.entry_id \
-WHERE s.collection = ?1 AND s.entry_id = ?2 AND d.version = ?3 \
-ORDER BY s.byte_start, s.section_id";
+SELECT section_id, kind, title, byte_start, byte_end, span_digest \
+FROM sections \
+WHERE collection = ?1 AND entry_id = ?2 \
+ORDER BY byte_start, section_id";
 
 /// The admitted pairs whose projection is not ready to serve a card: no cursor, a cursor that is
 /// not ready, or one naming another version, commit or compiler. A layer refuses rather than
@@ -1461,6 +1472,8 @@ pub struct ServedLayeredRead {
     binding: ProjectionReadBinding,
     admission: SqliteReadAdmission,
     mind: String,
+    /// The tenant's document store, for a pinned version the projection no longer holds.
+    documents: Arc<dyn DocumentStore>,
 }
 
 impl ServedLayeredRead {
@@ -1712,44 +1725,84 @@ impl ServedLayeredRead {
                 }),
             )
             .await?;
-        let rows = sqlx::query(OUTLINE_SECTIONS)
-            .bind(collection)
-            .bind(entry_id)
-            .bind(version as i64)
-            .fetch_all(&self.binding.pool)
-            .await
-            .map_err(|_| read_unavailable())?;
-        let total = rows.len();
+        let projected: Option<i64> = sqlx::query_scalar(
+            "SELECT version FROM documents WHERE collection = ? AND entry_id = ?",
+        )
+        .bind(collection)
+        .bind(entry_id)
+        .fetch_optional(&self.binding.pool)
+        .await
+        .map_err(|_| read_unavailable())?;
+        let sections: Vec<PinnedSection> = if projected == Some(version as i64) {
+            // The projection holds the pinned head: its rows are the pinned version's own.
+            sqlx::query(OUTLINE_SECTIONS)
+                .bind(collection)
+                .bind(entry_id)
+                .fetch_all(&self.binding.pool)
+                .await
+                .map_err(|_| read_unavailable())?
+                .into_iter()
+                .map(|row| PinnedSection {
+                    section_id: row.get("section_id"),
+                    kind: row.get("kind"),
+                    title: row.get("title"),
+                    byte_start: row.get::<i64, _>("byte_start").max(0) as u64,
+                    byte_end: row.get::<i64, _>("byte_end").max(0) as u64,
+                    span_digest: row.get("span_digest"),
+                })
+                .collect()
+        } else {
+            // The pin is not the projected head: compile the pinned bytes, so an admitted older
+            // version still answers its own outline instead of an empty one.
+            let bytes = self
+                .documents
+                .blob(&DocumentVersion {
+                    document: DocumentRef {
+                        collection: collection.to_owned(),
+                        entry_id: entry_id.to_owned(),
+                    },
+                    version,
+                })
+                .await?;
+            mindcore_knowledge::CanonicalCompiler
+                .compile(&bytes)?
+                .sections
+                .iter()
+                .map(|section| PinnedSection {
+                    section_id: section.id.clone(),
+                    kind: section.kind.clone(),
+                    title: section.heading.clone(),
+                    byte_start: section.span.start as u64,
+                    byte_end: section.span.end as u64,
+                    span_digest: section.span_digest.clone(),
+                })
+                .collect()
+        };
+        let total = sections.len();
         let start = after.unwrap_or(0).min(total);
-        let entries: Vec<OutlineEntry> = rows
+        let entries: Vec<OutlineEntry> = sections
             .iter()
             .enumerate()
             .skip(start)
-            .map(|(position, row)| {
-                let byte_start = row.get::<i64, _>("byte_start").max(0) as u64;
-                let byte_end = row.get::<i64, _>("byte_end").max(0) as u64;
-                let section_id: String = row.get("section_id");
-                let span_digest: String = row.get("span_digest");
-                OutlineEntry {
-                    section_id: section_id.clone(),
-                    kind: row.get("kind"),
-                    title: row.get("title"),
-                    position,
-                    byte_start,
-                    byte_end,
-                    byte_size: byte_end.saturating_sub(byte_start),
-                    span_digest: span_digest.clone(),
-                    handle: SectionHandle {
-                        document: DocumentRef {
-                            collection: collection.to_owned(),
-                            entry_id: entry_id.to_owned(),
-                        },
-                        version,
-                        section: section_id,
-                        span: byte_start as usize..byte_end as usize,
-                        span_digest,
+            .map(|(position, section)| OutlineEntry {
+                section_id: section.section_id.clone(),
+                kind: section.kind.clone(),
+                title: section.title.clone(),
+                position,
+                byte_start: section.byte_start,
+                byte_end: section.byte_end,
+                byte_size: section.byte_end.saturating_sub(section.byte_start),
+                span_digest: section.span_digest.clone(),
+                handle: SectionHandle {
+                    document: DocumentRef {
+                        collection: collection.to_owned(),
+                        entry_id: entry_id.to_owned(),
                     },
-                }
+                    version,
+                    section: section.section_id.clone(),
+                    span: section.byte_start as usize..section.byte_end as usize,
+                    span_digest: section.span_digest.clone(),
+                },
             })
             .collect();
         let remaining = entries.len();
@@ -1813,13 +1866,14 @@ impl MindKnowledgePort {
         SpokeResult::Ok(ServedLayeredRead {
             binding: ProjectionReadBinding::new(
                 admitted.authority.pool.clone(),
-                store as Arc<dyn DocumentStore>,
+                store.clone() as Arc<dyn DocumentStore>,
             ),
             admission: SqliteReadAdmission::new(
                 admitted.authority.pool.clone(),
                 admitted.principal.clone(),
             ),
             mind: scope.scope_id.clone(),
+            documents: store as Arc<dyn DocumentStore>,
         })
     }
 }

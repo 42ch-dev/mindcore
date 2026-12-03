@@ -2636,6 +2636,94 @@ mod frame_refusal {
         }
     }
 
+    /// Retires the frame document's disclosure after the release window's own admission, so the
+    /// admitted read set moves after every earlier comparison has run.
+    struct RetiringSession {
+        inner: Arc<dyn mindcore_spi::frame::FrameSession>,
+        pool: sqlx::SqlitePool,
+        collection: String,
+        entry_id: String,
+        admissions: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl mindcore_spi::frame::FrameSession for RetiringSession {
+        fn principal(&self) -> &Principal {
+            self.inner.principal()
+        }
+
+        async fn admit(
+            &self,
+            mind_id: &str,
+        ) -> Result<Box<dyn mindcore_spi::frame::FrameSnapshot + '_>, SpiError> {
+            let snapshot = self.inner.admit(mind_id).await?;
+            if self
+                .admissions
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                == 1
+            {
+                return Ok(Box::new(RetiringSnapshot {
+                    inner: snapshot,
+                    pool: &self.pool,
+                    collection: &self.collection,
+                    entry_id: &self.entry_id,
+                }));
+            }
+            Ok(snapshot)
+        }
+    }
+
+    struct RetiringSnapshot<'a> {
+        inner: Box<dyn mindcore_spi::frame::FrameSnapshot + 'a>,
+        pool: &'a sqlx::SqlitePool,
+        collection: &'a str,
+        entry_id: &'a str,
+    }
+
+    #[async_trait]
+    impl mindcore_spi::frame::FrameSnapshot for RetiringSnapshot<'_> {
+        fn content(&self) -> &mindcore_spi::frame::FrameContent {
+            self.inner.content()
+        }
+
+        async fn read_rules(&self) -> Result<RuleSet, SpiError> {
+            self.inner.read_rules().await
+        }
+
+        async fn document_heads(&self) -> Result<Vec<(String, String)>, SpiError> {
+            let heads = self.inner.document_heads().await?;
+            sqlx::query(
+                "UPDATE knowledge_entries SET revoked_at = '2020-01-01T00:00:00Z' \
+                 WHERE collection = ? AND entry_id = ?",
+            )
+            .bind(self.collection)
+            .bind(self.entry_id)
+            .execute(self.pool)
+            .await
+            .unwrap();
+            Ok(heads)
+        }
+
+        async fn search(
+            &self,
+            input: &mindcore_spi::RetrievalInput,
+        ) -> Result<mindcore_spi::RetrievalResponse, SpiError> {
+            self.inner.search(input).await
+        }
+
+        async fn recall(
+            &self,
+            request: &spoke_schemas::MemoryRecallRequest,
+            query: Option<&mindcore_spi::VectorQuery>,
+        ) -> Result<mindcore_spi::PageVectors, SpiError> {
+            self.inner.recall(request, query).await
+        }
+
+        async fn revalidate_release(&self) -> Result<(), SpiError> {
+            self.inner.revalidate_release().await
+        }
+    }
+
     struct FillingSession {
         inner: Arc<dyn mindcore_spi::frame::FrameSession>,
         pool: sqlx::SqlitePool,
@@ -2950,6 +3038,38 @@ mod frame_refusal {
             expected_base: None, attempt: &attempt,
         }).await.unwrap();
         documents.publish(&attempt, &staged).await.unwrap();
+        // The document's own disclosure record: the frame's layered read set names it, so a
+        // retirement between admission and release is observable at the release checkpoint.
+        let mut tx = authority.pool.begin().await.unwrap();
+        match mindcore_sqlite::write_entry(
+            &mut tx,
+            &collection,
+            KnowledgeEntry {
+                adoption_anchor: None,
+                body: KnowledgeEntryBody::default(),
+                canonical_name: KnowledgeEntryCanonicalName::try_from("frame.doc".to_owned())
+                    .expect("a canonical name"),
+                created_at: None,
+                disclosure: None,
+                entry_id: "frame.doc".to_owned(),
+                entry_type: "spec".to_owned(),
+                extensions: Default::default(),
+                modules: Default::default(),
+                owner: None,
+                revision: None,
+                schema_version: std::num::NonZeroU64::new(1).expect("a non-zero schema"),
+                source_anchor: None,
+                status: "confirmed".to_owned(),
+                updated_at: None,
+            },
+            None,
+        )
+        .await
+        {
+            SpokeResult::Ok(_) => {}
+            SpokeResult::Reject(reject) => panic!("the disclosure row: {reject:?}"),
+        }
+        tx.commit().await.unwrap();
         let foreign_doc = DocumentRef {
             collection: mindcore_sqlite::minds::knowledge_collection_of(&foreign.id),
             entry_id: "private.doc".into(),
@@ -3218,6 +3338,37 @@ mod frame_refusal {
             .execute(&authority.pool)
             .await
             .unwrap();
+
+        // A single document that loses its disclosure between admission and release moves the
+        // frame's admitted read set, so the release refuses with no rule body.
+        let retiring =
+            SpiMindWorkflows::new(MemoryWorkflowBinding::new(authority.pool.clone(), false))
+                .with_frame_session(Arc::new(RetiringSession {
+                    inner: session.clone(),
+                    pool: authority.pool.clone(),
+                    collection: collection.clone(),
+                    entry_id: "frame.doc".to_owned(),
+                    admissions: std::sync::atomic::AtomicUsize::new(0),
+                }));
+        assert!(matches!(
+            retiring.assemble_mind_frame(&owner, &frame_request, &deps, now, None).await,
+            Err(SpiError::Settlement(refusal)) if refusal.code == SpokeRejectCode::RevisionConflict
+        ));
+        assert!(
+            frame
+                .m1
+                .iter()
+                .any(|rule| rule.section_id.as_deref() == Some("rule")),
+            "the refused frame would have released a rule body"
+        );
+        sqlx::query(
+            "UPDATE knowledge_entries SET revoked_at = NULL WHERE collection = ? AND entry_id = ?",
+        )
+        .bind(collection.as_str())
+        .bind("frame.doc")
+        .execute(&authority.pool)
+        .await
+        .unwrap();
         let new_doc = DocumentRef {
             collection: collection.clone(),
             entry_id: "unprojected.doc".into(),

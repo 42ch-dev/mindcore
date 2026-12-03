@@ -2,7 +2,7 @@
 
 ## Scope
 
-This contract defines the SPI admission boundary and the lifecycle rules for layered Knowledge reads, and names the served implementation that installs it. It does not define frame assembly or the protocol surface above the served read.
+This contract defines the SPI admission boundary and the lifecycle rules for layered Knowledge reads, and names the served implementation that installs it. It does not define frame assembly or the protocol surface above the served read: the release checkpoint it names is a consumption-lifecycle rule that frame assembly calls at its boundary, not a description of how a frame is assembled.
 
 ## Current state
 
@@ -63,7 +63,7 @@ A revocation committed before admission excludes the item. One committed between
 
 ## Interfaces
 
-The provider is a trusted internal seam; only the admitted wrapper is suitable for a host-facing path. A versioned handle is not a capability and does not resolve to a newer version. `ViewStale` belongs to current views, not pinned hydration. Provider capabilities do not confer authority. The served read declares `search` and `hydrate` as its provider operations: anchor and drift surfaces refuse by name (`CapabilityUnavailable`), never an empty answer, and no refusal carries a table, cursor or authorization fingerprint. The layer views are served-face methods over the projection, bounded by `B_L1` (whole serialized page) with a continuation and body-free; a container named as a leaf section is absent-like, and a listed outline entry hydrates from its own handle without another read.
+The provider is a trusted internal seam; only the admitted wrapper is suitable for a host-facing path. A versioned handle is not a capability and does not resolve to a newer version. `ViewStale` belongs to current views, not pinned hydration. Provider capabilities do not confer authority. The served read declares `search` and `hydrate` as its provider operations: anchor and drift surfaces refuse by name (`CapabilityUnavailable`), never an empty answer, and no refusal carries a table, cursor or authorization fingerprint. The layer views are served-face methods over the projection and body-free. Both L1 answers are bounded by `B_L1` over the whole serialized page, with a continuation; L0 is a single bounded card surface without a continuation — each card is corpus-independent and the surface is read in one answer — so the budget-and-continuation rule is L1's, not every view's. A container named as a leaf section is absent-like, and a listed outline entry hydrates from its own handle without another read.
 
 ## Constraints
 
