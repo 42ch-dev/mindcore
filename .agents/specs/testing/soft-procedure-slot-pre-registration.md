@@ -79,9 +79,42 @@ code and in this page.
 
 - **Date:** 2026-12-03
 - **Work package:** M20, wave 2, plan `m20-soft-procedure`
-- **Worktree:** `/Users/bibi/workspace/organizations/42ch/mindcore.worktrees/m20-soft-procedure`
+- **Worktree:** `worktrees/m20-soft-procedure` (repo-relative)
 - **Branch:** `feature/m20-soft-procedure`
 - **Base:** `main@c3a4650`
 - **Kernel constants:** `PROCEDURE_KIND` (`mindcore_spi::retrieval`) and `B_PROC`
   (`mindcore_spi::frame`) may not change without a new dated registration or a record superseding
   this page.
+
+## Current state
+
+The M19 layered-read contract is merged. Phase 1A frame assembly has one hard `M1` and no procedure
+slot; `B_proc` does not yet exist. This registration freezes `B_proc` before the M20 implementation
+lands and records the collision scan above.
+
+## Invariants
+
+- The hard `M1` part stays byte-identical to Phase 1A.
+- Hard-rule overflow is the only halt; procedures never halt.
+- `B_proc` is charged after hard rules and before `M2`, and no procedure spends the hard reserve.
+- Omitted procedures remain hydratable; unproven procedures are named in `unanchored[]`, not packed.
+- Superseded/revoked procedures are named in `suppressed[]`.
+- `RetrievalMod` cannot reach procedures; the visible set and retrieval channel exclude the reserved
+  kind.
+- The Mod part stays an explicit empty tail until a projection producer exists.
+
+## Where it lives
+
+- `crates/mindcore-spi/src/frame.rs` — procedure kind, `MindFrame.m1_proc`, token meter split.
+- `crates/mindcore-spi/src/frame_reader.rs` / `crates/mindcore-spoke/src/frame_reader.rs` — procedure
+  loading and unanchored naming.
+- `crates/mindcore-reference/src/lib.rs` — render order hard → procedure → evidence.
+- This file — frozen `B_proc` and the collision scan.
+
+## Change obligations
+
+- Any change to `B_proc`, the procedure kind, the three-part `M1` or the exclusion rules is a new
+  dated registration line with a new value and reason.
+- Hard-part byte parity and the no-procedure-halt rule must have a regression before merge.
+- Phase 1A payloads must not gain `procedure` or `B_proc`.
+- The Mod part is added only with a projection producer and its own registration.

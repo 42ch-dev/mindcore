@@ -40,7 +40,7 @@ pub struct ProjectionWatermark {
 /// The frame's in-process representation.
 ///
 /// `m1` is the hard part and is byte-identical to Phase 1A; `m1_proc` is the soft-procedure part
-/// that follows it (SPS). The Mod part is empty: Zero-Mod has no `CognitiveMod` projection.
+/// that follows it (SPS). The Mod part is empty: the Zero-Mod baseline has no Mod projection producer.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MindFrame {
     pub m0: String,
