@@ -8,6 +8,7 @@ use mindcore_spoke::entry::batch::{
     item_list_digest, validate_identity, validate_items, BatchIdentity, BatchReceipt, BatchState,
     Family, ListItem, Mode, BATCH_IDENTITY_INVALID,
 };
+use mindcore_spoke::ScopedKnowledgeBoundary;
 use serde_json::Value;
 use spoke_operations::{SpokeReject, SpokeResult};
 
@@ -481,7 +482,7 @@ mod facts {
     use mindcore_spoke::MindKnowledgePort;
     use mindcore_sqlite::minds::{knowledge_collection_of, CreateMind};
     use mindcore_sqlite::{bind_caller, RoutedKnowledgeStore, TenantAuthorities};
-    use spoke_operations::{ScopedKnowledgePort, SpokeReject};
+    use spoke_operations::SpokeReject;
     use spoke_schemas::{KnowledgeEntry, Scope};
     use sqlx::SqlitePool;
     use tempfile::TempDir;
@@ -526,7 +527,7 @@ mod facts {
             legacy.clone(),
             Arc::clone(&repos),
         ));
-        let store: Arc<dyn ScopedKnowledgePort + Send + Sync> = split;
+        let store: Arc<dyn ScopedKnowledgeBoundary> = split;
         let port = MindKnowledgePort::new(Arc::clone(&authorities), repos, store, legacy);
         Fixture {
             _dir: dir,
@@ -1125,7 +1126,7 @@ mod documents {
             mindcore_sqlite::entry::activate(&db.pool).await,
             "activation",
         );
-        let legacy: Arc<dyn ScopedKnowledgePort + Send + Sync> =
+        let legacy: Arc<dyn ScopedKnowledgeBoundary> =
             Arc::new(RoutedKnowledgeStore::new(Arc::clone(&authorities)));
         let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
         let split = Arc::new(SplitKnowledgePort::new(
@@ -2058,7 +2059,7 @@ mod documents {
             TenantAuthorities::open(root.join("b")).await,
             "authority root B",
         );
-        let legacy: Arc<dyn ScopedKnowledgePort + Send + Sync> =
+        let legacy: Arc<dyn ScopedKnowledgeBoundary> =
             Arc::new(RoutedKnowledgeStore::new(Arc::clone(&authorities)));
         let split = SplitKnowledgePort::new(
             Arc::clone(&authorities),
@@ -4070,7 +4071,6 @@ mod cross {
     use mindcore_sqlite::minds::knowledge_collection_of;
     use mindcore_sqlite::{bind_caller, RoutedKnowledgeStore, TenantAuthorities, TenantDb};
     use serde_json::json;
-    use spoke_operations::ScopedKnowledgePort;
     use spoke_schemas::{Principal, Scope};
     use sqlx::SqlitePool;
     use tempfile::TempDir;
@@ -4213,7 +4213,7 @@ mod cross {
             "activation",
         );
         let legacy = Arc::new(RoutedKnowledgeStore::new(Arc::clone(&authorities)));
-        let legacy_store: Arc<dyn ScopedKnowledgePort + Send + Sync> = legacy.clone();
+        let legacy_store: Arc<dyn ScopedKnowledgeBoundary> = legacy.clone();
         let revocation: Arc<dyn mindcore_base::knowledge::KnowledgeRevocation + Send + Sync> =
             legacy.clone();
         let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
@@ -4222,7 +4222,7 @@ mod cross {
             legacy_store,
             Arc::clone(&repos),
         ));
-        let store: Arc<dyn ScopedKnowledgePort + Send + Sync> = split.clone();
+        let store: Arc<dyn ScopedKnowledgeBoundary> = split.clone();
         let port = MindKnowledgePort::new(
             Arc::clone(&authorities),
             Arc::clone(&repos),

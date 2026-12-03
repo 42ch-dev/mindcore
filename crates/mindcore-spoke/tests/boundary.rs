@@ -73,7 +73,7 @@ fn unexpected_write_declarations(root: &Path) -> Vec<String> {
         // review flow's re-anchor inside its guard: one implementation, two transaction owners.
         (
             "mindcore-sqlite/src/knowledge.rs",
-            "append_cognition put_entry_in write_carrier_entry write_entry",
+            "append_cognition put_entry_in put_scoped_knowledge_entry_in_tx write_carrier_entry write_entry",
         ),
         (
             "mindcore-spoke/src/served_knowledge.rs",
