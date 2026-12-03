@@ -229,10 +229,10 @@ that names the target with no operation behind it refuses (`ALREADY_AT_TARGET`).
 
 The whole re-anchor runs inside one `BEGIN IMMEDIATE` transaction that holds the claim: the claim is
 taken, the owner is written, the head is checked and the record is written, and only then does the
-transaction commit. The owner write is the ordinary boundary's, through its transaction-capable entry
-(`serving-seam.md`): `ScopedKnowledgeTx::put_scoped_knowledge_entry_tx` on the configured port owns the
-transaction, runs the ordinary put's order (the caller's grant, the wrapped store's put body — registered
-route, disclosure predicate, revision fence — and its receipt), and calls the re-anchor's
+transaction commit. The owner write is the ordinary boundary's, through its one guarded entry (`serving-seam.md`):
+`ScopedKnowledgeTx::put_scoped_knowledge_entry_guarded` on the configured port owns the transaction, runs
+the ordinary put's order (the caller's grant, the wrapped store's put body — registered route, disclosure
+predicate, revision fence — and its receipt), and calls the re-anchor's
 `ScopedPutGuard` twice inside it: `before` re-reads and re-validates the operation, claims it, checks the
 head immediately before the write and stamps the anchor with the operation's generation; `after` reads
 the head again, marks the operation written and records the decision. Either refusal rolls the whole put
@@ -361,10 +361,10 @@ binding does not depend on a ref that publication cleans up.
 - Migrations: `crates/mindcore-sqlite/migrations/0006_derived_views.sql`, a separate migration from
   the core plan's `0005` (compass D17).
 - Statements: `crates/mindcore-sqlite/src/derived_views.rs` (a new module; `lib.rs:3-11` declares
-  none today). The served put's body is `knowledge.rs::put_entry_in`, run by
-  `RoutedKnowledgeStore::served_put` inside the transaction it opens and by the store's
-  `ScopedKnowledgePortInTx` implementation, which the port's
-  `ScopedKnowledgeTx::put_scoped_knowledge_entry_tx` reaches inside the re-anchor's guard.
+  none today). The scoped put's body is `knowledge.rs::write_served_entry`, run by
+  `RoutedKnowledgeStore::served_put_guarded` inside the transaction it opens; the port reaches it
+  through the store's `ScopedKnowledgePortInTx` implementation for the re-anchor's guard, and the
+  ordinary put reaches it through the same guarded method with `NoGuard`.
 - Container derivation and cache identity: `crates/mindcore-spoke/src/entry/container.rs` (new;
   `entry/mod.rs:4-13` declares none).
 - Evidence computation and successor refresh: `crates/mindcore-spoke/src/entry/evidence.rs` (new).

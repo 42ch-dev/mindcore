@@ -69,15 +69,15 @@ fn unexpected_write_declarations(root: &Path) -> Vec<String> {
         ("mindcore-sqlite/src/derived_views.rs", "write_cache_identity write_cited_shapes write_decision"),
         ("mindcore-sqlite/src/batch.rs", "admit_batch settle_item"),
         ("mindcore-sqlite/src/entry.rs", "admit_claim_row insert_intent insert_intent_row publish_claim publish_claim_row settle_intent settle_intent_row"),
-        // The served put's body, run by the routed store inside its own transaction and by the
-        // review flow's re-anchor inside its guard: one implementation, two transaction owners.
+        // The scoped put's one boundary, with the caller's guard inside its transaction: the ordinary
+        // put is this method with a no-op guard.
         (
             "mindcore-sqlite/src/knowledge.rs",
-            "append_cognition put_entry_in put_scoped_knowledge_entry_in_tx write_carrier_entry write_entry",
+            "append_cognition put_scoped_knowledge_entry_guarded write_carrier_entry write_entry",
         ),
         (
             "mindcore-spoke/src/served_knowledge.rs",
-            "put_scoped_knowledge_entry_in_tx put_scoped_knowledge_entry_tx",
+            "put_scoped_knowledge_entry_guarded",
         ),
         ("mindcore-sqlite/src/repository.rs", "delete_import_chunks insert_export insert_export_chunk insert_import insert_import_chunk insert_space"),
         ("mindcore-sqlite/src/store.rs", "pool"),
