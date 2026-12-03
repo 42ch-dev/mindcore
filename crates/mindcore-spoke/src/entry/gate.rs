@@ -1257,6 +1257,8 @@ mod tests {
 
     struct Fixture {
         _temp: TempDir,
+        authorities: Arc<TenantAuthorities>,
+        repos: Arc<crate::entry::TenantRepos>,
         db: Arc<TenantDb>,
         store: Arc<GitDocumentStore>,
     }
@@ -1268,11 +1270,13 @@ mod tests {
             "the authority root",
         ));
         let db = expect_ok(authorities.for_tenant("acme").await, "acme");
-        let repos = crate::entry::TenantRepos::new(Arc::clone(&authorities));
+        let repos = Arc::new(crate::entry::TenantRepos::new(Arc::clone(&authorities)));
         let store = expect_ok(repos.for_tenant("acme").await, "acme's store");
         expect_ok(activation::activate(&db.pool).await, "activation");
         Fixture {
             _temp: temp,
+            authorities,
+            repos,
             db,
             store,
         }
@@ -2201,11 +2205,11 @@ mod tests {
     }
 
     // I-000257: a settlement moves document heads, so it takes the fence a guarded write holds for
-    // its head check and commit. One thread and one poll prove it: while the fence holds the
-    // tenant's only connection the settlement future is `Pending`, and a settlement that skipped the
-    // fence would finish the roll-forward right here, on this same thread.
+    // its head check and commit. The production pass — the async entry `Sweeper::run_once_until`
+    // awaits — is pinned and polled once here, on this test's own current-thread runtime: no worker,
+    // no sleep between the poll and the assertion.
     #[tokio::test]
-    async fn a_settlement_stays_pending_while_the_fence_is_held() {
+    async fn a_sweep_pass_stays_pending_while_the_fence_is_held() {
         let fixture = fixture().await;
         let head_lock = lock_head(&fixture, "spec.b");
         let request = GateRequest {
@@ -2238,6 +2242,12 @@ mod tests {
             "the held head never moved"
         );
 
+        let sweeper = crate::entry::sweep::Sweeper::new(
+            Arc::clone(&fixture.authorities),
+            Arc::clone(&fixture.repos),
+            std::time::Duration::from_secs(600),
+            64,
+        );
         // The guard a row-writing face holds while it reads a head and commits against it.
         let fence = expect_ok(
             super::publish_fence(&fixture.db.pool).await,
@@ -2246,29 +2256,27 @@ mod tests {
         // The head lock was the only other reason the roll-forward stayed busy.
         std::fs::remove_file(&head_lock).expect("the released head lock");
 
-        let mut settlement = std::pin::pin!(super::super::sweep::settle_tenant(
-            &fixture.db.pool,
-            &fixture.store
-        ));
+        let stop = || false;
+        let mut pass = std::pin::pin!(sweeper.run_pass(&stop));
         let first = std::future::poll_fn(|cx| {
-            std::task::Poll::Ready(std::future::Future::poll(settlement.as_mut(), cx))
+            std::task::Poll::Ready(std::future::Future::poll(pass.as_mut(), cx))
         })
         .await;
         assert!(
             first.is_pending(),
-            "the settlement completed while the fence was held"
+            "the pass completed while the fence was held"
         );
+        // `Pending` alone is not the proof: the pass's next statement needs the same connection, so
+        // a settlement that skipped the fence is pending too — but it has already rolled the head
+        // forward inside this poll, and that is what the assertion reads.
         assert!(
             head(&fixture, "spec.b").await.is_none(),
             "the settlement moved a head inside the fence"
         );
         drop(fence);
 
-        let settled = settlement.await.expect("the settlement");
-        assert!(
-            settled.iter().any(|id| id.key() == operation.key()),
-            "{settled:?}"
-        );
+        let report = pass.await.expect("the pass");
+        assert!(report.settled.contains(&operation.key()), "{report:?}");
         let record = fixture
             .store
             .settled_outcome(&operation)

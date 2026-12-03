@@ -353,7 +353,9 @@ Three rules follow, and each one was a defect before it was a rule:
   retry's own settlement (`## 2.4`) and the sweeper's (`## 5.2` step 1) are one entry,
   `entry::sweep::settle_tenant`, which takes that fence and awaits it before the roll-forward — so
   no publish, retry or sweep can advance a head between that read and that commit, and a caller
-  holding the fence sees the settlement future stay pending until the connection is released.
+  holding the fence sees the settlement future stay pending until the connection is released. The
+  sweeper's async half is `Sweeper::run_pass`, what `run_once_until` awaits and the daemon's
+  blocking task drives; a caller may poll it directly.
 
 The fence carries no state: dropping it rolls back, so taking it for a settlement that turns out to
 be busy costs one lock and no write. A fence that cannot be taken leaves the decision to the next

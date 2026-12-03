@@ -137,14 +137,20 @@ impl Sweeper {
     /// (QC3-P2-3), because the blocking pass never looks at the stop watch between passes.
     pub fn run_once_until(&self, stop: &dyn Fn() -> bool) -> Result<SweepReport, SpokeReject> {
         match Handle::try_current() {
-            Ok(handle) => handle.block_on(self.pass(stop)),
+            Ok(handle) => handle.block_on(self.run_pass(stop)),
             Err(_) => Err(internal(
                 "the sweeper needs the daemon's runtime to read the tenant authorities",
             )),
         }
     }
 
-    async fn pass(&self, stop: &dyn Fn() -> bool) -> Result<SweepReport, SpokeReject> {
+    /// The async half of a pass: what [`Sweeper::run_once_until`] awaits and the daemon's blocking
+    /// task drives. It is the entry a caller can poll itself — the settlement inside it awaits the
+    /// tenant's publication fence, so a caller that holds that fence sees this future stay pending.
+    pub(crate) async fn run_pass(
+        &self,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<SweepReport, SpokeReject> {
         // List without opening: one tenant that cannot open must not hide the rest (§5.4).
         let tenants = match self.tenants.tenant_names() {
             SpokeResult::Ok(tenants) => tenants,
