@@ -50,6 +50,10 @@ const MAX_REQUEST_ID_BYTES: usize = 128;
 /// `details.reason` of a refusal whose intent or claim primary key is already taken.
 pub const REQUEST_ID_TAKEN: &str = "REQUEST_ID_TAKEN";
 
+/// `details.reason` of an admission whose request id is declared for other bytes: one batch
+/// identity never names two operations, even before its gate intent exists.
+pub const REQUEST_DIGEST_MISMATCH: &str = "REQUEST_DIGEST_MISMATCH";
+
 /// `details.reason` of a request id outside its 1–128-byte domain.
 pub const REQUEST_ID_REQUIRED: &str = "REQUEST_ID_REQUIRED";
 
@@ -335,14 +339,24 @@ pub async fn insert_intent_row(
     // declaration has taken (the batch gate's own request id, transferred to the sequential
     // fallback) cannot be admitted by the gate afterwards — the refusal names the ownership
     // state, and the sequence remains the identity's only writer.
-    if let Some(mechanism) =
-        ok!(crate::batch::declaration_mechanism(conn, intent.principal_id, intent.request_id).await)
+    if let Some((mechanism, declared_digest)) =
+        ok!(crate::batch::declaration_binding(conn, intent.principal_id, intent.request_id).await)
     {
         if mechanism != crate::batch::GATE_MECHANISM {
             return refusal(
                 SpokeRejectCode::RevisionConflict,
                 crate::batch::BATCH_MECHANISM_MISMATCH,
                 "this batch identity already runs on the other document mechanism",
+            );
+        }
+        // The declaration commits before its gate intent exists, so the mechanism alone cannot
+        // bind the bytes: an admission naming other bytes must conflict here, without inserting,
+        // or it would pin a different operation under the identity the batch still names.
+        if declared_digest != intent.request_digest {
+            return refusal(
+                SpokeRejectCode::IdempotencyConflict,
+                REQUEST_DIGEST_MISMATCH,
+                "this batch identity already holds different bytes",
             );
         }
     }

@@ -136,7 +136,10 @@ impl SplitKnowledgePort {
     /// One batch document write: the same addressing and the same gate as a single put, over the
     /// declared targets in declared order.
     ///
-    /// `request_digest` is the batch's `item_list_digest`, so the gate's own
+    /// Three values stay distinct: the receipt's `item_list_digest` names the declared list, the
+    /// operation `request_digest` names the declared list **plus its dependencies fence**, and the
+    /// gate request id (`b.` + JCS over the identity and an empty item id) is the intent and
+    /// declaration lookup key. This call takes the operation digest, so the gate's own
     /// `REQUEST_DIGEST_MISMATCH` refusal is the batch identity conflict. The gate takes the
     /// decision point once for the whole list: a refusal on any target publishes nothing.
     pub(crate) async fn publish_documents(
@@ -175,11 +178,23 @@ impl SplitKnowledgePort {
                 SpokeResult::Ok(addressed) => addressed,
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             };
+            let bytes = match target.bytes {
+                // Omission is the only delete signal; present-but-empty content is refused so the
+                // two mechanisms cannot disagree about the same bytes.
+                None => Vec::new(),
+                Some([]) => {
+                    return reason(
+                        crate::entry::batch::EMPTY_DOCUMENT,
+                        "empty document bytes are not content; omit the bytes to delete",
+                    )
+                }
+                Some(bytes) => bytes.to_vec(),
+            };
             written.push(gate::Target {
                 collection: addressed.collection,
                 entry_id: addressed.entry_id,
                 base: target.expected_base,
-                bytes: target.bytes.map(<[u8]>::to_vec).unwrap_or_default(),
+                bytes,
             });
         }
         let store = match repos.for_tenant(&admitted.tenant).await {
@@ -338,6 +353,25 @@ impl SplitKnowledgePort {
                 session,
                 authority,
             }),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
+    }
+
+    /// The authority identity the scope resolves to, for the in-process execution guard.
+    ///
+    /// The tenant database file names one authority; two roots that share a tenant name resolve
+    /// to different files and therefore different guard keys.
+    pub(crate) async fn authority_identity(&self, scope: &Scope) -> SpokeResult<String> {
+        match self.admitted(scope).await {
+            SpokeResult::Ok(admitted) => SpokeResult::Ok(
+                admitted
+                    .authority
+                    .pool
+                    .connect_options()
+                    .get_filename()
+                    .display()
+                    .to_string(),
+            ),
             SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
         }
     }

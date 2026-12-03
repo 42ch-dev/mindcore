@@ -405,8 +405,12 @@ impl Drop for Submission {
 /// own state and mutates nothing; it is compiled only under the dev/test feature and is absent
 /// from ordinary production builds.
 #[cfg(feature = "test-util")]
-pub fn execution_guard_held(scope: &Scope, identity: &BatchIdentity) -> bool {
-    match document_submission_key(scope, identity) {
+pub async fn execution_guard_held(
+    split: &crate::entry::split::SplitKnowledgePort,
+    scope: &Scope,
+    identity: &BatchIdentity,
+) -> bool {
+    match document_guard_key(split, scope, identity).await {
         SpokeResult::Ok(key) => IN_FLIGHT
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -435,9 +439,22 @@ fn submit(key: String) -> SpokeResult<Submission> {
 /// The execution guard's key for one document batch: both mechanisms contend on it, so an
 /// identity runs on one mechanism at a time and a sequence can never decide on an identity whose
 /// gate invocation is between its declaration and its admission.
-fn document_submission_key(scope: &Scope, identity: &BatchIdentity) -> SpokeResult<String> {
+async fn document_guard_key(
+    split: &crate::entry::split::SplitKnowledgePort,
+    scope: &Scope,
+    identity: &BatchIdentity,
+) -> SpokeResult<String> {
+    // One identity is exclusive inside the authority that owns its declaration, never across
+    // authorities: the same local identity may run concurrently in another tenant's database.
+    let authority = match split.authority_identity(scope).await {
+        SpokeResult::Ok(authority) => authority,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
     let principal = crate::entry::split::caller_principal(scope).unwrap_or_default();
-    SpokeResult::Ok(submission_key(&principal, &scope.scope_id, identity))
+    SpokeResult::Ok(format!(
+        "{authority}|{}",
+        submission_key(&principal, &scope.scope_id, identity)
+    ))
 }
 
 fn submission_key(principal_id: &str, scope_id: &str, identity: &BatchIdentity) -> String {
@@ -1185,6 +1202,22 @@ pub async fn documents(
         SpokeResult::Ok(()) => {}
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     }
+    // One gate decision covers the whole list, so a malformed item refuses the batch before the
+    // declaration rather than letting the gate write it as a document.
+    for item in items {
+        if item.entry.entry_type != crate::entry::split::DOCUMENT_TYPE {
+            return invalid(
+                DOCUMENT_ITEM_INVALID,
+                "a document batch item must be a document entry (entry_type `spec`)",
+            );
+        }
+        if matches!(item.bytes.as_deref(), Some(bytes) if bytes.is_empty()) {
+            return invalid(
+                EMPTY_DOCUMENT,
+                "empty document bytes are not content; omit the bytes to delete",
+            );
+        }
+    }
     let mut declared = Vec::with_capacity(items.len());
     let mut targets = Vec::with_capacity(items.len());
     for (position, item) in items.iter().enumerate() {
@@ -1225,7 +1258,7 @@ pub async fn documents(
     // call — declaration, admission, settlement — so the sequence can never decide on an identity
     // whose gate invocation is between its declaration and its admission, and a released intent
     // cannot be re-admitted while a transfer owns the identity.
-    let _execution = match document_submission_key(scope, identity) {
+    let _execution = match document_guard_key(port, scope, identity).await {
         SpokeResult::Ok(key) => match submit(key) {
             // A competing invocation of this identity is refused here, not silently proceeded
             // past: the guard is what keeps one identity on one mechanism at a time.
@@ -1452,6 +1485,13 @@ pub const BATCH_FEATURE: &str = "batch";
 /// record.
 pub const BATCH_MECHANISM_MISMATCH: &str = mindcore_sqlite::batch::BATCH_MECHANISM_MISMATCH;
 
+/// `details.reason` of a document item that is not a document entry label.
+pub const DOCUMENT_ITEM_INVALID: &str = "DOCUMENT_ITEM_INVALID";
+
+/// `details.reason` of a document item whose bytes are present but empty: only omitted bytes
+/// are a delete, on both mechanisms.
+pub const EMPTY_DOCUMENT: &str = "EMPTY_DOCUMENT";
+
 /// The capability a sequence cannot honour: all-or-nothing publication (`require_atomic`).
 pub const ATOMIC_CAPABILITY: &str = "knowledge.publish.atomic";
 
@@ -1583,8 +1623,7 @@ pub async fn documents_fallback(
     };
     // The same whole-call execution guard the gate run holds: one identity, one mechanism, one
     // invocation at a time.
-    #[allow(clippy::disallowed_methods)]
-    let _execution = match document_submission_key(scope, identity) {
+    let _execution = match document_guard_key(split, scope, identity).await {
         SpokeResult::Ok(key) => match submit(key) {
             // A competing invocation of this identity is refused here, not silently proceeded
             // past: the guard is what keeps one identity on one mechanism at a time.
@@ -1609,6 +1648,30 @@ pub async fn documents_fallback(
     let mut incomplete = Vec::new();
     for (item, declared) in items.iter().zip(&declared) {
         let position = declared.position;
+        // The generic split put would route any non-document entry to the legacy store and
+        // commit a row this receipt cannot attribute; refuse that item alone and keep walking.
+        if item.entry.entry_type != crate::entry::split::DOCUMENT_TYPE {
+            incomplete.push(RefusedItem {
+                position,
+                item_id: item.item_id.clone(),
+                code: Some(SpokeRejectCode::InvalidInput.as_str().to_owned()),
+                reason: DOCUMENT_ITEM_INVALID.to_owned(),
+                retry: Retry::Alone,
+            });
+            continue;
+        }
+        // Only omitted bytes are a delete; present-but-empty content is refused on both
+        // mechanisms so identical bytes cannot delete under one and be retained under the other.
+        if matches!(item.bytes.as_deref(), Some(bytes) if bytes.is_empty()) {
+            incomplete.push(RefusedItem {
+                position,
+                item_id: item.item_id.clone(),
+                code: Some(SpokeRejectCode::InvalidInput.as_str().to_owned()),
+                reason: EMPTY_DOCUMENT.to_owned(),
+                retry: Retry::Alone,
+            });
+            continue;
+        }
         let wire = match wire_put_entry(item, &declared.request_id, dependencies) {
             SpokeResult::Ok(wire) => wire,
             SpokeResult::Reject(reject) => {

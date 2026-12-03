@@ -1824,6 +1824,216 @@ mod documents {
                 "the strict refusal wrote nothing"
             );
         }
+        let declared: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM batch_declarations \
+             WHERE principal_id = ? AND scope_id = ? AND batch_id = ?",
+        )
+        .bind(PRINCIPAL)
+        .bind(MIND)
+        .bind("fallback-strict")
+        .fetch_one(&fixture.pool)
+        .await
+        .expect("the declarations");
+        assert_eq!(declared, 0, "a strict refusal never pins the identity");
+        // The same identity is still available to a PerItem run.
+        let receipt = expect_ok(
+            documents_fallback(
+                &fixture.split,
+                &scope(),
+                &identity("fallback-strict"),
+                &items,
+                None,
+                BatchRequirement::PerItem,
+            )
+            .await,
+            "the same identity as PerItem",
+        );
+        assert_eq!(receipt.state, BatchState::Committed);
+    }
+
+    #[tokio::test]
+    async fn a_non_document_item_is_refused_alone_and_the_sequence_continues() {
+        let fixture = open().await;
+        let mut non_document = item("spec.alpha", "one");
+        non_document.item_id = "nondoc".to_owned();
+        non_document.entry = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "entry_id": "fact_legacy",
+            "entry_type": "fact",
+            "canonical_name": "a legacy fact",
+            "status": "confirmed",
+            "body": { "summary": "legacy" },
+            "extensions": {},
+        }))
+        .expect("entry");
+        let items = vec![
+            item("spec.alpha", "one"),
+            non_document,
+            item("spec.gamma", "three"),
+        ];
+        let receipt = expect_ok(
+            documents_fallback(
+                &fixture.split,
+                &scope(),
+                &identity("fallback-nondoc"),
+                &items,
+                None,
+                BatchRequirement::PerItem,
+            )
+            .await,
+            "the sequence",
+        );
+        assert_eq!(receipt.state, BatchState::Incomplete);
+        assert_eq!(receipt.committed.len(), 2);
+        assert_eq!(receipt.incomplete.len(), 1);
+        assert_eq!(receipt.incomplete[0].position, 1);
+        assert_eq!(receipt.incomplete[0].reason, "DOCUMENT_ITEM_INVALID");
+        assert_eq!(receipt.incomplete[0].retry, Retry::Alone);
+        let legacy: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM knowledge_entries WHERE entry_id = 'fact_legacy'",
+        )
+        .fetch_one(&fixture.pool)
+        .await
+        .expect("legacy rows");
+        assert_eq!(legacy, 0, "no legacy row was committed");
+        assert!(head(&fixture, "spec.alpha").await.is_some());
+        assert!(
+            head(&fixture, "spec.gamma").await.is_some(),
+            "the item after the refusal was still attempted"
+        );
+    }
+
+    #[tokio::test]
+    async fn present_but_empty_bytes_never_delete() {
+        let fixture = open().await;
+        // Seed one published document at version 1.
+        expect_ok(
+            documents(
+                &fixture.split,
+                &scope(),
+                &identity("empty-seed"),
+                &[item("spec.alpha", "one")],
+                None,
+            )
+            .await,
+            "the seed",
+        );
+        let empty = DocumentItem {
+            item_id: "alpha-empty".to_owned(),
+            entry: entry("spec.alpha"),
+            collection: None,
+            base: Some(1),
+            bytes: Some(Vec::new()),
+        };
+        let reject = expect_refused(
+            documents(
+                &fixture.split,
+                &scope(),
+                &identity("empty-gate"),
+                std::slice::from_ref(&empty),
+                None,
+            )
+            .await,
+            "the gate over empty bytes",
+        );
+        assert_eq!(reason(&reject), Some("EMPTY_DOCUMENT"));
+        let receipt = expect_ok(
+            documents_fallback(
+                &fixture.split,
+                &scope(),
+                &identity("empty-sequence"),
+                &[empty],
+                None,
+                BatchRequirement::PerItem,
+            )
+            .await,
+            "the sequence over empty bytes",
+        );
+        assert_eq!(receipt.incomplete.len(), 1);
+        assert_eq!(receipt.incomplete[0].reason, "EMPTY_DOCUMENT");
+        assert_eq!(
+            head(&fixture, "spec.alpha").await.expect("head").version,
+            1,
+            "neither path moved the head"
+        );
+    }
+
+    #[cfg(feature = "test-util")]
+    #[tokio::test]
+    async fn one_identity_runs_in_two_authorities_and_serializes_inside_one() {
+        let a = open().await;
+        let b = open().await;
+        let batch = identity("across-authorities");
+        let items = vec![item("spec.alpha", "one")];
+        // Hold authority A's write lock so the sequence parks after it takes the guard.
+        let mut conn = tokio::time::timeout(std::time::Duration::from_secs(10), a.pool.acquire())
+            .await
+            .expect("the connection acquisition finished")
+            .expect("a connection");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn),
+        )
+        .await
+        .expect("the write lock acquisition finished")
+        .expect("the write lock");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            sqlx::query(
+                "INSERT INTO batch_declarations \
+                 (principal_id, scope_id, batch_id, correction_round, request_digest, \
+                  gate_request_id, mechanism, created_at) \
+                 VALUES ('p_test_blocker', ? , 'write-blocker', 0, \
+                         'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', \
+                         'b.write-blocker', 'gate', '2026-12-03T00:00:00.000Z')",
+            )
+            .bind(MIND)
+            .execute(&mut *conn),
+        )
+        .await
+        .expect("the lock-holding write finished")
+        .expect("the lock-holding write");
+        let split_a = a.split.clone();
+        let scope_a = scope();
+        let task_batch = batch.clone();
+        let task_items = items.clone();
+        let task = tokio::spawn(async move {
+            documents_fallback(
+                &split_a,
+                &scope_a,
+                &task_batch,
+                &task_items,
+                None,
+                BatchRequirement::PerItem,
+            )
+            .await
+        });
+        let started = std::time::Instant::now();
+        while !mindcore_spoke::entry::batch::execution_guard_held(&a.split, &scope(), &batch).await
+        {
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(3),
+                "the sequence never acquired the execution guard"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        // The same local identity proceeds in the other authority: its guard key carries the
+        // authority, not only the tenant-blind local tuple.
+        let other = expect_ok(
+            documents(&b.split, &scope(), &batch, &items, None).await,
+            "the gate on the other authority",
+        );
+        assert_eq!(other.state, BatchState::Committed);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            sqlx::query("ROLLBACK").execute(&mut *conn),
+        )
+        .await
+        .expect("the rollback finished")
+        .expect("the rollback");
+        drop(conn);
+        let first = expect_ok(task.await.expect("the parked sequence"), "the sequence");
+        assert_eq!(first.state, BatchState::Committed);
     }
 
     #[tokio::test]
@@ -2467,6 +2677,7 @@ mod documents {
         let gate_split = fixture.split.clone();
         let split = fixture.split.clone();
         let fallback_split = split.clone();
+        let probe_split = fixture.split.clone();
         let scope_sequence = scope();
         let scope_probe = scope_sequence.clone();
         let sequence_batch = batch.clone();
@@ -2531,7 +2742,13 @@ mod documents {
                     .expect("the sequence task");
                 panic!("the sequence failed before acquiring the execution guard: {answer:?}");
             }
-            if mindcore_spoke::entry::batch::execution_guard_held(&scope_probe, &probe_batch) {
+            if mindcore_spoke::entry::batch::execution_guard_held(
+                &probe_split,
+                &scope_probe,
+                &probe_batch,
+            )
+            .await
+            {
                 break;
             }
             assert!(
