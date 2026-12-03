@@ -2094,6 +2094,105 @@ fn record_text(record: &MemoryRecordIr) -> String {
     }
 }
 
+/// One batch item's outcome under the single-item capture rules, shared by the staging branch and
+/// the replay reconstruction so both answer identically.
+pub(crate) enum BatchItemDisposition {
+    Candidate {
+        content: Value,
+        kind_hint: Option<String>,
+        anchor: Value,
+        disposition: String,
+        rationale: Vec<String>,
+    },
+    Refused {
+        code: String,
+        reason: String,
+    },
+    Skipped {
+        reason: String,
+        rationale: Vec<String>,
+    },
+}
+
+/// Validate one batch item with the delivered single-item rules and classify it.
+///
+/// A malformed item is a refusal naming the rule it broke, never an empty skip and never an abort
+/// of the batch: the next item is still attempted (`wp1-design.md` §11.1).
+pub(crate) fn batch_item_disposition(
+    item: &Map<String, Value>,
+    fallback_kind: Option<&str>,
+) -> BatchItemDisposition {
+    let source_id = item
+        .get("source_id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty());
+    let span = item.get("quote_span").filter(|span| span.is_object());
+    let (Some(source_id), Some(span)) = (source_id, span) else {
+        return BatchItemDisposition::Refused {
+            code: SpokeRejectCode::InvalidInput.as_str().to_owned(),
+            reason: SOURCE_ANCHOR_REQUIRED.to_owned(),
+        };
+    };
+    let Some(raw_content) = item.get("content").and_then(Value::as_object) else {
+        return BatchItemDisposition::Refused {
+            code: SpokeRejectCode::InvalidInput.as_str().to_owned(),
+            reason: "CONTENT_REQUIRED".to_owned(),
+        };
+    };
+    let content = match content_wire(&Value::Object(raw_content.clone())) {
+        Ok(content) => content,
+        Err(reject) => {
+            let reason = reject
+                .details
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| reject.message.clone());
+            return BatchItemDisposition::Refused {
+                code: reject.code.as_str().to_owned(),
+                reason,
+            };
+        }
+    };
+    let text = content
+        .get("text")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let kind_hint = item
+        .get("kind_hint")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| fallback_kind.map(str::to_owned));
+    let classification = policy::classify(text.as_str(), kind_hint.as_deref());
+    if classification.disposition == "drop" {
+        return BatchItemDisposition::Skipped {
+            reason: "drop".to_owned(),
+            rationale: classification
+                .rationale_codes
+                .iter()
+                .map(|code| (*code).to_owned())
+                .collect(),
+        };
+    }
+    let anchor = json!({
+        "schema_version": 1,
+        "source_id": source_id,
+        "span": span,
+        "extensions": { ANCHOR_NAMESPACE: { "quote_span": span } },
+    });
+    BatchItemDisposition::Candidate {
+        content,
+        kind_hint,
+        anchor,
+        disposition: classification.disposition.to_owned(),
+        rationale: classification
+            .rationale_codes
+            .iter()
+            .map(|code| (*code).to_owned())
+            .collect(),
+    }
+}
 impl MemoryAdapter {
     /// The additive batch capture: one request staging `n` candidates, one receipt
     /// (`wp1-design.md` §10.3).
@@ -2175,99 +2274,65 @@ impl MemoryAdapter {
                 .and_then(Value::as_str)
                 .expect("validated above")
                 .to_owned();
-            let source_id = item
-                .get("source_id")
-                .and_then(Value::as_str)
-                .filter(|id| !id.is_empty());
-            let span = item.get("quote_span").filter(|span| span.is_object());
-            let (Some(source_id), Some(span)) = (source_id, span) else {
-                items_out.push(json!({
-                    "item_id": item_id,
-                    "refusal": {
-                        "code": "INVALID_INPUT",
-                        "reason": SOURCE_ANCHOR_REQUIRED,
-                    },
-                }));
-                continue;
-            };
-            let anchor = json!({
-                "schema_version": 1,
-                "source_id": source_id,
-                "span": span,
-                "extensions": { ANCHOR_NAMESPACE: { "quote_span": span } },
-            });
-            let Some(raw_content) = item.get("content") else {
-                return Err(Reject::invalid("every batch item carries content"));
-            };
-            let text = raw_content
-                .get("text")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            // An empty item is the classifier's skip, not a schema refusal: the batch branch
-            // reads the text first and only normalizes a non-empty content object.
-            let content = if text.is_empty() {
-                json!({ "text": "" })
-            } else {
-                content_wire(raw_content)?
-            };
-            let kind_hint = item
-                .get("kind_hint")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .or_else(|| {
-                    object
-                        .get("kind_hint")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                });
-            let classification = policy::classify(text.as_str(), kind_hint.as_deref());
-            if classification.disposition == "drop" {
-                items_out.push(json!({
-                    "item_id": item_id,
-                    "skip": {
-                        "reason": "drop",
-                        "rationale": classification.rationale_codes,
-                    },
-                }));
-                continue;
+            let fallback_kind = object.get("kind_hint").and_then(Value::as_str);
+            match batch_item_disposition(item, fallback_kind) {
+                BatchItemDisposition::Refused { code, reason } => {
+                    items_out.push(json!({
+                        "item_id": item_id,
+                        "refusal": { "code": code, "reason": reason },
+                    }));
+                }
+                BatchItemDisposition::Skipped { reason, rationale } => {
+                    items_out.push(json!({
+                        "item_id": item_id,
+                        "skip": { "reason": reason, "rationale": rationale },
+                    }));
+                }
+                BatchItemDisposition::Candidate {
+                    content,
+                    kind_hint,
+                    anchor,
+                    disposition,
+                    rationale,
+                } => {
+                    let candidate_id = mint("cnd");
+                    let mut candidate_wire = json!({
+                        "schema_version": project::SCHEMA_VERSION,
+                        "candidate_id": candidate_id,
+                        "space_id": op.space.as_str(),
+                        "subject_id": subject_id,
+                        "capture_scope": placement_wire(placement),
+                        "classification": {
+                            "disposition": disposition,
+                            "rationale_codes": rationale,
+                        },
+                        "provenance": {
+                            "source_context_ids": Vec::<String>::new(),
+                            "anchors": [anchor],
+                            "captured_by": principal_id,
+                            "captured_at": policy::timestamp(op.now),
+                        },
+                        "status": "pending",
+                        "proposed": {
+                            "kind": kind_hint.unwrap_or_else(|| "note".to_string()),
+                            "content": content,
+                        },
+                        "created_at": policy::timestamp(op.now),
+                        "revision": 1,
+                        "extensions": {},
+                    });
+                    if let Some(occurred_at) = item.get("occurred_at").and_then(Value::as_str) {
+                        candidate_wire
+                            .as_object_mut()
+                            .expect("candidate wire is an object")
+                            .insert("occurred_at".to_string(), json!(occurred_at));
+                    }
+                    let candidate = candidate_from_wire(candidate_wire)?;
+                    self.repository.insert_candidate(tx, &candidate).await?;
+                    classified += 1;
+                    items_out.push(json!({ "item_id": item_id, "candidate_id": candidate_id }));
+                }
             }
-            let candidate_id = mint("cnd");
-            let mut candidate_wire = json!({
-                "schema_version": project::SCHEMA_VERSION,
-                "candidate_id": candidate_id,
-                "space_id": op.space.as_str(),
-                "subject_id": subject_id,
-                "capture_scope": placement_wire(placement),
-                "classification": {
-                    "disposition": classification.disposition,
-                    "rationale_codes": classification.rationale_codes,
-                },
-                "provenance": {
-                    "source_context_ids": Vec::<String>::new(),
-                    "anchors": [anchor],
-                    "captured_by": principal_id,
-                    "captured_at": policy::timestamp(op.now),
-                },
-                "status": "pending",
-                "proposed": {
-                    "kind": kind_hint.unwrap_or_else(|| "note".to_string()),
-                    "content": content,
-                },
-                "created_at": policy::timestamp(op.now),
-                "revision": 1,
-                "extensions": {},
-            });
-            if let Some(occurred_at) = item.get("occurred_at").and_then(Value::as_str) {
-                candidate_wire
-                    .as_object_mut()
-                    .expect("candidate wire is an object")
-                    .insert("occurred_at".to_string(), json!(occurred_at));
-            }
-            let candidate = candidate_from_wire(candidate_wire)?;
-            self.repository.insert_candidate(tx, &candidate).await?;
-            classified += 1;
-            items_out.push(json!({ "item_id": item_id, "candidate_id": candidate_id }));
         }
         let candidate_ids: Vec<Value> = items_out
             .iter()
