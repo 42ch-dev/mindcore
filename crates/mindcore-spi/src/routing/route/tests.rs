@@ -129,6 +129,7 @@ struct CountingRouter {
     max_input_tokens: usize,
     grammar_constrained: bool,
     revoke: Option<Arc<AtomicBool>>,
+    delay: Option<Duration>,
     answer: Mutex<Option<Result<String, SpiError>>>,
     calls: AtomicUsize,
     seen: Mutex<Option<String>>,
@@ -146,6 +147,7 @@ impl CountingRouter {
             max_input_tokens: usize::MAX,
             grammar_constrained: true,
             revoke: None,
+            delay: None,
             answer: Mutex::new(Some(answer)),
             calls: AtomicUsize::new(0),
             seen: Mutex::new(None),
@@ -172,6 +174,12 @@ impl CountingRouter {
 
     fn with_digest(mut self, contract_digest: String) -> Self {
         self.identity.contract_digest = contract_digest;
+        self
+    }
+
+    /// Take this long to answer, so a deadline can elapse before the reply.
+    fn slow(mut self, delay: Duration) -> Self {
+        self.delay = Some(delay);
         self
     }
 
@@ -209,6 +217,9 @@ impl ActiveRecallRouter for CountingRouter {
         if let Some(revoke) = &self.revoke {
             revoke.store(true, Ordering::SeqCst);
         }
+        if let Some(delay) = self.delay {
+            std::thread::sleep(delay);
+        }
         self.answer
             .lock()
             .expect("answer")
@@ -217,7 +228,16 @@ impl ActiveRecallRouter for CountingRouter {
     }
 }
 
-fn session(candidates: usize) -> Session {
+fn candidate(entry_id: &str, section_id: &str) -> RetrievalCandidate {
+    RetrievalCandidate {
+        collection: "collection".into(),
+        entry_id: entry_id.into(),
+        section_id: section_id.into(),
+        score: 1.0,
+    }
+}
+
+fn session_with(candidates: Vec<RetrievalCandidate>) -> Session {
     Session {
         principal: serde_json::from_value(json!({
             "principal_id": "principal",
@@ -225,16 +245,17 @@ fn session(candidates: usize) -> Session {
         }))
         .expect("principal"),
         rules: empty_rules(),
-        candidates: (0..candidates)
-            .map(|index| RetrievalCandidate {
-                collection: "collection".into(),
-                entry_id: format!("doc.{index}"),
-                section_id: "note".into(),
-                score: 1.0,
-            })
-            .collect(),
+        candidates,
         revoke: Arc::new(AtomicBool::new(false)),
     }
+}
+
+fn session(candidates: usize) -> Session {
+    session_with(
+        (0..candidates)
+            .map(|index| candidate(&format!("doc.{index}"), "note"))
+            .collect(),
+    )
 }
 
 fn frame_request(budget: usize) -> FrameRequest<'static> {
@@ -370,20 +391,17 @@ async fn a_successful_route_carries_the_selected_items_in_selection_order() {
     assert_eq!(route.epistemic, Epistemic::Grounded);
     assert_eq!(route.directives, ["CHECK: confirm the gate"]);
     assert_eq!(route.router.contract_digest, CONTRACT_DIGEST);
-    let summaries: Vec<_> = pack
+    let selected: Vec<_> = pack
         .frame
         .m2
         .iter()
         .map(|item| match item {
-            FrameItem::Knowledge {
-                entry_id,
-                section_id,
-                ..
-            } => format!("{entry_id}: {section_id}"),
+            FrameItem::Knowledge { entry_id, .. } => entry_id.clone(),
             FrameItem::Memory { record_id, .. } => record_id.clone(),
         })
         .collect();
-    assert_eq!(summaries, ["doc.2: note", "doc.0: note"]);
+    assert_eq!(selected, ["doc.2", "doc.0"]);
+    assert_eq!(pack.delivery, [Delivered::Ranked(0), Delivered::Ranked(1)]);
 }
 
 #[tokio::test]
@@ -454,13 +472,16 @@ async fn trimming_drops_the_lowest_ranked_candidates_first() {
     let pack = unpack(&router, &session, &request).await;
     assert!(pack.route_degrade.is_none());
     let seen = router.seen().expect("envelope");
-    assert!(seen.contains("doc.0: note"), "{seen}");
-    assert!(seen.contains("doc.1: note"), "{seen}");
-    assert!(
-        !seen.contains("doc.2: note"),
+    assert_eq!(
+        seen.matches("an admitted knowledge section").count(),
+        2,
         "the lowest rank went: {seen}"
     );
     assert_eq!(pack.frame.m2.len(), 1);
+    let FrameItem::Knowledge { entry_id, .. } = &pack.frame.m2[0] else {
+        panic!("the ranked item is a knowledge candidate");
+    };
+    assert_eq!(entry_id, "doc.1");
 }
 
 #[tokio::test]
@@ -482,8 +503,13 @@ async fn the_input_limit_counts_the_instantiated_schema() {
         .with_budget(budget);
     let pack = unpack(&exact, &session, &request).await;
     assert!(pack.route.is_some());
-    assert!(
-        exact.seen().expect("envelope").contains("doc.2: note"),
+    assert_eq!(
+        exact
+            .seen()
+            .expect("envelope")
+            .matches("an admitted knowledge section")
+            .count(),
+        3,
         "the boundary itself is accepted"
     );
 
@@ -580,6 +606,7 @@ async fn a_host_only_route_delivers_the_admitted_record() {
     assert!(pack.route_degrade.is_none());
     assert!(pack.route.is_some());
     assert!(pack.frame.m2.is_empty(), "no ranked item was selected");
+    assert_eq!(pack.delivery, [Delivered::Host(0)]);
     assert_eq!(
         pack.host_selections,
         [HostSelection {
@@ -605,6 +632,7 @@ async fn a_mixed_route_delivers_ranked_items_and_host_records() {
     let pack = unpack(&router, &session(3), &request).await;
 
     assert!(pack.route_degrade.is_none());
+    assert_eq!(pack.delivery, [Delivered::Ranked(0), Delivered::Host(0)]);
     assert_eq!(pack.frame.m2.len(), 1, "the ranked selection only");
     let FrameItem::Knowledge { entry_id, .. } = &pack.frame.m2[0] else {
         panic!("the ranked item is a knowledge candidate");
@@ -637,6 +665,7 @@ async fn host_subitems_keep_the_selection_order_and_a_repeated_handle_is_deliver
     assert!(pack.route_degrade.is_none());
     assert_eq!(pack.host_selections.len(), 1);
     assert_eq!(pack.host_selections[0].subitems, [1, 0]);
+    assert_eq!(pack.delivery, [Delivered::Host(0)]);
 }
 
 #[tokio::test]
@@ -721,4 +750,130 @@ async fn an_abstaining_route_leaves_no_soft_part() {
     let route = pack.route.expect("abstention is a released route");
     assert_eq!(route.epistemic, Epistemic::Abstain);
     assert!(pack.frame.m2.is_empty());
+}
+
+#[tokio::test]
+async fn trimming_never_empties_the_ranked_group() {
+    // The budget fits an empty ranked group but not the one candidate, so
+    // trimming would have to empty the group to fit.
+    let empty =
+        CountingRouter::answering(decision("abstain", json!([]), json!([]))).without_grammar();
+    let request = route_request(frame_request(100_000), Duration::from_secs(1));
+    let pack = unpack(&empty, &session(0), &request).await;
+    assert!(pack.route.is_some());
+    let budget = prompt_tokens() + (str::len)(&empty.seen().expect("envelope"));
+
+    let router =
+        CountingRouter::answering(decision("grounded", json!([]), json!([{ "id": "R0" }])))
+            .without_grammar()
+            .with_budget(budget);
+    let pack = unpack(&router, &session(1), &request).await;
+
+    assert_eq!(router.calls(), 0, "the route is dropped before the call");
+    assert_eq!(pack.route_degrade, Some(RouteDegrade::EnvelopeOverBudget));
+    assert!(pack.route.is_none());
+    assert_eq!(pack.frame.m2.len(), 1, "the un-routed frame is whole");
+}
+
+#[tokio::test]
+async fn the_operation_envelope_carries_no_stable_identifier() {
+    let router =
+        CountingRouter::answering(decision("grounded", json!([]), json!([{ "id": "R0" }])));
+    let session = session_with(vec![
+        candidate("ENTRY_MARKER_7f3", "SECTION_MARKER_9a1"),
+        candidate("ENTRY_MARKER_7f4", "SECTION_MARKER_9a2"),
+    ]);
+    let pack = unpack(
+        &router,
+        &session,
+        &route_request(frame_request(100_000), Duration::from_secs(1)),
+    )
+    .await;
+    assert!(pack.route.is_some());
+    let FrameItem::Knowledge { entry_id, .. } = &pack.frame.m2[0] else {
+        panic!("the ranked item is a knowledge candidate");
+    };
+    assert_eq!(entry_id, "ENTRY_MARKER_7f3");
+
+    let seen = router.seen().expect("envelope");
+    for marker in [
+        "ENTRY_MARKER_7f3",
+        "ENTRY_MARKER_7f4",
+        "SECTION_MARKER_9a1",
+        "SECTION_MARKER_9a2",
+        "collection",
+        "note",
+    ] {
+        assert!(
+            !seen.contains(marker),
+            "{marker} leaked into the envelope: {seen}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_delivery_preserves_cross_group_selection_order() {
+    let build = || {
+        let mut request = route_request(frame_request(100_000), Duration::from_secs(1));
+        request.routing.groups.push(host_group());
+        request
+    };
+    let session = session(3);
+
+    let host_first = CountingRouter::answering(decision(
+        "grounded",
+        json!([]),
+        json!([
+            { "id": "H0" },
+            { "id": "R1" }
+        ]),
+    ));
+    let pack = unpack(&host_first, &session, &build()).await;
+    assert!(pack.route_degrade.is_none());
+    assert_eq!(pack.delivery, [Delivered::Host(0), Delivered::Ranked(0)]);
+
+    let ranked_first = CountingRouter::answering(decision(
+        "grounded",
+        json!([]),
+        json!([
+            { "id": "R1" },
+            { "id": "H0" }
+        ]),
+    ));
+    let pack = unpack(&ranked_first, &session, &build()).await;
+    assert!(pack.route_degrade.is_none());
+    assert_eq!(pack.delivery, [Delivered::Ranked(0), Delivered::Host(0)]);
+}
+
+#[tokio::test]
+async fn a_zero_deadline_cannot_return_success() {
+    let router =
+        CountingRouter::answering(decision("grounded", json!([]), json!([{ "id": "R0" }])));
+    let pack = unpack(
+        &router,
+        &session(2),
+        &route_request(frame_request(100_000), Duration::ZERO),
+    )
+    .await;
+
+    assert_eq!(pack.route_degrade, Some(RouteDegrade::DeadlineExceeded));
+    assert!(pack.route.is_none());
+    assert_eq!(router.calls(), 0, "an expired route calls no provider");
+}
+
+#[tokio::test]
+async fn a_ready_result_after_the_deadline_is_not_accepted() {
+    let router =
+        CountingRouter::answering(decision("grounded", json!([]), json!([{ "id": "R0" }])))
+            .slow(Duration::from_millis(5));
+    let pack = unpack(
+        &router,
+        &session(2),
+        &route_request(frame_request(100_000), Duration::from_millis(1)),
+    )
+    .await;
+
+    assert_eq!(router.calls(), 1);
+    assert_eq!(pack.route_degrade, Some(RouteDegrade::DeadlineExceeded));
+    assert!(pack.route.is_none());
 }

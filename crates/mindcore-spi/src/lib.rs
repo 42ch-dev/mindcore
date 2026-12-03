@@ -42,7 +42,7 @@ pub use retrieval::{
 };
 pub use routing::{
     contract_digest, decision_schema, validate_recall_decision, ActiveRecallDecision,
-    ActiveRecallRouter, CodecRefusal, DecisionRefusal, EnvelopeGroup, EnvelopeItem,
+    ActiveRecallRouter, CodecRefusal, DecisionRefusal, Delivered, EnvelopeGroup, EnvelopeItem,
     EphemeralShortIdCodec, Epistemic, HostSelection, RecallEnvelope, RecallEnvelopeRequest,
     RecallGroup, RecallRecord, RecallSelectionBudget, Route, RouteDegrade, RouteGroupKind,
     RouteRecallRequest, RoutedPack, RouterCapabilities, RouterIdentity, RoutingPrompt, Selection,

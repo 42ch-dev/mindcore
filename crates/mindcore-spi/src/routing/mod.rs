@@ -37,8 +37,8 @@ pub use envelope::{
 };
 pub(crate) use route::{required_router, route_session};
 pub use route::{
-    ActiveRecallRouter, HostSelection, Route, RouteDegrade, RouteRecallRequest, RoutedPack,
-    RouterCapabilities, RouterIdentity, RoutingPrompt,
+    ActiveRecallRouter, Delivered, HostSelection, Route, RouteDegrade, RouteRecallRequest,
+    RoutedPack, RouterCapabilities, RouterIdentity, RoutingPrompt,
 };
 pub use validator::{
     decision_schema, validate_recall_decision, ActiveRecallDecision, DecisionRefusal, Epistemic,

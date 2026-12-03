@@ -16,9 +16,10 @@
 //!
 //! Every group in the envelope is selectable. The pack delivers the ranked
 //! candidates as its soft part (`M2`) and the host-named records the route
-//! selected on [`RoutedPack::host_selections`], each in selection order.
+//! selected on [`RoutedPack::host_selections`], and [`RoutedPack::delivery`]
+//! preserves the decision's order across both kinds.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
@@ -144,13 +145,27 @@ pub struct HostSelection {
     pub subitems: Vec<usize>,
 }
 
+/// One delivered selection, in the decision's order.
+///
+/// The pack keeps two arrays — the frame's soft part and the host selections —
+/// and this index is the one ordered view across them, so `[H0, R1]` and
+/// `[R1, H0]` stay different routes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Delivered {
+    /// The ranked soft item at this index of [`RoutedPack::frame`]'s `m2`.
+    Ranked(usize),
+    /// The host-named record at this index of [`RoutedPack::host_selections`].
+    Host(usize),
+}
+
 /// One routed pack: the frame plus, on success, the route over its soft part.
 ///
 /// `frame.m2` holds the ranked items the route selected, in selection order; on a
 /// drop or a halt it holds the un-routed candidates in the substrate's order.
 /// `host_selections` holds the host-named records it selected, in selection
-/// order. `frame.m1` and `frame.m1_proc` are the frame's, byte-identical for the
-/// same inputs, snapshot and `now`.
+/// order, and `delivery` is the decision's order across both. `frame.m1` and
+/// `frame.m1_proc` are the frame's, byte-identical for the same inputs, snapshot
+/// and `now`.
 ///
 /// Both selections come from one decision: a route that selects from both kinds
 /// carries both, and a selection the kernel cannot resolve drops the whole route
@@ -163,6 +178,9 @@ pub struct RoutedPack {
     /// The records the route selected from the host-named groups, in selection
     /// order; empty on a drop or a halt.
     pub host_selections: Vec<HostSelection>,
+    /// The decision's selections in its own order across both arrays; empty on a
+    /// drop or a halt.
+    pub delivery: Vec<Delivered>,
     /// The one named cause when a route was dropped after the flags.
     pub route_degrade: Option<RouteDegrade>,
 }
@@ -209,6 +227,7 @@ pub(crate) async fn route_session(
             frame,
             route: None,
             host_selections: Vec::new(),
+            delivery: Vec::new(),
             route_degrade: None,
         });
     }
@@ -268,12 +287,15 @@ async fn routed(
         if input <= capabilities.max_input_tokens {
             break (wire, schema, encoded);
         }
+        // Trimming never empties the ranked group: a ranked set that cannot fit
+        // even one candidate is over budget, not an empty route.
         let Some(ranked) = envelope.groups.last_mut() else {
             return Ok(dropped(frame, RouteDegrade::EnvelopeOverBudget));
         };
-        if ranked.records.pop().is_none() {
+        if ranked.records.len() <= 1 {
             return Ok(dropped(frame, RouteDegrade::EnvelopeOverBudget));
         }
+        ranked.records.pop();
     };
     // What this call sent, and what the pack can carry: a ranked handle names its
     // packed item, a host-named handle the record the caller admitted.
@@ -298,8 +320,17 @@ async fn routed(
         output_schema: grammar_constrained.then_some(&schema),
         timeout: request.timeout,
     };
-    let output = match before_deadline(deadline_after(request.timeout), router.route(prompt)).await
-    {
+    // The deadline is checked before the call and again before a ready result is
+    // accepted: an expired route never answers success, however fast the provider.
+    let deadline = deadline_after(request.timeout);
+    if Instant::now() >= deadline {
+        return Ok(dropped(frame, RouteDegrade::DeadlineExceeded));
+    }
+    let output = before_deadline(deadline, router.route(prompt)).await;
+    if Instant::now() >= deadline {
+        return Ok(dropped(frame, RouteDegrade::DeadlineExceeded));
+    }
+    let output = match output {
         Ok(output) => output,
         Err(SpiError::DeadlineExceeded) => {
             return Ok(dropped(frame, RouteDegrade::DeadlineExceeded))
@@ -318,7 +349,8 @@ async fn routed(
         }
         Err(_) => return Ok(dropped(frame, RouteDegrade::DecisionRefused)),
     };
-    let Some((selected, host_selections)) = select(&frame.m2, &deliverable, &decision.selections)
+    let Some((selected, host_selections, delivery)) =
+        select(&frame.m2, &deliverable, &decision.selections)
     else {
         return Ok(dropped(frame, RouteDegrade::DecisionRefused));
     };
@@ -340,6 +372,7 @@ async fn routed(
             directives: decision.directives,
         }),
         host_selections,
+        delivery,
         route_degrade: None,
     })
 }
@@ -349,6 +382,7 @@ fn dropped(frame: MindFrame, reason: RouteDegrade) -> RoutedPack {
         frame,
         route: None,
         host_selections: Vec::new(),
+        delivery: Vec::new(),
         route_degrade: Some(reason),
     }
 }
@@ -380,12 +414,20 @@ fn ranked_records(frame: &MindFrame) -> Vec<RecallRecord> {
                 record_id: knowledge_id(collection, entry_id, section_id),
                 revision: frame.watermark.knowledge_rev,
                 anchor: serde_json::json!([collection, entry_id, section_id]),
-                summary: format!("{entry_id}: {section_id}"),
+                summary: KNOWLEDGE_SUMMARY.to_string(),
                 subitems: None,
             },
         })
         .collect()
 }
+
+/// What the envelope shows for a ranked knowledge item.
+///
+/// A packed knowledge item carries its identity triple and no body, so no
+/// admitted text exists at this layer to summarise it. The envelope shows this
+/// neutral label and never the stable ids: the handle is the only name the
+/// router sees, and the rank is its only ordering signal.
+const KNOWLEDGE_SUMMARY: &str = "an admitted knowledge section";
 
 /// The identity a knowledge item carries on a pack: the triple the frame's own
 /// flags name it by.
@@ -415,7 +457,7 @@ enum Deliverable<'a> {
     },
 }
 
-/// Resolve the decision's selections in selection order, or refuse the whole
+/// Resolve the decision's selections in its own order, or refuse the whole
 /// route.
 ///
 /// `deliverable` is built from the envelope this call actually sent, so it is
@@ -424,20 +466,27 @@ enum Deliverable<'a> {
 /// outside it refuses the route — no partial selection is released. A record
 /// selected twice is delivered once, its sub-item indices merged in the order
 /// they were named.
+///
+/// The third return value is the decision's order across both arrays, so a
+/// host-then-ranked decision stays distinguishable from the reverse.
 fn select<'a>(
     items: &[FrameItem],
     deliverable: &std::collections::BTreeMap<&str, Deliverable<'a>>,
     selections: &[Selection],
-) -> Option<(Vec<FrameItem>, Vec<HostSelection>)> {
+) -> Option<(Vec<FrameItem>, Vec<HostSelection>, Vec<Delivered>)> {
     let mut ranked = Vec::new();
-    let mut ranked_seen = std::collections::BTreeSet::new();
+    let mut ranked_at = std::collections::BTreeMap::new();
     let mut host: Vec<HostSelection> = Vec::new();
     let mut host_at: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    let mut delivery = Vec::new();
     for selection in selections {
         match deliverable.get(selection.id.as_str())? {
             Deliverable::Ranked(index) => {
-                if ranked_seen.insert(*index) {
+                if !ranked_at.contains_key(index) {
+                    let position = ranked.len();
+                    ranked_at.insert(*index, position);
                     ranked.push(items.get(*index)?.clone());
+                    delivery.push(Delivered::Ranked(position));
                 }
             }
             Deliverable::Host { prefix, record } => {
@@ -452,7 +501,8 @@ fn select<'a>(
                         }
                     }
                     None => {
-                        host_at.insert(selection.id.as_str(), host.len());
+                        let position = host.len();
+                        host_at.insert(selection.id.as_str(), position);
                         host.push(HostSelection {
                             prefix: (*prefix).to_string(),
                             record_id: record.record_id.clone(),
@@ -461,12 +511,13 @@ fn select<'a>(
                             summary: record.summary.clone(),
                             subitems: chosen,
                         });
+                        delivery.push(Delivered::Host(position));
                     }
                 }
             }
         }
     }
-    Some((ranked, host))
+    Some((ranked, host, delivery))
 }
 
 #[cfg(test)]
