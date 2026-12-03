@@ -546,12 +546,12 @@ pub struct ReadCapabilities {
 pub trait ReadBinding: Send + Sync {
     fn read_capabilities(&self) -> ReadCapabilities;
 
-    /// Ensure a document is projected, then return a current view pinned to its
-    /// head. A tombstoned head answers `NotFound`.
+    /// Open the admitted version only if it is still the current head.
+    /// A moved head answers `ViewStale`; a tombstone answers `NotFound`.
     async fn ensure_view(
         &self,
         scope: &ReadScope,
-        document: &DocumentRef,
+        version: &DocumentVersion,
     ) -> Result<CurrentView, KnowledgeError>;
 
     /// Re-read a view; `ViewStale` when its head or compiler version moved.
@@ -580,19 +580,18 @@ pub trait ReadBinding: Send + Sync {
         handle: &SectionHandle,
     ) -> Result<Vec<AnchoredEntry>, KnowledgeError>;
 
-    /// Findings for a document's current version.
+    /// Findings for exactly the admitted document version.
     async fn findings(
         &self,
         scope: &ReadScope,
-        document: &DocumentRef,
+        version: &DocumentVersion,
     ) -> Result<Vec<Finding>, KnowledgeError>;
 }
 
-/// A host authorization check. Document targets without a version name their
-/// current view; versioned targets name precisely one historical version.
+/// A host authorization check for discovery or a pinned document version.
 pub enum ReadTarget<'a> {
     Discovery,
-    Current(&'a DocumentRef),
+    /// Check the exact version that the subsequent provider read will use.
     Version(&'a DocumentVersion),
 }
 
@@ -626,10 +625,14 @@ impl AdmittedReadBinding<'_> {
     pub async fn ensure_view(
         &self,
         scope: Option<&ReadScope>,
-        document: &DocumentRef,
+        version: &DocumentVersion,
     ) -> Result<CurrentView, KnowledgeError> {
-        let scope = self.admit(scope, ReadTarget::Current(document)).await?;
-        self.binding.ensure_view(scope, document).await
+        let scope = self.admit(scope, ReadTarget::Version(version)).await?;
+        let view = self.binding.ensure_view(scope, version).await?;
+        if view.document != version.document || view.head != version.version {
+            return Err(KnowledgeError::ViewStale);
+        }
+        Ok(view)
     }
 
     pub async fn revalidate(
@@ -710,9 +713,15 @@ impl AdmittedReadBinding<'_> {
     pub async fn findings(
         &self,
         scope: Option<&ReadScope>,
-        document: &DocumentRef,
+        version: &DocumentVersion,
     ) -> Result<Vec<Finding>, KnowledgeError> {
-        let scope = self.admit(scope, ReadTarget::Current(document)).await?;
-        self.binding.findings(scope, document).await
+        let scope = self.admit(scope, ReadTarget::Version(version)).await?;
+        let findings = self.binding.findings(scope, version).await?;
+        if findings.iter().any(|finding| {
+            finding.anchor.document != version.document || finding.anchor.version != version.version
+        }) {
+            return Err(KnowledgeError::ViewStale);
+        }
+        Ok(findings)
     }
 }

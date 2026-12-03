@@ -543,15 +543,16 @@ impl ReadBinding for ExternalStore {
     async fn ensure_view(
         &self,
         _scope: &ReadScope,
-        document: &DocumentRef,
+        version: &DocumentVersion,
     ) -> Result<CurrentView, KnowledgeError> {
-        match DocumentStore::head(self, document).await? {
-            Some(head) if !head.deleted => Ok(CurrentView {
-                document: document.clone(),
+        match DocumentStore::head(self, &version.document).await? {
+            Some(head) if !head.deleted && head.version == version.version => Ok(CurrentView {
+                document: version.document.clone(),
                 head: head.version,
                 compiler_version: self.compiler.version().to_owned(),
             }),
-            _ => Err(KnowledgeError::NotFound(label(document))),
+            Some(head) if !head.deleted => Err(KnowledgeError::ViewStale),
+            _ => Err(KnowledgeError::NotFound(label(&version.document))),
         }
     }
 
@@ -624,7 +625,7 @@ impl ReadBinding for ExternalStore {
     async fn findings(
         &self,
         _scope: &ReadScope,
-        _document: &DocumentRef,
+        _version: &DocumentVersion,
     ) -> Result<Vec<Finding>, KnowledgeError> {
         Ok(Vec::new())
     }

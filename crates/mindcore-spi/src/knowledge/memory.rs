@@ -678,16 +678,20 @@ impl ReadBinding for MemoryReadBinding {
     async fn ensure_view(
         &self,
         _scope: &ReadScope,
-        document: &DocumentRef,
+        version: &DocumentVersion,
     ) -> Result<CurrentView, KnowledgeError> {
         let head = self
             .store
-            .head(document)
+            .head(&version.document)
             .await?
             .filter(|head| !head.deleted);
-        let head = head.ok_or_else(|| KnowledgeError::NotFound(document_label(document)))?;
+        let head =
+            head.ok_or_else(|| KnowledgeError::NotFound(document_label(&version.document)))?;
+        if head.version != version.version {
+            return Err(KnowledgeError::ViewStale);
+        }
         Ok(CurrentView {
-            document: document.clone(),
+            document: version.document.clone(),
             head: head.version,
             compiler_version: self.compiler.version().to_owned(),
         })
@@ -764,7 +768,7 @@ impl ReadBinding for MemoryReadBinding {
     async fn findings(
         &self,
         _scope: &ReadScope,
-        _document: &DocumentRef,
+        _version: &DocumentVersion,
     ) -> Result<Vec<Finding>, KnowledgeError> {
         // shortcut: no drift engine exists in S1 (S5 owns drift evidence).
         Ok(Vec::new())
@@ -1891,7 +1895,16 @@ mod tests {
         let first = stage(&store, &attempt, &doc, None, "# Alpha\n\none\n").await;
         store.publish(&attempt, &first).await.expect("publish");
 
-        let view = binding.ensure_view(&scope(), &doc).await.expect("view");
+        let view = binding
+            .ensure_view(
+                &scope(),
+                &DocumentVersion {
+                    document: doc.clone(),
+                    version: 1,
+                },
+            )
+            .await
+            .expect("view");
         assert_eq!(view.head, 1);
         assert_eq!(view.compiler_version, "headings-1");
         assert_eq!(binding.revalidate(&view).await, Ok(()));
@@ -1903,7 +1916,16 @@ mod tests {
             Err(KnowledgeError::ViewStale)
         );
 
-        let fresh = binding.ensure_view(&scope(), &doc).await.expect("view");
+        let fresh = binding
+            .ensure_view(
+                &scope(),
+                &DocumentVersion {
+                    document: doc.clone(),
+                    version: 2,
+                },
+            )
+            .await
+            .expect("view");
         assert_eq!(binding.revalidate(&fresh).await, Ok(()));
     }
 
@@ -1962,7 +1984,15 @@ mod tests {
             .await
             .expect("tombstone");
         assert_eq!(
-            binding.ensure_view(&scope(), &doc).await,
+            binding
+                .ensure_view(
+                    &scope(),
+                    &DocumentVersion {
+                        document: doc.clone(),
+                        version: 2
+                    }
+                )
+                .await,
             Err(KnowledgeError::NotFound("mind:test/alpha".to_owned()))
         );
     }

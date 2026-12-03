@@ -35,7 +35,7 @@ impl ReadBinding for Probe {
     async fn ensure_view(
         &self,
         _: &ReadScope,
-        _: &DocumentRef,
+        _: &DocumentVersion,
     ) -> Result<CurrentView, KnowledgeError> {
         unreachable!()
     }
@@ -91,7 +91,7 @@ impl ReadBinding for Probe {
     async fn findings(
         &self,
         _: &ReadScope,
-        _: &DocumentRef,
+        _: &DocumentVersion,
     ) -> Result<Vec<Finding>, KnowledgeError> {
         unreachable!()
     }
@@ -158,4 +158,63 @@ async fn shared_search_filters_each_minds_visible_versions() {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].handle.document.entry_id, mind);
     }
+}
+
+struct MoveHead<'a> {
+    store: &'a dyn mindcore_spi::DocumentStore,
+    attempt: mindcore_spi::AttemptCredential,
+}
+
+#[async_trait]
+impl ReadAdmission for MoveHead<'_> {
+    async fn admit(&self, _: &ReadScope, target: ReadTarget<'_>) -> Result<(), KnowledgeError> {
+        let ReadTarget::Version(version) = target else {
+            unreachable!()
+        };
+        assert_eq!(version.version, 1);
+        let next = super::stage(
+            self.store,
+            &self.attempt,
+            &version.document,
+            Some(1),
+            super::V2,
+        )
+        .await;
+        self.store.publish(&self.attempt, &next).await?;
+        Ok(())
+    }
+
+    async fn candidates(&self, _: &ReadScope) -> Result<Vec<DocumentVersion>, KnowledgeError> {
+        unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn moved_head_between_admission_and_view_read_is_refused() {
+    use mindcore_spi::knowledge::{MemoryDocumentStore, MemoryReadBinding};
+    use mindcore_spi::DocumentStore;
+    use std::sync::Arc;
+
+    let store = Arc::new(MemoryDocumentStore::new());
+    let attempt = store.begin_attempt().await.unwrap();
+    let doc = super::document();
+    let first = super::stage(store.as_ref(), &attempt, &doc, None, super::V1).await;
+    store.publish(&attempt, &first).await.unwrap();
+    let binding = MemoryReadBinding::new(store.clone(), Arc::new(super::LineCompiler));
+    let admission = MoveHead {
+        store: store.as_ref(),
+        attempt,
+    };
+    let reader = AdmittedReadBinding {
+        binding: &binding,
+        admission: &admission,
+    };
+    let requested = DocumentVersion {
+        document: doc,
+        version: 1,
+    };
+    assert_eq!(
+        reader.ensure_view(Some(&super::scope()), &requested).await,
+        Err(KnowledgeError::ViewStale)
+    );
 }

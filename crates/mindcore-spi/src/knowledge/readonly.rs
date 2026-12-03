@@ -265,16 +265,13 @@ mod tests {
             }
         }
 
-        let (store, _version) = seeded().await;
+        let (store, version) = seeded().await;
         let binding = MemoryReadBinding::new(Arc::new(store), Arc::new(Fixture));
         let scope = ReadScope {
             mind: "spc_test".to_owned(),
             collection: "mind:test".to_owned(),
         };
-        let view = binding
-            .ensure_view(&scope, &document())
-            .await
-            .expect("view");
+        let view = binding.ensure_view(&scope, &version).await.expect("view");
         assert_eq!(view.head, 1);
         assert_eq!(binding.revalidate(&view).await, Ok(()));
     }

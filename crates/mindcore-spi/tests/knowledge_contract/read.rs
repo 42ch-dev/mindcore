@@ -84,7 +84,11 @@ pub(super) async fn read_group(store: &dyn DocumentStore, reader: &dyn ReadBindi
 
     // AC8: a current view is pinned to the head, and a view pinned to the
     // version the head moved past answers `ViewStale`.
-    let view = reader.ensure_view(&scope, &document).await.expect("view");
+    let view = reader.ensure_view(&scope, &v3).await.expect("view");
+    assert_eq!(
+        reader.ensure_view(&scope, &v2).await,
+        Err(KnowledgeError::ViewStale)
+    );
     assert_eq!(view.head, 3);
     assert_eq!(view.document, document);
     assert_eq!(reader.revalidate(&view).await, Ok(()));
@@ -169,5 +173,5 @@ pub(super) async fn read_group(store: &dyn DocumentStore, reader: &dyn ReadBindi
         .await
         .expect("search");
     reader.anchored(&scope, &beta).await.expect("anchored");
-    reader.findings(&scope, &document).await.expect("findings");
+    reader.findings(&scope, &v3).await.expect("findings");
 }
