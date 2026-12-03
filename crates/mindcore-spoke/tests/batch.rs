@@ -2251,6 +2251,63 @@ mod documents {
     }
 
     #[tokio::test]
+    async fn a_refused_gate_run_releases_the_identity_to_the_identical_sequence() {
+        let fixture = open().await;
+        let batch = identity("released-transfer");
+        // The gate run refuses before its decision point and releases its reservation: nothing
+        // publishes, and the declaration the gate bound stays.
+        let items = vec![item("spec.alpha", "one"), mismatched_item("spec.beta")];
+        expect_refused(
+            documents(&fixture.split, &scope(), &batch, &items, None).await,
+            "the refused gate run",
+        );
+        assert!(
+            head(&fixture, "spec.alpha").await.is_none(),
+            "the refusal published nothing"
+        );
+        // The caller explicitly reissues the identical operation as PerItem under the same
+        // identity: the released intent transfers the identity to the sequence, which publishes
+        // the valid item and reports the invalid one alone.
+        let receipt = expect_ok(
+            documents_fallback(
+                &fixture.split,
+                &scope(),
+                &batch,
+                &items,
+                None,
+                BatchRequirement::PerItem,
+            )
+            .await,
+            "the identical sequence",
+        );
+        assert_eq!(receipt.state, BatchState::Incomplete);
+        assert_eq!(receipt.committed.len(), 1);
+        assert_eq!(receipt.committed[0].item_id, "alpha");
+        assert_eq!(receipt.incomplete[0].item_id, "beta");
+        assert_eq!(head(&fixture, "spec.alpha").await.expect("head").version, 1);
+        // The identity now belongs to the sequence: the gate refuses it by name, and the
+        // sequence's own replay answers as before.
+        let reject = expect_refused(
+            documents(&fixture.split, &scope(), &batch, &items, None).await,
+            "the gate over the transferred identity",
+        );
+        assert_eq!(reason(&reject), Some(BATCH_MECHANISM_MISMATCH));
+        let replay = expect_ok(
+            documents_fallback(
+                &fixture.split,
+                &scope(),
+                &batch,
+                &items,
+                None,
+                BatchRequirement::PerItem,
+            )
+            .await,
+            "the sequence replay",
+        );
+        assert_eq!(replay, receipt, "the replay answers the recorded outcomes");
+    }
+
+    #[tokio::test]
     async fn a_tombstone_clears_stale_intent_members() {
         let fixture = open().await;
         let batch = identity("fallback-tombstone");
