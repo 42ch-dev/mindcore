@@ -394,7 +394,7 @@ awk -v id=prompt-skeleton '$0 == "```text " id { f = 1; next } f && /^```$/ { f 
 
 ### Document digest
 
-Document digest: sha256:4c05502bdf933eb49b5b8696f70c5309d369e447b96bd00cd0d5664421bda6cc
+Document digest: sha256:b4923184451af1dc6af2fdca87f34d52c05c4404bab25c1470808daf1b407758
 
 The document digest is the lowercase hex SHA-256 of this page's bytes with the 64 hex characters
 of the line above replaced by 64 zeros. It covers every frozen value on the page: the arms, the
@@ -417,23 +417,24 @@ awk 'BEGIN { z = sprintf("%064d", 0) }
 - **Later actions on the programme record, each dated and each citing the document digest:** the
   probe-set manifest at the probe set's freeze; the base-model selection after the general-model
   probe; the stay-general, train or drop decision; the router's ablation state per surface.
-- **Amendment, 2026-12-03 (latest, round 9):** the validator version moves to
-  `validate_recall_decision/v2` to re-seal a validator whose behaviour had already changed while the
-  label still read `v1`: an empty `items` on a `text` group is refused, the directive length counts
-  UTF-16 code units as the frozen grammar's `.` does, and no line terminator is spanned. Those
-  preceding rounds changed the accepted set without moving the sealed version; this amendment seals
-  the validator those checks describe, so the accepted set and the sealed identity agree again. The
-  validator-version artefact and `contract_digest` moved, every router arm is *not yet ablated* again
-  on every surface, and this page's document digest moved; the prompt skeleton and the schema
-  template did not change. Earlier rounds: the hardware class is a validity gate and
-  `A_ds` reports the trigger rate and the fast-path share without being scored on the realized-gold
-  rows; the baselines `A0`/`A1` are named apart from the Step 0 router arms `A2`/`A3`; before those,
-  `realized` requires delivery; router latency is a reference line; the pack item cap is
-  `max(12, A0_soft_count)`; byte-budget drops are recorded apart from false blocks; gold items are
-  classified by one decision-stage precedence, by decision presence before any degrade code; a
-  fast-path turn is classified before the routed classes; a validator refusal is a diagnostic and
-  only an `A1`-delivered gold item absent from the final answer is a false block. Each of those
-  rounds moved the document digest only; this one also moved `contract_digest`.
+- **Amendment, 2026-12-03 (latest, round 9):** two actions, both of this date. In the preceding v2
+  round the validator-version artefact moved `v1` → `v2` and `contract_digest` moved `bac80209…` →
+  `4c6d0730…`: the validator's behaviour — an empty `items` on a `text` group refused, the directive
+  length counted in UTF-16 code units as the frozen grammar's `.` does, no line terminator spanned —
+  had already changed in the rounds before that while the label still read `v1`, so `v2` re-seals
+  the validator those checks describe and the accepted set and the sealed identity agree again;
+  every router arm is *not yet ablated* again on every surface. This document-only change then
+  re-sealed this amendment text and the Document digest (`9f8aab95…` → `4c05502b…` → the value
+  sealed below); the four frozen artefacts and `contract_digest` are unchanged by it. Earlier
+  rounds: the hardware class is a validity gate and `A_ds` reports the trigger rate and the
+  fast-path share without being scored on the realized-gold rows; the baselines `A0`/`A1` are named
+  apart from the Step 0 router arms `A2`/`A3`; before those, `realized` requires delivery; router
+  latency is a reference line; the pack item cap is `max(12, A0_soft_count)`; byte-budget drops are
+  recorded apart from false blocks; gold items are classified by one decision-stage precedence, by
+  decision presence before any degrade code; a fast-path turn is classified before the routed
+  classes; a validator refusal is a diagnostic and only an `A1`-delivered gold item absent from the
+  final answer is a false block. Each of those rounds moved the document digest only; the v2 action
+  above also moved `contract_digest`.
 - **Amendment rule:** any later change to a frozen value or artefact is a new document digest with
   a stated reason, recorded as a new dated line in place of the amendment line above; the page is
   never edited in place without one. A changed artefact is also a new `contract_digest`, and the
