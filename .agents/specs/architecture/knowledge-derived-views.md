@@ -220,20 +220,29 @@ collection and written into another.
 requires the finding to still be evidence of the document, so a forged key can never open one; the
 record names the reviewer, the owner row and the target, so another principal cannot adopt it and a
 different target cannot reuse it. A replay of a written operation answers the stored revision without writing. An operation that is
-not written but whose owner already names the recorded target is the crash-after-put case: the call
-finishes from the owner's own revision without a second put. An anchor that names the target with no
-operation behind it refuses (`ALREADY_AT_TARGET`) — the flow never claims a write somebody else
-made.
+not written is never finished because the owner happens to name the target: the flow has to prove
+*this operation's* write. Every operation mints a generation, the boundary write stamps it on the
+anchor beside the version and the section, and only an anchor that names the target **and** carries
+the operation's generation is a write the operation made. An anchor another writer moved to the same
+target carries no generation, so the call writes its own anchor before it records anything; an anchor
+that names the target with no operation behind it refuses (`ALREADY_AT_TARGET`).
 
 The operation has three states. It is opened `pending` (no write attempted), its write is claimed as
-`writing` with the claim's instant and a lease, and it is finished `written`. The claim is what keeps
-two calls from entering the write branch together: one takes it, a second meets a live claim and
-stands back (`REANCHOR_IN_FLIGHT`), and only a claim past its lease may be taken over — the crash
-between the claim and the finish. A boundary refusal releases the claim and keeps the operation; a
-compensation that landed clears it; a failed compensation, and a pre-write head check that refuses an
-operation already claimed, keep it. The record is the only evidence of a write that may have landed,
-so it is never deleted while that is unknown, and the operation and its decision are marked written in
-one transaction.
+`writing` with the claim's instant, a lease and a fencing token, and it is finished `written`. Only
+the holder of the live claim writes or finishes: a second call meets the live claim and stands back
+(`REANCHOR_IN_FLIGHT`) even when the owner already names the target, and only a claim past its lease
+may be taken over by the same reviewer. The claim is re-validated immediately before the write, so a
+holder whose claim was taken over refuses (`REANCHOR_TAKEN_OVER`) instead of writing into its
+successor's operation; release, clear and finish compare the token, so a former holder cannot touch
+that operation either. A boundary refusal releases the claim and keeps the operation; a landed
+compensation clears it; a failed compensation, and any head check that refuses, keep it. The record is
+the only evidence of a write that may have landed, so it is never deleted while that is unknown, and
+the operation and its decision are marked written in one transaction.
+
+An operation that is not written but whose anchor proves the write is finished only against the head
+it was written at. When the document has advanced since, the operation is not finished and no
+`reanchored` is recorded for the stale target (`HEAD_MOVED`, the record intact): a failed compensation
+must not become a success on retry.
 
 **The head is fenced around the write.** The target must be the document's head immediately before
 the boundary write, and the head is read again after it: the two stores cannot share a transaction,

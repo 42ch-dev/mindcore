@@ -646,8 +646,8 @@ async fn migration_0016_adds_the_operation_record_beside_the_decisions() {
     pool.close().await;
 }
 
-/// One operation is claimed once: a fresh claim wins, a live claim is not taken, a lease-expired one
-/// is, another reviewer never takes it, and a written operation is neither claimed nor cleared.
+/// One operation is claimed once, each claim carries its own fencing token, and a written operation is
+/// never claimed, released or cleared.
 #[tokio::test]
 async fn a_reanchor_operation_is_claimed_once_and_a_written_one_is_never_cleared() {
     let (_temp, pool) = store().await;
@@ -669,8 +669,10 @@ async fn a_reanchor_operation_is_claimed_once_and_a_written_one_is_never_cleared
         owner_entry_id: "ke_one".to_string(),
         target_version: 2,
         target_section: "alpha".to_string(),
+        generation: "rgn_one".to_string(),
         state: ReanchorState::Pending,
         attempted_at: None,
+        claim_token: None,
         revision: None,
         started_at: "2026-12-01T10:00:00.000000000Z".to_string(),
         finished_at: None,
@@ -688,16 +690,13 @@ async fn a_reanchor_operation_is_claimed_once_and_a_written_one_is_never_cleared
         "a second caller never reopens the key"
     );
 
-    // A claim at a cutoff after the attempt's own instant reads it as abandoned and takes it.
+    // A cutoff after the attempt's own instant reads it as abandoned and takes it over.
     let future = "2100-01-01T00:00:00.000000000Z";
     let past = "2000-01-01T00:00:00.000000000Z";
-    assert_eq!(
-        claim_reanchor(&pool, &key, "caller_wren", future)
-            .await
-            .expect_result("the first claim"),
-        Some(false),
-        "a pending operation is claimed fresh"
-    );
+    let first = claim_reanchor(&pool, &key, "caller_wren", future)
+        .await
+        .expect_result("the first claim")
+        .expect("a pending operation is claimed");
     assert_eq!(
         claim_reanchor(&pool, &key, "caller_wren", past)
             .await
@@ -712,38 +711,63 @@ async fn a_reanchor_operation_is_claimed_once_and_a_written_one_is_never_cleared
         None,
         "a claim belongs to its reviewer"
     );
-    assert_eq!(
-        claim_reanchor(&pool, &key, "caller_wren", future)
-            .await
-            .expect_result("a claim over a lease-expired one"),
-        Some(true),
-        "a lease-expired claim is taken over"
-    );
-
-    release_reanchor(&pool, &key, "caller_wren")
+    let second = claim_reanchor(&pool, &key, "caller_wren", future)
         .await
-        .expect_result("the released claim");
+        .expect_result("a claim over a lease-expired one")
+        .expect("a lease-expired claim is taken over");
+    assert_ne!(first, second, "each claim carries its own token");
+
+    // The former holder's token no longer matches the operation's.
+    release_reanchor(&pool, &key, &first)
+        .await
+        .expect_result("the former holder's release");
+    let held = read_reanchor(&pool, &key)
+        .await
+        .expect_result("the operation after the former holder's release")
+        .expect("the operation row");
+    assert_eq!(held.state, ReanchorState::Writing);
+    assert_eq!(held.claim_token.as_deref(), Some(second.as_str()));
+
+    release_reanchor(&pool, &key, &second)
+        .await
+        .expect_result("the holder's release");
     let released = read_reanchor(&pool, &key)
         .await
         .expect_result("the released operation")
         .expect("the operation row");
     assert_eq!(released.state, ReanchorState::Pending);
     assert_eq!(released.attempted_at, None);
+    assert_eq!(released.claim_token, None);
 
+    let holder = claim_reanchor(&pool, &key, "caller_wren", future)
+        .await
+        .expect_result("the third claim")
+        .expect("a released operation is claimable again");
     finish_reanchor(
         &pool,
         &key,
+        &first,
         3,
         &decision(key.clone(), DecisionStatus::Reanchored),
     )
     .await
-    .expect_result("the finishing write");
+    .expect_refusal("a former holder cannot finish the successor's operation");
+    finish_reanchor(
+        &pool,
+        &key,
+        &holder,
+        3,
+        &decision(key.clone(), DecisionStatus::Reanchored),
+    )
+    .await
+    .expect_result("the holder's finish");
     let written = read_reanchor(&pool, &key)
         .await
         .expect_result("the written operation")
         .expect("the operation row");
     assert_eq!(written.state, ReanchorState::Written);
     assert_eq!(written.revision, Some(3));
+    assert_eq!(written.claim_token, None);
     assert_eq!(
         claim_reanchor(&pool, &key, "caller_wren", future)
             .await
@@ -751,7 +775,7 @@ async fn a_reanchor_operation_is_claimed_once_and_a_written_one_is_never_cleared
         None,
         "a written operation is never claimed again"
     );
-    clear_reanchor(&pool, &key)
+    clear_reanchor(&pool, &key, &holder)
         .await
         .expect_result("a clear of a written operation");
     assert!(
@@ -1061,6 +1085,7 @@ async fn an_inbound_row_names_no_finding_key() {
 /// `SpokeResult` carries no `Try`, so the tests unwrap it with a named context.
 trait ExpectResult<T> {
     fn expect_result(self, context: &str) -> T;
+    fn expect_refusal(self, context: &str) -> spoke_operations::SpokeReject;
 }
 
 impl<T: std::fmt::Debug> ExpectResult<T> for SpokeResult<T> {
@@ -1068,6 +1093,13 @@ impl<T: std::fmt::Debug> ExpectResult<T> for SpokeResult<T> {
         match self {
             SpokeResult::Ok(value) => value,
             SpokeResult::Reject(reject) => panic!("{context}: rejected with {reject:?}"),
+        }
+    }
+
+    fn expect_refusal(self, context: &str) -> spoke_operations::SpokeReject {
+        match self {
+            SpokeResult::Ok(value) => panic!("{context}: unexpectedly accepted with {value:?}"),
+            SpokeResult::Reject(reject) => reject,
         }
     }
 }
