@@ -1,0 +1,16 @@
+[package]
+name = "mindcore-reference"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Optional host-side reference rendering and probe"
+
+[dependencies]
+mindcore-spi = { path = "../mindcore-spi", version = "0.1.0" }
+serde_json.workspace = true
+
+[dev-dependencies]
+syn = { version = "2", features = ["full", "visit"] }
+quote = "1"
