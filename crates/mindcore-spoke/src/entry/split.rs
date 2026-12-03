@@ -53,7 +53,7 @@ use super::receipt::{Outcome, Receipt};
 use super::TenantRepos;
 
 /// The wire label that makes a write a document write (§3.2).
-pub const DOCUMENT_TYPE: &str = "spec";
+pub const DOCUMENT_TYPE: &str = mindcore_sqlite::DOCUMENT_ENTRY_TYPE;
 
 /// The id prefix the reserved type travels with (§3.2).
 pub const DOCUMENT_PREFIX: &str = "spec.";
@@ -82,19 +82,7 @@ pub(crate) const RECEIPT_MEMBER: &str = "write_receipt";
 /// The calling surface's own name; not caller-supplied (§2.1 step 1).
 const TOOL: &str = "knowledge-port";
 
-/// `details.reason` of a document put asked to run inside a caller's transaction.
-pub const DOCUMENT_IN_TRANSACTION: &str = "DOCUMENT_IN_TRANSACTION";
-
-/// The refusal a document put answers when a caller's transaction owns it: the gate is the only
-/// document writer and it cannot join somebody else's transaction.
-pub fn document_in_transaction<T>(entry_id: &str) -> SpokeResult<T> {
-    reason(
-        DOCUMENT_IN_TRANSACTION,
-        format!(
-            "document {entry_id} is written through the gate, not inside a caller's transaction"
-        ),
-    )
-}
+pub use mindcore_sqlite::{document_in_transaction, DOCUMENT_IN_TRANSACTION};
 
 /// The attempt lease a served write reserves: the sweeper's TTL, so a served write and a swept one
 /// expire on the same clock.

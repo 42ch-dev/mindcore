@@ -204,66 +204,42 @@ decidable.
 
 ### 4.1.1 Re-anchor
 
-A re-anchor moves one finding's owner anchor to the document's current text: the reviewer names the
-head version and the section, and the flow writes the owner through the boundary that already owns
-it — `ScopedKnowledgePort::put_scoped_knowledge_entry`, fenced on the revision the review read —
-before it records the `reanchored` decision. The boundary write keeps its own attribution (the
-scope's bound caller, which must be the reviewer) and its own answer is the receipt: the row and the
-revision it settled at. No fifth writer exists, and no automatic repair does: neither a rebuild nor
-a refresh writes a decision or an anchor.
+A re-anchor moves one finding's owner anchor to the document's current text. It is one explicit
+review decision plus one ordinary write, and the whole call is one guarded transaction.
 
-The owner must be a row the scope writes: the boundary lands in the Mind's registered collection, so
-an owner named in another collection is refused (`OWNER_NOT_IN_SCOPE`) rather than read from one
-collection and written into another.
+**The call is two steps, and only one of them writes an owner row.**
 
-**The write is recorded before it is made, and a replay answers the record.** Opening an operation
-requires the finding to still be evidence of the document, so a forged key can never open one; the
-record names the reviewer, the owner row and the target, so another principal cannot adopt it and a
-different target cannot reuse it. A replay of a written operation answers the stored revision without writing. An operation that is
-not written is never finished because the owner happens to name the target: the flow has to prove
-*this operation's* write. Every operation mints a generation, the boundary write stamps it on the
-anchor beside the version and the section, and only an anchor that names the target **and** carries
-the operation's generation is a write the operation made. An anchor another writer moved to the same
-target carries no generation, so the call writes its own anchor before it records anything; an anchor
-that names the target with no operation behind it refuses (`ALREADY_AT_TARGET`).
+1. **A probe transaction** (`BEGIN IMMEDIATE`) answers the calls that write no owner row: a replay of
+   an operation already `written` answers its recorded receipt, and an operation whose anchor carries
+   its own generation finished its write and is finished here. The probe rolls back otherwise; it
+   records nothing.
+2. **The guarded put** (`ScopedKnowledgeTx::put_scoped_knowledge_entry_guarded`, `serving-seam.md`):
+   the boundary owns the transaction and calls the re-anchor's guard inside it. `before` re-reads the
+   operation and re-validates its reviewer, owner and target against the call; re-checks the caller's
+   grant, the Mind's read set, the document's disclosure and (on a fresh operation) the finding's
+   evidence in that transaction; requires the target to be the head and to carry the section it names;
+   claims the operation; and stamps the owner's anchor with the operation's generation. `after` reads
+   the head again, marks the operation `written` and records the decision. A refusal anywhere rolls
+   the claim, the owner write and the decision back together.
 
-The whole re-anchor runs inside one `BEGIN IMMEDIATE` transaction that holds the claim: the claim is
-taken, the owner is written, the head is checked and the record is written, and only then does the
-transaction commit. The owner write is the ordinary boundary's, through its one guarded entry (`serving-seam.md`):
-`ScopedKnowledgeTx::put_scoped_knowledge_entry_guarded` on the configured port owns the transaction, runs
-the ordinary put's order (the caller's grant, the wrapped store's put body — registered route, disclosure
-predicate, revision fence — and its receipt), and calls the re-anchor's
-`ScopedPutGuard` twice inside it: `before` re-reads and re-validates the operation, claims it, checks the
-head immediately before the write and stamps the anchor with the operation's generation; `after` reads
-the head again, marks the operation written and records the decision. Either refusal rolls the whole put
-back. The review flow therefore adds no second served write path and opens no transaction of its own,
-and a wrapper around the configured store sees the write. A second call cannot enter those steps until it does — the claim is the
-transaction, not a value written beside it — so a check-then-act window no longer exists. A crash or a
-refusal rolls the claim, the owner write and the decision back together: nothing is finished that was
-not committed, and no compensating write is ever needed (the head read after the write answers a
-publication by rolling the write back with the rest). The operation row is read again inside the guard, and the recorded reviewer, owner and target are
-checked against the call before any replay, write or decision: a caller whose probe ran before the
-operation existed cannot consume the operation another caller opened (a different reviewer refuses
-`REANCHOR_OWNED_ELSEWHERE`, and the same reviewer naming another target refuses
-`REANCHOR_RECORDED`). The operation's states are therefore `pending` before the guard and `written`
-after it; a `writing` row is only what an older build left behind, and
-a lease past its expiry is what reopens one. The token and the generation stay as defence in depth:
-`finish` compares the token, release and clear are a rollback, and a former holder can neither write
-nor restore.
+**Ownership and identity.** The operation carries a generation (stamped on the anchor, so only an
+anchor that names the target *and* carries it is this operation's write) and a per-claim fencing token
+(`finish` compares it). The operation is opened only while the finding is still evidence of the
+document, so a forged key cannot open one; a caller whose probe saw no operation cannot consume the one
+another caller opened (`REANCHOR_OWNED_ELSEWHERE`, `REANCHOR_RECORDED`); an anchor that names the
+target with no operation behind it refuses (`ALREADY_AT_TARGET`); and a completed replay answers its
+receipt without rewriting an existing decision, a manual one included.
 
-An operation that is not written but whose anchor proves the write is finished only against the head
-it was written at. When the document has advanced since, the operation is not finished and no
-`reanchored` is recorded for the stale target (`HEAD_MOVED`, the record intact): a failed compensation
-must not become a success on retry.
+**The Git head and the SQLite row share one lock.** The re-anchor's guarded transaction holds the
+tenant's `BEGIN IMMEDIATE`, and the document publish gate takes the same transaction across its Git
+publish (`knowledge-write-entry.md`). A publish can therefore neither advance the head between the
+guard's after-hook and its commit nor land while a guarded write runs: the target the re-anchor records
+is the head at commit. The one window that remains is a publication strictly after the commit, which
+is an ordinary later advance — the anchor keeps naming the version it was written against.
 
-**The head is fenced around the write.** The target must be the document's head immediately before
-the boundary write, and the head is read again after it: the two stores cannot share a transaction,
-so a publication that lands inside the window would leave the anchor citing a version that is no
-longer the head. When that happens the owner's previous payload is written back and the pending
-operation is cleared, so the call refuses (`HEAD_MOVED`) and records nothing. Two further refusals
-follow from the shapes, not from policy: a Cognition record is append-only, so its anchor is fixed
-once committed, and a target naming any version but the head is refused before the write
-(`TARGET_NOT_HEAD`).
+**One exception.** A document is not a row: the ordinary put routes a document-typed entry to the
+write gate (`serving-seam.md`), and the guarded entry refuses one (`DOCUMENT_IN_TRANSACTION`) at the
+row boundary, after any guard transformation.
 
 ### 4.2 Survival
 

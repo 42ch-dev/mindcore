@@ -191,6 +191,29 @@ const BINDING_MEMBERS: [&str; 3] = [CALLER_MEMBER, TENANT_MEMBER, SESSION_MEMBER
 /// The id prefix the document claim inventory reserves (`tenant-authority.md` §3.3).
 pub const DOCUMENT_PREFIX: &str = "spec.";
 
+/// The document entry label: a document is not a row, so the row writer refuses it.
+pub const DOCUMENT_ENTRY_TYPE: &str = "spec";
+
+/// `details.reason` of a document put asked to run inside a caller's transaction.
+pub const DOCUMENT_IN_TRANSACTION: &str = "DOCUMENT_IN_TRANSACTION";
+
+/// The refusal a document put answers when a caller's transaction owns it: the write gate is the
+/// only document writer and it cannot join somebody else's transaction.
+pub fn document_in_transaction<T>(entry_id: &str) -> SpokeResult<T> {
+    let mut details = Map::new();
+    details.insert(
+        "reason".to_owned(),
+        Value::String(DOCUMENT_IN_TRANSACTION.to_owned()),
+    );
+    spoke_reject(
+        SpokeRejectCode::InvalidInput,
+        format!(
+            "document {entry_id} is written through the gate, not inside a caller's transaction"
+        ),
+        Some(details),
+    )
+}
+
 /// `details.reason` of an unlabelled create under the reserved prefix on an activated tenant.
 pub const DOCUMENT_NAMESPACE_RESERVED: &str = "DOCUMENT_NAMESPACE_RESERVED";
 
@@ -1324,7 +1347,7 @@ fn storage_unavailable<T>() -> SpokeResult<T> {
 /// the ones the shared store helpers build for the local port. The over-bound list refusal is the
 /// exception: it is about the peer's own collection, names no local schema and carries its
 /// capacity class, so it is forwarded unchanged.
-fn served<T>(result: SpokeResult<T>) -> SpokeResult<T> {
+pub fn served<T>(result: SpokeResult<T>) -> SpokeResult<T> {
     match result {
         SpokeResult::Reject(reject)
             if reject.code == SpokeRejectCode::InternalError && !over_capacity(&reject) =>
@@ -1509,6 +1532,11 @@ async fn write_served_entry(
     entry: KnowledgeEntry,
     expected_base_revision: Option<u64>,
 ) -> SpokeResult<KnowledgeEntry> {
+    // The document exception is enforced at the row write itself, after any guard transformation: a
+    // guarded transaction never writes a document, whatever the store's adapter checked earlier.
+    if entry.entry_type == DOCUMENT_ENTRY_TYPE {
+        return document_in_transaction(&entry.entry_id);
+    }
     let collection =
         match crate::minds::registered_collection(&mut **transaction, &scope.scope_id).await {
             SpokeResult::Ok(Some(collection)) => collection,

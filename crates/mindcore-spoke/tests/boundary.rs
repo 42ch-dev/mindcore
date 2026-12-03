@@ -73,7 +73,7 @@ fn unexpected_write_declarations(root: &Path) -> Vec<String> {
         // put is this method with a no-op guard.
         (
             "mindcore-sqlite/src/knowledge.rs",
-            "append_cognition put_scoped_knowledge_entry_guarded write_carrier_entry write_entry",
+            "append_cognition document_in_transaction put_scoped_knowledge_entry_guarded served write_carrier_entry write_entry write_served_entry",
         ),
         (
             "mindcore-spoke/src/served_knowledge.rs",
@@ -428,7 +428,10 @@ fn four_write_boundaries_are_present() {
                 "read_entry_at_revision",
                 "read_carrier_header",
                 "write_entry",
-                "put_entry_in",
+                "write_served_entry",
+                "put_scoped_knowledge_entry_guarded",
+                "document_in_transaction",
+                "served",
                 "append_cognition",
                 // The S6 admitted read set: the served read's candidate boundary and the frame
                 // release checkpoint derive these on one transaction.
