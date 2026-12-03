@@ -36,8 +36,30 @@ fn forbidden(source: &str, banned: &[&str]) -> Vec<String> {
         .collect()
 }
 
+fn unexpected_public_functions(source: &str, allowed: &[&str]) -> Vec<String> {
+    let code = source
+        .lines()
+        .map(|line| line.split("//").next().unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let tokens: Vec<_> = identifiers(&code).collect();
+    tokens
+        .windows(4)
+        .filter_map(|tokens| {
+            let name = match tokens {
+                ["pub", "fn", name, ..] | ["pub", "async", "fn", name] => *name,
+                _ => return None,
+            };
+            (!allowed.contains(&name)).then(|| name.to_owned())
+        })
+        .collect()
+}
+
 #[test]
 fn seeded_violation_is_detected() {
+    assert!(
+        !unexpected_public_functions("pub async fn forbidden_write() {}", &["write"]).is_empty()
+    );
     assert_eq!(
         forbidden("struct ActiveRecallRouter;", &["ActiveRecallRouter"]),
         ["ActiveRecallRouter"]
@@ -78,6 +100,34 @@ fn kernel_identifiers_and_phase_1a_exclusions() {
         "mod_state",
         "egress_rev",
         "DeltaSensor",
+        "L0Card",
+        "L1Outline",
+        "HydrationHandle",
+        "ContainerView",
+        "AdmittedReadSet",
+        "CollectionQualifiedRead",
+        "EgressPolicy",
+        "QuarantineRestore",
+        "CompositeWatermarkCache",
+        "ExternalForgettingList",
+        "LongContextEngine",
+        "BatchIdentity",
+        "BatchFallback",
+        "ShadowBus",
+        "SoftProcedure",
+        "ModLoader",
+        "SemanticConflictDetector",
+        "MultiRoundRework",
+        "HostProfile",
+        "ShortIdCodec",
+        "DecisionValidator",
+        "LinkedEvidenceResolver",
+        "ReverseEdge",
+        "DualSpeedTrigger",
+        "RoutingTrajectorySink",
+        "ActionOrientedRenderer",
+        "RouterModelSelection",
+        "RouterBenchmark",
     ];
     for name in CRATES {
         let mut files = Vec::new();
@@ -86,14 +136,30 @@ fn kernel_identifiers_and_phase_1a_exclusions() {
             let source = fs::read_to_string(&path).unwrap();
             let violations = forbidden(&source, &banned);
             assert!(violations.is_empty(), "{}: {violations:?}", path.display());
-            for line in source.lines() {
-                let line = line.trim();
+            let code = source
+                .lines()
+                .map(|line| line.split("//").next().unwrap())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let tokens: Vec<_> = identifiers(&code).collect();
+            for pair in tokens.windows(2) {
+                let normalized = pair[1].to_ascii_lowercase().replace('_', "");
                 assert!(
-                    !line.contains("fn learn(") && !line.contains("fn reinforce("),
-                    "{}: {line}",
+                    pair[0] != "fn"
+                        || !(normalized.starts_with("learn") || normalized.contains("reinforce")),
+                    "{}: {}",
+                    path.display(),
+                    pair[1]
+                );
+            }
+            for token in tokens {
+                let normalized = token.to_ascii_lowercase().replace('_', "");
+                assert!(
+                    !(normalized.contains("frame") && normalized.contains("cache"))
+                        && !(normalized.contains("watermark") && normalized.contains("cache")),
+                    "{}: {token}",
                     path.display()
                 );
-                assert!(!line.contains("frame_cache"), "{}: {line}", path.display());
             }
             if ["mindcore-spoke", "mindcore-binding", "mindcore-daemon"].contains(name) {
                 let violations = forbidden(
@@ -125,27 +191,99 @@ fn workflow_signature_has_one_mod_and_no_capability_bundle() {
 
 #[test]
 fn ranking_does_not_read_outcomes() {
-    let source = include_str!("../../mindcore-spi/src/workflows.rs");
-    let score = source
-        .split("pub(crate) fn score(")
+    let workflows = include_str!("../../mindcore-spi/src/workflows.rs");
+    let ranking = workflows
+        .split("async fn rank(")
         .nth(1)
         .unwrap()
-        .split("\n}")
+        .split("#[cfg(test)]")
         .next()
         .unwrap();
-    assert!(!identifiers(score).any(|name| name.to_ascii_lowercase().contains("outcome")));
+    let frame = include_str!("../../mindcore-spi/src/frame.rs");
+    for source in [ranking, frame] {
+        assert!(!identifiers(source).any(|name| name.to_ascii_lowercase().contains("outcome")));
+    }
 }
 
 #[test]
 fn four_write_boundaries_are_present() {
-    let documents = include_str!("../src/entry/gate.rs");
-    let memory = include_str!("../src/content.rs");
-    let knowledge = include_str!("../../mindcore-sqlite/src/knowledge.rs");
-    let workflows = include_str!("../../mindcore-spi/src/workflows.rs");
-    assert!(documents.contains("pub async fn write("));
-    assert!(knowledge.contains("pub async fn write_entry("));
-    assert!(memory.contains("pub async fn capture("));
-    assert!(memory.contains("pub async fn review_candidate("));
-    assert!(knowledge.contains("pub async fn append_cognition("));
-    assert!(workflows.contains("pub async fn deliberate("));
+    let modules: &[(&str, &str, &[&str])] = &[
+        (
+            "documents",
+            include_str!("../src/entry/gate.rs"),
+            &["write"],
+        ),
+        (
+            "memory",
+            include_str!("../src/content.rs"),
+            &[
+                "capture",
+                "capture_with_replay",
+                "list_candidates",
+                "get_candidate",
+                "review_candidate",
+                "dismiss_candidate",
+                "create_record",
+                "get_record",
+                "list_records",
+                "update_record",
+                "promote_record",
+                "delete_record",
+                "recall",
+                "get_profile",
+                "update_profile",
+                "get_receipt",
+                "settle_journal",
+            ],
+        ),
+        (
+            "knowledge and cognition",
+            include_str!("../../mindcore-sqlite/src/knowledge.rs"),
+            &[
+                "bind_caller",
+                "bound_caller",
+                "bound_tenant",
+                "principal_tenant",
+                "validate_admission_scope",
+                "new",
+                "scope",
+                "list_entries",
+                "get_entry_at_revision",
+                "supersede_entry",
+                "write_carrier_entry",
+                "revoke_entry",
+                "prune_history",
+                "get_entry_including_superseded",
+                "resolve_adoption_anchor",
+                "list_entries_in",
+                "knowledge",
+                "read_entry",
+                "retirement_successors_of",
+                "load_retirement_entry",
+                "prune_entry_history",
+                "read_entry_at_revision",
+                "read_carrier_header",
+                "write_entry",
+                "append_cognition",
+            ],
+        ),
+        (
+            "workflows",
+            include_str!("../../mindcore-spi/src/workflows.rs"),
+            &[
+                "new",
+                "with_frame_session",
+                "retire_identity",
+                "recall_context",
+                "absorb",
+                "deliberate",
+                "page_fact",
+                "snapshot_fact",
+            ],
+        ),
+    ];
+    for (name, source, allowed) in modules {
+        let unexpected = unexpected_public_functions(source, allowed);
+        assert!(unexpected.is_empty(), "{name}: {unexpected:?}");
+    }
 }

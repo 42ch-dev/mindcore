@@ -456,6 +456,26 @@ impl mindcore_spi::frame::FrameSnapshot for AdmittedFrame<'_> {
         &self.content
     }
 
+    async fn document_heads(&self) -> Result<Vec<(String, String)>, mindcore_spi::SpiError> {
+        let mut heads = Vec::new();
+        for head in self
+            .session
+            .documents
+            .heads(&self.decision.collection)
+            .map_err(|_| frame_spi_error())?
+        {
+            let current = self
+                .session
+                .documents
+                .head_attribution(&head.document)
+                .map_err(|_| frame_spi_error())?
+                .ok_or_else(frame_spi_error)?;
+            heads.push((head.document.entry_id, current.commit));
+        }
+        heads.sort();
+        Ok(heads)
+    }
+
     async fn read_rules(&self) -> Result<RuleSet, mindcore_spi::SpiError> {
         match RuleReader::read_rules(
             self.session,

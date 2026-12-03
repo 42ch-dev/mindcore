@@ -2947,6 +2947,32 @@ mod frame_refusal {
                 .await
                 .unwrap();
         }
+        let new_doc = DocumentRef {
+            collection: collection.clone(),
+            entry_id: "unprojected.doc".into(),
+        };
+        let attempt = documents.begin_attempt().await.unwrap();
+        let candidate = documents.stage(StageRequest {
+            document: &new_doc,
+            path: "docs/unprojected.md",
+            bytes: b"---\ncanonical_path: docs/unprojected.md\nsummary: Unprojected\n---\n\n# Unprojected\n",
+            expected_base: None,
+            attempt: &attempt,
+        }).await.unwrap();
+        frame_request.budget = 1000;
+        let moving =
+            SpiMindWorkflows::new(MemoryWorkflowBinding::new(authority.pool.clone(), false))
+                .with_frame_session(Arc::new(PublishingSession {
+                    inner: session.clone(),
+                    documents: documents.clone(),
+                    attempt,
+                    candidate,
+                    admissions: std::sync::atomic::AtomicUsize::new(0),
+                }));
+        assert!(matches!(
+            moving.assemble_mind_frame(&owner, &frame_request, &deps, now, None).await,
+            Err(SpiError::Settlement(refusal)) if refusal.code == SpokeRejectCode::RevisionConflict
+        ));
         for (version, budget) in [(1, 1000), (2, 1)] {
             let attempt = documents.begin_attempt().await.unwrap();
             let candidate = documents.stage(StageRequest {

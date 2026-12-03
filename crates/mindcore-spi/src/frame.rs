@@ -22,6 +22,7 @@ pub struct Watermark {
     pub grant_snapshot: String,
     pub knowledge_rev: u64,
     pub projection: Vec<ProjectionWatermark>,
+    pub document_heads: Vec<(String, String)>,
     pub now: DateTime<Utc>,
 }
 
@@ -230,6 +231,7 @@ pub struct FrameContent {
 pub trait FrameSnapshot: Send + Sync {
     fn content(&self) -> &FrameContent;
     async fn read_rules(&self) -> Result<RuleSet, SpiError>;
+    async fn document_heads(&self) -> Result<Vec<(String, String)>, SpiError>;
     async fn search(&self, input: &RetrievalInput) -> Result<crate::RetrievalResponse, SpiError>;
     async fn recall(
         &self,
@@ -361,6 +363,9 @@ async fn revalidate(
     if snapshot != watermark.memory_snapshot {
         return Err(moved_frame());
     }
+    if current.document_heads().await? != watermark.document_heads {
+        return Err(moved_frame());
+    }
     Ok(())
 }
 
@@ -387,6 +392,7 @@ pub(crate) async fn assemble_session(
         }
     }
     let admitted = session.admit(request.mind_id).await?;
+    let document_heads = admitted.document_heads().await?;
     let content = admitted.content();
     if request.collection != content.collection {
         return Err(SpiError::InvalidInput(
@@ -453,6 +459,7 @@ pub(crate) async fn assemble_session(
         grant_snapshot: content.grant_snapshot.clone(),
         knowledge_rev: content.knowledge_rev,
         projection: content.projection.clone(),
+        document_heads,
         now,
     };
     if request

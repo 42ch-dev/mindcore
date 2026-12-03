@@ -13,6 +13,7 @@ struct WatermarkDto {
     grant_snapshot: String,
     knowledge_rev: u64,
     projection: Vec<ProjectionWatermark>,
+    document_heads: Vec<(String, String)>,
     now: DateTime<Utc>,
 }
 
