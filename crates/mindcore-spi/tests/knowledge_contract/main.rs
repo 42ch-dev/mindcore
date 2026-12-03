@@ -10,6 +10,7 @@
 //! provider runs the read and write-refusal groups and is never handed a
 //! publication case.
 
+mod admission;
 mod external;
 mod git;
 mod read;
@@ -376,7 +377,7 @@ impl Compiler for LineCompiler {
                     level: u8::try_from(level).unwrap_or(6),
                     kind: "section".to_owned(),
                     span: *start..end,
-                    span_digest: digest(&text[*start..end]),
+                    span_digest: blake3::hash(&bytes[*start..end]).to_hex()[..32].to_owned(),
                     fingerprint: digest(&text[body..end]),
                 }
             })
@@ -596,8 +597,11 @@ fn line_compiler_splits_atx_headings_into_half_open_spans() {
     // Preceded by exactly `# ` (the marker and its one separating space).
     assert_eq!(&V2[alpha.id_span.start - 2..alpha.id_span.start], b"# ");
     // The span digest covers the span's exact bytes, trailing blank line and all.
-    assert_eq!(alpha.span_digest, digest("# Alpha\n\none\n\n"));
-    assert_eq!(beta.span_digest, digest("## Beta\n\ntwo\n"));
+    assert_eq!(
+        alpha.span_digest,
+        blake3::hash(&V2[..V2_BETA_OFFSET]).to_hex()[..32]
+    );
+    assert_eq!(beta.span_digest, blake3::hash(V2_BETA).to_hex()[..32]);
     // The fingerprint covers the body after the heading line. Both bodies below
     // hold no blank-line run for the product normaliser to drop, so the raw
     // fixture value is the value a normalising compiler derives too.

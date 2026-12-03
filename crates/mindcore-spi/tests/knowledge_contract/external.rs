@@ -531,18 +531,31 @@ impl Compiler for ExternalStore {
 
 #[async_trait]
 impl ReadBinding for ExternalStore {
+    fn read_capabilities(&self) -> mindcore_spi::knowledge::ReadCapabilities {
+        mindcore_spi::knowledge::ReadCapabilities {
+            search: false,
+            hydrate: true,
+            anchored: false,
+            findings: false,
+        }
+    }
+
     async fn ensure_view(
         &self,
         _scope: &ReadScope,
-        document: &DocumentRef,
+        version: &DocumentVersion,
     ) -> Result<CurrentView, KnowledgeError> {
-        match DocumentStore::head(self, document).await? {
-            Some(head) if !head.deleted => Ok(CurrentView {
-                document: document.clone(),
+        match DocumentStore::head(self, &version.document).await? {
+            Some(head) if !head.deleted && head.version == version.version => Ok(CurrentView {
+                document: version.document.clone(),
                 head: head.version,
                 compiler_version: self.compiler.version().to_owned(),
             }),
-            _ => Err(KnowledgeError::NotFound(label(document))),
+            Some(head) if !head.deleted && version.version > head.version => {
+                Err(KnowledgeError::NotFound(label(&version.document)))
+            }
+            Some(head) if !head.deleted => Err(KnowledgeError::ViewStale),
+            _ => Err(KnowledgeError::NotFound(label(&version.document))),
         }
     }
 
@@ -563,6 +576,7 @@ impl ReadBinding for ExternalStore {
     async fn search(
         &self,
         _scope: &ReadScope,
+        _candidates: &[DocumentVersion],
         _query: &str,
         _limit: usize,
     ) -> Result<Vec<SearchHit>, KnowledgeError> {
@@ -588,9 +602,15 @@ impl ReadBinding for ExternalStore {
             .iter()
             .find(|section| section.id == handle.section)
             .ok_or_else(|| KnowledgeError::NotFound(handle.section.clone()))?;
-        let span = bytes.get(section.span.clone()).ok_or_else(|| {
-            KnowledgeError::ProviderFailed("section span outside the version bytes".to_owned())
-        })?;
+        if section.span != handle.span || section.span_digest != handle.span_digest {
+            return Err(KnowledgeError::NotFound(handle.section.clone()));
+        }
+        let span = bytes
+            .get(handle.span.clone())
+            .ok_or_else(|| KnowledgeError::NotFound(handle.section.clone()))?;
+        if blake3::hash(span).to_hex()[..32] != handle.span_digest {
+            return Err(KnowledgeError::NotFound(handle.section.clone()));
+        }
         Ok(HydratedSpan {
             handle: handle.clone(),
             bytes: span.to_vec(),
@@ -608,7 +628,7 @@ impl ReadBinding for ExternalStore {
     async fn findings(
         &self,
         _scope: &ReadScope,
-        _document: &DocumentRef,
+        _version: &DocumentVersion,
     ) -> Result<Vec<Finding>, KnowledgeError> {
         Ok(Vec::new())
     }

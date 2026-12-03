@@ -354,6 +354,10 @@ pub struct SectionHandle {
     pub document: DocumentRef,
     pub version: u64,
     pub section: String,
+    /// Half-open byte range in the pinned version.
+    pub span: std::ops::Range<usize>,
+    /// BLAKE3-128 of the exact span bytes, as lowercase hex.
+    pub span_digest: String,
 }
 
 /// A current view pinned to a head and compiler version.
@@ -523,6 +527,15 @@ pub trait Compiler: Send + Sync {
 // and a caller that needs another grammar version routes to the provider that
 // holds that implementation. S1 ships no product `Compiler` (S2 does).
 
+/// Read operations implemented by a provider rather than an empty projection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadCapabilities {
+    pub search: bool,
+    pub hydrate: bool,
+    pub anchored: bool,
+    pub findings: bool,
+}
+
 /// The read binding. `ensure_view`, `search`, `hydrate`, `anchored` and `findings`
 /// take a [`ReadScope`]; `revalidate` does not. The binding is trusted-only in
 /// S1: it does not verify admission. `ReadScope` is a routing input, not a proof
@@ -531,21 +544,25 @@ pub trait Compiler: Send + Sync {
 /// scope itself.
 #[async_trait]
 pub trait ReadBinding: Send + Sync {
-    /// Ensure a document is projected, then return a current view pinned to its
-    /// head. A tombstoned head answers `NotFound`.
+    fn read_capabilities(&self) -> ReadCapabilities;
+
+    /// Open the admitted version only if it is still the current head.
+    /// A moved head answers `ViewStale`; a requested version ahead of head or a tombstone answers
+    /// `NotFound`.
     async fn ensure_view(
         &self,
         scope: &ReadScope,
-        document: &DocumentRef,
+        version: &DocumentVersion,
     ) -> Result<CurrentView, KnowledgeError>;
 
     /// Re-read a view; `ViewStale` when its head or compiler version moved.
     async fn revalidate(&self, view: &CurrentView) -> Result<(), KnowledgeError>;
 
-    /// Ranked search over the visible candidate set.
+    /// Rank only the admitted versions, applying `limit` after restricting the set.
     async fn search(
         &self,
         scope: &ReadScope,
+        candidates: &[DocumentVersion],
         query: &str,
         limit: usize,
     ) -> Result<Vec<SearchHit>, KnowledgeError>;
@@ -564,10 +581,148 @@ pub trait ReadBinding: Send + Sync {
         handle: &SectionHandle,
     ) -> Result<Vec<AnchoredEntry>, KnowledgeError>;
 
-    /// Findings for a document's current version.
+    /// Findings for exactly the admitted document version.
     async fn findings(
         &self,
         scope: &ReadScope,
-        document: &DocumentRef,
+        version: &DocumentVersion,
     ) -> Result<Vec<Finding>, KnowledgeError>;
+}
+
+/// A host authorization check for discovery or a pinned document version.
+pub enum ReadTarget<'a> {
+    Discovery,
+    /// Check the exact version that the subsequent provider read will use.
+    Version(&'a DocumentVersion),
+}
+
+/// The host re-derives the caller's live grant and the target's visibility.
+#[async_trait]
+pub trait ReadAdmission: Send + Sync {
+    async fn admit(&self, scope: &ReadScope, target: ReadTarget<'_>) -> Result<(), KnowledgeError>;
+    /// Construct the visible candidate set before any provider search.
+    async fn candidates(&self, scope: &ReadScope) -> Result<Vec<DocumentVersion>, KnowledgeError>;
+}
+
+/// Admission boundary around a trusted provider. The host must also revalidate
+/// admission in its release transaction; this wrapper is not a release fence.
+pub struct AdmittedReadBinding<'a> {
+    pub binding: &'a dyn ReadBinding,
+    pub admission: &'a dyn ReadAdmission,
+}
+
+impl AdmittedReadBinding<'_> {
+    async fn admit<'a>(
+        &self,
+        scope: Option<&'a ReadScope>,
+        target: ReadTarget<'_>,
+    ) -> Result<&'a ReadScope, KnowledgeError> {
+        let scope =
+            scope.ok_or_else(|| KnowledgeError::InvalidDocument("missing read scope".into()))?;
+        self.admission.admit(scope, target).await?;
+        Ok(scope)
+    }
+
+    pub async fn ensure_view(
+        &self,
+        scope: Option<&ReadScope>,
+        version: &DocumentVersion,
+    ) -> Result<CurrentView, KnowledgeError> {
+        let scope = self.admit(scope, ReadTarget::Version(version)).await?;
+        let view = self.binding.ensure_view(scope, version).await?;
+        if view.document != version.document || view.head != version.version {
+            return Err(KnowledgeError::ViewStale);
+        }
+        Ok(view)
+    }
+
+    pub async fn revalidate(
+        &self,
+        scope: Option<&ReadScope>,
+        view: &CurrentView,
+    ) -> Result<(), KnowledgeError> {
+        let target = DocumentVersion {
+            document: view.document.clone(),
+            version: view.head,
+        };
+        self.admit(scope, ReadTarget::Version(&target)).await?;
+        self.binding.revalidate(view).await
+    }
+
+    pub async fn search(
+        &self,
+        scope: Option<&ReadScope>,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>, KnowledgeError> {
+        let scope = self.admit(scope, ReadTarget::Discovery).await?;
+        let candidates = self.admission.candidates(scope).await?;
+        let hits = self
+            .binding
+            .search(scope, &candidates, query, limit)
+            .await?;
+        let mut visible = Vec::new();
+        for hit in hits {
+            let target = DocumentVersion {
+                document: hit.handle.document.clone(),
+                version: hit.handle.version,
+            };
+            if !candidates.contains(&target) {
+                return Err(KnowledgeError::ProviderFailed(
+                    "search returned an unadmitted candidate".into(),
+                ));
+            }
+            match self
+                .admission
+                .admit(scope, ReadTarget::Version(&target))
+                .await
+            {
+                Ok(()) => visible.push(hit),
+                Err(KnowledgeError::NotFound(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(visible)
+    }
+
+    pub async fn hydrate(
+        &self,
+        scope: Option<&ReadScope>,
+        handle: &SectionHandle,
+    ) -> Result<HydratedSpan, KnowledgeError> {
+        let target = DocumentVersion {
+            document: handle.document.clone(),
+            version: handle.version,
+        };
+        let scope = self.admit(scope, ReadTarget::Version(&target)).await?;
+        self.binding.hydrate(scope, handle).await
+    }
+
+    pub async fn anchored(
+        &self,
+        scope: Option<&ReadScope>,
+        handle: &SectionHandle,
+    ) -> Result<Vec<AnchoredEntry>, KnowledgeError> {
+        let target = DocumentVersion {
+            document: handle.document.clone(),
+            version: handle.version,
+        };
+        let scope = self.admit(scope, ReadTarget::Version(&target)).await?;
+        self.binding.anchored(scope, handle).await
+    }
+
+    pub async fn findings(
+        &self,
+        scope: Option<&ReadScope>,
+        version: &DocumentVersion,
+    ) -> Result<Vec<Finding>, KnowledgeError> {
+        let scope = self.admit(scope, ReadTarget::Version(version)).await?;
+        let findings = self.binding.findings(scope, version).await?;
+        if findings.iter().any(|finding| {
+            finding.anchor.document != version.document || finding.anchor.version != version.version
+        }) {
+            return Err(KnowledgeError::ViewStale);
+        }
+        Ok(findings)
+    }
 }
