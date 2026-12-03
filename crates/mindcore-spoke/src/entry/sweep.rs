@@ -29,7 +29,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{SecondsFormat, Utc};
-use mindcore_knowledge::store::{operation_id, AttemptState, GitDocumentStore};
+use mindcore_knowledge::store::{operation_id, AttemptState, GitDocumentStore, OperationId};
 use mindcore_spi::knowledge::{AttemptCredential, DocumentRef, DocumentStore, KnowledgeError};
 use mindcore_sqlite::entry::{
     expired_intents_after, read_claim, read_intent, ClaimState, IntentState, WriteIntent,
@@ -177,30 +177,9 @@ impl Sweeper {
             SpokeResult::Ok(store) => store,
             SpokeResult::Reject(reject) => return Err(reject),
         };
-        // The roll-forward moves document heads, so it takes the publication fence the gate and a
-        // guarded row write take: a settlement cannot advance a head between a guarded write's
-        // head check and its commit. The fixture's keys are the store it settles, so no other
-        // tenant's pass can satisfy or block it, and the second key marks the one boundary a held
-        // fence must own: the point a settlement reaches only with the fence in hand.
-        #[cfg(test)]
-        let sweep_key = format!("sweep-settle:{}", db.repo_path.display());
-        #[cfg(test)]
-        gate::park(&sweep_key);
-        let fence = match super::gate::publish_fence(&db.pool).await {
-            SpokeResult::Ok(fence) => fence,
-            SpokeResult::Reject(reject) => return Err(reject),
-        };
-        #[cfg(test)]
-        gate::park(&format!("sweep-settle-entered:{}", db.repo_path.display()));
-        let settled = store.settle_pending();
-        drop(fence);
-        let settled = match settled {
+        let settled = match settle_tenant(&db.pool, &store).await {
             Ok(settled) => settled,
-            Err(error) => {
-                return Err(internal(format!(
-                    "the document store could not settle its decided batches: {error}"
-                )))
-            }
+            Err(reject) => return Err(reject),
         };
         // One tenant's pass owns its settlement list: the same principal and request id can be
         // mid-write in two tenants, and each tenant's settled operations are counted where they
@@ -338,6 +317,30 @@ impl Sweeper {
         }
         Ok(())
     }
+}
+
+/// Roll every decided batch in one tenant forward, under the publication fence (§2.5).
+///
+/// The fence is the tenant's one `BEGIN IMMEDIATE`: it is taken before the pass and dropped once the
+/// heads have moved, so a settlement cannot advance a head between a guarded write's head check and
+/// its commit. This is the single settlement entry — the sweeper's pass and the gate's replay both
+/// call it — and it awaits that fence, so a holder of the tenant's connection sees this future stay
+/// pending until the connection is released.
+pub(crate) async fn settle_tenant(
+    pool: &SqlitePool,
+    store: &GitDocumentStore,
+) -> Result<Vec<OperationId>, SpokeReject> {
+    let fence = match super::gate::publish_fence(pool).await {
+        SpokeResult::Ok(fence) => fence,
+        SpokeResult::Reject(reject) => return Err(reject),
+    };
+    let settled = store.settle_pending();
+    drop(fence);
+    settled.map_err(|error| {
+        internal(format!(
+            "the document store could not settle its decided batches: {error}"
+        ))
+    })
 }
 
 /// Release one observed `staging` intent in the ADR's order (§5.3).
