@@ -676,10 +676,16 @@ async fn a_reanchor_writes_the_owner_through_the_boundary_and_records_the_decisi
 
     let (after, revision) = harness.owner_row("ke_fact").await;
     assert_eq!(revision, 2);
-    assert_eq!(
-        after["source_anchor"]["extensions"]["mindcore"]["document_anchor"],
-        anchor(2, Some("alpha")),
-        "the anchor names the head, and only the anchor moved"
+    let moved = &after["source_anchor"]["extensions"]["mindcore"]["document_anchor"];
+    assert_eq!(moved["collection"], json!(harness.collection));
+    assert_eq!(moved["entry_id"], json!("spec.source"));
+    assert_eq!(moved["version"], json!(2), "the anchor names the head");
+    assert_eq!(moved["section"], json!("alpha"));
+    assert!(
+        moved["generation"]
+            .as_str()
+            .is_some_and(|generation| !generation.is_empty()),
+        "the anchor carries the operation's own write marker: {moved}"
     );
     assert_eq!(
         after["body"], before["body"],
