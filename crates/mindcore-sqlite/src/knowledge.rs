@@ -2626,11 +2626,11 @@ async fn admitted_collections_on(
 /// served admission port hands the provider, so ranking and limiting run only over rows the caller
 /// is admitted to.
 ///
-/// Collection membership is not the whole decision. A document that also carries its own
-/// `knowledge_entries` row is subject to that row's disclosure: a retired row (superseded or
-/// revoked) hides it, and `owner-private` disclosure hides it from every viewpoint but its owner.
-/// A document with no entry row carries no entry-level declaration and is admitted by its
-/// collection alone. Two callers who share one container therefore get the child subsets their own
+/// Collection membership is not the whole decision. A document is admitted only through its own
+/// disclosure record: a retired `knowledge_entries` row (superseded or revoked) hides it,
+/// `owner-private` disclosure hides it from every viewpoint but its owner, and a document with no
+/// entry row has no disclosure record and is not admitted at all — absent-like, exactly as a
+/// hidden item is. Two callers who share one container therefore get the child subsets their own
 /// disclosures admit.
 pub async fn candidate_versions(
     pool: &SqlitePool,
@@ -2686,15 +2686,16 @@ LEFT JOIN knowledge_entries e \
 WHERE d.collection = ?1 \
 ORDER BY d.entry_id";
 
-/// The one document-level disclosure decision: a retired entry row hides the document, and a live
-/// row delegates to the served knowledge predicate at the caller's own viewpoint. A document with
-/// no entry row has no entry-level declaration.
+/// The one document-level disclosure decision: a retired row hides the document, a live row
+/// delegates to the served knowledge predicate at the caller's own viewpoint, and a missing or
+/// undecodable row proves nothing and therefore discloses nothing. A projected document without a
+/// disclosure record is absent-like rather than admitted by its collection.
 fn disclosed_to(payload: Option<&str>, retired: bool, principal: &str) -> bool {
     if retired {
         return false;
     }
     match payload {
-        None => true,
+        None => false,
         Some(payload) => match decode(payload) {
             SpokeResult::Ok(entry) => knowledge_entry_visible_to_viewpoint(&entry, Some(principal)),
             // An undecodable row cannot prove disclosure; it discloses nothing.
@@ -2704,8 +2705,9 @@ fn disclosed_to(payload: Option<&str>, retired: bool, principal: &str) -> bool {
 }
 
 /// The disclosed head of one projected document, on the caller's transaction: `None` when the
-/// document is absent, retired, or not disclosed to `principal`. The hydration and release checks
-/// read it through the same rule [`candidate_versions`] applies before ranking.
+/// document is absent, carries no disclosure record, is retired, or is not disclosed to
+/// `principal`. The hydration and release checks read it through the same rule
+/// [`candidate_versions`] applies before ranking.
 pub async fn disclosed_head_in(
     transaction: &mut Transaction<'_, Sqlite>,
     collection: &str,
@@ -3437,9 +3439,9 @@ mod tests {
     }
 
     /// The candidate set names every projected head the caller may see in the named collections,
-    /// and nothing from a collection outside the set. A document's own live entry row is the
-    /// per-document disclosure: `owner-private` hides it from every other viewpoint, and a retired
-    /// row hides it from everyone, before ranking ever sees it.
+    /// and nothing from a collection outside the set. Admission runs through the document's own
+    /// disclosure record: a missing row is absent-like, `owner-private` hides it from every other
+    /// viewpoint, and a retired row hides it from everyone — before ranking ever sees it.
     #[tokio::test]
     async fn candidate_versions_names_every_disclosed_head_in_the_named_collections() {
         use spoke_schemas::knowledge_entry::{KnowledgeEntryDisclosure, KnowledgeEntryOwner};
@@ -3478,37 +3480,14 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        assert_eq!(
-            named(expect_ok(
-                candidate_versions(&pool, &collections, "p_reader").await,
-                "the candidate set"
-            )),
-            vec![
-                ("mind:spc_wren".to_owned(), "spec.policy".to_owned(), 3),
-                ("mind:spc_wren".to_owned(), "spec.rules".to_owned(), 3),
-                ("shared:design".to_owned(), "spec.brief".to_owned(), 3),
-            ],
-            "every head in the set is named once, ascending by collection then entry"
-        );
-        assert!(
-            expect_ok(
-                candidate_versions(&pool, &["shared:other".to_owned()], "p_reader").await,
-                "another set"
-            )
-            .is_empty(),
-            "a collection outside the set contributes no candidate"
-        );
-
-        // The same container, one child owner-private to another principal.
-        let private = KnowledgeEntry {
+        let plain = |entry_id: &str| KnowledgeEntry {
             adoption_anchor: None,
             body: KnowledgeEntryBody::default(),
-            canonical_name: KnowledgeEntryCanonicalName::try_from("Brief").expect("a name"),
+            canonical_name: KnowledgeEntryCanonicalName::try_from(entry_id.to_owned())
+                .expect("a name"),
             created_at: None,
-            disclosure: Some(
-                KnowledgeEntryDisclosure::from_str("owner-private").expect("a disclosure"),
-            ),
-            entry_id: "spec.brief".to_owned(),
+            disclosure: None,
+            entry_id: entry_id.to_owned(),
             entry_type: "spec".to_owned(),
             extensions: Default::default(),
             modules: Default::default(),
@@ -3519,16 +3498,52 @@ mod tests {
             status: "confirmed".to_owned(),
             updated_at: None,
         };
-        sqlx::query(
-            "INSERT INTO knowledge_entries (collection, entry_id, revision, payload, created_at, \
-             updated_at) VALUES ('shared:design', 'spec.brief', 1, ?, ?, ?)",
-        )
-        .bind(serde_json::to_string(&private).expect("the entry payload"))
-        .bind("2026-12-03T00:00:00.000Z")
-        .bind("2026-12-03T00:00:00.000Z")
-        .execute(&pool)
-        .await
-        .expect("seed the private entry row");
+        let seed_entry = async |collection: &str, entry: KnowledgeEntry| {
+            sqlx::query(
+                "INSERT INTO knowledge_entries (collection, entry_id, revision, payload, \
+                 created_at, updated_at) VALUES (?, ?, 1, ?, ?, ?)",
+            )
+            .bind(collection)
+            .bind(&entry.entry_id)
+            .bind(serde_json::to_string(&entry).expect("the entry payload"))
+            .bind("2026-12-03T00:00:00.000Z")
+            .bind("2026-12-03T00:00:00.000Z")
+            .execute(&pool)
+            .await
+            .expect("seed the entry row");
+        };
+        seed_entry("mind:spc_wren", plain("spec.rules")).await;
+        seed_entry("mind:spc_wren", plain("spec.policy")).await;
+
+        // A projected document with no disclosure record proves nothing: it is not admitted, and
+        // neither its head nor its hydration can be reached.
+        assert_eq!(
+            named(expect_ok(
+                candidate_versions(&pool, &collections, "p_reader").await,
+                "the candidate set"
+            )),
+            vec![
+                ("mind:spc_wren".to_owned(), "spec.policy".to_owned(), 3),
+                ("mind:spc_wren".to_owned(), "spec.rules".to_owned(), 3),
+            ],
+            "a document with no entry row is absent-like, not admitted by its collection"
+        );
+        let mut tx = pool.begin().await.expect("begin");
+        assert_eq!(
+            expect_ok(
+                disclosed_head_in(&mut tx, "shared:design", "spec.brief", "p_reader").await,
+                "a rowless document's head"
+            ),
+            None,
+            "a missing disclosure record discloses nothing"
+        );
+        tx.rollback().await.expect("rollback");
+
+        // The same container, one child owner-private to another principal.
+        let mut private = plain("spec.brief");
+        private.disclosure =
+            Some(KnowledgeEntryDisclosure::from_str("owner-private").expect("a disclosure"));
+        seed_entry("shared:design", private).await;
 
         assert_eq!(
             named(expect_ok(

@@ -147,8 +147,62 @@ impl Harness {
             .expect("seed the shared read row");
     }
 
-    /// Publish `versions` ascending revisions of one document through the store.
+    /// Publish `versions` ascending revisions of one document through the store, with the plain
+    /// disclosure record a visible document carries.
     async fn publish(&self, collection: &str, entry_id: &str, versions: &[&str]) {
+        self.publish_head(collection, entry_id, versions).await;
+        self.seed_entry(collection, entry_id, None, None).await;
+    }
+
+    /// Publish the document head only: a projected document with no disclosure record, which the
+    /// read treats as absent.
+    async fn publish_rowless(&self, collection: &str, entry_id: &str, versions: &[&str]) {
+        self.publish_head(collection, entry_id, versions).await;
+    }
+
+    /// One live entry row for a document: its disclosure record. `disclosure`/`owner` are
+    /// `None` for the ordinary shared declaration.
+    async fn seed_entry(
+        &self,
+        collection: &str,
+        entry_id: &str,
+        disclosure: Option<&str>,
+        owner: Option<&str>,
+    ) {
+        use spoke_schemas::knowledge_entry::{KnowledgeEntryDisclosure, KnowledgeEntryOwner};
+        use std::str::FromStr;
+
+        let entry = KnowledgeEntry {
+            adoption_anchor: None,
+            body: spoke_schemas::knowledge_entry::KnowledgeEntryBody::default(),
+            canonical_name: spoke_schemas::knowledge_entry::KnowledgeEntryCanonicalName::try_from(
+                entry_id.to_owned(),
+            )
+            .expect("a non-empty canonical name"),
+            created_at: None,
+            disclosure: disclosure
+                .map(|value| KnowledgeEntryDisclosure::from_str(value).expect("a disclosure")),
+            entry_id: entry_id.to_owned(),
+            entry_type: "spec".to_owned(),
+            extensions: Default::default(),
+            modules: Default::default(),
+            owner: owner.map(|value| KnowledgeEntryOwner::try_from(value).expect("an owner")),
+            revision: None,
+            schema_version: std::num::NonZeroU64::new(1).expect("non-zero schema"),
+            source_anchor: None,
+            status: "confirmed".to_owned(),
+            updated_at: None,
+        };
+        let mut tx = self.pool.begin().await.expect("begin the entry row");
+        expect_ok(
+            mindcore_sqlite::write_entry(&mut tx, collection, entry, None).await,
+            "the document's disclosure record",
+        );
+        tx.commit().await.expect("commit the entry row");
+    }
+
+    /// Publish `versions` ascending revisions of one document's head through the store.
+    async fn publish_head(&self, collection: &str, entry_id: &str, versions: &[&str]) {
         let document = DocumentRef {
             collection: collection.to_owned(),
             entry_id: entry_id.to_owned(),
@@ -210,7 +264,7 @@ impl Harness {
         };
         let mut tx = self.pool.begin().await.expect("begin the entry row");
         expect_ok(
-            mindcore_sqlite::write_entry(&mut tx, SHARED, entry, None).await,
+            mindcore_sqlite::write_entry(&mut tx, SHARED, entry, Some(1)).await,
             "the document's own entry row",
         );
         tx.commit().await.expect("commit the entry row");
@@ -298,6 +352,56 @@ fn handle_of(collection: &str, entry_id: &str, version: u64, marker: &str) -> Se
         section: section.id.clone(),
         span: section.span.clone(),
         span_digest: section.span_digest.clone(),
+    }
+}
+
+/// Round 2, finding 1: a projected document with no disclosure record proves nothing and is
+/// absent-like — it does not rank, take a limit slot, or hydrate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_document_without_a_disclosure_record_is_absent() {
+    let harness = Harness::open(&[MIND]).await;
+    harness
+        .publish(&collection_of(MIND), "spec.visible", &["alpha"])
+        .await;
+    harness
+        .publish_rowless(&collection_of(MIND), "spec.a_rowless", &["alpha"])
+        .await;
+    harness.project(&collection_of(MIND)).await;
+    harness.grant(MIND, READER, &["knowledge_read"]).await;
+    let served = expect_ok(
+        harness
+            .port()
+            .layered_read(&bound_scope(READER, MIND))
+            .await,
+        "the admitted read",
+    );
+    let scope = served.scope(&collection_of(MIND));
+    let hits = expect_read_ok(
+        served.reader().search(Some(&scope), "keep", 10).await,
+        "the admitted search",
+    );
+    assert_eq!(
+        hit_addresses(&hits),
+        vec![format!("{}/spec.visible#rule", collection_of(MIND))],
+        "a rowless document is absent from ranking"
+    );
+    let first = expect_read_ok(
+        served.reader().search(Some(&scope), "keep", 1).await,
+        "the admitted search under limit one",
+    );
+    assert_eq!(
+        hit_addresses(&first),
+        vec![format!("{}/spec.visible#rule", collection_of(MIND))],
+        "a rowless document that would sort first takes no limit slot"
+    );
+    let rowless = handle_of(&collection_of(MIND), "spec.a_rowless", 1, "alpha");
+    match served.reader().hydrate(Some(&scope), &rowless).await {
+        Err(KnowledgeError::NotFound(label)) => assert_eq!(
+            label,
+            format!("{}/spec.a_rowless", collection_of(MIND)),
+            "the refusal names only the address the caller supplied"
+        ),
+        other => panic!("a rowless document must not hydrate: {other:?}"),
     }
 }
 

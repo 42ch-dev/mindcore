@@ -782,8 +782,8 @@ impl ReadAdmission for SqliteReadAdmission {
 /// filtered after the fact. Bound to one collection, so nothing outside the caller's read set is
 /// even read.
 const ADMITTED_SECTIONS: &str = "\
-SELECT s.entry_id, s.section_id, s.byte_start, s.byte_end, s.span_digest, d.version, \
-       d.commit_sha, si.tokens \
+SELECT s.entry_id, s.section_id, s.kind, s.byte_start, s.byte_end, s.span_digest, d.version, \
+       d.commit_sha, c.compiler_version, si.tokens \
 FROM sections s \
 JOIN section_index si \
   ON si.collection = s.collection AND si.entry_id = s.entry_id \
@@ -833,8 +833,9 @@ impl ProjectionReadBinding {
 
     /// One collection's admitted sections for the pinned versions: the sections the provider may
     /// see, the handle facts they map back to, and a digest of every value ranking reads — the
-    /// pinned version, the commit, the tokens and the span. Two passes that agree on the digest
-    /// ranked the same projection state.
+    /// pinned version, the commit, the compiler stamp, the section kind (retrieval drops reserved
+    /// hard-rule kinds before scoring), the tokens and the span. Two passes that agree on the
+    /// digest ranked the same projection state.
     async fn admitted_sections(
         &self,
         collection: &str,
@@ -863,14 +864,17 @@ impl ProjectionReadBinding {
                 continue;
             }
             let section_id: String = row.get("section_id");
+            let kind: String = row.get("kind");
             let commit: String = row.get("commit_sha");
+            let compiler: String = row.get("compiler_version");
             let tokens: String = row.get("tokens");
             let byte_start: i64 = row.get("byte_start");
             let byte_end: i64 = row.get("byte_end");
             let span_digest: String = row.get("span_digest");
             canonical.push_str(&format!(
-                "{entry_id}\u{1f}{section_id}\u{1f}{version}\u{1f}{commit}\u{1f}{byte_start}\
-                 \u{1f}{byte_end}\u{1f}{span_digest}\u{1f}{tokens}\n"
+                "{entry_id}\u{1f}{section_id}\u{1f}{kind}\u{1f}{version}\u{1f}{commit}\
+                 \u{1f}{compiler}\u{1f}{byte_start}\u{1f}{byte_end}\u{1f}{span_digest}\
+                 \u{1f}{tokens}\n"
             ));
             sections.visible.admit(entry_id.clone(), section_id.clone());
             sections.facts.insert(
@@ -919,7 +923,10 @@ impl ProjectionReadBinding {
             .keys()
             .map(|(collection, _)| (*collection).to_owned())
             .collect();
+        // One query per collection, not one per pinned document: both passes are collection
+        // scoped, so duplicates would only rescan the same rows.
         collections.sort();
+        collections.dedup();
         let mut sets: std::collections::BTreeMap<String, AdmittedSections> =
             std::collections::BTreeMap::new();
         for collection in &collections {
@@ -1718,11 +1725,24 @@ mod tests {
         );
     }
 
-    /// Finding 2: the ranked rows and the returned spans must be one projection state. A
-    /// reprojection with the same section id between the facts pass and the ranking read would
-    /// score one version's tokens under the other version's handle; the read refuses instead.
+    /// Finding 2: the ranked rows and the returned spans must be one projection state. Both a
+    /// version reprojection and a same-version rebuild that changes a section's kind (retrieval
+    /// drops reserved hard-rule kinds before scoring) have to refuse, not re-rank under the old
+    /// handle.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_reprojection_under_the_ranking_read_refuses_instead_of_mixing_versions() {
+    async fn a_projection_move_under_the_ranking_read_refuses_instead_of_mixing_versions() {
+        reprojection_under_ranking_refuses().await;
+        kind_rebuild_under_ranking_refuses().await;
+    }
+
+    /// One tenant, one published `spec.rules` (v1, `alpha`), projected, and the binding over it.
+    async fn ranking_fixture() -> (
+        tempfile::TempDir,
+        Arc<mindcore_knowledge::store::GitDocumentStore>,
+        ProjectionReadBinding,
+        SqlitePool,
+        DocumentRef,
+    ) {
         use mindcore_spi::knowledge::StageRequest;
 
         let dir = tempfile::TempDir::new().expect("temporary root");
@@ -1740,9 +1760,8 @@ mod tests {
             SpokeResult::Reject(reject) => panic!("the tenant store: {reject:?}"),
         };
         let pool = authority.pool.clone();
-        let collection = "mind:spc_wren";
         let document = DocumentRef {
-            collection: collection.to_owned(),
+            collection: "mind:spc_wren".to_owned(),
             entry_id: "spec.rules".to_owned(),
         };
         let attempt = store.begin_attempt().await.expect("an attempt");
@@ -1760,22 +1779,38 @@ mod tests {
             .publish(&attempt, &first)
             .await
             .expect("the first head");
-        match crate::entry::catchup::catch_up_collection(&pool, store.as_ref(), collection).await {
+        match crate::entry::catchup::catch_up_collection(
+            &pool,
+            store.as_ref(),
+            &document.collection,
+        )
+        .await
+        {
             SpokeResult::Ok(_) => {}
-            SpokeResult::Reject(reject) => panic!("the first projection: {reject:?}"),
+            SpokeResult::Reject(reject) => panic!("the projection: {reject:?}"),
         }
-
         let binding = ProjectionReadBinding::new(
             pool.clone(),
             store.clone() as Arc<dyn mindcore_spi::knowledge::DocumentStore>,
         );
+        (dir, store, binding, pool, document)
+    }
+
+    /// Run one search paused between its facts pass and its ranking read; the caller mutates the
+    /// projection under it and answers whether the search refused as it should.
+    async fn search_paused(
+        binding: ProjectionReadBinding,
+        document: &DocumentRef,
+        mutate: impl std::future::Future<Output = ()>,
+    ) -> Result<Vec<SearchHit>, KnowledgeError> {
         let candidates = vec![DocumentVersion {
             document: document.clone(),
             version: 1,
         }];
+        let collection = document.collection.clone();
         let scope = ReadScope {
             mind: "spc_wren".to_owned(),
-            collection: collection.to_owned(),
+            collection,
         };
         let reached = Arc::new(tokio::sync::Barrier::new(2));
         let resume = Arc::new(tokio::sync::Barrier::new(2));
@@ -1786,34 +1821,91 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(10), reached.wait())
             .await
             .expect("the search reached the pause");
-        let second = store
-            .stage(StageRequest {
-                document: &document,
-                path: "docs/spec.rules.md",
-                bytes: &bytes("beta"),
-                expected_base: Some(1),
-                attempt: &attempt,
-            })
-            .await
-            .expect("a staged second version");
-        store
-            .publish(&attempt, &second)
-            .await
-            .expect("the second head");
-        match crate::entry::catchup::catch_up_collection(&pool, store.as_ref(), collection).await {
-            SpokeResult::Ok(_) => {}
-            SpokeResult::Reject(reject) => panic!("the second projection: {reject:?}"),
-        }
+        mutate.await;
         tokio::time::timeout(std::time::Duration::from_secs(10), resume.wait())
             .await
             .expect("the search resumed");
         *RANKING_PAUSE.lock().expect("the probe") = None;
+        search.await.expect("the search task")
+    }
 
-        match search.await.expect("the search task") {
+    /// A second version with the same section id and different tokens and spans.
+    async fn reprojection_under_ranking_refuses() {
+        use mindcore_spi::knowledge::StageRequest;
+
+        let (_dir, store, binding, pool, document) = ranking_fixture().await;
+        let attempt = store.begin_attempt().await.expect("an attempt");
+        let answer = search_paused(binding, &document, async {
+            let second = store
+                .stage(StageRequest {
+                    document: &document,
+                    path: "docs/spec.rules.md",
+                    bytes: &bytes("beta"),
+                    expected_base: Some(1),
+                    attempt: &attempt,
+                })
+                .await
+                .expect("a staged second version");
+            store
+                .publish(&attempt, &second)
+                .await
+                .expect("the second head");
+            match crate::entry::catchup::catch_up_collection(
+                &pool,
+                store.as_ref(),
+                &document.collection,
+            )
+            .await
+            {
+                SpokeResult::Ok(_) => {}
+                SpokeResult::Reject(reject) => panic!("the second projection: {reject:?}"),
+            }
+        })
+        .await;
+        match answer {
             Err(KnowledgeError::ViewStale) => {}
             other => panic!(
                 "a reprojection under the ranking read must refuse, not mix versions: {other:?}"
             ),
+        }
+    }
+
+    /// A same-version, same-commit rebuild that changes the section's kind: the digest must catch
+    /// it, because retrieval drops reserved hard-rule kinds before scoring.
+    async fn kind_rebuild_under_ranking_refuses() {
+        use mindcore_sqlite::projection::{read_document, replace_document, ProjectionRows};
+
+        let (_dir, _store, binding, pool, document) = ranking_fixture().await;
+        let answer = search_paused(binding, &document, async {
+            let stored = match read_document(&pool, &document.collection, &document.entry_id).await
+            {
+                SpokeResult::Ok(Some(stored)) => stored,
+                SpokeResult::Ok(None) => panic!("the fixture's projection"),
+                SpokeResult::Reject(reject) => panic!("the projection read: {reject:?}"),
+            };
+            let cursor = stored.cursor.expect("the fixture's cursor");
+            let mut rows = ProjectionRows {
+                document: stored.document,
+                sections: stored.sections,
+                document_index: stored.document_index,
+                section_index: stored.section_index,
+                vectors: stored.vectors,
+            };
+            for section in &mut rows.sections {
+                section.kind = "rule".to_owned();
+            }
+            match replace_document(&pool, Some(&cursor.fence()), &rows).await {
+                SpokeResult::Ok(true) => {}
+                SpokeResult::Ok(false) => panic!("the kind rebuild was fenced out"),
+                SpokeResult::Reject(reject) => panic!("the kind rebuild: {reject:?}"),
+            }
+        })
+        .await;
+        match answer {
+            Err(KnowledgeError::ViewStale) => {}
+            other => {
+                panic!("a same-version kind rebuild under the ranking read must refuse: {other:?}")
+            }
         }
     }
 
