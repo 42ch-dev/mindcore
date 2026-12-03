@@ -40,7 +40,9 @@ pub struct ProjectionWatermark {
 /// The frame's in-process representation.
 ///
 /// `m1` is the hard part and is byte-identical to Phase 1A; `m1_proc` is the soft-procedure part
-/// that follows it (SPS). The Mod part is empty: the Zero-Mod baseline has no Mod projection producer.
+/// that follows it (SPS). The `M1` Mod part — a `CognitiveMod` projection into the frame — has no
+/// producer: the one shipped Mod seam, [`RetrievalMod`], filters or re-orders `M2` and never
+/// contributes to `M1`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MindFrame {
     pub m0: String,
@@ -55,12 +57,17 @@ pub struct MindFrame {
 }
 
 /// Token accounting under the request's explicit tokenizer and reserve.
+///
+/// A Phase 1A frame carries one `m1` figure: it is read as `m1_hard`, the hard part it metered,
+/// and `m1_proc` defaults to zero.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenMeter {
     pub total: usize,
     pub min_reserve: usize,
     pub m0: usize,
+    #[serde(default, alias = "m1")]
     pub m1_hard: usize,
+    #[serde(default)]
     pub m1_proc: usize,
     pub m2: usize,
     pub m_delta: usize,
@@ -1156,11 +1163,22 @@ mod tests {
         .await;
 
         assert_eq!(frame.m1_proc.len(), 2);
-        assert!(frame.m1_proc[0].oversized);
-        assert!(frame.m1_proc[0].body.is_none());
-        assert_eq!(frame.m1_proc[0].byte_size, oversized.len());
-        assert_eq!(frame.m1_proc[0].handle.version, 1);
-        assert_eq!(frame.m1_proc[0].handle.span_digest, "0".repeat(32));
+        let descriptor = &frame.m1_proc[0];
+        assert_eq!(descriptor.collection, "collection");
+        assert_eq!(descriptor.entry_id, "spec.doc");
+        assert_eq!(descriptor.section_id, "big");
+        assert_eq!(descriptor.kind, "procedure");
+        assert_eq!(descriptor.position, 0);
+        assert!(descriptor.oversized);
+        assert!(descriptor.body.is_none());
+        assert_eq!(descriptor.byte_size, oversized.len());
+        assert_eq!(descriptor.handle.collection, "collection");
+        assert_eq!(descriptor.handle.entry_id, "spec.doc");
+        assert_eq!(descriptor.handle.section_id, "big");
+        assert_eq!(descriptor.handle.version, 1);
+        assert_eq!(descriptor.handle.byte_start, 0);
+        assert_eq!(descriptor.handle.byte_end, oversized.len());
+        assert_eq!(descriptor.handle.span_digest, "0".repeat(32));
         assert!(!frame.m1_proc[1].oversized);
         assert!(frame.m1_proc[1].body.is_some());
         assert!(!frame.completeness_flags.rule_overflow);

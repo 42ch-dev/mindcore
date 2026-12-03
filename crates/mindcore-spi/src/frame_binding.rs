@@ -35,6 +35,8 @@ impl<'de> Deserialize<'de> for Watermark {
 struct MindFrameDto {
     m0: String,
     m1: Vec<FrameRule>,
+    /// Absent in a Phase 1A frame; read as an empty procedure part.
+    #[serde(default)]
     m1_proc: Vec<FrameProcedure>,
     m2: Vec<FrameItem>,
     m_delta: String,

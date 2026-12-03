@@ -33,6 +33,12 @@ The host's authority must require a live `knowledge_read` grant for the named Mi
   contract.
 - `crates/mindcore-spi/src/knowledge/memory.rs` — in-crate `ReadBinding` implementation;
   `readonly.rs` — read-only `DocumentStore` provider, composed into a binding rather than implementing one.
+- `crates/mindcore-spi/src/retrieval.rs` — the reserved `procedure` section kind
+  (`PROCEDURE_KIND`) and its membership predicate (`is_reserved_kind`) beside `HARD_RULE_KINDS`.
+- `crates/mindcore-spi/src/frame.rs` — `B_PROC` and the `M1` procedure part (`FrameProcedure`,
+  `ProcedureHandle`, `MindFrame.m1_proc`).
+- `crates/mindcore-spoke/src/frame_reader.rs` — the procedure read beside the rules, with head and
+  span proof and `unanchored` naming.
 - `crates/mindcore-spi/tests/knowledge_contract/` — contract and admission/version-binding tests.
 - Served-path wiring, candidate-set generation and release revalidation are wp2 work outside SPI.
 
@@ -53,9 +59,13 @@ There is no pipeline object, event bus, seventh stage or new shared-collection c
 ## Change obligations
 
 - A change to admission, the authorized candidate set, the LKR handle fields or refusal codes updates
-  this spec and the owning ADR together and adds a contract test for every binding.
+  this spec and the owning ADR together — `2026-11-27-layered-knowledge-retrieval.md` for the layer
+  contract, `2026-12-02-read-path-supersession-and-revocation.md` for suppression and revocation,
+  and `2026-12-02-soft-procedure-slot.md` for the procedure part — and adds a contract test for
+  every binding.
 - No change may alter `recall_context` public bytes; the masked golden is the guard.
 - A new provider capability updates `ReadCapabilities` and the refusal tests; capabilities never confer
   authority.
-- Supersession, revocation or replay changes require the corresponding contract and replay tests.
+- Supersession, revocation or replay changes follow
+  `2026-12-02-read-path-supersession-and-revocation.md` and require its contract and replay tests.
 - Served-path wiring and release revalidation land with the served-read owner, not in this SPI contract.

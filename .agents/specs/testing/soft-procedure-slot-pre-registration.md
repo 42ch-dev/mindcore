@@ -10,10 +10,10 @@ Covered: the `procedure` section kind; `B_proc`; the tokeniser the budget counts
 `M1` order; the truncation and oversized-descriptor shapes; the `M1_hard` / `M1_proc` meter split;
 the corpus collision scan and its resolution; the Phase 1A exclusion.
 
-Not covered: the Mod part (Zero-Mod has no `CognitiveMod` projection, so the part is empty and no
-producer exists); a procedure Fact `entry_type`; a scene-applicability field; a procedure reserve
-(procedures are truncated, never reserved); automatic migration of soft content into procedures;
-Phase 1B host tuning.
+Not covered: an `M1` Mod part — no kernel `CognitiveMod` frame projection exists; the one shipped
+Mod seam, `RetrievalMod`, filters or re-orders `M2` and never contributes to `M1`; a procedure Fact
+`entry_type`; a scene-applicability field; a procedure reserve (procedures are truncated, never
+reserved); automatic migration of soft content into procedures; Phase 1B host tuning.
 
 ## Position and base
 
@@ -48,12 +48,12 @@ The scan precedes the freeze, by the hard-constraint record's method.
 | Reserved section kind | `procedure` | The grammar's `kind` vocabulary is open; no grammar or compiler change |
 | `B_proc` | `1024` | Tokeniser units of one procedure's serialized frame item |
 | Tokeniser | UTF-8 byte length of the serialized text (`FrameRequest.tokenizer` as `str::len`) | The delivered byte-per-token meter |
-| `M1` order | hard part, then procedure part, then Mod part | SPS; the Mod part is empty under Zero-Mod |
+| `M1` order | hard part, then procedure part, then Mod part | SPS; no `M1` Mod part producer exists, and `RetrievalMod` edits only `M2` |
 | Procedure order | document byte position, then section id; documents by entry id | SPS, reusing the L1 position order |
 | Charge order | after the hard rules, before `M2` | SPS |
 | Part cap | `min(B_proc, B_total − B_min_reserve − M1_hard − M0 − M_delta)` | Procedures never spend the reserve and never halt the frame |
 | Truncation | the first procedure that does not fit and every later one are named `{"procedure": [collection, entry_id, section_id], "continue_at": <byte position>, "handle": <pinned handle>}` | L1 position-order truncation; the handle keeps an omitted procedure hydratable |
-| Oversized descriptor | `{"entry_id", "kind", "byte_size", "oversized": true, "position", "handle": {collection, entry_id, version, section_id, byte_start, byte_end, span_digest}}` where the first procedure alone exceeds `B_proc` | L1 oversized descriptor; the handle hydrates the section at its pinned version |
+| Oversized descriptor | `{"collection": <c>, "entry_id": <e>, "section_id": <s>, "kind": "procedure", "position": <byte position>, "byte_size": <bytes>, "oversized": true, "body": null, "handle": {"collection": <c>, "entry_id": <e>, "version": <u64>, "section_id": <s>, "byte_start": <usize>, "byte_end": <usize>, "span_digest": <32 hex>}}` where the first procedure alone exceeds `B_proc` | L1 oversized descriptor; the handle hydrates the section at its pinned version |
 | Exclusions | a suppressed (superseded or revoked) procedure is not loaded and is named in `suppressed[]`; an unprovable span is not loaded and is named in `unanchored[]` | RPS, CAP, SPS |
 | Meter | `token_meter.m1_hard` and `token_meter.m1_proc` are reported apart | SPS |
 
@@ -88,9 +88,20 @@ code and in this page.
 
 ## Current state
 
-The M19 layered-read contract is merged. Phase 1A frame assembly has one hard `M1` and no procedure
-slot; `B_proc` does not yet exist. This registration freezes `B_proc` before the M20 implementation
-lands and records the collision scan above.
+The slot ships in this head: M20 lands it on `feature/m20-soft-procedure` (feature commit
+`1443122` plus the Critical head-obtainability fix). Present at that head:
+
+- `PROCEDURE_KIND` and `is_reserved_kind` (`crates/mindcore-spi/src/retrieval.rs`);
+- `B_PROC`, `FrameProcedure`, `ProcedureHandle`, `MindFrame.m1_proc` and the `M1_hard` / `M1_proc`
+  meter split (`crates/mindcore-spi/src/frame.rs`);
+- the reader's procedure part with suppression, head and span proof, and `unanchored` naming
+  (`crates/mindcore-spoke/src/frame_reader.rs`);
+- the reserved-kind exclusion in the visible set (`crates/mindcore-runtime/src/frame.rs`) and in
+  retrieval candidates (`crates/mindcore-sqlite/src/retrieval.rs`);
+- the render order hard → procedure → evidence (`crates/mindcore-reference/src/lib.rs`).
+
+At the frozen base `c3a4650` the `procedure` kind, `B_proc` and the procedure part do not exist;
+that is the pre-implementation state this registration is measured from, not the current one.
 
 ## Invariants
 
@@ -101,15 +112,21 @@ lands and records the collision scan above.
 - Superseded/revoked procedures are named in `suppressed[]`.
 - `RetrievalMod` cannot reach procedures; the visible set and retrieval channel exclude the reserved
   kind.
-- The Mod part stays an explicit empty tail until a projection producer exists.
+- No `M1` Mod part is emitted: the one shipped Mod seam, `RetrievalMod`, filters or re-orders `M2`
+  and never contributes to `M1`; a `CognitiveMod` frame projection needs its own registration.
 
 ## Where it lives
 
-- `crates/mindcore-spi/src/frame.rs` — procedure kind, `MindFrame.m1_proc`, token meter split.
-- `crates/mindcore-spi/src/frame_reader.rs` / `crates/mindcore-spoke/src/frame_reader.rs` — procedure
-  loading and unanchored naming.
+- `crates/mindcore-spi/src/retrieval.rs` — `PROCEDURE_KIND` and `is_reserved_kind`, the reserved
+  vocabulary membership beside `HARD_RULE_KINDS`.
+- `crates/mindcore-spi/src/frame.rs` — `B_PROC`, `FrameProcedure`, `ProcedureHandle`,
+  `MindFrame.m1_proc`, the `M1_hard` / `M1_proc` meter split and the packing rule.
+- `crates/mindcore-spoke/src/frame_reader.rs` — procedure loading, head and span proof, and
+  `unanchored` naming.
+- `crates/mindcore-runtime/src/frame.rs` — the reserved-kind exclusion from the visible set.
+- `crates/mindcore-sqlite/src/retrieval.rs` — the reserved-kind exclusion from `M2` candidates.
 - `crates/mindcore-reference/src/lib.rs` — render order hard → procedure → evidence.
-- This file — frozen `B_proc` and the collision scan.
+- This file — the frozen `B_proc`, the collision scan and the pre-registration.
 
 ## Change obligations
 
@@ -117,4 +134,5 @@ lands and records the collision scan above.
   dated registration line with a new value and reason.
 - Hard-part byte parity and the no-procedure-halt rule must have a regression before merge.
 - Phase 1A payloads must not gain `procedure` or `B_proc`.
-- The Mod part is added only with a projection producer and its own registration.
+- A `CognitiveMod` frame projection is added only with its own producer and a new registration;
+  `RetrievalMod` changes never touch `M1`.
