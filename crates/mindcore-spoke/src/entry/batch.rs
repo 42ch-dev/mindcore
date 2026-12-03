@@ -1,0 +1,916 @@
+//! The product batch path: one identity per family, one receipt, and the additive entry points
+//! that write each family through its delivered boundary.
+//!
+//! A batch is one admitted operation writing `n` items of **one** family and answering one
+//! [`BatchReceipt`] in declared list order
+//! (`2026-12-02-batch-production-and-capability-degrade.md`). It adds no fifth boundary and no
+//! cross-family transaction. This module holds the identity and receipt algebra (pure) and the
+//! per-family drivers; the journal statements live beside the write entry's own
+//! (`mindcore_sqlite::batch`).
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use spoke_operations::{jcs_sha256_hex, ScopedKnowledgePort, SpokeReject, SpokeRejectCode, SpokeResult};
+use spoke_schemas::{KnowledgeEntry, Scope};
+
+use mindcore_sqlite::batch::{ItemKey, ItemState, JournalFamily};
+use mindcore_sqlite::TenantDb;
+
+use crate::MindKnowledgePort;
+
+/// `details.reason` of a batch whose identity or item list is outside its domain.
+pub const BATCH_IDENTITY_INVALID: &str = "BATCH_IDENTITY_INVALID";
+
+/// `details.reason` of a second concurrent submission of one batch identity.
+pub const BATCH_IN_FLIGHT: &str = "BATCH_IN_FLIGHT";
+
+/// `details.reason` of a batch identity answered with other bytes.
+pub const REQUEST_DIGEST_MISMATCH: &str = "REQUEST_DIGEST_MISMATCH";
+
+/// The longest `batch_id` and `item_id`, in bytes.
+const MAX_ID_BYTES: usize = 128;
+
+/// The family a batch writes. One batch writes one family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Family {
+    Documents,
+    Facts,
+    Memory,
+    Cognition,
+}
+
+impl Family {
+    /// The family's stable name, as the journal stores it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Documents => "documents",
+            Self::Facts => "facts",
+            Self::Memory => "memory",
+            Self::Cognition => "cognition",
+        }
+    }
+}
+
+/// One batch identity: the caller's token, the family and the correction round.
+///
+/// `correction_round` is `0` for the first production of a set and increments for every
+/// post-import correction; it is part of the identity, so a corrected set is a new identity and
+/// never one `batch_id` over two byte sequences (BPD).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchIdentity {
+    /// Caller-chosen, 1–128 bytes; a consumer's own identifier rides here.
+    pub batch_id: String,
+    pub family: Family,
+    pub correction_round: u32,
+}
+
+impl BatchIdentity {
+    /// `b.` + 64 lowercase hex: sha256 over the JCS canonical form of
+    /// `{"batch_id", "scope_id", "family", "correction_round", "item_id"}`.
+    ///
+    /// `scope_id` is the Mind the batch writes, because one tenant database holds every Mind and
+    /// the document intent key is `(principal_id, request_id)` with no Mind of its own.
+    ///
+    /// `item_id == ""` names the batch itself (the document gate write, the Memory capture); any
+    /// other value names one item and is what an independent retry of that item uses.
+    pub fn request_id(&self, scope_id: &str, item_id: &str) -> SpokeResult<String> {
+        match validate_identity(self) {
+            SpokeResult::Ok(()) => {}
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        }
+        let digest = match digest(&json!({
+            "batch_id": self.batch_id,
+            "scope_id": scope_id,
+            "family": self.family,
+            "correction_round": self.correction_round,
+            "item_id": item_id,
+        })) {
+            SpokeResult::Ok(digest) => digest,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        SpokeResult::Ok(format!("b.{digest}"))
+    }
+}
+
+/// Validate a batch identity; `item_id == ""` is allowed for the batch itself.
+///
+/// A violation refuses the whole batch before any journal row exists.
+pub fn validate_identity(identity: &BatchIdentity) -> SpokeResult<()> {
+    if !identifier_ok(&identity.batch_id) {
+        return invalid(BATCH_IDENTITY_INVALID, "batch_id must be 1 to 128 bytes");
+    }
+    SpokeResult::Ok(())
+}
+
+/// Validate one declared item list: non-empty ids, unique inside the batch.
+pub fn validate_items<'a>(item_ids: impl IntoIterator<Item = &'a str>) -> SpokeResult<()> {
+    let mut seen = std::collections::HashSet::new();
+    for item_id in item_ids {
+        if !identifier_ok(item_id) {
+            return invalid(BATCH_IDENTITY_INVALID, "item_id must be 1 to 128 bytes");
+        }
+        if !seen.insert(item_id) {
+            return invalid(
+                BATCH_IDENTITY_INVALID,
+                "item_id must be unique inside one batch",
+            );
+        }
+    }
+    SpokeResult::Ok(())
+}
+
+fn identifier_ok(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_ID_BYTES
+        && !value.chars().any(|character| character.is_control())
+}
+
+fn digest(value: &Value) -> SpokeResult<String> {
+    match jcs_sha256_hex(value) {
+        SpokeResult::Ok(digest) => SpokeResult::Ok(digest),
+        SpokeResult::Reject(_) => {
+            invalid(BATCH_IDENTITY_INVALID, "the value is not canonicalizable")
+        }
+    }
+}
+
+fn invalid<T>(reason: &str, message: &str) -> SpokeResult<T> {
+    SpokeResult::Reject(SpokeReject {
+        code: SpokeRejectCode::InvalidInput,
+        message: message.to_owned(),
+        details: Some(Map::from_iter([(
+            "reason".to_string(),
+            Value::String(reason.to_owned()),
+        )])),
+    })
+}
+
+/// One item as the item-list digest names it.
+#[derive(Clone, Debug)]
+pub struct ListItem {
+    /// 0-based declared list position.
+    pub position: usize,
+    pub item_id: String,
+    /// The item's operation digest, or `None` for a skipped item.
+    pub digest: Option<String>,
+    /// The skip reason, or `None` for a written item.
+    pub skip: Option<String>,
+}
+
+/// `item_list_digest` over the declared list (`wp1-design.md` §5.1).
+///
+/// Pure: the same inputs answer the same digest on every replay. `batch_id` is deliberately not an
+/// input — the digest names the bytes, the identity names the caller's token, and the pair is what
+/// a conflict is judged on.
+pub fn item_list_digest(
+    family: Family,
+    correction_round: u32,
+    items: &[ListItem],
+) -> SpokeResult<String> {
+    let items: Vec<Value> = items
+        .iter()
+        .map(|item| {
+            json!({
+                "position": item.position,
+                "item_id": item.item_id,
+                "digest": item.digest,
+                "skip": item.skip,
+            })
+        })
+        .collect();
+    digest(&json!({
+        "family": family,
+        "correction_round": correction_round,
+        "items": items,
+    }))
+}
+
+/// Which mechanism answered a batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    /// One decision point (`publish_batch`).
+    Gate,
+    /// One boundary call per item; for facts, memory and cognition this is the native mechanism,
+    /// not a degrade.
+    Sequential,
+}
+
+/// The batch's derived answer (`wp1-design.md` §6). Never stored.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BatchState {
+    Committed,
+    InFlight,
+    Incomplete,
+    Unknown,
+}
+
+/// What the family's boundary committed — the identity every write owes (KPA).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CommittedIdentity {
+    Document {
+        collection: String,
+        entry_id: String,
+        version: u64,
+        commit: String,
+    },
+    Fact {
+        collection: String,
+        entry_id: String,
+        revision: u64,
+    },
+    Candidate {
+        candidate_id: String,
+    },
+    Cognition {
+        record_id: String,
+        append_seq: u64,
+        carrier_revision: u64,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommittedItem {
+    pub position: usize,
+    pub item_id: String,
+    pub identity: CommittedIdentity,
+}
+
+/// Whether an incomplete item may be retried alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Retry {
+    /// A replay of the batch resubmits this item and nothing else.
+    Alone,
+    /// Terminal; a correction is a new identity (conflict, unconfirmed).
+    Never,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefusedItem {
+    pub position: usize,
+    pub item_id: String,
+    /// The wire code the boundary answered, or `None` where the family has none.
+    pub code: Option<String>,
+    pub reason: String,
+    pub retry: Retry,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkippedItem {
+    pub position: usize,
+    pub item_id: String,
+    pub reason: String,
+}
+
+/// The one receipt a batch answers, in the delivered states (BPD §One receipt).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchReceipt {
+    pub batch_id: String,
+    pub family: Family,
+    pub mode: Mode,
+    /// The declared list length, skipped items included.
+    pub n: usize,
+    pub item_list_digest: String,
+    pub correction_round: u32,
+    /// Declared list order.
+    pub committed: Vec<CommittedItem>,
+    /// Declared list order.
+    pub incomplete: Vec<RefusedItem>,
+    /// Declared list order. Every skip carries a reason; nothing is dropped silently.
+    pub skipped: Vec<SkippedItem>,
+    /// Derived on every answer; never stored.
+    pub state: BatchState,
+}
+
+/// The one gate answer that is not per-item (`wp1-design.md` §6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GateAnswer {
+    /// The gate answered committed or incomplete: every target has an outcome.
+    Decided,
+    InFlight,
+    Unknown,
+}
+
+impl BatchReceipt {
+    /// Assemble a receipt and derive its state, asserting the partition every driver owes:
+    /// `committed + incomplete + skipped == n`.
+    pub fn derive(
+        identity: &BatchIdentity,
+        mode: Mode,
+        n: usize,
+        item_list_digest: String,
+        mut committed: Vec<CommittedItem>,
+        mut incomplete: Vec<RefusedItem>,
+        mut skipped: Vec<SkippedItem>,
+        gate: GateAnswer,
+    ) -> SpokeResult<BatchReceipt> {
+        if !matches!(gate, GateAnswer::Decided) {
+            return SpokeResult::Ok(BatchReceipt {
+                batch_id: identity.batch_id.clone(),
+                family: identity.family,
+                mode,
+                n,
+                item_list_digest,
+                correction_round: identity.correction_round,
+                committed: Vec::new(),
+                incomplete: Vec::new(),
+                skipped,
+                state: if matches!(gate, GateAnswer::InFlight) {
+                    BatchState::InFlight
+                } else {
+                    BatchState::Unknown
+                },
+            });
+        }
+        if committed.len() + incomplete.len() + skipped.len() != n {
+            return invalid(
+                BATCH_IDENTITY_INVALID,
+                "the receipt does not partition the declared list",
+            );
+        }
+        committed.sort_by_key(|item| item.position);
+        incomplete.sort_by_key(|item| item.position);
+        skipped.sort_by_key(|item| item.position);
+        let state = if incomplete.is_empty() {
+            BatchState::Committed
+        } else {
+            BatchState::Incomplete
+        };
+        SpokeResult::Ok(BatchReceipt {
+            batch_id: identity.batch_id.clone(),
+            family: identity.family,
+            mode,
+            n,
+            item_list_digest,
+            correction_round: identity.correction_round,
+            committed,
+            incomplete,
+            skipped,
+            state,
+        })
+    }
+}
+
+/// One in-process submission guard per batch identity (`wp1-design.md` §9.6).
+///
+/// A tenant's pool is one connection and the daemon holds a single-instance lock, so one process
+/// is the supported writer per authority. A crashed process leaves no guard behind and the next
+/// call resumes through the family's own classify step.
+static IN_FLIGHT: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+
+struct Submission(Option<String>);
+
+impl Drop for Submission {
+    fn drop(&mut self) {
+        let Some(key) = self.0.take() else {
+            return;
+        };
+        let mut in_flight = IN_FLIGHT
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        in_flight.remove(&key);
+    }
+}
+
+fn submit(key: String) -> SpokeResult<Submission> {
+    let mut in_flight = IN_FLIGHT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !in_flight.insert(key.clone()) {
+        return SpokeResult::Reject(SpokeReject {
+            code: SpokeRejectCode::RevisionConflict,
+            message: "this batch identity is already being submitted".to_owned(),
+            details: Some(Map::from_iter([(
+                "reason".to_string(),
+                Value::String(BATCH_IN_FLIGHT.to_owned()),
+            )])),
+        });
+    }
+    SpokeResult::Ok(Submission(Some(key)))
+}
+
+fn submission_key(principal_id: &str, scope_id: &str, identity: &BatchIdentity) -> String {
+    format!(
+        "{principal_id}:{scope_id}:{}:{}:{}",
+        identity.family.name(),
+        identity.batch_id,
+        identity.correction_round
+    )
+}
+
+/// One Fact a batch writes.
+#[derive(Clone, Debug)]
+pub struct FactItem {
+    pub item_id: String,
+    pub entry: KnowledgeEntry,
+    pub base: Option<u64>,
+}
+
+/// `n` Fact puts under one identity (`wp1-design.md` §10.2).
+///
+/// Every item is attempted; an item the journal cannot attribute is reported and never retried
+/// automatically. Resume reads the journal row and, for a `prepared` row, the Fact itself.
+pub async fn facts(
+    port: &MindKnowledgePort,
+    authority: &TenantDb,
+    principal_id: &str,
+    scope: &Scope,
+    identity: &BatchIdentity,
+    items: &[FactItem],
+) -> SpokeResult<BatchReceipt> {
+    if identity.family != Family::Facts {
+        return invalid(BATCH_IDENTITY_INVALID, "the identity names another family");
+    }
+    let mut ids = Vec::with_capacity(items.len());
+    for item in items {
+        ids.push(item.item_id.as_str());
+    }
+    match validate_items(ids) {
+        SpokeResult::Ok(()) => {}
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    }
+    let collection = match mindcore_sqlite::minds::registered_collection(
+        &authority.pool,
+        scope.scope_id.as_str(),
+    )
+    .await
+    {
+        SpokeResult::Ok(Some(collection)) => collection,
+        SpokeResult::Ok(None) => return not_authorized(),
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    let _submission = match submit(submission_key(principal_id, scope.scope_id.as_str(), identity)) {
+        SpokeResult::Ok(submission) => submission,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    let mut prepared = Vec::with_capacity(items.len());
+    let mut declared = Vec::with_capacity(items.len());
+    for (position, item) in items.iter().enumerate() {
+        let expected_version = item.base.map_or(1, |base| base + 1);
+        let payload_digest = match as_stored_digest(&item.entry) {
+            SpokeResult::Ok(digest) => digest,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let request_id = match identity.request_id(scope.scope_id.as_str(), item.item_id.as_str())
+        {
+            SpokeResult::Ok(request_id) => request_id,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        declared.push(DeclaredItem {
+            position,
+            item_id: item.item_id.clone(),
+            request_id,
+            item_digest: payload_digest.clone(),
+            skip: None,
+        });
+        prepared.push(fact_evidence(
+            &collection,
+            item.entry.entry_id.as_str(),
+            item.base,
+            expected_version,
+            &payload_digest,
+        ));
+    }
+    let list_digest = match declared_digest(identity, &declared) {
+        SpokeResult::Ok(digest) => digest,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    match admit(principal_id, scope, identity, JournalFamily::Facts, &declared, &prepared, &list_digest, &authority.pool).await {
+        SpokeResult::Ok(()) => {}
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    }
+    let rows = match mindcore_sqlite::batch::read_batch(
+        &authority.pool,
+        principal_id,
+        scope.scope_id.as_str(),
+        JournalFamily::Facts,
+        identity.batch_id.as_str(),
+        i64::from(identity.correction_round),
+    )
+    .await
+    {
+        SpokeResult::Ok(rows) => rows,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    let mut committed = Vec::with_capacity(items.len());
+    let mut incomplete = Vec::new();
+    for (position, item) in items.iter().enumerate() {
+        let Some(row) = rows.get(position) else {
+            return internal("the journal lost a declared item");
+        };
+        let key = ItemKey {
+            principal_id,
+            scope_id: scope.scope_id.as_str(),
+            family: JournalFamily::Facts,
+            batch_id: identity.batch_id.as_str(),
+            correction_round: i64::from(identity.correction_round),
+            position: position as i64,
+        };
+        let entry_id = item.entry.entry_id.as_str().to_owned();
+        match row.state {
+            ItemState::Settled => {
+                let Some(revision) = evidence_revision(&row.evidence) else {
+                    return internal("a settled journal row carries no revision");
+                };
+                committed.push(CommittedItem {
+                    position,
+                    item_id: item.item_id.clone(),
+                    identity: CommittedIdentity::Fact {
+                        collection: collection.clone(),
+                        entry_id,
+                        revision,
+                    },
+                });
+                continue;
+            }
+            ItemState::Conflict | ItemState::Unconfirmed => {
+                incomplete.push(RefusedItem {
+                    position,
+                    item_id: item.item_id.clone(),
+                    code: None,
+                    reason: row.state.name().to_owned(),
+                    retry: Retry::Never,
+                });
+                continue;
+            }
+            ItemState::Prepared | ItemState::Refused => {}
+        }
+        if row.state == ItemState::Refused {
+            match mindcore_sqlite::batch::settle_item(
+                &authority.pool,
+                &key,
+                ItemState::Prepared,
+                &prepared[position],
+            )
+            .await
+            {
+                SpokeResult::Ok(true) => {}
+                SpokeResult::Ok(false) => {
+                    return internal("the journal row moved under this call")
+                }
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            }
+        }
+        let expected_version = item.base.map_or(1, |base| base + 1);
+        let payload_digest = declared[position]
+            .item_digest
+            .clone();
+        match classify_fact(
+            &authority.pool,
+            &collection,
+            &entry_id,
+            expected_version,
+            &payload_digest,
+        )
+        .await
+        {
+            SpokeResult::Ok(FactClassification::Settled(revision)) => {
+                let mut evidence = prepared[position].clone();
+                evidence.insert("revision".to_owned(), json!(revision));
+                match settle(&authority.pool, &key, ItemState::Settled, &evidence).await {
+                    SpokeResult::Ok(()) => {}
+                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                }
+                committed.push(CommittedItem {
+                    position,
+                    item_id: item.item_id.clone(),
+                    identity: CommittedIdentity::Fact {
+                        collection: collection.clone(),
+                        entry_id: entry_id.clone(),
+                        revision,
+                    },
+                });
+            }
+            SpokeResult::Ok(FactClassification::Conflict(observed)) => {
+                let mut evidence = prepared[position].clone();
+                evidence.insert("observed_revision".to_owned(), json!(observed));
+                match settle(&authority.pool, &key, ItemState::Conflict, &evidence).await {
+                    SpokeResult::Ok(()) => {}
+                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                }
+                incomplete.push(RefusedItem {
+                    position,
+                    item_id: item.item_id.clone(),
+                    code: None,
+                    reason: "conflict".to_owned(),
+                    retry: Retry::Never,
+                });
+            }
+            SpokeResult::Ok(FactClassification::Unconfirmed(observed)) => {
+                let mut evidence = prepared[position].clone();
+                evidence.insert(
+                    "observed_revision".to_owned(),
+                    observed.map_or(Value::Null, |revision| json!(revision)),
+                );
+                match settle(&authority.pool, &key, ItemState::Unconfirmed, &evidence).await {
+                    SpokeResult::Ok(()) => {}
+                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                }
+                incomplete.push(RefusedItem {
+                    position,
+                    item_id: item.item_id.clone(),
+                    code: None,
+                    reason: "unconfirmed".to_owned(),
+                    retry: Retry::Never,
+                });
+            }
+            SpokeResult::Ok(FactClassification::NotWritten) => {
+                match port
+                    .put_scoped_knowledge_entry(scope, item.entry.clone(), item.base)
+                    .await
+                {
+                    SpokeResult::Ok(stored) => {
+                        let revision = stored.revision.unwrap_or(expected_version);
+                        let mut evidence = prepared[position].clone();
+                        evidence.insert("revision".to_owned(), json!(revision));
+                        match settle(&authority.pool, &key, ItemState::Settled, &evidence).await {
+                            SpokeResult::Ok(()) => {}
+                            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                        }
+                        committed.push(CommittedItem {
+                            position,
+                            item_id: item.item_id.clone(),
+                            identity: CommittedIdentity::Fact {
+                                collection: collection.clone(),
+                                entry_id,
+                                revision,
+                            },
+                        });
+                    }
+                    SpokeResult::Reject(reject) => {
+                        let mut evidence = prepared[position].clone();
+                        evidence.insert(
+                            "code".to_owned(),
+                            Value::String(reject.code.as_str().to_owned()),
+                        );
+                        evidence.insert("reason".to_owned(), Value::String(reject.message.clone()));
+                        match settle(&authority.pool, &key, ItemState::Refused, &evidence).await {
+                            SpokeResult::Ok(()) => {}
+                            SpokeResult::Reject(error) => return SpokeResult::Reject(error),
+                        }
+                        incomplete.push(RefusedItem {
+                            position,
+                            item_id: item.item_id.clone(),
+                            code: Some(reject.code.as_str().to_owned()),
+                            reason: reject.message,
+                            retry: Retry::Alone,
+                        });
+                    }
+                }
+            }
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        }
+    }
+    BatchReceipt::derive(
+        identity,
+        Mode::Sequential,
+        items.len(),
+        list_digest,
+        committed,
+        incomplete,
+        Vec::new(),
+        GateAnswer::Decided,
+    )
+}
+
+/// One item as the drivers declare it to the journal.
+struct DeclaredItem {
+    position: usize,
+    item_id: String,
+    request_id: String,
+    item_digest: String,
+    skip: Option<String>,
+}
+
+fn declared_digest(identity: &BatchIdentity, declared: &[DeclaredItem]) -> SpokeResult<String> {
+    let list: Vec<ListItem> = declared
+        .iter()
+        .map(|item| ListItem {
+            position: item.position,
+            item_id: item.item_id.clone(),
+            digest: if item.skip.is_some() {
+                None
+            } else {
+                Some(item.item_digest.clone())
+            },
+            skip: item.skip.clone(),
+        })
+        .collect();
+    item_list_digest(identity.family, identity.correction_round, &list)
+}
+
+/// J1 for one batch: admit every declared non-skipped row, or resume an admitted batch.
+///
+/// A taken identity re-reads one row: an equal list digest is a resume, a different one is
+/// `IDEMPOTENCY_CONFLICT` before any boundary call.
+async fn admit(
+    principal_id: &str,
+    scope: &Scope,
+    identity: &BatchIdentity,
+    family: JournalFamily,
+    declared: &[DeclaredItem],
+    prepared: &[Map<String, Value>],
+    list_digest: &str,
+    pool: &sqlx::SqlitePool,
+) -> SpokeResult<()> {
+    let scope_id = scope.scope_id.as_str();
+    let mut rows = Vec::with_capacity(declared.len());
+    for item in declared {
+        if item.skip.is_some() {
+            continue;
+        }
+        let Some(evidence) = prepared.get(item.position) else {
+            return internal("the journal evidence is missing for a declared item");
+        };
+        rows.push(mindcore_sqlite::batch::NewItem {
+            principal_id,
+            scope_id,
+            family,
+            batch_id: identity.batch_id.as_str(),
+            correction_round: i64::from(identity.correction_round),
+            position: item.position as i64,
+            item_id: item.item_id.as_str(),
+            request_id: item.request_id.as_str(),
+            item_digest: item.item_digest.as_str(),
+            list_digest,
+            evidence,
+        });
+    }
+    if rows.is_empty() {
+        return SpokeResult::Ok(());
+    }
+    match mindcore_sqlite::batch::admit_batch(pool, &rows).await {
+        SpokeResult::Ok(mindcore_sqlite::batch::Admit::Fresh) => SpokeResult::Ok(()),
+        SpokeResult::Ok(mindcore_sqlite::batch::Admit::Existing(row)) => {
+            if row.list_digest == list_digest && row.family == family {
+                SpokeResult::Ok(())
+            } else {
+                idempotency_conflict()
+            }
+        }
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
+}
+
+fn fact_evidence(
+    collection: &str,
+    entry_id: &str,
+    base: Option<u64>,
+    expected_version: u64,
+    payload_digest: &str,
+) -> Map<String, Value> {
+    Map::from_iter([
+        ("collection".to_owned(), json!(collection)),
+        ("entry_id".to_owned(), json!(entry_id)),
+        ("base".to_owned(), base.map_or(Value::Null, |base| json!(base))),
+        ("expected_version".to_owned(), json!(expected_version)),
+        ("payload_digest".to_owned(), json!(payload_digest)),
+    ])
+}
+
+fn evidence_revision(evidence: &Map<String, Value>) -> Option<u64> {
+    evidence.get("revision").and_then(Value::as_u64)
+}
+
+async fn settle(
+    pool: &sqlx::SqlitePool,
+    key: &mindcore_sqlite::batch::ItemKey<'_>,
+    state: ItemState,
+    evidence: &Map<String, Value>,
+) -> SpokeResult<()> {
+    match mindcore_sqlite::batch::settle_item(pool, key, state, evidence).await {
+        SpokeResult::Ok(true) => SpokeResult::Ok(()),
+        SpokeResult::Ok(false) => internal("the journal row moved under this call"),
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
+}
+
+/// The three-way comparison of `wp1-design.md` §9.3.
+enum FactClassification {
+    NotWritten,
+    Settled(u64),
+    Conflict(u64),
+    Unconfirmed(Option<u64>),
+}
+
+async fn classify_fact(
+    pool: &sqlx::SqlitePool,
+    collection: &str,
+    entry_id: &str,
+    expected_version: u64,
+    payload_digest: &str,
+) -> SpokeResult<FactClassification> {
+    let mut transaction = match pool.begin().await {
+        Ok(transaction) => transaction,
+        Err(_) => return internal("mind storage is unavailable"),
+    };
+    let stored = match mindcore_sqlite::batch::read_fact(&mut transaction, collection, entry_id)
+        .await
+    {
+        SpokeResult::Ok(stored) => stored,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    let ancestor = match &stored {
+        Some((revision, _)) if *revision != expected_version => {
+            match mindcore_sqlite::batch::read_fact_ancestor(
+                &mut transaction,
+                collection,
+                entry_id,
+                expected_version,
+            )
+            .await
+            {
+                SpokeResult::Ok(ancestor) => ancestor,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            }
+        }
+        _ => None,
+    };
+    if let Err(error) = transaction.commit().await {
+        return internal(format!("the Fact read could not commit: {error}"));
+    }
+    let Some((revision, payload)) = stored else {
+        return SpokeResult::Ok(FactClassification::NotWritten);
+    };
+    let observed = Some(revision);
+    if revision == expected_version {
+        return match stored_digest(&payload) {
+            SpokeResult::Ok(digest) if digest == payload_digest => {
+                SpokeResult::Ok(FactClassification::Settled(expected_version))
+            }
+            SpokeResult::Ok(_) => SpokeResult::Ok(FactClassification::Conflict(revision)),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        };
+    }
+    match ancestor {
+        Some(payload) => match stored_digest(&payload) {
+            SpokeResult::Ok(digest) if digest == payload_digest => {
+                SpokeResult::Ok(FactClassification::Settled(expected_version))
+            }
+            SpokeResult::Ok(_) => SpokeResult::Ok(FactClassification::Conflict(revision)),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        },
+        None => SpokeResult::Ok(FactClassification::Unconfirmed(observed)),
+    }
+}
+
+/// The digest of one stored payload, normalized to the shape the writer submitted.
+fn stored_digest(payload: &str) -> SpokeResult<String> {
+    let entry: KnowledgeEntry = match serde_json::from_str(payload) {
+        Ok(entry) => entry,
+        Err(error) => return internal(format!("a stored entry is unreadable: {error}")),
+    };
+    as_stored_digest(&entry)
+}
+
+/// The digest of an entry as the boundary stores it: `revision` and `created_at` removed and a
+/// carrier's `modules.cognition.records` empty, so the submitted entry and the stored payload
+/// digest to one value (`wp1-design.md` §9.3).
+fn as_stored_digest(entry: &KnowledgeEntry) -> SpokeResult<String> {
+    let mut value = match serde_json::to_value(entry) {
+        Ok(value) => value,
+        Err(error) => return internal(format!("the entry could not be encoded: {error}")),
+    };
+    if let Some(object) = value.as_object_mut() {
+        object.remove("revision");
+        object.remove("created_at");
+        if let Some(modules) = object.get_mut("modules").and_then(Value::as_object_mut) {
+            if let Some(cognition) = modules.get_mut("cognition").and_then(Value::as_object_mut) {
+                cognition.insert("records".to_owned(), Value::Array(Vec::new()));
+            }
+        }
+    }
+    digest(&value)
+}
+
+fn idempotency_conflict<T>() -> SpokeResult<T> {
+    SpokeResult::Reject(SpokeReject {
+        code: SpokeRejectCode::IdempotencyConflict,
+        message: "this batch identity already holds different bytes".to_owned(),
+        details: Some(Map::from_iter([(
+            "reason".to_string(),
+            Value::String(REQUEST_DIGEST_MISMATCH.to_owned()),
+        )])),
+    })
+}
+
+fn not_authorized<T>() -> SpokeResult<T> {
+    SpokeResult::Reject(SpokeReject {
+        code: SpokeRejectCode::NotAuthorized,
+        message: "the caller is not admitted to this Mind".to_owned(),
+        details: None,
+    })
+}
+
+fn internal<T>(message: impl Into<String>) -> SpokeResult<T> {
+    SpokeResult::Reject(SpokeReject {
+        code: SpokeRejectCode::InternalError,
+        message: message.into(),
+        details: None,
+    })
+}

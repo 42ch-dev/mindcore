@@ -3,6 +3,7 @@
 
 pub mod activation;
 pub mod authority;
+pub mod batch;
 pub mod catchup;
 pub mod container;
 pub mod deps;
