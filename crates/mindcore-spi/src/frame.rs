@@ -40,7 +40,7 @@ pub struct ProjectionWatermark {
 /// The frame's in-process representation.
 ///
 /// `m1` is the hard part and is byte-identical to Phase 1A; `m1_proc` is the soft-procedure part
-/// that follows it (SPS). The `M1` Mod part — a `CognitiveMod` projection into the frame — has no
+/// that follows it (SPS). The `M1` Mod part — a cognitive-mod projection into the frame — has no
 /// producer: the one shipped Mod seam, [`RetrievalMod`], filters or re-orders `M2` and never
 /// contributes to `M1`.
 #[derive(Clone, Debug, PartialEq)]
