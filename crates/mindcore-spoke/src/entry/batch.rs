@@ -1203,7 +1203,12 @@ pub async fn documents(
     // it, so a gate run under a list the fallback already declared — or the reverse — conflicts
     // and writes nothing.
     match port
-        .declare_documents(scope, identity, &request_digest)
+        .declare_documents(
+            scope,
+            identity,
+            &request_digest,
+            mindcore_sqlite::batch::GATE_MECHANISM,
+        )
         .await
     {
         SpokeResult::Ok(()) => {}
@@ -1405,6 +1410,11 @@ pub fn documents_declared_digest(
 /// side owns only the name, the bytes and the answer.
 pub const BATCH_FEATURE: &str = "batch";
 
+/// `details.reason` when a batch identity is submitted to the mechanism that does not own its
+/// declaration: the identity runs where it was first bound, and the caller resumes there or
+/// corrects under a new identity.
+pub const BATCH_MECHANISM_MISMATCH: &str = "BATCH_MECHANISM_MISMATCH";
+
 /// The capability a sequence cannot honour: all-or-nothing publication (`require_atomic`).
 pub const ATOMIC_CAPABILITY: &str = "knowledge.publish.atomic";
 
@@ -1457,12 +1467,13 @@ impl BatchRequirement {
 /// decision point did not have.
 ///
 /// The complete declaration is bound before the first item is written, in the same record the gate
-/// run binds before its decision point: a replay of the same declaration — from either mechanism —
-/// answers, and `IDEMPOTENCY_CONFLICT` answers any other, so one identity never names two lists
-/// and a reused identity writes nothing. The record fixes identity to declaration only; it is not
-/// a resume authority, and no receipt crosses mechanisms: a set started on one mechanism keeps
-/// that mechanism's own per-item and batch records, and an item the other mechanism already
-/// published is answered by the delivered boundary rules, never replayed from a foreign receipt.
+/// run binds before its decision point: a replay of the same declaration answers, and
+/// `IDEMPOTENCY_CONFLICT` answers any other, so one identity never names two lists and a reused
+/// identity writes nothing — including against a gate intent an upgraded store already carries,
+/// which the record is coordinated with. The record fixes identity to declaration and to its
+/// running mechanism: an identity another mechanism bound answers `BATCH_MECHANISM_MISMATCH`, so a
+/// set is never run twice over. It is not a resume authority, and no receipt crosses mechanisms: a
+/// set started on one mechanism keeps that mechanism's own per-item and batch records.
 ///
 /// Each item is one ordinary single put through the same gate, under the item's own derived
 /// request id ([`BatchIdentity::request_id`]) — the same identity the single-item retry of
@@ -1534,7 +1545,12 @@ pub async fn documents_fallback(
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
     match split
-        .declare_documents(scope, identity, &request_digest)
+        .declare_documents(
+            scope,
+            identity,
+            &request_digest,
+            mindcore_sqlite::batch::SEQUENCE_MECHANISM,
+        )
         .await
     {
         SpokeResult::Ok(()) => {}

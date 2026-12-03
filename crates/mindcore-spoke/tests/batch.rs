@@ -1074,6 +1074,7 @@ mod documents {
     use mindcore_spoke::entry::batch::{
         documents, documents_declared_digest, documents_fallback, BatchIdentity, BatchRequirement,
         CommittedIdentity, DocumentItem, Retry, ATOMIC_CAPABILITY, BATCH_CAPABILITY,
+        BATCH_MECHANISM_MISMATCH,
     };
     use mindcore_spoke::entry::intent::REQUEST_DIGEST_MISMATCH;
     use mindcore_spoke::entry::split::SplitKnowledgePort;
@@ -2080,6 +2081,173 @@ mod documents {
         assert_eq!(reason(&loser), Some(REQUEST_DIGEST_MISMATCH));
         assert_eq!(head(&fixture, "spec.alpha").await.is_some(), gate_won);
         assert_eq!(head(&fixture, "spec.beta").await.is_some(), sequence_won);
+    }
+
+    /// The store an upgrade inherits: the gate ran under this identity before the declaration
+    /// table existed, so only the gate's own write intent carries the declaration.
+    async fn forget_declarations(fixture: &Fixture, batch_id: &str) {
+        sqlx::query("DELETE FROM batch_declarations WHERE batch_id = ?")
+            .bind(batch_id)
+            .execute(&fixture.pool)
+            .await
+            .expect("forget the declaration");
+    }
+
+    #[tokio::test]
+    async fn an_upgraded_store_refuses_a_changed_declaration_against_its_gate_intent() {
+        let fixture = open().await;
+        let batch = identity("upgrade-changed");
+        let first = expect_ok(
+            documents(
+                &fixture.split,
+                &scope(),
+                &batch,
+                &[item("spec.alpha", "one")],
+                None,
+            )
+            .await,
+            "the pre-upgrade gate run",
+        );
+        forget_declarations(&fixture, &batch.batch_id).await;
+        // The fallback binds no declaration over the recorded one: the same identity with another
+        // item refuses against the gate's intent, and the added item is never written.
+        let grown = vec![item("spec.alpha", "one"), item("spec.beta", "two")];
+        let reject = expect_refused(
+            documents_fallback(
+                &fixture.split,
+                &scope(),
+                &batch,
+                &grown,
+                None,
+                BatchRequirement::PerItem,
+            )
+            .await,
+            "the grown sequence after the upgrade",
+        );
+        assert_eq!(
+            reject.code,
+            spoke_operations::SpokeRejectCode::IdempotencyConflict
+        );
+        assert_eq!(reason(&reject), Some(REQUEST_DIGEST_MISMATCH));
+        assert!(
+            head(&fixture, "spec.beta").await.is_none(),
+            "the added item was not written"
+        );
+        // A changed gate submission refuses too — and the identity is not pinned to the refused
+        // bytes: the original declaration still answers its recorded receipt.
+        let reject = expect_refused(
+            documents(&fixture.split, &scope(), &batch, &grown, None).await,
+            "the grown gate run after the upgrade",
+        );
+        assert_eq!(
+            reject.code,
+            spoke_operations::SpokeRejectCode::IdempotencyConflict
+        );
+        let replay = expect_ok(
+            documents(
+                &fixture.split,
+                &scope(),
+                &batch,
+                &[item("spec.alpha", "one")],
+                None,
+            )
+            .await,
+            "the original replay after the upgrade",
+        );
+        assert_eq!(replay, first, "the recorded receipt answers the replay");
+        assert_eq!(head(&fixture, "spec.alpha").await.expect("head").version, 1);
+    }
+
+    #[tokio::test]
+    async fn an_upgraded_store_sequence_does_not_rerun_a_gate_submitted_identity() {
+        let fixture = open().await;
+        let batch = identity("upgrade-sequence");
+        expect_ok(
+            documents(
+                &fixture.split,
+                &scope(),
+                &batch,
+                &[item("spec.alpha", "one")],
+                None,
+            )
+            .await,
+            "the pre-upgrade gate run",
+        );
+        forget_declarations(&fixture, &batch.batch_id).await;
+        // The sequence may not take an identity the gate submitted and published: the declaration
+        // is adopted from the gate's intent, and the other mechanism refuses by name instead of
+        // writing over the published document.
+        let reject = expect_refused(
+            documents_fallback(
+                &fixture.split,
+                &scope(),
+                &batch,
+                &[item("spec.alpha", "one")],
+                None,
+                BatchRequirement::PerItem,
+            )
+            .await,
+            "the sequence over the gate identity",
+        );
+        assert_eq!(
+            reject.code,
+            spoke_operations::SpokeRejectCode::RevisionConflict
+        );
+        assert_eq!(reason(&reject), Some(BATCH_MECHANISM_MISMATCH));
+        assert_eq!(head(&fixture, "spec.alpha").await.expect("head").version, 1);
+    }
+
+    #[tokio::test]
+    async fn an_identity_runs_on_the_mechanism_that_bound_it() {
+        let fixture = open().await;
+        let batch = identity("cross-owner");
+        // The sequence binds the identity; a gate run of the same list refuses instead of
+        // publishing a second version over the sequence's document.
+        expect_ok(
+            documents_fallback(
+                &fixture.split,
+                &scope(),
+                &batch,
+                &[item("spec.alpha", "one")],
+                None,
+                BatchRequirement::PerItem,
+            )
+            .await,
+            "the sequence",
+        );
+        assert_eq!(head(&fixture, "spec.alpha").await.expect("head").version, 1);
+        let reject = expect_refused(
+            documents(
+                &fixture.split,
+                &scope(),
+                &batch,
+                &[item("spec.alpha", "one")],
+                None,
+            )
+            .await,
+            "the gate re-run",
+        );
+        assert_eq!(
+            reject.code,
+            spoke_operations::SpokeRejectCode::RevisionConflict
+        );
+        assert_eq!(reason(&reject), Some(BATCH_MECHANISM_MISMATCH));
+        assert_eq!(head(&fixture, "spec.alpha").await.expect("head").version, 1);
+        // The bound mechanism keeps the identity: its own replay answers as before.
+        let replay = expect_ok(
+            documents_fallback(
+                &fixture.split,
+                &scope(),
+                &batch,
+                &[item("spec.alpha", "one")],
+                None,
+                BatchRequirement::PerItem,
+            )
+            .await,
+            "the sequence replay",
+        );
+        assert_eq!(replay.state, BatchState::Committed);
+        assert_eq!(head(&fixture, "spec.alpha").await.expect("head").version, 1);
     }
 
     #[tokio::test]

@@ -24,6 +24,12 @@ macro_rules! ok {
     };
 }
 
+/// The mechanism column value of a declaration bound by the batch gate run.
+pub const GATE_MECHANISM: &str = "gate";
+
+/// The mechanism column value of a declaration bound by the sequential fallback.
+pub const SEQUENCE_MECHANISM: &str = "sequence";
+
 /// The families whose boundary answers no request receipt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum JournalFamily {
@@ -227,43 +233,66 @@ pub async fn admit_batch(pool: &SqlitePool, rows: &[NewItem<'_>]) -> SpokeResult
 
 /// One batch identity's declared operation: the digest over its declared list and fence.
 ///
-/// A sequential fallback binds this before it writes its first item, so one batch identity names
-/// one declaration; a replay of the same declaration resumes and a different one is refused having
-/// written nothing.
+/// A document batch binds this before it writes — the gate run before its decision point, the
+/// sequential fallback before its first item — so one batch identity names one declaration and one
+/// executing mechanism. `gate_request_id` names the batch's own gate request id: a batch that ran
+/// through the gate before the declaration table existed (an upgraded store) declared through its
+/// write intent, and the first declaration after the upgrade must be coordinated with that record
+/// rather than bound beside it.
 pub struct Declaration<'a> {
     pub principal_id: &'a str,
     pub scope_id: &'a str,
     pub batch_id: &'a str,
     pub correction_round: i64,
     pub request_digest: &'a str,
+    /// The mechanism asking to bind: [`GATE_MECHANISM`] or [`SEQUENCE_MECHANISM`].
+    pub mechanism: &'a str,
+    /// The batch's own gate request id, whose write intent carries a pre-existing declaration.
+    pub gate_request_id: &'a str,
 }
 
 /// What [`declare_batch`] did with the declaration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Declared {
-    /// The key was free: the declaration is recorded.
+    /// Bound here first: no prior record of this identity anywhere, or one adopted from a gate
+    /// intent the gate has already released (it refused, nothing was published).
     Fresh,
-    /// The key already holds this declaration.
+    /// This declaration is already the identity's record, bound by the same mechanism.
     Replayed,
-    /// The key holds another declaration: the caller refuses the batch.
+    /// Other bytes hold for this identity — in the declaration record or in the gate's own intent.
     Conflict,
+    /// The identity already runs on the other mechanism: the caller refuses by name and corrects
+    /// under a new identity instead of running a second mechanism over one identity.
+    MechanismMismatch,
 }
 
-/// Bind one batch identity's declaration, or report that it changed.
+/// Bind one batch identity's declaration, coordinated with the gate's own record of it.
 ///
-/// One `BEGIN IMMEDIATE`: a free key is inserted, a taken key is answered by the row it collided
-/// with — an equal digest is [`Declared::Replayed`], a different one is [`Declared::Conflict`] and
-/// the first declaration stays untouched.
+/// One `BEGIN IMMEDIATE` reads both records and writes at most one row, so the coordination of a
+/// first declaration with a pre-existing gate intent is atomic and concurrent submissions
+/// serialize:
+///
+/// - other bytes — in either record — answer [`Declared::Conflict`], and nothing is written, so a
+///   refused submission never pins the identity to the bytes it was refused for;
+/// - the identity already bound by the other mechanism answers
+///   [`Declared::MechanismMismatch`];
+/// - a gate intent with these exact bytes is **adopted**: the row is bound with the gate's
+///   declaration, so a replay of the original list reaches the gate's recorded receipt, and a
+///   sequence may only take the identity over if the gate has released it (it refused and
+///   published nothing).
 pub async fn declare_batch(
     pool: &SqlitePool,
     declaration: &Declaration<'_>,
 ) -> SpokeResult<Declared> {
+    if declaration.mechanism != GATE_MECHANISM && declaration.mechanism != SEQUENCE_MECHANISM {
+        return invalid("unknown declaration mechanism");
+    }
     let mut transaction = match pool.begin_with("BEGIN IMMEDIATE").await {
         Ok(transaction) => transaction,
         Err(_) => return storage(),
     };
-    let recorded: Result<Option<String>, sqlx::Error> = sqlx::query_scalar(
-        "SELECT request_digest FROM batch_declarations \
+    let recorded: Result<Option<(String, String)>, sqlx::Error> = sqlx::query_as(
+        "SELECT request_digest, mechanism FROM batch_declarations \
          WHERE principal_id = ? AND scope_id = ? AND batch_id = ? AND correction_round = ?",
     )
     .bind(declaration.principal_id)
@@ -276,29 +305,69 @@ pub async fn declare_batch(
         Ok(recorded) => recorded,
         Err(error) => return internal(format!("the declaration could not be read: {error}")),
     };
-    let answer = match recorded {
-        Some(digest) if digest == declaration.request_digest => Declared::Replayed,
-        Some(_) => return SpokeResult::Ok(Declared::Conflict),
-        None => {
-            let inserted = sqlx::query(
-                "INSERT INTO batch_declarations \
-                 (principal_id, scope_id, batch_id, correction_round, request_digest, created_at) \
-                 VALUES (?, ?, ?, ?, ?, ?)",
-            )
-            .bind(declaration.principal_id)
-            .bind(declaration.scope_id)
-            .bind(declaration.batch_id)
-            .bind(declaration.correction_round)
-            .bind(declaration.request_digest)
-            .bind(timestamp())
-            .execute(&mut *transaction)
-            .await;
-            if let Err(error) = inserted {
-                return internal(format!("the declaration could not be written: {error}"));
-            }
-            Declared::Fresh
-        }
+    // The gate's own record of this identity, written by whichever earlier gate run declared it —
+    // including one that predates this table on an upgraded store.
+    let gate: Result<Option<(String, String)>, sqlx::Error> = sqlx::query_as(
+        "SELECT request_digest, state FROM write_intents \
+         WHERE principal_id = ? AND request_id = ?",
+    )
+    .bind(declaration.principal_id)
+    .bind(declaration.gate_request_id)
+    .fetch_optional(&mut *transaction)
+    .await;
+    let gate = match gate {
+        Ok(gate) => gate,
+        Err(error) => return internal(format!("the gate intent could not be read: {error}")),
     };
+    // Other bytes anywhere are the identity conflict: the answer is a refusal that writes nothing,
+    // so a changed submission is never pinned over the recorded declaration.
+    if recorded
+        .as_ref()
+        .is_some_and(|(digest, _)| digest != declaration.request_digest)
+        || gate
+            .as_ref()
+            .is_some_and(|(digest, _)| digest != declaration.request_digest)
+    {
+        return SpokeResult::Ok(Declared::Conflict);
+    }
+    if let Some((_, mechanism)) = &recorded {
+        if mechanism != declaration.mechanism {
+            return SpokeResult::Ok(Declared::MechanismMismatch);
+        }
+        return SpokeResult::Ok(Declared::Replayed);
+    }
+    let answer = match &gate {
+        // Adopt the gate's declaration: the row binds it. For the gate this is its own
+        // declaration's replay; a released intent hands the identity to the sequence as new.
+        Some((_, state)) => {
+            if declaration.mechanism == SEQUENCE_MECHANISM && state != "released" {
+                return SpokeResult::Ok(Declared::MechanismMismatch);
+            }
+            if declaration.mechanism == GATE_MECHANISM {
+                Declared::Replayed
+            } else {
+                Declared::Fresh
+            }
+        }
+        None => Declared::Fresh,
+    };
+    let inserted = sqlx::query(
+        "INSERT INTO batch_declarations \
+         (principal_id, scope_id, batch_id, correction_round, request_digest, mechanism, \
+          created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(declaration.principal_id)
+    .bind(declaration.scope_id)
+    .bind(declaration.batch_id)
+    .bind(declaration.correction_round)
+    .bind(declaration.request_digest)
+    .bind(declaration.mechanism)
+    .bind(timestamp())
+    .execute(&mut *transaction)
+    .await;
+    if let Err(error) = inserted {
+        return internal(format!("the declaration could not be written: {error}"));
+    }
     if let Err(error) = transaction.commit().await {
         return internal(format!("the declaration could not commit: {error}"));
     }
@@ -573,6 +642,23 @@ mod tests {
         assert_eq!(batch[1].state, ItemState::Prepared);
     }
 
+    fn declaration<'a>(
+        digest: &'a str,
+        round: i64,
+        mechanism: &'a str,
+        gate_request_id: &'a str,
+    ) -> Declaration<'a> {
+        Declaration {
+            principal_id: "p",
+            scope_id: "mind_one",
+            batch_id: "batch",
+            correction_round: round,
+            request_digest: digest,
+            mechanism,
+            gate_request_id,
+        }
+    }
+
     #[tokio::test]
     async fn a_declaration_replays_under_one_digest_and_conflicts_on_another() {
         let dir = tempfile::tempdir().expect("dir");
@@ -582,34 +668,101 @@ mod tests {
         let pool = store.pool();
         let first: &'static str = Box::leak("a".repeat(64).into_boxed_str());
         let second: &'static str = Box::leak("b".repeat(64).into_boxed_str());
-        let declaration = |digest: &'static str, round: i64| Declaration {
-            principal_id: "p",
-            scope_id: "mind_one",
-            batch_id: "batch",
-            correction_round: round,
-            request_digest: digest,
-        };
         assert_eq!(
-            ok(declare_batch(&pool, &declaration(first, 0)).await),
+            ok(declare_batch(&pool, &declaration(first, 0, GATE_MECHANISM, "b.0")).await),
             Declared::Fresh
         );
         assert_eq!(
-            ok(declare_batch(&pool, &declaration(first, 0)).await),
+            ok(declare_batch(&pool, &declaration(first, 0, GATE_MECHANISM, "b.0")).await),
             Declared::Replayed
         );
         // The same identity under another declaration is refused, and the conflict wrote nothing:
         // the first declaration still answers a replay.
         assert_eq!(
-            ok(declare_batch(&pool, &declaration(second, 0)).await),
+            ok(declare_batch(&pool, &declaration(second, 0, GATE_MECHANISM, "b.0")).await),
             Declared::Conflict
         );
         assert_eq!(
-            ok(declare_batch(&pool, &declaration(first, 0)).await),
+            ok(declare_batch(&pool, &declaration(first, 0, GATE_MECHANISM, "b.0")).await),
             Declared::Replayed
         );
         // A correction round is its own declaration.
         assert_eq!(
-            ok(declare_batch(&pool, &declaration(second, 1)).await),
+            ok(declare_batch(&pool, &declaration(second, 1, GATE_MECHANISM, "b.0")).await),
+            Declared::Fresh
+        );
+        // The mechanism that bound the identity owns it.
+        assert_eq!(
+            ok(declare_batch(&pool, &declaration(first, 0, SEQUENCE_MECHANISM, "b.0")).await),
+            Declared::MechanismMismatch
+        );
+    }
+
+    #[tokio::test]
+    async fn a_first_declaration_is_coordinated_with_the_gate_intent() {
+        use crate::entry::{insert_intent, AdmittedTarget, NewIntent, TargetOperation};
+
+        let dir = tempfile::tempdir().expect("dir");
+        let store = crate::MindStore::open(&dir.path().join("upgraded.db"))
+            .await
+            .expect("store");
+        let pool = store.pool();
+        let first: &'static str = Box::leak("a".repeat(64).into_boxed_str());
+        let second: &'static str = Box::leak("b".repeat(64).into_boxed_str());
+        let targets = [AdmittedTarget {
+            collection: "mind:m",
+            entry_id: "ke",
+            operation: TargetOperation::Create,
+        }];
+        // An upgraded store: the gate ran before the declaration table existed, so only its write
+        // intent carries the batch's declaration.
+        ok(insert_intent(
+            &pool,
+            &NewIntent {
+                principal_id: "p",
+                request_id: "b.0",
+                session_id: "s",
+                request_digest: first,
+                tool: "knowledge-port",
+                compiler: "canonical-knowledge/2",
+                targets: &targets,
+                dependencies: &[],
+                lease_expires_at: "2026-12-03T00:00:00.000Z",
+            },
+        )
+        .await);
+        // Other bytes refuse against the gate's own record, whichever mechanism submits them, and
+        // nothing is written: the refused declaration is never pinned over the recorded one.
+        assert_eq!(
+            ok(declare_batch(&pool, &declaration(second, 0, SEQUENCE_MECHANISM, "b.0")).await),
+            Declared::Conflict
+        );
+        assert_eq!(
+            ok(declare_batch(&pool, &declaration(second, 0, GATE_MECHANISM, "b.0")).await),
+            Declared::Conflict
+        );
+        // The original declaration is adopted: the gate keeps its own replay.
+        assert_eq!(
+            ok(declare_batch(&pool, &declaration(first, 0, GATE_MECHANISM, "b.0")).await),
+            Declared::Replayed
+        );
+        // A gate-submitted identity is not re-run by the sequence while the gate holds it.
+        sqlx::query("DELETE FROM batch_declarations")
+            .execute(&pool)
+            .await
+            .expect("forget the adopted declaration");
+        assert_eq!(
+            ok(declare_batch(&pool, &declaration(first, 0, SEQUENCE_MECHANISM, "b.0")).await),
+            Declared::MechanismMismatch
+        );
+        // A released intent is a refused gate run: nothing published, so the sequence may take the
+        // identity over.
+        sqlx::query("UPDATE write_intents SET state = 'released'")
+            .execute(&pool)
+            .await
+            .expect("release the gate intent");
+        assert_eq!(
+            ok(declare_batch(&pool, &declaration(first, 0, SEQUENCE_MECHANISM, "b.0")).await),
             Declared::Fresh
         );
     }

@@ -45,7 +45,7 @@ use spoke_schemas::knowledge_entry::ExtensionKey as EntryKey;
 use spoke_schemas::{ExtensionKey, KnowledgeEntry, Scope};
 
 use super::activation;
-use super::batch::BatchIdentity;
+use super::batch::{BatchIdentity, BATCH_MECHANISM_MISMATCH};
 use super::gate::{self, GateRequest};
 use super::receipt::{Outcome, Receipt};
 use super::TenantRepos;
@@ -188,7 +188,7 @@ impl SplitKnowledgePort {
         gate::write(&admitted.authority.pool, &store, &request).await
     }
 
-    /// Bind a document batch's declaration, or refuse a changed one.
+    /// Bind a document batch's declaration, coordinated with the gate's own record of it.
     ///
     /// Both mechanisms — the gate run, before its decision point, and the sequential fallback,
     /// before its first item — bind the batch identity's declaration here: an equal digest is a
@@ -196,14 +196,21 @@ impl SplitKnowledgePort {
     /// identity names one declared operation whichever mechanism runs it, and a reused identity
     /// writes nothing. Concurrent submissions serialize on the record's own immediate transaction:
     /// exactly one declaration per identity wins and the other caller refuses. `request_digest`
-    /// covers the declared list and fence exactly as the gate request digest does. The record
-    /// reserves nothing — no document claim, head or lease — and it is an identity record, not a
-    /// resume authority: receipts and per-item outcomes stay with each mechanism's own authority.
+    /// covers the declared list and fence exactly as the gate request digest does.
+    ///
+    /// A batch that ran through the gate before this table existed declared through its write
+    /// intent, so the record is coordinated with that intent in the same transaction: other bytes
+    /// refuse without pinning the identity, equal bytes are adopted and keep reaching the gate's
+    /// recorded receipt. The identity also runs on the mechanism that bound it — the other one
+    /// refuses by name, because the record is an identity record, not a resume authority: no
+    /// receipt or per-item outcome crosses mechanisms, and a second mechanism never rewrites what
+    /// the first published. The record reserves nothing — no document claim, head or lease.
     pub(crate) async fn declare_documents(
         &self,
         scope: &Scope,
         identity: &BatchIdentity,
         request_digest: &str,
+        mechanism: &str,
     ) -> SpokeResult<()> {
         if self.repos.is_none() {
             return unpaired();
@@ -217,12 +224,18 @@ impl SplitKnowledgePort {
         {
             return SpokeResult::Reject(reject);
         }
+        let gate_request_id = match identity.request_id(scope.scope_id.as_str(), "") {
+            SpokeResult::Ok(request_id) => request_id,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
         let declaration = mindcore_sqlite::batch::Declaration {
             principal_id: &admitted.principal,
             scope_id: &scope.scope_id,
             batch_id: &identity.batch_id,
             correction_round: i64::from(identity.correction_round),
             request_digest,
+            mechanism,
+            gate_request_id: &gate_request_id,
         };
         match mindcore_sqlite::batch::declare_batch(&admitted.authority.pool, &declaration).await {
             SpokeResult::Ok(
@@ -230,14 +243,31 @@ impl SplitKnowledgePort {
                 | mindcore_sqlite::batch::Declared::Replayed,
             ) => SpokeResult::Ok(()),
             SpokeResult::Ok(mindcore_sqlite::batch::Declared::Conflict) => {
-                // The gate's own answer for a request that already names other bytes: one batch
-                // identity never names two declarations.
+                // The gate's own answer for a request that already names other bytes — in the
+                // declaration record or in the gate intent an upgraded store carries: one batch
+                // identity never names two declarations, and a refused submission never pins the
+                // identity to the bytes it was refused for.
                 SpokeResult::Reject(SpokeReject {
                     code: SpokeRejectCode::IdempotencyConflict,
                     message: "this batch identity declared another list".to_owned(),
                     details: Some(Map::from_iter([(
                         "reason".to_owned(),
                         Value::String(super::intent::REQUEST_DIGEST_MISMATCH.to_owned()),
+                    )])),
+                })
+            }
+            SpokeResult::Ok(mindcore_sqlite::batch::Declared::MechanismMismatch) => {
+                // The identity already runs on the other mechanism. The declaration is an identity
+                // record, not a resume authority: no receipt or per-item outcome crosses
+                // mechanisms, so the caller resumes there or corrects under a new identity — and
+                // the second mechanism never rewrites what the first published.
+                SpokeResult::Reject(SpokeReject {
+                    code: SpokeRejectCode::RevisionConflict,
+                    message: "this batch identity already runs on the other document mechanism"
+                        .to_owned(),
+                    details: Some(Map::from_iter([(
+                        "reason".to_owned(),
+                        Value::String(BATCH_MECHANISM_MISMATCH.to_owned()),
                     )])),
                 })
             }
