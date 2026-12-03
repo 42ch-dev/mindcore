@@ -2539,6 +2539,7 @@ mod frame_refusal {
         attempt: mindcore_spi::knowledge::AttemptCredential,
         candidate: mindcore_spi::knowledge::StagedCandidate,
         admissions: std::sync::atomic::AtomicUsize,
+        after_admission: bool,
     }
 
     #[async_trait]
@@ -2551,17 +2552,24 @@ mod frame_refusal {
             &self,
             mind_id: &str,
         ) -> Result<Box<dyn mindcore_spi::frame::FrameSnapshot + '_>, SpiError> {
-            if self
+            let move_head = self
                 .admissions
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-                == 1
-            {
+                == 1;
+            if move_head && !self.after_admission {
                 self.documents
                     .publish(&self.attempt, &self.candidate)
                     .await
                     .unwrap();
             }
-            self.inner.admit(mind_id).await
+            let snapshot = self.inner.admit(mind_id).await?;
+            if move_head && self.after_admission {
+                self.documents
+                    .publish(&self.attempt, &self.candidate)
+                    .await
+                    .unwrap();
+            }
+            Ok(snapshot)
         }
     }
 
@@ -2967,6 +2975,7 @@ mod frame_refusal {
                     documents: documents.clone(),
                     attempt,
                     candidate,
+                    after_admission: true,
                     admissions: std::sync::atomic::AtomicUsize::new(0),
                 }));
         assert!(matches!(
@@ -2990,6 +2999,7 @@ mod frame_refusal {
                         documents: documents.clone(),
                         attempt,
                         candidate,
+                        after_admission: false,
                         admissions: std::sync::atomic::AtomicUsize::new(0),
                     }));
             assert!(moving

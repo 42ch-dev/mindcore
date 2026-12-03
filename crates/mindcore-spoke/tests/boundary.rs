@@ -54,6 +54,161 @@ fn unexpected_public_functions(source: &str, allowed: &[&str]) -> Vec<String> {
         })
         .collect()
 }
+fn unexpected_write_declarations(root: &Path) -> Vec<String> {
+    let allowed = [
+        ("mindcore-base/src/cognition.rs", "append_cognition_record"),
+        ("mindcore-base/src/ir.rs", "delete_provider_meta insert_candidate insert_grant insert_journal_intent insert_profile insert_receipt insert_record insert_reflection insert_review insert_subject put_provider_meta update_candidate update_grant update_journal_intent update_profile update_receipt update_record update_space update_subject"),
+        ("mindcore-base/src/knowledge.rs", "fact_put_needs_anchor write_adopted_entry"),
+        ("mindcore-spi/src/frame.rs", "admit"),
+        ("mindcore-spi/src/knowledge/mod.rs", "publish publish_batch write_lineage"),
+        ("mindcore-spi/src/workflows.rs", "admit_frame commit_cognition recorded_update settle_recall update_candidate"),
+        ("mindcore-spi/src/retrieval.rs", "admit"),
+        ("mindcore-runtime/src/mind.rs", "knowledge_put knowledge_put_carrier"),
+        ("mindcore-sqlite/src/cognition.rs", "write_carrier"),
+        ("mindcore-sqlite/src/derived_views.rs", "write_cache_identity write_cited_shapes write_decision"),
+        ("mindcore-sqlite/src/entry.rs", "admit_claim_row insert_intent insert_intent_row publish_claim publish_claim_row settle_intent settle_intent_row"),
+        ("mindcore-sqlite/src/knowledge.rs", "append_cognition write_carrier_entry write_entry"),
+        ("mindcore-sqlite/src/repository.rs", "delete_import_chunks insert_export insert_export_chunk insert_import insert_import_chunk insert_space"),
+        ("mindcore-sqlite/src/store.rs", "pool"),
+        ("mindcore-sqlite/src/tenants.rs", "commit pool regular_file_leaf"),
+        ("mindcore-sqlite/src/vectors.rs", "delete_identity_vectors delete_record_vectors"),
+        ("mindcore-knowledge/src/store/batch.rs", "publish_batch"),
+        ("mindcore-knowledge/src/store/lineage.rs", "write"),
+        ("mindcore-knowledge/src/store/mod.rs", "cas_delete publish_batch_typed settle_pending"),
+        ("mindcore-knowledge/src/store/objects.rs", "record_commit_with_tree write write_document write_document_attributed write_record_document"),
+        ("mindcore-knowledge/src/store/publish.rs", "publish"),
+        ("mindcore-knowledge/src/store/recovery.rs", "settle settle_pending"),
+        ("mindcore-knowledge/src/validator.rs", "validate_write"),
+        ("mindcore-spoke/src/content.rs", "delete_record settle_journal update_profile update_record"),
+        ("mindcore-spoke/src/entry/gate.rs", "write"),
+        ("mindcore-spoke/src/entry/intent.rs", "admit"),
+        ("mindcore-binding/src/lib.rs", "mind_knowledge_put mind_knowledge_put_carrier"),
+    ];
+    let verbs = [
+        "write",
+        "insert",
+        "put",
+        "save",
+        "publish",
+        "admit",
+        "append",
+        "update",
+        "delete",
+        "commit",
+        "settle",
+        "learn",
+        "reinforce",
+    ];
+    let mut violations = Vec::new();
+    for name in CRATES {
+        let mut files = Vec::new();
+        rust_files(&root.join(name).join("src"), &mut files);
+        for path in files {
+            let relative = path.strip_prefix(root).unwrap().to_str().unwrap();
+            let source = fs::read_to_string(&path).unwrap();
+            let code = source
+                .lines()
+                .map(|line| line.split("//").next().unwrap())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let tokens: Vec<_> = identifiers(&code).chain(std::iter::once("")).collect();
+            for tokens in tokens.windows(4) {
+                let declaration = match tokens {
+                    ["pub", "fn", name, ..] | ["pub", "async", "fn", name] => name
+                        .split('_')
+                        .any(|part| verbs.contains(&part))
+                        .then_some(*name),
+                    ["pub", name, "SqlitePool" | "SqliteConnection" | "File", ..] => Some(*name),
+                    _ => None,
+                };
+                if let Some(declaration) = declaration {
+                    if !allowed.iter().any(|(file, names)| {
+                        *file == relative
+                            && names.split_whitespace().any(|name| name == declaration)
+                    }) {
+                        violations.push(format!("{relative}: {declaration}"));
+                    }
+                }
+            }
+            for declaration in code.split("pub ").skip(1) {
+                let signature = declaration.split(['{', ';']).next().unwrap();
+                let Some((function, result)) = signature.split_once("->") else {
+                    continue;
+                };
+                let function_tokens: Vec<_> = identifiers(function).collect();
+                let name = match function_tokens.as_slice() {
+                    ["fn", name, ..] | ["async", "fn", name, ..] => *name,
+                    _ => continue,
+                };
+                if identifiers(result)
+                    .any(|token| ["SqlitePool", "SqliteConnection", "File"].contains(&token))
+                    && !allowed.iter().any(|(file, names)| {
+                        *file == relative
+                            && names
+                                .split_whitespace()
+                                .any(|allowed_name| allowed_name == name)
+                    })
+                {
+                    violations.push(format!("{relative}: {name}"));
+                }
+            }
+            for declaration in code.split("pub trait ").skip(1) {
+                let Some((_, body)) = declaration.split_once('{') else {
+                    continue;
+                };
+                let mut depth = 1;
+                let end = body
+                    .char_indices()
+                    .find_map(|(index, ch)| {
+                        match ch {
+                            '{' => depth += 1,
+                            '}' => depth -= 1,
+                            _ => {}
+                        }
+                        (depth == 0).then_some(index)
+                    })
+                    .unwrap_or(body.len());
+                let tokens: Vec<_> = identifiers(&body[..end]).collect();
+                for pair in tokens.windows(2) {
+                    let name = pair[1];
+                    if pair[0] == "fn"
+                        && name.split('_').any(|part| verbs.contains(&part))
+                        && !allowed.iter().any(|(file, names)| {
+                            *file == relative
+                                && names
+                                    .split_whitespace()
+                                    .any(|allowed_name| allowed_name == name)
+                        })
+                    {
+                        violations.push(format!("{relative}: {name}"));
+                    }
+                }
+            }
+        }
+    }
+    violations
+}
+
+#[test]
+fn all_kernel_sources_reject_new_write_declarations() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    assert_eq!(unexpected_write_declarations(root), Vec::<String>::new());
+
+    let temp = tempfile::tempdir().unwrap();
+    for name in CRATES {
+        fs::create_dir_all(temp.path().join(name).join("src")).unwrap();
+    }
+    fs::write(temp.path().join("mindcore-base/src/other.rs"), "pub async fn publish_secret() {}\npub fn database() -> SqlitePool { todo!() }\npub struct Storage { pub file: File }\npub trait Extra { fn write_extra(&self); }").unwrap();
+    assert_eq!(
+        unexpected_write_declarations(temp.path()),
+        [
+            "mindcore-base/src/other.rs: publish_secret",
+            "mindcore-base/src/other.rs: file",
+            "mindcore-base/src/other.rs: database",
+            "mindcore-base/src/other.rs: write_extra",
+        ]
+    );
+}
 
 #[test]
 fn seeded_violation_is_detected() {
