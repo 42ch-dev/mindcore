@@ -377,7 +377,9 @@ fn item_row(row: &SqliteRow) -> SpokeResult<ItemRow> {
         Ok(evidence) => evidence,
         Err(error) => return internal(format!("the journal evidence is unreadable: {error}")),
     };
-    let family = ok!(JournalFamily::parse(row.get::<String, _>("family").as_str()));
+    let family = ok!(JournalFamily::parse(
+        row.get::<String, _>("family").as_str()
+    ));
     let state = ok!(ItemState::parse(row.get::<String, _>("state").as_str()));
     SpokeResult::Ok(ItemRow {
         principal_id: row.get("principal_id"),
@@ -411,4 +413,115 @@ fn invalid<T>(message: &str) -> SpokeResult<T> {
 
 fn storage<T>() -> SpokeResult<T> {
     internal("mind storage is unavailable")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn evidence(marker: &str) -> Map<String, Value> {
+        Map::from_iter([("marker".to_owned(), Value::String(marker.to_owned()))])
+    }
+
+    fn ok<T>(result: SpokeResult<T>) -> T {
+        match result {
+            SpokeResult::Ok(value) => value,
+            SpokeResult::Reject(reject) => panic!("{reject:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn admit_settle_and_read_back_a_batch() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = crate::MindStore::open(&dir.path().join("journal.db"))
+            .await
+            .expect("store");
+        let pool = store.pool();
+        let digest = "a".repeat(64);
+        let item = |position: i64, item_id: &'static str| NewItem {
+            principal_id: "p",
+            scope_id: "mind_one",
+            family: JournalFamily::Facts,
+            batch_id: "batch",
+            correction_round: 0,
+            position,
+            item_id,
+            request_id: "b.0",
+            item_digest: &digest,
+            list_digest: &digest,
+            evidence: Box::leak(Box::new(evidence(item_id))),
+        };
+        let declared = vec![item(0, "a"), item(1, "b")];
+        assert!(matches!(
+            admit_batch(&pool, &declared).await,
+            SpokeResult::Ok(Admit::Fresh)
+        ));
+        let existing = match admit_batch(&pool, &declared).await {
+            SpokeResult::Ok(Admit::Existing(row)) => row,
+            SpokeResult::Ok(Admit::Fresh) => panic!("the admitted batch was admitted again"),
+            SpokeResult::Reject(reject) => panic!("{reject:?}"),
+        };
+        assert_eq!(existing.list_digest, digest);
+
+        let batch = ok(read_batch(&pool, "p", "mind_one", JournalFamily::Facts, "batch", 0).await);
+        let order: Vec<&str> = batch.iter().map(|row| row.item_id.as_str()).collect();
+        assert_eq!(order, ["a", "b"]);
+
+        let key = ItemKey {
+            principal_id: "p",
+            scope_id: "mind_one",
+            family: JournalFamily::Facts,
+            batch_id: "batch",
+            correction_round: 0,
+            position: 0,
+        };
+        let mut settled = evidence("a");
+        settled.insert("revision".to_owned(), serde_json::json!(1));
+        assert!(matches!(
+            settle_item(&pool, &key, ItemState::Settled, &settled).await,
+            SpokeResult::Ok(true)
+        ));
+        assert!(
+            matches!(
+                settle_item(&pool, &key, ItemState::Settled, &settled).await,
+                SpokeResult::Ok(false)
+            ),
+            "a terminal row never leaves its state"
+        );
+        let batch = ok(read_batch(&pool, "p", "mind_one", JournalFamily::Facts, "batch", 0).await);
+        assert_eq!(batch[0].state, ItemState::Settled);
+        assert_eq!(batch[1].state, ItemState::Prepared);
+    }
+
+    #[tokio::test]
+    async fn a_fact_and_its_ancestor_are_readable() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = crate::MindStore::open(&dir.path().join("journal.db"))
+            .await
+            .expect("store");
+        let pool = store.pool();
+        sqlx::query(
+            "INSERT INTO knowledge_entries \
+             (collection, entry_id, revision, payload, created_at, updated_at) \
+             VALUES ('mind:m', 'ke', 2, 'live', '2026-12-03T00:00:00.000Z', \
+                     '2026-12-03T00:00:00.000Z')",
+        )
+        .execute(&pool)
+        .await
+        .expect("entry");
+        sqlx::query(
+            "INSERT INTO knowledge_entry_revisions \
+             (collection, entry_id, revision, payload, recorded_at) \
+             VALUES ('mind:m', 'ke', 1, 'first', '2026-12-03T00:00:00.000Z')",
+        )
+        .execute(&pool)
+        .await
+        .expect("revision");
+        let mut tx = pool.begin().await.expect("begin");
+        let live = read_fact(&mut tx, "mind:m", "ke").await;
+        let ancestor = read_fact_ancestor(&mut tx, "mind:m", "ke", 1).await;
+        tx.commit().await.expect("commit");
+        assert_eq!(ok(live), Some((2, "live".to_owned())));
+        assert_eq!(ok(ancestor), Some("first".to_owned()));
+    }
 }

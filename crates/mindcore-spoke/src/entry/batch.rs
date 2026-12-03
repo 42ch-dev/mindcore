@@ -300,6 +300,7 @@ pub enum GateAnswer {
 impl BatchReceipt {
     /// Assemble a receipt and derive its state, asserting the partition every driver owes:
     /// `committed + incomplete + skipped == n`.
+    #[allow(clippy::too_many_arguments)]
     pub fn derive(
         identity: &BatchIdentity,
         mode: Mode,
@@ -487,7 +488,7 @@ pub async fn facts(
     };
     match admit(
         principal_id,
-        scope,
+        scope.scope_id.as_str(),
         identity,
         JournalFamily::Facts,
         &declared,
@@ -720,9 +721,10 @@ fn declared_digest(identity: &BatchIdentity, declared: &[DeclaredItem]) -> Spoke
 ///
 /// A taken identity re-reads one row: an equal list digest is a resume, a different one is
 /// `IDEMPOTENCY_CONFLICT` before any boundary call.
+#[allow(clippy::too_many_arguments)]
 async fn admit(
     principal_id: &str,
-    scope: &Scope,
+    scope_id: &str,
     identity: &BatchIdentity,
     family: JournalFamily,
     declared: &[DeclaredItem],
@@ -730,7 +732,6 @@ async fn admit(
     list_digest: &str,
     pool: &sqlx::SqlitePool,
 ) -> SpokeResult<()> {
-    let scope_id = scope.scope_id.as_str();
     let mut rows = Vec::with_capacity(declared.len());
     for item in declared {
         if item.skip.is_some() {
@@ -1135,6 +1136,7 @@ pub struct MemoryItem {
 /// The capture receipt is the resume authority: a replay answers the recorded `items` and stages
 /// nothing. Each candidate's `review` is a separate write whose idempotency key is
 /// `identity.request_id(space_id, item_id)`.
+#[allow(clippy::too_many_arguments)]
 pub async fn memory(
     adapter: &crate::MemoryAdapter,
     tx: &mut crate::Tx<'_>,
@@ -1284,4 +1286,421 @@ pub async fn memory(
         skipped,
         GateAnswer::Decided,
     )
+}
+
+/// One Cognition record a batch appends, in declared order.
+#[derive(Clone)]
+pub struct CognitionItem<'a> {
+    pub item_id: String,
+    pub request: mindcore_spi::DeliberateRequest<'a>,
+}
+
+/// `n` Cognition appends in declared order under one identity (`wp1-design.md` §10.4).
+///
+/// The chain is kept on the carrier's cognition head, which advances by exactly one per append.
+/// A head the journal cannot attribute is `unconfirmed`, never settled: the append may have
+/// committed before its J2 write, and that window is honest uncertainty.
+pub async fn cognition(
+    workflows: &dyn mindcore_spi::MindWorkflows,
+    authority: &TenantDb,
+    principal: &spoke_schemas::Principal,
+    identity: &BatchIdentity,
+    items: &[CognitionItem<'_>],
+    lens: Option<&dyn mindcore_spi::DomainLens>,
+    caps: &mindcore_spi::MindCapabilities<'_>,
+) -> SpokeResult<BatchReceipt> {
+    if identity.family != Family::Cognition {
+        return invalid(BATCH_IDENTITY_INVALID, "the identity names another family");
+    }
+    let mut ids = Vec::with_capacity(items.len());
+    for item in items {
+        ids.push(item.item_id.as_str());
+    }
+    match validate_items(ids) {
+        SpokeResult::Ok(()) => {}
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    }
+    let Some(first) = items.first() else {
+        return invalid(BATCH_IDENTITY_INVALID, "the batch declares no item");
+    };
+    let space_id = first.request.space_id.to_owned();
+    let holder_id = first.request.holder.id.as_str().to_owned();
+    for item in items {
+        if item.request.space_id != space_id || item.request.holder.id.as_str() != holder_id {
+            return invalid(
+                BATCH_IDENTITY_INVALID,
+                "one Cognition batch names one space and one carrier",
+            );
+        }
+    }
+    let collection =
+        match mindcore_sqlite::minds::registered_collection(&authority.pool, &space_id).await {
+            SpokeResult::Ok(Some(collection)) => collection,
+            SpokeResult::Ok(None) => return not_authorized(),
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+    let _submission = match submit(submission_key(
+        principal.principal_id.as_str(),
+        &space_id,
+        identity,
+    )) {
+        SpokeResult::Ok(submission) => submission,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    let head_before = match carrier_head(&authority.pool, &collection, &holder_id).await {
+        SpokeResult::Ok(head) => head,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    let mut declared = Vec::with_capacity(items.len());
+    let mut prepared = Vec::with_capacity(items.len());
+    for (position, item) in items.iter().enumerate() {
+        let request_digest = match cognition_digest(item) {
+            SpokeResult::Ok(digest) => digest,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let request_id = match identity.request_id(&space_id, item.item_id.as_str()) {
+            SpokeResult::Ok(request_id) => request_id,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        declared.push(DeclaredItem {
+            position,
+            item_id: item.item_id.clone(),
+            request_id,
+            item_digest: request_digest.clone(),
+            skip: None,
+        });
+        prepared.push(Map::from_iter([
+            ("carrier_collection".to_owned(), json!(collection)),
+            ("carrier_entry_id".to_owned(), json!(holder_id)),
+            ("head_before".to_owned(), json!(head_before)),
+            ("request_digest".to_owned(), json!(request_digest)),
+        ]));
+    }
+    let list_digest = match declared_digest(identity, &declared) {
+        SpokeResult::Ok(digest) => digest,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    match admit(
+        principal.principal_id.as_str(),
+        &space_id,
+        identity,
+        JournalFamily::Cognition,
+        &declared,
+        &prepared,
+        &list_digest,
+        &authority.pool,
+    )
+    .await
+    {
+        SpokeResult::Ok(()) => {}
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    }
+    let rows = match mindcore_sqlite::batch::read_batch(
+        &authority.pool,
+        principal.principal_id.as_str(),
+        &space_id,
+        JournalFamily::Cognition,
+        identity.batch_id.as_str(),
+        i64::from(identity.correction_round),
+    )
+    .await
+    {
+        SpokeResult::Ok(rows) => rows,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    let mut committed = Vec::new();
+    let mut incomplete = Vec::new();
+    let mut skipped = Vec::new();
+    let mut expected = head_before;
+    for (position, item) in items.iter().enumerate() {
+        let Some(row) = rows.get(position) else {
+            return internal("the journal lost a declared item");
+        };
+        let key = ItemKey {
+            principal_id: principal.principal_id.as_str(),
+            scope_id: &space_id,
+            family: JournalFamily::Cognition,
+            batch_id: identity.batch_id.as_str(),
+            correction_round: i64::from(identity.correction_round),
+            position: position as i64,
+        };
+        match row.state {
+            ItemState::Settled => {
+                if row
+                    .evidence
+                    .get("written")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    let Some(record_id) = row.evidence.get("record_id").and_then(Value::as_str)
+                    else {
+                        return internal("a settled Cognition row names no record");
+                    };
+                    let Some(append_seq) = row.evidence.get("append_seq").and_then(Value::as_u64)
+                    else {
+                        return internal("a settled Cognition row names no append sequence");
+                    };
+                    let carrier_revision = row
+                        .evidence
+                        .get("carrier_revision")
+                        .and_then(Value::as_u64)
+                        .unwrap_or_default();
+                    expected = append_seq;
+                    committed.push(CommittedItem {
+                        position,
+                        item_id: item.item_id.clone(),
+                        identity: CommittedIdentity::Cognition {
+                            record_id: record_id.to_owned(),
+                            append_seq,
+                            carrier_revision,
+                        },
+                    });
+                } else {
+                    let verdict = row
+                        .evidence
+                        .get("verdict")
+                        .and_then(Value::as_str)
+                        .unwrap_or("no_change")
+                        .to_owned();
+                    skipped.push(SkippedItem {
+                        position,
+                        item_id: item.item_id.clone(),
+                        reason: verdict,
+                    });
+                }
+                continue;
+            }
+            ItemState::Conflict | ItemState::Unconfirmed => {
+                incomplete.push(RefusedItem {
+                    position,
+                    item_id: item.item_id.clone(),
+                    code: None,
+                    reason: row.state.name().to_owned(),
+                    retry: Retry::Never,
+                });
+                continue;
+            }
+            ItemState::Prepared | ItemState::Refused => {}
+        }
+        if row.state == ItemState::Refused {
+            match mindcore_sqlite::batch::settle_item(
+                &authority.pool,
+                &key,
+                ItemState::Prepared,
+                &prepared[position],
+            )
+            .await
+            {
+                SpokeResult::Ok(true) => {}
+                SpokeResult::Ok(false) => return internal("the journal row moved under this call"),
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            }
+        }
+        let now_head = match carrier_head(&authority.pool, &collection, &holder_id).await {
+            SpokeResult::Ok(head) => head,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        if now_head != expected {
+            let mut evidence = prepared[position].clone();
+            evidence.insert("observed_head".to_owned(), json!(now_head));
+            match settle(&authority.pool, &key, ItemState::Unconfirmed, &evidence).await {
+                SpokeResult::Ok(()) => {}
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            }
+            incomplete.push(RefusedItem {
+                position,
+                item_id: item.item_id.clone(),
+                code: None,
+                reason: "unconfirmed".to_owned(),
+                retry: Retry::Never,
+            });
+            continue;
+        }
+        match workflows
+            .deliberate(principal, item.request.clone(), lens, caps)
+            .await
+        {
+            Ok(mindcore_spi::DeliberateOutcome::Settled { record, .. }) => {
+                let record_value = match serde_json::to_value(&record) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        return internal(format!("the settled record is unreadable: {error}"))
+                    }
+                };
+                let Some(record_id) = record_value
+                    .get("record_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                else {
+                    return internal("the settled record names no id");
+                };
+                let append_seq =
+                    match append_seq_of(&authority.pool, &collection, &holder_id, &record_id).await
+                    {
+                        SpokeResult::Ok(seq) => seq,
+                        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                    };
+                let carrier_revision =
+                    match carrier_revision(&authority.pool, &collection, &holder_id).await {
+                        SpokeResult::Ok(revision) => revision,
+                        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                    };
+                let mut evidence = prepared[position].clone();
+                evidence.insert("written".to_owned(), json!(true));
+                evidence.insert("record_id".to_owned(), json!(record_id));
+                evidence.insert("append_seq".to_owned(), json!(append_seq));
+                evidence.insert("carrier_revision".to_owned(), json!(carrier_revision));
+                match settle(&authority.pool, &key, ItemState::Settled, &evidence).await {
+                    SpokeResult::Ok(()) => {}
+                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                }
+                expected = append_seq;
+                committed.push(CommittedItem {
+                    position,
+                    item_id: item.item_id.clone(),
+                    identity: CommittedIdentity::Cognition {
+                        record_id,
+                        append_seq,
+                        carrier_revision,
+                    },
+                });
+            }
+            Ok(mindcore_spi::DeliberateOutcome::NoChange { .. }) => {
+                match settle_no_write(&authority.pool, &key, &prepared[position], "no_change").await
+                {
+                    SpokeResult::Ok(()) => {}
+                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                }
+                skipped.push(SkippedItem {
+                    position,
+                    item_id: item.item_id.clone(),
+                    reason: "no_change".to_owned(),
+                });
+            }
+            Ok(mindcore_spi::DeliberateOutcome::NeedsReview { .. }) => {
+                match settle_no_write(&authority.pool, &key, &prepared[position], "needs_review")
+                    .await
+                {
+                    SpokeResult::Ok(()) => {}
+                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                }
+                skipped.push(SkippedItem {
+                    position,
+                    item_id: item.item_id.clone(),
+                    reason: "needs_review".to_owned(),
+                });
+            }
+            Err(error) => {
+                let mut evidence = prepared[position].clone();
+                evidence.insert("reason".to_owned(), json!(error.to_string()));
+                match settle(&authority.pool, &key, ItemState::Refused, &evidence).await {
+                    SpokeResult::Ok(()) => {}
+                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                }
+                incomplete.push(RefusedItem {
+                    position,
+                    item_id: item.item_id.clone(),
+                    code: None,
+                    reason: error.to_string(),
+                    retry: Retry::Alone,
+                });
+            }
+        }
+    }
+    BatchReceipt::derive(
+        identity,
+        Mode::Sequential,
+        items.len(),
+        list_digest,
+        committed,
+        incomplete,
+        skipped,
+        GateAnswer::Decided,
+    )
+}
+
+fn cognition_digest(item: &CognitionItem<'_>) -> SpokeResult<String> {
+    let evidence: Vec<Value> = item
+        .request
+        .evidence
+        .iter()
+        .map(|evidence| json!({ "id": evidence.id, "text": evidence.text }))
+        .collect();
+    let holder = match serde_json::to_value(item.request.holder) {
+        Ok(holder) => holder,
+        Err(error) => return internal(format!("the carrier reference is unreadable: {error}")),
+    };
+    let target = match serde_json::to_value(item.request.target) {
+        Ok(target) => target,
+        Err(error) => return internal(format!("the cognition target is unreadable: {error}")),
+    };
+    digest(&json!({
+        "space_id": item.request.space_id,
+        "subject_id": item.request.subject_id,
+        "assessment_context_id": item.request.assessment_context_id,
+        "holder": holder,
+        "target": target,
+        "evidence": evidence,
+        "timeout_ms": u64::try_from(item.request.timeout.as_millis()).unwrap_or(u64::MAX),
+    }))
+}
+
+async fn carrier_head(
+    pool: &sqlx::SqlitePool,
+    collection: &str,
+    entry_id: &str,
+) -> SpokeResult<u64> {
+    let header = match mindcore_sqlite::read_carrier_header(pool, collection, entry_id).await {
+        SpokeResult::Ok(header) => header,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    SpokeResult::Ok(header.head_seq.unwrap_or(0).max(0) as u64)
+}
+
+async fn carrier_revision(
+    pool: &sqlx::SqlitePool,
+    collection: &str,
+    entry_id: &str,
+) -> SpokeResult<u64> {
+    match mindcore_sqlite::read_carrier_header(pool, collection, entry_id).await {
+        SpokeResult::Ok(header) => SpokeResult::Ok(header.revision),
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
+}
+
+async fn append_seq_of(
+    pool: &sqlx::SqlitePool,
+    collection: &str,
+    entry_id: &str,
+    record_id: &str,
+) -> SpokeResult<u64> {
+    let seq: Result<Option<i64>, sqlx::Error> = sqlx::query_scalar(
+        "SELECT append_seq FROM cognition_records \
+         WHERE collection = ? AND entry_id = ? AND record_id = ?",
+    )
+    .bind(collection)
+    .bind(entry_id)
+    .bind(record_id)
+    .fetch_optional(pool)
+    .await;
+    match seq {
+        Ok(Some(seq)) => match u64::try_from(seq) {
+            Ok(seq) => SpokeResult::Ok(seq),
+            Err(_) => internal("the append sequence is not a version"),
+        },
+        Ok(None) => internal("the settled record has no stored append"),
+        Err(error) => internal(format!("the record could not be read back: {error}")),
+    }
+}
+
+async fn settle_no_write(
+    pool: &sqlx::SqlitePool,
+    key: &ItemKey<'_>,
+    prepared: &Map<String, Value>,
+    verdict: &str,
+) -> SpokeResult<()> {
+    let mut evidence = prepared.clone();
+    evidence.insert("written".to_owned(), json!(false));
+    evidence.insert("verdict".to_owned(), json!(verdict));
+    settle(pool, key, ItemState::Settled, &evidence).await
 }
