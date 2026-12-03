@@ -237,6 +237,11 @@ pub trait FrameSnapshot: Send + Sync {
     ) -> Result<crate::PageVectors, SpiError>;
 }
 
+/// Trusted host verification of a Fact anchor against its source bytes.
+pub trait FactAnchorVerifier: Send + Sync {
+    fn verify(&self, fact: &RuleFact) -> Result<bool, SpiError>;
+}
+
 /// Trusted host verification of a Memory anchor against its source.
 pub trait MemoryAnchorVerifier: Send + Sync {
     fn verify(
@@ -283,6 +288,9 @@ pub trait MemoryAnchorVerifier: Send + Sync {
 #[async_trait]
 pub trait FrameSession: Send + Sync {
     fn principal(&self) -> &Principal;
+    fn fact_anchor_verifier(&self) -> Option<&dyn FactAnchorVerifier> {
+        None
+    }
     fn memory_anchor_verifier(&self) -> Option<&dyn MemoryAnchorVerifier> {
         None
     }
@@ -367,7 +375,11 @@ pub(crate) async fn assemble_session(
     }
     let mut unanchored = content.unanchored.clone();
     for fact in rules.facts {
-        if valid_fact_anchor(fact.source_anchor.as_ref()) {
+        if valid_fact_anchor(fact.source_anchor.as_ref())
+            && session
+                .fact_anchor_verifier()
+                .is_some_and(|verifier| verifier.verify(&fact).unwrap_or(false))
+        {
             m1.push(FrameRule {
                 collection: fact.collection,
                 entry_id: fact.entry_id,
@@ -392,38 +404,9 @@ pub(crate) async fn assemble_session(
             )
         })
         .collect();
-    let verifier = session.memory_anchor_verifier();
-    let mut verified_memory = Vec::new();
-    for row in records {
-        if let spoke_schemas::RetainedRecord::LiveRecord(record) = row.record {
-            let mut verified = None;
-            if let Some(verifier) = verifier {
-                for (index, anchor) in record.provenance.anchors.iter().enumerate() {
-                    let span = anchor
-                        .extensions
-                        .0
-                        .iter()
-                        .find(|(namespace, _)| namespace.as_str() == "mindcore")
-                        .and_then(|(_, member)| member.get("quote_span"))
-                        .filter(|span| span.is_object());
-                    if let Some(span) = span {
-                        if !anchor.source_id.is_empty()
-                            && verifier.verify(
-                                &anchor.source_id,
-                                span,
-                                record.content.text.as_str(),
-                                record.revision.get(),
-                            )?
-                        {
-                            verified = Some(index);
-                            break;
-                        }
-                    }
-                }
-            }
-            if let Some(index) = verified {
-                verified_memory.push((record, row.vector, index));
-            } else {
+    for row in &records {
+        if let spoke_schemas::RetainedRecord::LiveRecord(record) = &row.record {
+            if record.provenance.anchors.is_empty() {
                 unanchored.push(record.record_id.as_str().to_owned());
             }
         }
@@ -472,6 +455,7 @@ pub(crate) async fn assemble_session(
                 truncated: vec![
                     "unavailable:anchor-validation,revision-tail,replay,release".into(),
                     "unavailable:source-bytes".into(),
+                    "unavailable:memory-anchor-enumeration".into(),
                 ],
             },
             watermark: Watermark {
@@ -494,6 +478,44 @@ pub(crate) async fn assemble_session(
             "FRAME_MANDATORY_BUDGET_EXCEEDED: mandatory slots exceed the budget".into(),
         ));
     }
+    let verifier = session.memory_anchor_verifier();
+    let mut verified_memory = Vec::new();
+    for row in records {
+        if let spoke_schemas::RetainedRecord::LiveRecord(record) = row.record {
+            let mut verified = None;
+            if let Some(verifier) = verifier {
+                for (index, anchor) in record.provenance.anchors.iter().enumerate() {
+                    let span = anchor
+                        .extensions
+                        .0
+                        .iter()
+                        .find(|(namespace, _)| namespace.as_str() == "mindcore")
+                        .and_then(|(_, member)| member.get("quote_span"))
+                        .filter(|span| span.is_object());
+                    if let Some(span) = span {
+                        if !anchor.source_id.is_empty()
+                            && verifier.verify(
+                                &anchor.source_id,
+                                span,
+                                record.content.text.as_str(),
+                                record.revision.get(),
+                            )?
+                        {
+                            verified = Some(index);
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(index) = verified {
+                verified_memory.push((record, row.vector, index));
+            } else {
+                unanchored.push(record.record_id.as_str().to_owned());
+            }
+        }
+    }
+    unanchored.sort();
+    unanchored.dedup();
     let knowledge = admitted.search(input).await?.candidates;
     verified_memory
         .sort_by(|left, right| left.0.record_id.as_str().cmp(right.0.record_id.as_str()));

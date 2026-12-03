@@ -2451,7 +2451,19 @@ mod frame_refusal {
             Err(SpiError::ReasonerUnavailable)
         }
     }
-    struct VerifiedSession(Arc<dyn mindcore_spi::frame::FrameSession>);
+    struct VerifiedSession(Arc<dyn mindcore_spi::frame::FrameSession>, bool);
+
+    impl mindcore_spi::frame::FactAnchorVerifier for VerifiedSession {
+        fn verify(&self, fact: &mindcore_spi::frame::RuleFact) -> Result<bool, SpiError> {
+            let anchor = fact.source_anchor.as_ref().unwrap();
+            if anchor["source_id"] == "unavailable-source" {
+                return Err(SpiError::InvalidInput("source unavailable".into()));
+            }
+            let digest = blake3::hash(b"hello").to_hex().to_string();
+            Ok(anchor["source_id"] == "source"
+                && anchor["extensions"]["mindcore"]["quote_span"]["span_digest"] == digest[..32])
+        }
+    }
 
     impl mindcore_spi::frame::MemoryAnchorVerifier for VerifiedSession {
         fn verify(
@@ -2461,6 +2473,9 @@ mod frame_refusal {
             body: &str,
             revision: u64,
         ) -> Result<bool, SpiError> {
+            if self.1 {
+                return Err(SpiError::InvalidInput("memory verifier failed".into()));
+            }
             let source = "visible frame memory";
             Ok(source_id == "docs/frame-capture"
                 && span == &json!({"start": 0, "end": source.len()})
@@ -2473,6 +2488,9 @@ mod frame_refusal {
     impl mindcore_spi::frame::FrameSession for VerifiedSession {
         fn principal(&self) -> &Principal {
             self.0.principal()
+        }
+        fn fact_anchor_verifier(&self) -> Option<&dyn mindcore_spi::frame::FactAnchorVerifier> {
+            Some(self)
         }
         fn memory_anchor_verifier(&self) -> Option<&dyn mindcore_spi::frame::MemoryAnchorVerifier> {
             Some(self)
@@ -2714,6 +2732,8 @@ mod frame_refusal {
         assert_eq!(frame.watermark.memory_snapshot.len(), 1);
 
         let binding = MemoryWorkflowBinding::new(store.pool(), false);
+        let absent_binding = MemoryWorkflowBinding::new(store.pool(), false);
+        let failing_binding = MemoryWorkflowBinding::new(store.pool(), false);
         let serve =
             mindcore_runtime::MindcoreServe::new(store, authorities, repos, false, |_| Ok(()));
         let session = ok(serve
@@ -2723,8 +2743,31 @@ mod frame_refusal {
             session.admit(foreign.id.as_str()).await,
             Err(SpiError::Settlement(refusal)) if refusal.code == SpokeRejectCode::NotAuthorized
         ));
-        let workflows =
-            SpiMindWorkflows::new(binding).with_frame_session(Arc::new(VerifiedSession(session)));
+        let absent = SpiMindWorkflows::new(absent_binding).with_frame_session(session.clone());
+        let failing = SpiMindWorkflows::new(failing_binding)
+            .with_frame_session(Arc::new(VerifiedSession(session.clone(), true)));
+        let workflows = SpiMindWorkflows::new(binding)
+            .with_frame_session(Arc::new(VerifiedSession(session, false)));
+        frame_request.budget = 1;
+        let overflow = failing
+            .assemble_mind_frame(&owner, &frame_request, &deps, now, None)
+            .await
+            .unwrap();
+        assert!(
+            overflow.completeness_flags.rule_overflow && overflow.completeness_flags.overflow_halt
+        );
+        assert!(overflow.m2.is_empty());
+        assert_eq!(overflow.m1, frame.m1);
+        assert!(overflow
+            .completeness_flags
+            .truncated
+            .iter()
+            .any(|marker| marker == "unavailable:memory-anchor-enumeration"));
+        frame_request.budget = 1000;
+        assert!(matches!(
+            failing.assemble_mind_frame(&owner, &frame_request, &deps, now, None).await,
+            Err(SpiError::InvalidInput(message)) if message == "memory verifier failed"
+        ));
         let direct = workflows
             .assemble_mind_frame(&owner, &frame_request, &deps, now, None)
             .await
@@ -2778,7 +2821,7 @@ mod frame_refusal {
                 "valid-anchor",
                 json!({"schema_version": 1, "source_id": "source", "extensions": {"mindcore": {"quote_span": {
                     "version": 1, "section_id": "section", "byte_start": 0, "byte_end": 5,
-                    "span_digest": "0123456789abcdef0123456789abcdef"
+                    "span_digest": &blake3::hash(b"hello").to_hex().to_string()[..32]
                 }}}}),
             ),
             (
@@ -2786,6 +2829,27 @@ mod frame_refusal {
                 json!({"schema_version": 1, "source_id": "source", "extensions": {"mindcore": {"quote_span": {
                     "version": 1, "section_id": "section", "byte_start": 5, "byte_end": 5,
                     "span_digest": "0123456789abcdef0123456789abcdef"
+                }}}}),
+            ),
+            (
+                "wrong-source",
+                json!({"schema_version": 1, "source_id": "missing-source", "extensions": {"mindcore": {"quote_span": {
+                    "version": 1, "section_id": "section", "byte_start": 0, "byte_end": 5,
+                    "span_digest": &blake3::hash(b"hello").to_hex().to_string()[..32]
+                }}}}),
+            ),
+            (
+                "wrong-digest",
+                json!({"schema_version": 1, "source_id": "source", "extensions": {"mindcore": {"quote_span": {
+                    "version": 1, "section_id": "section", "byte_start": 0, "byte_end": 5,
+                    "span_digest": "0123456789abcdef0123456789abcdef"
+                }}}}),
+            ),
+            (
+                "unavailable-source",
+                json!({"schema_version": 1, "source_id": "unavailable-source", "extensions": {"mindcore": {"quote_span": {
+                    "version": 1, "section_id": "section", "byte_start": 0, "byte_end": 5,
+                    "span_digest": &blake3::hash(b"hello").to_hex().to_string()[..32]
                 }}}}),
             ),
         ] {
@@ -2800,7 +2864,14 @@ mod frame_refusal {
             .assemble_mind_frame(&owner, &frame_request, &deps, now, None)
             .await
             .unwrap();
-        for id in ["missing-anchor", "invalid-anchor", "invalid-range"] {
+        for id in [
+            "missing-anchor",
+            "invalid-anchor",
+            "invalid-range",
+            "wrong-source",
+            "wrong-digest",
+            "unavailable-source",
+        ] {
             assert!(unverified
                 .completeness_flags
                 .unanchored
@@ -2815,6 +2886,18 @@ mod frame_refusal {
             .completeness_flags
             .unanchored
             .contains(&"valid-anchor".to_owned()));
+        let no_verifier = absent
+            .assemble_mind_frame(&owner, &frame_request, &deps, now, None)
+            .await
+            .unwrap();
+        assert!(!no_verifier
+            .m1
+            .iter()
+            .any(|rule| rule.entry_id == "valid-anchor"));
+        assert!(no_verifier
+            .completeness_flags
+            .unanchored
+            .contains(&"valid-anchor".to_owned()));
         assert!(unverified
             .completeness_flags
             .truncated
@@ -2825,7 +2908,7 @@ mod frame_refusal {
             .truncated
             .iter()
             .any(|marker| marker.contains("unavailable:anchor-validation")));
-        sqlx::query("DELETE FROM knowledge_entries WHERE collection = ? AND entry_id IN ('missing-anchor', 'invalid-anchor', 'invalid-range', 'valid-anchor')")
+        sqlx::query("DELETE FROM knowledge_entries WHERE collection = ? AND entry_id IN ('missing-anchor', 'invalid-anchor', 'invalid-range', 'valid-anchor', 'wrong-source', 'wrong-digest', 'unavailable-source')")
             .bind(&collection).execute(&authority.pool).await.unwrap();
         let reversed = workflows
             .assemble_mind_frame(&owner, &frame_request, &deps, now, Some(&Reverse))
