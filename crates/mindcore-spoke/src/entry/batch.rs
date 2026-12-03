@@ -29,6 +29,12 @@ pub const BATCH_IN_FLIGHT: &str = "BATCH_IN_FLIGHT";
 /// `details.reason` of a batch that declares no item.
 pub const BATCH_EMPTY: &str = "BATCH_EMPTY";
 
+/// `details.reason` of a batch whose shape is not an object with an item array.
+pub const BATCH_SHAPE: &str = "BATCH_SHAPE";
+
+/// `details.reason` of a batch whose request-level provenance is invalid.
+pub const PROVENANCE_INVALID: &str = "PROVENANCE_INVALID";
+
 /// `details.reason` of a batch identity answered with other bytes.
 pub const REQUEST_DIGEST_MISMATCH: &str = "REQUEST_DIGEST_MISMATCH";
 

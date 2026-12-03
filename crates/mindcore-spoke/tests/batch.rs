@@ -1590,52 +1590,62 @@ mod memory {
         assert_eq!(reason(&reject), Some("BATCH_EMPTY"));
     }
 
-    #[tokio::test]
-    async fn a_bad_request_level_provenance_refuses_the_whole_batch() {
-        let fixture = open().await;
+    /// Run one raw capture and always roll its transaction back, so the count helpers read
+    /// committed state only.
+    async fn refuse_raw(fixture: &Fixture, request: serde_json::Value) -> SpokeReject {
         let adapter = MemoryAdapter::new(true);
         let mut tx = fixture.pool.begin().await.expect("begin");
-        let request = serde_json::json!({
+        let answer = adapter.capture(&mut tx, &principal(), request).await;
+        tx.rollback()
+            .await
+            .expect("the refused transaction rolls back");
+        match answer {
+            SpokeResult::Reject(reject) => reject,
+            SpokeResult::Ok(_) => panic!("the request was accepted"),
+        }
+    }
+
+    /// The committed counts in a fresh read transaction, never inside the refused one.
+    async fn assert_nothing_committed(fixture: &Fixture) {
+        let mut check = fixture
+            .pool
+            .begin()
+            .await
+            .expect("the verification transaction");
+        let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_candidates")
+            .fetch_one(&mut *check)
+            .await
+            .expect("candidates");
+        let receipts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_receipts")
+            .fetch_one(&mut *check)
+            .await
+            .expect("receipts");
+        check.rollback().await.expect("the verification rollback");
+        assert_eq!(stored, 0, "no candidate was committed");
+        assert_eq!(receipts, 0, "no receipt was committed");
+    }
+
+    fn batch_request(batch_id: &str, items: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
             "space_id": SPACE,
             "subject_id": SUBJECT,
             "capture_scope": { "visibility": "shared" },
             "content": { "text": "" },
-            "anchors": "not-an-array",
-            "idempotency_key": "prov-bad",
+            "idempotency_key": batch_id,
             "extensions": {
                 "mindcore": {
                     "batch": {
-                        "batch_id": "prov-bad",
+                        "batch_id": batch_id,
                         "correction_round": 0,
-                        "items": [{
-                            "item_id": "m-1",
-                            "content": { "text": "the north gate is closed at dusk" },
-                            "source_id": "docs/x",
-                            "quote_span": { "start": 0, "end": 5 }
-                        }]
+                        "items": items
                     }
                 }
-            },
-        });
-        let result = adapter.capture(&mut tx, &principal(), request).await;
-        drop(tx);
-        assert!(
-            matches!(result, SpokeResult::Reject(_)),
-            "a request-level provenance fault refuses the whole batch: {result:?}"
-        );
-        assert_eq!(candidates(&fixture).await, 0);
-        assert_eq!(
-            receipts(&fixture).await,
-            0,
-            "no decided receipt was written"
-        );
+            }
+        })
     }
 
-    #[tokio::test]
-    async fn an_invalid_anchor_element_refuses_the_whole_batch() {
-        let fixture = open().await;
-        let adapter = MemoryAdapter::new(true);
-        let items = serde_json::json!([
+    fn two_items() -> serde_json::Value {
+        serde_json::json!([
             {
                 "item_id": "m-1",
                 "content": { "text": "the north gate is closed at dusk" },
@@ -1648,71 +1658,93 @@ mod memory {
                 "source_id": "docs/y",
                 "quote_span": { "start": 0, "end": 5 }
             }
-        ]);
+        ])
+    }
+
+    #[tokio::test]
+    async fn a_bad_request_level_provenance_refuses_the_whole_batch() {
+        let fixture = open().await;
+        let mut request = batch_request("prov-bad", two_items());
+        request["anchors"] = serde_json::json!("not-an-array");
+        let reject = refuse_raw(&fixture, request).await;
+        assert_eq!(
+            (reject.code, reason(&reject)),
+            (
+                spoke_operations::SpokeRejectCode::InvalidInput,
+                Some("PROVENANCE_INVALID")
+            )
+        );
+        assert_nothing_committed(&fixture).await;
+    }
+
+    #[tokio::test]
+    async fn an_invalid_anchor_element_refuses_the_whole_batch() {
+        let fixture = open().await;
         let valid = serde_json::json!({
             "schema_version": 1,
             "source_id": "docs/ok",
             "extensions": { "mindcore": { "quote_span": { "start": 0, "end": 1 } } }
         });
-        // Valid-shaped array whose second element breaks the wire's anchor rule (no extensions).
-        let bad_anchor = serde_json::json!({
-            "space_id": SPACE,
-            "subject_id": SUBJECT,
-            "capture_scope": { "visibility": "shared" },
-            "content": { "text": "" },
-            "anchors": [
-                valid.clone(),
-                { "schema_version": 1, "source_id": "docs/missing-extensions" }
-            ],
-            "idempotency_key": "prov-bad-anchor",
-            "extensions": {
-                "mindcore": {
-                    "batch": {
-                        "batch_id": "prov-bad-anchor",
-                        "correction_round": 0,
-                        "items": items.clone()
-                    }
-                }
-            },
-        });
-        let mut tx = fixture.pool.begin().await.expect("begin");
-        let refused = adapter.capture(&mut tx, &principal(), bad_anchor).await;
-        drop(tx);
-        assert!(
-            matches!(refused, SpokeResult::Reject(_)),
-            "an invalid anchor element refuses the whole batch: {refused:?}"
+        let mut request = batch_request("prov-bad-anchor", two_items());
+        request["anchors"] = serde_json::json!([
+            valid.clone(),
+            { "schema_version": 1, "source_id": "docs/missing-extensions" }
+        ]);
+        let reject = refuse_raw(&fixture, request).await;
+        assert_eq!(
+            (reject.code, reason(&reject)),
+            (
+                spoke_operations::SpokeRejectCode::InvalidInput,
+                Some("PROVENANCE_INVALID")
+            )
         );
-        assert_eq!(candidates(&fixture).await, 0);
-        assert_eq!(receipts(&fixture).await, 0);
+        assert_nothing_committed(&fixture).await;
 
-        // A non-string source_context_ids element is the same whole-batch refusal.
-        let bad_context = serde_json::json!({
-            "space_id": SPACE,
-            "subject_id": SUBJECT,
-            "capture_scope": { "visibility": "shared" },
-            "content": { "text": "" },
-            "anchors": [valid],
-            "source_context_ids": ["ctx_ok", 42],
-            "idempotency_key": "prov-bad-context",
-            "extensions": {
-                "mindcore": {
-                    "batch": {
-                        "batch_id": "prov-bad-context",
-                        "correction_round": 0,
-                        "items": items
-                    }
-                }
-            },
-        });
-        let mut tx = fixture.pool.begin().await.expect("begin");
-        let refused = adapter.capture(&mut tx, &principal(), bad_context).await;
-        drop(tx);
-        assert!(
-            matches!(refused, SpokeResult::Reject(_)),
-            "a non-string context id refuses the whole batch: {refused:?}"
+        let mut request = batch_request("prov-bad-context", two_items());
+        request["anchors"] = serde_json::json!([valid]);
+        request["source_context_ids"] = serde_json::json!(["ctx_ok", 42]);
+        let reject = refuse_raw(&fixture, request).await;
+        assert_eq!(
+            (reject.code, reason(&reject)),
+            (
+                spoke_operations::SpokeRejectCode::InvalidInput,
+                Some("PROVENANCE_INVALID")
+            )
         );
-        assert_eq!(candidates(&fixture).await, 0);
-        assert_eq!(receipts(&fixture).await, 0);
+        assert_nothing_committed(&fixture).await;
+    }
+
+    #[tokio::test]
+    async fn a_malformed_batch_shape_is_refused() {
+        let fixture = open().await;
+        // `items` missing entirely is a shape fault.
+        let mut request = batch_request("shape-missing", serde_json::json!([]));
+        request["extensions"]["mindcore"]["batch"]
+            .as_object_mut()
+            .expect("batch object")
+            .remove("items");
+        let reject = refuse_raw(&fixture, request).await;
+        assert_eq!(
+            (reject.code, reason(&reject)),
+            (
+                spoke_operations::SpokeRejectCode::InvalidInput,
+                Some("BATCH_SHAPE")
+            )
+        );
+        assert_nothing_committed(&fixture).await;
+
+        // A non-array `items` is a shape fault.
+        let mut request = batch_request("shape-nonarray", serde_json::json!([]));
+        request["extensions"]["mindcore"]["batch"]["items"] = serde_json::json!("not-an-array");
+        let reject = refuse_raw(&fixture, request).await;
+        assert_eq!(reason(&reject), Some("BATCH_SHAPE"));
+        assert_nothing_committed(&fixture).await;
+
+        // Only an empty array is "no item".
+        let request = batch_request("shape-empty", serde_json::json!([]));
+        let reject = refuse_raw(&fixture, request).await;
+        assert_eq!(reason(&reject), Some("BATCH_EMPTY"));
+        assert_nothing_committed(&fixture).await;
     }
 
     #[tokio::test]

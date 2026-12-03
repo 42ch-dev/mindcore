@@ -301,11 +301,6 @@ impl MemoryAdapter {
         principal: &Principal,
         raw: Value,
     ) -> AResult<(MemoryStage, bool)> {
-        let request: MemoryCaptureRequest = wire::decode(&raw, "memory.capture request")?;
-        validated(validate_memory_capture(
-            &request,
-            policy::max_content_bytes(),
-        ))?;
         let object = wire::object(&raw, "memory.capture request")?;
         let batch_member = object
             .get("extensions")
@@ -314,6 +309,21 @@ impl MemoryAdapter {
             .and_then(Value::as_object)
             .is_some_and(|namespace| namespace.contains_key("batch"));
         let principal_id = principal_id(principal);
+        // A batch's request-level provenance is validated once, before the typed request and
+        // before any item loop: one invalid anchor or context id refuses the whole batch.
+        if batch_member {
+            provenance_value(object, principal_id, chrono::Utc::now(), None).map_err(|reject| {
+                reject.detail(
+                    "reason",
+                    Value::String(crate::entry::batch::PROVENANCE_INVALID.to_string()),
+                )
+            })?;
+        }
+        let request: MemoryCaptureRequest = wire::decode(&raw, "memory.capture request")?;
+        validated(validate_memory_capture(
+            &request,
+            policy::max_content_bytes(),
+        ))?;
         let subject_id = request.subject_id.to_string();
         let placement = wire::placement(object, "capture_scope")?;
         let idempotency_key = request.idempotency_key.to_string();
@@ -2362,17 +2372,30 @@ impl MemoryAdapter {
         let batch = namespace
             .get("batch")
             .and_then(Value::as_object)
-            .ok_or_else(|| Reject::invalid("the batch member is not an object"))?;
-        let raw_items = batch
-            .get("items")
-            .and_then(Value::as_array)
-            .filter(|items| !items.is_empty())
             .ok_or_else(|| {
-                Reject::invalid("a batch declares at least one item").detail(
+                Reject::invalid("the batch member is not an object").detail(
                     "reason",
-                    Value::String(crate::entry::batch::BATCH_EMPTY.to_string()),
+                    Value::String(crate::entry::batch::BATCH_SHAPE.to_string()),
                 )
             })?;
+        // A missing or non-array `items` is a shape fault; only an empty array is "no item".
+        let raw_items = match batch.get("items") {
+            Some(Value::Array(items)) if items.is_empty() => {
+                return Err(
+                    Reject::invalid("a batch declares at least one item").detail(
+                        "reason",
+                        Value::String(crate::entry::batch::BATCH_EMPTY.to_string()),
+                    ),
+                );
+            }
+            Some(Value::Array(items)) => items,
+            None | Some(_) => {
+                return Err(Reject::invalid("a batch declares an items array").detail(
+                    "reason",
+                    Value::String(crate::entry::batch::BATCH_SHAPE.to_string()),
+                ));
+            }
+        };
         let mut ids = std::collections::HashSet::with_capacity(raw_items.len());
         for item in raw_items {
             let item_id = item
@@ -2395,10 +2418,6 @@ impl MemoryAdapter {
             }
         }
         let principal_id = principal_id(principal);
-        // The request-level provenance shape is item-independent: validate it once and refuse
-        // the whole batch before any candidate or receipt is written. Per-item anchor failures
-        // stay per-item.
-        provenance_value(object, principal_id, op.now, None)?;
         let mut items_out = Vec::with_capacity(raw_items.len());
         let mut classified = 0usize;
         for item in raw_items {
