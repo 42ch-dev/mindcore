@@ -26,6 +26,14 @@ The host's authority must require a live `knowledge_read` grant for the named Mi
   `ReadScope` and provider capabilities; a provider that cannot supply one refuses.
 - `recall_context` public bytes are unchanged.
 
+## Where it lives
+
+- `crates/mindcore-spi/src/knowledge/mod.rs` — handle, `ReadScope`, admission port and candidate-set
+  contract.
+- `crates/mindcore-spi/src/knowledge/memory.rs` and `readonly.rs` — binding implementations.
+- `crates/mindcore-spi/tests/knowledge_contract/` — contract and admission/version-binding tests.
+- Served-path wiring, candidate-set generation and release revalidation are wp2 work outside SPI.
+
 ## Lifecycle
 
 The six stages are production, storage, projection, consumption, feedback and reproduction. Facts take 1→2→4; documents take 1→2→3→4. Feedback re-enters through production, never by writing backwards. A refused write stores nothing; document projections are disposable and never fence writes. Consumption admits before reads, suppresses revoked candidates, verifies anchors before packing and revalidates at release. Reproduction is deterministic from named inputs and time; no cross-document snapshot isolation is promised.
