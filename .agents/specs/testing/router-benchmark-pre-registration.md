@@ -409,6 +409,8 @@ awk 'BEGIN { z = sprintf("%064d", 0) }
 
 ### Registration record
 
+- **Amendment, 2026-12-03 (digest correction):** the sealed Document digest line was stale after the wording correction; this entry re-seals the page. No frozen value or artefact changed by this line.
+
 - **Date:** 2026-12-03.
 - **Owner:** the architecture seat that authored this page.
 - **Action:** the router benchmark pre-registration is frozen before any router is built. Recorded
