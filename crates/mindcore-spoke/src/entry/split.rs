@@ -45,6 +45,7 @@ use spoke_schemas::knowledge_entry::ExtensionKey as EntryKey;
 use spoke_schemas::{ExtensionKey, KnowledgeEntry, Scope};
 
 use super::activation;
+use super::batch::BatchIdentity;
 use super::gate::{self, GateRequest};
 use super::receipt::{Outcome, Receipt};
 use super::TenantRepos;
@@ -185,6 +186,61 @@ impl SplitKnowledgePort {
             lease_expires_at: &lease,
         };
         gate::write(&admitted.authority.pool, &store, &request).await
+    }
+
+    /// Bind the declaration a sequential fallback runs under, or refuse a changed one.
+    ///
+    /// A sequence writes its items one boundary call at a time, so the batch's own identity record
+    /// is the only durable statement that one identity names this declaration: an equal digest is a
+    /// replay, and a different one is refused — before any item is written — with the gate's own
+    /// `IDEMPOTENCY_CONFLICT`. `request_digest` covers the declared list and fence exactly as the
+    /// gate request digest does, so a changed membership, order or fence is a different
+    /// declaration. The record reserves nothing: no document claim, head or lease comes from it,
+    /// and the batch path's own decision point is untouched.
+    pub(crate) async fn declare_documents(
+        &self,
+        scope: &Scope,
+        identity: &BatchIdentity,
+        request_digest: &str,
+    ) -> SpokeResult<()> {
+        if self.repos.is_none() {
+            return unpaired();
+        }
+        let admitted = match self.admitted(scope).await {
+            SpokeResult::Ok(admitted) => admitted,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        if let SpokeResult::Reject(reject) =
+            activation::require_activated(&admitted.authority.pool).await
+        {
+            return SpokeResult::Reject(reject);
+        }
+        let declaration = mindcore_sqlite::batch::Declaration {
+            principal_id: &admitted.principal,
+            scope_id: &scope.scope_id,
+            batch_id: &identity.batch_id,
+            correction_round: i64::from(identity.correction_round),
+            request_digest,
+        };
+        match mindcore_sqlite::batch::declare_batch(&admitted.authority.pool, &declaration).await {
+            SpokeResult::Ok(
+                mindcore_sqlite::batch::Declared::Fresh
+                | mindcore_sqlite::batch::Declared::Replayed,
+            ) => SpokeResult::Ok(()),
+            SpokeResult::Ok(mindcore_sqlite::batch::Declared::Conflict) => {
+                // The gate's own answer for a request that already names other bytes: one batch
+                // identity never names two declarations.
+                SpokeResult::Reject(SpokeReject {
+                    code: SpokeRejectCode::IdempotencyConflict,
+                    message: "this batch identity declared another list".to_owned(),
+                    details: Some(Map::from_iter([(
+                        "reason".to_owned(),
+                        Value::String(super::intent::REQUEST_DIGEST_MISMATCH.to_owned()),
+                    )])),
+                })
+            }
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
     }
 }
 

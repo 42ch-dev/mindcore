@@ -1,5 +1,5 @@
 //! The product producer journal: one row per non-skipped item of a Facts or Cognition batch
-//! (`wp1-design.md` §7).
+//! (`wp1-design.md` §7), and the one durable declaration a document batch identity makes.
 //!
 //! A rule is the atomic unit: [`admit_batch`] (J1) and [`settle_item`] (J2) each open one
 //! `BEGIN IMMEDIATE` and compose their statements over that transaction's connection. No journal
@@ -223,6 +223,86 @@ pub async fn admit_batch(pool: &SqlitePool, rows: &[NewItem<'_>]) -> SpokeResult
         return internal(format!("the journal could not commit: {error}"));
     }
     SpokeResult::Ok(Admit::Fresh)
+}
+
+/// One batch identity's declared operation: the digest over its declared list and fence.
+///
+/// A sequential fallback binds this before it writes its first item, so one batch identity names
+/// one declaration; a replay of the same declaration resumes and a different one is refused having
+/// written nothing.
+pub struct Declaration<'a> {
+    pub principal_id: &'a str,
+    pub scope_id: &'a str,
+    pub batch_id: &'a str,
+    pub correction_round: i64,
+    pub request_digest: &'a str,
+}
+
+/// What [`declare_batch`] did with the declaration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Declared {
+    /// The key was free: the declaration is recorded.
+    Fresh,
+    /// The key already holds this declaration.
+    Replayed,
+    /// The key holds another declaration: the caller refuses the batch.
+    Conflict,
+}
+
+/// Bind one batch identity's declaration, or report that it changed.
+///
+/// One `BEGIN IMMEDIATE`: a free key is inserted, a taken key is answered by the row it collided
+/// with — an equal digest is [`Declared::Replayed`], a different one is [`Declared::Conflict`] and
+/// the first declaration stays untouched.
+pub async fn declare_batch(
+    pool: &SqlitePool,
+    declaration: &Declaration<'_>,
+) -> SpokeResult<Declared> {
+    let mut transaction = match pool.begin_with("BEGIN IMMEDIATE").await {
+        Ok(transaction) => transaction,
+        Err(_) => return storage(),
+    };
+    let recorded: Result<Option<String>, sqlx::Error> = sqlx::query_scalar(
+        "SELECT request_digest FROM batch_declarations \
+         WHERE principal_id = ? AND scope_id = ? AND batch_id = ? AND correction_round = ?",
+    )
+    .bind(declaration.principal_id)
+    .bind(declaration.scope_id)
+    .bind(declaration.batch_id)
+    .bind(declaration.correction_round)
+    .fetch_optional(&mut *transaction)
+    .await;
+    let recorded = match recorded {
+        Ok(recorded) => recorded,
+        Err(error) => return internal(format!("the declaration could not be read: {error}")),
+    };
+    let answer = match recorded {
+        Some(digest) if digest == declaration.request_digest => Declared::Replayed,
+        Some(_) => return SpokeResult::Ok(Declared::Conflict),
+        None => {
+            let inserted = sqlx::query(
+                "INSERT INTO batch_declarations \
+                 (principal_id, scope_id, batch_id, correction_round, request_digest, created_at) \
+                 VALUES (?, ?, ?, ?, ?, ?)",
+            )
+            .bind(declaration.principal_id)
+            .bind(declaration.scope_id)
+            .bind(declaration.batch_id)
+            .bind(declaration.correction_round)
+            .bind(declaration.request_digest)
+            .bind(timestamp())
+            .execute(&mut *transaction)
+            .await;
+            if let Err(error) = inserted {
+                return internal(format!("the declaration could not be written: {error}"));
+            }
+            Declared::Fresh
+        }
+    };
+    if let Err(error) = transaction.commit().await {
+        return internal(format!("the declaration could not commit: {error}"));
+    }
+    SpokeResult::Ok(answer)
 }
 
 /// J2. Move one row to its next state under its evidence.
@@ -491,6 +571,47 @@ mod tests {
         let batch = ok(read_batch(&pool, "p", "mind_one", JournalFamily::Facts, "batch", 0).await);
         assert_eq!(batch[0].state, ItemState::Settled);
         assert_eq!(batch[1].state, ItemState::Prepared);
+    }
+
+    #[tokio::test]
+    async fn a_declaration_replays_under_one_digest_and_conflicts_on_another() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = crate::MindStore::open(&dir.path().join("declarations.db"))
+            .await
+            .expect("store");
+        let pool = store.pool();
+        let first: &'static str = Box::leak("a".repeat(64).into_boxed_str());
+        let second: &'static str = Box::leak("b".repeat(64).into_boxed_str());
+        let declaration = |digest: &'static str, round: i64| Declaration {
+            principal_id: "p",
+            scope_id: "mind_one",
+            batch_id: "batch",
+            correction_round: round,
+            request_digest: digest,
+        };
+        assert_eq!(
+            ok(declare_batch(&pool, &declaration(first, 0)).await),
+            Declared::Fresh
+        );
+        assert_eq!(
+            ok(declare_batch(&pool, &declaration(first, 0)).await),
+            Declared::Replayed
+        );
+        // The same identity under another declaration is refused, and the conflict wrote nothing:
+        // the first declaration still answers a replay.
+        assert_eq!(
+            ok(declare_batch(&pool, &declaration(second, 0)).await),
+            Declared::Conflict
+        );
+        assert_eq!(
+            ok(declare_batch(&pool, &declaration(first, 0)).await),
+            Declared::Replayed
+        );
+        // A correction round is its own declaration.
+        assert_eq!(
+            ok(declare_batch(&pool, &declaration(second, 1)).await),
+            Declared::Fresh
+        );
     }
 
     #[tokio::test]

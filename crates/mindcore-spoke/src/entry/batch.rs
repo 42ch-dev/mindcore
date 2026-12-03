@@ -12,7 +12,9 @@
 //! feature name [`BATCH_FEATURE`] a carrier declares — the declared-list digest the gate run
 //! publishes and a producer's own load of the same declared list answers
 //! ([`documents_declared_digest`]), and the backfill coverage computed from receipts
-//! ([`backfill_coverage`]). Facts, Memory and Cognition need no fallback entry point: one boundary
+//! ([`backfill_coverage`]). The fallback binds its complete declaration before it writes a byte, so
+//! one identity names one declaration, and it refuses a strict requirement instead of running the
+//! weaker sequence under it. Facts, Memory and Cognition need no fallback entry point: one boundary
 //! call per item is their native mechanism, and their drivers already answer `Mode::Sequential`.
 
 use serde::{Deserialize, Serialize};
@@ -1344,11 +1346,12 @@ fn document_digest(item: &DocumentItem<'_>) -> SpokeResult<String> {
 /// The declared `item_list_digest` of a document batch: the one declared pipeline (`wp1-design.md`
 /// §5.1) over the item list as a producer holds it.
 ///
-/// The gate run publishes this digest as its receipt's `item_list_digest` and as the gate request's
-/// `request_digest`, so a producer that hashes its declared list with this function and a batch
-/// that writes the same list answer one identity — the condition `tooling/eval` may switch its
-/// loader on (BPD:130). Pure: no admission, no write, no clock, and the same list answers the same
-/// digest on every replay.
+/// The gate run publishes this digest as its receipt's `item_list_digest`, so a producer that hashes
+/// its declared list with this function and a batch that writes the same list agree on the list's
+/// identity — the condition `tooling/eval` may switch its loader on (BPD:130). It is **not** the
+/// gate request digest: that one names the operation, so it also covers the declared dependencies
+/// fence and is computed separately ([`documents`]). Pure: no admission, no write, no clock, and the
+/// same list answers the same digest on every replay.
 pub fn documents_declared_digest(
     identity: &BatchIdentity,
     items: &[DocumentItem<'_>],
@@ -1385,14 +1388,49 @@ pub fn documents_declared_digest(
 /// side owns only the name, the bytes and the answer.
 pub const BATCH_FEATURE: &str = "batch";
 
+/// The capability a sequence cannot honour: all-or-nothing publication (`require_atomic`).
+pub const ATOMIC_CAPABILITY: &str = "knowledge.publish.atomic";
+
+/// The capability a sequence cannot honour: one decision point with a total pre-decision refusal.
+pub const BATCH_CAPABILITY: &str = "knowledge.publish.batch";
+
+/// What a caller requires of the batch it is asking the fallback to run.
+///
+/// The degrade is explicit, so the requirement is part of the request rather than assumed: a
+/// sequence can honour [`BatchRequirement::PerItem`] alone, and the two strict classes are refused
+/// with the capability they need instead of being run under weaker semantics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BatchRequirement {
+    /// Each item stands alone; the per-item outcomes are the whole answer.
+    PerItem,
+    /// Every item publishes or none does — the batch path's `require_atomic`.
+    Atomic,
+    /// Nothing publishes unless every item validates — the gate run's total pre-decision refusal.
+    TotalRefusal,
+}
+
+impl BatchRequirement {
+    /// The capability this requirement needs and a sequence does not have.
+    fn missing_capability(self) -> Option<&'static str> {
+        match self {
+            Self::PerItem => None,
+            Self::Atomic => Some(ATOMIC_CAPABILITY),
+            Self::TotalRefusal => Some(BATCH_CAPABILITY),
+        }
+    }
+}
+
 /// The explicit sequential fallback for a document batch (`mode: sequential`).
 ///
 /// This is the `Batch` degrade: the entry point a caller takes **itself** when the batch
 /// capability is unavailable — a surface with no batch operation, a peer before the carriers, a
 /// provider that answers `CapabilityUnavailable`. No batch entry point constructs this call on a
-/// caller's behalf: [`documents`] answers the gate's total pre-decision refusal as the refusal it
-/// is, so a caller that relies on strict semantics — `require_atomic`, or that total refusal — is
-/// refused and is never silently downgraded; choosing the weaker sequence is the caller's act.
+/// caller's behalf, so a strict request stays on the path that can honour it.
+///
+/// [`BatchRequirement`] is where that strictness is preserved instead of dropped: a batch run's
+/// total pre-decision refusal and an all-or-nothing publication both need the one decision point a
+/// sequence does not have, so they are refused here — before any item is written — with the
+/// capability they name. Only [`BatchRequirement::PerItem`] runs.
 ///
 /// Equivalence with the gate run is claimed only inside a matched outcome domain and matched
 /// publication preconditions. A pre-decision refusal is outside it: the gate run refuses the whole
@@ -1400,6 +1438,10 @@ pub const BATCH_FEATURE: &str = "batch";
 /// whose items are not independent: the declared `dependencies` fence travels with every item, so
 /// an item written before another item's write moves a fenced version answers preconditions the
 /// decision point did not have.
+///
+/// The complete declaration is bound before the first item is written: the batch identity's own
+/// digest record answers a replay of the same declaration and `IDEMPOTENCY_CONFLICT` for any other,
+/// so one identity never names two lists and a reused identity writes nothing.
 ///
 /// Each item is one ordinary single put through the same gate, under the item's own derived
 /// request id ([`BatchIdentity::request_id`]) — the same identity the single-item retry of
@@ -1414,6 +1456,7 @@ pub async fn documents_fallback(
     identity: &BatchIdentity,
     items: &[DocumentItem<'_>],
     dependencies: Option<&Value>,
+    requirement: BatchRequirement,
 ) -> SpokeResult<BatchReceipt> {
     if identity.family != Family::Documents {
         return invalid(BATCH_IDENTITY_INVALID, "the identity names another family");
@@ -1429,18 +1472,58 @@ pub async fn documents_fallback(
         SpokeResult::Ok(()) => {}
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     }
-    let list_digest = match documents_declared_digest(identity, items) {
-        SpokeResult::Ok(list_digest) => list_digest,
-        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-    };
-    let mut committed = Vec::with_capacity(items.len());
-    let mut incomplete = Vec::new();
+    if let Some(capability) = requirement.missing_capability() {
+        return SpokeResult::Reject(SpokeReject {
+            code: SpokeRejectCode::CapabilityPortMissing,
+            message: format!(
+                "a sequence cannot honour {capability}; run the batch path or drop the requirement"
+            ),
+            details: Some(Map::from_iter([(
+                "reason".to_owned(),
+                Value::String(capability.to_owned()),
+            )])),
+        });
+    }
+    let mut declared = Vec::with_capacity(items.len());
     for (position, item) in items.iter().enumerate() {
+        let item_digest = match document_digest(item) {
+            SpokeResult::Ok(item_digest) => item_digest,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
         let request_id = match identity.request_id(scope.scope_id.as_str(), item.item_id.as_str()) {
             SpokeResult::Ok(request_id) => request_id,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let wire = match wire_put_entry(item, &request_id, dependencies) {
+        declared.push(DeclaredItem {
+            position,
+            item_id: item.item_id.clone(),
+            request_id,
+            item_digest,
+            skip: None,
+        });
+    }
+    let list_digest = match declared_digest(identity, &declared) {
+        SpokeResult::Ok(list_digest) => list_digest,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    // The declaration is bound before the first item: a reused identity under another list or
+    // fence is a conflict that writes nothing, never a second batch that happens to overlap.
+    let request_digest = match document_request_digest(identity, &declared, dependencies) {
+        SpokeResult::Ok(request_digest) => request_digest,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    match split
+        .declare_documents(scope, identity, &request_digest)
+        .await
+    {
+        SpokeResult::Ok(()) => {}
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    }
+    let mut committed = Vec::with_capacity(items.len());
+    let mut incomplete = Vec::new();
+    for (item, declared) in items.iter().zip(&declared) {
+        let position = declared.position;
+        let wire = match wire_put_entry(item, &declared.request_id, dependencies) {
             SpokeResult::Ok(wire) => wire,
             SpokeResult::Reject(reject) => {
                 incomplete.push(RefusedItem {
@@ -1493,6 +1576,12 @@ pub async fn documents_fallback(
 /// the host namespace — the batch's own derived request id, the qualified target when the item
 /// names one, the document bytes and the declared dependency fence.
 ///
+/// The namespace is rebuilt from the typed item, never inherited: any member the caller's entry
+/// happens to carry (a stale `document`, a stale `document_ref`, another fence, an old receipt) is
+/// dropped first. Otherwise a tombstone declared by `bytes: None` would publish bytes the caller
+/// never declared, and the receipt would describe a different operation than the one executed —
+/// the declared digest excludes this namespace, so nothing else would catch it.
+///
 /// The bytes travel as the wire's string member, so a non-UTF-8 item is refused alone — the gate
 /// itself never sees it.
 fn wire_put_entry(
@@ -1515,6 +1604,7 @@ fn wire_put_entry(
         None => None,
     };
     let mut entry = item.entry.clone();
+    entry.extensions.remove(&crate::entry::split::host_key());
     let namespace = entry
         .extensions
         .entry(crate::entry::split::host_key())
