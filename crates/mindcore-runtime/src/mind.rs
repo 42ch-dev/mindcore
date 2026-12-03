@@ -877,6 +877,21 @@ impl Mind {
         }))
     }
 
+    /// Assemble a frame with host-supplied dependencies.
+    pub async fn assemble_mind_frame(
+        &self,
+        _request: &mindcore_spi::FrameRequest<'_>,
+        _deps: &mindcore_spi::FrameDeps<'_>,
+        _now: DateTime<Utc>,
+        _retrieval_mod: Option<&dyn mindcore_spi::RetrievalMod>,
+    ) -> SpokeResult<mindcore_spi::MindFrame> {
+        reject(
+            SpokeRejectCode::InternalError,
+            "frame admission and document-store injection are unavailable",
+            "not_retryable",
+        )
+    }
+
     /// Deliberate one target over the evidence: `SpiMindWorkflows::deliberate`
     /// with the Mind's id as `space_id`, no subject, the carrier the row names
     /// as holder and the Mind's id as the assessment context. The space-level

@@ -112,6 +112,17 @@ impl MindWorkflows for Fake {
             .clone()
             .expect("a deliberate reply is configured")
     }
+
+    async fn assemble_mind_frame(
+        &self,
+        principal: &Principal,
+        request: &mindcore_spi::FrameRequest<'_>,
+        deps: &mindcore_spi::FrameDeps<'_>,
+        now: chrono::DateTime<chrono::Utc>,
+        retrieval_mod: Option<&dyn mindcore_spi::RetrievalMod>,
+    ) -> Result<mindcore_spi::MindFrame, SpiError> {
+        mindcore_spi::frame::assemble(deps, principal, request, now, retrieval_mod).await
+    }
 }
 
 fn principal() -> Principal {

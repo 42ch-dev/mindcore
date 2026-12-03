@@ -1114,6 +1114,17 @@ impl MindWorkflows for SpiMindWorkflows {
     ) -> Result<DeliberateOutcome, SpiError> {
         SpiMindWorkflows::deliberate(self, principal, request, lens, caps).await
     }
+
+    async fn assemble_mind_frame(
+        &self,
+        principal: &Principal,
+        request: &crate::FrameRequest<'_>,
+        deps: &crate::FrameDeps<'_>,
+        now: chrono::DateTime<chrono::Utc>,
+        retrieval_mod: Option<&dyn crate::RetrievalMod>,
+    ) -> Result<crate::MindFrame, SpiError> {
+        crate::frame::assemble(deps, principal, request, now, retrieval_mod).await
+    }
 }
 
 /// Bounded evidence page one absorb decision may cite: one recall page per
@@ -2179,9 +2190,7 @@ impl SpiMindWorkflows {
             vectors.push(vector);
         }
 
-        let scores = hybrid_scores(&texts, query, &query_vector, &vectors);
-        let mut order: Vec<usize> = (0..records.len()).collect();
-        order.sort_by(|&left, &right| scores[right].total_cmp(&scores[left]));
+        let order = score(&texts, query, &query_vector, &vectors);
         let mut records = reorder(records, &order);
         if let Some(reasoner) = caps.reasoner {
             let permutation = reasoner_permutation(reasoner, query, &records).await?;
@@ -2226,6 +2235,19 @@ fn checked_vectors(
         }
     }
     Ok(vectors)
+}
+
+/// Rank the supplied texts and vectors by descending hybrid score, preserving ties.
+pub(crate) fn score(
+    texts: &[&str],
+    query: &str,
+    query_vector: &[f32],
+    vectors: &[Option<Vec<f32>>],
+) -> Vec<usize> {
+    let scores = hybrid_scores(texts, query, query_vector, vectors);
+    let mut order: Vec<usize> = (0..texts.len()).collect();
+    order.sort_by(|&left, &right| scores[right].total_cmp(&scores[left]));
+    order
 }
 
 /// `0.5 × normalised_BM25 + 0.5 × (1 + cosine)/2` over the page only.
@@ -2700,6 +2722,58 @@ mod tests {
             0,
             "a refused page never looks the query slot up"
         );
+    }
+
+    #[test]
+    fn score_preserves_legacy_stable_order() {
+        let texts = ["same text", "same text", "unrelated"];
+        let vectors = vec![
+            Some(vec![1.0, 0.0]),
+            Some(vec![1.0, 0.0]),
+            Some(vec![0.0, 1.0]),
+        ];
+        let scores = hybrid_scores(&texts, "same", &[1.0, 0.0], &vectors);
+        let mut legacy: Vec<usize> = (0..texts.len()).collect();
+        legacy.sort_by(|&left, &right| scores[right].total_cmp(&scores[left]));
+        assert_eq!(score(&texts, "same", &[1.0, 0.0], &vectors), legacy);
+        assert_eq!(legacy, [0, 1, 2]);
+    }
+
+    #[test]
+    fn recall_wire_matches_legacy_ranking_fixture() {
+        let records: Vec<RetainedRecord> = [("rec_b", "market"), ("rec_a", "north gate")]
+            .into_iter()
+            .map(|(id, text)| {
+                serde_json::from_value(json!({
+                    "schema_version": 1, "record_id": id, "space_id": "spc_1",
+                    "subject_id": "subj_1", "kind": "fact", "content": { "text": text },
+                    "scope": { "visibility": "shared" },
+                    "provenance": { "source_context_ids": ["ctx_a"], "anchors": [],
+                        "captured_by": "prn_1", "captured_at": "2026-11-20T09:00:00Z" },
+                    "created_at": "2026-11-20T09:00:00Z", "updated_at": "2026-11-20T09:00:00Z",
+                    "revision": 1, "extensions": {}
+                }))
+                .expect("record")
+            })
+            .collect();
+        let texts: Vec<&str> = records.iter().map(record_text).collect();
+        let vectors = vec![Some(vec![0.0, 1.0]), Some(vec![1.0, 0.0])];
+        let scores = hybrid_scores(&texts, "north gate", &[1.0, 0.0], &vectors);
+        let mut before: Vec<usize> = (0..records.len()).collect();
+        before.sort_by(|&left, &right| scores[right].total_cmp(&scores[left]));
+        let after = score(&texts, "north gate", &[1.0, 0.0], &vectors);
+        let wire = |order: &[usize]| {
+            let result = pack(
+                reorder(records.clone(), order),
+                vec![],
+                NonZeroUsize::new(4096).unwrap(),
+            )
+            .unwrap();
+            serde_json::to_vec(&json!({
+                "records": result.records, "knowledge": result.knowledge, "tokens_used": result.tokens_used
+            })).unwrap()
+        };
+        assert_eq!(wire(&before), wire(&after));
     }
 
     /// A caller that passes fewer vectors than texts gets a defined score

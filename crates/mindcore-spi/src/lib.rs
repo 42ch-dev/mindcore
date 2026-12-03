@@ -13,6 +13,8 @@
 //! caller) to [`Reasoner`].
 
 pub mod adoption;
+pub mod frame;
+pub mod frame_binding;
 pub mod judgment;
 pub mod knowledge;
 pub mod retrieval;
@@ -21,6 +23,7 @@ pub mod workflows;
 pub use adoption::{
     adopt_knowledge_entry, adopt_knowledge_entry_typed, AdoptionDestinationPort, AdoptionOutcome,
 };
+pub use frame::{FrameDeps, FrameRequest, MindFrame, RetrievalMod};
 pub use knowledge::{
     AnchoredEntry, AttemptCredential, BatchCredential, BatchOutcome, ChangeEntry, CommitRef,
     Compilation, Compiler, CurrentView, DocumentDiff, DocumentHead, DocumentRef, DocumentStore,
@@ -554,4 +557,14 @@ pub trait MindWorkflows: Send + Sync {
         lens: Option<&dyn DomainLens>,
         caps: &MindCapabilities<'_>,
     ) -> Result<DeliberateOutcome, SpiError>;
+
+    /// Assemble a frame through explicitly supplied in-process dependencies.
+    async fn assemble_mind_frame(
+        &self,
+        principal: &Principal,
+        request: &FrameRequest<'_>,
+        deps: &FrameDeps<'_>,
+        now: chrono::DateTime<chrono::Utc>,
+        retrieval_mod: Option<&dyn RetrievalMod>,
+    ) -> Result<MindFrame, SpiError>;
 }

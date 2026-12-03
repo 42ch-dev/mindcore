@@ -378,3 +378,46 @@ fn corrupt<T>(column: &str, detail: &str) -> SpokeResult<T> {
         None,
     )
 }
+
+/// Adapts the narrow reader to the in-process frame dependency seam.
+pub struct FrameRuleReader {
+    pub pool: SqlitePool,
+}
+
+#[async_trait::async_trait]
+impl mindcore_spi::frame::RuleReader for FrameRuleReader {
+    async fn read_rules(
+        &self,
+        documents: &dyn DocumentStore,
+        collection: &str,
+        suppression: &dyn RuleSuppression,
+        freshness: &dyn RuleVersionFence,
+    ) -> SpokeResult<Vec<mindcore_spi::frame_binding::FrameRule>> {
+        let rules = match load_hard_rules(&self.pool, documents, collection, suppression, freshness)
+            .await
+        {
+            SpokeResult::Ok(rules) => rules,
+            SpokeResult::Reject(error) => return SpokeResult::Reject(error),
+        };
+        if !rules.facts.is_empty() || !rules.conflicts.is_empty() {
+            return spoke_reject(
+                SpokeRejectCode::InternalError,
+                "frame Fact admission and conflict handling are unavailable",
+                None,
+            );
+        }
+        SpokeResult::Ok(
+            rules
+                .sections
+                .into_iter()
+                .map(|section| mindcore_spi::frame_binding::FrameRule {
+                    collection: section.collection,
+                    entry_id: section.entry_id,
+                    section_id: Some(section.section_id),
+                    kind: section.kind,
+                    body: Value::from(section.bytes),
+                })
+                .collect(),
+        )
+    }
+}
