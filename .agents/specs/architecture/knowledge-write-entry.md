@@ -792,9 +792,9 @@ on, so no store or entry symbol can become a compile input.
   holder.
 - Any change to the decider's read order or to a transaction must keep `unknown` unreachable for a landed write (D39, D43), keep the witness append-only (D40), and carry a fixture that fails when the rule is reverted. Test counts must not decrease.
 
-The write boundary's transaction-capable entry is `ScopedKnowledgeTx::put_scoped_knowledge_entry_tx`
-(`serving-seam.md`): one guard seam inside the boundary's own transaction, sharing the ordinary put's
-grant order, store body and receipt. A flow that must record rows beside a write uses it; it does not
-open its own transaction over the store, and it does not gain a second writer. Any such flow keeps the
-guard object-safe and refuses rather than committing a partial write, so a caller's claim, row and
-records land together or not at all.
+The scoped put has one boundary, `put_scoped_knowledge_entry_guarded` (`serving-seam.md`): the
+configured store owns the transaction, runs the row write and its rules, and calls the caller's
+object-safe guard before and after the write. The ordinary put is the same method with `NoGuard`, so
+there is no ordinary-only implementation and no second writer. A flow that must record rows beside a
+write passes a guard; it does not open its own transaction over the store. Any such flow refuses rather
+than committing a partial write, so a caller's claim, row and records land together or not at all.

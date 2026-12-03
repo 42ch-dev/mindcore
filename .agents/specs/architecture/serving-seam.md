@@ -85,20 +85,23 @@ The admitted Mind's grants read/write knowledge access within its scope, not unc
 - `a_peer_supplied_caller_namespace_does_not_override_the_admitted_caller`. A peer whose grant covers `knowledge_read` only sends list, get and put carrying `"extensions": {"mindcore_caller": {"principal": <another principal>}}` in its own request scope. List and get succeed on its own grant; put answers the fixed `NOT_AUTHORIZED` and writes nothing, while the named principal's own peer then creates the same entry. The no-scope put it also sends proves the admission boundary, not the binding rule: a missing selector reaches the callback as the empty id, so `admitted_mind` refuses before any scope is constructed or bound. It is a control for "no request scope still refuses", and the merge behaviour is tripped only by the forged-scope calls above.
 - `no_wire_response_carries_the_caller`. Every answer to both peers — list, get, put, the refusals above, an absent entry, a widening scope and an unadmitted or unknown Mind — is serialized whole and asserted to name neither principal id nor the `mindcore_caller` namespace.
 
-**The transaction-capable scoped put.** A face that must write records beside a put — the review
-flow's re-anchor, whose claim, owner write, head check and decision are one commit — uses
-`mindcore_spoke::ScopedKnowledgeTx::put_scoped_knowledge_entry_tx(scope, entry, guard)` on the port
-instance it already holds, never a writer of its own and never a transaction handed outward. The
-boundary owns the transaction (`BEGIN IMMEDIATE`), runs the same order the ordinary put runs — the
-scope's shape, the caller's own live grant, then the wrapped store's put body and its receipt — and
-gives the caller exactly one guarded seam inside it: `ScopedPutGuard::before` answers the revision the
-put fences against and may refuse, `after` runs once the row is written and before the commit. Both
-are object-safe (`&mut dyn ScopedPutGuard`), so the port stays one installable `dyn` object; a refusal
-from either rolls the whole put back, so a caller's claim, row and records commit together or not at
-all. The stored entry is the receipt, exactly as the ordinary method returns it. The in-transaction
-write the boundary reaches is the wrapped store's own (`ScopedKnowledgePortInTx`, implemented by
-`RoutedKnowledgeStore` and by `SplitKnowledgePort`, which still refuses a document because the write
-gate is the document writer), so a wrapper around the configured store sees both entry points.
+**One guarded scoped put.** The scoped put has exactly one boundary: the guarded method,
+`put_scoped_knowledge_entry_guarded(scope, entry, expected_base_revision, guard)`, on the configured
+port and on its wrapped store (`ScopedKnowledgeTx` / `ScopedKnowledgePortInTx`). The boundary owns the
+transaction (`BEGIN IMMEDIATE`), runs the ordinary order — the scope's shape, the caller's own live
+grant, the wrapped store's put body and its receipt — and gives the caller one object-safe seam inside
+it: `ScopedPutGuard::before` runs before the row is written (it may change the entry or refuse),
+`after` runs once the row is written and before the commit; a refusal from either rolls the whole put
+back, so a caller's claim, row and records commit together or not at all. The stored entry is the
+receipt.
+
+**The ordinary put is a provided delegation.** `ScopedKnowledgePort::put_scoped_knowledge_entry` — and
+every other scoped-put entry — is the guarded method with `NoGuard`, which changes nothing. A store
+or wrapper therefore implements the guarded method once and its policy, audit or refusal covers both
+the ordinary write and a face that writes records beside it (the review flow's re-anchor); no second
+in-transaction writer and no ordinary-only implementation exists. `SplitKnowledgePort` still refuses a
+document in the guarded method, because the write gate is the document writer and it cannot join a
+caller's transaction.
 
 ### History
 
@@ -529,11 +532,11 @@ The runtime serves a **protocol-shaped** store: the memory tables the workflows 
 
 ## Change obligations
 
-A new write entry point is not a new boundary: the ordinary put and the transaction-capable put share
-one store body, one grant order and one receipt, and a face that needs a transaction uses
-`ScopedKnowledgeTx` rather than exporting a writer. The guard seam stays object-safe (no generic
-parameter on the boundary method), and neither `before` nor `after` may run outside the boundary's
-transaction. A test that installs a recording wrapper around the configured store must observe both
-entry points.
+A new scoped-put entry point is not a new boundary: there is exactly one required scoped-put method
+(`put_scoped_knowledge_entry_guarded`), and every ordinary or transaction-carrying entry is a
+delegation to it with `NoGuard` — never a second implementation, never an exported writer. The guard
+seam stays object-safe (no generic parameter on the boundary method), and neither `before` nor `after`
+may run outside the boundary's transaction. A wrapper that implements only the guarded method must
+observe both the ordinary put and a guarded one; a test installs one and proves it.
 
 Changing an advertised face, tool id, argument/result shape, or scope admission rule updates this spec and the signed loopback assertions in the same change. This page is the served history contract's only home: a change to the refusal set, its `details` members, the `RevisionSnapshot` projection, the dedup store, its claiming rule, its namespace, its bound, its retention or its lifetime updates this page; a change to the local replay or retention semantics those answers carry updates `.agents/specs/data/knowledge-lifecycle.md` as well. This page is also the served adoption contract's only home: a change to the scope mapping, the terminal-anchor rule, the refusal vocabulary, the copy's inherited governance or the idempotency envelope updates this page, `serving-principal-routing.md` and the signed loopback assertions in the same change.

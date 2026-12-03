@@ -16,7 +16,7 @@
 //! **A re-anchor is a decision plus an ordinary write, in one guarded transaction.** The reviewer
 //! states the anchor the owner should carry — the document's current version and section — and this
 //! face writes the owner through the ordinary boundary, on the guard's own transaction
-//! (`MindKnowledgePort::put_scoped_knowledge_entry_in_tx`: the caller's grant, the route, the
+//! (`ScopedKnowledgeTx::put_scoped_knowledge_entry_guarded`: the caller's grant, the route, the
 //! disclosure predicate and the revision fence, the same body the served put runs), and records the
 //! `reanchored` decision on the finding's own key, all inside one `BEGIN IMMEDIATE` transaction that
 //! also holds the operation's claim. A second re-anchor cannot enter until that transaction commits,
@@ -61,8 +61,8 @@ use crate::entry::evidence::{rebuild, retained, Unclassifiable};
 use crate::entry::TenantRepos;
 use crate::served_knowledge::{
     authorize_knowledge, refuse, storage_unavailable, MindKnowledgePort, ScopedKnowledgeTx,
-    ScopedPutGuard,
 };
+use crate::ScopedPutGuard;
 use crate::{KNOWLEDGE_READ, KNOWLEDGE_WRITE};
 
 /// `details.reason` of a decision that names no finding the document's evidence carries.
@@ -516,7 +516,7 @@ impl MindReviewDecisions {
             revision: None,
         };
         let stored_entry = match port
-            .put_scoped_knowledge_entry_tx(scope, entry, &mut guard)
+            .put_scoped_knowledge_entry_guarded(scope, entry, Some(revision), &mut guard)
             .await
         {
             SpokeResult::Ok(stored) => stored,
@@ -651,7 +651,7 @@ impl ScopedPutGuard for ReanchorGuard<'_> {
         &mut self,
         transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         entry: &mut KnowledgeEntry,
-    ) -> SpokeResult<Option<u64>> {
+    ) -> SpokeResult<()> {
         // The target must be the head immediately before the write, and the head is read again after
         // it (`after`): a publication caught either side rolls the whole re-anchor back.
         if let SpokeResult::Reject(reject) =
@@ -733,7 +733,7 @@ impl ScopedPutGuard for ReanchorGuard<'_> {
         self.token = Some(token);
         #[cfg(test)]
         faults::park().await;
-        SpokeResult::Ok(Some(self.expected_revision))
+        SpokeResult::Ok(())
     }
 
     async fn after(
@@ -1155,7 +1155,7 @@ mod tests {
 
     use super::*;
     use crate::entry::TenantRepos;
-    use crate::ScopedKnowledgeBoundary;
+    use crate::{NoGuard, ScopedKnowledgeBoundary};
     use async_trait::async_trait;
     use mindcore_sqlite::ScopedKnowledgePortInTx;
     use spoke_operations::ScopedKnowledgePort;
@@ -1866,10 +1866,9 @@ mod tests {
         assert_eq!(fixture.count("finding_review_decisions").await, 1);
     }
 
-    /// How many puts reached one store wrapper, by entry point.
+    /// How many scoped puts reached one store wrapper.
     #[derive(Default)]
     struct Seen {
-        ordinary: std::sync::atomic::AtomicUsize,
         in_tx: std::sync::atomic::AtomicUsize,
     }
 
@@ -1895,12 +1894,14 @@ mod tests {
             entry: KnowledgeEntry,
             expected_base_revision: Option<u64>,
         ) -> SpokeResult<KnowledgeEntry> {
-            self.seen
-                .ordinary
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            self.inner
-                .put_scoped_knowledge_entry(scope, entry, expected_base_revision)
-                .await
+            // The wrapper's own ordinary put is the guarded method it implements below.
+            self.put_scoped_knowledge_entry_guarded(
+                scope,
+                entry,
+                expected_base_revision,
+                &mut NoGuard,
+            )
+            .await
         }
 
         async fn list_scoped_knowledge_entries(
@@ -1913,18 +1914,18 @@ mod tests {
 
     #[async_trait]
     impl ScopedKnowledgePortInTx for Recording {
-        async fn put_scoped_knowledge_entry_in_tx(
+        async fn put_scoped_knowledge_entry_guarded(
             &self,
-            transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
             scope: &Scope,
             entry: KnowledgeEntry,
             expected_base_revision: Option<u64>,
+            guard: &mut dyn ScopedPutGuard,
         ) -> SpokeResult<KnowledgeEntry> {
             self.seen
                 .in_tx
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.inner
-                .put_scoped_knowledge_entry_in_tx(transaction, scope, entry, expected_base_revision)
+                .put_scoped_knowledge_entry_guarded(scope, entry, expected_base_revision, guard)
                 .await
         }
     }
@@ -1972,38 +1973,76 @@ mod tests {
         assert_eq!(fixture.owner_row("ke_fact").await.1, 2);
     }
 
-    /// A guard that leaves the boundary alone.
-    struct Pass;
+    /// One store wrapper whose whole policy lives in the guarded method: it refuses every scoped put
+    /// and counts the calls, so an ordinary put and a re-anchor meet the same policy once each.
+    struct Refusing {
+        inner: Arc<dyn ScopedKnowledgeBoundary>,
+        seen: Arc<Seen>,
+    }
 
     #[async_trait]
-    impl ScopedPutGuard for Pass {
-        async fn before(
-            &mut self,
-            _transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-            _entry: &mut KnowledgeEntry,
-        ) -> SpokeResult<Option<u64>> {
-            SpokeResult::Ok(None)
+    impl ScopedKnowledgePort for Refusing {
+        async fn get_scoped_knowledge_entry(
+            &self,
+            scope: &Scope,
+            entry_id: &str,
+        ) -> SpokeResult<KnowledgeEntry> {
+            self.inner.get_scoped_knowledge_entry(scope, entry_id).await
         }
 
-        async fn after(
-            &mut self,
-            _transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-            _stored: &KnowledgeEntry,
-        ) -> SpokeResult<()> {
-            SpokeResult::Ok(())
+        async fn put_scoped_knowledge_entry(
+            &self,
+            scope: &Scope,
+            entry: KnowledgeEntry,
+            expected_base_revision: Option<u64>,
+        ) -> SpokeResult<KnowledgeEntry> {
+            self.put_scoped_knowledge_entry_guarded(
+                scope,
+                entry,
+                expected_base_revision,
+                &mut NoGuard,
+            )
+            .await
+        }
+
+        async fn list_scoped_knowledge_entries(
+            &self,
+            scope: &Scope,
+        ) -> SpokeResult<Vec<KnowledgeEntry>> {
+            self.inner.list_scoped_knowledge_entries(scope).await
         }
     }
 
-    /// The ordinary put and the transaction-capable put reach the same store body: both are refused by
-    /// the store's own anchor rule with one message, and the configured wrapper sees each call.
+    #[async_trait]
+    impl ScopedKnowledgePortInTx for Refusing {
+        async fn put_scoped_knowledge_entry_guarded(
+            &self,
+            _scope: &Scope,
+            _entry: KnowledgeEntry,
+            _expected_base_revision: Option<u64>,
+            _guard: &mut dyn ScopedPutGuard,
+        ) -> SpokeResult<KnowledgeEntry> {
+            self.seen
+                .in_tx
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            spoke_reject(
+                SpokeRejectCode::NotAuthorized,
+                "the wrapper's audit refused this put",
+                None,
+            )
+        }
+    }
+
+    /// A wrapper that implements only the guarded method applies its policy to both write paths: the
+    /// ordinary put and the re-anchor meet it once each and answer its refusal, so nothing bypasses it.
     #[tokio::test]
-    async fn a_guard_and_an_ordinary_put_run_the_same_boundary() {
+    async fn a_wrapper_policy_covers_the_ordinary_put_and_the_reanchor_once() {
         let _guard = fault_guard().await;
         let fixture = Fixture::open().await;
-        fixture.grant().await;
+        let (key, target) = key_and_target(&fixture).await;
         let seen = Arc::new(Seen::default());
         let routed = Arc::new(RoutedKnowledgeStore::new(Arc::clone(&fixture.authorities)));
-        let wrapper: Arc<dyn ScopedKnowledgeBoundary> = Arc::new(Recording {
+        let wrapper: Arc<dyn ScopedKnowledgeBoundary> = Arc::new(Refusing {
             inner: routed.clone(),
             seen: Arc::clone(&seen),
         });
@@ -2013,6 +2052,10 @@ mod tests {
             wrapper,
             routed.clone(),
         );
+        let request_scope = scope();
+        let caller = principal();
+        let document = fixture.document();
+
         let entry = KnowledgeEntry {
             adoption_anchor: None,
             body: KnowledgeEntryBody::default(),
@@ -2020,42 +2063,50 @@ mod tests {
                 .expect("a canonical name"),
             created_at: None,
             disclosure: None,
-            entry_id: "ke_unanchored".to_owned(),
+            entry_id: "ke_fact".to_owned(),
             entry_type: "claim".to_owned(),
             extensions: Default::default(),
             modules: Default::default(),
             owner: None,
             revision: None,
             schema_version: std::num::NonZeroU64::new(1).expect("a non-zero schema"),
-            source_anchor: None,
+            source_anchor: Some(
+                serde_json::from_value(json!({
+                    "schema_version": 1,
+                    "source_id": "docs/spec.source",
+                    "extensions": {"mindcore": {"document_anchor": anchor(1)}},
+                }))
+                .expect("the anchor shape parses"),
+            ),
             status: "confirmed".to_owned(),
             updated_at: None,
         };
-        let request_scope = scope();
         let ordinary = expect_refused(
-            port.put_scoped_knowledge_entry(&request_scope, entry.clone(), None)
+            port.put_scoped_knowledge_entry(&request_scope, entry, None)
                 .await,
-            "the ordinary put of an unanchored Fact",
+            "the ordinary put through the wrapper",
         );
-        let guarded = expect_refused(
-            port.put_scoped_knowledge_entry_tx(&request_scope, entry, &mut Pass)
+        let reanchored = expect_refused(
+            fixture
+                .review()
+                .reanchor(&port, &caller, &request_scope, &document, &key, &target)
                 .await,
-            "the transaction-capable put of an unanchored Fact",
+            "the re-anchor through the wrapper",
         );
         assert_eq!(
             (ordinary.code, ordinary.message),
-            (guarded.code, guarded.message),
-            "one boundary, one refusal"
-        );
-        assert_eq!(
-            seen.ordinary.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "the ordinary put reached the configured store"
+            (reanchored.code, reanchored.message),
+            "one policy, one refusal, for both write paths"
         );
         assert_eq!(
             seen.in_tx.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "each write path met the guarded method once"
+        );
+        assert_eq!(
+            fixture.owner_row("ke_fact").await.1,
             1,
-            "the transaction-capable put reached the same configured store"
+            "nothing was written"
         );
     }
 

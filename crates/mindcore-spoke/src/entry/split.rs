@@ -37,8 +37,8 @@ use crate::served_knowledge::ScopedKnowledgeBoundary;
 use mindcore_sqlite::entry::{DOCUMENT_REF_MISMATCH, REQUEST_ID_REQUIRED};
 use mindcore_sqlite::minds::registered_collection;
 use mindcore_sqlite::{
-    ScopedKnowledgePortInTx, TenantAuthorities, TenantDb, CALLER_NAMESPACE, SESSION_MEMBER,
-    TENANT_MEMBER,
+    ScopedKnowledgePortInTx, ScopedPutGuard, TenantAuthorities, TenantDb, CALLER_NAMESPACE,
+    SESSION_MEMBER, TENANT_MEMBER,
 };
 use spoke_operations::{
     spoke_reject, ScopedKnowledgePort, SpokeReject, SpokeRejectCode, SpokeResult,
@@ -522,8 +522,12 @@ impl ScopedKnowledgePort for SplitKnowledgePort {
     ) -> SpokeResult<KnowledgeEntry> {
         if entry.entry_type != DOCUMENT_TYPE {
             return self
-                .legacy
-                .put_scoped_knowledge_entry(scope, entry, expected_base_revision)
+                .put_scoped_knowledge_entry_guarded(
+                    scope,
+                    entry,
+                    expected_base_revision,
+                    &mut mindcore_sqlite::NoGuard,
+                )
                 .await;
         }
         // §3.2: the reserved type and the reserved prefix travel together. A half-labelled write is
@@ -551,20 +555,20 @@ impl ScopedKnowledgePort for SplitKnowledgePort {
 
 #[async_trait]
 impl ScopedKnowledgePortInTx for SplitKnowledgePort {
-    /// The split's ordinary put, on the caller's transaction: the document label still decides, and
-    /// everything else reaches the same legacy store the pool-taking put reaches.
-    async fn put_scoped_knowledge_entry_in_tx(
+    /// The split's guarded put: the document label still decides, and everything else reaches the same
+    /// legacy store — with the caller's guard — that the ordinary put reaches.
+    async fn put_scoped_knowledge_entry_guarded(
         &self,
-        transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         scope: &Scope,
         entry: KnowledgeEntry,
         expected_base_revision: Option<u64>,
+        guard: &mut dyn ScopedPutGuard,
     ) -> SpokeResult<KnowledgeEntry> {
         if entry.entry_type == DOCUMENT_TYPE {
             return document_in_transaction(&entry.entry_id);
         }
         self.legacy
-            .put_scoped_knowledge_entry_in_tx(transaction, scope, entry, expected_base_revision)
+            .put_scoped_knowledge_entry_guarded(scope, entry, expected_base_revision, guard)
             .await
     }
 }
@@ -871,12 +875,12 @@ mod tests {
         }
         #[async_trait]
         impl ScopedKnowledgePortInTx for Unused {
-            async fn put_scoped_knowledge_entry_in_tx(
+            async fn put_scoped_knowledge_entry_guarded(
                 &self,
-                _transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
                 _scope: &spoke_schemas::Scope,
                 _entry: KnowledgeEntry,
                 _expected_base: Option<u64>,
+                _guard: &mut dyn ScopedPutGuard,
             ) -> SpokeResult<KnowledgeEntry> {
                 not_authorized()
             }

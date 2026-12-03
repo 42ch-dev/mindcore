@@ -798,13 +798,17 @@ impl RoutedKnowledgeStore {
         }
     }
 
-    /// One served write: the registered route is resolved inside the write transaction, and the
-    /// submitted entry and the existing row are judged before the store can reveal a revision.
-    async fn served_put(
+    /// One served write, with the caller's guard inside its transaction: the registered route is
+    /// resolved inside the write, and the submitted entry and the existing row are judged before the
+    /// store can reveal a revision. The guard's `before` runs before the row is written and its
+    /// `after` before the commit; a refusal from either rolls the whole write back. This is the one
+    /// scoped-put body: the ordinary put is it with [`NoGuard`].
+    async fn served_put_guarded(
         &self,
         scope: &Scope,
         entry: KnowledgeEntry,
         expected_base_revision: Option<u64>,
+        guard: &mut dyn ScopedPutGuard,
     ) -> SpokeResult<KnowledgeEntry> {
         let selected = match self.selected(scope).await {
             SpokeResult::Ok(selected) => selected,
@@ -814,15 +818,28 @@ impl RoutedKnowledgeStore {
             Ok(transaction) => transaction,
             Err(_) => return storage_unavailable(),
         };
-        let entry = match put_entry_in(&mut transaction, scope, entry, expected_base_revision).await
+        let mut entry = entry;
+        if let SpokeResult::Reject(reject) = guard.before(&mut transaction, &mut entry).await {
+            return SpokeResult::Reject(reject);
+        }
+        let stored = match write_served_entry(
+            &mut transaction,
+            scope,
+            entry,
+            expected_base_revision,
+        )
+        .await
         {
-            SpokeResult::Ok(entry) => entry,
+            SpokeResult::Ok(stored) => stored,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
+        if let SpokeResult::Reject(reject) = guard.after(&mut transaction, &stored).await {
+            return SpokeResult::Reject(reject);
+        }
         if transaction.commit().await.is_err() {
             return storage_unavailable();
         }
-        SpokeResult::Ok(entry)
+        SpokeResult::Ok(stored)
     }
 
     /// The served list: the registered collection's live rows, bounded by
@@ -925,7 +942,8 @@ impl ScopedKnowledgePort for RoutedKnowledgeStore {
         entry: KnowledgeEntry,
         expected_base_revision: Option<u64>,
     ) -> SpokeResult<KnowledgeEntry> {
-        served(self.served_put(scope, entry, expected_base_revision).await)
+        self.put_scoped_knowledge_entry_guarded(scope, entry, expected_base_revision, &mut NoGuard)
+            .await
     }
 
     async fn list_scoped_knowledge_entries(
@@ -1409,45 +1427,83 @@ fn stale<T>(entry_id: &str, expected: Option<u64>, stored: Option<u64>) -> Spoke
     )
 }
 
-/// The served write boundary, carried onto a transaction the caller already holds.
+/// The caller's own work inside one guarded scoped put.
 ///
-/// The same put [`ScopedKnowledgePort::put_scoped_knowledge_entry`] runs, for a face that must hold
-/// one guard across the write and the records beside it (the review flow's re-anchor). It is an
-/// instance method of the configured store, so a wrapper around that store sees the call and the
-/// face keeps the boundary's contract rather than reaching for a writer of its own.
+/// `before` runs on the boundary's transaction before the row is written (and may change the entry or
+/// refuse); `after` runs once the row is written and before the commit. What either writes commits
+/// with the put, and a refusal from either rolls the whole put back. Object-safe: the boundary takes
+/// one `&mut dyn ScopedPutGuard`, never a generic parameter.
+#[async_trait]
+pub trait ScopedPutGuard: Send {
+    async fn before(
+        &mut self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        entry: &mut KnowledgeEntry,
+    ) -> SpokeResult<()>;
+
+    async fn after(
+        &mut self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        stored: &KnowledgeEntry,
+    ) -> SpokeResult<()>;
+}
+
+/// The guard an ordinary put runs: it changes nothing and writes nothing.
+pub struct NoGuard;
+
+#[async_trait]
+impl ScopedPutGuard for NoGuard {
+    async fn before(
+        &mut self,
+        _transaction: &mut Transaction<'_, Sqlite>,
+        _entry: &mut KnowledgeEntry,
+    ) -> SpokeResult<()> {
+        SpokeResult::Ok(())
+    }
+
+    async fn after(
+        &mut self,
+        _transaction: &mut Transaction<'_, Sqlite>,
+        _stored: &KnowledgeEntry,
+    ) -> SpokeResult<()> {
+        SpokeResult::Ok(())
+    }
+}
+
+/// The scoped put's one boundary, beside the three-method [`ScopedKnowledgePort`]: the configured
+/// store owns the transaction, runs the row write and its rules, and hands the caller the one guard
+/// seam inside it.
+///
+/// The ordinary put is this method with [`NoGuard`], so a store that wraps another (or audits itself)
+/// implements one method and both the ordinary write and a guarded one reach it.
 #[async_trait]
 pub trait ScopedKnowledgePortInTx: Send + Sync {
-    async fn put_scoped_knowledge_entry_in_tx(
+    async fn put_scoped_knowledge_entry_guarded(
         &self,
-        transaction: &mut Transaction<'_, Sqlite>,
         scope: &Scope,
         entry: KnowledgeEntry,
         expected_base_revision: Option<u64>,
+        guard: &mut dyn ScopedPutGuard,
     ) -> SpokeResult<KnowledgeEntry>;
 }
 
 #[async_trait]
 impl ScopedKnowledgePortInTx for RoutedKnowledgeStore {
-    /// The routed store's put, on the caller's transaction: the registered collection, the
-    /// disclosure predicate, the anchor rules and the store's revision fence.
-    async fn put_scoped_knowledge_entry_in_tx(
+    async fn put_scoped_knowledge_entry_guarded(
         &self,
-        transaction: &mut Transaction<'_, Sqlite>,
         scope: &Scope,
         entry: KnowledgeEntry,
         expected_base_revision: Option<u64>,
+        guard: &mut dyn ScopedPutGuard,
     ) -> SpokeResult<KnowledgeEntry> {
-        put_entry_in(transaction, scope, entry, expected_base_revision).await
+        self.served_put_guarded(scope, entry, expected_base_revision, guard)
+            .await
     }
 }
 
-/// One served write on the caller's transaction: the registered route, the disclosure predicate and
-/// the anchor rules are judged before the store can reveal a revision.
-///
-/// This is the body [`RoutedKnowledgeStore::served_put`] runs inside the transaction it opens; a face
-/// that must hold one guard across the write and the records beside it (the review flow's re-anchor)
-/// runs the same body inside its own. One implementation, two transaction owners.
-pub(crate) async fn put_entry_in(
+/// One served row write inside the boundary's transaction: the registered route, the disclosure
+/// predicate and the anchor rules are judged before the store can reveal a revision.
+async fn write_served_entry(
     transaction: &mut Transaction<'_, Sqlite>,
     scope: &Scope,
     entry: KnowledgeEntry,
