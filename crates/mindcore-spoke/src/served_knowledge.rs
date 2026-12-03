@@ -1022,9 +1022,11 @@ struct AdmittedSections {
     digest: String,
 }
 
-/// Test-only: the three pauses of a ranked read — after the facts pass, after the ranking read,
-/// before the witnessing pass. `notify_one` before `notified()` stores a permit, so the search can
-/// never miss a release and the test never starts a mutation before the search arrived.
+/// Test-only: the two pauses of a ranked read — after the facts pass and after the ranking read.
+/// Each mutation completes before its `notify_one`, so the ranking read always sees the first
+/// mutation committed and the witnessing pass always sees the second. `notify_one` before
+/// `notified()` stores a permit, so the search can never miss a release and the test never starts
+/// a mutation before the search arrived.
 #[cfg(test)]
 type RankingProbe = (
     tokio::sync::mpsc::UnboundedSender<()>,
@@ -1812,16 +1814,30 @@ mod tests {
         (dir, store, binding, pool, document)
     }
 
-    /// Run one search through its three pauses — after the facts pass, after the ranking read,
-    /// before the witnessing pass — mutating the projection between them. The mutation futures run
-    /// on this task only after the search reported it reached that phase, so every interleaving is
-    /// deterministic.
+    /// What the probe observed about one paused search. A scenario may only judge the refusal
+    /// meaningful when both pauses fired and both mutations ran: a search that refused before the
+    /// ranking read never interleaved the drop, the rebuild or the restore, and its `ViewStale`
+    /// proves nothing about them.
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct ProbeReport {
+        /// Pause arrivals: 2 when the search passed the facts and the ranking pauses.
+        pauses: usize,
+        /// Mutation futures that ran to completion: 2 when the first mutation finished before the
+        /// ranking read and the second finished before the witnessing pass.
+        mutations: usize,
+    }
+
+    /// Run one search through its two pauses — after the facts pass and after the ranking read —
+    /// mutating the projection between them. The mutation futures run on this task only after the
+    /// search reported it reached that phase, and each completes before its release, so every
+    /// interleaving is deterministic. The report is the scenario's proof the interleaving actually
+    /// happened.
     async fn search_paused<F, G>(
         binding: ProjectionReadBinding,
         document: &DocumentRef,
         first: F,
         second: G,
-    ) -> Result<Vec<SearchHit>, KnowledgeError>
+    ) -> (Result<Vec<SearchHit>, KnowledgeError>, ProbeReport)
     where
         F: std::future::Future<Output = ()>,
         G: std::future::Future<Output = ()>,
@@ -1846,6 +1862,7 @@ mod tests {
         };
         let mut search =
             tokio::spawn(async move { binding.search(&scope, &candidates, "keep", 10).await });
+        let mut report = ProbeReport::default();
         let answer = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             // The search may refuse before reaching a later pause, so the arrival signal races its
             // completion; whichever comes first drives the next mutation or ends the probe.
@@ -1862,13 +1879,16 @@ mod tests {
                                 .expect("the ranked read finished")
                                 .expect("the search task");
                         }
+                        report.pauses += 1;
                         match phase {
                             0 => {
                                 first.as_mut().await;
+                                report.mutations += 1;
                                 pauses[0].notify_one();
                             }
                             1 => {
                                 second.as_mut().await;
+                                report.mutations += 1;
                                 pauses[1].notify_one();
                             }
                             _ => {
@@ -1883,7 +1903,21 @@ mod tests {
         .await
         .expect("the ranked read finished in time");
         *RANKING_PAUSE.lock().expect("the probe") = None;
-        answer
+        (answer, report)
+    }
+
+    /// Every scenario's refusal is only evidence when the interleaving actually happened: both
+    /// pauses fired and both mutations ran to completion, so the ranking read saw the first
+    /// mutation committed and the witnessing pass saw the second.
+    fn expect_full_interleaving(report: &ProbeReport) {
+        assert_eq!(
+            report,
+            &ProbeReport {
+                pauses: 2,
+                mutations: 2,
+            },
+            "the search refused before the drop/rebuild/restore interleaving completed"
+        );
     }
 
     /// A second version with the same section id and different tokens and spans.
@@ -1892,7 +1926,7 @@ mod tests {
 
         let (_dir, store, binding, pool, document) = ranking_fixture().await;
         let attempt = store.begin_attempt().await.expect("an attempt");
-        let answer = search_paused(
+        let (answer, report) = search_paused(
             binding,
             &document,
             async {
@@ -1924,6 +1958,7 @@ mod tests {
             async {},
         )
         .await;
+        expect_full_interleaving(&report);
         match answer {
             Err(KnowledgeError::ViewStale) => {}
             other => panic!(
@@ -1938,7 +1973,7 @@ mod tests {
         use mindcore_sqlite::projection::{read_document, replace_document, ProjectionRows};
 
         let (_dir, _store, binding, pool, document) = ranking_fixture().await;
-        let answer = search_paused(
+        let (answer, report) = search_paused(
             binding,
             &document,
             async {
@@ -1968,6 +2003,7 @@ mod tests {
             async {},
         )
         .await;
+        expect_full_interleaving(&report);
         match answer {
             Err(KnowledgeError::ViewStale) => {}
             other => {
@@ -2006,7 +2042,7 @@ mod tests {
             section_index: stored.section_index,
             vectors: stored.vectors,
         };
-        let answer = search_paused(
+        let (answer, report) = search_paused(
             binding,
             &document,
             async {
@@ -2023,6 +2059,7 @@ mod tests {
             },
         )
         .await;
+        expect_full_interleaving(&report);
         match answer {
             Err(KnowledgeError::ViewStale) => {}
             other => panic!(
@@ -2053,7 +2090,7 @@ mod tests {
             section_index: stored.section_index,
             vectors: stored.vectors,
         };
-        let answer = search_paused(
+        let (answer, report) = search_paused(
             binding,
             &document,
             async {
@@ -2075,6 +2112,7 @@ mod tests {
             },
         )
         .await;
+        expect_full_interleaving(&report);
         match answer {
             Err(KnowledgeError::ViewStale) => {}
             other => panic!(
