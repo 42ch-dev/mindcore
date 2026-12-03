@@ -186,11 +186,16 @@ pub struct Cited {
 }
 
 /// The status a reviewer left a finding in.
+///
+/// `Reanchored` is written by the review flow's re-anchor alone: it means the reviewer moved the
+/// owner's anchor to the document's current text through the ordinary write boundary, so a plain
+/// decision write may not claim it (`served_review.rs`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecisionStatus {
     Dismissed,
     Accepted,
     Acknowledged,
+    Reanchored,
 }
 
 impl DecisionStatus {
@@ -199,6 +204,7 @@ impl DecisionStatus {
             Self::Dismissed => "dismissed",
             Self::Accepted => "accepted",
             Self::Acknowledged => "acknowledged",
+            Self::Reanchored => "reanchored",
         }
     }
 
@@ -207,6 +213,7 @@ impl DecisionStatus {
             "dismissed" => Some(Self::Dismissed),
             "accepted" => Some(Self::Accepted),
             "acknowledged" => Some(Self::Acknowledged),
+            "reanchored" => Some(Self::Reanchored),
             _ => None,
         }
     }

@@ -425,6 +425,9 @@ fn four_write_boundaries_are_present() {
                 "admitted_collections_in",
                 "candidate_versions_in",
                 "disclosed_head_in",
+                // The cold path's own admission: the two decisions the ranked surface makes, read
+                // from the authority row rather than the projection.
+                "history_document_admitted_in",
             ],
         ),
         (

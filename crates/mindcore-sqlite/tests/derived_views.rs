@@ -529,6 +529,73 @@ async fn migration_0006_applies_to_a_database_at_0001_to_0004_only() {
     pool.close().await;
 }
 
+/// The stored form of one decision row this upgrade test compares across the migration.
+type DecisionRow = (String, String, String, i64, String, String, String, String);
+
+/// `0015` widens the decision status set on a database that already holds decisions: every row is
+/// carried forward byte-identical, `reanchored` becomes writable, and an unknown status still
+/// refuses.
+#[tokio::test]
+async fn migration_0015_carries_decisions_forward_and_admits_the_reanchor_status() {
+    let temp = tempfile::TempDir::new().expect("a private temporary root");
+    let path = temp.path().join("authority.sqlite3");
+    let pool = raw_pool(&path).await;
+    subset_migrator(&|version| version <= 14, false)
+        .run(&pool)
+        .await
+        .expect("apply 0001–0014");
+    let insert = |section: &'static str, status: &'static str| {
+        sqlx::query(
+            "INSERT INTO finding_review_decisions (\
+                 collection, owner_kind, owner_identity, document_collection, document_entry_id, \
+                 section_id, finding_kind, document_version, status, reviewer, decided_at, note\
+             ) VALUES ('mind_wren', 'fact', '[\"mind_wren\",\"ke_one\"]', 'mind_wren', 'spec.source', \
+                       ?, 'section_modified', 2, ?, 'p_reviewer', '2026-12-04T09:00:00Z', \
+                       'a note')",
+        )
+        .bind(section)
+        .bind(status)
+    };
+    insert("alpha", "dismissed")
+        .execute(&pool)
+        .await
+        .expect("a decision before the upgrade");
+    let before: Vec<DecisionRow> = sqlx::query_as(
+        "SELECT collection, owner_identity, status, document_version, finding_kind, section_id, \
+                reviewer, decided_at \
+         FROM finding_review_decisions",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("the decision before the upgrade");
+
+    subset_migrator(&|version| version == 15, true)
+        .run(&pool)
+        .await
+        .expect("0015 applies on a database at 0014");
+
+    let after: Vec<DecisionRow> = sqlx::query_as(
+        "SELECT collection, owner_identity, status, document_version, finding_kind, section_id, \
+                reviewer, decided_at \
+         FROM finding_review_decisions",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("the decision after the upgrade");
+    assert_eq!(after, before, "the upgrade moves every decision verbatim");
+
+    insert("beta", "reanchored")
+        .execute(&pool)
+        .await
+        .expect("the widened status set admits a re-anchor");
+    let refused = insert("gamma", "reopened").execute(&pool).await;
+    assert!(
+        refused.is_err(),
+        "a status the review path never writes is still refused by the schema"
+    );
+    pool.close().await;
+}
+
 /// The rebuild's one drop list is `projection::DERIVED_SET`, and its contents are the contract:
 /// the authoritative decision table is not in it, the drop clears every name the two migrations
 /// hold — the projection's seven and the derived views' three — and a review decision survives

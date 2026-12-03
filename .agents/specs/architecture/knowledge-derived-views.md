@@ -184,7 +184,30 @@ rule is a desync of the record, not a cue to guess.
 ### 4.1 Authoritative row
 
 A decision row carries status, reviewer, timestamp and note. It is written only by the review path —
-in this iteration by the internal write used to prove survival; the tool-facing flow is S8's.
+`crates/mindcore-spoke/src/served_review.rs`, the served face that reads the findings, records a
+decision and performs the one repair that writes. The reviewer is the admitted caller, never a
+caller-supplied string, and the timestamp is the call's; a decision names a finding the document's
+evidence still carries, and a repeated decision on one key replaces it.
+
+The status set is `dismissed`, `accepted`, `acknowledged` and `reanchored`. The first three are the
+reviewer's judgement about the evidence and are written by a decision alone; `reanchored` is
+written only by the re-anchor below, because it asserts a write as well.
+
+### 4.1.1 Re-anchor
+
+A re-anchor moves one finding's owner anchor to the document's current text: the reviewer names the
+head version and the section, and the flow writes the owner through the boundary that already owns
+it — `ScopedKnowledgePort::put_scoped_knowledge_entry`, fenced on the revision the review read —
+before it records the `reanchored` decision. The boundary write keeps its own attribution (the
+scope's bound caller, which must be the reviewer) and its own answer is the receipt: the row and the
+revision it settled at. No fifth writer exists, and no automatic repair does: neither a rebuild nor
+a refresh writes a decision or an anchor.
+
+Two refusals follow from the shape of the owners, not from policy. A Cognition record is
+append-only, so its anchor is fixed once committed and a re-anchor there refuses by name; and a
+target that names any version but the head refuses, because a review answers the text that moved.
+A replay whose owner already names the target writes nothing and answers the stored revision, so a
+call that published and then failed to record its decision completes on retry.
 
 ### 4.2 Survival
 
@@ -194,7 +217,9 @@ reopened, no duplicate review item, and no decision lost because its evidence wa
 ### 4.3 Orphans
 
 A decision whose owner no longer exists is retained and reported as orphaned. It is never deleted, so a
-later re-anchor cannot silently reopen a decision a human already made.
+later re-anchor cannot silently reopen a decision a human already made. A re-anchored decision is the
+ordinary case of this: the write makes the finding disappear, so the decision is reported orphaned on
+the key it was decided on and no later version reopens it.
 
 ### 5. Inbound lineage index and refresh
 
@@ -288,6 +313,10 @@ binding does not depend on a ref that publication cleans up.
   core plan has landed it.
 - The rebuild drop list: three names appended to `DERIVED_SET` in
   `crates/mindcore-sqlite/src/projection.rs`, which the core plan creates.
+- The review flow: `crates/mindcore-spoke/src/served_review.rs` (the served face — findings,
+  decisions, re-anchor). `crates/mindcore-sqlite/migrations/0015_review_reanchored.sql` widens the
+  decision status set to admit `reanchored`; it moves the authoritative rows verbatim and touches no
+  derived table.
 
 The two migrations stay separable. `0006` references no projection row by foreign key and names a
 document only by `(collection, entry_id, version)`; the tenant pool opens with `foreign_keys(true)`
@@ -315,5 +344,8 @@ in files the core plan creates — a file-order dependency, not a schema one.
   identity shape varies by row breaks the join.
 - `0006` must keep referencing no projection table by foreign key; a foreign key added to it makes
   the migration depend on `0005` having run and the two plans stop landing independently.
+- A new decision status lands in three places at once: the migration's `CHECK`, `DecisionStatus`,
+  and the review path that may write it. A status a plain decision can claim must not assert a
+  write; `reanchored` does, so only the re-anchor writes it.
 - The lineage refresh must keep reading the core seam's outcome list rather than the cursor table
   directly; a second reader of "advanced" is a contract fork.
