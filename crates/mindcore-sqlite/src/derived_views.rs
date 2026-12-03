@@ -769,14 +769,15 @@ pub async fn read_reanchor(
 ///
 /// The two halves are the operation's receipt and the review state it produced; a crash between them
 /// would leave a written anchor with no decision, so they commit together. The update is fenced on
-/// `claim_token`: a caller whose claim was taken over cannot finish its successor's operation.
+/// `claim_token`: `false` means this claim no longer owns the operation — it was taken over, or already
+/// finished — and nothing was written.
 pub async fn finish_reanchor(
     pool: &SqlitePool,
     key: &FindingKey,
     claim_token: &str,
     revision: u64,
     decision: &Decision,
-) -> SpokeResult<()> {
+) -> SpokeResult<bool> {
     let mut tx = ok!(begin(pool, "the re-anchor finish transaction").await);
     let identity = key.owner_identity.to_string();
     let stored_revision = ok!(stored_integer(revision, "revision"));
@@ -804,13 +805,16 @@ pub async fn finish_reanchor(
     .await;
     match finished {
         Ok(done) if done.rows_affected() == 1 => {}
-        Ok(_) => return corrupt("finding_reanchor_operations", "it is not this claim's row"),
+        Ok(_) => return SpokeResult::Ok(false),
         Err(error) => return storage("the re-anchor operation could not be finished", &error),
     }
     if let Err(error) = upsert_decision(&mut tx, decision).await {
         return storage("the review decision could not be written", &error);
     }
-    commit(tx, "the re-anchor finish transaction").await
+    match commit(tx, "the re-anchor finish transaction").await {
+        SpokeResult::Ok(()) => SpokeResult::Ok(true),
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
 }
 
 /// Removes one un-written re-anchor operation whose write was compensated: fenced on the claim token,

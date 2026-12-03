@@ -595,10 +595,17 @@ impl MindReviewDecisions {
                 return SpokeResult::Reject(reject);
             }
         };
+        #[cfg(test)]
+        faults::park_post_write().await;
         if let SpokeResult::Reject(reject) =
             require_head(&admitted.store, document, target, HEAD_MOVED).await
         {
-            // The document advanced under the write: put the owner back where the reviewer found it.
+            // The document advanced under the write. A compensation restores a payload, so it is only
+            // the claim holder's to make: a holder whose claim was taken over leaves the successor's
+            // write alone and refuses.
+            if let SpokeResult::Reject(reject) = self.holds_claim(admitted, key, token).await {
+                return SpokeResult::Reject(reject);
+            }
             #[cfg(test)]
             let expected = if faults::restore_stale() {
                 revision
@@ -638,6 +645,29 @@ impl MindReviewDecisions {
             decided_at(),
         )
         .await
+    }
+
+    /// Requires `token` to be the operation's live claim right now.
+    ///
+    /// Read immediately before a boundary write and again before a compensating write: a lease can
+    /// expire while a call waits, and a caller that lost its claim must not write — or restore — into
+    /// its successor's operation.
+    async fn holds_claim(
+        &self,
+        admitted: &Admitted,
+        key: &FindingKey,
+        token: &str,
+    ) -> SpokeResult<()> {
+        match read_reanchor(&admitted.db.pool, key).await {
+            SpokeResult::Ok(Some(operation)) if operation.claim_token.as_deref() == Some(token) => {
+                SpokeResult::Ok(())
+            }
+            SpokeResult::Ok(_) => invalid(
+                REANCHOR_TAKEN_OVER,
+                "this re-anchor's claim was taken over; retry to continue it afresh",
+            ),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
     }
 
     /// Selection, the scope's shape, the caller's own live grant, the Mind's read set and the
@@ -743,11 +773,17 @@ async fn finish(
         note: None,
     };
     match finish_reanchor(pool, key, claim_token, revision, &decision).await {
-        SpokeResult::Ok(()) => SpokeResult::Ok(Reanchored {
+        SpokeResult::Ok(true) => SpokeResult::Ok(Reanchored {
             owner,
             revision,
             decision,
         }),
+        // The claim was taken over (or the operation already finished) between the write and the
+        // record: the successor owns the receipt now, and this call writes nothing.
+        SpokeResult::Ok(false) => invalid(
+            REANCHOR_TAKEN_OVER,
+            "this re-anchor's claim was taken over; the operation belongs to another call",
+        ),
         SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
     }
 }
@@ -857,9 +893,12 @@ fn stored_anchor(entry: &KnowledgeEntry, document: &DocumentRef) -> Option<Store
         Some(Value::String(id)) if !id.is_empty() => Some(id.clone()),
         Some(_) => return None,
     };
+    // An empty generation is no marker at all — an anchor written before the flow stamped one — so it
+    // is read as absent rather than making the anchor unreadable.
     let generation = match object.get("generation") {
         None => None,
         Some(Value::String(token)) if !token.is_empty() => Some(token.clone()),
+        Some(Value::String(_)) => None,
         Some(_) => return None,
     };
     Some(StoredAnchor {
@@ -1016,6 +1055,8 @@ pub(crate) mod faults {
     static PARK: Mutex<Option<(UnboundedSender<()>, UnboundedReceiver<()>)>> = Mutex::new(None);
     static PARK_FINISH: Mutex<Option<(UnboundedSender<()>, UnboundedReceiver<()>)>> =
         Mutex::new(None);
+    static PARK_POST_WRITE: Mutex<Option<(UnboundedSender<()>, UnboundedReceiver<()>)>> =
+        Mutex::new(None);
     static RESTORE_STALE: Mutex<bool> = Mutex::new(false);
 
     /// Arm the next re-anchor's write: `arrived` fires when it is parked, `release` lets it go.
@@ -1044,6 +1085,22 @@ pub(crate) mod faults {
             .lock()
             .expect("the re-anchor finish park")
             .take();
+        let Some((arrived, mut release)) = taken else {
+            return;
+        };
+        let _ = arrived.send(());
+        let _ = release.recv().await;
+    }
+
+    /// Arm the next re-anchor's post-write head check: `arrived` fires after its put, `release` lets
+    /// it go.
+    pub(crate) fn arm_post_write(arrived: UnboundedSender<()>, release: UnboundedReceiver<()>) {
+        *PARK_POST_WRITE.lock().expect("the post-write park") = Some((arrived, release));
+    }
+
+    /// Park the calling post-write check when armed, once.
+    pub(crate) async fn park_post_write() {
+        let taken = PARK_POST_WRITE.lock().expect("the post-write park").take();
         let Some((arrived, mut release)) = taken else {
             return;
         };
@@ -1346,6 +1403,41 @@ mod tests {
             .execute(&self.pool)
             .await
             .expect("the foreign anchor write");
+        }
+
+        /// One operation row as an upgraded authority leaves it: a migrated generation, no fence.
+        async fn insert_pending_operation(
+            &self,
+            key: &FindingKey,
+            target: &AnchorTarget,
+            generation: &str,
+        ) {
+            sqlx::query(
+                "INSERT INTO finding_reanchor_operations (\
+                     collection, owner_kind, owner_identity, document_collection, \
+                     document_entry_id, section_id, finding_kind, document_version, reviewer, \
+                     owner_collection, owner_entry_id, target_version, target_section, generation, \
+                     state, attempted_at, claim_token, revision, started_at, finished_at\
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ke_fact', ?, ?, ?, 'pending', NULL, \
+                           NULL, NULL, ?, NULL)",
+            )
+            .bind(&key.collection)
+            .bind(&key.owner_kind)
+            .bind(key.owner_identity.to_string())
+            .bind(&key.document_collection)
+            .bind(&key.document_entry_id)
+            .bind(&key.section_id)
+            .bind(&key.finding_kind)
+            .bind(key.document_version)
+            .bind(OWNER)
+            .bind(&self.collection)
+            .bind(i64::try_from(target.version).expect("a version"))
+            .bind(target.stored_section())
+            .bind(generation)
+            .bind("2026-12-04T09:00:00.000000000Z")
+            .execute(&self.pool)
+            .await
+            .expect("the migrated operation row");
         }
 
         /// One operation row as a call that stopped after claiming its write leaves it.
@@ -1810,6 +1902,108 @@ mod tests {
             fixture.operation().await,
             Some(("written".to_owned(), Some(2), None)),
             "the successor's record stands"
+        );
+        assert_eq!(fixture.count("finding_review_decisions").await, 1);
+    }
+
+    /// A former holder never compensates the successor's write: A's put lands, A stalls past its
+    /// lease, B takes the claim over and finishes, the document advances, and A — resuming at its
+    /// post-write check — refuses instead of restoring the anchor B recorded.
+    #[tokio::test]
+    async fn a_former_holder_never_compensates_the_successors_write() {
+        let _guard = fault_guard().await;
+        let fixture = Fixture::open().await;
+        let (key, target) = key_and_target(&fixture).await;
+        let review = fixture.review();
+        let port = fixture.port();
+        let caller = principal();
+        let request_scope = scope();
+        let document = fixture.document();
+
+        let (arrived, mut reached) = unbounded_channel();
+        let (release, parked) = unbounded_channel();
+        faults::arm_post_write(arrived, parked);
+        let delayed = async {
+            review
+                .reanchor(&port, &caller, &request_scope, &document, &key, &target)
+                .await
+        };
+        let take_over = async {
+            let _ = reached.recv().await;
+            fixture.age_claim().await;
+            let successor = review
+                .reanchor(&port, &caller, &request_scope, &document, &key, &target)
+                .await;
+            fixture.publish(&bytes("alpha body, revised again")).await;
+            let _ = release.send(());
+            successor
+        };
+        let (delayed, successor) = tokio::join!(delayed, take_over);
+        let successor = expect_ok(successor, "the successor finishing the proved write");
+        assert_eq!(successor.revision, 2);
+
+        let refused = expect_refused(delayed, "the former holder resuming");
+        assert_eq!(reason_of(&refused), REANCHOR_TAKEN_OVER, "{refused:?}");
+        let anchor = fixture.owner_payload().await["source_anchor"]["extensions"]["mindcore"]
+            ["document_anchor"]
+            .clone();
+        assert_eq!(
+            anchor["version"],
+            json!(2),
+            "the former holder restored nothing: {anchor}"
+        );
+        assert_eq!(fixture.owner_row("ke_fact").await.1, 2);
+        assert_eq!(fixture.count("finding_review_decisions").await, 1);
+        assert_eq!(
+            fixture.operation().await,
+            Some(("written".to_owned(), Some(2), None))
+        );
+    }
+
+    /// An operation migrated with a generation its anchor never carried cannot prove a write: the
+    /// retry writes once under that generation and only then records.
+    #[tokio::test]
+    async fn a_migrated_operation_without_a_provenance_is_written_again() {
+        let _guard = fault_guard().await;
+        let fixture = Fixture::open().await;
+        let (key, target) = key_and_target(&fixture).await;
+        fixture
+            .insert_pending_operation(&key, &target, "rgn_migrated")
+            .await;
+        // The migrated anchor already names the target but carries no generation.
+        fixture.move_anchor_by_another_writer(anchor(2)).await;
+        let before = fixture.owner_row("ke_fact").await.1;
+        assert_eq!(fixture.count("finding_review_decisions").await, 0);
+
+        let reanchored = expect_ok(
+            fixture
+                .review()
+                .reanchor(
+                    &fixture.port(),
+                    &principal(),
+                    &scope(),
+                    &fixture.document(),
+                    &key,
+                    &target,
+                )
+                .await,
+            "the retry of a migrated operation",
+        );
+        assert_eq!(
+            fixture.owner_row("ke_fact").await.1,
+            before + 1,
+            "the unproven write is made again"
+        );
+        assert_eq!(reanchored.revision, before as u64 + 1);
+        assert_eq!(
+            fixture.owner_payload().await["source_anchor"]["extensions"]["mindcore"]
+                ["document_anchor"]["generation"],
+            json!("rgn_migrated"),
+            "the written anchor carries the operation's own generation"
+        );
+        assert_eq!(
+            fixture.operation().await,
+            Some(("written".to_owned(), Some(before + 1), None))
         );
         assert_eq!(fixture.count("finding_review_decisions").await, 1);
     }

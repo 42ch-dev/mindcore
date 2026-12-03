@@ -743,24 +743,30 @@ async fn a_reanchor_operation_is_claimed_once_and_a_written_one_is_never_cleared
         .await
         .expect_result("the third claim")
         .expect("a released operation is claimable again");
-    finish_reanchor(
-        &pool,
-        &key,
-        &first,
-        3,
-        &decision(key.clone(), DecisionStatus::Reanchored),
-    )
-    .await
-    .expect_refusal("a former holder cannot finish the successor's operation");
-    finish_reanchor(
-        &pool,
-        &key,
-        &holder,
-        3,
-        &decision(key.clone(), DecisionStatus::Reanchored),
-    )
-    .await
-    .expect_result("the holder's finish");
+    assert!(
+        !finish_reanchor(
+            &pool,
+            &key,
+            &first,
+            3,
+            &decision(key.clone(), DecisionStatus::Reanchored),
+        )
+        .await
+        .expect_result("a former holder's finish"),
+        "a former holder cannot finish the successor's operation"
+    );
+    assert!(
+        finish_reanchor(
+            &pool,
+            &key,
+            &holder,
+            3,
+            &decision(key.clone(), DecisionStatus::Reanchored),
+        )
+        .await
+        .expect_result("the holder's finish"),
+        "the holder finishes the operation"
+    );
     let written = read_reanchor(&pool, &key)
         .await
         .expect_result("the written operation")
@@ -785,6 +791,96 @@ async fn a_reanchor_operation_is_claimed_once_and_a_written_one_is_never_cleared
             .is_some(),
         "a written operation is never removed"
     );
+    pool.close().await;
+}
+
+/// `0018` reopens an interrupted claim and mints a usable, unique generation for every migrated row,
+/// even though no anchor carries it: such a row cannot prove a write and is written once on retry.
+#[tokio::test]
+async fn migration_0018_mints_a_generation_for_every_migrated_row() {
+    let temp = tempfile::TempDir::new().expect("a private temporary root");
+    let path = temp.path().join("authority.sqlite3");
+    let pool = raw_pool(&path).await;
+    subset_migrator(&|version| version <= 17, false)
+        .run(&pool)
+        .await
+        .expect("apply 0001–0017");
+    for (section, state, attempted) in [
+        ("alpha", "pending", "NULL"),
+        ("beta", "writing", "'2026-12-04T09:00:00.000000000Z'"),
+    ] {
+        sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO finding_reanchor_operations (\
+                 collection, owner_kind, owner_identity, document_collection, document_entry_id, \
+                 section_id, finding_kind, document_version, reviewer, owner_collection, \
+                 owner_entry_id, target_version, target_section, state, attempted_at, revision, \
+                 started_at, finished_at\
+             ) VALUES ('mind_wren', 'fact', '[\"mind_wren\",\"ke_{section}\"]', 'mind_wren', \
+                       'spec.source', '{section}', 'section_modified', 2, 'p_reviewer', \
+                       'mind_wren', 'ke_{section}', 2, '{section}', '{state}', {attempted}, NULL, \
+                       '2026-12-04T09:00:00.000000000Z', NULL)"
+        )))
+        .execute(&pool)
+        .await
+        .expect("a row written before the fence");
+    }
+
+    subset_migrator(&|version| version == 18, true)
+        .run(&pool)
+        .await
+        .expect("0018 applies on a database at 0017");
+
+    let rows: Vec<(String, String, String)> = sqlx::query_as(AssertSqlSafe(
+        "SELECT section_id, state, generation FROM finding_reanchor_operations \
+         ORDER BY section_id"
+            .to_string(),
+    ))
+    .fetch_all(&pool)
+    .await
+    .expect("the migrated rows");
+    assert_eq!(rows.len(), 2);
+    for (section, state, generation) in &rows {
+        assert!(
+            !generation.is_empty(),
+            "{section}'s migrated row carries a generation"
+        );
+        assert!(generation.starts_with("rgn_"), "{generation}");
+        assert_eq!(
+            state, "pending",
+            "an interrupted claim is reopened, not left wedged"
+        );
+    }
+    assert_ne!(rows[0].2, rows[1].2, "each row gets its own generation");
+
+    let key = FindingKey::new(
+        &Owner::Fact {
+            collection: "mind_wren",
+            entry_id: "ke_alpha",
+        },
+        "mind_wren",
+        "spec.source",
+        "alpha",
+        "section_modified",
+        2,
+    );
+    let operation = read_reanchor(&pool, &key)
+        .await
+        .expect_result("the migrated operation")
+        .expect("the operation row");
+    assert!(!operation.generation.is_empty());
+    let token = claim_reanchor(&pool, &key, "p_reviewer", "2100-01-01T00:00:00.000000000Z")
+        .await
+        .expect_result("the claim of a migrated operation")
+        .expect("a reopened operation is claimable");
+    assert!(finish_reanchor(
+        &pool,
+        &key,
+        &token,
+        2,
+        &decision(key.clone(), DecisionStatus::Reanchored),
+    )
+    .await
+    .expect_result("the finish of a migrated operation"));
     pool.close().await;
 }
 
@@ -1085,7 +1181,6 @@ async fn an_inbound_row_names_no_finding_key() {
 /// `SpokeResult` carries no `Try`, so the tests unwrap it with a named context.
 trait ExpectResult<T> {
     fn expect_result(self, context: &str) -> T;
-    fn expect_refusal(self, context: &str) -> spoke_operations::SpokeReject;
 }
 
 impl<T: std::fmt::Debug> ExpectResult<T> for SpokeResult<T> {
@@ -1093,13 +1188,6 @@ impl<T: std::fmt::Debug> ExpectResult<T> for SpokeResult<T> {
         match self {
             SpokeResult::Ok(value) => value,
             SpokeResult::Reject(reject) => panic!("{context}: rejected with {reject:?}"),
-        }
-    }
-
-    fn expect_refusal(self, context: &str) -> spoke_operations::SpokeReject {
-        match self {
-            SpokeResult::Ok(value) => panic!("{context}: unexpectedly accepted with {value:?}"),
-            SpokeResult::Reject(reject) => reject,
         }
     }
 }
