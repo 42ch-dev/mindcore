@@ -401,7 +401,6 @@ struct AdmittedFrame<'a> {
     session: &'a FrameComposition,
     decision: FrameAdmissionDecision,
     content: mindcore_spi::frame::FrameContent,
-    authorization_time: chrono::DateTime<chrono::Utc>,
 }
 
 #[async_trait::async_trait]
@@ -497,7 +496,6 @@ impl mindcore_spi::frame::FrameSession for FrameComposition {
             session: self,
             decision,
             content,
-            authorization_time,
         }))
     }
 }
@@ -506,10 +504,6 @@ impl mindcore_spi::frame::FrameSession for FrameComposition {
 impl mindcore_spi::frame::FrameSnapshot for AdmittedFrame<'_> {
     fn content(&self) -> &mindcore_spi::frame::FrameContent {
         &self.content
-    }
-
-    fn authorization_time(&self) -> chrono::DateTime<chrono::Utc> {
-        self.authorization_time
     }
 
     async fn document_heads(&self) -> Result<Vec<(String, String)>, mindcore_spi::SpiError> {

@@ -2669,6 +2669,10 @@ mod frame_refusal {
         let now = DateTime::parse_from_rfc3339(&std::env::var("MINDCORE_FRAME_TEST_NOW").unwrap())
             .unwrap()
             .with_timezone(&Utc);
+        let authorization_time =
+            DateTime::parse_from_rfc3339(&std::env::var("MINDCORE_FRAME_TEST_AUTH_NOW").unwrap())
+                .unwrap()
+                .with_timezone(&Utc);
         let authorities = Arc::new(ok(mindcore_sqlite::TenantAuthorities::open(
             std::path::Path::new(&root).join("tenants"),
         )
@@ -2687,7 +2691,7 @@ mod frame_refusal {
             owner,
             &mind,
             &repos,
-            Arc::new(FixedClock(now)),
+            Arc::new(FixedClock(authorization_time)),
         )
         .await);
         let collection = mindcore_sqlite::minds::knowledge_collection_of(&MindId::new(&mind));
@@ -2956,12 +2960,28 @@ mod frame_refusal {
             serde_json::to_vec(&frame).unwrap(),
             serde_json::to_vec(&replay).unwrap()
         );
-        for _ in 0..2 {
+        let expiry = now + chrono::Duration::seconds(10);
+        sqlx::query("UPDATE memory_grants SET expires_at = ? WHERE space_id = ?")
+            .bind(expiry.to_rfc3339())
+            .bind(created.id.as_str())
+            .execute(&authority.pool)
+            .await
+            .unwrap();
+        frame_request.watermark = None;
+        let before_expiry = absent
+            .assemble_mind_frame(&owner, &frame_request, &deps, now, None)
+            .await
+            .unwrap();
+        for authorization_time in [now, now + chrono::Duration::seconds(5)] {
             let child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "frame_refusal::process_frame", "--nocapture"])
                 .env("MINDCORE_FRAME_TEST_ROOT", dir.path())
                 .env("MINDCORE_FRAME_TEST_MIND", created.id.as_str())
                 .env("MINDCORE_FRAME_TEST_NOW", now.to_rfc3339())
+                .env(
+                    "MINDCORE_FRAME_TEST_AUTH_NOW",
+                    authorization_time.to_rfc3339(),
+                )
                 .output()
                 .unwrap();
             assert!(
@@ -2977,20 +2997,11 @@ mod frame_refusal {
                 .lines()
                 .next()
                 .unwrap();
-            assert_eq!(bytes.as_bytes(), serde_json::to_vec(&frame).unwrap());
+            assert_eq!(
+                bytes.as_bytes(),
+                serde_json::to_vec(&before_expiry).unwrap()
+            );
         }
-        let expiry = now + chrono::Duration::seconds(10);
-        sqlx::query("UPDATE memory_grants SET expires_at = ? WHERE space_id = ?")
-            .bind(expiry.to_rfc3339())
-            .bind(created.id.as_str())
-            .execute(&authority.pool)
-            .await
-            .unwrap();
-        frame_request.watermark = None;
-        let before_expiry = absent
-            .assemble_mind_frame(&owner, &frame_request, &deps, now, None)
-            .await
-            .unwrap();
         frame_request.watermark = Some(before_expiry.watermark.clone());
         *clock.0.lock().unwrap() = now + chrono::Duration::seconds(5);
         let repeated = absent
@@ -3016,6 +3027,11 @@ mod frame_refusal {
         assert!(matches!(
             handle.assemble_mind_frame(&frame_request, &deps, now, None).await,
             SpokeResult::Reject(refusal) if refusal.code == SpokeRejectCode::NotAuthorized
+        ));
+        frame_request.watermark = None;
+        assert!(matches!(
+            absent.assemble_mind_frame(&owner, &frame_request, &deps, now, None).await,
+            Err(SpiError::Settlement(refusal)) if refusal.code == SpokeRejectCode::NotAuthorized
         ));
         *clock.0.lock().unwrap() = now;
         sqlx::query("UPDATE memory_grants SET revoked_at = ? WHERE space_id = ?")

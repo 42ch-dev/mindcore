@@ -15,7 +15,6 @@ struct WatermarkDto {
     knowledge_rev: u64,
     projection: Vec<ProjectionWatermark>,
     document_heads: Vec<(String, String)>,
-    authorization_time: DateTime<Utc>,
     now: DateTime<Utc>,
 }
 

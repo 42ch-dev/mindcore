@@ -198,10 +198,10 @@ hard-rule Facts refuse the frame; without a trusted Memory verifier, unverified 
 and reported. The incomplete memory revision tail is identified in `truncated`.
 The authenticated host supplies the trusted authorization clock when constructing a frame session.
 Admission, each Memory read and release revalidation query that clock at their operation boundaries,
-independently of the caller's assembly timestamp. The watermark records the original admission
-instant and the caller's timestamp. A replay preserves that original instant in its output; a clock
-advance alone is not part of replay identity. Current admission and release checks still enforce
-live grant expiry and revocation. The host must not let a frame caller control the authorization clock.
+independently of the caller's assembly timestamp. The watermark records the caller's timestamp;
+the authorization instant is not part of the frame, wire representation, or replay identity.
+Current admission and release checks still enforce live grant expiry and revocation. The host must
+not let a frame caller control the authorization clock.
 For section-level `supersedes_index` edges, a target outside the visible section inventory,
 including a missing target in the same collection, is dropped and its source remains applicable.
 Structural conflicts are reported independently; declared-key conflicts group only sections that

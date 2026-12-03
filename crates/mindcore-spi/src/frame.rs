@@ -25,7 +25,6 @@ pub struct Watermark {
     pub projection: Vec<ProjectionWatermark>,
     pub document_heads: Vec<(String, String)>,
     pub now: DateTime<Utc>,
-    pub authorization_time: DateTime<Utc>,
 }
 
 /// A document projection cursor.
@@ -233,8 +232,6 @@ pub struct FrameContent {
 #[async_trait]
 pub trait FrameSnapshot: Send + Sync {
     fn content(&self) -> &FrameContent;
-    /// The trusted host clock instant used for this admission.
-    fn authorization_time(&self) -> DateTime<Utc>;
     async fn read_rules(&self) -> Result<RuleSet, SpiError>;
     async fn document_heads(&self) -> Result<Vec<(String, String)>, SpiError>;
     async fn search(&self, input: &RetrievalInput) -> Result<crate::RetrievalResponse, SpiError>;
@@ -436,7 +433,6 @@ pub(crate) async fn assemble_session(
         }
     }
     let admitted = session.admit(request.mind_id).await?;
-    let authorization_time = admitted.authorization_time();
     let document_heads = admitted.document_heads().await?;
     let content = admitted.content();
     if request.collection != content.collection {
@@ -515,10 +511,6 @@ pub(crate) async fn assemble_session(
         projection: content.projection.clone(),
         document_heads,
         now,
-        authorization_time: request
-            .watermark
-            .as_ref()
-            .map_or(authorization_time, |expected| expected.authorization_time),
     };
     if request
         .watermark
