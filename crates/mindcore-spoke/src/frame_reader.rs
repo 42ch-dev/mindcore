@@ -94,14 +94,10 @@ LEFT JOIN projection_cursors c ON c.collection = d.collection AND c.entry_id = d
 WHERE s.collection = ?1 AND s.kind IN ('rule', 'rule.waivable') \
 ORDER BY s.entry_id, s.byte_start, s.section_id";
 
-/// The live Facts of one collection whose payload carries the reserved `entry_type`.
-///
-/// The liveness predicate is the read path's: a superseded row is retired, and a revoked row is
-/// not loaded even though its row and payload stay (RPS). `revoked_at` arrives with migration
-/// `0008`, which this database carries.
+/// Candidate Facts are filtered by the caller's admitted read set, including supersession.
 const RULE_FACTS: &str = "\
 SELECT collection, entry_id, revision, payload FROM knowledge_entries \
-WHERE collection = ?1 AND superseded_by IS NULL AND revoked_at IS NULL \
+WHERE collection = ?1 AND revoked_at IS NULL \
   AND json_extract(payload, '$.entry_type') = ?2 \
 ORDER BY entry_id";
 

@@ -2688,6 +2688,46 @@ mod frame_refusal {
             .await
             .unwrap();
         assert_eq!(direct, frame);
+        let template: String = sqlx::query_scalar(
+            "SELECT payload FROM knowledge_entries WHERE collection = ? AND entry_id = ?",
+        )
+        .bind(&collection)
+        .bind(&created.carrier_entry_id)
+        .fetch_one(&authority.pool)
+        .await
+        .unwrap();
+        for (id, anchor) in [
+            ("missing-anchor", Value::Null),
+            (
+                "invalid-anchor",
+                json!({"schema_version": 1, "source_id": "source", "extensions": {"mindcore": {}}}),
+            ),
+        ] {
+            let mut payload: Value = serde_json::from_str(&template).unwrap();
+            payload["entry_id"] = json!(id);
+            payload["entry_type"] = json!("rule");
+            payload["source_anchor"] = anchor;
+            sqlx::query("INSERT INTO knowledge_entries (collection, entry_id, revision, payload, created_at, updated_at) VALUES (?, ?, 1, ?, '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z')")
+                .bind(&collection).bind(id).bind(payload.to_string()).execute(&authority.pool).await.unwrap();
+        }
+        let unverified = workflows
+            .assemble_mind_frame(&owner, &frame_request, &deps, now, None)
+            .await
+            .unwrap();
+        for id in ["missing-anchor", "invalid-anchor"] {
+            assert!(unverified
+                .completeness_flags
+                .unanchored
+                .contains(&id.to_owned()));
+            assert!(!unverified.m1.iter().any(|rule| rule.entry_id == id));
+        }
+        assert!(unverified
+            .completeness_flags
+            .truncated
+            .iter()
+            .any(|marker| marker.contains("unavailable:anchor-validation")));
+        sqlx::query("DELETE FROM knowledge_entries WHERE collection = ? AND entry_id IN ('missing-anchor', 'invalid-anchor')")
+            .bind(&collection).execute(&authority.pool).await.unwrap();
         let reversed = workflows
             .assemble_mind_frame(&owner, &frame_request, &deps, now, Some(&Reverse))
             .await
@@ -2713,6 +2753,15 @@ mod frame_refusal {
             Err(SpiError::InvalidInput(message)) if message.contains("HOST_EXT_DECISION_BEARING")
         ));
         frame_request.host_ext.clear();
+        let (record_id, provenance): (String, String) = sqlx::query_as(
+            "SELECT record_id, provenance_json FROM memory_records WHERE space_id = ?",
+        )
+        .bind(created.id.as_str())
+        .fetch_one(&authority.pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE memory_records SET provenance_json = json_set(provenance_json, '$.anchors', json('[]')) WHERE record_id = ?")
+            .bind(&record_id).execute(&authority.pool).await.unwrap();
         frame_request.budget = 1;
         let halted = workflows
             .assemble_mind_frame(&owner, &frame_request, &deps, now, Some(&Inject))
@@ -2722,6 +2771,13 @@ mod frame_refusal {
         assert!(halted.completeness_flags.overflow_halt);
         assert_eq!(halted.m1, direct.m1);
         assert!(halted.m2.is_empty());
+        assert!(halted.completeness_flags.unanchored.contains(&record_id));
+        sqlx::query("UPDATE memory_records SET provenance_json = ? WHERE record_id = ?")
+            .bind(provenance)
+            .bind(&record_id)
+            .execute(&authority.pool)
+            .await
+            .unwrap();
         assert!(!halted.completeness_flags.overflowed_rule_ids.is_empty());
         assert_eq!(halted.completeness_flags.overflow_budget, 1);
         assert_eq!(
@@ -2743,6 +2799,11 @@ mod frame_refusal {
         assert!(!squeezed.completeness_flags.overflow_halt);
         assert!(squeezed.m2.is_empty());
         assert!(squeezed.completeness_flags.truncated.len() > 1);
+        frame_request.budget -= 1;
+        assert!(matches!(
+            workflows.assemble_mind_frame(&owner, &frame_request, &deps, now, None).await,
+            Err(SpiError::InvalidInput(message)) if message.contains("FRAME_MANDATORY_BUDGET_EXCEEDED")
+        ));
         frame_request.budget = 1000;
         assert_eq!(providers.0.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert!(frame
@@ -2765,6 +2826,12 @@ mod frame_refusal {
             .m1
             .iter()
             .any(|rule| rule.section_id.as_deref() == Some("rule")));
+        frame_request.budget = frame_request.mind_id.len() + frame_request.scene_ctx.len() - 1;
+        assert!(matches!(
+            workflows.assemble_mind_frame(&owner, &frame_request, &deps, now, None).await,
+            Err(SpiError::InvalidInput(message)) if message.contains("FRAME_MANDATORY_BUDGET_EXCEEDED")
+        ));
+        frame_request.budget = 1000;
         sqlx::query("INSERT INTO supersedes_index VALUES (?, 'frame.doc', 'rule', 'frame-conflict-b', ?, 'frame.doc', 'rule')")
             .bind(&collection).bind(&collection).execute(&authority.pool).await.unwrap();
         let conflict_frame = workflows

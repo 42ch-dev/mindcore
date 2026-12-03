@@ -315,15 +315,9 @@ pub(crate) async fn assemble_session(
             body: Value::String(body),
         });
     }
-    for fact in rules.facts {
-        m1.push(FrameRule {
-            collection: fact.collection,
-            entry_id: fact.entry_id,
-            section_id: None,
-            kind: "rule".into(),
-            body: fact.payload,
-        });
-    }
+    // Fact anchor verification is unavailable, so no Fact can safely enter the hard-rule slot.
+    let mut unanchored = content.unanchored.clone();
+    unanchored.extend(rules.facts.into_iter().map(|fact| fact.entry_id));
     let input = &request.retrieval;
     let records = admitted
         .recall(&request.memory, input.query.as_ref())
@@ -337,6 +331,15 @@ pub(crate) async fn assemble_session(
             )
         })
         .collect();
+    for row in &records {
+        if let spoke_schemas::RetainedRecord::LiveRecord(record) = &row.record {
+            if record.provenance.anchors.is_empty() {
+                unanchored.push(record.record_id.as_str().to_owned());
+            }
+        }
+    }
+    unanchored.sort();
+    unanchored.dedup();
     let hard_budget = request.budget.saturating_sub(request.min_reserve);
     let mut hard_tokens = 0usize;
     let mut overflowed_rule_ids = Vec::new();
@@ -374,7 +377,7 @@ pub(crate) async fn assemble_session(
                 conflict_pending: !conflict_ids.is_empty(),
                 conflict_ids,
                 suppressed: content.suppressed.clone(),
-                unanchored: content.unanchored.clone(),
+                unanchored,
                 token_meter: meter,
                 truncated: vec!["unavailable:anchor-validation,revision-tail,replay,release".into()],
             },
@@ -387,15 +390,24 @@ pub(crate) async fn assemble_session(
             host_ext_keys: request.host_ext.keys().cloned().collect(),
         });
     }
+    meter.m_delta = (request.tokenizer)(request.scene_ctx);
+    if meter
+        .m0
+        .saturating_add(meter.m1)
+        .saturating_add(meter.m_delta)
+        > request.budget
+    {
+        return Err(SpiError::InvalidInput(
+            "FRAME_MANDATORY_BUDGET_EXCEEDED: mandatory slots exceed the budget".into(),
+        ));
+    }
     let knowledge = admitted.search(input).await?.candidates;
-    let mut unanchored = content.unanchored.clone();
     let mut admitted: Vec<_> = records
         .into_iter()
         .filter_map(|row| match row.record {
             spoke_schemas::RetainedRecord::LiveRecord(record)
                 if record.provenance.anchors.is_empty() =>
             {
-                unanchored.push(record.record_id.as_str().to_owned());
                 None
             }
             spoke_schemas::RetainedRecord::LiveRecord(record) => Some((record, row.vector)),
@@ -462,7 +474,6 @@ pub(crate) async fn assemble_session(
         }
         m2 = modified;
     }
-    meter.m_delta = (request.tokenizer)(request.scene_ctx);
     meter.m2_remain = request
         .budget
         .saturating_sub(hard_tokens)

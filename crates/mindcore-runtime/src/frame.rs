@@ -285,12 +285,14 @@ impl FrameComposition {
         }
         let mut suppressed_facts = Vec::new();
         let mut unanchored_facts = Vec::new();
-        for (id, (row, fact, payload)) in admitted_facts {
-            if fact_conflicts.contains(&id) {
-                continue;
+        for (id, (row, fact, payload)) in &admitted_facts {
+            let has_visible_successor = row
+                .get::<Option<String>, _>("superseded_by")
+                .is_some_and(|next| admitted_facts.contains_key(&next));
+            if has_visible_successor {
+                suppressed_facts.push(id.clone());
             }
-            if row.get::<Option<String>, _>("superseded_by").is_some() {
-                suppressed_facts.push(id);
+            if has_visible_successor || fact_conflicts.contains(id) {
                 continue;
             }
             if row.get::<Option<String>, _>("revoked_at").is_some() {
@@ -301,7 +303,7 @@ impl FrameComposition {
             }
             if fact.entry_type == "rule" {
                 admission.facts.insert(
-                    (mind.collection.clone(), id),
+                    (mind.collection.clone(), id.clone()),
                     (
                         row.get("revision"),
                         *blake3::hash(payload.as_bytes()).as_bytes(),
@@ -757,6 +759,8 @@ mod tests {
         }
         sqlx::query("UPDATE knowledge_entries SET superseded_by = CASE entry_id WHEN 'cycle-a' THEN 'cycle-b' ELSE 'cycle-a' END WHERE collection = ? AND entry_id IN ('cycle-a', 'cycle-b')")
             .bind(&collection).execute(pool).await.unwrap();
+        sqlx::query("UPDATE knowledge_entries SET superseded_by = 'private' WHERE collection = ? AND entry_id = 'spec.rules'")
+            .bind(&collection).execute(pool).await.unwrap();
         sqlx::query("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 513) \
             INSERT INTO knowledge_entries (collection, entry_id, revision, payload, created_at, updated_at) \
             SELECT ?, 'soft-' || i, 1, json_set(?, '$.entry_id', 'soft-' || i, '$.entry_type', 'note'), '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z' FROM n")
@@ -775,6 +779,11 @@ mod tests {
             .unanchored_facts
             .contains(&"spec.rules".to_string()));
         assert_eq!(decision.fact_conflicts, ["cycle-a", "cycle-b"]);
+        assert!(decision.suppressed_facts.contains(&"cycle-a".to_string()));
+        assert!(decision.suppressed_facts.contains(&"cycle-b".to_string()));
+        assert!(!decision
+            .suppressed_facts
+            .contains(&"spec.rules".to_string()));
         let fence = composition.rule_version_fence();
         let loaded = composition
             .read_rules(
@@ -785,7 +794,7 @@ mod tests {
             )
             .await;
         assert!(
-            matches!(loaded, SpokeResult::Ok(rules) if rules.rules.iter().any(|rule| rule.section_id == "keep"))
+            matches!(loaded, SpokeResult::Ok(rules) if rules.rules.iter().any(|rule| rule.section_id == "keep") && rules.facts.iter().any(|fact| fact.entry_id == "spec.rules"))
         );
         let original: String = sqlx::query_scalar("SELECT payload FROM knowledge_entries WHERE collection = ? AND entry_id = 'spec.rules'")
             .bind(&collection).fetch_one(pool).await.unwrap();
