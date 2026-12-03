@@ -1,6 +1,6 @@
 # ADR: Authorize shared Knowledge through the caller's Mind scope
 
-Status: proposed — the contract is defined; served integration and release revalidation remain unimplemented
+Status: proposed — the contract is defined; served integration and release revalidation are implemented in M19 wp2. Release revalidation is optimistic (not atomic); a revocation after the release check but before delivery remains outside the bound.
 Date: 2026-12-03
 
 ## Problem
