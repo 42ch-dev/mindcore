@@ -417,6 +417,14 @@ fn submit(key: String) -> SpokeResult<Submission> {
     SpokeResult::Ok(Submission(Some(key)))
 }
 
+/// The execution guard's key for one document batch: both mechanisms contend on it, so an
+/// identity runs on one mechanism at a time and a sequence can never decide on an identity whose
+/// gate invocation is between its declaration and its admission.
+fn document_submission_key(scope: &Scope, identity: &BatchIdentity) -> SpokeResult<String> {
+    let principal = crate::entry::split::caller_principal(scope).unwrap_or_default();
+    SpokeResult::Ok(submission_key(&principal, &scope.scope_id, identity))
+}
+
 fn submission_key(principal_id: &str, scope_id: &str, identity: &BatchIdentity) -> String {
     format!(
         "{principal_id}:{scope_id}:{}:{}:{}",
@@ -1198,6 +1206,14 @@ pub async fn documents(
         SpokeResult::Ok(digest) => digest,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
+    // One execution per identity at a time (`wp1-design.md` §9.6): the guard spans this whole
+    // call — declaration, admission, settlement — so the sequence can never decide on an identity
+    // whose gate invocation is between its declaration and its admission, and a released intent
+    // cannot be re-admitted while a transfer owns the identity.
+    let _execution = match document_submission_key(scope, identity) {
+        SpokeResult::Ok(key) => submit(key),
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
     // The declaration is bound before the decision point, exactly as the fallback binds it before
     // its first item: one batch identity names one declared operation whichever mechanism runs
     // it, so a gate run under a list the fallback already declared — or the reverse — conflicts
@@ -1542,6 +1558,13 @@ pub async fn documents_fallback(
     // fence is a conflict that writes nothing, never a second batch that happens to overlap.
     let request_digest = match document_request_digest(identity, &declared, dependencies) {
         SpokeResult::Ok(request_digest) => request_digest,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    // The same whole-call execution guard the gate run holds: one identity, one mechanism, one
+    // invocation at a time.
+    #[allow(clippy::disallowed_methods)]
+    let _execution = match document_submission_key(scope, identity) {
+        SpokeResult::Ok(key) => submit(key),
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
     match split

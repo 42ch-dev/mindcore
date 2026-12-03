@@ -283,7 +283,9 @@ pub enum Declared {
 ///   published nothing);
 /// - an identity the gate bound and then released transfers to the caller's identical sequential
 ///   reissue, by the same rule: the released intent is the proof nothing published, so the
-///   documented degrade stays available under the same identity.
+///   documented degrade stays available under the same identity. An absent intent is **not** that
+///   proof — a gate invocation may have bound the declaration and not admitted yet — so an
+///   identity recorded without an intent stays the gate's until its own record says released.
 pub async fn declare_batch(
     pool: &SqlitePool,
     declaration: &Declaration<'_>,
@@ -336,15 +338,34 @@ pub async fn declare_batch(
     }
     if let Some((_, recorded_mechanism)) = &recorded {
         if recorded_mechanism != declaration.mechanism {
-            // A gate that released its intent refused before its decision point and published
-            // nothing, so the caller's explicit identical reissue transfers the identity to the
-            // sequence — the degrade under the same identity. A live or decided gate batch, or an
-            // identity the sequence owns, refuses by name.
+            // A gate that RELEASED its intent refused before its decision point and published
+            // nothing — the durable proof that lets the caller's explicit identical reissue
+            // transfer the identity to the sequence. An absent intent proves nothing: a gate
+            // invocation may have bound this declaration and not admitted yet, so the identity
+            // stays the gate's and the sequence refuses until the gate's own record says
+            // released. A live or decided gate batch, or an identity the sequence owns, refuses
+            // by name.
             let transferable = recorded_mechanism == GATE_MECHANISM
                 && declaration.mechanism == SEQUENCE_MECHANISM
-                && gate.as_ref().is_none_or(|(_, state)| state == "released");
+                && matches!(gate.as_ref(), Some((_, state)) if state == "released");
             if !transferable {
                 return SpokeResult::Ok(Declared::MechanismMismatch);
+            }
+            // The transfer takes the gate's released intent with the identity, in this same
+            // transaction: the row is the only thing that could re-admit the identity on the gate
+            // side, so once it is gone a gate invocation that already passed its declaration finds
+            // no record to advance and refuses, and one that comes later reads the transferred
+            // ownership. The row recorded a refused, unpublished operation — its receipt answered
+            // unknown and its claims were freed at the release — so removing it changes nothing
+            // the gate could still answer from.
+            let reclaimed =
+                sqlx::query("DELETE FROM write_intents WHERE principal_id = ? AND request_id = ?")
+                    .bind(declaration.principal_id)
+                    .bind(declaration.gate_request_id)
+                    .execute(&mut *transaction)
+                    .await;
+            if let Err(error) = reclaimed {
+                return internal(format!("the gate intent could not be reclaimed: {error}"));
             }
             let transferred = sqlx::query(
                 "UPDATE batch_declarations SET mechanism = ? \
@@ -722,16 +743,16 @@ mod tests {
             ok(declare_batch(&pool, &declaration(second, 1, GATE_MECHANISM, "b.0")).await),
             Declared::Fresh
         );
-        // A gate-bound identity with no gate intent anywhere is a gate that never submitted
-        // anything durable — nothing can have published — so the identical sequence takes it over.
+        // A gate-bound identity with no gate intent anywhere proves nothing: a gate invocation may
+        // still be between its declaration and its admission. The identity stays the gate's, and
+        // the gate replays it.
         assert_eq!(
             ok(declare_batch(&pool, &declaration(first, 0, SEQUENCE_MECHANISM, "b.0")).await),
-            Declared::Fresh
+            Declared::MechanismMismatch
         );
-        // The new owner refuses the other mechanism by name.
         assert_eq!(
             ok(declare_batch(&pool, &declaration(first, 0, GATE_MECHANISM, "b.0")).await),
-            Declared::MechanismMismatch
+            Declared::Replayed
         );
     }
 
@@ -806,7 +827,9 @@ mod tests {
 
     #[tokio::test]
     async fn a_released_gate_intent_transfers_the_identity_to_the_identical_sequence() {
-        use crate::entry::{insert_intent, AdmittedTarget, NewIntent, TargetOperation};
+        use crate::entry::{
+            advance_intent, insert_intent, AdmittedTarget, NewIntent, TargetOperation,
+        };
 
         let dir = tempfile::tempdir().expect("dir");
         let store = crate::MindStore::open(&dir.path().join("transfer.db"))
@@ -857,6 +880,26 @@ mod tests {
                 .await
                 .expect("the transferred row");
         assert_eq!(mechanism, SEQUENCE_MECHANISM);
+        // The released intent went with the transfer: the gate's own retry finds no row to
+        // advance, so it cannot re-admit an identity the sequence owns.
+        let targets = [AdmittedTarget {
+            collection: "mind:m",
+            entry_id: "ke",
+            operation: TargetOperation::Create,
+        }];
+        assert_eq!(
+            ok(advance_intent(
+                &pool,
+                "p",
+                "b.0",
+                0,
+                "a-later-attempt",
+                "2026-12-03T00:00:00.000Z",
+                &targets
+            )
+            .await),
+            None
+        );
         // The sequence owns the identity now: the gate refuses it, the sequence replays, and other
         // bytes still conflict.
         assert_eq!(

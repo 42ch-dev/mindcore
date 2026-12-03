@@ -88,6 +88,19 @@ pub(crate) fn host_key() -> EntryKey {
     EntryKey::try_from(HOST_NAMESPACE).expect("the host namespace matches the key pattern")
 }
 
+/// The caller's principal as the wire names it, for keys that only need to match concurrent
+/// callers of one identity. Not an authority check — admission inside each boundary owns that.
+pub(crate) fn caller_principal(scope: &Scope) -> Option<String> {
+    scope
+        .extensions
+        .as_ref()
+        .and_then(|extensions| extensions.0.get(&caller_key()))
+        .and_then(|namespace| namespace.get("principal"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
 fn caller_key() -> ExtensionKey {
     ExtensionKey::try_from(CALLER_NAMESPACE).expect("the caller namespace matches the key pattern")
 }
