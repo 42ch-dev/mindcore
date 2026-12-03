@@ -26,7 +26,8 @@ pub struct RecallRecord {
     /// The stable id; it never reaches the envelope.
     pub record_id: String,
     pub revision: u64,
-    /// The record's provenance anchor, carried for release re-verification.
+    /// The record's provenance anchor as the caller admitted it; it is not re-read at release
+    /// (I-000256).
     pub anchor: Value,
     /// What the router is shown in place of the record.
     pub summary: String,
