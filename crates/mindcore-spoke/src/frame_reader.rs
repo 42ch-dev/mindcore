@@ -305,6 +305,19 @@ pub async fn load_hard_rules(
             payload,
         });
     }
+    if facts.len()
+        != admission
+            .facts
+            .keys()
+            .filter(|(c, _)| c == collection)
+            .count()
+    {
+        return spoke_reject(
+            SpokeRejectCode::InternalError,
+            "the admitted rule fact changed",
+            None,
+        );
+    }
 
     SpokeResult::Ok(RuleSet {
         rules: sections,

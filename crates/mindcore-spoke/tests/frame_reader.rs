@@ -322,7 +322,8 @@ async fn admission(
             .insert((collection.to_string(), entry, section), decision);
     }
     let facts = sqlx::query(
-        "SELECT entry_id, revision, payload FROM knowledge_entries WHERE collection = ?",
+        "SELECT entry_id, revision, payload FROM knowledge_entries WHERE collection = ? \
+         AND superseded_by IS NULL AND revoked_at IS NULL AND json_extract(payload, '$.entry_type') = 'rule'",
     )
     .bind(collection)
     .fetch_all(pool)
@@ -906,6 +907,85 @@ async fn fact_admission_is_independent_of_section_suppression() {
 
     sqlx::query("UPDATE knowledge_entries SET payload = json_set(payload, '$.disclosure', 'owner-private'), revision = revision + 1 WHERE collection = 'mind_a' AND entry_id = 'spec.rules'")
         .execute(&pool).await.unwrap();
+    assert!(matches!(
+        load_hard_rules(
+            &pool,
+            &documents,
+            "mind_a",
+            &decision,
+            &SyntheticFence::new()
+        )
+        .await,
+        SpokeResult::Reject(_)
+    ));
+}
+
+#[tokio::test]
+async fn admitted_fact_changed_to_non_rule_or_deleted_refuses() {
+    let temp = TempDir::new().unwrap();
+    let store = store(&temp).await;
+    let pool = store.pool();
+    let documents = MemoryDocumentStore::new();
+    entry(
+        &pool,
+        "mind_a",
+        "rule.keep",
+        json!({"entry_type": HARD_RULE_ENTRY_TYPE, "canonical_name": "keep"}),
+        None,
+    )
+    .await;
+    let decision = admission(&pool, "mind_a", &SyntheticSuppression::new()).await;
+    assert!(matches!(
+        load_hard_rules(&pool, &documents, "mind_a", &decision, &SyntheticFence::new()).await,
+        SpokeResult::Ok(rules) if rules.facts.len() == 1 && rules.facts[0].entry_id == "rule.keep"
+    ));
+    sqlx::query("UPDATE knowledge_entries SET revoked_at = '2026-12-02T00:00:00Z' WHERE collection = 'mind_a' AND entry_id = 'rule.keep'")
+        .execute(&pool).await.unwrap();
+    assert!(matches!(
+        load_hard_rules(
+            &pool,
+            &documents,
+            "mind_a",
+            &decision,
+            &SyntheticFence::new()
+        )
+        .await,
+        SpokeResult::Reject(_)
+    ));
+    sqlx::query("UPDATE knowledge_entries SET revoked_at = NULL WHERE collection = 'mind_a' AND entry_id = 'rule.keep'")
+        .execute(&pool).await.unwrap();
+    sqlx::query("UPDATE knowledge_entries SET payload = json_set(payload, '$.entry_type', 'note'), revision = revision + 1 WHERE collection = 'mind_a' AND entry_id = 'rule.keep'")
+        .execute(&pool).await.unwrap();
+    assert!(matches!(
+        load_hard_rules(
+            &pool,
+            &documents,
+            "mind_a",
+            &decision,
+            &SyntheticFence::new()
+        )
+        .await,
+        SpokeResult::Reject(_)
+    ));
+    entry(
+        &pool,
+        "mind_a",
+        "rule.delete",
+        json!({"entry_type": HARD_RULE_ENTRY_TYPE, "canonical_name": "delete"}),
+        None,
+    )
+    .await;
+    let decision = admission(&pool, "mind_a", &SyntheticSuppression::new()).await;
+    assert!(matches!(
+        load_hard_rules(&pool, &documents, "mind_a", &decision, &SyntheticFence::new()).await,
+        SpokeResult::Ok(rules) if rules.facts.len() == 1 && rules.facts[0].entry_id == "rule.delete"
+    ));
+    sqlx::query(
+        "DELETE FROM knowledge_entries WHERE collection = 'mind_a' AND entry_id = 'rule.delete'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     assert!(matches!(
         load_hard_rules(
             &pool,
