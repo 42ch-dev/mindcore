@@ -3042,6 +3042,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "mindcore-reference"
+version = "0.1.0"
+dependencies = [
+ "mindcore-spi",
+ "quote",
+ "serde_json",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "mindcore-runtime"
 version = "0.1.0"
 dependencies = [
