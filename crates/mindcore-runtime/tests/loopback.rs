@@ -8831,8 +8831,40 @@ async fn adoption_fault_at_any_statement_leaves_both_collections_unchanged() {
     assert_eq!(stored.entry_id, "ke_fault");
 }
 
+#[derive(serde::Deserialize)]
+struct GoldenEnvelope<'a> {
+    #[serde(borrow)]
+    request_id: &'a serde_json::value::RawValue,
+    #[serde(borrow)]
+    signature: &'a serde_json::value::RawValue,
+}
+
+fn mask_wire_frame(frame: &str, envelope: &GoldenEnvelope<'_>) -> String {
+    let mut spans = [envelope.request_id.get(), envelope.signature.get()].map(|value| {
+        let start = value.as_ptr() as usize - frame.as_ptr() as usize;
+        (start, start + value.len())
+    });
+    spans.sort_unstable();
+    let mut masked = String::with_capacity(frame.len());
+    let mut cursor = 0;
+    for (start, end) in spans {
+        masked.push_str(&frame[cursor..start]);
+        masked.push_str("\"<masked>\"");
+        cursor = end;
+    }
+    masked.push_str(&frame[cursor..]);
+    masked
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recall_context_wire_matches_cdb5990() {
+    let sample = r#"{"signature" : "a\"b", "payload":{"request_id":"keep"}, "request_id":"id"}"#;
+    let sample_envelope: GoldenEnvelope<'_> = serde_json::from_str(sample).unwrap();
+    assert_eq!(
+        mask_wire_frame(sample, &sample_envelope),
+        r#"{"signature" : "<masked>", "payload":{"request_id":"keep"}, "request_id":"<masked>"}"#
+    );
+
     let fixture = Fixture::open().await;
     let (_dir, serve) = fixture.serve();
     let embedder = Arc::new(RotatingEmbedder::new(
@@ -8869,21 +8901,11 @@ async fn recall_context_wire_matches_cdb5990() {
     let request: Value = serde_json::from_str(&requests[0]).unwrap();
     assert_eq!(request["op"], RECALL_CONTEXT);
 
-    #[derive(serde::Deserialize)]
-    struct Envelope<'a> {
-        request_id: &'a str,
-        #[serde(borrow)]
-        payload: Payload<'a>,
-    }
-    #[derive(serde::Deserialize)]
-    struct Payload<'a> {
-        #[serde(borrow)]
-        result: &'a serde_json::value::RawValue,
-    }
-    let envelope: Envelope<'_> = serde_json::from_str(&frames[0]).unwrap();
-    assert_eq!(request["request_id"], envelope.request_id);
+    let envelope: GoldenEnvelope<'_> = serde_json::from_str(&frames[0]).unwrap();
+    let response_id: String = serde_json::from_str(envelope.request_id.get()).unwrap();
+    assert_eq!(request["request_id"], response_id);
     assert_eq!(
-        envelope.payload.result.get().as_bytes(),
-        include_bytes!("recall_context_base_cdb5990.json")
+        mask_wire_frame(&frames[0], &envelope).as_bytes(),
+        include_bytes!("recall_context_base_cdb5990.golden")
     );
 }
