@@ -11,8 +11,8 @@ members = [
     "crates/mindcore-binding",
     "crates/mindcore-reference",
 ]
-# Optional knowledge, binding and reference crates build explicitly with `-p`; a plain
-# `cargo build` stays on the runtime crates that ship.
+# Knowledge, binding and reference crates build explicitly with `-p`; `mindcore-knowledge` is a
+# hard dependency of the shipped runtime/spoke crates. A plain `cargo build` stays on default-members.
 default-members = [
     "crates/mindcore-base",
     "crates/mindcore-spi",

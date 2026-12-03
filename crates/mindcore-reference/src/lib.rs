@@ -23,6 +23,13 @@ pub fn render(frame: &MindFrame) -> String {
                 version,
                 anchor,
             } => {
+                let anchor_status = if anchor.get("source_id").is_some()
+                    && anchor.pointer("/extensions/mindcore/quote_span").is_some()
+                {
+                    "present"
+                } else {
+                    "unavailable"
+                };
                 writeln!(
                     text,
                     "{}",
@@ -32,6 +39,7 @@ pub fn render(frame: &MindFrame) -> String {
                         "source_id": anchor.get("source_id"),
                         "quote_span": anchor.pointer("/extensions/mindcore/quote_span"),
                         "version": version,
+                        "anchor_status": anchor_status,
                     })
                 )
                 .unwrap();
