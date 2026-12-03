@@ -901,7 +901,7 @@ async fn a_registered_carrier_cannot_be_superseded() {
 
     let carrier = ok(port.get_knowledge_entry(CARRIER_ENTRY_ID).await);
     assert_eq!(carrier.revision, Some(1));
-    let updated = ok(port.put_knowledge_entry(carrier.clone(), Some(1)).await);
+    let updated = ok(port.write_carrier_entry(carrier.clone(), Some(1)).await);
     assert_eq!(updated.revision, Some(2), "the carrier still advances");
 }
 

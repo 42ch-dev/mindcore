@@ -102,7 +102,14 @@ fn entry_with(entry_id: &str, summary: &str) -> KnowledgeEntry {
         owner: None,
         revision: None,
         schema_version: NonZeroU64::new(1).expect("non-zero wire baseline"),
-        source_anchor: None,
+        source_anchor: Some(
+            serde_json::from_value(json!({
+                "schema_version": 1,
+                "source_id": format!("docs/{entry_id}"),
+                "extensions": {"mindcore": {}},
+            }))
+            .expect("a valid Fact source anchor"),
+        ),
         status: "confirmed".to_string(),
         updated_at: None,
     }
@@ -544,15 +551,10 @@ async fn knowledge_lifecycle_preserves_history_and_adopted_provenance() {
     {
         SpokeResult::Ok(value) => panic!("a write to a superseded entry returned {value:?}"),
         SpokeResult::Reject(reject) => {
-            assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
-            let details = reject
-                .details
-                .as_ref()
-                .expect("the superseded refusal names its marker");
-            assert_eq!(
-                details.get("superseded_by"),
-                Some(&Value::Bool(true)),
-                "the refusal reports occupancy, never the successor's id"
+            assert_eq!(reject.code, SpokeRejectCode::NotAuthorized);
+            assert!(
+                reject.details.is_none(),
+                "the retired refusal leaks no marker or CAS detail"
             );
         }
     }
@@ -1712,4 +1714,76 @@ async fn the_history_port_redacts_a_stored_decode_fault() {
 
     store.close().await;
     remove_database(&path);
+}
+
+/// A served revocation applies the same concealment as a served put: a missing id, a retired id
+/// and an entry the caller's admitted selection hides all answer one `NOT_AUTHORIZED`, and only a
+/// visible live entry is withdrawn.
+#[tokio::test]
+async fn a_served_revocation_conceals_every_target_it_cannot_withdraw() {
+    let path = database_path("served-revoke-concealment");
+    remove_database(&path);
+    let root = path.with_extension("authority");
+    let store = MindStore::open(&tenant_database(&root))
+        .await
+        .expect("open the tenant's authority");
+    let shared = store.knowledge(KnowledgeScope::new("shared"));
+    for (entry_id, summary) in [
+        ("ke_visible", "a fact the narrow scope names"),
+        ("ke_hidden", "a fact the narrow scope hides"),
+        ("ke_carrier", "the Mind's registered carrier"),
+    ] {
+        expect_ok(
+            shared
+                .write_carrier_entry(entry_with(entry_id, summary), None)
+                .await,
+            "seed the served entry",
+        );
+    }
+    register_mind(&store.pool(), SHARED_SCOPE, "shared", "ke_carrier").await;
+    let (_authorities, port, admitted) = served(&root).await;
+    let mut narrow: Value = serde_json::to_value(&admitted).expect("the admitted scope serializes");
+    narrow["entry_ids"] = json!(["ke_visible"]);
+    let narrow: Scope = serde_json::from_value(narrow).expect("the narrow scope parses");
+
+    for target in ["ke_hidden", "ke_missing"] {
+        let refusal =
+            match mindcore_base::knowledge::KnowledgeRevocation::revoke_scoped_knowledge_entry(
+                &port, &narrow, target,
+            )
+            .await
+            {
+                SpokeResult::Ok(value) => panic!("{target}: concealed target withdrawn as {value}"),
+                SpokeResult::Reject(reject) => reject,
+            };
+        assert_eq!(refusal.code, SpokeRejectCode::NotAuthorized, "{target}");
+        assert!(
+            refusal.details.is_none(),
+            "{target}: no detail is disclosed"
+        );
+    }
+    let hidden: (Option<String>, i64) = sqlx::query_as(
+        "SELECT revoked_at, revision FROM knowledge_entries \
+         WHERE collection = 'shared' AND entry_id = 'ke_hidden'",
+    )
+    .fetch_one(&store.pool())
+    .await
+    .expect("read the concealed row");
+    assert_eq!(
+        hidden,
+        (None, 1),
+        "a concealed row is neither disclosed nor changed"
+    );
+
+    let revision = expect_ok(
+        mindcore_base::knowledge::KnowledgeRevocation::revoke_scoped_knowledge_entry(
+            &port,
+            &narrow,
+            "ke_visible",
+        )
+        .await,
+        "the visible entry is withdrawn",
+    );
+    assert_eq!(revision, 2, "the visible revocation advances its revision");
+    store.close().await;
 }

@@ -13,10 +13,10 @@ use mindcore_base::knowledge::KnowledgeScope;
 use mindcore_sqlite::cognition::{
     read_carrier, read_current_record, read_record, read_records, write_carrier,
 };
-use mindcore_sqlite::{append_cognition, read_carrier_header, MindStore};
+use mindcore_sqlite::{append_cognition, read_carrier_header, write_entry, MindStore};
 use serde_json::{json, Value};
 use spoke_operations::{
-    validate_cognition_module, validate_cognition_record, validate_mind_state, KnowledgeEntryPort,
+    spoke_reject, validate_cognition_module, validate_cognition_record, validate_mind_state,
     SpokeRejectCode, SpokeResult,
 };
 use spoke_schemas::knowledge_entry::{
@@ -227,6 +227,37 @@ fn expect_ok<T>(result: SpokeResult<T>, context: &str) -> T {
     }
 }
 
+/// Seed a carrier the way Mind create and adoption do: through `write_entry`, not the public Fact
+/// put seam, so the anchor-less carrier stays a create-path fixture.
+async fn seed(
+    store: &MindStore,
+    entry: KnowledgeEntry,
+    expected_base_revision: Option<u64>,
+) -> SpokeResult<KnowledgeEntry> {
+    seed_in(store, "wren", entry, expected_base_revision).await
+}
+
+async fn seed_in(
+    store: &MindStore,
+    collection: &str,
+    entry: KnowledgeEntry,
+    expected_base_revision: Option<u64>,
+) -> SpokeResult<KnowledgeEntry> {
+    let mut tx = store
+        .pool()
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin the carrier seed");
+    let written = match write_entry(&mut tx, collection, entry, expected_base_revision).await {
+        SpokeResult::Ok(entry) => entry,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    match tx.commit().await {
+        Ok(()) => SpokeResult::Ok(written),
+        Err(_) => spoke_reject(SpokeRejectCode::InternalError, "seed commit failed", None),
+    }
+}
+
 #[tokio::test]
 async fn append_creates_module_and_validates() {
     let temp = TempDb::new();
@@ -236,8 +267,7 @@ async fn append_creates_module_and_validates() {
     let port = store.knowledge(KnowledgeScope::new("wren"));
 
     expect_ok(
-        port.put_knowledge_entry(carrier("ke_wren", None), None)
-            .await,
+        seed(&store, carrier("ke_wren", None), None).await,
         "create carrier",
     );
     let read = expect_ok(read_carrier(&port, "ke_wren").await, "read carrier");
@@ -404,8 +434,7 @@ async fn carrier_write_rejects_malformed_module_without_touching_row() {
     let port = store.knowledge(KnowledgeScope::new("wren"));
 
     let created = expect_ok(
-        port.put_knowledge_entry(carrier("ke_wren", None), None)
-            .await,
+        seed(&store, carrier("ke_wren", None), None).await,
         "create carrier",
     );
     assert_eq!(created.revision, Some(1));
@@ -420,7 +449,7 @@ async fn carrier_write_rejects_malformed_module_without_touching_row() {
             "extensions": {},
         }),
     );
-    match port.put_knowledge_entry(broken.clone(), Some(1)).await {
+    match seed(&store, broken.clone(), Some(1)).await {
         SpokeResult::Reject(reject) => assert_eq!(reject.code, SpokeRejectCode::InvalidInput),
         SpokeResult::Ok(entry) => panic!("malformed module was persisted: {entry:?}"),
     }
@@ -448,8 +477,7 @@ async fn carrier_write_rejects_foreign_holder_without_touching_row() {
     let port = store.knowledge(KnowledgeScope::new("wren"));
 
     expect_ok(
-        port.put_knowledge_entry(carrier("ke_wren", None), None)
-            .await,
+        seed(&store, carrier("ke_wren", None), None).await,
         "create carrier",
     );
     let before = expect_ok(read_carrier(&port, "ke_wren").await, "read carrier");
@@ -466,7 +494,7 @@ async fn carrier_write_rejects_foreign_holder_without_touching_row() {
         "module shape",
     );
 
-    match port.put_knowledge_entry(attempted, Some(1)).await {
+    match seed(&store, attempted, Some(1)).await {
         SpokeResult::Reject(reject) => assert_eq!(reject.code, SpokeRejectCode::InvalidInput),
         SpokeResult::Ok(entry) => panic!("foreign holder was persisted: {entry:?}"),
     }
@@ -512,8 +540,7 @@ async fn carrier_write_rejects_foreign_holder_namespace_without_touching_row() {
     let port = store.knowledge(KnowledgeScope::new("wren"));
 
     expect_ok(
-        port.put_knowledge_entry(carrier("ke_wren", None), None)
-            .await,
+        seed(&store, carrier("ke_wren", None), None).await,
         "create carrier",
     );
     let before = expect_ok(read_carrier(&port, "ke_wren").await, "read carrier");
@@ -530,7 +557,7 @@ async fn carrier_write_rejects_foreign_holder_namespace_without_touching_row() {
         "module shape",
     );
 
-    match port.put_knowledge_entry(attempted, Some(1)).await {
+    match seed(&store, attempted, Some(1)).await {
         SpokeResult::Reject(reject) => assert_eq!(reject.code, SpokeRejectCode::InvalidInput),
         SpokeResult::Ok(entry) => panic!("foreign realm holder was persisted: {entry:?}"),
     }
@@ -554,8 +581,7 @@ async fn carrier_write_rejects_foreign_holder_kind_without_touching_row() {
     let port = store.knowledge(KnowledgeScope::new("wren"));
 
     expect_ok(
-        port.put_knowledge_entry(carrier("ke_wren", None), None)
-            .await,
+        seed(&store, carrier("ke_wren", None), None).await,
         "create carrier",
     );
     let before = expect_ok(read_carrier(&port, "ke_wren").await, "read carrier");
@@ -572,7 +598,7 @@ async fn carrier_write_rejects_foreign_holder_kind_without_touching_row() {
         "module shape",
     );
 
-    match port.put_knowledge_entry(attempted, Some(1)).await {
+    match seed(&store, attempted, Some(1)).await {
         SpokeResult::Reject(reject) => assert_eq!(reject.code, SpokeRejectCode::InvalidInput),
         SpokeResult::Ok(entry) => panic!("foreign holder kind was persisted: {entry:?}"),
     }
@@ -596,8 +622,7 @@ async fn carrier_write_rejects_recorded_at_record_without_touching_row() {
     let port = store.knowledge(KnowledgeScope::new("wren"));
 
     expect_ok(
-        port.put_knowledge_entry(carrier("ke_wren", None), None)
-            .await,
+        seed(&store, carrier("ke_wren", None), None).await,
         "create carrier",
     );
     let before = expect_ok(read_carrier(&port, "ke_wren").await, "read carrier");
@@ -610,7 +635,7 @@ async fn carrier_write_rejects_recorded_at_record_without_touching_row() {
         json!({"records": [recorded], "world_facts": [], "extensions": {}}),
     );
 
-    match port.put_knowledge_entry(attempted, Some(1)).await {
+    match seed(&store, attempted, Some(1)).await {
         SpokeResult::Reject(reject) => assert_eq!(reject.code, SpokeRejectCode::InvalidInput),
         SpokeResult::Ok(entry) => panic!("recorded_at record was persisted: {entry:?}"),
     }
@@ -717,7 +742,6 @@ async fn float_order_record_is_rejected_on_direct_put() {
     let store = MindStore::open(&temp.database_path())
         .await
         .expect("open store");
-    let port = store.knowledge(KnowledgeScope::new("wren"));
 
     let mut float_order = belief("cog_float_order", 0.4);
     float_order["order"] = json!(1.0);
@@ -726,7 +750,7 @@ async fn float_order_record_is_rejected_on_direct_put() {
         None,
         json!({"records": [float_order], "world_facts": [], "extensions": {}}),
     );
-    match port.put_knowledge_entry(poisoned, None).await {
+    match seed(&store, poisoned, None).await {
         SpokeResult::Reject(reject) => {
             assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
             assert!(reject.message.contains("cog_float_order"), "got {reject:?}");
@@ -743,10 +767,7 @@ async fn float_order_record_is_rejected_on_direct_put() {
             "extensions": {},
         }),
     );
-    let stored = expect_ok(
-        port.put_knowledge_entry(clean, None).await,
-        "integer-order carrier",
-    );
+    let stored = expect_ok(seed(&store, clean, None).await, "integer-order carrier");
     assert_eq!(stored.revision, Some(1));
     let view = derive_mind_state(&stored).expect("derive integer carrier");
     let value = mind_state_value(&view, "ms_wren_dusk").expect("render mind state");
@@ -763,10 +784,8 @@ async fn record_rows_keep_append_order_and_scoped_ids() {
     let temp = TempDb::new();
     let path = temp.database_path();
     let store = MindStore::open(&path).await.expect("open store");
-    let port = store.knowledge(KnowledgeScope::new("wren"));
     expect_ok(
-        port.put_knowledge_entry(carrier("ke_wren", None), None)
-            .await,
+        seed(&store, carrier("ke_wren", None), None).await,
         "create carrier",
     );
 
@@ -815,10 +834,8 @@ async fn append_rejects_a_stale_revision_without_touching_rows() {
     let temp = TempDb::new();
     let path = temp.database_path();
     let store = MindStore::open(&path).await.expect("open store");
-    let port = store.knowledge(KnowledgeScope::new("wren"));
     expect_ok(
-        port.put_knowledge_entry(carrier("ke_wren", None), None)
-            .await,
+        seed(&store, carrier("ke_wren", None), None).await,
         "create carrier",
     );
     let pool = second_pool(&path).await;
@@ -883,10 +900,8 @@ async fn append_rejects_a_duplicate_id_at_the_current_revision() {
     let temp = TempDb::new();
     let path = temp.database_path();
     let store = MindStore::open(&path).await.expect("open store");
-    let port = store.knowledge(KnowledgeScope::new("wren"));
     expect_ok(
-        port.put_knowledge_entry(carrier("ke_wren", None), None)
-            .await,
+        seed(&store, carrier("ke_wren", None), None).await,
         "create carrier",
     );
     let pool = second_pool(&path).await;
@@ -970,10 +985,8 @@ async fn rollback_discards_an_append_entirely() {
     let temp = TempDb::new();
     let path = temp.database_path();
     let store = MindStore::open(&path).await.expect("open store");
-    let port = store.knowledge(KnowledgeScope::new("wren"));
     expect_ok(
-        port.put_knowledge_entry(carrier("ke_wren", None), None)
-            .await,
+        seed(&store, carrier("ke_wren", None), None).await,
         "create carrier",
     );
     let pool = second_pool(&path).await;
@@ -1026,13 +1039,13 @@ async fn missing_and_empty_cognition_modules_stay_explicit() {
     let pool = second_pool(&path).await;
 
     let created = expect_ok(
-        port.put_knowledge_entry(carrier("ke_plain", None), None)
-            .await,
+        seed(&store, carrier("ke_plain", None), None).await,
         "create module-less carrier",
     );
     assert_eq!(created.revision, Some(1));
     let created_empty = expect_ok(
-        port.put_knowledge_entry(
+        seed(
+            &store,
             with_module(
                 "ke_empty",
                 None,
@@ -1115,7 +1128,8 @@ async fn append_onto_a_module_without_records_is_projected() {
     let port = store.knowledge(KnowledgeScope::new("wren"));
     let pool = second_pool(&path).await;
     expect_ok(
-        port.put_knowledge_entry(
+        seed(
+            &store,
             with_module(
                 "ke_partial",
                 None,
@@ -1158,7 +1172,7 @@ async fn append_onto_a_module_without_records_is_projected() {
     assert_eq!(module_keys(&records), vec!["cog_partial"]);
 
     let put = expect_ok(
-        port.put_knowledge_entry(read, Some(2)).await,
+        seed(&store, read, Some(2)).await,
         "full put carrying the appended record",
     );
     assert_eq!(put.revision, Some(3));
@@ -1184,7 +1198,8 @@ async fn full_put_keeps_the_committed_prefix_immutable() {
     let first = with_order(belief("cog_prefix_first", 0.4), 2);
     let second = belief("cog_prefix_second", 0.6);
     let created = expect_ok(
-        port.put_knowledge_entry(
+        seed(
+            &store,
             with_module(
                 "ke_wren",
                 None,
@@ -1202,20 +1217,20 @@ async fn full_put_keeps_the_committed_prefix_immutable() {
     assert_eq!(created.revision, Some(1));
     let baseline = expect_ok(read_carrier(&port, "ke_wren").await, "read carrier");
 
-    match port
-        .put_knowledge_entry(
-            with_module(
-                "ke_wren",
-                Some(1),
-                json!({
-                    "records": [second.clone()],
-                    "world_facts": [world_fact()],
-                    "extensions": {},
-                }),
-            ),
+    match seed(
+        &store,
+        with_module(
+            "ke_wren",
             Some(1),
-        )
-        .await
+            json!({
+                "records": [second.clone()],
+                "world_facts": [world_fact()],
+                "extensions": {},
+            }),
+        ),
+        Some(1),
+    )
+    .await
     {
         SpokeResult::Reject(reject) => {
             assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
@@ -1228,20 +1243,20 @@ async fn full_put_keeps_the_committed_prefix_immutable() {
     }
 
     let rewritten = with_order(belief("cog_prefix_first", 0.45), 2);
-    match port
-        .put_knowledge_entry(
-            with_module(
-                "ke_wren",
-                Some(1),
-                json!({
-                    "records": [rewritten, second.clone()],
-                    "world_facts": [world_fact()],
-                    "extensions": {},
-                }),
-            ),
+    match seed(
+        &store,
+        with_module(
+            "ke_wren",
             Some(1),
-        )
-        .await
+            json!({
+                "records": [rewritten, second.clone()],
+                "world_facts": [world_fact()],
+                "extensions": {},
+            }),
+        ),
+        Some(1),
+    )
+    .await
     {
         SpokeResult::Reject(reject) => {
             assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
@@ -1255,20 +1270,20 @@ async fn full_put_keeps_the_committed_prefix_immutable() {
         SpokeResult::Ok(entry) => panic!("a prefix-rewriting put was persisted: {entry:?}"),
     }
 
-    match port
-        .put_knowledge_entry(
-            with_module(
-                "ke_wren",
-                Some(1),
-                json!({
-                    "records": [second.clone(), first.clone()],
-                    "world_facts": [world_fact()],
-                    "extensions": {},
-                }),
-            ),
+    match seed(
+        &store,
+        with_module(
+            "ke_wren",
             Some(1),
-        )
-        .await
+            json!({
+                "records": [second.clone(), first.clone()],
+                "world_facts": [world_fact()],
+                "extensions": {},
+            }),
+        ),
+        Some(1),
+    )
+    .await
     {
         SpokeResult::Reject(reject) => {
             assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
@@ -1292,7 +1307,8 @@ async fn full_put_keeps_the_committed_prefix_immutable() {
 
     let suffix = belief("cog_prefix_third", 0.75);
     let updated = expect_ok(
-        port.put_knowledge_entry(
+        seed(
+            &store,
             with_module(
                 "ke_wren",
                 Some(1),
@@ -1342,24 +1358,18 @@ async fn holders_and_collections_isolate_heads_records_and_ids() {
     let temp = TempDb::new();
     let path = temp.database_path();
     let store = MindStore::open(&path).await.expect("open store");
-    let wren = store.knowledge(KnowledgeScope::new("wren"));
-    let studio = store.knowledge(KnowledgeScope::new("studio"));
     let pool = second_pool(&path).await;
 
     expect_ok(
-        wren.put_knowledge_entry(carrier("ke_wren", None), None)
-            .await,
+        seed(&store, carrier("ke_wren", None), None).await,
         "create wren holder",
     );
     expect_ok(
-        wren.put_knowledge_entry(carrier("ke_fox", None), None)
-            .await,
+        seed(&store, carrier("ke_fox", None), None).await,
         "create fox holder",
     );
     expect_ok(
-        studio
-            .put_knowledge_entry(carrier("ke_wren", None), None)
-            .await,
+        seed_in(&store, "studio", carrier("ke_wren", None), None).await,
         "create studio holder",
     );
 
@@ -1478,11 +1488,9 @@ async fn historical_records_stay_addressable_while_the_head_moves() {
     let temp = TempDb::new();
     let path = temp.database_path();
     let store = MindStore::open(&path).await.expect("open store");
-    let port = store.knowledge(KnowledgeScope::new("wren"));
     let pool = second_pool(&path).await;
     expect_ok(
-        port.put_knowledge_entry(carrier("ke_wren", None), None)
-            .await,
+        seed(&store, carrier("ke_wren", None), None).await,
         "create carrier",
     );
 
@@ -1548,13 +1556,11 @@ async fn a_superseded_carrier_has_no_current_judgment() {
     let port = store.knowledge(KnowledgeScope::new("wren"));
     let pool = second_pool(&path).await;
     expect_ok(
-        port.put_knowledge_entry(carrier("ke_wren", None), None)
-            .await,
+        seed(&store, carrier("ke_wren", None), None).await,
         "create carrier",
     );
     expect_ok(
-        port.put_knowledge_entry(carrier("ke_next", None), None)
-            .await,
+        seed(&store, carrier("ke_next", None), None).await,
         "create successor",
     );
 
@@ -1650,7 +1656,8 @@ async fn projection_matches_the_pre_change_fixtures_across_groups() {
     south["target"]["target_id"] = json!("prop_south_gate_open");
 
     let created = expect_ok(
-        port.put_knowledge_entry(
+        seed(
+            &store,
             with_module(
                 "ke_wren",
                 None,

@@ -314,12 +314,14 @@ async fn append_and_current_lookup_cost_the_same_at_one_and_at_one_thousand_reco
     );
 
     assert_eq!(
-        rows_at_1, 2,
-        "an append writes one record row and advances one carrier row (at 1 record)"
+        rows_at_1, 3,
+        "an append writes one record row, advances one carrier row and advances the store-level \
+         knowledge_rev counter (at 1 record)"
     );
     assert_eq!(
-        rows_at_1000, 2,
-        "an append writes one record row and advances one carrier row (at 1000 records)"
+        rows_at_1000, 3,
+        "an append writes one record row, advances one carrier row and advances the store-level \
+         knowledge_rev counter (at 1000 records)"
     );
     assert_eq!(
         append_at_1, append_at_1000,

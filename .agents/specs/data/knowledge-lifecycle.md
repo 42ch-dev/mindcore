@@ -66,7 +66,12 @@ An unassigned revision, revision 0, a value above the representable range, a rev
   resolves it — the served runtime defaults it to the resolved terminal's id, and a supplied value
   may name the copy or that same terminal id — and the collection distinguishes the copy from its
   source.
-- The copy carries the protocol's `KnowledgeEntry.adoption_anchor` and leaves `source_anchor` unset.
+- The copy carries the protocol's `KnowledgeEntry.adoption_anchor` and leaves `source_anchor`
+  unset. It is created through the internal adoption seam,
+  `mindcore_base::knowledge::AdoptionWritePort::write_adopted_entry` (implemented by every storage
+  or served destination over its `write_entry` path), because a create never carries the
+  creation-only exemption. A later update of the copy *is* an ordinary public put: the
+  stored-row-aware anchor rule admits it while the stored adoption anchor is preserved exactly.
   The anchor is the `(source_scope_id, source_entry_id, source_revision)` triple: the wire scope id
   of the source, the entry id, and the source revision it read. `source_scope_id` is not the source
   collection — it is a separate identifier; see the route bullet below.
@@ -91,8 +96,14 @@ An unassigned revision, revision 0, a value above the representable range, a rev
   between the CAS check and the write. A put that replaces or drops a stored anchor refuses
   `ADOPTION_ANCHOR_IMMUTABLE` with `details.entry_id` and stores nothing, or `INVALID_INPUT` when an
   anchor cannot be canonicalized; a create, an entry without an anchor and an identical anchor all
-  pass. Adoption is the intended producer of an anchor, but the gate enforces preservation, not
-  exclusivity: a create, or a put whose stored entry carries no anchor, may set one.
+  pass. The anchor's introduction is reserved to adoption: a public put over a row that carries no
+  anchor, or a public create carrying one, refuses `INVALID_INPUT` with
+  `details.reason = ADOPTION_ANCHOR_RESERVED`
+  (`mindcore_base::knowledge::adoption_anchor_introduced`) and stores nothing, so a public payload
+  cannot mint the source-anchor exemption its next write would use. A stored anchor — a genuine
+  adopted copy, or a pre-release row an older build wrote — keeps its exemption only while the
+  preservation rule above admits the update; pre-release stores are recreated, so no migration is
+  owed for those rows.
 - A missing, retired or undisclosable source answers one generic `NOT_FOUND`; a source the caller
   cannot see is indistinguishable from one that does not exist. An empty scope id, an empty source
   id, an empty destination id or a zero revision is refused before any I/O as `INVALID_INPUT`.
@@ -144,6 +155,30 @@ An unassigned revision, revision 0, a value above the representable range, a rev
   revision-domain and refusal rules are
   [`serving-seam.md`](../architecture/serving-seam.md) § terminal anchor and § refusals.
 
+### Revocation
+
+`knowledge_entries.revoked_at` is the storage-owned marker that withdraws a Fact without naming a
+successor; it sits beside `superseded_by`, and together they form the one live predicate
+`superseded_by IS NULL AND revoked_at IS NULL` that every read, list and marker check spells the
+same way.
+
+- `ScopedKnowledgeStore::revoke_entry(entry_id)` takes one `BEGIN IMMEDIATE` reservation, refuses a
+  registered Mind carrier with `details.reason = MIND_CARRIER_CANNOT_BE_REVOKED`, an entry that is
+  already superseded or revoked with `INVALID_INPUT`, and a missing entry with the generic absence;
+  otherwise it writes `revoked_at` and advances the revision. Only a revocation writes the marker: a
+  submitted payload can neither set nor clear it.
+- A revoked entry answers as absent by id and from every list, while revision replay still answers
+  its pinned revisions — the row, payload and history are never deleted, and the revocation names
+  no successor to follow.
+- The `BEFORE UPDATE OF revision` trigger saves the revocation's preimage like any other displaced
+  state, and the store-level `knowledge_rev` counter advances, so a watermark taken before a
+  revocation cannot reproduce the entry afterwards.
+- Served, `MindKnowledgePort::revoke_entry(scope, entry_id)` authorizes the caller's own live
+  `knowledge_write` grant and delegates through the one-method
+  `mindcore_base::knowledge::KnowledgeRevocation` seam that `RoutedKnowledgeStore` implements; the
+  external three-method `ScopedKnowledgePort` does not grow. Revocation stays Fact-only: a document
+  id owns no row and answers the routed store's not-found.
+
 ### Shared scope rehearsal
 
 A shared `World` scope carries the same lifecycle contract as any other collection. `I-000009`'s seven acceptance facts hold on one isolated `shared:world` scope, and `crates/mindcore-sqlite/tests/shared_scope_rehearsal.rs` asserts each of them against real stores rather than a served face:
@@ -182,16 +217,51 @@ Only one writer can hold the reservation, and an acquisition that cannot obtain 
 - History, adoption and retirement share the existing immediate-transaction discipline: the write reservation is taken before claim state is read. Served, the order is admission, then the dedup claim, then the port: Connect admits the Mind, takes the prune's claim through `lookup`, and only then invokes `MindHistoryPort`, whose per-operation grant check may refuse before the wrapped storage port runs. So a refused prune settles its claim with that refusal and never reaches the store — the single-connection loopback pins exactly that sequence — while a caller without the covering grant deletes nothing.
 - Pruning shares that discipline: one `BEGIN IMMEDIATE` reservation covers the entry read, the window computation, the deletes and the floor update. It writes only `history_floor_revision` on the entry row — never the revision — so the capture trigger saves no checkpoint of the prune itself. A retired entry's history is never deleted, and no cognition record or live payload is touched.
 - The disclosure predicate is unchanged: a hidden entry, or a retired one read through the ordinary reads and lists, is one generic local absence. The explicit lifecycle read and revision replay still see a retired entry (§ Retirement). The served face's read and prune denials are `.agents/specs/architecture/serving-seam.md`'s.
-- The current-row read, the header read, the default list and the scoped put keep their statement counts; the filter is an added predicate.
+- The current-row read, the header read, the default list and the scoped put keep their statement counts; the filter is an added predicate, widened to the two markers rather than split into a second query.
 - The served adoption guard is inside the one transaction: `AdoptionService` checks one live grant covering `knowledge_write` and `knowledge_read` ahead of every read, so a caller without it reads no source row and writes no copy, and the grant and the copy share one snapshot. A source that collides with a Mind registered after assembly is refused by the call's own re-check against the whole registry, after that grant check and before any source read.
-- A retired row and its history are never deleted; no committed cognition record is rewritten.
+- A retired row and its history are never deleted; no committed cognition record is rewritten. A
+  revoked row behaves the same way: absent from the live reads, readable at its pinned revisions.
+- The public Fact put's anchor rule is stored-row aware
+  (`mindcore_base::knowledge::fact_put_needs_anchor`). A **create** always requires
+  `source_anchor.extensions.mindcore`, and a payload's `adoption_anchor` grants no exemption there.
+  An **update** may omit it only over a stored adopted copy — a row that already carries an
+  `adoption_anchor` — and only while that anchor is preserved exactly; changing or dropping it is
+  `ADOPTION_ANCHOR_IMMUTABLE` from `spoke_operations::assert_adoption_anchor_preserved`, which both
+  put paths still run. A regular Fact or document update always needs its own anchor. A refusal
+  answers `INVALID_INPUT` with `details.reason = SOURCE_ANCHOR_REQUIRED` and stores nothing; no
+  `entry_type`, `status`, owner or disclosure exempts a put. A public put cannot introduce the
+  anchor that grants the exemption: one over a row carrying none, or a create carrying one, answers
+  `INVALID_INPUT` with `details.reason = ADOPTION_ANCHOR_RESERVED` and stores nothing. Every put
+  seam judges after the stored row is read — the served store, the sqlite port and the runtime
+  facade alike — so a payload alone never decides, and Mind carrier creates write through
+  `write_entry` where no such rule applies.
+- The Mind's **own carrier** has a third path: `Mind::knowledge_put_carrier` (the
+  `mind_knowledge_put_carrier` binding, routed by the Node `MindView.knowledgePut` only when
+  `entry.entry_id === carrierEntryId`). It refuses any other entry id, an anchored payload, or a
+  changed `entry_type`, performs the same `knowledge_write` admission and `write_entry`
+  transaction, and does not apply the Fact anchor gate; the carrier's `source_anchor` stays
+  `None`. `write_entry` itself holds the same two invariants for every route — it consults the
+  `minds` registry and refuses any write to the registered carrier id that carries a
+  `source_anchor` or changes the stored `entry_type` — so the ordinary public put cannot anchor or
+  relabel the carrier even with a valid anchor and the current revision. An arbitrary public put —
+  including `entry_type = "character"` — still goes through the stored-row-aware Fact rule and
+  cannot use this seam.
 - The CAS compares the stored revision **column** against the caller's expectation; the marking path additionally refuses a column/payload disagreement before writing, while the full put decodes the stored payload for the anchor gate but never compares that payload's revision with the revision column, so it cannot detect that drift.
 
 ## Where it lives
 
 - History table, trigger, retirement column: `crates/mindcore-sqlite/migrations/0001_init.sql`.
+- Revocation marker, partial live index, store-level counter and `Supersedes` index:
+  `crates/mindcore-sqlite/migrations/0008_revocation_and_supersedes.sql`; the marker writes and the
+  widened reads are `crates/mindcore-sqlite/src/knowledge.rs` (`revoke_entry`).
 - Write path, replay, explicit prune, retirement write, resolution, current-record predicate: `crates/mindcore-sqlite/src/knowledge.rs`, `cognition.rs`.
-- Adoption and the anchor codec: `crates/mindcore-spi/src/adoption.rs`, `crates/mindcore-base/src/knowledge.rs`.
+- Adoption, its internal write seam and the anchor codec: `crates/mindcore-spi/src/adoption.rs`,
+  `crates/mindcore-base/src/knowledge.rs` (`AdoptionWritePort`, `adoption_anchor`,
+  `adoption_anchor_introduced`, `fact_put_needs_anchor`, `source_anchor_required`), with the SQLite
+  implementation in `crates/mindcore-sqlite/src/knowledge.rs` (`write_adopted_entry`, delegating to
+  `write_carrier_entry`), the served revocation seam in
+  `crates/mindcore-spoke/src/served_knowledge.rs` and the runtime destination in
+  `crates/mindcore-runtime/src/adoption.rs`.
 - The served half — scope comparison, the source's per-call collision re-check, retirement-chain
   resolution, the one transaction and the refusal hygiene: `crates/mindcore-runtime/src/adoption.rs`
   (`AdoptionService`, `AdoptionRoute`); its face wiring is `MindcoreServe::served_adoption` in
@@ -220,4 +290,9 @@ A storage failure on the served knowledge face answers `InternalError` with the 
 
 ## Change obligations
 
-A change to the history table, the trigger, the retirement column or the anchor shape lands together with this page, the reader that decodes it, and the lifecycle scenario. Removing the trigger's skip predicate or the positional proof silently weakens replay without failing a test that only compares happy-path output. A change to which local history results are served lands here; a change to the served projection, the protocol refusal set or its `details` belongs to `.agents/specs/architecture/serving-seam.md` alone, with the loopback assertions.
+A change to the history table, the trigger, the retirement or revocation marker, the live
+predicate, the store-level counter or the anchor shape lands together with this page, the reader
+that decodes it, and the lifecycle scenario. The anchor rule, its stored-row read and the adoption
+seam move together: a create never gains an exemption, an adopted-copy update is proved both ways
+(anchor preserved → admitted; anchor changed or dropped → `ADOPTION_ANCHOR_IMMUTABLE`), and a
+carrier create keeps writing through `write_entry`. Removing the trigger's skip predicate or the positional proof silently weakens replay without failing a test that only compares happy-path output. A change to which local history results are served lands here; a change to the served projection, the protocol refusal set or its `details` belongs to `.agents/specs/architecture/serving-seam.md` alone, with the loopback assertions.

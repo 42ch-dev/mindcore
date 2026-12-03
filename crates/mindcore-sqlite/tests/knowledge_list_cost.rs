@@ -10,7 +10,7 @@ use mindcore_base::cognition::CARRIER_NAMESPACE;
 use mindcore_base::knowledge::KnowledgeScope;
 use mindcore_sqlite::{MindStore, ScopedKnowledgeStore};
 use serde_json::{json, Value};
-use spoke_operations::{KnowledgeEntryPort, SpokeResult};
+use spoke_operations::SpokeResult;
 use spoke_schemas::knowledge_entry::{
     KnowledgeEntryBody, KnowledgeEntryCanonicalName, KnowledgeEntryModulesKey,
     KnowledgeEntryModulesValue,
@@ -134,9 +134,9 @@ fn carrier(entry_id: &str) -> KnowledgeEntry {
     entry
 }
 
-/// Store one entry through the port's write boundary.
+/// Store one entry through the port's carrier write boundary.
 async fn put(port: &ScopedKnowledgeStore, entry_id: &str) {
-    match port.put_knowledge_entry(carrier(entry_id), None).await {
+    match port.write_carrier_entry(carrier(entry_id), None).await {
         SpokeResult::Ok(_) => {}
         SpokeResult::Reject(reject) => panic!("{entry_id} rejected: {reject:?}"),
     }

@@ -298,6 +298,7 @@ fn scoped_knowledge(
             routed_store,
             Arc::clone(repos),
         )),
+        routed.clone(),
     ));
     let tenant_cache = Arc::clone(tenants);
     let session = session.to_string();

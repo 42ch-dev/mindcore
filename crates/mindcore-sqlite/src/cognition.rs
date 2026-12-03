@@ -25,7 +25,7 @@ pub async fn write_carrier(
     expected_revision: u64,
 ) -> SpokeResult<KnowledgeEntry> {
     store
-        .put_knowledge_entry(entry, Some(expected_revision))
+        .write_carrier_entry(entry, Some(expected_revision))
         .await
 }
 
@@ -271,7 +271,8 @@ where
          JOIN knowledge_entries AS k \
            ON k.collection = r.collection AND k.entry_id = r.entry_id \
           AND k.cognition_head_seq = r.append_seq \
-         WHERE k.collection = ? AND k.entry_id = ? AND k.superseded_by IS NULL",
+         WHERE k.collection = ? AND k.entry_id = ? AND k.superseded_by IS NULL \
+           AND k.revoked_at IS NULL",
     )
     .bind(collection)
     .bind(entry_id)

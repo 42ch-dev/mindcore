@@ -27,7 +27,8 @@
 use serde_json::{Map, Value};
 
 use mindcore_base::knowledge::{
-    adoption_anchor, adoption_anchor_parts, adoption_fault, SERVED_REVISION_BOUND,
+    adoption_anchor, adoption_anchor_parts, adoption_fault, AdoptionWritePort,
+    SERVED_REVISION_BOUND,
 };
 use spoke_operations::{
     knowledge_entry_visible_to_viewpoint, spoke_reject, KnowledgeEntryPort, SpokeReject,
@@ -46,6 +47,13 @@ const SUPERSEDED_OCCUPANT_DETAIL: &str = "superseded_by";
 /// Detail naming the source revision the destination copy was actually adopted at.
 const ADOPTED_REVISION_DETAIL: &str = "adopted_revision";
 
+/// A destination the adoption helper writes through: occupancy reads come from the public
+/// `KnowledgeEntryPort`, while the copy is created on the internal [`AdoptionWritePort`] seam, so
+/// an anchor-less copy never passes the public Fact put gate.
+pub trait AdoptionDestinationPort: KnowledgeEntryPort + AdoptionWritePort {}
+
+impl<T: KnowledgeEntryPort + AdoptionWritePort + ?Sized> AdoptionDestinationPort for T {}
+
 /// What one adoption call did with the destination slot.
 #[derive(Debug, Clone)]
 pub enum AdoptionOutcome {
@@ -59,8 +67,9 @@ pub enum AdoptionOutcome {
 /// `dst` serves.
 ///
 /// The copy carries an adoption anchor naming `source_scope_id`, the source entry id and the source
-/// revision it was taken from, and keeps the source's knowledge metadata, but not its `cognition`
-/// module. The source entry is only ever read.
+/// revision it was taken from, and keeps the source's knowledge metadata — except its
+/// `source_anchor`, which the copy leaves unset so its provenance is the adoption anchor alone —
+/// and not its `cognition` module. The source entry is only ever read.
 ///
 /// A missing, superseded or undisclosable source is reported as one generic
 /// [`SpokeRejectCode::NotFound`], repeat calls included: no anchor is ever written for a source the
@@ -81,7 +90,7 @@ pub enum AdoptionOutcome {
 /// [`SpokeRejectCode::RevisionConflict`].
 pub async fn adopt_knowledge_entry(
     src: &dyn KnowledgeEntryPort,
-    dst: &dyn KnowledgeEntryPort,
+    dst: &dyn AdoptionDestinationPort,
     source_scope_id: &str,
     source_entry_id: &str,
     destination_entry_id: &str,
@@ -113,7 +122,7 @@ pub async fn adopt_knowledge_entry_typed<S, D>(
 ) -> SpokeResult<AdoptionOutcome>
 where
     S: KnowledgeEntryPort + Sync,
-    D: KnowledgeEntryPort + Sync,
+    D: KnowledgeEntryPort + AdoptionWritePort + Sync,
 {
     adopt(
         src,
@@ -137,7 +146,7 @@ async fn adopt<S, D>(
 ) -> SpokeResult<AdoptionOutcome>
 where
     S: KnowledgeEntryPort + ?Sized,
-    D: KnowledgeEntryPort + ?Sized,
+    D: KnowledgeEntryPort + AdoptionWritePort + ?Sized,
 {
     let Some(anchor) = adoption_anchor(source_scope_id, source_entry_id, expected_source_revision)
     else {
@@ -190,7 +199,7 @@ where
     copy.source_anchor = None;
     copy.adoption_anchor = Some(anchor);
 
-    match dst.put_knowledge_entry(copy, None).await {
+    match dst.write_adopted_entry(copy).await {
         SpokeResult::Ok(created) => SpokeResult::Ok(AdoptionOutcome::Created(created)),
         SpokeResult::Reject(reject) if rejects_occupied_create(&reject) => {
             match dst.get_knowledge_entry(destination_entry_id).await {
@@ -351,6 +360,15 @@ mod tests {
         }
     }
 
+    /// The adoption seam: the copy is created on this destination's internal write, never the
+    /// public Fact put gate.
+    #[async_trait::async_trait]
+    impl AdoptionWritePort for AbsentKnowledge {
+        async fn write_adopted_entry(&self, entry: KnowledgeEntry) -> SpokeResult<KnowledgeEntry> {
+            self.put_knowledge_entry(entry, None).await
+        }
+    }
+
     /// A served handler boxes this future as `Send`; the assertion fails to compile if the typed
     /// entry ever stops holding `Send` state (each `&S` is `Send` only because `S: Sync`).
     #[test]
@@ -427,6 +445,15 @@ mod tests {
                 format!("knowledge entry {} already exists", self.entry_id),
                 None,
             )
+        }
+    }
+
+    /// The adoption seam: the copy is created on this destination's internal write, never the
+    /// public Fact put gate.
+    #[async_trait::async_trait]
+    impl AdoptionWritePort for RacedDestination {
+        async fn write_adopted_entry(&self, entry: KnowledgeEntry) -> SpokeResult<KnowledgeEntry> {
+            self.put_knowledge_entry(entry, None).await
         }
     }
 
@@ -576,6 +603,15 @@ mod tests {
                 "knowledge entry ke_shared_gate already exists",
                 None,
             )
+        }
+    }
+
+    /// The adoption seam: the copy is created on this destination's internal write, never the
+    /// public Fact put gate.
+    #[async_trait::async_trait]
+    impl AdoptionWritePort for RacedReadRefusal {
+        async fn write_adopted_entry(&self, entry: KnowledgeEntry) -> SpokeResult<KnowledgeEntry> {
+            self.put_knowledge_entry(entry, None).await
         }
     }
 

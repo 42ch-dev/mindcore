@@ -15,7 +15,7 @@ use mindcore_base::cognition::{
 };
 use mindcore_base::ids::{MindId, SpaceId};
 use mindcore_base::ir::MemoryRepository;
-use mindcore_base::knowledge::{adoption_anchor, KnowledgeScope};
+use mindcore_base::knowledge::{adoption_anchor, AdoptionWritePort, KnowledgeScope};
 use mindcore_spoke::{MemoryAdapter, MemoryStage};
 use mindcore_sqlite::cognition::{read_carrier, write_carrier};
 use mindcore_sqlite::minds::{CreateMind, Mind, CARRIER_ENTRY_ID};
@@ -107,7 +107,14 @@ pub fn entry(entry_id: &str, entry_type: &str, summary: &str) -> KnowledgeEntry 
         owner: None,
         revision: None,
         schema_version: NonZeroU64::new(1).expect("non-zero wire baseline"),
-        source_anchor: None,
+        source_anchor: Some(
+            serde_json::from_value(json!({
+                "schema_version": 1,
+                "source_id": format!("docs/{entry_id}"),
+                "extensions": {"mindcore": {}},
+            }))
+            .expect("a valid Fact source anchor"),
+        ),
         status: "confirmed".to_string(),
         updated_at: None,
     }
@@ -479,6 +486,7 @@ pub async fn run_story(label: &str) {
             "space_id": "wren",
             "subject_id": "wren",
             "capture_scope": { "visibility": "context", "context_id": "tavern" },
+            "extensions": { "mindcore": { "source_id": "test-source", "quote_span": { "start": 0, "end": 1 } } },
             "content": { "text": "A traveller says the north gate is shut once the dusk bell rings." },
             "occurred_at": "2026-11-19T17:40:00Z",
             "idempotency_key": "cap-wren-hearsay",
@@ -544,7 +552,7 @@ pub async fn run_story(label: &str) {
         shared_seeded.revision.unwrap_or(1),
     );
     let adopted = expect_ok(
-        wren.put_knowledge_entry(adoption, None).await,
+        wren.write_adopted_entry(adoption).await,
         "write the personal entry",
     );
     assert_eq!(adopted.revision, Some(1));
@@ -694,6 +702,7 @@ pub async fn run_story(label: &str) {
             "space_id": "wren",
             "subject_id": "wren",
             "capture_scope": { "visibility": "context", "context_id": "gate" },
+            "extensions": { "mindcore": { "source_id": "test-source", "quote_span": { "start": 0, "end": 1 } } },
             "content": { "text": "At the gate after dusk: the bar is lifted and the north gate stands open." },
             "occurred_at": gate_observed_at,
             "idempotency_key": "cap-wren-gate",
@@ -978,9 +987,13 @@ pub async fn run_story(label: &str) {
         SpokeRejectCode::KnowledgeEntryNotFound
     );
 
+    // The copy's anchor is not a public payload's to carry into another collection, so the stale
+    // comparison is made on the same entry without it.
+    let mut foreign = updated.clone();
+    foreign.adoption_anchor = None;
     assert_eq!(
         expect_reject(
-            studio.put_knowledge_entry(updated.clone(), Some(2)).await,
+            studio.put_knowledge_entry(foreign, Some(2)).await,
             "Studio write of Wren's entry",
         ),
         SpokeRejectCode::StoredRevisionStale

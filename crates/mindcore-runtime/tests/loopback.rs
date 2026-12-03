@@ -392,6 +392,34 @@ async fn seed_record_in(pool: &sqlx::SqlitePool, space: &str, record_id: &str, t
     .expect("seed record");
 }
 
+/// Give one seeded record the source anchor a production capture always writes.
+///
+/// The deliberation proposal gate refuses basis evidence that carries no anchor, while the recall
+/// fixtures stay byte-identical for the tests that never install a reasoner.
+async fn anchor_record(pool: &sqlx::SqlitePool, record_id: &str) {
+    let updated = sqlx::query("UPDATE memory_records SET provenance_json = ? WHERE record_id = ?")
+        .bind(
+            json!({
+                "source_context_ids": [],
+                "anchors": [{
+                    "schema_version": 1,
+                    "source_id": format!("docs/{record_id}"),
+                    "extensions": {
+                        "mindcore": { "quote_span": { "start": 0, "end": 1 } }
+                    }
+                }],
+                "captured_by": "loopback",
+                "captured_at": NOW,
+            })
+            .to_string(),
+        )
+        .bind(record_id)
+        .execute(pool)
+        .await
+        .expect("anchor the record");
+    assert_eq!(updated.rows_affected(), 1, "a seeded record anchors");
+}
+
 /// One signed hello's manifest with exactly the capabilities its side claims.
 fn hello(host_id: &str, capabilities: &[&str]) -> HostCapabilityManifest {
     serde_json::from_value(json!({
@@ -1110,6 +1138,7 @@ fn absorb_arguments_in(space: &str) -> Value {
             "space_id": space,
             "subject_id": SUBJECT,
             "capture_scope": { "visibility": "shared" },
+            "extensions": { "mindcore": { "source_id": "test-source", "quote_span": { "start": 0, "end": 1 } } },
             "content": { "text": "a capture into the Mind" },
             "idempotency_key": "cap_loopback",
         }
@@ -1429,6 +1458,7 @@ async fn the_route_caller_without_knowledge_read_recalls_with_an_empty_slot() {
 async fn remote_consumer_deliberates_through_the_composed_surface() {
     let fixture = Fixture::open().await;
     let pool = fixture.store.pool();
+    anchor_record(&pool, "rec_north_gate").await;
     let (_dir, serve) = fixture.serve();
     let providers = MindProviders {
         reasoner: Some(Arc::new(NoChangeReasoner)),
@@ -1485,6 +1515,7 @@ async fn deliberation_session(
     policy: Arc<dyn PolicyHook>,
 ) -> (TempDir, MindcoreServe, Session) {
     let fixture = Fixture::open().await;
+    anchor_record(&fixture.store.pool(), "rec_north_gate").await;
     let (dir, serve) = fixture.serve();
     let surface = surface(
         &serve,
@@ -1585,6 +1616,7 @@ async fn a_deliberation_judgment_identity_follows_the_attempt_content() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remote_consumer_holds_a_deliberation_with_a_valid_judgment() {
     let fixture = Fixture::open().await;
+    anchor_record(&fixture.store.pool(), "rec_north_gate").await;
     let pool = fixture.store.pool();
     let (_dir, serve) = fixture.serve();
     let providers = MindProviders {
@@ -1630,6 +1662,7 @@ async fn remote_consumer_holds_a_deliberation_with_a_valid_judgment() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remote_consumer_settles_a_deliberation_with_a_valid_judgment() {
     let fixture = Fixture::open().await;
+    anchor_record(&fixture.store.pool(), "rec_north_gate").await;
     let pool = fixture.store.pool();
     let (_dir, serve) = fixture.serve();
     let providers = MindProviders {
@@ -1675,7 +1708,9 @@ async fn remote_consumer_settles_a_deliberation_with_a_valid_judgment() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn read_cognition_serves_the_judgment_and_refuses_an_unadmitted_mind() {
     let fixture = Fixture::open().await;
+    anchor_record(&fixture.store.pool(), "rec_north_gate").await;
     fixture.seed_second_mind().await;
+    anchor_record(&fixture.store.pool(), "rec_north_gate_two").await;
     fixture
         .grant_in_second("grt_recall_only", PEER_TWO_PRINCIPAL, &["recall"])
         .await;
@@ -1860,7 +1895,9 @@ fn assert_judgment(response: &Value, outcome: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_minds_settle_onto_their_own_carriers() {
     let fixture = Fixture::open().await;
+    anchor_record(&fixture.store.pool(), "rec_north_gate").await;
     fixture.seed_second_mind().await;
+    anchor_record(&fixture.store.pool(), "rec_north_gate_two").await;
     fixture
         .grant_in_second(
             "grt_settle_peer_two",
@@ -4028,7 +4065,14 @@ fn served_entry(entry_id: &str, summary: &str) -> KnowledgeEntry {
         owner: None,
         revision: None,
         schema_version: std::num::NonZeroU64::new(1).expect("non-zero wire baseline"),
-        source_anchor: None,
+        source_anchor: Some(
+            serde_json::from_value(json!({
+                "schema_version": 1,
+                "source_id": format!("docs/{entry_id}"),
+                "extensions": {"mindcore": {}},
+            }))
+            .expect("a valid Fact source anchor"),
+        ),
         status: "confirmed".to_string(),
         updated_at: None,
     }
@@ -4702,6 +4746,11 @@ mod tenant_boundary {
                 "status": "confirmed",
                 "body": {},
                 "extensions": { "mindcore": { "request_id": request_id } },
+                "source_anchor": {
+                    "schema_version": 1,
+                    "source_id": format!("docs/{entry_id}"),
+                    "extensions": { "mindcore": {} },
+                },
             });
             if let Some(bytes) = bytes {
                 value["extensions"]["mindcore"]["document"] = json!(bytes);
@@ -4960,6 +5009,11 @@ mod tenant_boundary {
                     },
                 },
             },
+            "source_anchor": {
+                "schema_version": 1,
+                "source_id": "docs/spec.mismatch",
+                "extensions": { "mindcore": {} },
+            },
         });
         let mismatch = expect_reject(
             dialer
@@ -4997,6 +5051,11 @@ mod tenant_boundary {
             "status": "confirmed",
             "body": { "summary": "a plain note" },
             "extensions": {},
+            "source_anchor": {
+                "schema_version": 1,
+                "source_id": "docs/ke_wire_plain",
+                "extensions": { "mindcore": {} },
+            },
         }))
         .expect("the plain entry JSON matches");
         let legacy = wire(expect_ok(
@@ -5015,6 +5074,11 @@ mod tenant_boundary {
             "status": "confirmed",
             "body": {},
             "extensions": {},
+            "source_anchor": {
+                "schema_version": 1,
+                "source_id": "docs/spec.reserved",
+                "extensions": { "mindcore": {} },
+            },
         }))
         .expect("the reserved entry JSON matches");
         let refused = expect_reject(
