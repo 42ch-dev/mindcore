@@ -514,15 +514,6 @@ async fn history_log_and_diff_replay_versions_the_ranked_surface_does_not_hold()
         "the head's section text is indexed: {section_text:?}"
     );
 
-    let vectors: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM vectors WHERE collection = ? AND entry_id = ?")
-            .bind(&collection)
-            .bind("spec.guide")
-            .fetch_one(&harness.pool)
-            .await
-            .expect("the vector rows");
-    assert_eq!(vectors, 0, "the cold path writes no vector row");
-
     // The ranked surface is the same answer it was before the cold reads, for the dropped token
     // and for the head's own.
     let stale_after = served

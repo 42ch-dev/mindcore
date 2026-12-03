@@ -1,6 +1,6 @@
 # ADR: Knowledge is read in three layers, with history as a separate cold path
 
-Status: proposed — post-gate and not part of the Zero-Mod Core; S5 delivered the projection rows and container derivation this read model serves, but no served view level, span hydration, layer return shape, admitted read set or collection-qualified read exists, and the Stage 1 gate decides when S6 starts
+Status: proposed — post-gate; S5 delivered the projection rows and container derivation, S6/M19 delivered the served view levels, span hydration, layer return shape, admitted read set, collection-qualified reads and release; M23 wp1 delivered the history cold path. The Stage 1 gate still decides benchmark readiness.
 Date: 2026-11-27
 Scope: The read model for Knowledge documents, the shape of each layer's return value, handle-based hydration, the boundary of the history path, and what the pre-gate narrow reader is allowed to take from it
 Related: `2026-11-27-derived-knowledge-indexes.md`, `2026-11-27-hybrid-knowledge-index-strategy.md`, `2026-11-27-stable-section-identity-and-drift.md`, `2026-11-27-spoke-knowledge-protocol-gaps.md`, `2026-12-02-gated-knowledge-lifecycle-after-s5.md`, `2026-12-02-mind-frame-deterministic-assembly.md`, `2026-12-02-hard-constraint-reserve-and-rule-overflow.md`, `2026-12-02-provenance-anchors-across-kmc.md`, `2026-12-02-soft-procedure-slot.md`
