@@ -2451,6 +2451,40 @@ mod frame_refusal {
             Err(SpiError::ReasonerUnavailable)
         }
     }
+    struct VerifiedSession(Arc<dyn mindcore_spi::frame::FrameSession>);
+
+    impl mindcore_spi::frame::MemoryAnchorVerifier for VerifiedSession {
+        fn verify(
+            &self,
+            source_id: &str,
+            span: &Value,
+            body: &str,
+            revision: u64,
+        ) -> Result<bool, SpiError> {
+            let source = "visible frame memory";
+            Ok(source_id == "docs/frame-capture"
+                && span == &json!({"start": 0, "end": source.len()})
+                && body == source
+                && revision == 1)
+        }
+    }
+
+    #[async_trait]
+    impl mindcore_spi::frame::FrameSession for VerifiedSession {
+        fn principal(&self) -> &Principal {
+            self.0.principal()
+        }
+        fn memory_anchor_verifier(&self) -> Option<&dyn mindcore_spi::frame::MemoryAnchorVerifier> {
+            Some(self)
+        }
+        async fn admit(
+            &self,
+            mind_id: &str,
+        ) -> Result<Box<dyn mindcore_spi::frame::FrameSnapshot + '_>, SpiError> {
+            self.0.admit(mind_id).await
+        }
+    }
+
     struct Reverse;
     impl mindcore_spi::RetrievalMod for Reverse {
         fn modify(
@@ -2669,7 +2703,14 @@ mod frame_refusal {
         assert!(frame.m2.iter().any(
             |item| matches!(item, FrameItem::Knowledge { section_id, .. } if section_id == "note")
         ));
-        assert!(frame.m2.iter().any(|item| matches!(item, FrameItem::Memory { body, anchor, .. } if body["text"] == "visible frame memory" && anchor["source_id"] == "docs/frame-capture")));
+        assert!(!frame
+            .m2
+            .iter()
+            .any(|item| matches!(item, FrameItem::Memory { .. })));
+        assert!(frame
+            .completeness_flags
+            .unanchored
+            .contains(&frame.watermark.memory_snapshot[0].0));
         assert_eq!(frame.watermark.memory_snapshot.len(), 1);
 
         let binding = MemoryWorkflowBinding::new(store.pool(), false);
@@ -2682,12 +2723,43 @@ mod frame_refusal {
             session.admit(foreign.id.as_str()).await,
             Err(SpiError::Settlement(refusal)) if refusal.code == SpokeRejectCode::NotAuthorized
         ));
-        let workflows = SpiMindWorkflows::new(binding).with_frame_session(session);
+        let workflows =
+            SpiMindWorkflows::new(binding).with_frame_session(Arc::new(VerifiedSession(session)));
         let direct = workflows
             .assemble_mind_frame(&owner, &frame_request, &deps, now, None)
             .await
             .unwrap();
-        assert_eq!(direct, frame);
+        assert!(direct.m2.iter().any(|item| matches!(item, FrameItem::Memory { body, anchor, .. } if body["text"] == "visible frame memory" && anchor["source_id"] == "docs/frame-capture")));
+        assert!(!direct
+            .completeness_flags
+            .unanchored
+            .contains(&frame.watermark.memory_snapshot[0].0));
+        let original_provenance: String =
+            sqlx::query_scalar("SELECT provenance_json FROM memory_records WHERE space_id = ?")
+                .bind(created.id.as_str())
+                .fetch_one(&authority.pool)
+                .await
+                .unwrap();
+        sqlx::query("UPDATE memory_records SET provenance_json = json_set(provenance_json, '$.anchors[0].source_id', 'missing-source') WHERE space_id = ?")
+            .bind(created.id.as_str()).execute(&authority.pool).await.unwrap();
+        let rejected = workflows
+            .assemble_mind_frame(&owner, &frame_request, &deps, now, None)
+            .await
+            .unwrap();
+        assert!(!rejected
+            .m2
+            .iter()
+            .any(|item| matches!(item, FrameItem::Memory { .. })));
+        assert_eq!(
+            rejected.completeness_flags.unanchored,
+            frame.completeness_flags.unanchored
+        );
+        sqlx::query("UPDATE memory_records SET provenance_json = ? WHERE space_id = ?")
+            .bind(original_provenance)
+            .bind(created.id.as_str())
+            .execute(&authority.pool)
+            .await
+            .unwrap();
         let template: String = sqlx::query_scalar(
             "SELECT payload FROM knowledge_entries WHERE collection = ? AND entry_id = ?",
         )
@@ -2702,6 +2774,20 @@ mod frame_refusal {
                 "invalid-anchor",
                 json!({"schema_version": 1, "source_id": "source", "extensions": {"mindcore": {}}}),
             ),
+            (
+                "valid-anchor",
+                json!({"schema_version": 1, "source_id": "source", "extensions": {"mindcore": {"quote_span": {
+                    "version": 1, "section_id": "section", "byte_start": 0, "byte_end": 5,
+                    "span_digest": "0123456789abcdef0123456789abcdef"
+                }}}}),
+            ),
+            (
+                "invalid-range",
+                json!({"schema_version": 1, "source_id": "source", "extensions": {"mindcore": {"quote_span": {
+                    "version": 1, "section_id": "section", "byte_start": 5, "byte_end": 5,
+                    "span_digest": "0123456789abcdef0123456789abcdef"
+                }}}}),
+            ),
         ] {
             let mut payload: Value = serde_json::from_str(&template).unwrap();
             payload["entry_id"] = json!(id);
@@ -2714,7 +2800,7 @@ mod frame_refusal {
             .assemble_mind_frame(&owner, &frame_request, &deps, now, None)
             .await
             .unwrap();
-        for id in ["missing-anchor", "invalid-anchor"] {
+        for id in ["missing-anchor", "invalid-anchor", "invalid-range"] {
             assert!(unverified
                 .completeness_flags
                 .unanchored
@@ -2722,11 +2808,24 @@ mod frame_refusal {
             assert!(!unverified.m1.iter().any(|rule| rule.entry_id == id));
         }
         assert!(unverified
+            .m1
+            .iter()
+            .any(|rule| rule.entry_id == "valid-anchor"));
+        assert!(!unverified
+            .completeness_flags
+            .unanchored
+            .contains(&"valid-anchor".to_owned()));
+        assert!(unverified
+            .completeness_flags
+            .truncated
+            .iter()
+            .any(|marker| marker == "unavailable:source-bytes"));
+        assert!(unverified
             .completeness_flags
             .truncated
             .iter()
             .any(|marker| marker.contains("unavailable:anchor-validation")));
-        sqlx::query("DELETE FROM knowledge_entries WHERE collection = ? AND entry_id IN ('missing-anchor', 'invalid-anchor')")
+        sqlx::query("DELETE FROM knowledge_entries WHERE collection = ? AND entry_id IN ('missing-anchor', 'invalid-anchor', 'invalid-range', 'valid-anchor')")
             .bind(&collection).execute(&authority.pool).await.unwrap();
         let reversed = workflows
             .assemble_mind_frame(&owner, &frame_request, &deps, now, Some(&Reverse))

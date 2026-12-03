@@ -237,6 +237,17 @@ pub trait FrameSnapshot: Send + Sync {
     ) -> Result<crate::PageVectors, SpiError>;
 }
 
+/// Trusted host verification of a Memory anchor against its source.
+pub trait MemoryAnchorVerifier: Send + Sync {
+    fn verify(
+        &self,
+        source_id: &str,
+        quote_span: &Value,
+        body: &str,
+        revision: u64,
+    ) -> Result<bool, SpiError>;
+}
+
 /// The storage-independent capabilities bound to one authenticated principal.
 ///
 /// A session holder cannot obtain a document store or its write operations:
@@ -272,7 +283,46 @@ pub trait FrameSnapshot: Send + Sync {
 #[async_trait]
 pub trait FrameSession: Send + Sync {
     fn principal(&self) -> &Principal;
+    fn memory_anchor_verifier(&self) -> Option<&dyn MemoryAnchorVerifier> {
+        None
+    }
     async fn admit(&self, mind_id: &str) -> Result<Box<dyn FrameSnapshot + '_>, SpiError>;
+}
+
+fn valid_fact_anchor(anchor: Option<&Value>) -> bool {
+    let Some(anchor) = anchor else {
+        return false;
+    };
+    let Some(span) = anchor.pointer("/extensions/mindcore/quote_span") else {
+        return false;
+    };
+    let start = span.get("byte_start").and_then(Value::as_u64);
+    let end = span.get("byte_end").and_then(Value::as_u64);
+    anchor
+        .get("schema_version")
+        .and_then(Value::as_u64)
+        .is_some_and(|version| version > 0)
+        && anchor
+            .get("source_id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.trim().is_empty())
+        && span
+            .get("version")
+            .and_then(Value::as_u64)
+            .is_some_and(|version| version > 0)
+        && span
+            .get("section_id")
+            .is_some_and(|section| section.is_null() || section.is_string())
+        && start.zip(end).is_some_and(|(start, end)| start < end)
+        && span
+            .get("span_digest")
+            .and_then(Value::as_str)
+            .is_some_and(|digest| {
+                digest.len() == 32
+                    && digest
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            })
 }
 
 /// Assemble using only capabilities obtained from the authenticated session.
@@ -315,9 +365,20 @@ pub(crate) async fn assemble_session(
             body: Value::String(body),
         });
     }
-    // Fact anchor verification is unavailable, so no Fact can safely enter the hard-rule slot.
     let mut unanchored = content.unanchored.clone();
-    unanchored.extend(rules.facts.into_iter().map(|fact| fact.entry_id));
+    for fact in rules.facts {
+        if valid_fact_anchor(fact.source_anchor.as_ref()) {
+            m1.push(FrameRule {
+                collection: fact.collection,
+                entry_id: fact.entry_id,
+                section_id: None,
+                kind: "rule".into(),
+                body: fact.payload,
+            });
+        } else {
+            unanchored.push(fact.entry_id);
+        }
+    }
     let input = &request.retrieval;
     let records = admitted
         .recall(&request.memory, input.query.as_ref())
@@ -331,9 +392,38 @@ pub(crate) async fn assemble_session(
             )
         })
         .collect();
-    for row in &records {
-        if let spoke_schemas::RetainedRecord::LiveRecord(record) = &row.record {
-            if record.provenance.anchors.is_empty() {
+    let verifier = session.memory_anchor_verifier();
+    let mut verified_memory = Vec::new();
+    for row in records {
+        if let spoke_schemas::RetainedRecord::LiveRecord(record) = row.record {
+            let mut verified = None;
+            if let Some(verifier) = verifier {
+                for (index, anchor) in record.provenance.anchors.iter().enumerate() {
+                    let span = anchor
+                        .extensions
+                        .0
+                        .iter()
+                        .find(|(namespace, _)| namespace.as_str() == "mindcore")
+                        .and_then(|(_, member)| member.get("quote_span"))
+                        .filter(|span| span.is_object());
+                    if let Some(span) = span {
+                        if !anchor.source_id.is_empty()
+                            && verifier.verify(
+                                &anchor.source_id,
+                                span,
+                                record.content.text.as_str(),
+                                record.revision.get(),
+                            )?
+                        {
+                            verified = Some(index);
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(index) = verified {
+                verified_memory.push((record, row.vector, index));
+            } else {
                 unanchored.push(record.record_id.as_str().to_owned());
             }
         }
@@ -379,7 +469,10 @@ pub(crate) async fn assemble_session(
                 suppressed: content.suppressed.clone(),
                 unanchored,
                 token_meter: meter,
-                truncated: vec!["unavailable:anchor-validation,revision-tail,replay,release".into()],
+                truncated: vec![
+                    "unavailable:anchor-validation,revision-tail,replay,release".into(),
+                    "unavailable:source-bytes".into(),
+                ],
             },
             watermark: Watermark {
                 memory_snapshot: snapshot,
@@ -402,23 +495,15 @@ pub(crate) async fn assemble_session(
         ));
     }
     let knowledge = admitted.search(input).await?.candidates;
-    let mut admitted: Vec<_> = records
+    verified_memory
+        .sort_by(|left, right| left.0.record_id.as_str().cmp(right.0.record_id.as_str()));
+    let (live, vectors): (Vec<_>, Vec<_>) = verified_memory
         .into_iter()
-        .filter_map(|row| match row.record {
-            spoke_schemas::RetainedRecord::LiveRecord(record)
-                if record.provenance.anchors.is_empty() =>
-            {
-                None
-            }
-            spoke_schemas::RetainedRecord::LiveRecord(record) => Some((record, row.vector)),
-            spoke_schemas::RetainedRecord::TombstonedRecord(_) => None,
-        })
-        .collect();
-    admitted.sort_by(|left, right| left.0.record_id.as_str().cmp(right.0.record_id.as_str()));
-    let (live, vectors): (Vec<_>, Vec<_>) = admitted.into_iter().unzip();
+        .map(|(record, vector, index)| ((record, index), vector))
+        .unzip();
     let texts: Vec<_> = live
         .iter()
-        .map(|record| record.content.text.as_str())
+        .map(|(record, _)| record.content.text.as_str())
         .collect();
     let query_vector = input
         .query
@@ -427,10 +512,10 @@ pub(crate) async fn assemble_session(
     let order = crate::workflows::score(&texts, &input.text, query_vector, &vectors);
     let mut memory = Vec::with_capacity(live.len());
     for index in order {
-        let record = &live[index];
+        let (record, anchor_index) = &live[index];
         let body = serde_json::to_value(&record.content)
             .map_err(|error| SpiError::InvalidInput(error.to_string()))?;
-        let anchor = serde_json::to_value(record.provenance.anchors.first())
+        let anchor = serde_json::to_value(&record.provenance.anchors[*anchor_index])
             .map_err(|error| SpiError::InvalidInput(error.to_string()))?;
         memory.push(FrameItem::Memory {
             record_id: record.record_id.as_str().to_owned(),
@@ -480,7 +565,10 @@ pub(crate) async fn assemble_session(
         .saturating_sub(meter.m0)
         .saturating_sub(meter.m_delta);
     let mut remaining = meter.m2_remain;
-    let mut truncated = vec!["unavailable:anchor-validation,revision-tail,replay,release".into()];
+    let mut truncated = vec![
+        "unavailable:anchor-validation,revision-tail,replay,release".into(),
+        "unavailable:source-bytes".into(),
+    ];
     let mut packed = Vec::new();
     for item in m2 {
         let serialized = serde_json::to_string(&item)
