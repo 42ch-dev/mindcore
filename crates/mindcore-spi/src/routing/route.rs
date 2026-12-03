@@ -198,7 +198,8 @@ pub struct RouteRecallRequest<'a> {
     pub frame: FrameRequest<'a>,
     /// The assembly instant the frame records in its watermark.
     pub now: DateTime<Utc>,
-    /// The whole route's hang guard.
+    /// The router call's hang guard, not the whole route's: assembly and
+    /// authorization run outside it, and only the provider call is bounded.
     pub timeout: Duration,
     /// The host-named envelope context beside the ranked candidates.
     pub routing: RecallEnvelopeRequest<'a>,
@@ -438,6 +439,16 @@ fn ranked_records(frame: &MindFrame) -> Vec<RecallRecord> {
 /// router sees, and the rank is its only ordering signal.
 const KNOWLEDGE_SUMMARY: &str = "an admitted knowledge section";
 
+/// The indices in first-seen order, each once: a router that repeats a sub-item
+/// selects it once.
+fn deduped(indices: Vec<usize>) -> Vec<usize> {
+    let mut seen = std::collections::BTreeSet::new();
+    indices
+        .into_iter()
+        .filter(|index| seen.insert(*index))
+        .collect()
+}
+
 /// The identity a knowledge item carries on a pack: the triple the frame's own
 /// flags name it by.
 fn knowledge_id(collection: &str, entry_id: &str, section_id: &str) -> String {
@@ -499,7 +510,7 @@ fn select<'a>(
                 }
             }
             Deliverable::Host { prefix, record } => {
-                let chosen = selection.items.clone().unwrap_or_default();
+                let chosen = deduped(selection.items.clone().unwrap_or_default());
                 match host_at.get(selection.id.as_str()) {
                     Some(position) => {
                         let entry = &mut host[*position];

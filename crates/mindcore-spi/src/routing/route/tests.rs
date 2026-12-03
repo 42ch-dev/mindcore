@@ -877,3 +877,18 @@ async fn a_ready_result_after_the_deadline_is_not_accepted() {
     assert_eq!(pack.route_degrade, Some(RouteDegrade::DeadlineExceeded));
     assert!(pack.route.is_none());
 }
+
+#[tokio::test]
+async fn host_subitems_are_deduped_within_one_selection() {
+    let mut request = route_request(frame_request(100_000), Duration::from_secs(1));
+    request.routing.groups.push(host_group());
+    let router = CountingRouter::answering(decision(
+        "grounded",
+        json!([]),
+        json!([{ "id": "H0", "items": [1, 1, 0, 1] }]),
+    ));
+    let pack = unpack(&router, &session(2), &request).await;
+
+    assert!(pack.route_degrade.is_none());
+    assert_eq!(pack.host_selections[0].subitems, [1, 0]);
+}
