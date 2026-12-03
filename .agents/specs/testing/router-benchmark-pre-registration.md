@@ -175,9 +175,12 @@ not comparable within a row.
 
 The primary metric is the **realized-gold rate**. Per probe with gold set `G` (the `source_id`s of
 its real-source gold items): `delivered` = the gold items present in the arm's soft items (the
-frame's `M2` for `A0` and `A1`, the routed pack's selection for `A2` and `A3`); `realized` = the
-gold items the generator cites. The probe scores `|realized| / |G|`; an arm's rate is the mean over
-probes. A probe in `G`'s absence scores nothing and is not in the rate.
+frame's `M2` for `A0` and `A1`, the routed pack's selection for `A2` and `A3`); `cited` = the gold
+items the generator cites; `realized` = `delivered ∩ cited`. `realized` is a subset of `delivered`.
+A citation of a gold item the arm did not deliver is not realized and does not enlarge `delivered`;
+it is reported on its own as `cited_undelivered[]` = `cited − delivered`. `count(X)` is the size of
+set `X`. The probe scores `count(realized) / count(G)`; an arm's rate is the mean over probes. A
+probe in `G`'s absence scores nothing and is not in the rate.
 
 | Row | Definition | Bound |
 | --- | --- | --- |
@@ -187,8 +190,8 @@ probes. A probe in `G`'s absence scores nothing and is not in the rate.
 | `Router latency` | the three medians per triggered call on `H` | median route at most `0.5 ×` median generation |
 | `Abstention` | agreement on the abstention subset | 95% Wilson lower bound above `0.5` |
 | `SMR (standalone probe)` | each arm's realized-gold rate on the probe set | none — reported |
-| `Recall-Miss vs Realization-Failure split` | per arm, every unrealized gold item is a *recall miss* when it was not delivered and a *realization failure* when it was delivered and not cited; reported as two counts | none — reported |
-| `Know→Use Gap` | per probe with `delivered` non-empty, `1 − |realized| / |delivered|`; the arm's mean | router-arm mean at most the `A1` mean |
+| `Recall-Miss vs Realization-Failure split` | per arm, every gold item of every probe falls in exactly one class: *realized* (delivered, cited), *recall miss* (not delivered, not cited), *realization failure* (delivered, not cited) or *cited undelivered* (not delivered, cited — the items of `cited_undelivered[]`); reported as four counts per arm that sum to the gold items run | none — reported |
+| `Know→Use Gap` | per probe with `delivered` non-empty, `1 − count(realized) / count(delivered) = count(delivered − realized) / count(delivered)`, a figure in `[0, 1]` because `realized` is a subset of `delivered`; `cited_undelivered[]` enters neither term; the arm's mean | router-arm mean at most the `A1` mean |
 | `Token bill per 1 000 turns` | tokeniser units — assembly, route and generation, input and output — times 1 000 over turns, for the routed path and for `A1` | router arm at most `2 ×` `A1` |
 | `Trigger rate and fast-path share` | on `A_ds`, deep-path calls over total turns and the fast-path share, counts only | none — no threshold |
 
@@ -199,6 +202,8 @@ probes. A probe in `G`'s absence scores nothing and is not in the rate.
   assertion fails makes the run invalid.
 - **The split chooses the investment:** recall misses answer to the router, realization failures to
   rendering.
+- **A cited undelivered item** is a generator-side finding: the generator named a `source_id` it was
+  not shown. It is counted for the report and never scored; it changes no rate and no gap.
 - **A dropped route** answers the un-routed pack; that probe scores as `A1` does and its degrade
   reason is counted in the run report.
 
@@ -326,7 +331,7 @@ awk -v id=prompt-skeleton '$0 == "```text " id { f = 1; next } f && /^```$/ { f 
 
 ### Document digest
 
-Document digest: sha256:c8eaf12afbdfac3390a9e16dd6e000a9de4b3e3086466248c5ad6cd150434689
+Document digest: sha256:ab3fccdf81e02bf23c4e387c6ecb74b2dd9a121eb536b11126240b1917b477df
 
 The document digest is the lowercase hex SHA-256 of this page's bytes with the 64 hex characters
 of the line above replaced by 64 zeros. It covers every frozen value on the page: the arms, the
