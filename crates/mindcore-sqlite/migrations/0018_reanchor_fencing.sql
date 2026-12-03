@@ -9,9 +9,11 @@
 -- operation its successor now owns.
 --
 -- SQLite cannot add the state-dependent CHECKs in place, so the table is rebuilt. A row written before
--- this file keeps `generation = ''` (it carries no proof) and a row left `writing` by an interrupted
--- caller is reopened as `pending`: the previous schema kept no fence, so no claim can be proven and
--- the key is safer open than wedged.
+-- this file keeps a generation of its own (minted here, unique per row) so every operation carries a
+-- usable marker — but no anchor was ever stamped with it, so the operation's own write cannot be
+-- *proven*: a retry writes once under that generation before it records anything. A row left `writing`
+-- by an interrupted caller is reopened as `pending`: the previous schema kept no fence, so no claim
+-- can be proven and the key is safer open than wedged.
 CREATE TABLE finding_reanchor_operations_v18 (
     collection          TEXT NOT NULL CHECK (length(collection) > 0),
     owner_kind          TEXT NOT NULL
@@ -54,7 +56,8 @@ INSERT INTO finding_reanchor_operations_v18 (
 )
 SELECT collection, owner_kind, owner_identity, document_collection, document_entry_id,
        section_id, finding_kind, document_version, reviewer, owner_collection, owner_entry_id,
-       target_version, target_section, '',
+       target_version, target_section,
+       'rgn_' || lower(hex(randomblob(16))),
        CASE WHEN state = 'writing' THEN 'pending' ELSE state END,
        NULL, NULL, revision, started_at, finished_at
 FROM finding_reanchor_operations;

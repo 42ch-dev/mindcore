@@ -231,10 +231,11 @@ The operation has three states. It is opened `pending` (no write attempted), its
 `writing` with the claim's instant, a lease and a fencing token, and it is finished `written`. Only
 the holder of the live claim writes or finishes: a second call meets the live claim and stands back
 (`REANCHOR_IN_FLIGHT`) even when the owner already names the target, and only a claim past its lease
-may be taken over by the same reviewer. The claim is re-validated immediately before the write, so a
-holder whose claim was taken over refuses (`REANCHOR_TAKEN_OVER`) instead of writing into its
-successor's operation; release, clear and finish compare the token, so a former holder cannot touch
-that operation either. A boundary refusal releases the claim and keeps the operation; a landed
+may be taken over by the same reviewer. The claim is re-validated immediately before the write **and again immediately before any
+compensating write**, so a holder whose claim was taken over refuses (`REANCHOR_TAKEN_OVER`) instead
+of writing — or restoring — into its successor's operation; release, clear and finish compare the
+token, so a former holder cannot touch that operation either, and a finish whose token no longer
+matches answers the same refusal rather than the receipt. A boundary refusal releases the claim and keeps the operation; a landed
 compensation clears it; a failed compensation, and any head check that refuses, keep it. The record is
 the only evidence of a write that may have landed, so it is never deleted while that is unknown, and
 the operation and its decision are marked written in one transaction.
