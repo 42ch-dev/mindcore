@@ -183,6 +183,10 @@ impl Sweeper {
             SpokeResult::Ok(store) => store,
             SpokeResult::Reject(reject) => return Err(reject),
         };
+        // Every cache and lock this pass takes is behind us, and `settle_tenant`'s first await is
+        // `publish_fence`: a test can watch this point and know the next pending await is the fence.
+        #[cfg(test)]
+        gate::fence_reached(&format!("sweep-fence:{}", db.repo_path.display()));
         let settled = match settle_tenant(&db.pool, &store).await {
             Ok(settled) => settled,
             Err(reject) => return Err(reject),
@@ -561,6 +565,8 @@ pub(crate) mod gate {
         armed: BTreeSet<String>,
         parked: BTreeSet<String>,
         released: BTreeSet<String>,
+        /// Store roots whose pass reached the point immediately before its publication fence.
+        at_fence: BTreeSet<String>,
     }
 
     static STATE: LazyLock<(Mutex<State>, Condvar)> =
@@ -591,6 +597,24 @@ pub(crate) mod gate {
         while !state.released.contains(key) {
             state = wake.wait(state).expect("sweep gate");
         }
+    }
+
+    /// Record that one pass reached the point immediately before its publication fence.
+    ///
+    /// There is no await between this call and `publish_fence`, so a pass that reports it here is
+    /// parked at the fence itself on its next await — not at a cache or lock acquisition.
+    pub(crate) fn fence_reached(key: &str) {
+        let (lock, _) = state();
+        lock.lock()
+            .expect("sweep gate")
+            .at_fence
+            .insert(key.to_string());
+    }
+
+    /// Whether a pass reported the point immediately before its publication fence.
+    pub(crate) fn fence_reached_at(key: &str) -> bool {
+        let (lock, _) = state();
+        lock.lock().expect("sweep gate").at_fence.contains(key)
     }
 
     /// Block until a thread is parked at this key, failing after `timeout`.

@@ -2256,19 +2256,32 @@ mod tests {
         // The head lock was the only other reason the roll-forward stayed busy.
         std::fs::remove_file(&head_lock).expect("the released head lock");
 
+        let key = format!("sweep-fence:{}", fixture.db.repo_path.display());
         let stop = || false;
         let mut pass = std::pin::pin!(sweeper.run_pass(&stop));
-        let first = std::future::poll_fn(|cx| {
-            std::task::Poll::Ready(std::future::Future::poll(pass.as_mut(), cx))
-        })
-        .await;
-        assert!(
-            first.is_pending(),
-            "the pass completed while the fence was held"
-        );
-        // `Pending` alone is not the proof: the pass's next statement needs the same connection, so
-        // a settlement that skipped the fence is pending too — but it has already rolled the head
-        // forward inside this poll, and that is what the assertion reads.
+        // Poll until the pass reports the point immediately before its fence; nothing between that
+        // hook and `publish_fence` awaits, so the pending poll that observes it is pending on the
+        // fence this test holds, not on a cache or lock acquisition.
+        let mut at_fence = false;
+        for _ in 0..1024 {
+            let polled = std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(std::future::Future::poll(pass.as_mut(), cx))
+            })
+            .await;
+            assert!(
+                polled.is_pending(),
+                "the pass completed before it reached the fence: {polled:?}"
+            );
+            if crate::entry::sweep::gate::fence_reached_at(&key) {
+                at_fence = true;
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(at_fence, "the pass never reached its publication fence");
+        // Hook set and the future pending is the proof. A settlement that skipped the fence is
+        // pending too — the release loop behind it needs the same connection — so the head is what
+        // separates them: an unfenced roll-forward ran inside one of these polls.
         assert!(
             head(&fixture, "spec.b").await.is_none(),
             "the settlement moved a head inside the fence"
