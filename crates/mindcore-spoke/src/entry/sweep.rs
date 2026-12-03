@@ -177,7 +177,18 @@ impl Sweeper {
             SpokeResult::Ok(store) => store,
             SpokeResult::Reject(reject) => return Err(reject),
         };
-        let settled = match store.settle_pending() {
+        // The roll-forward moves document heads, so it takes the publication fence the gate and a
+        // guarded row write take: a settlement cannot advance a head between a guarded write's
+        // head check and its commit. The pass is parked here for the fixture that holds that fence.
+        #[cfg(test)]
+        gate::park(&format!("sweep-settle:{tenant}"));
+        let fence = match super::gate::publish_fence(&db.pool).await {
+            SpokeResult::Ok(fence) => fence,
+            SpokeResult::Reject(reject) => return Err(reject),
+        };
+        let settled = store.settle_pending();
+        drop(fence);
+        let settled = match settled {
             Ok(settled) => settled,
             Err(error) => {
                 return Err(internal(format!(

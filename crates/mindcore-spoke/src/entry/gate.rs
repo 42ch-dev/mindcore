@@ -49,8 +49,8 @@ use mindcore_knowledge::store::{
 use mindcore_knowledge::store::{GitDocumentStore, SettledRecord};
 use mindcore_knowledge::validator;
 use mindcore_spi::knowledge::{
-    AttemptCredential, Compilation, DocumentRef, DocumentStore, DocumentVersion, KnowledgeError,
-    PublishOutcome, StageRequest, UnpublishedReason, Violation,
+    AttemptCredential, BatchOutcome, Compilation, DocumentRef, DocumentStore, DocumentVersion,
+    KnowledgeError, PublishOutcome, StageRequest, UnpublishedReason, Violation,
 };
 use mindcore_sqlite::entry::{
     read_claim, read_intent, record_staged_commits, settle_intent, AdmittedTarget, ClaimState,
@@ -149,6 +149,13 @@ pub struct GateRequest<'a> {
 struct Fenced {
     /// The head commit the attempt stages against: the publication witness's `base`.
     head: Option<String>,
+}
+
+/// What one publication call answered, held while the fence is up so the two shapes share one
+/// release point: the caller decides what a refusal means only after the connection is its own.
+enum Published {
+    Single(Result<DocumentVersion, KnowledgeError>),
+    Batch(Result<BatchOutcome, KnowledgeError>),
 }
 
 /// One target resolved through the fence and the validator.
@@ -449,9 +456,10 @@ async fn steps(
         request.principal_id, request.request_id
     ));
 
-    // Step 6: the publish-or-batch choice is the target count. The operation id is formed here, and
-    // a failure releases like every other post-I1 refusal: leaving the attempt installed would keep
-    // its claims reserved against every other writer until the lease expires.
+    // Step 6: the publish-or-batch choice is the target count, and both take the tenant's
+    // publication fence. A failure before the fence releases like every other post-I1 refusal:
+    // leaving the attempt installed would keep its claims reserved against every other writer
+    // until the lease expires.
     let operation = match operation_id_of(request) {
         SpokeResult::Ok(operation) => operation,
         SpokeResult::Reject(reject) => {
@@ -459,61 +467,76 @@ async fn steps(
             return SpokeResult::Reject(reject);
         }
     };
-    let outcomes = if let [candidate] = &candidates[..] {
-        match store.publish(&attempt, candidate).await {
-            Ok(version) => vec![Outcome {
-                collection: candidate.document.collection.clone(),
-                entry_id: candidate.document.entry_id.clone(),
-                published: true,
-                version: Some(version.version),
-                commit: Some(candidate.commit.0.clone()),
-                reason: None,
-            }],
-            Err(error) => {
+    // The fence covers the Git head move only: every refusal below needs the pool (its release,
+    // its receipt), and the tenant owns one connection — this transaction is using it — so the
+    // fence is dropped before any of them runs.
+    let published = {
+        let fence = match publish_fence(pool).await {
+            SpokeResult::Ok(fence) => fence,
+            SpokeResult::Reject(reject) => {
                 ok!(unwind(pool, store, &observed).await);
-                return SpokeResult::Reject(store_refusal(error, "the publication"));
+                return SpokeResult::Reject(reject);
+            }
+        };
+        let published = if let [candidate] = &candidates[..] {
+            Published::Single(store.publish(&attempt, candidate).await)
+        } else {
+            Published::Batch(
+                store
+                    .publish_batch_typed(&operation, &attempt, &candidates, None, false)
+                    .await,
+            )
+        };
+        drop(fence);
+        published
+    };
+    let outcomes = match published {
+        Published::Single(Err(error)) => {
+            ok!(unwind(pool, store, &observed).await);
+            return SpokeResult::Reject(store_refusal(error, "the publication"));
+        }
+        // A decision already exists for this operation id: the request is a replay of a decided
+        // write, and an unsettled batch is completed before the receipt answers.
+        Published::Batch(Err(KnowledgeError::AlreadyExists(_))) => {
+            return settle_receipt(pool, store, request).await
+        }
+        Published::Batch(Err(error)) => {
+            ok!(unwind(pool, store, &observed).await);
+            return SpokeResult::Reject(store_refusal(error, "the publication"));
+        }
+        Published::Batch(Ok(batch)) => {
+            #[cfg(test)]
+            receipt::gate::park_armed(&format!(
+                "gate-settle:{}/{}",
+                request.principal_id, request.request_id
+            ));
+            // Step 6b. A busy target leaves the batch decided, so the decision ref read is what
+            // separates `settled` from `in_flight`. A decision that is now settled is read back as
+            // the **authoritative** outcome: settlement can publish a target this call's pass
+            // reported busy, and carrying the stale candidate outcome into I2 would record
+            // `incomplete` for a document that has a head — and delete its claim.
+            settle_own_batch(pool, store, &operation).await;
+            match store.has_batch(&operation) {
+                Ok(false) => {}
+                Ok(true) => return SpokeResult::Ok(Receipt::InFlight),
+                Err(error) => return SpokeResult::Reject(store_refusal(error, "the decision")),
+            }
+            match store.settled_outcome(&operation) {
+                Ok(Some(record)) => ok!(settled_outcomes(&resolved, &record)),
+                Ok(None) => batch.outcomes.iter().map(published_outcome).collect(),
+                Err(error) => {
+                    return SpokeResult::Reject(store_refusal(error, "the settled record"))
+                }
             }
         }
-    } else {
-        match store
-            .publish_batch_typed(&operation, &attempt, &candidates, None, false)
-            .await
-        {
-            Ok(batch) => {
-                #[cfg(test)]
-                receipt::gate::park_armed(&format!(
-                    "gate-settle:{}/{}",
-                    request.principal_id, request.request_id
-                ));
-                // Step 6b. A busy target leaves the batch decided, so the decision ref read is
-                // what separates `settled` from `in_flight`. A decision that is now settled is
-                // read back as the **authoritative** outcome: settlement can publish a target this
-                // call's pass reported busy, and carrying the stale candidate outcome into I2
-                // would record `incomplete` for a document that has a head — and delete its claim.
-                settle_own_batch(store, &operation);
-                match store.has_batch(&operation) {
-                    Ok(false) => {}
-                    Ok(true) => return SpokeResult::Ok(Receipt::InFlight),
-                    Err(error) => return SpokeResult::Reject(store_refusal(error, "the decision")),
-                }
-                match store.settled_outcome(&operation) {
-                    Ok(Some(record)) => ok!(settled_outcomes(&resolved, &record)),
-                    Ok(None) => batch.outcomes.iter().map(published_outcome).collect(),
-                    Err(error) => {
-                        return SpokeResult::Reject(store_refusal(error, "the settled record"))
-                    }
-                }
-            }
-            // A decision already exists for this operation id: the request is a replay of a
-            // decided write, and an unsettled batch is completed before the receipt answers.
-            Err(KnowledgeError::AlreadyExists(_)) => {
-                return settle_receipt(pool, store, request).await
-            }
-            Err(error) => {
-                ok!(unwind(pool, store, &observed).await);
-                return SpokeResult::Reject(store_refusal(error, "the publication"));
-            }
-        }
+        Published::Single(Ok(version)) => vec![Outcome {
+            collection: candidates[0].document.collection.clone(),
+            entry_id: candidates[0].document.entry_id.clone(),
+            published: true,
+            version: Some(version.version),
+            commit: Some(candidates[0].commit.0.clone()),
+            reason: None,
+        }],
     };
 
     // Step 7: I2. The moved set is observed before the transaction opens, so the tenant's single
@@ -533,6 +556,25 @@ async fn steps(
         let _ = store.discard(&attempt).await;
     }
     SpokeResult::Ok(outcome_receipt(state, outcomes))
+}
+
+/// The publication fence: the tenant's one connection, held `IMMEDIATE` across a Git head move.
+///
+/// The guarded row write of a served face holds the same transaction for its whole guard, so a
+/// publish or a settlement waits for it — and the next head it reads is the head at its commit.
+/// Every head move in this process takes this fence for that reason: a step that moves a head
+/// without it can slip between a guarded write's head check and its commit.
+///
+/// Nothing inside the fence may await the pool. The tenant owns one connection and this
+/// transaction is its holder, so a pool call made while it is up waits for a connection that
+/// cannot arrive; a refusal that needs SQL releases the fence first.
+pub(crate) async fn publish_fence(
+    pool: &SqlitePool,
+) -> SpokeResult<sqlx::Transaction<'_, sqlx::Sqlite>> {
+    match pool.begin_with("BEGIN IMMEDIATE").await {
+        Ok(fence) => SpokeResult::Ok(fence),
+        Err(_) => internal("the tenant's publication fence could not be taken"),
+    }
 }
 
 /// Step 2 for one target: the head, and the create/update/delete rules.
@@ -828,25 +870,36 @@ async fn settle_receipt(
     request: &GateRequest<'_>,
 ) -> SpokeResult<Receipt> {
     if let SpokeResult::Ok(operation) = operation_id_of(request) {
-        settle_own_batch(store, &operation);
+        settle_own_batch(pool, store, &operation).await;
     }
     receipt::receipt(pool, store, request.principal_id, request.request_id).await
 }
 
-/// Run the tenant's settlement pass, but only once this operation is known to hold a decision.
+/// Run the tenant's settlement pass under the publication fence, but only once this operation is
+/// known to hold a decision.
 ///
 /// `settle_pending` walks every decision in the tenant, so calling it for a request that owns none
 /// would let an unrelated decided batch advance its heads on this caller's replay. The point read
 /// of this operation's decision ref is what makes the pass this request's business; a request
 /// without one gets no pass at all, and its in-flight answer stands.
 ///
+/// The pass moves heads, so it takes the fence: a guarded write's head check and commit see one
+/// head whether a publish, a retry or a sweep settles. A fence that cannot be taken leaves the
+/// decision to the next pass — the answer stays in-flight, never a write that silently advanced.
+///
 /// shortcut: the pass itself still covers every decision, because §2.4 calls for one
 /// `settle_pending()` once the replayed request owns a pending decision; upgrade when a
 /// per-operation settlement entry point exists on the store.
-fn settle_own_batch(store: &GitDocumentStore, operation: &OperationId) {
-    if matches!(store.has_batch(operation), Ok(true)) {
-        let _ = store.settle_pending();
+async fn settle_own_batch(pool: &SqlitePool, store: &GitDocumentStore, operation: &OperationId) {
+    if !matches!(store.has_batch(operation), Ok(true)) {
+        return;
     }
+    let fence = match publish_fence(pool).await {
+        SpokeResult::Ok(fence) => fence,
+        SpokeResult::Reject(_) => return,
+    };
+    let _ = store.settle_pending();
+    drop(fence);
 }
 
 /// The settled record's outcomes, in the intent's target order (§2.3).
@@ -1209,6 +1262,8 @@ mod tests {
 
     struct Fixture {
         _temp: TempDir,
+        authorities: Arc<TenantAuthorities>,
+        repos: Arc<crate::entry::TenantRepos>,
         db: Arc<TenantDb>,
         store: Arc<GitDocumentStore>,
     }
@@ -1220,11 +1275,13 @@ mod tests {
             "the authority root",
         ));
         let db = expect_ok(authorities.for_tenant("acme").await, "acme");
-        let repos = crate::entry::TenantRepos::new(Arc::clone(&authorities));
+        let repos = Arc::new(crate::entry::TenantRepos::new(Arc::clone(&authorities)));
         let store = expect_ok(repos.for_tenant("acme").await, "acme's store");
         expect_ok(activation::activate(&db.pool).await, "activation");
         Fixture {
             _temp: temp,
+            authorities,
+            repos,
             db,
             store,
         }
@@ -2090,6 +2147,159 @@ mod tests {
         assert_eq!(refusal_reason(&reject), Some(CLAIM_RESERVED));
         assert!(read_intent(&fixture, "req-mine").await.is_none());
         assert!(head(&fixture, "spec.a").await.is_none());
+    }
+
+    // I-000257: the fence covers the Git head move only. A batch refused after the fence was taken
+    // releases its reservation through the pool, so the fence must be down before that pass runs —
+    // on the tenant's one connection, a release that also needs a connection would wait forever.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_batch_refused_after_the_fence_still_releases() {
+        let fixture = fixture().await;
+        let key = format!("gate-publish:{PRINCIPAL}/req-fenced-refusal");
+        receipt::gate::arm(&key);
+        let gate = tokio::spawn({
+            let pool = fixture.db.pool.clone();
+            let store = Arc::clone(&fixture.store);
+            let targets = vec![
+                target("spec.a", None, &document(PATH_A, "part", "A.")),
+                target("spec.b", None, &document("docs/spec.b", "part", "B.")),
+            ];
+            let request_digest = digest(41);
+            async move {
+                let request = GateRequest {
+                    principal_id: PRINCIPAL,
+                    session_id: SESSION,
+                    request_id: "req-fenced-refusal",
+                    request_digest: &request_digest,
+                    tool: "knowledge-port",
+                    targets,
+                    dependencies: None,
+                    lease_expires_at: LEASE,
+                };
+                super::write(&pool, &store, &request).await
+            }
+        });
+        receipt::gate::wait_until_parked(&key);
+        // The release lands between the last stage and the publish, so the batch never decides —
+        // and the gate's own refusal path is the one a fence held across it would deadlock on.
+        let attempt = attempt_refs(&fixture)
+            .into_iter()
+            .next()
+            .and_then(|path| path.file_name()?.to_str().map(str::to_owned))
+            .expect("the gate created its attempt marker");
+        fixture
+            .store
+            .discard(&AttemptCredential(attempt))
+            .await
+            .expect("the revocation");
+        receipt::gate::release(&key);
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(5), gate)
+            .await
+            .expect("the refusal must not wait on the fence's own connection")
+            .expect("the gate task");
+
+        let reject = expect_reject(answer, "the publication");
+        assert_eq!(reject.code, SpokeRejectCode::RevisionConflict);
+        assert_eq!(refusal_reason(&reject), Some(ATTEMPT_REVOKED));
+        assert!(head(&fixture, "spec.a").await.is_none(), "no head moved");
+        assert!(head(&fixture, "spec.b").await.is_none(), "no head moved");
+        assert_eq!(
+            row(&fixture, "req-fenced-refusal").await.state,
+            IntentState::Released
+        );
+    }
+
+    // I-000257: a settlement moves document heads, so it takes the same fence a guarded write holds
+    // for its head check and commit. The fixture drives the production gate for the decided batch
+    // and the production sweeper for the roll-forward; the fence is the production one, and the
+    // only thing left that could keep the settlement busy once its head lock is gone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_sweep_settlement_waits_for_the_publication_fence() {
+        let fixture = fixture().await;
+        let head_lock = lock_head(&fixture, "spec.b");
+        let request = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-fenced-sweep",
+            request_digest: &digest(42),
+            tool: "knowledge-port",
+            targets: vec![
+                target("spec.a", None, &document(PATH_A, "part", "A.")),
+                target("spec.b", None, &document("docs/spec.b", "part", "B.")),
+            ],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        match expect_ok(gate(&fixture, &request).await, "the decided batch") {
+            Receipt::InFlight => {}
+            other => panic!("a held head leaves the batch decided: {other:?}"),
+        }
+        let operation = match operation_id(PRINCIPAL, "req-fenced-sweep") {
+            Ok(operation) => operation,
+            Err(error) => panic!("operation id: {error}"),
+        };
+        assert!(
+            fixture.store.has_batch(&operation).expect("the decision"),
+            "the batch decided"
+        );
+        assert!(
+            head(&fixture, "spec.b").await.is_none(),
+            "the held head never moved"
+        );
+
+        let key = "sweep-settle:acme";
+        sweep::gate::arm(key);
+        let sweeper = Arc::new(crate::entry::sweep::Sweeper::new(
+            Arc::clone(&fixture.authorities),
+            Arc::clone(&fixture.repos),
+            std::time::Duration::from_secs(600),
+            64,
+        ));
+        let running = tokio::task::spawn_blocking(move || sweeper.run_once());
+        sweep::gate::wait_until_parked(key, std::time::Duration::from_secs(10))
+            .expect("the pass parked before its settlement");
+        // The guard a row-writing face holds while it reads a head and commits against it.
+        let fence = expect_ok(
+            super::publish_fence(&fixture.db.pool).await,
+            "the publication fence",
+        );
+        // The head lock was the only other reason the roll-forward stayed busy.
+        std::fs::remove_file(&head_lock).expect("the released head lock");
+        sweep::gate::release(key);
+
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            head(&fixture, "spec.b").await.is_none(),
+            "the settlement moved a head inside the fence"
+        );
+        assert!(
+            !running.is_finished(),
+            "the settlement ran inside the fence"
+        );
+        drop(fence);
+
+        let report = running.await.expect("the sweep task").expect("the pass");
+        assert!(report.settled.contains(&operation.key()), "{report:?}");
+        let settled = fixture
+            .store
+            .settled_outcome(&operation)
+            .expect("the settled read")
+            .expect("a settled record");
+        for entry_id in ["spec.a", "spec.b"] {
+            let recorded = settled
+                .outcomes
+                .iter()
+                .find(|outcome| outcome.entry_id == entry_id)
+                .expect("every target of the decision");
+            assert!(recorded.published, "{entry_id}: {recorded:?}");
+            let settled_head = head(&fixture, entry_id).await.expect("the settled head");
+            assert_eq!(settled_head.version, recorded.version, "{entry_id}");
+            assert_eq!(
+                head_commit(&fixture, entry_id).await.as_deref(),
+                recorded.commit.as_deref(),
+                "{entry_id}: the record names the head it committed"
+            );
+        }
     }
 
     // §2.3 step 4b: a revoked attempt refuses the stage and releases the reservation.

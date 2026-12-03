@@ -317,3 +317,7 @@ in files the core plan creates — a file-order dependency, not a schema one.
   the migration depend on `0005` having run and the two plans stop landing independently.
 - The lineage refresh must keep reading the core seam's outcome list rather than the cursor table
   directly; a second reader of "advanced" is a contract fork.
+- A review decision that writes a document — a re-anchor is the first — reads the target head and
+  commits against it inside one held transaction, and every head move takes the publication fence
+  (`knowledge-write-entry.md` §2.5). A head check that is not followed by a commit in the same
+  transaction is a decision recorded against a target that may no longer be the head.
