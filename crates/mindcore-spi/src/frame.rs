@@ -727,19 +727,16 @@ pub(crate) async fn assemble_session(
                 oversized: true,
                 ..procedure
             };
-            let descriptor_size = (request.tokenizer)(
-                &serde_json::to_string(&descriptor)
-                    .map_err(|error| SpiError::InvalidInput(error.to_string()))?,
-            );
-            if descriptor_size <= remaining_proc {
-                remaining_proc -= descriptor_size;
-                m1_proc.push(descriptor);
-                packed_proc = true;
-                continue;
+            let descriptor_json = serde_json::to_string(&descriptor)
+                .map_err(|error| SpiError::InvalidInput(error.to_string()))?;
+            let descriptor_size = (request.tokenizer)(&descriptor_json);
+            if descriptor_size > B_PROC {
+                return Err(SpiError::InvalidInput(
+                    "PROCEDURE_BUDGET_TOO_SMALL: the oversized descriptor cannot fit B_proc".into(),
+                ));
             }
-            // Not even the descriptor fits, so the continuation cannot advance.
-            truncated.push(procedure_continuation(&descriptor));
-            stopped = true;
+            truncated.push(descriptor_json);
+            packed_proc = true;
             continue;
         }
         if size <= remaining_proc {
@@ -1162,14 +1159,19 @@ mod tests {
         )
         .await;
 
-        assert_eq!(frame.m1_proc.len(), 2);
-        let descriptor = &frame.m1_proc[0];
+        assert_eq!(frame.m1_proc.len(), 1);
+        let descriptor = frame
+            .completeness_flags
+            .truncated
+            .iter()
+            .find_map(|entry| serde_json::from_str::<FrameProcedure>(entry).ok())
+            .filter(|procedure| procedure.oversized)
+            .expect("oversized descriptor in truncated[]");
         assert_eq!(descriptor.collection, "collection");
         assert_eq!(descriptor.entry_id, "spec.doc");
         assert_eq!(descriptor.section_id, "big");
         assert_eq!(descriptor.kind, "procedure");
         assert_eq!(descriptor.position, 0);
-        assert!(descriptor.oversized);
         assert!(descriptor.body.is_none());
         assert_eq!(descriptor.byte_size, oversized.len());
         assert_eq!(descriptor.handle.collection, "collection");
@@ -1179,8 +1181,8 @@ mod tests {
         assert_eq!(descriptor.handle.byte_start, 0);
         assert_eq!(descriptor.handle.byte_end, oversized.len());
         assert_eq!(descriptor.handle.span_digest, "0".repeat(32));
-        assert!(!frame.m1_proc[1].oversized);
-        assert!(frame.m1_proc[1].body.is_some());
+        assert!(!frame.m1_proc[0].oversized);
+        assert!(frame.m1_proc[0].body.is_some());
         assert!(!frame.completeness_flags.rule_overflow);
         assert!(!frame.completeness_flags.overflow_halt);
         assert!(continued(&frame.completeness_flags.truncated).is_empty());
