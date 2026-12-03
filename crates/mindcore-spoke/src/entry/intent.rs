@@ -30,7 +30,7 @@ use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
 use sqlx::SqlitePool;
 
 /// The `details.reason` of a refusal naming a request id already used with different bytes.
-pub const REQUEST_DIGEST_MISMATCH: &str = "REQUEST_DIGEST_MISMATCH";
+pub const REQUEST_DIGEST_MISMATCH: &str = mindcore_sqlite::entry::REQUEST_DIGEST_MISMATCH;
 
 /// What I1 did with the request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

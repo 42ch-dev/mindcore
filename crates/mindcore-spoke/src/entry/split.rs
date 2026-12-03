@@ -45,6 +45,7 @@ use spoke_schemas::knowledge_entry::ExtensionKey as EntryKey;
 use spoke_schemas::{ExtensionKey, KnowledgeEntry, Scope};
 
 use super::activation;
+use super::batch::{BatchIdentity, BATCH_MECHANISM_MISMATCH};
 use super::gate::{self, GateRequest};
 use super::receipt::{Outcome, Receipt};
 use super::TenantRepos;
@@ -59,22 +60,22 @@ pub const DOCUMENT_PREFIX: &str = "spec.";
 pub const DOCUMENT_LABEL_INVALID: &str = "DOCUMENT_LABEL_INVALID";
 
 /// The host namespace the caller's write intent rides in.
-const HOST_NAMESPACE: &str = "mindcore";
+pub(crate) const HOST_NAMESPACE: &str = "mindcore";
 
 /// The member carrying the document's bytes. Absent is a tombstone, which is a delete (§3.1).
-const DOCUMENT_MEMBER: &str = "document";
+pub(crate) const DOCUMENT_MEMBER: &str = "document";
 
 /// The member carrying the qualified target, when the write names one.
-const DOCUMENT_REF_MEMBER: &str = "document_ref";
+pub(crate) const DOCUMENT_REF_MEMBER: &str = "document_ref";
 
 /// The member carrying the caller's request id, the intent key (§3.1).
-const REQUEST_ID_MEMBER: &str = "request_id";
+pub(crate) const REQUEST_ID_MEMBER: &str = "request_id";
 
 /// The member carrying the declared dependency fence (§3.1).
-const DEPENDENCIES_MEMBER: &str = "dependencies";
+pub(crate) const DEPENDENCIES_MEMBER: &str = "dependencies";
 
 /// The response member the receipt travels in (§3.4).
-const RECEIPT_MEMBER: &str = "write_receipt";
+pub(crate) const RECEIPT_MEMBER: &str = "write_receipt";
 
 /// The calling surface's own name; not caller-supplied (§2.1 step 1).
 const TOOL: &str = "knowledge-port";
@@ -83,8 +84,21 @@ const TOOL: &str = "knowledge-port";
 /// expire on the same clock.
 const LEASE_SECONDS: i64 = 600;
 
-fn host_key() -> EntryKey {
+pub(crate) fn host_key() -> EntryKey {
     EntryKey::try_from(HOST_NAMESPACE).expect("the host namespace matches the key pattern")
+}
+
+/// The caller's principal as the wire names it, for keys that only need to match concurrent
+/// callers of one identity. Not an authority check — admission inside each boundary owns that.
+pub(crate) fn caller_principal(scope: &Scope) -> Option<String> {
+    scope
+        .extensions
+        .as_ref()
+        .and_then(|extensions| extensions.0.get(&caller_key()))
+        .and_then(|namespace| namespace.get("principal"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
 }
 
 fn caller_key() -> ExtensionKey {
@@ -122,7 +136,10 @@ impl SplitKnowledgePort {
     /// One batch document write: the same addressing and the same gate as a single put, over the
     /// declared targets in declared order.
     ///
-    /// `request_digest` is the batch's `item_list_digest`, so the gate's own
+    /// Three values stay distinct: the receipt's `item_list_digest` names the declared list, the
+    /// operation `request_digest` names the declared list **plus its dependencies fence**, and the
+    /// gate request id (`b.` + JCS over the identity and an empty item id) is the intent and
+    /// declaration lookup key. This call takes the operation digest, so the gate's own
     /// `REQUEST_DIGEST_MISMATCH` refusal is the batch identity conflict. The gate takes the
     /// decision point once for the whole list: a refusal on any target publishes nothing.
     pub(crate) async fn publish_documents(
@@ -161,11 +178,23 @@ impl SplitKnowledgePort {
                 SpokeResult::Ok(addressed) => addressed,
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             };
+            let bytes = match target.bytes {
+                // Omission is the only delete signal; present-but-empty content is refused so the
+                // two mechanisms cannot disagree about the same bytes.
+                None => Vec::new(),
+                Some([]) => {
+                    return reason(
+                        crate::entry::batch::EMPTY_DOCUMENT,
+                        "empty document bytes are not content; omit the bytes to delete",
+                    )
+                }
+                Some(bytes) => bytes.to_vec(),
+            };
             written.push(gate::Target {
                 collection: addressed.collection,
                 entry_id: addressed.entry_id,
                 base: target.expected_base,
-                bytes: target.bytes.map(<[u8]>::to_vec).unwrap_or_default(),
+                bytes,
             });
         }
         let store = match repos.for_tenant(&admitted.tenant).await {
@@ -185,6 +214,93 @@ impl SplitKnowledgePort {
             lease_expires_at: &lease,
         };
         gate::write(&admitted.authority.pool, &store, &request).await
+    }
+
+    /// Bind a document batch's declaration, coordinated with the gate's own record of it.
+    ///
+    /// Both mechanisms — the gate run, before its decision point, and the sequential fallback,
+    /// before its first item — bind the batch identity's declaration here: an equal digest is a
+    /// replay and a different one is refused with the gate's own `IDEMPOTENCY_CONFLICT`, so one
+    /// identity names one declared operation whichever mechanism runs it, and a reused identity
+    /// writes nothing. Concurrent submissions serialize on the record's own immediate transaction:
+    /// exactly one declaration per identity wins and the other caller refuses. `request_digest`
+    /// covers the declared list and fence exactly as the gate request digest does.
+    ///
+    /// A batch that ran through the gate before this table existed declared through its write
+    /// intent, so the record is coordinated with that intent in the same transaction: other bytes
+    /// refuse without pinning the identity, equal bytes are adopted and keep reaching the gate's
+    /// recorded receipt. The identity also runs on the mechanism that bound it — the other one
+    /// refuses by name, because the record is an identity record, not a resume authority: no
+    /// receipt or per-item outcome crosses mechanisms, and a second mechanism never rewrites what
+    /// the first published. The record reserves nothing — no document claim, head or lease.
+    pub(crate) async fn declare_documents(
+        &self,
+        scope: &Scope,
+        identity: &BatchIdentity,
+        request_digest: &str,
+        mechanism: &str,
+    ) -> SpokeResult<()> {
+        if self.repos.is_none() {
+            return unpaired();
+        }
+        let admitted = match self.admitted(scope).await {
+            SpokeResult::Ok(admitted) => admitted,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        if let SpokeResult::Reject(reject) =
+            activation::require_activated(&admitted.authority.pool).await
+        {
+            return SpokeResult::Reject(reject);
+        }
+        let gate_request_id = match identity.request_id(scope.scope_id.as_str(), "") {
+            SpokeResult::Ok(request_id) => request_id,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let declaration = mindcore_sqlite::batch::Declaration {
+            principal_id: &admitted.principal,
+            scope_id: &scope.scope_id,
+            batch_id: &identity.batch_id,
+            correction_round: i64::from(identity.correction_round),
+            request_digest,
+            mechanism,
+            gate_request_id: &gate_request_id,
+        };
+        match mindcore_sqlite::batch::declare_batch(&admitted.authority.pool, &declaration).await {
+            SpokeResult::Ok(
+                mindcore_sqlite::batch::Declared::Fresh
+                | mindcore_sqlite::batch::Declared::Replayed,
+            ) => SpokeResult::Ok(()),
+            SpokeResult::Ok(mindcore_sqlite::batch::Declared::Conflict) => {
+                // The gate's own answer for a request that already names other bytes — in the
+                // declaration record or in the gate intent an upgraded store carries: one batch
+                // identity never names two declarations, and a refused submission never pins the
+                // identity to the bytes it was refused for.
+                SpokeResult::Reject(SpokeReject {
+                    code: SpokeRejectCode::IdempotencyConflict,
+                    message: "this batch identity declared another list".to_owned(),
+                    details: Some(Map::from_iter([(
+                        "reason".to_owned(),
+                        Value::String(super::intent::REQUEST_DIGEST_MISMATCH.to_owned()),
+                    )])),
+                })
+            }
+            SpokeResult::Ok(mindcore_sqlite::batch::Declared::MechanismMismatch) => {
+                // The identity already runs on the other mechanism. The declaration is an identity
+                // record, not a resume authority: no receipt or per-item outcome crosses
+                // mechanisms, so the caller resumes there or corrects under a new identity — and
+                // the second mechanism never rewrites what the first published.
+                SpokeResult::Reject(SpokeReject {
+                    code: SpokeRejectCode::RevisionConflict,
+                    message: "this batch identity already runs on the other document mechanism"
+                        .to_owned(),
+                    details: Some(Map::from_iter([(
+                        "reason".to_owned(),
+                        Value::String(BATCH_MECHANISM_MISMATCH.to_owned()),
+                    )])),
+                })
+            }
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
     }
 }
 
@@ -237,6 +353,32 @@ impl SplitKnowledgePort {
                 session,
                 authority,
             }),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
+    }
+
+    /// The authority identity the scope resolves to, for the in-process execution guard.
+    ///
+    /// The tenant database file names one authority; two roots that share a tenant name resolve
+    /// to different files and therefore different guard keys.
+    ///
+    /// The unpaired refusal runs before `admitted`: a port the constructor rejected must refuse
+    /// without opening the tenant, because `for_tenant` creates the tenant directory, database and
+    /// migrations — a write for a composition this port can never serve.
+    pub(crate) async fn authority_identity(&self, scope: &Scope) -> SpokeResult<String> {
+        if self.repos.is_none() {
+            return unpaired();
+        }
+        match self.admitted(scope).await {
+            SpokeResult::Ok(admitted) => SpokeResult::Ok(
+                admitted
+                    .authority
+                    .pool
+                    .connect_options()
+                    .get_filename()
+                    .display()
+                    .to_string(),
+            ),
             SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
         }
     }

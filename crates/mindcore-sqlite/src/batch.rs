@@ -1,5 +1,5 @@
 //! The product producer journal: one row per non-skipped item of a Facts or Cognition batch
-//! (`wp1-design.md` §7).
+//! (`wp1-design.md` §7), and the one durable declaration a document batch identity makes.
 //!
 //! A rule is the atomic unit: [`admit_batch`] (J1) and [`settle_item`] (J2) each open one
 //! `BEGIN IMMEDIATE` and compose their statements over that transaction's connection. No journal
@@ -13,7 +13,7 @@ use chrono::Utc;
 use serde_json::{Map, Value};
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
 use sqlx::sqlite::SqliteRow;
-use sqlx::{Row, Sqlite, SqlitePool, Transaction};
+use sqlx::{Row, Sqlite, SqliteConnection, SqlitePool, Transaction};
 
 macro_rules! ok {
     ($result:expr) => {
@@ -22,6 +22,50 @@ macro_rules! ok {
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         }
     };
+}
+
+/// The mechanism column value of a declaration bound by the batch gate run.
+pub const GATE_MECHANISM: &str = "gate";
+
+/// The mechanism column value of a declaration bound by the sequential fallback.
+pub const SEQUENCE_MECHANISM: &str = "sequence";
+
+/// `details.reason` of the refusal an admission answers when the identity's declaration names the
+/// sequential fallback: the gate cannot admit or re-admit an identity the sequence owns.
+pub const BATCH_MECHANISM_MISMATCH: &str = "BATCH_MECHANISM_MISMATCH";
+
+/// The ownership consult an admission runs in its own transaction, keyed by the batch's gate
+/// request id: the mechanism and the declared operation digest.
+pub async fn declaration_binding(
+    conn: &mut SqliteConnection,
+    principal_id: &str,
+    gate_request_id: &str,
+) -> SpokeResult<Option<(String, String)>> {
+    let binding: Result<Option<(String, String)>, sqlx::Error> = sqlx::query_as(
+        "SELECT mechanism, request_digest FROM batch_declarations \
+         WHERE principal_id = ? AND gate_request_id = ?",
+    )
+    .bind(principal_id)
+    .bind(gate_request_id)
+    .fetch_optional(conn)
+    .await;
+    match binding {
+        Ok(binding) => SpokeResult::Ok(binding),
+        Err(error) => internal(format!("the declaration could not be consulted: {error}")),
+    }
+}
+
+/// The mechanism half of [`declaration_binding`]: `Some(SEQUENCE_MECHANISM)` refuses a gate
+/// admission, `Some(GATE_MECHANISM)` or `None` allows it.
+pub async fn declaration_mechanism(
+    conn: &mut SqliteConnection,
+    principal_id: &str,
+    gate_request_id: &str,
+) -> SpokeResult<Option<String>> {
+    match declaration_binding(conn, principal_id, gate_request_id).await {
+        SpokeResult::Ok(binding) => SpokeResult::Ok(binding.map(|(mechanism, _)| mechanism)),
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
 }
 
 /// The families whose boundary answers no request receipt.
@@ -223,6 +267,226 @@ pub async fn admit_batch(pool: &SqlitePool, rows: &[NewItem<'_>]) -> SpokeResult
         return internal(format!("the journal could not commit: {error}"));
     }
     SpokeResult::Ok(Admit::Fresh)
+}
+
+/// One batch identity's declared operation: the digest over its declared list and fence.
+///
+/// A document batch binds this before it writes — the gate run before its decision point, the
+/// sequential fallback before its first item — so one batch identity names one declaration and one
+/// executing mechanism. `gate_request_id` names the batch's own gate request id: a batch that ran
+/// through the gate before the declaration table existed (an upgraded store) declared through its
+/// write intent, and the first declaration after the upgrade must be coordinated with that record
+/// rather than bound beside it.
+pub struct Declaration<'a> {
+    pub principal_id: &'a str,
+    pub scope_id: &'a str,
+    pub batch_id: &'a str,
+    pub correction_round: i64,
+    pub request_digest: &'a str,
+    /// The mechanism asking to bind: [`GATE_MECHANISM`] or [`SEQUENCE_MECHANISM`].
+    pub mechanism: &'a str,
+    /// The batch's own gate request id, whose write intent carries a pre-existing declaration.
+    pub gate_request_id: &'a str,
+}
+
+/// What [`declare_batch`] did with the declaration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Declared {
+    /// Bound here first: no prior record of this identity anywhere, one adopted from a gate
+    /// intent the gate has already released (it refused, nothing was published), or transferred
+    /// from the gate to the caller's identical sequential reissue after such a refusal.
+    Fresh,
+    /// This declaration is already the identity's record, bound by the same mechanism.
+    Replayed,
+    /// Other bytes hold for this identity — in the declaration record or in the gate's own intent.
+    Conflict,
+    /// The identity already runs on the other mechanism: the caller refuses by name and corrects
+    /// under a new identity instead of running a second mechanism over one identity.
+    MechanismMismatch,
+}
+
+/// Bind one batch identity's declaration, coordinated with the gate's own record of it.
+///
+/// One `BEGIN IMMEDIATE` reads both records and writes at most one row, so the coordination of a
+/// first declaration with a pre-existing gate intent is atomic and concurrent submissions
+/// serialize:
+///
+/// - other bytes — in either record — answer [`Declared::Conflict`], and nothing is written, so a
+///   refused submission never pins the identity to the bytes it was refused for;
+/// - the identity already bound by the other mechanism answers
+///   [`Declared::MechanismMismatch`];
+/// - a gate intent with these exact bytes is **adopted**: the row is bound with the gate's
+///   declaration, so a replay of the original list reaches the gate's recorded receipt, and a
+///   sequence may only take the identity over if the gate has released it (it refused and
+///   published nothing);
+/// - an identity the gate bound and then released transfers to the caller's identical sequential
+///   reissue, by the same rule: a `released` intent is the durable proof nothing published — the
+///   gate refused before its decision point, or the sweeper proved an expired staging attempt
+///   published nothing and released it — so the documented degrade stays available under the same
+///   identity. An absent intent is **not** that proof — a gate invocation may have bound the
+///   declaration and not admitted yet — so an identity recorded without an intent stays the
+///   gate's until its own record says released.
+pub async fn declare_batch(
+    pool: &SqlitePool,
+    declaration: &Declaration<'_>,
+) -> SpokeResult<Declared> {
+    if declaration.mechanism != GATE_MECHANISM && declaration.mechanism != SEQUENCE_MECHANISM {
+        return invalid("unknown declaration mechanism");
+    }
+    let mut transaction = match pool.begin_with("BEGIN IMMEDIATE").await {
+        Ok(transaction) => transaction,
+        Err(_) => return storage(),
+    };
+    let recorded: Result<Option<(String, String)>, sqlx::Error> = sqlx::query_as(
+        "SELECT request_digest, mechanism FROM batch_declarations \
+         WHERE principal_id = ? AND scope_id = ? AND batch_id = ? AND correction_round = ?",
+    )
+    .bind(declaration.principal_id)
+    .bind(declaration.scope_id)
+    .bind(declaration.batch_id)
+    .bind(declaration.correction_round)
+    .fetch_optional(&mut *transaction)
+    .await;
+    let recorded = match recorded {
+        Ok(recorded) => recorded,
+        Err(error) => return internal(format!("the declaration could not be read: {error}")),
+    };
+    // The gate's own record of this identity, written by whichever earlier gate run declared it —
+    // including one that predates this table on an upgraded store.
+    let gate: Result<Option<(String, String)>, sqlx::Error> = sqlx::query_as(
+        "SELECT request_digest, state FROM write_intents \
+         WHERE principal_id = ? AND request_id = ?",
+    )
+    .bind(declaration.principal_id)
+    .bind(declaration.gate_request_id)
+    .fetch_optional(&mut *transaction)
+    .await;
+    let gate = match gate {
+        Ok(gate) => gate,
+        Err(error) => return internal(format!("the gate intent could not be read: {error}")),
+    };
+    // Other bytes anywhere are the identity conflict: the answer is a refusal that writes nothing,
+    // so a changed submission is never pinned over the recorded declaration.
+    if recorded
+        .as_ref()
+        .is_some_and(|(digest, _)| digest != declaration.request_digest)
+        || gate
+            .as_ref()
+            .is_some_and(|(digest, _)| digest != declaration.request_digest)
+    {
+        return SpokeResult::Ok(Declared::Conflict);
+    }
+    if let Some((_, recorded_mechanism)) = &recorded {
+        if recorded_mechanism != declaration.mechanism {
+            // A gate that RELEASED its intent refused before its decision point and published
+            // nothing — the durable proof that lets the caller's explicit identical reissue
+            // transfer the identity to the sequence. An absent intent proves nothing: a gate
+            // invocation may have bound this declaration and not admitted yet, so the identity
+            // stays the gate's and the sequence refuses until the gate's own record says
+            // released. A live or decided gate batch, or an identity the sequence owns, refuses
+            // by name.
+            let transferable = recorded_mechanism == GATE_MECHANISM
+                && declaration.mechanism == SEQUENCE_MECHANISM
+                && matches!(gate.as_ref(), Some((_, state)) if state == "released");
+            if !transferable {
+                return SpokeResult::Ok(Declared::MechanismMismatch);
+            }
+            // The transfer takes the gate's released intent with the identity, in this same
+            // transaction: the row is deleted, so the gate can neither advance it (it answers no
+            // row at all) nor admit the request fresh — an admission for this request key
+            // consults this row in its own transaction and refuses while the declaration names
+            // the sequential fallback. The deleted row recorded a refused, unpublished operation
+            // — its receipt answered unknown and its claims were freed at the release — so
+            // removing it manufactures no receipt and changes nothing the gate could still
+            // answer from.
+            let reclaimed =
+                sqlx::query("DELETE FROM write_intents WHERE principal_id = ? AND request_id = ?")
+                    .bind(declaration.principal_id)
+                    .bind(declaration.gate_request_id)
+                    .execute(&mut *transaction)
+                    .await;
+            if let Err(error) = reclaimed {
+                return internal(format!("the gate intent could not be reclaimed: {error}"));
+            }
+            let transferred = sqlx::query(
+                "UPDATE batch_declarations SET mechanism = ? \
+                 WHERE principal_id = ? AND scope_id = ? AND batch_id = ? AND correction_round = ?",
+            )
+            .bind(declaration.mechanism)
+            .bind(declaration.principal_id)
+            .bind(declaration.scope_id)
+            .bind(declaration.batch_id)
+            .bind(declaration.correction_round)
+            .execute(&mut *transaction)
+            .await;
+            if let Err(error) = transferred {
+                return internal(format!("the declaration could not transfer: {error}"));
+            }
+            if let Err(error) = transaction.commit().await {
+                return internal(format!("the declaration could not commit: {error}"));
+            }
+            return SpokeResult::Ok(Declared::Fresh);
+        }
+        return SpokeResult::Ok(Declared::Replayed);
+    }
+    let answer = match &gate {
+        // Adopt the gate's declaration: the row binds it. For the gate this is its own
+        // declaration's replay; a released intent hands the identity to the sequence as new.
+        Some((_, state)) => {
+            if declaration.mechanism == SEQUENCE_MECHANISM && state != "released" {
+                return SpokeResult::Ok(Declared::MechanismMismatch);
+            }
+            if declaration.mechanism == GATE_MECHANISM {
+                Declared::Replayed
+            } else {
+                Declared::Fresh
+            }
+        }
+        None => Declared::Fresh,
+    };
+    // First adoption of a released pre-`0010` intent retires that intent in this same
+    // transaction, exactly as the recorded-row transfer does: leaving it in place would keep the
+    // released row's observation able to advance the identity through I1′ after the sequence owns
+    // it. Both routes an intent becomes `released` (gate refusal, sweeper release) published
+    // nothing, so reclaiming it manufactures no receipt.
+    if declaration.mechanism == SEQUENCE_MECHANISM
+        && recorded.is_none()
+        && matches!(&gate, Some((_, state)) if state == "released")
+    {
+        let reclaimed =
+            sqlx::query("DELETE FROM write_intents WHERE principal_id = ? AND request_id = ?")
+                .bind(declaration.principal_id)
+                .bind(declaration.gate_request_id)
+                .execute(&mut *transaction)
+                .await;
+        if let Err(error) = reclaimed {
+            return internal(format!(
+                "the released gate intent could not be reclaimed: {error}"
+            ));
+        }
+    }
+    let inserted = sqlx::query(
+        "INSERT INTO batch_declarations \
+         (principal_id, scope_id, batch_id, correction_round, request_digest, gate_request_id, \
+          mechanism, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(declaration.principal_id)
+    .bind(declaration.scope_id)
+    .bind(declaration.batch_id)
+    .bind(declaration.correction_round)
+    .bind(declaration.request_digest)
+    .bind(declaration.gate_request_id)
+    .bind(declaration.mechanism)
+    .bind(timestamp())
+    .execute(&mut *transaction)
+    .await;
+    if let Err(error) = inserted {
+        return internal(format!("the declaration could not be written: {error}"));
+    }
+    if let Err(error) = transaction.commit().await {
+        return internal(format!("the declaration could not commit: {error}"));
+    }
+    SpokeResult::Ok(answer)
 }
 
 /// J2. Move one row to its next state under its evidence.
@@ -493,6 +757,316 @@ mod tests {
         assert_eq!(batch[1].state, ItemState::Prepared);
     }
 
+    fn declaration<'a>(
+        digest: &'a str,
+        round: i64,
+        mechanism: &'a str,
+        gate_request_id: &'a str,
+    ) -> Declaration<'a> {
+        Declaration {
+            principal_id: "p",
+            scope_id: "mind_one",
+            batch_id: "batch",
+            correction_round: round,
+            request_digest: digest,
+            mechanism,
+            gate_request_id,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_declaration_replays_under_one_digest_and_conflicts_on_another() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = crate::MindStore::open(&dir.path().join("declarations.db"))
+            .await
+            .expect("store");
+        let pool = store.pool();
+        let first: &'static str = Box::leak("a".repeat(64).into_boxed_str());
+        let second: &'static str = Box::leak("b".repeat(64).into_boxed_str());
+        assert_eq!(
+            ok(declare_batch(&pool, &declaration(first, 0, GATE_MECHANISM, "b.0")).await),
+            Declared::Fresh
+        );
+        assert_eq!(
+            ok(declare_batch(&pool, &declaration(first, 0, GATE_MECHANISM, "b.0")).await),
+            Declared::Replayed
+        );
+        // The same identity under another declaration is refused, and the conflict wrote nothing:
+        // the first declaration still answers a replay.
+        assert_eq!(
+            ok(declare_batch(&pool, &declaration(second, 0, GATE_MECHANISM, "b.0")).await),
+            Declared::Conflict
+        );
+        assert_eq!(
+            ok(declare_batch(&pool, &declaration(first, 0, GATE_MECHANISM, "b.0")).await),
+            Declared::Replayed
+        );
+        // A correction round is its own declaration, with its own gate request id.
+        assert_eq!(
+            ok(declare_batch(&pool, &declaration(second, 1, GATE_MECHANISM, "b.gate-1")).await),
+            Declared::Fresh
+        );
+        // A gate-bound identity with no gate intent anywhere proves nothing: a gate invocation may
+        // still be between its declaration and its admission. The identity stays the gate's, and
+        // the gate replays it.
+        assert_eq!(
+            ok(declare_batch(&pool, &declaration(first, 0, SEQUENCE_MECHANISM, "b.0")).await),
+            Declared::MechanismMismatch
+        );
+        assert_eq!(
+            ok(declare_batch(&pool, &declaration(first, 0, GATE_MECHANISM, "b.0")).await),
+            Declared::Replayed
+        );
+    }
+
+    #[tokio::test]
+    async fn two_principals_declare_one_batch_id_independently() {
+        // Same scope, batch id, round and gate request id — different principals: the declaration
+        // key is principal-qualified, so both bind, both replay, and neither consult answers for
+        // the other.
+        let dir = tempfile::tempdir().expect("dir");
+        let store = crate::MindStore::open(&dir.path().join("two-principals.db"))
+            .await
+            .expect("store");
+        let pool = store.pool();
+        let first: &'static str = Box::leak("a".repeat(64).into_boxed_str());
+        let shared_gate_id: &'static str =
+            Box::leak(format!("b.{}", "a".repeat(64)).into_boxed_str());
+        let declaration = |principal_id: &'static str, mechanism: &'static str| Declaration {
+            principal_id,
+            scope_id: "mind_one",
+            batch_id: "batch",
+            correction_round: 0,
+            request_digest: first,
+            mechanism,
+            gate_request_id: shared_gate_id,
+        };
+        assert_eq!(
+            ok(declare_batch(&pool, &declaration("p1", GATE_MECHANISM)).await),
+            Declared::Fresh
+        );
+        assert_eq!(
+            ok(declare_batch(&pool, &declaration("p2", SEQUENCE_MECHANISM)).await),
+            Declared::Fresh
+        );
+        assert_eq!(
+            ok(declare_batch(&pool, &declaration("p1", GATE_MECHANISM)).await),
+            Declared::Replayed
+        );
+        assert_eq!(
+            ok(declare_batch(&pool, &declaration("p2", SEQUENCE_MECHANISM)).await),
+            Declared::Replayed
+        );
+        let consulted = ok(declaration_mechanism(
+            &mut store.pool().acquire().await.expect("conn"),
+            "p2",
+            shared_gate_id,
+        )
+        .await);
+        assert_eq!(consulted.as_deref(), Some(SEQUENCE_MECHANISM));
+        let consulted = ok(declaration_mechanism(
+            &mut store.pool().acquire().await.expect("conn"),
+            "p1",
+            shared_gate_id,
+        )
+        .await);
+        assert_eq!(consulted.as_deref(), Some(GATE_MECHANISM));
+    }
+
+    #[tokio::test]
+    async fn a_first_declaration_is_coordinated_with_the_gate_intent() {
+        use crate::entry::{insert_intent, AdmittedTarget, NewIntent, TargetOperation};
+
+        let dir = tempfile::tempdir().expect("dir");
+        let store = crate::MindStore::open(&dir.path().join("upgraded.db"))
+            .await
+            .expect("store");
+        let pool = store.pool();
+        let first: &'static str = Box::leak("a".repeat(64).into_boxed_str());
+        let second: &'static str = Box::leak("b".repeat(64).into_boxed_str());
+        let targets = [AdmittedTarget {
+            collection: "mind:m",
+            entry_id: "ke",
+            operation: TargetOperation::Create,
+        }];
+        // An upgraded store: the gate ran before the declaration table existed, so only its write
+        // intent carries the batch's declaration.
+        ok(insert_intent(
+            &pool,
+            &NewIntent {
+                principal_id: "p",
+                request_id: "b.0",
+                session_id: "s",
+                request_digest: first,
+                tool: "knowledge-port",
+                compiler: "canonical-knowledge/2",
+                targets: &targets,
+                dependencies: &[],
+                lease_expires_at: "2026-12-03T00:00:00.000Z",
+            },
+        )
+        .await);
+        // Other bytes refuse against the gate's own record, whichever mechanism submits them, and
+        // nothing is written: the refused declaration is never pinned over the recorded one.
+        assert_eq!(
+            ok(declare_batch(&pool, &declaration(second, 0, SEQUENCE_MECHANISM, "b.0")).await),
+            Declared::Conflict
+        );
+        assert_eq!(
+            ok(declare_batch(&pool, &declaration(second, 0, GATE_MECHANISM, "b.0")).await),
+            Declared::Conflict
+        );
+        // The original declaration is adopted: the gate keeps its own replay.
+        assert_eq!(
+            ok(declare_batch(&pool, &declaration(first, 0, GATE_MECHANISM, "b.0")).await),
+            Declared::Replayed
+        );
+        // A gate-submitted identity is not re-run by the sequence while the gate holds it.
+        sqlx::query("DELETE FROM batch_declarations")
+            .execute(&pool)
+            .await
+            .expect("forget the adopted declaration");
+        assert_eq!(
+            ok(declare_batch(&pool, &declaration(first, 0, SEQUENCE_MECHANISM, "b.0")).await),
+            Declared::MechanismMismatch
+        );
+        // A released intent is a refused gate run: nothing published, so the sequence may take the
+        // identity over.
+        sqlx::query("UPDATE write_intents SET state = 'released'")
+            .execute(&pool)
+            .await
+            .expect("release the gate intent");
+        assert_eq!(
+            ok(declare_batch(&pool, &declaration(first, 0, SEQUENCE_MECHANISM, "b.0")).await),
+            Declared::Fresh
+        );
+    }
+
+    #[tokio::test]
+    async fn a_released_gate_intent_transfers_the_identity_to_the_identical_sequence() {
+        use crate::entry::{
+            advance_intent, insert_intent, AdmittedTarget, NewIntent, TargetOperation,
+        };
+
+        let dir = tempfile::tempdir().expect("dir");
+        let store = crate::MindStore::open(&dir.path().join("transfer.db"))
+            .await
+            .expect("store");
+        let pool = store.pool();
+        let first: &'static str = Box::leak("a".repeat(64).into_boxed_str());
+        let second: &'static str = Box::leak("b".repeat(64).into_boxed_str());
+        let targets = [AdmittedTarget {
+            collection: "mind:m",
+            entry_id: "ke",
+            operation: TargetOperation::Create,
+        }];
+        // The real shape: the gate binds its declaration, then refuses before its decision point
+        // and releases its intent.
+        ok(insert_intent(
+            &pool,
+            &NewIntent {
+                principal_id: "p",
+                request_id: "b.0",
+                session_id: "s",
+                request_digest: first,
+                tool: "knowledge-port",
+                compiler: "canonical-knowledge/2",
+                targets: &targets,
+                dependencies: &[],
+                lease_expires_at: "2026-12-03T00:00:00.000Z",
+            },
+        )
+        .await);
+        // Adopting its own intent answers as the replay it is.
+        assert_eq!(
+            ok(declare_batch(&pool, &declaration(first, 0, GATE_MECHANISM, "b.0")).await),
+            Declared::Replayed
+        );
+        sqlx::query("UPDATE write_intents SET state = 'released'")
+            .execute(&pool)
+            .await
+            .expect("release the gate intent");
+        // The identical reissue on the sequence transfers the identity to it.
+        assert_eq!(
+            ok(declare_batch(&pool, &declaration(first, 0, SEQUENCE_MECHANISM, "b.0")).await),
+            Declared::Fresh
+        );
+        let (mechanism,): (String,) =
+            sqlx::query_as("SELECT mechanism FROM batch_declarations WHERE principal_id = 'p'")
+                .fetch_one(&pool)
+                .await
+                .expect("the transferred row");
+        assert_eq!(mechanism, SEQUENCE_MECHANISM);
+        // The released intent went with the transfer: the gate's own retry finds no row to
+        // advance, so it cannot re-admit an identity the sequence owns.
+        let targets = [AdmittedTarget {
+            collection: "mind:m",
+            entry_id: "ke",
+            operation: TargetOperation::Create,
+        }];
+        assert_eq!(
+            ok(advance_intent(
+                &pool,
+                "p",
+                "b.0",
+                0,
+                "a-later-attempt",
+                "2026-12-03T00:00:00.000Z",
+                &targets
+            )
+            .await),
+            None
+        );
+        // Nor can the gate admit the request fresh: the admission consults the declaration in its
+        // own transaction and refuses by the ownership state — never replaying, never answering a
+        // fabricated receipt.
+        let fresh = crate::entry::insert_intent(
+            &pool,
+            &NewIntent {
+                principal_id: "p",
+                request_id: "b.0",
+                session_id: "s",
+                request_digest: first,
+                tool: "knowledge-port",
+                compiler: "canonical-knowledge/2",
+                targets: &targets,
+                dependencies: &[],
+                lease_expires_at: "2026-12-03T00:00:00.000Z",
+            },
+        )
+        .await;
+        assert!(matches!(
+            fresh,
+            SpokeResult::Reject(ref reject) if reject.code == SpokeRejectCode::RevisionConflict
+        ));
+        let fresh = match fresh {
+            SpokeResult::Reject(reject) => reject,
+            SpokeResult::Ok(_) => unreachable!("checked above"),
+        };
+        assert_eq!(
+            fresh
+                .details
+                .as_ref()
+                .and_then(|details| details.get("reason"))
+                .and_then(Value::as_str),
+            Some(BATCH_MECHANISM_MISMATCH)
+        );
+        // The sequence owns the identity now: the gate refuses it, the sequence replays, and other
+        // bytes still conflict.
+        assert_eq!(
+            ok(declare_batch(&pool, &declaration(first, 0, GATE_MECHANISM, "b.0")).await),
+            Declared::MechanismMismatch
+        );
+        assert_eq!(
+            ok(declare_batch(&pool, &declaration(first, 0, SEQUENCE_MECHANISM, "b.0")).await),
+            Declared::Replayed
+        );
+        assert_eq!(
+            ok(declare_batch(&pool, &declaration(second, 0, SEQUENCE_MECHANISM, "b.0")).await),
+            Declared::Conflict
+        );
+    }
+
     #[tokio::test]
     async fn a_fact_and_its_ancestor_are_readable() {
         let dir = tempfile::tempdir().expect("dir");
@@ -523,5 +1097,149 @@ mod tests {
         tx.commit().await.expect("commit");
         assert_eq!(ok(live), Some((2, "live".to_owned())));
         assert_eq!(ok(ancestor), Some("first".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn an_admission_with_other_bytes_under_a_gate_declaration_writes_nothing() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = crate::MindStore::open(&dir.path().join("declared-admission.db"))
+            .await
+            .expect("store");
+        let pool = store.pool();
+        let declared: &'static str = Box::leak("a".repeat(64).into_boxed_str());
+        let other: &'static str = Box::leak("b".repeat(64).into_boxed_str());
+        assert_eq!(
+            ok(declare_batch(&pool, &declaration(declared, 0, GATE_MECHANISM, "b.req")).await),
+            Declared::Fresh
+        );
+        let targets = [crate::entry::AdmittedTarget {
+            collection: "mind_one",
+            entry_id: "spec.alpha",
+            operation: crate::entry::TargetOperation::Create,
+        }];
+        let intent = |digest: &'static str| crate::entry::NewIntent {
+            principal_id: "p",
+            request_id: "b.req",
+            session_id: "s",
+            request_digest: digest,
+            tool: "docs.put",
+            compiler: "mindcore",
+            targets: &targets,
+            dependencies: &[],
+            lease_expires_at: "2026-12-03T00:00:00.000Z",
+        };
+        // Other bytes than the declaration: refused in the admission transaction, nothing inserted.
+        let mut tx = pool.begin().await.expect("begin");
+        let rejected = crate::entry::insert_intent_row(&mut tx, &intent(other)).await;
+        tx.rollback().await.expect("rollback");
+        match rejected {
+            SpokeResult::Reject(reject) => {
+                assert_eq!(reject.code, SpokeRejectCode::IdempotencyConflict);
+                assert_eq!(
+                    reject
+                        .details
+                        .as_ref()
+                        .and_then(|details| details.get("reason"))
+                        .and_then(Value::as_str),
+                    Some(crate::entry::REQUEST_DIGEST_MISMATCH)
+                );
+            }
+            SpokeResult::Ok(()) => panic!("the mismatched admission was accepted"),
+        }
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM write_intents")
+            .fetch_one(&pool)
+            .await
+            .expect("rows");
+        assert_eq!(rows, 0, "the refusal wrote nothing");
+        // The matching bytes still admit: the declaration did not pin the identity against them.
+        let mut tx = pool.begin().await.expect("begin");
+        ok(crate::entry::insert_intent_row(&mut tx, &intent(declared)).await);
+        tx.commit().await.expect("commit");
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM write_intents")
+            .fetch_one(&pool)
+            .await
+            .expect("rows");
+        assert_eq!(rows, 1);
+    }
+
+    #[tokio::test]
+    async fn first_adoption_of_a_released_pre_0010_intent_retires_it() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = crate::MindStore::open(&dir.path().join("adopt-released.db"))
+            .await
+            .expect("store");
+        let pool = store.pool();
+        let digest: &'static str = Box::leak("c".repeat(64).into_boxed_str());
+        // An upgraded store's released intent, carried from before the declaration table existed.
+        sqlx::query(
+            "INSERT INTO write_intents \
+             (principal_id, request_id, session_id, request_digest, tool, compiler, targets, \
+              dependencies, state, attempt, attempt_seq, lease_expires_at, receipt, outcomes, \
+              created_at, updated_at) \
+             VALUES ('p', 'b.req', 's', ?, 'docs.put', 'mindcore', \
+                     '[{\"collection\":\"mind_one\",\"entry_id\":\"spec.alpha\"}]', '[]', \
+                     'released', NULL, 0, '2026-12-03T00:00:00.000Z', NULL, NULL, \
+                     '2026-12-03T00:00:00.000Z', '2026-12-03T00:00:00.000Z')",
+        )
+        .bind(digest)
+        .execute(&pool)
+        .await
+        .expect("the released intent");
+        assert_eq!(
+            ok(declare_batch(&pool, &declaration(digest, 0, SEQUENCE_MECHANISM, "b.req")).await),
+            Declared::Fresh
+        );
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM write_intents")
+            .fetch_one(&pool)
+            .await
+            .expect("rows");
+        assert_eq!(rows, 0, "first adoption retires the released intent");
+        // I1' cannot advance the retired intent's observation.
+        let mut conn = pool.acquire().await.expect("connection");
+        let advanced = crate::entry::advance_intent_row(
+            &mut conn,
+            "p",
+            "b.req",
+            0,
+            "attempt",
+            "2026-12-03T00:00:00.000Z",
+        )
+        .await;
+        assert_eq!(ok(advanced), None, "the retired row cannot be advanced");
+        drop(conn);
+        // And a fresh gate admission under the sequence-owned identity is refused by name.
+        let targets = [crate::entry::AdmittedTarget {
+            collection: "mind_one",
+            entry_id: "spec.alpha",
+            operation: crate::entry::TargetOperation::Create,
+        }];
+        let intent = crate::entry::NewIntent {
+            principal_id: "p",
+            request_id: "b.req",
+            session_id: "s",
+            request_digest: digest,
+            tool: "docs.put",
+            compiler: "mindcore",
+            targets: &targets,
+            dependencies: &[],
+            lease_expires_at: "2026-12-03T00:00:00.000Z",
+        };
+        let mut tx = pool.begin().await.expect("begin");
+        let rejected = crate::entry::insert_intent_row(&mut tx, &intent).await;
+        tx.rollback().await.expect("rollback");
+        match rejected {
+            SpokeResult::Reject(reject) => {
+                assert_eq!(reject.code, SpokeRejectCode::RevisionConflict);
+                assert_eq!(
+                    reject
+                        .details
+                        .as_ref()
+                        .and_then(|details| details.get("reason"))
+                        .and_then(Value::as_str),
+                    Some(BATCH_MECHANISM_MISMATCH)
+                );
+            }
+            SpokeResult::Ok(()) => panic!("the gate re-admitted a sequence-owned identity"),
+        }
     }
 }
