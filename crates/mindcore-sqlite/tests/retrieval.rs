@@ -90,6 +90,9 @@ fn projection(collection: &str, entry_id: &str, seeds: &[Seed<'_>]) -> Projectio
             title: entry_id.to_string(),
             summary: String::new(),
             tokens: r#"{}"#.to_string(),
+            kind: None,
+            tags: Vec::new(),
+            byte_size: 0,
         }),
         section_index,
         vectors,
@@ -202,6 +205,27 @@ async fn search(
         SpokeResult::Ok(response) => response,
         SpokeResult::Reject(reject) => panic!("the query was refused: {reject:?}"),
     }
+}
+
+/// One ranking under an explicit admitted pin set.
+async fn search_admitted(
+    channel: &SqliteRetrieval,
+    collection: &str,
+    input: &RetrievalInput,
+    pinned: &[(&str, u64)],
+) -> RetrievalResponse {
+    match channel.search_admitted(collection, input, pinned).await {
+        SpokeResult::Ok(response) => response,
+        SpokeResult::Reject(reject) => panic!("the pinned query was refused: {reject:?}"),
+    }
+}
+
+fn scores(response: &RetrievalResponse) -> Vec<f64> {
+    response
+        .candidates
+        .iter()
+        .map(|candidate| candidate.score)
+        .collect()
 }
 
 fn order(response: &RetrievalResponse) -> Vec<String> {
@@ -897,4 +921,74 @@ async fn retrieval_child_probe() {
     )
     .await;
     println!("ORDER:{}", order(&response).join(","));
+}
+
+/// QC3b: the candidate statement is bound to the admitted pins. A document outside the set is
+/// never read, so its rows take no cap slot, move no lexical statistic and load no vector:
+/// pinning one document answers exactly what a collection holding only that document answers.
+#[tokio::test]
+async fn the_candidate_statement_is_bounded_by_the_admitted_pins() {
+    let temp = TempDir::new().expect("temporary root");
+    let pool = store(&temp, "pinned").await.pool();
+    let channel = SqliteRetrieval::new(pool.clone());
+    seed(
+        &pool,
+        &projection("mind_a", "spec.a", &[note("s1", r#"{"alpha":[0]}"#)]),
+    )
+    .await;
+    let pinned = [("spec.a", 1u64)];
+    let before = search_admitted(
+        &channel,
+        "mind_a",
+        &input("alpha", 10, 10, visible(&[("spec.a", &["s1"])])),
+        &pinned,
+    )
+    .await;
+    assert_eq!(order(&before), vec!["mind_a/spec.a/s1"]);
+
+    // A document the caller is not admitted to, matching the term more often and carrying a
+    // vector row: with the statement bound to the pins it must be invisible to the ranking.
+    seed(
+        &pool,
+        &projection(
+            "mind_a",
+            "spec.b",
+            &[
+                note("s1", r#"{"alpha":[0,1,2,3,4,5]}"#),
+                note("s2", r#"{"alpha":[0,1,2]}"#),
+            ],
+        ),
+    )
+    .await;
+    let after = search_admitted(
+        &channel,
+        "mind_a",
+        &input("alpha", 10, 10, visible(&[("spec.a", &["s1"])])),
+        &pinned,
+    )
+    .await;
+    assert_eq!(
+        order(&after),
+        order(&before),
+        "an unpinned document adds no row to the page"
+    );
+    assert_eq!(
+        scores(&after),
+        scores(&before),
+        "and its tokens move no lexical statistic"
+    );
+
+    // The same rows are rankable when they are the pin, so the bound is the admitted set.
+    let own = search_admitted(
+        &channel,
+        "mind_a",
+        &input("alpha", 10, 10, visible(&[("spec.b", &["s1", "s2"])])),
+        &[("spec.b", 1u64)],
+    )
+    .await;
+    assert_eq!(
+        order(&own),
+        vec!["mind_a/spec.b/s1", "mind_a/spec.b/s2"],
+        "the unpinned document ranks under its own pin"
+    );
 }

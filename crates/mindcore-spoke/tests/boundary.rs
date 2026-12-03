@@ -259,11 +259,9 @@ fn kernel_identifiers_and_phase_1a_exclusions() {
         "mod_state",
         "egress_rev",
         "DeltaSensor",
-        "L0Card",
-        "L1Outline",
-        "HydrationHandle",
-        "ContainerView",
-        "AdmittedReadSet",
+        // The layer vocabulary is S6's authorized scope (`2026-11-27-layered-knowledge-retrieval.md`,
+        // delivered by M19): L0 cards, L1 outlines, hydration handles, container views and the
+        // admitted read set are served now. The collection-qualified read stays S8 work.
         "CollectionQualifiedRead",
         "EgressPolicy",
         "QuarantineRestore",
@@ -423,6 +421,11 @@ fn four_write_boundaries_are_present() {
                 "read_carrier_header",
                 "write_entry",
                 "append_cognition",
+                // The S6 admitted read set: the served read's candidate boundary and the frame
+                // release checkpoint derive these on one transaction.
+                "admitted_collections_in",
+                "candidate_versions_in",
+                "disclosed_head_in",
             ],
         ),
         (

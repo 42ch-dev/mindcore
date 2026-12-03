@@ -15,7 +15,7 @@
 
 use async_trait::async_trait;
 use chrono::Utc;
-use sqlx::{Sqlite, Transaction};
+use sqlx::{Sqlite, SqlitePool, Transaction};
 use std::collections::HashMap;
 use std::future::Future;
 use std::num::NonZeroU64;
@@ -26,10 +26,17 @@ use mindcore_base::ids::SpaceId;
 use mindcore_base::knowledge::KnowledgeRevocation;
 use mindcore_knowledge::store::{open_contained, Attribution};
 use mindcore_knowledge::CanonicalCompiler;
-use mindcore_spi::knowledge::{Compiler, DocumentRef};
+use mindcore_spi::knowledge::{
+    AdmittedReadBinding, AnchoredEntry, Compiler, CurrentView, DocumentRef, DocumentStore,
+    DocumentVersion, Finding, HydratedSpan, KnowledgeError, MemoryReadBinding, ReadAdmission,
+    ReadBinding, ReadCapabilities, ReadScope, ReadTarget, SearchHit, SectionHandle,
+};
+use mindcore_spi::{RetrievalChannel, RetrievalInput, RetrievalResponse, VisibleSet};
 use mindcore_sqlite::entry::{read_claim, Claim, ClaimTarget};
+use mindcore_sqlite::retrieval::SqliteRetrieval;
 use mindcore_sqlite::{
-    bound_caller, bound_tenant, validate_admission_scope, TenantAuthorities, TenantDb,
+    admitted_collections_in, bound_caller, bound_tenant, candidate_versions_in, disclosed_head_in,
+    validate_admission_scope, TenantAuthorities, TenantDb,
 };
 use spoke_operations::{
     filter_knowledge_entries_by_scope, spoke_reject, GrantRequirement, ScopedKnowledgePort,
@@ -40,6 +47,7 @@ use spoke_schemas::{KnowledgeEntry, Scope};
 
 use crate::admission;
 use crate::entry::catchup::{self, CatchUpOutcome};
+use crate::entry::container::{self, Constraint, Derivation};
 use crate::entry::evidence::{self, Gap, Unclassifiable};
 use crate::entry::routing::{self, Reading};
 use crate::entry::TenantRepos;
@@ -638,6 +646,1293 @@ impl MindKnowledgePort {
     }
 }
 
+/// The served layered read's host admission port (`shared-knowledge-read-authority.md`): the
+/// caller's live `knowledge_read` grant in the named Mind's space, through the same evaluation
+/// every served face and the frame release transaction run — never a second copy of it — plus the
+/// disclosure each document version answers to. A version is disclosed when its document sits in
+/// the Mind's admitted read set at or ahead of the pinned version; anything else — a foreign
+/// collection, an unregistered document, a version ahead of the head, a tombstoned head — answers
+/// `NotFound`, exactly like an absent document, so hidden existence does not leak. The port holds
+/// the caller the face admitted; `ReadScope` itself is routing data, never proof of authority.
+pub struct SqliteReadAdmission {
+    pool: SqlitePool,
+    principal: String,
+}
+
+impl SqliteReadAdmission {
+    /// The admission port for one admitted caller, over the tenant's authority pool.
+    pub fn new(pool: SqlitePool, principal: impl Into<String>) -> Self {
+        Self {
+            pool,
+            principal: principal.into(),
+        }
+    }
+
+    /// The live grant and every named version's disclosure, read in one transaction: the decision
+    /// sees one committed authority state, and the release check runs the same evaluation the
+    /// admission did rather than a second copy of it. A version is disclosed when its collection is
+    /// in the Mind's admitted read set, its own entry row is not retired or private to another
+    /// viewpoint, and the projected head is at or ahead of it; anything else — a foreign
+    /// collection, an unregistered document, a retired row, a private document of another owner, a
+    /// version ahead of the head, a tombstoned head — answers `NotFound`, exactly like an absent
+    /// document.
+    async fn verify(&self, mind: &str, versions: &[DocumentVersion]) -> Result<(), KnowledgeError> {
+        let mut tx = self.pool.begin().await.map_err(|_| read_unavailable())?;
+        if let SpokeResult::Reject(reject) = authorize_knowledge(
+            &mut tx,
+            &self.principal,
+            &SpaceId::new(mind),
+            &[KNOWLEDGE_READ],
+        )
+        .await
+        {
+            let _ = tx.rollback().await;
+            return Err(read_refusal(reject));
+        }
+        let collections = match admitted_collections_in(&mut tx, mind).await {
+            SpokeResult::Ok(collections) => collections,
+            SpokeResult::Reject(reject) => {
+                let _ = tx.rollback().await;
+                return Err(read_refusal(reject));
+            }
+        };
+        for version in versions {
+            if !collections.contains(&version.document.collection) {
+                let _ = tx.rollback().await;
+                return Err(KnowledgeError::NotFound(document_label(&version.document)));
+            }
+            let head = match disclosed_head_in(
+                &mut tx,
+                &version.document.collection,
+                &version.document.entry_id,
+                &self.principal,
+            )
+            .await
+            {
+                SpokeResult::Ok(head) => head,
+                SpokeResult::Reject(reject) => {
+                    let _ = tx.rollback().await;
+                    return Err(read_refusal(reject));
+                }
+            };
+            match head {
+                Some(head) if head >= version.version => {}
+                _ => {
+                    let _ = tx.rollback().await;
+                    return Err(KnowledgeError::NotFound(document_label(&version.document)));
+                }
+            }
+        }
+        tx.commit().await.map_err(|_| read_unavailable())
+    }
+
+    /// The frame release checkpoint: re-derive the Mind's admitted read set on live authority in
+    /// one transaction — the caller's `knowledge_read` grant at `now` and every collection that
+    /// grant names — and require the frame's own `collection` to still be in it. A grant
+    /// revoked, expired or narrowed between admission and release refuses here, and a collection
+    /// that left the re-derived set answers `NotFound`, exactly like an absent document. It is
+    /// the evaluation [`Self::verify`] runs, without a version list to disclose.
+    pub async fn release(
+        &self,
+        mind: &str,
+        collection: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), KnowledgeError> {
+        let mut tx = self.pool.begin().await.map_err(|_| read_unavailable())?;
+        if let SpokeResult::Reject(reject) = authorize_knowledge_at(
+            &mut tx,
+            &self.principal,
+            &SpaceId::new(mind),
+            &[KNOWLEDGE_READ],
+            now,
+        )
+        .await
+        {
+            let _ = tx.rollback().await;
+            return Err(read_refusal(reject));
+        }
+        let collections = match admitted_collections_in(&mut tx, mind).await {
+            SpokeResult::Ok(collections) => collections,
+            SpokeResult::Reject(reject) => {
+                let _ = tx.rollback().await;
+                return Err(read_refusal(reject));
+            }
+        };
+        if !collections.iter().any(|admitted| admitted == collection) {
+            let _ = tx.rollback().await;
+            return Err(KnowledgeError::NotFound(collection.to_owned()));
+        }
+        tx.commit().await.map_err(|_| read_unavailable())
+    }
+}
+
+/// The diagnostic spelling of an address. Never a key and never an existence signal: a refusal
+/// for a hidden item and one for an absent item print the same words.
+fn document_label(document: &DocumentRef) -> String {
+    format!("{}/{}", document.collection, document.entry_id)
+}
+
+/// The served face's fixed storage text: a driver message names local tables and columns and never
+/// reaches a peer.
+fn read_unavailable() -> KnowledgeError {
+    KnowledgeError::ProviderFailed("knowledge storage is unavailable".to_owned())
+}
+
+/// The one answer an admission failure gives the layer: an uncovered caller is a capability
+/// refusal (`knowledge_read`), and any other reject is the provider's fixed text. Nothing names the
+/// caller, the space, the row it declined or the storage that failed.
+fn read_refusal(reject: SpokeReject) -> KnowledgeError {
+    if reject.code == SpokeRejectCode::NotAuthorized {
+        KnowledgeError::CapabilityUnavailable(KNOWLEDGE_READ)
+    } else {
+        read_unavailable()
+    }
+}
+
+impl SqliteReadAdmission {
+    /// The admitted candidate set at an explicit trusted instant: the same one-transaction
+    /// evaluation as [`ReadAdmission::candidates`], with the caller's grant read at `now`. A frame
+    /// admission passes the host clock it authorized at, never the wall clock.
+    pub async fn candidates_at(
+        &self,
+        scope: &ReadScope,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Vec<DocumentVersion>, KnowledgeError> {
+        let mut tx = self.pool.begin().await.map_err(|_| read_unavailable())?;
+        if let SpokeResult::Reject(reject) = authorize_knowledge_at(
+            &mut tx,
+            &self.principal,
+            &SpaceId::new(scope.mind.as_str()),
+            &[KNOWLEDGE_READ],
+            now,
+        )
+        .await
+        {
+            let _ = tx.rollback().await;
+            return Err(read_refusal(reject));
+        }
+        let collections = match admitted_collections_in(&mut tx, &scope.mind).await {
+            SpokeResult::Ok(collections) => collections,
+            SpokeResult::Reject(reject) => {
+                let _ = tx.rollback().await;
+                return Err(read_refusal(reject));
+            }
+        };
+        match candidate_versions_in(&mut tx, &collections, &self.principal).await {
+            SpokeResult::Ok(candidates) => {
+                tx.commit().await.map_err(|_| read_unavailable())?;
+                Ok(candidates)
+            }
+            SpokeResult::Reject(reject) => {
+                let _ = tx.rollback().await;
+                Err(read_refusal(reject))
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl ReadAdmission for SqliteReadAdmission {
+    async fn admit(&self, scope: &ReadScope, target: ReadTarget<'_>) -> Result<(), KnowledgeError> {
+        match target {
+            ReadTarget::Discovery => self.verify(&scope.mind, &[]).await,
+            ReadTarget::Version(version) => {
+                self.verify(&scope.mind, std::slice::from_ref(version))
+                    .await
+            }
+        }
+    }
+
+    /// The admitted candidate set before any provider read: the Mind's own collection and only
+    /// its explicitly granted shared containers, at their projected heads. Post-filtering of an
+    /// already-ranked result is not a substitute for this set (`knowledge-layered-read-contract.md`).
+    /// The grant, the collections and every disclosed head are read in one transaction, so the set
+    /// is one committed authority state; the ranking boundary re-derives it and refuses a set that
+    /// moved.
+    async fn candidates(&self, scope: &ReadScope) -> Result<Vec<DocumentVersion>, KnowledgeError> {
+        self.candidates_at(scope, Utc::now()).await
+    }
+}
+
+/// Candidate sections one admitted set may rank: the rows whose cursor agrees with the document
+/// row beside them and whose index rows are ready, retrieval's own visibility predicate. The
+/// statement is bound to one collection and to the caller's pinned `(entry, version)` pairs, so a
+/// hidden or unpinned document's rows are never read — not read and then filtered. A document
+/// whose projection lags or whose cursor names another commit contributes no row at all.
+const ADMITTED_SECTIONS: &str = "\
+SELECT s.entry_id, s.section_id, s.kind, s.byte_start, s.byte_end, s.span_digest, d.version, \
+       d.commit_sha, c.compiler_version, c.rebuild_seq, si.tokens \
+FROM sections s \
+JOIN section_index si \
+  ON si.collection = s.collection AND si.entry_id = s.entry_id \
+ AND si.section_id = s.section_id \
+JOIN documents d ON d.collection = s.collection AND d.entry_id = s.entry_id \
+JOIN projection_cursors c ON c.collection = s.collection AND c.entry_id = s.entry_id \
+JOIN json_each(?2) AS pin \
+  ON json_extract(pin.value, '$[0]') = s.entry_id \
+ AND json_extract(pin.value, '$[1]') = d.version \
+WHERE s.collection = ?1 \
+  AND c.index_ready = 1 \
+  AND c.projected_version = d.version \
+  AND c.projected_commit = d.commit_sha \
+  AND c.compiler_version = d.compiler \
+ORDER BY s.entry_id, s.byte_start, s.section_id";
+
+/// One section of one pinned candidate: the handle facts the ranking step needs after the
+/// provider has ranked the set.
+struct SectionFact {
+    section_id: String,
+    version: u64,
+    byte_start: i64,
+    byte_end: i64,
+    span_digest: String,
+}
+
+/// The product read binding over the S5 projection rows and the Git store: view and hydration
+/// semantics stay the memory binding's (one read path), and the projection adds the only thing
+/// the in-crate seam lacked — a search that ranks **only** the admitted candidate set and applies
+/// `limit` inside the provider, through the one product ranking channel.
+///
+/// The candidate set arrives from the admission port before this runs; a version the projection
+/// does not hold at exactly the pinned head contributes no row and takes no rank slot, and a
+/// ranking answer is refused unless it names admitted versions only. Deterministic throughout:
+/// the same rows, the same query and the same limit give the same order in any process, on any
+/// host.
+pub struct ProjectionReadBinding {
+    memory: MemoryReadBinding,
+    pool: SqlitePool,
+}
+
+impl ProjectionReadBinding {
+    /// The binding over one tenant's Git store and its authority pool.
+    pub fn new(pool: SqlitePool, documents: Arc<dyn DocumentStore>) -> Self {
+        Self {
+            memory: MemoryReadBinding::new(documents, Arc::new(CanonicalCompiler)),
+            pool,
+        }
+    }
+
+    /// One collection's admitted sections for the pinned versions: the sections the provider may
+    /// see, the handle facts they map back to, and a digest of every value ranking reads — the
+    /// pinned version, the commit, the compiler stamp, the document's monotonic rebuild stamp, the
+    /// section kind (retrieval drops reserved hard-rule kinds before scoring), the tokens and the
+    /// span. Two passes that agree on the digest read a projection state between which no rebuild
+    /// committed, and a rebuild is the only writer of these rows, so the ranking statement ranked
+    /// exactly the rows both passes saw.
+    async fn admitted_sections(
+        &self,
+        collection: &str,
+        pinned: &[(&str, u64)],
+    ) -> Result<AdmittedSections, KnowledgeError> {
+        use sqlx::Row;
+
+        let mut sections = AdmittedSections {
+            visible: VisibleSet::new(),
+            facts: std::collections::HashMap::new(),
+            digest: String::new(),
+        };
+        if pinned.is_empty() {
+            return Ok(sections);
+        }
+        let pairs = serde_json::to_string(pinned)
+            .map_err(|_| KnowledgeError::ProviderFailed("the pinned set".into()))?;
+        let rows = sqlx::query(ADMITTED_SECTIONS)
+            .bind(collection)
+            .bind(&pairs)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|_| read_unavailable())?;
+        let mut canonical = String::new();
+        for row in &rows {
+            let entry_id: String = row.get("entry_id");
+            // The version the statement matched, not an entry-keyed lookup: the pair is what the
+            // statement bound, so two pinned versions of one entry never collapse into one.
+            let version = row.get::<i64, _>("version").max(0) as u64;
+            let section_id: String = row.get("section_id");
+            let kind: String = row.get("kind");
+            let commit: String = row.get("commit_sha");
+            let compiler: String = row.get("compiler_version");
+            let rebuild_seq: i64 = row.get("rebuild_seq");
+            let tokens: String = row.get("tokens");
+            let byte_start: i64 = row.get("byte_start");
+            let byte_end: i64 = row.get("byte_end");
+            let span_digest: String = row.get("span_digest");
+            canonical.push_str(&format!(
+                "{entry_id}\u{1f}{section_id}\u{1f}{kind}\u{1f}{version}\u{1f}{commit}\
+                 \u{1f}{compiler}\u{1f}{rebuild_seq}\u{1f}{byte_start}\u{1f}{byte_end}\
+                 \u{1f}{span_digest}\u{1f}{tokens}\n"
+            ));
+            sections.visible.admit(entry_id.clone(), section_id.clone());
+            sections.facts.insert(
+                (entry_id, section_id.clone()),
+                SectionFact {
+                    section_id,
+                    version,
+                    byte_start,
+                    byte_end,
+                    span_digest,
+                },
+            );
+        }
+        sections.digest = blake3::hash(canonical.as_bytes()).to_hex()[..32].to_string();
+        Ok(sections)
+    }
+
+    /// Rank only the admitted candidate sections, through the product ranking channel, and map
+    /// the fused order back to pinned handles. Each candidate collection is read on its own
+    /// binding, so a collection outside the set is never queried; the per-collection fused orders
+    /// merge deterministically: score descending, then collection, entry and section id.
+    ///
+    /// The rows the ranking channel reads and the spans this answer carries must be one projection
+    /// state. SQLite gives one statement one state, so the facts pass is repeated after ranking and
+    /// the read is refused (`ViewStale`) unless both passes saw the same versions, tokens and
+    /// spans: a reprojection between them never scores one version's tokens under another
+    /// version's handle.
+    async fn admitted_search(
+        &self,
+        candidates: &[DocumentVersion],
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>, KnowledgeError> {
+        // One query per collection, not one per pinned document, and each statement binds only
+        // the pinned `(entry, version)` pairs it may rank.
+        let mut pinned: std::collections::BTreeMap<&str, Vec<(&str, u64)>> =
+            std::collections::BTreeMap::new();
+        for candidate in candidates {
+            pinned
+                .entry(candidate.document.collection.as_str())
+                .or_default()
+                .push((candidate.document.entry_id.as_str(), candidate.version));
+        }
+        for entries in pinned.values_mut() {
+            entries.sort();
+        }
+        let mut sets: std::collections::BTreeMap<String, AdmittedSections> =
+            std::collections::BTreeMap::new();
+        for (collection, entries) in &pinned {
+            let sections = self.admitted_sections(collection, entries).await?;
+            sets.insert((*collection).to_owned(), sections);
+        }
+        // Test-only: a unit test mutates the projection here, between the pass that was ranked and
+        // the ranking read.
+        #[cfg(test)]
+        if let Some((arrived, pauses)) = ranking_probe() {
+            let _ = arrived.send(());
+            pauses[0].notified().await;
+        }
+
+        let retrieval = SqliteRetrieval::new(self.pool.clone());
+        let mut ranked: Vec<(f64, String, String, String)> = Vec::new();
+        for (collection, sections) in &sets {
+            let input = RetrievalInput {
+                text: query.to_owned(),
+                query: None,
+                // The caller's limit is the provider's cap; nothing outside the admitted set is
+                // ranked first, so post-filtering never rescues a hidden candidate.
+                k: limit,
+                per_document_cap: usize::MAX,
+                visible: sections.visible.clone(),
+            };
+            // The statement is bound to the admitted pairs: a section outside the set is never
+            // read, so it cannot move the statistics, take a cap slot or load a vector.
+            let response: RetrievalResponse = match retrieval
+                .search_admitted(collection, &input, &pinned[collection.as_str()])
+                .await
+            {
+                SpokeResult::Ok(response) => response,
+                SpokeResult::Reject(reject) => return Err(read_refusal(reject)),
+            };
+            for candidate in response.candidates {
+                ranked.push((
+                    candidate.score,
+                    collection.clone(),
+                    candidate.entry_id,
+                    candidate.section_id,
+                ));
+            }
+        }
+        // Test-only: a unit test mutates the projection here, between the ranking read and the
+        // pass that witnesses it.
+        #[cfg(test)]
+        if let Some((arrived, pauses)) = ranking_probe() {
+            let _ = arrived.send(());
+            pauses[1].notified().await;
+        }
+        for (collection, entries) in &pinned {
+            let again = self.admitted_sections(collection, entries).await?;
+            if again.digest != sets[*collection].digest {
+                // The projection moved under the ranking read: the answer would mix two states.
+                return Err(KnowledgeError::ViewStale);
+            }
+        }
+        ranked.sort_by(|left, right| {
+            right
+                .0
+                .total_cmp(&left.0)
+                .then_with(|| (&left.1, &left.2, &left.3).cmp(&(&right.1, &right.2, &right.3)))
+        });
+        ranked.truncate(limit);
+        let hits = ranked
+            .into_iter()
+            .map(|(score, collection, entry_id, section_id)| {
+                let facts = &sets[&collection].facts;
+                let fact = &facts[&(entry_id.clone(), section_id.clone())];
+                SearchHit {
+                    handle: SectionHandle {
+                        document: DocumentRef {
+                            collection,
+                            entry_id,
+                        },
+                        version: fact.version,
+                        section: fact.section_id.clone(),
+                        span: fact.byte_start.max(0) as usize..fact.byte_end.max(0) as usize,
+                        span_digest: fact.span_digest.clone(),
+                    },
+                    score,
+                }
+            })
+            .collect();
+        Ok(hits)
+    }
+}
+
+/// One collection's admitted sections as one facts pass returned them.
+struct AdmittedSections {
+    visible: VisibleSet,
+    facts: std::collections::HashMap<(String, String), SectionFact>,
+    /// BLAKE3-128 of every ordered row's ranked inputs; equal digests mean equal projection state.
+    digest: String,
+}
+
+/// Test-only: the two pauses of a ranked read — after the facts pass and after the ranking read.
+/// Each mutation completes before its `notify_one`, so the ranking read always sees the first
+/// mutation committed and the witnessing pass always sees the second. `notify_one` before
+/// `notified()` stores a permit, so the search can never miss a release and the test never starts
+/// a mutation before the search arrived.
+#[cfg(test)]
+type RankingProbe = (
+    tokio::sync::mpsc::UnboundedSender<()>,
+    [Arc<tokio::sync::Notify>; 2],
+);
+
+#[cfg(test)]
+pub(crate) static RANKING_PAUSE: std::sync::Mutex<Option<RankingProbe>> =
+    std::sync::Mutex::new(None);
+
+/// Test-only: the pause between the pinned outline statement and its pinned-bytes fallback.
+#[cfg(test)]
+type OutlineProbe = (
+    tokio::sync::mpsc::UnboundedSender<()>,
+    Arc<tokio::sync::Notify>,
+);
+
+#[cfg(test)]
+pub(crate) static OUTLINE_PAUSE: std::sync::Mutex<Option<OutlineProbe>> =
+    std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn outline_probe() -> Option<OutlineProbe> {
+    OUTLINE_PAUSE
+        .lock()
+        .ok()
+        .and_then(|installed| installed.clone())
+}
+
+#[cfg(test)]
+fn ranking_probe() -> Option<RankingProbe> {
+    RANKING_PAUSE
+        .lock()
+        .ok()
+        .and_then(|installed| installed.clone())
+}
+
+/// The named refusal of a layer this served read does not carry: an unsupported surface answers
+/// its own capability, never an empty result a caller would trust as "nothing here".
+fn unserved<T>(capability: &'static str) -> Result<T, KnowledgeError> {
+    Err(KnowledgeError::CapabilityUnavailable(capability))
+}
+
+#[async_trait]
+impl ReadBinding for ProjectionReadBinding {
+    fn read_capabilities(&self) -> ReadCapabilities {
+        ReadCapabilities {
+            search: true,
+            hydrate: true,
+            // No anchor store, drift evidence or container surface is part of this read
+            // (`knowledge-layered-read-contract.md`); the capabilities say so, and the operations
+            // refuse by name instead of answering empty reads a caller would trust.
+            anchored: false,
+            findings: false,
+        }
+    }
+
+    async fn ensure_view(
+        &self,
+        scope: &ReadScope,
+        version: &DocumentVersion,
+    ) -> Result<CurrentView, KnowledgeError> {
+        self.memory.ensure_view(scope, version).await
+    }
+
+    async fn revalidate(&self, view: &CurrentView) -> Result<(), KnowledgeError> {
+        self.memory.revalidate(view).await
+    }
+
+    async fn search(
+        &self,
+        _scope: &ReadScope,
+        candidates: &[DocumentVersion],
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>, KnowledgeError> {
+        self.admitted_search(candidates, query, limit).await
+    }
+
+    async fn hydrate(
+        &self,
+        scope: &ReadScope,
+        handle: &SectionHandle,
+    ) -> Result<HydratedSpan, KnowledgeError> {
+        // Pinned: the store's bytes at the handle's own version, verified against the span and
+        // digest. No head is read, so the answer never carries `ViewStale`.
+        self.memory.hydrate(scope, handle).await
+    }
+
+    async fn anchored(
+        &self,
+        _scope: &ReadScope,
+        _handle: &SectionHandle,
+    ) -> Result<Vec<AnchoredEntry>, KnowledgeError> {
+        unserved("knowledge.read.anchored")
+    }
+
+    async fn findings(
+        &self,
+        _scope: &ReadScope,
+        _version: &DocumentVersion,
+    ) -> Result<Vec<Finding>, KnowledgeError> {
+        unserved("knowledge.read.findings")
+    }
+}
+
+/// The declared L1 byte budget (`B_L1` in the layer contract). An answer stops before the entry
+/// that would exceed it and names the continuation, so no document is refused for its size.
+pub const B_L1: usize = 4096;
+
+/// The node kinds a layer answer names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeKind {
+    Collection,
+    Document,
+}
+
+/// One L0 card: the document-level view a caller budgets from. Declared metadata only — no body
+/// prose, no token set and no projection column.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct L0Card {
+    pub node_kind: NodeKind,
+    pub collection: String,
+    pub entry_id: String,
+    pub canonical_path: String,
+    pub title: String,
+    /// The compiler's declared document kind, when it declares one.
+    pub kind: Option<String>,
+    /// The compiler's declared tags, in declaration order.
+    pub tags: Vec<String>,
+    pub summary: String,
+    pub version: u64,
+    pub sections: u64,
+    /// The pinned version's own byte length.
+    pub size: u64,
+}
+
+/// One admitted child of a container: bounded navigation, never a child body.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ContainerChild {
+    pub node_kind: NodeKind,
+    pub entry_id: String,
+    pub canonical_path: String,
+    pub kind: Option<String>,
+    pub version: u64,
+}
+
+/// The L0 card of a container node, derived from its admitted direct children — never a stored
+/// descriptor (`derived-views-and-review.md` §2.1, §2.2).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ContainerCard {
+    pub node_kind: NodeKind,
+    pub canonical_path: String,
+    /// The path without its last segment; `None` for a top-level container.
+    pub parent: Option<String>,
+    /// The path's last segment.
+    pub name: String,
+    pub depth: usize,
+    /// The derivation's deterministic summary of the visible children.
+    pub summary: String,
+    /// The kind the children agree on, when they agree on one.
+    pub kind: Option<String>,
+    /// The number of direct children this card was derived from.
+    pub children: u64,
+}
+
+/// A container continuation: both ordering fields, so two children sharing a canonical path are
+/// never skipped by a page boundary.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ContainerCursor {
+    pub canonical_path: String,
+    pub entry_id: String,
+}
+
+/// One container L1 answer: the derived card, its direct children in `(canonical_path, entry_id)`
+/// order under the byte budget, and the continuation past the last emitted child.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ContainerView {
+    pub card: ContainerCard,
+    pub children: Vec<ContainerChild>,
+    pub truncated: bool,
+    /// Children this answer did not carry; each is reachable through the continuation.
+    pub omitted: usize,
+    pub continuation: Option<ContainerCursor>,
+}
+
+/// One document L1 outline entry: the section's coordinates and its complete pinned handle, so a
+/// caller holding only this answer can hydrate the section.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct OutlineEntry {
+    pub section_id: String,
+    pub kind: String,
+    pub title: String,
+    /// The section's index in position order, the continuation's unit.
+    pub position: usize,
+    pub byte_start: u64,
+    pub byte_end: u64,
+    pub byte_size: u64,
+    pub span_digest: String,
+    pub handle: SectionHandle,
+}
+
+/// The fixed descriptor an outline answers when the next entry alone cannot fit the budget: the
+/// entry is skipped, its handle is the only place its bytes can be fetched, and the continuation
+/// advances past it, so no later section is lost.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct OversizedEntry {
+    pub entry_id: String,
+    pub kind: String,
+    pub byte_size: u64,
+    pub oversized: bool,
+    pub handle: SectionHandle,
+}
+
+/// One section of the requested pinned version, from the projection or from the compiled blob.
+struct PinnedSection {
+    section_id: String,
+    kind: String,
+    title: String,
+    byte_start: u64,
+    byte_end: u64,
+    span_digest: String,
+}
+
+/// One document L1 answer: the entries that fit, the omitted count and where to resume.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct OutlineView {
+    pub sections: Vec<OutlineEntry>,
+    pub oversized: Option<OversizedEntry>,
+    pub truncated: bool,
+    pub omitted: usize,
+    /// The position the next call starts at, after the last emitted or skipped entry.
+    pub continuation: Option<usize>,
+}
+
+/// L0 cards for one collection, bound to the caller's admitted `(entry, version)` pairs.
+const L0_CARDS: &str = "\
+SELECT d.entry_id, d.path, d.version, d.section_count, i.title, i.summary, i.kind, i.tags, \
+       i.byte_size, i.tokens \
+FROM documents d \
+JOIN document_index i ON i.collection = d.collection AND i.entry_id = d.entry_id \
+JOIN json_each(?2) AS pin \
+  ON json_extract(pin.value, '$[0]') = d.entry_id \
+ AND json_extract(pin.value, '$[1]') = d.version \
+WHERE d.collection = ?1";
+
+/// The admitted documents of one collection with the metadata the container derivation reads.
+const CONTAINER_ROWS: &str = "\
+SELECT d.entry_id, d.path, d.version, i.kind, i.tags \
+FROM documents d \
+JOIN document_index i ON i.collection = d.collection AND i.entry_id = d.entry_id \
+JOIN json_each(?2) AS pin \
+  ON json_extract(pin.value, '$[0]') = d.entry_id \
+ AND json_extract(pin.value, '$[1]') = d.version \
+WHERE d.collection = ?1 \
+ORDER BY d.path, d.entry_id";
+
+/// One document's projected sections in position order. The version decision is a separate read
+/// in the same transaction, so the two see one snapshot; a caller outside that transaction would
+/// mix a newer projection's rows under the old pin.
+const OUTLINE_SECTIONS: &str = "\
+SELECT section_id, kind, title, byte_start, byte_end, span_digest \
+FROM sections \
+WHERE collection = ?1 AND entry_id = ?2 \
+ORDER BY byte_start, section_id";
+
+/// The admitted pairs whose projection is not ready to serve a card: no cursor, a cursor that is
+/// not ready, or one naming another version, commit or compiler. A layer refuses rather than
+/// reading the migration's defaults; the owning catch-up reindexes the rows and the caller retries.
+const PROJECTION_READY: &str = "\
+SELECT COUNT(*) \
+FROM documents d \
+LEFT JOIN projection_cursors c \
+  ON c.collection = d.collection AND c.entry_id = d.entry_id \
+JOIN json_each(?2) AS pin \
+  ON json_extract(pin.value, '$[0]') = d.entry_id \
+ AND json_extract(pin.value, '$[1]') = d.version \
+WHERE d.collection = ?1 \
+  AND (c.entry_id IS NULL \
+       OR c.index_ready = 0 \
+       OR c.projected_version != d.version \
+       OR c.projected_commit != d.commit_sha \
+       OR c.compiler_version != d.compiler)";
+
+/// The `(entry, version)` pairs as the JSON array the layer statements join against.
+fn pinned_json(pairs: &[(String, u64)]) -> Result<String, KnowledgeError> {
+    serde_json::to_string(pairs)
+        .map_err(|_| KnowledgeError::ProviderFailed("the pinned set".into()))
+}
+
+/// The serialized length of one value, as the budget counts it.
+fn encoded_len(value: &impl serde::Serialize) -> Result<usize, KnowledgeError> {
+    serde_json::to_vec(value)
+        .map(|bytes| bytes.len())
+        .map_err(|_| KnowledgeError::ProviderFailed("a layer page".into()))
+}
+
+/// The largest entry prefix whose whole serialized page fits `budget`, fitted incrementally: each
+/// entry is encoded once, and only the small envelope (card, flags, omitted count, continuation) is
+/// re-encoded per candidate count — never the whole page. The empty page is measured first, so a
+/// budget that cannot carry the envelope refuses even when no entry remains.
+fn fit_prefix<V: serde::Serialize>(
+    total: usize,
+    budget: usize,
+    envelope: impl Fn(usize) -> V,
+    entry_len: impl Fn(usize) -> Result<usize, KnowledgeError>,
+) -> Result<usize, KnowledgeError> {
+    if encoded_len(&envelope(0))? > budget {
+        return Err(budget_too_small());
+    }
+    let mut take = 0usize;
+    let mut used = 0usize;
+    while take < total {
+        // A JSON array adds one separator after every entry but the first.
+        let cost = entry_len(take)? + usize::from(take > 0);
+        if encoded_len(&envelope(take + 1))? + used + cost > budget {
+            break;
+        }
+        used += cost;
+        take += 1;
+    }
+    Ok(take)
+}
+
+/// The L0 card of a container, derived from the admitted children the derivation saw. The card is
+/// bounded independently of the corpus: the child count and the kind the children agree on, never a
+/// per-child version list or a tag union. Per-child detail is the children page's job.
+fn container_card(derivation: &Derivation) -> ContainerCard {
+    let kind = derivation
+        .constraints
+        .iter()
+        .find_map(|constraint| match constraint {
+            Constraint::Agreed { key, value, .. } if key == "kind" => Some(value.clone()),
+            _ => None,
+        });
+    ContainerCard {
+        node_kind: NodeKind::Collection,
+        canonical_path: derivation.metadata.path.clone(),
+        parent: derivation.metadata.parent.clone(),
+        name: derivation.metadata.name.clone(),
+        depth: derivation.metadata.depth,
+        summary: format!(
+            "{}: {} document(s)",
+            derivation.metadata.path,
+            derivation.children.len()
+        ),
+        kind,
+        children: derivation.children.len() as u64,
+    }
+}
+
+/// The refusal a caller's budget gives when even the smallest answer cannot fit it: the caller's
+/// budget, never the document's size.
+fn budget_too_small() -> KnowledgeError {
+    KnowledgeError::InvalidDocument("LAYER_BUDGET_TOO_SMALL".to_owned())
+}
+
+/// The document-level lexical score of one card: how many distinct query terms its own index row
+/// carries. L0 ranks from document-level rows, never from a section list or a row order.
+fn document_score(tokens: &str, terms: &[String]) -> usize {
+    let Ok(positions) =
+        serde_json::from_str::<std::collections::BTreeMap<String, Vec<usize>>>(tokens)
+    else {
+        return 0;
+    };
+    terms
+        .iter()
+        .filter(|term| positions.contains_key(term.as_str()))
+        .count()
+}
+
+/// The query's distinct lowercase terms, the document-level ranking input.
+fn layer_terms(query: Option<&str>) -> Vec<String> {
+    let mut terms: Vec<String> = query
+        .unwrap_or_default()
+        .split(|character: char| !character.is_alphanumeric())
+        .filter(|term| !term.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    terms.sort();
+    terms.dedup();
+    terms
+}
+
+/// The one assembled layered read a served face hands out: the projection-backed binding and the
+/// caller's own admission port, wrapped in the SPI admission boundary. Every read through
+/// [`ServedLayeredRead::reader`] is admitted first — discovery and per-version disclosure alike —
+/// and the grant predicate is the same one the frame's release transaction re-runs, so a
+/// revocation that lands between admission and release stops the frame there. The layer views
+/// ([`Self::l0`], [`Self::container`], [`Self::outline`]) are admitted through the same port and
+/// read the projection only: they never carry a body.
+pub struct ServedLayeredRead {
+    binding: ProjectionReadBinding,
+    admission: SqliteReadAdmission,
+    mind: String,
+    /// The tenant's document store, for a pinned version the projection no longer holds.
+    documents: Arc<dyn DocumentStore>,
+}
+
+impl ServedLayeredRead {
+    /// The admitted wrapper over the assembled pair.
+    pub fn reader(&self) -> AdmittedReadBinding<'_> {
+        AdmittedReadBinding {
+            binding: &self.binding,
+            admission: &self.admission,
+        }
+    }
+
+    /// The routing scope naming the Mind and the collection a read addresses. It is an input to
+    /// admission, never proof of it.
+    pub fn scope(&self, collection: &str) -> ReadScope {
+        ReadScope {
+            mind: self.mind.clone(),
+            collection: collection.to_owned(),
+        }
+    }
+
+    /// Re-admit every version a frame carries, in one transaction: the primitive a release
+    /// boundary calls with the complete version set it is about to release. A grant revoked,
+    /// expired or narrowed since the read refuses here, and a version that left the read set,
+    /// became undisclosed or moved behind its pinned head answers `NotFound`, exactly like an
+    /// absent document. It reuses the reader's own evaluation, so the two cannot drift.
+    ///
+    /// The frame's release checkpoint is `mindcore_spi::frame::revalidate_release`, called from
+    /// `mindcore_spi::frame::revalidate` after content, rules, memory and document heads; the
+    /// runtime's `FrameSnapshot` implementation reaches the same live authority through
+    /// [`SqliteReadAdmission::release`], which re-derives the Mind's read set for the frame's
+    /// collection instead of a version list.
+    pub async fn release(&self, frame: &[DocumentVersion]) -> Result<(), KnowledgeError> {
+        self.admission.verify(&self.mind, frame).await
+    }
+
+    /// The `(entry, version)` pairs the caller is admitted to in one collection, from the same
+    /// derivation the search uses: the grant, the collections and every disclosed head are read in
+    /// one authority transaction, so a hidden child never enters a layer answer.
+    async fn admitted_pairs(
+        &self,
+        scope: &ReadScope,
+    ) -> Result<Vec<(String, u64)>, KnowledgeError> {
+        Ok(self
+            .admission
+            .candidates(scope)
+            .await?
+            .into_iter()
+            .filter(|candidate| candidate.document.collection == scope.collection)
+            .map(|candidate| (candidate.document.entry_id, candidate.version))
+            .collect())
+    }
+
+    /// Refuse a layer card when any admitted document's projection is not ready: a card reads the
+    /// index rows, and a projection the migration left unindexed still carries its defaults. The
+    /// owning catch-up reindexes it; the caller retries.
+    async fn require_ready_projection(
+        &self,
+        collection: &str,
+        pairs: &[(String, u64)],
+    ) -> Result<(), KnowledgeError> {
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        let unready: i64 = sqlx::query_scalar(PROJECTION_READY)
+            .bind(collection)
+            .bind(pinned_json(pairs)?)
+            .fetch_one(&self.binding.pool)
+            .await
+            .map_err(|_| read_unavailable())?;
+        if unready > 0 {
+            return Err(KnowledgeError::ViewStale);
+        }
+        Ok(())
+    }
+
+    /// L0: the document cards of one collection the caller is admitted to. Cards are ranked from
+    /// the document-level index against `query` — canonical-path order when there is none — so a
+    /// long document's sections never decide the card order.
+    pub async fn l0(
+        &self,
+        collection: &str,
+        query: Option<&str>,
+    ) -> Result<Vec<L0Card>, KnowledgeError> {
+        use sqlx::Row;
+
+        let scope = self.scope(collection);
+        let pairs = self.admitted_pairs(&scope).await?;
+        if pairs.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.require_ready_projection(collection, &pairs).await?;
+        let rows = sqlx::query(L0_CARDS)
+            .bind(collection)
+            .bind(pinned_json(&pairs)?)
+            .fetch_all(&self.binding.pool)
+            .await
+            .map_err(|_| read_unavailable())?;
+        let terms = layer_terms(query);
+        let mut cards: Vec<(usize, L0Card)> = rows
+            .into_iter()
+            .map(|row| {
+                let tokens: String = row.get("tokens");
+                let tags: String = row.get("tags");
+                (
+                    document_score(&tokens, &terms),
+                    L0Card {
+                        node_kind: NodeKind::Document,
+                        collection: collection.to_owned(),
+                        entry_id: row.get("entry_id"),
+                        canonical_path: row.get("path"),
+                        title: row.get("title"),
+                        kind: row.get("kind"),
+                        tags: serde_json::from_str(&tags).unwrap_or_default(),
+                        summary: row.get("summary"),
+                        version: row.get::<i64, _>("version").max(0) as u64,
+                        sections: row.get::<i64, _>("section_count").max(0) as u64,
+                        size: row.get::<i64, _>("byte_size").max(0) as u64,
+                    },
+                )
+            })
+            .collect();
+        cards.sort_by(|(left_score, left), (right_score, right)| {
+            right_score
+                .cmp(left_score)
+                .then_with(|| left.canonical_path.cmp(&right.canonical_path))
+                .then_with(|| left.entry_id.cmp(&right.entry_id))
+        });
+        Ok(cards.into_iter().map(|(_, card)| card).collect())
+    }
+
+    /// Container L1: the admitted L0 card of one container node and its direct children — the
+    /// existing deterministic derivation over the admitted projected metadata, one level only —
+    /// in `(canonical_path, entry_id)` order under the byte budget. The whole page, envelope and
+    /// continuation included, fits `budget` (clamped to `B_L1`); a page that ends between two
+    /// children sharing a path resumes after both.
+    pub async fn container(
+        &self,
+        collection: &str,
+        path: &str,
+        after: Option<&ContainerCursor>,
+        budget: usize,
+    ) -> Result<ContainerView, KnowledgeError> {
+        use sqlx::Row;
+
+        let budget = budget.min(B_L1);
+        let scope = self.scope(collection);
+        let pairs = self.admitted_pairs(&scope).await?;
+        self.require_ready_projection(collection, &pairs).await?;
+        let mut admitted = Vec::new();
+        if !pairs.is_empty() {
+            let rows = sqlx::query(CONTAINER_ROWS)
+                .bind(collection)
+                .bind(pinned_json(&pairs)?)
+                .fetch_all(&self.binding.pool)
+                .await
+                .map_err(|_| read_unavailable())?;
+            for row in &rows {
+                let tags: String = row.get("tags");
+                admitted.push(container::Child {
+                    document: DocumentRef {
+                        collection: collection.to_owned(),
+                        entry_id: row.get("entry_id"),
+                    },
+                    version: row.get::<i64, _>("version").max(0) as u64,
+                    path: row.get("path"),
+                    kind: row.get("kind"),
+                    tags: serde_json::from_str(&tags).unwrap_or_default(),
+                });
+            }
+        }
+        let derivation = Derivation::of(path, &admitted);
+        let card = container_card(&derivation);
+        let mut children: Vec<ContainerChild> = derivation
+            .children
+            .iter()
+            .map(|child| ContainerChild {
+                node_kind: NodeKind::Document,
+                entry_id: child.document.entry_id.clone(),
+                canonical_path: child.path.clone(),
+                kind: child.kind.clone(),
+                version: child.version,
+            })
+            .collect();
+        children.sort_by(|left, right| {
+            (left.canonical_path.as_str(), left.entry_id.as_str())
+                .cmp(&(right.canonical_path.as_str(), right.entry_id.as_str()))
+        });
+        if let Some(after) = after {
+            children.retain(|child| {
+                (child.canonical_path.as_str(), child.entry_id.as_str())
+                    > (after.canonical_path.as_str(), after.entry_id.as_str())
+            });
+        }
+        let total = children.len();
+        let envelope = |take: usize| ContainerView {
+            card: card.clone(),
+            children: Vec::new(),
+            truncated: take < total,
+            omitted: total - take,
+            continuation: (take < total && take > 0).then(|| {
+                let last = &children[take - 1];
+                ContainerCursor {
+                    canonical_path: last.canonical_path.clone(),
+                    entry_id: last.entry_id.clone(),
+                }
+            }),
+        };
+        let take = fit_prefix(total, budget, envelope, |index| {
+            encoded_len(&children[index])
+        })?;
+        if take == 0 && total > 0 {
+            // The envelope fits but the first child does not. A child is navigation with no body to
+            // hydrate, so there is no descriptor to emit and a page truncated without a cursor
+            // could never make progress: the caller's budget is the answer.
+            return Err(budget_too_small());
+        }
+        Ok(ContainerView {
+            children: children[..take].to_vec(),
+            ..envelope(take)
+        })
+    }
+
+    /// Document L1: the section outline of one admitted, pinned version, in position order. Every
+    /// entry carries its complete pinned handle, so a caller holding only this answer hydrates any
+    /// listed section. The whole page — entries, flags, omitted count and continuation — fits
+    /// `budget` (clamped to `B_L1`). An entry that alone cannot fit answers the fixed oversized
+    /// descriptor and the continuation advances past it; `after` resumes at that position.
+    pub async fn outline(
+        &self,
+        collection: &str,
+        entry_id: &str,
+        version: u64,
+        after: Option<usize>,
+        budget: usize,
+    ) -> Result<OutlineView, KnowledgeError> {
+        use sqlx::Row;
+
+        let budget = budget.min(B_L1);
+        let scope = self.scope(collection);
+        self.admission
+            .admit(
+                &scope,
+                ReadTarget::Version(&DocumentVersion {
+                    document: DocumentRef {
+                        collection: collection.to_owned(),
+                        entry_id: entry_id.to_owned(),
+                    },
+                    version,
+                }),
+            )
+            .await?;
+        // One read transaction: the version decision and the section read see one snapshot, so a
+        // concurrent reprojection cannot answer a newer version's rows under the pin.
+        let mut tx = self
+            .binding
+            .pool
+            .begin()
+            .await
+            .map_err(|_| read_unavailable())?;
+        let projected: Option<i64> = sqlx::query_scalar(
+            "SELECT version FROM documents WHERE collection = ? AND entry_id = ?",
+        )
+        .bind(collection)
+        .bind(entry_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| read_unavailable())?;
+        // Test-only: a unit test reprojects the document here, between the version decision and
+        // the section read.
+        #[cfg(test)]
+        if let Some((arrived, release)) = outline_probe() {
+            let _ = arrived.send(());
+            release.notified().await;
+        }
+        let rows = if projected == Some(version as i64) {
+            sqlx::query(OUTLINE_SECTIONS)
+                .bind(collection)
+                .bind(entry_id)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|_| read_unavailable())?
+        } else {
+            Vec::new()
+        };
+        tx.commit().await.map_err(|_| read_unavailable())?;
+        let sections: Vec<PinnedSection> = if rows.is_empty() {
+            // The projection does not hold the pinned version (an older pin, or a reprojection
+            // that moved the head): compile the pinned bytes, so the answer is always the pin's
+            // own outline and never a newer version's rows under the old handles.
+            // The pin is not the projected head: compile the pinned bytes, so an admitted older
+            // version still answers its own outline instead of an empty one.
+            let bytes = self
+                .documents
+                .blob(&DocumentVersion {
+                    document: DocumentRef {
+                        collection: collection.to_owned(),
+                        entry_id: entry_id.to_owned(),
+                    },
+                    version,
+                })
+                .await?;
+            mindcore_knowledge::CanonicalCompiler
+                .compile(&bytes)?
+                .sections
+                .iter()
+                .map(|section| PinnedSection {
+                    section_id: section.id.clone(),
+                    kind: section.kind.clone(),
+                    title: section.heading.clone(),
+                    byte_start: section.span.start as u64,
+                    byte_end: section.span.end as u64,
+                    span_digest: section.span_digest.clone(),
+                })
+                .collect()
+        } else {
+            rows.into_iter()
+                .map(|row| PinnedSection {
+                    section_id: row.get("section_id"),
+                    kind: row.get("kind"),
+                    title: row.get("title"),
+                    byte_start: row.get::<i64, _>("byte_start").max(0) as u64,
+                    byte_end: row.get::<i64, _>("byte_end").max(0) as u64,
+                    span_digest: row.get("span_digest"),
+                })
+                .collect()
+        };
+        let total = sections.len();
+        let start = after.unwrap_or(0).min(total);
+        let entries: Vec<OutlineEntry> = sections
+            .iter()
+            .enumerate()
+            .skip(start)
+            .map(|(position, section)| OutlineEntry {
+                section_id: section.section_id.clone(),
+                kind: section.kind.clone(),
+                title: section.title.clone(),
+                position,
+                byte_start: section.byte_start,
+                byte_end: section.byte_end,
+                byte_size: section.byte_end.saturating_sub(section.byte_start),
+                span_digest: section.span_digest.clone(),
+                handle: SectionHandle {
+                    document: DocumentRef {
+                        collection: collection.to_owned(),
+                        entry_id: entry_id.to_owned(),
+                    },
+                    version,
+                    section: section.section_id.clone(),
+                    span: section.byte_start as usize..section.byte_end as usize,
+                    span_digest: section.span_digest.clone(),
+                },
+            })
+            .collect();
+        let remaining = entries.len();
+        let envelope = |take: usize| OutlineView {
+            sections: Vec::new(),
+            oversized: None,
+            truncated: take < remaining,
+            omitted: remaining - take,
+            continuation: (take < remaining).then_some(start + take),
+        };
+        let take = fit_prefix(remaining, budget, envelope, |index| {
+            encoded_len(&entries[index])
+        })?;
+        if take > 0 || remaining == 0 {
+            return Ok(OutlineView {
+                sections: entries[..take].to_vec(),
+                ..envelope(take)
+            });
+        }
+        // Nothing fits: the fixed descriptor is the only answer that keeps the later entries
+        // reachable and the skipped one hydratable.
+        let first = &entries[0];
+        let descriptor = OversizedEntry {
+            entry_id: entry_id.to_owned(),
+            kind: first.kind.clone(),
+            byte_size: first.byte_size,
+            oversized: true,
+            handle: first.handle.clone(),
+        };
+        let view = OutlineView {
+            sections: Vec::new(),
+            oversized: Some(descriptor),
+            truncated: true,
+            omitted: remaining - 1,
+            continuation: Some(start + 1),
+        };
+        let size = serde_json::to_vec(&view)
+            .map_err(|_| KnowledgeError::ProviderFailed("a layer page".into()))?
+            .len();
+        if size > budget {
+            return Err(budget_too_small());
+        }
+        Ok(view)
+    }
+}
+
+impl MindKnowledgePort {
+    /// The served layered read for one admitted caller: the face's own `knowledge_read` grant
+    /// check first, then the projection-backed binding over the tenant's Git store and the
+    /// caller's own admission port. A scope that binds no caller, or a caller whose grant does
+    /// not cover `knowledge_read`, answers the one fixed refusal before anything is assembled.
+    pub async fn layered_read(&self, scope: &Scope) -> SpokeResult<ServedLayeredRead> {
+        let admitted = match self.authorize(scope, &[KNOWLEDGE_READ]).await {
+            SpokeResult::Ok(admitted) => admitted,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let store = match self.tenant_store(&admitted).await {
+            SpokeResult::Ok(store) => store,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        SpokeResult::Ok(ServedLayeredRead {
+            binding: ProjectionReadBinding::new(
+                admitted.authority.pool.clone(),
+                store.clone() as Arc<dyn DocumentStore>,
+            ),
+            admission: SqliteReadAdmission::new(
+                admitted.authority.pool.clone(),
+                admitted.principal.clone(),
+            ),
+            mind: scope.scope_id.clone(),
+            documents: store as Arc<dyn DocumentStore>,
+        })
+    }
+}
+
 /// The thread the last synchronous probe body ran on, recorded for the offload proof alone.
 #[cfg(test)]
 pub(crate) static HEAD_READ_THREAD: std::sync::Mutex<Option<std::thread::ThreadId>> =
@@ -1189,5 +2484,701 @@ mod tests {
             !dir.path().join("export/document.md").exists(),
             "the refused export wrote no version from either store"
         );
+    }
+
+    /// Finding 2: the ranked rows and the returned spans must be one projection state. A version
+    /// reprojection, a same-version kind rebuild, and an A→B→A restore that leaves every content
+    /// hash identical must all refuse instead of re-rank under the old handle.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_projection_move_under_the_ranking_read_refuses_instead_of_mixing_versions() {
+        reprojection_under_ranking_refuses().await;
+        kind_rebuild_under_ranking_refuses().await;
+        aba_restore_under_ranking_refuses().await;
+        drop_replay_under_ranking_refuses().await;
+    }
+
+    /// One tenant, one published `spec.rules` (v1, `alpha`), projected, and the binding over it.
+    async fn ranking_fixture() -> (
+        tempfile::TempDir,
+        Arc<mindcore_knowledge::store::GitDocumentStore>,
+        ProjectionReadBinding,
+        SqlitePool,
+        DocumentRef,
+    ) {
+        use mindcore_spi::knowledge::StageRequest;
+
+        let dir = tempfile::TempDir::new().expect("temporary root");
+        let authorities = match TenantAuthorities::open(dir.path().join("root")).await {
+            SpokeResult::Ok(authorities) => Arc::new(authorities),
+            SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
+        };
+        let authority = match authorities.for_tenant("acme").await {
+            SpokeResult::Ok(authority) => authority,
+            SpokeResult::Reject(reject) => panic!("acme: {reject:?}"),
+        };
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
+        let store = match repos.for_tenant("acme").await {
+            SpokeResult::Ok(store) => store,
+            SpokeResult::Reject(reject) => panic!("the tenant store: {reject:?}"),
+        };
+        let pool = authority.pool.clone();
+        let document = DocumentRef {
+            collection: "mind:spc_wren".to_owned(),
+            entry_id: "spec.rules".to_owned(),
+        };
+        let attempt = store.begin_attempt().await.expect("an attempt");
+        let first = store
+            .stage(StageRequest {
+                document: &document,
+                path: "docs/spec.rules.md",
+                bytes: &bytes("alpha"),
+                expected_base: None,
+                attempt: &attempt,
+            })
+            .await
+            .expect("a staged first version");
+        store
+            .publish(&attempt, &first)
+            .await
+            .expect("the first head");
+        match crate::entry::catchup::catch_up_collection(
+            &pool,
+            store.as_ref(),
+            &document.collection,
+        )
+        .await
+        {
+            SpokeResult::Ok(_) => {}
+            SpokeResult::Reject(reject) => panic!("the projection: {reject:?}"),
+        }
+        let binding = ProjectionReadBinding::new(
+            pool.clone(),
+            store.clone() as Arc<dyn mindcore_spi::knowledge::DocumentStore>,
+        );
+        (dir, store, binding, pool, document)
+    }
+
+    /// What the probe observed about one paused search. A scenario may only judge the refusal
+    /// meaningful when both pauses fired and both mutations ran: a search that refused before the
+    /// ranking read never interleaved the drop, the rebuild or the restore, and its `ViewStale`
+    /// proves nothing about them.
+    #[derive(Debug, Default, PartialEq, Eq)]
+    struct ProbeReport {
+        /// Pause arrivals: 2 when the search passed the facts and the ranking pauses.
+        pauses: usize,
+        /// Mutation futures that ran to completion: 2 when the first mutation finished before the
+        /// ranking read and the second finished before the witnessing pass.
+        mutations: usize,
+    }
+
+    /// One probe at a time: the pause channel is process-global, so two paused searches in
+    /// parallel would install over each other.
+    static PROBE_GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Run one search through its two pauses — after the facts pass and after the ranking read —
+    /// mutating authority between them. The mutation futures run on this task only after the
+    /// search reported it reached that phase, and each completes before its release, so every
+    /// interleaving is deterministic. The report is the scenario's proof the interleaving actually
+    /// happened.
+    async fn drive_probe<Fut, F, G>(
+        search: Fut,
+        first: F,
+        second: G,
+    ) -> (Result<Vec<SearchHit>, KnowledgeError>, ProbeReport)
+    where
+        Fut: std::future::Future<Output = Result<Vec<SearchHit>, KnowledgeError>>,
+        F: std::future::Future<Output = ()>,
+        G: std::future::Future<Output = ()>,
+    {
+        let _one_probe = PROBE_GUARD.lock().await;
+        // Each mutation runs at most once, so pinning keeps the loop's repeated polls legal.
+        tokio::pin!(search, first, second);
+        let (tx, mut arrived) = tokio::sync::mpsc::unbounded_channel();
+        let pauses = [
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        ];
+        *RANKING_PAUSE.lock().expect("the probe") = Some((tx, pauses.clone()));
+        let mut report = ProbeReport::default();
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            // The search may refuse before reaching a later pause, so the arrival signal races its
+            // completion; whichever comes first drives the next mutation or ends the probe.
+            let mut phase = 0usize;
+            loop {
+                tokio::select! {
+                    biased;
+                    answer = &mut search => break answer,
+                    arrived = arrived.recv() => {
+                        if arrived.is_none() {
+                            // The search ended without another pause.
+                            break tokio::time::timeout(
+                                std::time::Duration::from_secs(4),
+                                &mut search,
+                            )
+                            .await
+                            .expect("the ranked read finished");
+                        }
+                        report.pauses += 1;
+                        match phase {
+                            0 => {
+                                first.as_mut().await;
+                                report.mutations += 1;
+                                pauses[0].notify_one();
+                            }
+                            1 => {
+                                second.as_mut().await;
+                                report.mutations += 1;
+                                pauses[1].notify_one();
+                            }
+                            _ => panic!("the search reported a pause the probe does not have"),
+                        }
+                        phase += 1;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("the ranked read finished in time");
+        *RANKING_PAUSE.lock().expect("the probe") = None;
+        (answer, report)
+    }
+
+    /// One projection-only search through the probe, over the fixture's single pinned document.
+    async fn search_paused<F, G>(
+        binding: ProjectionReadBinding,
+        document: &DocumentRef,
+        first: F,
+        second: G,
+    ) -> (Result<Vec<SearchHit>, KnowledgeError>, ProbeReport)
+    where
+        F: std::future::Future<Output = ()>,
+        G: std::future::Future<Output = ()>,
+    {
+        let candidates = vec![DocumentVersion {
+            document: document.clone(),
+            version: 1,
+        }];
+        let scope = ReadScope {
+            mind: "spc_wren".to_owned(),
+            collection: document.collection.clone(),
+        };
+        drive_probe(
+            binding.search(&scope, &candidates, "keep", 10),
+            first,
+            second,
+        )
+        .await
+    }
+
+    /// One served search through the probe: the admitted wrapper derives the candidate set, ranks
+    /// and limits, then re-derives the set at the ranking boundary.
+    async fn admitted_search_paused<F, G>(
+        binding: &ProjectionReadBinding,
+        admission: &SqliteReadAdmission,
+        collection: &str,
+        limit: usize,
+        first: F,
+        second: G,
+    ) -> (Result<Vec<SearchHit>, KnowledgeError>, ProbeReport)
+    where
+        F: std::future::Future<Output = ()>,
+        G: std::future::Future<Output = ()>,
+    {
+        let scope = ReadScope {
+            mind: "spc_wren".to_owned(),
+            collection: collection.to_owned(),
+        };
+        let reader = AdmittedReadBinding { binding, admission };
+        drive_probe(reader.search(Some(&scope), "keep", limit), first, second).await
+    }
+
+    /// The authority a served search needs: a registered Mind whose collection holds two published
+    /// and projected documents, each with its own live disclosure record, and the reader's grant.
+    async fn admitted_ranking_fixture() -> (
+        tempfile::TempDir,
+        std::path::PathBuf,
+        Arc<mindcore_knowledge::store::GitDocumentStore>,
+        ProjectionReadBinding,
+        SqlitePool,
+        String,
+    ) {
+        use mindcore_base::boundary::CallerId;
+        use mindcore_base::ids::MindId;
+        use mindcore_spi::knowledge::StageRequest;
+        use spoke_schemas::knowledge_entry::{KnowledgeEntryBody, KnowledgeEntryCanonicalName};
+
+        let dir = tempfile::TempDir::new().expect("temporary root");
+        let authorities = match TenantAuthorities::open(dir.path().join("root")).await {
+            SpokeResult::Ok(authorities) => Arc::new(authorities),
+            SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
+        };
+        let authority = match authorities.for_tenant("acme").await {
+            SpokeResult::Ok(authority) => authority,
+            SpokeResult::Reject(reject) => panic!("acme: {reject:?}"),
+        };
+        let pool = authority.pool.clone();
+        let collection = "mind:spc_wren".to_owned();
+        // The registry row comes first: its collection must not already be occupied.
+        let mut tx = pool.begin().await.expect("begin the Mind");
+        match mindcore_sqlite::minds::create(
+            &mut tx,
+            &mindcore_sqlite::minds::CreateMind {
+                mind_id: Some(MindId::new("spc_wren")),
+                display_name: None,
+                owner: CallerId::new("p_reader"),
+            },
+        )
+        .await
+        {
+            SpokeResult::Ok(_) => {}
+            SpokeResult::Reject(reject) => panic!("the Mind: {reject:?}"),
+        }
+        tx.commit().await.expect("commit the Mind");
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
+        let store = match repos.for_tenant("acme").await {
+            SpokeResult::Ok(store) => store,
+            SpokeResult::Reject(reject) => panic!("the tenant store: {reject:?}"),
+        };
+        for entry_id in ["spec.first", "spec.second"] {
+            let document = DocumentRef {
+                collection: collection.clone(),
+                entry_id: entry_id.to_owned(),
+            };
+            let body = format!(
+                "---\ncanonical_path: docs/{entry_id}.md\nsummary: the alpha revision\n---\n\n\
+                 # {entry_id}\n\n## rule {{#rule kind=policy}}\n\nkeep alpha days.\n"
+            );
+            let attempt = store.begin_attempt().await.expect("an attempt");
+            let staged = store
+                .stage(StageRequest {
+                    document: &document,
+                    path: &format!("docs/{entry_id}.md"),
+                    bytes: body.as_bytes(),
+                    expected_base: None,
+                    attempt: &attempt,
+                })
+                .await
+                .expect("a staged document");
+            store
+                .publish(&attempt, &staged)
+                .await
+                .expect("a published head");
+            let mut tx = pool.begin().await.expect("begin the disclosure row");
+            match mindcore_sqlite::write_entry(
+                &mut tx,
+                &collection,
+                KnowledgeEntry {
+                    adoption_anchor: None,
+                    body: KnowledgeEntryBody::default(),
+                    canonical_name: KnowledgeEntryCanonicalName::try_from(entry_id.to_owned())
+                        .expect("a canonical name"),
+                    created_at: None,
+                    disclosure: None,
+                    entry_id: entry_id.to_owned(),
+                    entry_type: "spec".to_owned(),
+                    extensions: Default::default(),
+                    modules: Default::default(),
+                    owner: None,
+                    revision: None,
+                    schema_version: NonZeroU64::new(1).expect("a non-zero schema"),
+                    source_anchor: None,
+                    status: "confirmed".to_owned(),
+                    updated_at: None,
+                },
+                None,
+            )
+            .await
+            {
+                SpokeResult::Ok(_) => {}
+                SpokeResult::Reject(reject) => panic!("the disclosure row: {reject:?}"),
+            }
+            tx.commit().await.expect("commit the disclosure row");
+        }
+        match crate::entry::catchup::catch_up_collection(&pool, store.as_ref(), &collection).await {
+            SpokeResult::Ok(_) => {}
+            SpokeResult::Reject(reject) => panic!("the projection: {reject:?}"),
+        }
+        let binding = ProjectionReadBinding::new(
+            pool.clone(),
+            store.clone() as Arc<dyn mindcore_spi::knowledge::DocumentStore>,
+        );
+        let database = authority.directory.join("authority.sqlite3");
+        (dir, database, store, binding, pool, collection)
+    }
+
+    /// A concurrent reprojection cannot mix versions into an outline: the statement answers only
+    /// the pinned version, and when the projection has moved the pinned bytes are compiled.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_outline_is_one_pinned_snapshot_under_a_concurrent_reprojection() {
+        use mindcore_spi::knowledge::StageRequest;
+
+        let (_dir, database, store, binding, pool, collection) = admitted_ranking_fixture().await;
+        let document = DocumentRef {
+            collection: collection.clone(),
+            entry_id: "spec.first".to_owned(),
+        };
+        let body = |marker: &str| {
+            format!(
+                "---\ncanonical_path: docs/spec.first.md\nsummary: the {marker} revision\n---\n\n\
+                 # spec.first\n\n## rule {{#rule kind=policy}}\n\nkeep {marker} days.\n"
+            )
+            .into_bytes()
+        };
+        // The fixture published v1; publish v2 and project it, so the head is v2.
+        let attempt = store.begin_attempt().await.expect("an attempt");
+        let second = store
+            .stage(StageRequest {
+                document: &document,
+                path: "docs/spec.first.md",
+                bytes: &body("beta"),
+                expected_base: Some(1),
+                attempt: &attempt,
+            })
+            .await
+            .expect("a staged second version");
+        store
+            .publish(&attempt, &second)
+            .await
+            .expect("the second head");
+        match crate::entry::catchup::catch_up_collection(&pool, store.as_ref(), &collection).await {
+            SpokeResult::Ok(_) => {}
+            SpokeResult::Reject(reject) => panic!("the projection: {reject:?}"),
+        }
+        let admission = SqliteReadAdmission::new(pool.clone(), "p_reader");
+        let served = ServedLayeredRead {
+            binding,
+            admission,
+            mind: "spc_wren".to_owned(),
+            documents: store.clone() as Arc<dyn mindcore_spi::knowledge::DocumentStore>,
+        };
+
+        // The outline holds the fixture pool's only connection inside its read transaction, so the
+        // reprojection lands on a second connection to the same database.
+        let second = mindcore_sqlite::MindStore::open(&database)
+            .await
+            .expect("a second connection");
+        let (arrived, mut reached) = tokio::sync::mpsc::unbounded_channel();
+        let release = Arc::new(tokio::sync::Notify::new());
+        *OUTLINE_PAUSE.lock().expect("the probe") = Some((arrived, release.clone()));
+        let outline = served.outline(&collection, "spec.first", 2, None, B_L1);
+        let reproject = async {
+            let _ = reached.recv().await;
+            // A third version lands while the outline is paused, before its pinned read.
+            let attempt = store.begin_attempt().await.expect("an attempt");
+            let third = store
+                .stage(StageRequest {
+                    document: &document,
+                    path: "docs/spec.first.md",
+                    bytes: &body("gamma"),
+                    expected_base: Some(2),
+                    attempt: &attempt,
+                })
+                .await
+                .expect("a staged third version");
+            store
+                .publish(&attempt, &third)
+                .await
+                .expect("the third head");
+            match crate::entry::catchup::catch_up_collection(
+                &second.pool(),
+                store.as_ref(),
+                &collection,
+            )
+            .await
+            {
+                SpokeResult::Ok(_) => {}
+                SpokeResult::Reject(reject) => panic!("the reprojection: {reject:?}"),
+            }
+            release.notify_one();
+        };
+        let (answer, ()) = tokio::join!(outline, reproject);
+        *OUTLINE_PAUSE.lock().expect("the probe") = None;
+        let view = match answer {
+            Ok(view) => view,
+            Err(error) => panic!("the pinned outline: {error:?}"),
+        };
+        assert!(!view.sections.is_empty(), "the pinned version has sections");
+        assert!(view.sections.iter().all(|entry| entry.handle.version == 2));
+        let handle = view.sections[0].handle.clone();
+        let hydrated = match served
+            .reader()
+            .hydrate(Some(&served.scope(&collection)), &handle)
+            .await
+        {
+            Ok(hydrated) => hydrated,
+            Err(error) => panic!("the pinned hydration: {error:?}"),
+        };
+        assert!(
+            String::from_utf8_lossy(&hydrated.bytes).contains("beta"),
+            "the pinned version's bytes, not the reprojected head's"
+        );
+    }
+
+    /// Retire one document's disclosure record: the authority that admitted it is gone.
+    async fn revoke_disclosure(pool: &SqlitePool, collection: &str, entry_id: &str) {
+        sqlx::query(
+            "UPDATE knowledge_entries SET revoked_at = '2020-01-01T00:00:00Z' \
+             WHERE collection = ? AND entry_id = ?",
+        )
+        .bind(collection)
+        .bind(entry_id)
+        .execute(pool)
+        .await
+        .expect("the revocation");
+    }
+
+    /// A candidate that loses its authorization between the candidate set's build and the ranking
+    /// read cannot shape the page: it may have taken the only limit slot and its tokens were part
+    /// of the ranking, and the per-hit drop cannot restore what it displaced. The served read
+    /// re-derives the complete candidate set at the ranking boundary and refuses instead of
+    /// answering a page that candidate decided.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_candidate_deauthorized_under_the_ranking_read_refuses() {
+        let (_dir, _database, _store, binding, pool, collection) = admitted_ranking_fixture().await;
+        let admission = SqliteReadAdmission::new(pool.clone(), "p_reader");
+        let first_pool = pool.clone();
+        let first_collection = collection.clone();
+        let second_pool = pool.clone();
+        let second_collection = collection.clone();
+        let (answer, report) = admitted_search_paused(
+            &binding,
+            &admission,
+            &collection,
+            1,
+            async move { revoke_disclosure(&first_pool, &first_collection, "spec.first").await },
+            async move { revoke_disclosure(&second_pool, &second_collection, "spec.second").await },
+        )
+        .await;
+        expect_full_interleaving(&report);
+        match answer {
+            Err(KnowledgeError::ViewStale) => {}
+            other => panic!("a deauthorized candidate must refuse the page: {other:?}"),
+        }
+    }
+
+    /// Every scenario's refusal is only evidence when the interleaving actually happened: both
+    /// pauses fired and both mutations ran to completion, so the ranking read saw the first
+    /// mutation committed and the witnessing pass saw the second.
+    fn expect_full_interleaving(report: &ProbeReport) {
+        assert_eq!(
+            report,
+            &ProbeReport {
+                pauses: 2,
+                mutations: 2,
+            },
+            "the search refused before the drop/rebuild/restore interleaving completed"
+        );
+    }
+
+    /// A second version with the same section id and different tokens and spans.
+    async fn reprojection_under_ranking_refuses() {
+        use mindcore_spi::knowledge::StageRequest;
+
+        let (_dir, store, binding, pool, document) = ranking_fixture().await;
+        let attempt = store.begin_attempt().await.expect("an attempt");
+        let (answer, report) = search_paused(
+            binding,
+            &document,
+            async {
+                let second = store
+                    .stage(StageRequest {
+                        document: &document,
+                        path: "docs/spec.rules.md",
+                        bytes: &bytes("beta"),
+                        expected_base: Some(1),
+                        attempt: &attempt,
+                    })
+                    .await
+                    .expect("a staged second version");
+                store
+                    .publish(&attempt, &second)
+                    .await
+                    .expect("the second head");
+                match crate::entry::catchup::catch_up_collection(
+                    &pool,
+                    store.as_ref(),
+                    &document.collection,
+                )
+                .await
+                {
+                    SpokeResult::Ok(_) => {}
+                    SpokeResult::Reject(reject) => panic!("the second projection: {reject:?}"),
+                }
+            },
+            async {},
+        )
+        .await;
+        expect_full_interleaving(&report);
+        match answer {
+            Err(KnowledgeError::ViewStale) => {}
+            other => panic!(
+                "a reprojection under the ranking read must refuse, not mix versions: {other:?}"
+            ),
+        }
+    }
+
+    /// A same-version, same-commit rebuild that changes the section's kind: the digest must catch
+    /// it, because retrieval drops reserved hard-rule kinds before scoring.
+    async fn kind_rebuild_under_ranking_refuses() {
+        use mindcore_sqlite::projection::{read_document, replace_document, ProjectionRows};
+
+        let (_dir, _store, binding, pool, document) = ranking_fixture().await;
+        let (answer, report) = search_paused(
+            binding,
+            &document,
+            async {
+                let stored =
+                    match read_document(&pool, &document.collection, &document.entry_id).await {
+                        SpokeResult::Ok(Some(stored)) => stored,
+                        SpokeResult::Ok(None) => panic!("the fixture's projection"),
+                        SpokeResult::Reject(reject) => panic!("the projection read: {reject:?}"),
+                    };
+                let cursor = stored.cursor.expect("the fixture's cursor");
+                let mut rows = ProjectionRows {
+                    document: stored.document,
+                    sections: stored.sections,
+                    document_index: stored.document_index,
+                    section_index: stored.section_index,
+                    vectors: stored.vectors,
+                };
+                for section in &mut rows.sections {
+                    section.kind = "rule".to_owned();
+                }
+                match replace_document(&pool, Some(&cursor.fence()), &rows).await {
+                    SpokeResult::Ok(true) => {}
+                    SpokeResult::Ok(false) => panic!("the kind rebuild was fenced out"),
+                    SpokeResult::Reject(reject) => panic!("the kind rebuild: {reject:?}"),
+                }
+            },
+            async {},
+        )
+        .await;
+        expect_full_interleaving(&report);
+        match answer {
+            Err(KnowledgeError::ViewStale) => {}
+            other => {
+                panic!("a same-version kind rebuild under the ranking read must refuse: {other:?}")
+            }
+        }
+    }
+
+    /// Round 3: an A→B→A restore. The excluded kind is in place during the ranking read and the
+    /// admitted kind is back before the witnessing pass, so every content hash matches and only
+    /// the rebuild stamps differ. The read must still refuse.
+    async fn aba_restore_under_ranking_refuses() {
+        use mindcore_sqlite::projection::{read_document, replace_document, ProjectionRows};
+
+        let (_dir, _store, binding, pool, document) = ranking_fixture().await;
+        let stored = match read_document(&pool, &document.collection, &document.entry_id).await {
+            SpokeResult::Ok(Some(stored)) => stored,
+            SpokeResult::Ok(None) => panic!("the fixture's projection"),
+            SpokeResult::Reject(reject) => panic!("the projection read: {reject:?}"),
+        };
+        let fence = stored.cursor.expect("the fixture's cursor").fence();
+        let mut excluded = ProjectionRows {
+            document: stored.document.clone(),
+            sections: stored.sections.clone(),
+            document_index: stored.document_index.clone(),
+            section_index: stored.section_index.clone(),
+            vectors: stored.vectors.clone(),
+        };
+        for section in &mut excluded.sections {
+            section.kind = "rule".to_owned();
+        }
+        let admitted = ProjectionRows {
+            document: stored.document,
+            sections: stored.sections,
+            document_index: stored.document_index,
+            section_index: stored.section_index,
+            vectors: stored.vectors,
+        };
+        let (answer, report) = search_paused(
+            binding,
+            &document,
+            async {
+                match replace_document(&pool, Some(&fence), &excluded).await {
+                    SpokeResult::Ok(true) => {}
+                    other => panic!("the flip to the excluded kind: {other:?}"),
+                }
+            },
+            async {
+                match replace_document(&pool, Some(&fence), &admitted).await {
+                    SpokeResult::Ok(true) => {}
+                    other => panic!("the restore to the admitted kind: {other:?}"),
+                }
+            },
+        )
+        .await;
+        expect_full_interleaving(&report);
+        match answer {
+            Err(KnowledgeError::ViewStale) => {}
+            other => panic!(
+                "an A→B→A restore under the ranking read must refuse, not answer the gap: \
+                 {other:?}"
+            ),
+        }
+    }
+
+    /// Round 4: a rebuild's drop-and-replay reset. The drop commits before the ranking read, so
+    /// ranking sees nothing, and the replay recreates the identical document before the witnessing
+    /// pass. The read must refuse: a drop may reset the cursor, never the stamp.
+    async fn drop_replay_under_ranking_refuses() {
+        use mindcore_sqlite::projection::{
+            drop_derived, read_document, replace_document, ProjectionRows,
+        };
+
+        let (_dir, _store, binding, pool, document) = ranking_fixture().await;
+        let stored = match read_document(&pool, &document.collection, &document.entry_id).await {
+            SpokeResult::Ok(Some(stored)) => stored,
+            SpokeResult::Ok(None) => panic!("the fixture's projection"),
+            SpokeResult::Reject(reject) => panic!("the projection read: {reject:?}"),
+        };
+        let rows = ProjectionRows {
+            document: stored.document,
+            sections: stored.sections,
+            document_index: stored.document_index,
+            section_index: stored.section_index,
+            vectors: stored.vectors,
+        };
+        let (answer, report) = search_paused(
+            binding,
+            &document,
+            async {
+                match drop_derived(&pool).await {
+                    SpokeResult::Ok(dropped) => {
+                        assert!(
+                            dropped.contains(&"projection_cursors".to_owned()),
+                            "the drop took the cursors: {dropped:?}"
+                        );
+                    }
+                    SpokeResult::Reject(reject) => panic!("the drop: {reject:?}"),
+                }
+            },
+            async {
+                match replace_document(&pool, None, &rows).await {
+                    SpokeResult::Ok(true) => {}
+                    other => panic!("the replay: {other:?}"),
+                }
+            },
+        )
+        .await;
+        expect_full_interleaving(&report);
+        match answer {
+            Err(KnowledgeError::ViewStale) => {}
+            other => panic!(
+                "a drop-and-replay under the ranking read must refuse, not answer the gap: \
+                 {other:?}"
+            ),
+        }
+    }
+
+    /// One canonical document whose `marker` revision carries distinct tokens and spans, so a
+    /// mixed version is visible in the answer.
+    fn bytes(marker: &str) -> Vec<u8> {
+        format!(
+            "---\ncanonical_path: docs/spec.rules.md\nsummary: the {marker} revision\n---\n\n\
+             # spec.rules\n\n## rule {{#rule kind=policy}}\n\nkeep {marker} days.\n"
+        )
+        .into_bytes()
     }
 }

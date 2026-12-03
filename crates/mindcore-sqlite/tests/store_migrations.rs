@@ -356,8 +356,8 @@ async fn a_database_that_applied_0006_takes_0007_and_0008() {
             .expect("read the applied versions after the open");
     assert_eq!(
         applied,
-        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
-        "0007, 0008, 0009 and 0010 applied on top of the already-applied 0006"
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
+        "everything appended after the base applied"
     );
     // The table 0007 adds exists and starts empty.
     let pending: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM projection_refresh_pending")
@@ -444,8 +444,8 @@ async fn a_database_that_applied_0007_takes_0008() {
             .expect("read the applied versions after the open");
     assert_eq!(
         applied,
-        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
-        "0008, 0009 and 0010 applied on top of the already-applied 0007"
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
+        "everything appended after the base applied"
     );
 
     let revoked: i64 = sqlx::query_scalar(
@@ -504,5 +504,88 @@ async fn a_database_that_applied_0007_takes_0008() {
     .await
     .expect("the carrier lookup index exists");
     assert_eq!(carrier_index, 1, "0008 indexes the carrier guard lookup");
+    store.close().await;
+}
+
+/// F-009: a projection that was already current before `0014` carries no metadata in its index
+/// rows, and catch-up would answer `Current` for it. The migration marks the cursor not ready, so
+/// the next catch-up reindexes the head from its pinned bytes instead of serving the defaults.
+#[tokio::test]
+async fn a_projection_current_before_0014_is_marked_for_reindex() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let path = temp.path().join("mindcore.db");
+    let embedded = sqlx::migrate!("./migrations");
+    assert_published_bytes(&embedded);
+    let published = sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(
+            embedded
+                .migrations
+                .iter()
+                .filter(|migration| migration.version <= 12)
+                .cloned()
+                .collect(),
+        ),
+        ignore_missing: true,
+        ..embedded
+    };
+    let pool = raw_pool(&path).await;
+    published.run(&pool).await.expect("write a 0013 database");
+    let commit = "a".repeat(40);
+    let digest = "b".repeat(32);
+    sqlx::query(
+        "INSERT INTO documents \
+         (collection, entry_id, path, version, commit_sha, compiler, section_count, span_digest) \
+         VALUES ('mind:wren', 'spec.tagged', 'docs/spec.tagged.md', 1, ?1, \
+                 'canonical-knowledge/2', 1, ?2)",
+    )
+    .bind(&commit)
+    .bind(&digest)
+    .execute(&pool)
+    .await
+    .expect("the document row");
+    sqlx::query(
+        "INSERT INTO document_index (collection, entry_id, title, summary, tokens) \
+         VALUES ('mind:wren', 'spec.tagged', 'spec.tagged', 'the tagged revision', '{}')",
+    )
+    .execute(&pool)
+    .await
+    .expect("the pre-0014 index row");
+    sqlx::query(
+        "INSERT INTO projection_cursors \
+         (collection, entry_id, projected_version, projected_commit, compiler_version, \
+          index_ready, rebuild_seq) \
+         VALUES ('mind:wren', 'spec.tagged', 1, ?1, 'canonical-knowledge/2', 1, 1)",
+    )
+    .bind(&commit)
+    .execute(&pool)
+    .await
+    .expect("the ready cursor");
+    pool.close().await;
+
+    let store = MindStore::open(&path)
+        .await
+        .expect("a 0013 database opens and takes 0014");
+    let ready: i64 = sqlx::query_scalar(
+        "SELECT index_ready FROM projection_cursors \
+         WHERE collection = 'mind:wren' AND entry_id = 'spec.tagged'",
+    )
+    .fetch_one(&store.pool())
+    .await
+    .expect("the cursor row");
+    assert_eq!(
+        ready, 0,
+        "0014 marks a pre-existing projection for reindex, so its defaults are never served"
+    );
+    let kind: Option<String> = sqlx::query_scalar(
+        "SELECT kind FROM document_index \
+         WHERE collection = 'mind:wren' AND entry_id = 'spec.tagged'",
+    )
+    .fetch_one(&store.pool())
+    .await
+    .expect("the index row");
+    assert!(
+        kind.is_none(),
+        "the old row keeps its values until the reindex rewrites it"
+    );
     store.close().await;
 }

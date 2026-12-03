@@ -401,6 +401,7 @@ struct AdmittedFrame<'a> {
     session: &'a FrameComposition,
     decision: FrameAdmissionDecision,
     content: mindcore_spi::frame::FrameContent,
+    mind: String,
 }
 
 #[async_trait::async_trait]
@@ -414,6 +415,61 @@ impl mindcore_spi::frame::FrameSession for FrameComposition {
         mind_id: &str,
     ) -> Result<Box<dyn mindcore_spi::frame::FrameSnapshot + '_>, mindcore_spi::SpiError> {
         let authorization_time = self.clock.now();
+        // The admitted layered read set, before the decision and again after it: a disclosure
+        // retired in between moves it, and the frame refuses instead of admitting content the
+        // caller may no longer see. The scope's collection is the Mind's registered one.
+        let collection = match admitted_mind_at(
+            &self.authority.pool,
+            self.principal.principal_id.as_str(),
+            mind_id,
+            authorization_time,
+        )
+        .await
+        {
+            Ok(mind) => mind.collection,
+            Err(reject) => return Err(mindcore_spi::SpiError::Settlement(reject)),
+        };
+        // The caller's `knowledge_read` grant is verified before the catch-up attempt: a catch-up
+        // is a write. The check and the write are separate transactions, so a revocation in
+        // between can still race; the release checkpoint catches it. The decision re-runs the check.
+        let mut tx = match self.authority.pool.begin().await {
+            Ok(tx) => tx,
+            Err(_) => return Err(frame_spi_error()),
+        };
+        if let SpokeResult::Reject(reject) = authorize_knowledge_at(
+            &mut tx,
+            self.principal.principal_id.as_str(),
+            &SpaceId::new(mind_id),
+            &["knowledge_read"],
+            authorization_time,
+        )
+        .await
+        {
+            return Err(mindcore_spi::SpiError::Settlement(reject));
+        }
+        if tx.commit().await.is_err() {
+            return Err(frame_spi_error());
+        }
+        // The collection's projection must exist before the first snapshot: the decision ensures
+        // it too, and a projection created between the two derivations would read as a moved set.
+        if let SpokeResult::Reject(reject) = MindKnowledgePort::ensure_collection(
+            &self.authority.pool,
+            self.documents.as_ref(),
+            &collection,
+        )
+        .await
+        {
+            return Err(mindcore_spi::SpiError::Settlement(reject));
+        }
+        let scope = mindcore_spi::knowledge::ReadScope {
+            mind: mind_id.to_owned(),
+            collection: collection.clone(),
+        };
+        let admission = mindcore_spoke::SqliteReadAdmission::new(
+            self.authority.pool.clone(),
+            self.principal.principal_id.as_str().to_owned(),
+        );
+        let before = admitted_read_set(&admission, &scope, authorization_time).await?;
         let decision = match self
             .admit_frame_content_at(mind_id, authorization_time)
             .await
@@ -483,6 +539,18 @@ impl mindcore_spi::frame::FrameSession for FrameComposition {
             })
             .collect();
         conflicts.extend(decision.fact_conflicts.iter().cloned());
+        // Test-only: a unit test retires a disclosure here, between the decision and the snapshot.
+        #[cfg(test)]
+        if let Some((arrived, release)) = admission_probe() {
+            let _ = arrived.send(());
+            release.notified().await;
+        }
+        let read_set = admitted_read_set(&admission, &scope, self.clock.now()).await?;
+        if read_set != before {
+            // A disclosure moved between the decision and the snapshot: the frame would carry
+            // content the caller may no longer see.
+            return Err(moved_frame());
+        }
         let content = mindcore_spi::frame::FrameContent {
             collection: decision.collection.clone(),
             grant_snapshot,
@@ -491,11 +559,13 @@ impl mindcore_spi::frame::FrameSession for FrameComposition {
             suppressed,
             conflicts,
             unanchored: decision.unanchored_facts.clone(),
+            read_set,
         };
         Ok(Box::new(AdmittedFrame {
             session: self,
             decision,
             content,
+            mind: mind_id.to_owned(),
         }))
     }
 }
@@ -595,6 +665,91 @@ impl mindcore_spi::frame::FrameSnapshot for AdmittedFrame<'_> {
                 .collect())
         }
     }
+
+    /// The release checkpoint over the served read's live authority: the admission port re-derives
+    /// the Mind's read set for this frame's collection, so a `knowledge_read` grant revoked,
+    /// expired or narrowed between admission and release refuses here, before any rule, procedure
+    /// or item body is released. The clock is the host clock, never the caller's assembly time.
+    async fn revalidate_release(&self) -> Result<(), mindcore_spi::SpiError> {
+        let admission = mindcore_spoke::SqliteReadAdmission::new(
+            self.session.authority.pool.clone(),
+            self.session.principal.principal_id.as_str().to_owned(),
+        );
+        admission
+            .release(
+                &self.mind,
+                &self.content.collection,
+                self.session.clock.now(),
+            )
+            .await
+            .map_err(knowledge_refusal)?;
+        // Re-derive the admitted versioned read set: a document that left disclosure after the
+        // release window's admission moves it, and the frame is refused rather than released.
+        let live = admitted_read_set(
+            &admission,
+            &mindcore_spi::knowledge::ReadScope {
+                mind: self.mind.clone(),
+                collection: self.content.collection.clone(),
+            },
+            self.session.clock.now(),
+        )
+        .await?;
+        if live != self.content.read_set {
+            return Err(moved_frame());
+        }
+        Ok(())
+    }
+}
+
+/// The refusal a frame whose snapshot moved gives: retry assembly.
+fn moved_frame() -> mindcore_spi::SpiError {
+    mindcore_spi::SpiError::Settlement(SpokeReject {
+        code: SpokeRejectCode::RevisionConflict,
+        message: "frame snapshot moved; retry assembly".into(),
+        details: None,
+    })
+}
+
+/// The admitted layered read set of one frame collection, from the served admission port: the
+/// disclosed documents at their projected heads, ordered by `(collection, entry_id)`. Admission
+/// derives it, and the release checkpoint derives it again.
+async fn admitted_read_set(
+    admission: &mindcore_spoke::SqliteReadAdmission,
+    scope: &mindcore_spi::knowledge::ReadScope,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<Vec<(String, String, u64)>, mindcore_spi::SpiError> {
+    let mut set: Vec<(String, String, u64)> = admission
+        .candidates_at(scope, now)
+        .await
+        .map_err(knowledge_refusal)?
+        .into_iter()
+        .filter(|version| version.document.collection == scope.collection)
+        .map(|version| {
+            (
+                version.document.collection,
+                version.document.entry_id,
+                version.version,
+            )
+        })
+        .collect();
+    set.sort();
+    Ok(set)
+}
+
+/// A served-read refusal as the frame's answer: a capability or absence refusal is the plain
+/// admission refusal; anything else is the fixed storage error.
+fn knowledge_refusal(error: mindcore_spi::knowledge::KnowledgeError) -> mindcore_spi::SpiError {
+    match error {
+        mindcore_spi::knowledge::KnowledgeError::CapabilityUnavailable(_)
+        | mindcore_spi::knowledge::KnowledgeError::NotFound(_) => {
+            mindcore_spi::SpiError::Settlement(SpokeReject {
+                code: SpokeRejectCode::NotAuthorized,
+                message: "knowledge scope not authorized".into(),
+                details: None,
+            })
+        }
+        _ => frame_spi_error(),
+    }
 }
 
 fn frame_spi_error() -> mindcore_spi::SpiError {
@@ -603,6 +758,24 @@ fn frame_spi_error() -> mindcore_spi::SpiError {
         message: "knowledge storage is unavailable".into(),
         details: None,
     })
+}
+
+/// Test-only: the pause between the admission decision and the read-set snapshot.
+#[cfg(test)]
+type AdmissionProbe = (
+    tokio::sync::mpsc::UnboundedSender<()>,
+    Arc<tokio::sync::Notify>,
+);
+
+#[cfg(test)]
+static ADMISSION_PAUSE: std::sync::Mutex<Option<AdmissionProbe>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+fn admission_probe() -> Option<AdmissionProbe> {
+    ADMISSION_PAUSE
+        .lock()
+        .ok()
+        .and_then(|installed| installed.clone())
 }
 
 #[cfg(test)]
@@ -647,6 +820,238 @@ mod tests {
         };
         assert_eq!(composition.authority().tenant, "acme");
         assert_eq!(composition.principal().principal_id.as_str(), "test");
+    }
+
+    /// A caller whose grant lacks `knowledge_read` is refused before the catch-up attempt. This
+    /// covers the no-grant path only; a revocation between the check and the write is the release
+    /// checkpoint's race, documented above.
+    #[tokio::test]
+    async fn an_unauthorized_caller_causes_no_projection_write() {
+        use mindcore_base::boundary::CallerId;
+        use mindcore_base::ids::MindId;
+        use mindcore_spi::frame::FrameSession;
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let authorities = Arc::new(
+            match TenantAuthorities::open(temp.path().join("root")).await {
+                SpokeResult::Ok(value) => value,
+                SpokeResult::Reject(error) => panic!("{error:?}"),
+            },
+        );
+        let authority = match authorities.for_tenant("acme").await {
+            SpokeResult::Ok(value) => value,
+            SpokeResult::Reject(error) => panic!("{error:?}"),
+        };
+        let _store =
+            mindcore_sqlite::MindStore::open(&authority.directory.join("authority.sqlite3"))
+                .await
+                .unwrap();
+        let mut tx = authority.pool.begin().await.unwrap();
+        match mindcore_sqlite::minds::create(
+            &mut tx,
+            &mindcore_sqlite::minds::CreateMind {
+                mind_id: Some(MindId::new("mind")),
+                display_name: None,
+                owner: CallerId::new("test"),
+            },
+        )
+        .await
+        {
+            SpokeResult::Ok(_) => {}
+            SpokeResult::Reject(reject) => panic!("{reject:?}"),
+        }
+        tx.commit().await.unwrap();
+        let collection = mindcore_sqlite::minds::knowledge_collection_of(&MindId::new("mind"));
+        // A document the collection's catch-up would project, if it were ever allowed to run.
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
+        let documents = match repos.for_tenant("acme").await {
+            SpokeResult::Ok(store) => store,
+            SpokeResult::Reject(reject) => panic!("{reject:?}"),
+        };
+        let document = DocumentRef {
+            collection: collection.clone(),
+            entry_id: "spec.doc".into(),
+        };
+        let attempt = documents.begin_attempt().await.unwrap();
+        let staged = documents
+            .stage(StageRequest {
+                document: &document,
+                path: "docs/spec.doc.md",
+                bytes: b"---\ncanonical_path: docs/spec.doc.md\nsummary: Spec\n---\n\n# Spec\n\n## Rule {#rule kind=rule}\n\nKeep this.\n",
+                expected_base: None,
+                attempt: &attempt,
+            })
+            .await
+            .unwrap();
+        documents.publish(&attempt, &staged).await.unwrap();
+        // The caller keeps a live grant, but not `knowledge_read`.
+        sqlx::query(
+            "UPDATE memory_grants SET capabilities_json = '[\"recall\"]' \
+             WHERE space_id = 'mind' AND principal_id = 'test'",
+        )
+        .execute(&authority.pool)
+        .await
+        .expect("the narrowed grant");
+
+        let composition =
+            match FrameComposition::for_authenticated_principal(principal("acme"), &repos).await {
+                SpokeResult::Ok(value) => value,
+                SpokeResult::Reject(error) => panic!("{error:?}"),
+            };
+        match composition.admit("mind").await {
+            Err(mindcore_spi::SpiError::Settlement(refusal)) => {
+                assert_eq!(refusal.code, SpokeRejectCode::NotAuthorized)
+            }
+            Ok(_) => panic!("a caller without knowledge_read must be refused"),
+            Err(other) => panic!("{other:?}"),
+        }
+        let projected: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM documents WHERE collection = ?")
+                .bind(&collection)
+                .fetch_one(&authority.pool)
+                .await
+                .expect("the projection count");
+        assert_eq!(
+            projected, 0,
+            "an unauthorized caller must not cause a projection write"
+        );
+    }
+
+    /// SEC-01: a disclosure retired between the admission decision and the read-set snapshot
+    /// refuses the frame, instead of admitting content the caller may no longer see.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_retirement_between_the_decision_and_the_snapshot_refuses() {
+        use mindcore_base::boundary::CallerId;
+        use mindcore_base::ids::MindId;
+        use mindcore_spi::frame::FrameSession;
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let authorities = Arc::new(
+            match TenantAuthorities::open(temp.path().join("root")).await {
+                SpokeResult::Ok(value) => value,
+                SpokeResult::Reject(error) => panic!("{error:?}"),
+            },
+        );
+        let authority = match authorities.for_tenant("acme").await {
+            SpokeResult::Ok(value) => value,
+            SpokeResult::Reject(error) => panic!("{error:?}"),
+        };
+        let _store =
+            mindcore_sqlite::MindStore::open(&authority.directory.join("authority.sqlite3"))
+                .await
+                .unwrap();
+        let mut tx = authority.pool.begin().await.unwrap();
+        match mindcore_sqlite::minds::create(
+            &mut tx,
+            &mindcore_sqlite::minds::CreateMind {
+                mind_id: Some(MindId::new("mind")),
+                display_name: None,
+                owner: CallerId::new("test"),
+            },
+        )
+        .await
+        {
+            SpokeResult::Ok(_) => {}
+            SpokeResult::Reject(reject) => panic!("{reject:?}"),
+        }
+        tx.commit().await.unwrap();
+        let collection = mindcore_sqlite::minds::knowledge_collection_of(&MindId::new("mind"));
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
+        let documents = match repos.for_tenant("acme").await {
+            SpokeResult::Ok(store) => store,
+            SpokeResult::Reject(reject) => panic!("{reject:?}"),
+        };
+        let document = DocumentRef {
+            collection: collection.clone(),
+            entry_id: "spec.doc".into(),
+        };
+        let attempt = documents.begin_attempt().await.unwrap();
+        let staged = documents
+            .stage(StageRequest {
+                document: &document,
+                path: "docs/spec.doc.md",
+                bytes: b"---\ncanonical_path: docs/spec.doc.md\nsummary: Spec\n---\n\n# Spec\n\n## Rule {#rule kind=rule}\n\nKeep this.\n",
+                expected_base: None,
+                attempt: &attempt,
+            })
+            .await
+            .unwrap();
+        documents.publish(&attempt, &staged).await.unwrap();
+        match mindcore_spoke::entry::catchup::catch_up_collection(
+            &authority.pool,
+            documents.as_ref(),
+            &collection,
+        )
+        .await
+        {
+            SpokeResult::Ok(_) => {}
+            SpokeResult::Reject(reject) => panic!("{reject:?}"),
+        }
+        let mut tx = authority.pool.begin().await.unwrap();
+        match mindcore_sqlite::write_entry(
+            &mut tx,
+            &collection,
+            spoke_schemas::KnowledgeEntry {
+                adoption_anchor: None,
+                body: spoke_schemas::knowledge_entry::KnowledgeEntryBody::default(),
+                canonical_name:
+                    spoke_schemas::knowledge_entry::KnowledgeEntryCanonicalName::try_from(
+                        "spec.doc".to_owned(),
+                    )
+                    .expect("a canonical name"),
+                created_at: None,
+                disclosure: None,
+                entry_id: "spec.doc".to_owned(),
+                entry_type: "spec".to_owned(),
+                extensions: Default::default(),
+                modules: Default::default(),
+                owner: None,
+                revision: None,
+                schema_version: std::num::NonZeroU64::new(1).expect("a non-zero schema"),
+                source_anchor: None,
+                status: "confirmed".to_owned(),
+                updated_at: None,
+            },
+            None,
+        )
+        .await
+        {
+            SpokeResult::Ok(_) => {}
+            SpokeResult::Reject(reject) => panic!("{reject:?}"),
+        }
+        tx.commit().await.unwrap();
+
+        let composition =
+            match FrameComposition::for_authenticated_principal(principal("acme"), &repos).await {
+                SpokeResult::Ok(value) => value,
+                SpokeResult::Reject(error) => panic!("{error:?}"),
+            };
+        let (arrived, mut reached) = tokio::sync::mpsc::unbounded_channel();
+        let release = Arc::new(tokio::sync::Notify::new());
+        *ADMISSION_PAUSE.lock().expect("the probe") = Some((arrived, release.clone()));
+        let admit = composition.admit("mind");
+        let retire = async {
+            let _ = reached.recv().await;
+            sqlx::query(
+                "UPDATE knowledge_entries SET revoked_at = '2020-01-01T00:00:00Z' \
+                 WHERE collection = ? AND entry_id = ?",
+            )
+            .bind(&collection)
+            .bind("spec.doc")
+            .execute(&authority.pool)
+            .await
+            .unwrap();
+            release.notify_one();
+        };
+        let (answer, ()) = tokio::join!(admit, retire);
+        *ADMISSION_PAUSE.lock().expect("the probe") = None;
+        match answer {
+            Err(mindcore_spi::SpiError::Settlement(refusal)) => {
+                assert_eq!(refusal.code, SpokeRejectCode::RevisionConflict)
+            }
+            Ok(_) => panic!("a retirement between the decision and the snapshot must refuse"),
+            Err(other) => panic!("{other:?}"),
+        }
     }
 
     #[tokio::test]
@@ -740,6 +1145,9 @@ mod tests {
                 title: "entry".into(),
                 summary: String::new(),
                 tokens: "{}".into(),
+                kind: None,
+                tags: Vec::new(),
+                byte_size: 0,
             }),
             section_index: vec![SectionIndexRow {
                 section_id: "section".into(),

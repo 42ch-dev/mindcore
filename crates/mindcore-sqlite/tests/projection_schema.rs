@@ -60,6 +60,9 @@ fn projection(version: u64, commit: &str) -> ProjectionRows {
             title: "Spec A".to_string(),
             summary: "the a document".to_string(),
             tokens: r#"{"a":[0],"spec":[1]}"#.to_string(),
+            kind: None,
+            tags: Vec::new(),
+            byte_size: 0,
         }),
         section_index: vec![SectionIndexRow {
             section_id: format!("s{version}"),
@@ -124,7 +127,16 @@ async fn the_seven_derived_tables_carry_the_declared_columns() {
         ),
         (
             "document_index",
-            vec!["collection", "entry_id", "title", "summary", "tokens"],
+            vec![
+                "collection",
+                "entry_id",
+                "title",
+                "summary",
+                "tokens",
+                "kind",
+                "tags",
+                "byte_size",
+            ],
         ),
         (
             "section_index",
@@ -152,6 +164,7 @@ async fn the_seven_derived_tables_carry_the_declared_columns() {
                 "projected_commit",
                 "compiler_version",
                 "index_ready",
+                "rebuild_seq",
             ],
         ),
         ("projection_meta", vec!["key", "value", "updated_at"]),

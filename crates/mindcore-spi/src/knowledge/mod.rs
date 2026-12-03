@@ -64,7 +64,7 @@ pub enum KnowledgeError {
 ///
 /// The identity is the two fields, never a joined spelling: `("a/b", "c")` and
 /// `("a", "b/c")` are distinct documents that both print as `a/b/c`.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
 pub struct DocumentRef {
     pub collection: String,
     pub entry_id: String,
@@ -349,7 +349,7 @@ pub struct Violation {
 }
 
 /// A pinned handle to a section span: names bytes, not a live view.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct SectionHandle {
     pub document: DocumentRef,
     pub version: u64,
@@ -661,6 +661,14 @@ impl AdmittedReadBinding<'_> {
             .binding
             .search(scope, &candidates, query, limit)
             .await?;
+        // The ranking boundary re-derives the complete candidate set on live authority. A
+        // candidate that lost its grant, collection or disclosure after the set was built may
+        // have ranked, taken a limit slot or shaped the lexical statistics, and dropping its hit
+        // below cannot restore what it displaced — so a set that moved refuses the page instead
+        // of answering one shaped by it.
+        if self.admission.candidates(scope).await? != candidates {
+            return Err(KnowledgeError::ViewStale);
+        }
         let mut visible = Vec::new();
         for hit in hits {
             let target = DocumentVersion {

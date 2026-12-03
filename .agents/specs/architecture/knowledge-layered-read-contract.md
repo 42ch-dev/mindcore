@@ -2,7 +2,7 @@
 
 ## Scope
 
-This contract defines the SPI admission boundary and the lifecycle rules for layered Knowledge reads. It does not assert served integration.
+This contract defines the SPI admission boundary and the lifecycle rules for layered Knowledge reads, and names the served implementation that installs it. It does not define frame assembly or the protocol surface above the served read: the release checkpoint it names is a consumption-lifecycle rule that frame assembly calls at its boundary, not a description of how a frame is assembled.
 
 ## Current state
 
@@ -10,9 +10,9 @@ This contract defines the SPI admission boundary and the lifecycle rules for lay
 
 Current-view and findings requests carry the exact document version to admission and to the provider. A current-view provider refuses `ViewStale` if its head has moved, and `NotFound` if the requested version is ahead of the head or the document is a tombstone; findings must be read from the admitted version, never from a later head. The wrapper refuses a view or finding that names a different version.
 
-Post-filtering alone cannot protect ranking or limits from hidden candidates. The host must generate the admitted candidate set before retrieval, and a search provider must rank and limit only that set. The contract defines those obligations; production candidate generation and ranking isolation are not implemented here.
+Post-filtering alone cannot protect ranking or limits from hidden candidates. The host generates the admitted candidate set before retrieval: the Mind's registered collection plus only the shared containers a `shared_collection_access` row grants it, at their projected heads, minus every document whose own disclosure record is missing, retired, or declares `owner-private` to another viewpoint. A projected document with no disclosure record is absent-like, exactly as a hidden one is. The served binding ranks and limits inside that set, per collection, so a hidden candidate never takes a rank slot, and it repeats the facts pass after ranking: a reprojection that moved a version, tokens or span between the two reads refuses the search (`ViewStale`) instead of scoring one version under another version's handle. Candidate generation, ranking isolation and the projection-backed binding live in `mindcore-sqlite::knowledge` and `mindcore-spoke::served_knowledge`, outside this contract. The candidate derivation reads the grant, the read set and every disclosed head in one transaction, the ranking statement is bound to those admitted `(entry, version)` pairs so no row outside the set is read, and the admitted wrapper re-derives the complete set at the ranking boundary: a candidate that lost its grant, collection or disclosure after the set was built may have ranked, taken a limit slot or shaped the lexical statistics, so a moved set refuses the page (`ViewStale`) instead of answering one it decided.
 
-The host's authority must require a live `knowledge_read` grant for the named Mind and admit the Mind's own collection plus only its explicitly authorized shared collections. Each requested item and version must pass disclosure. A hidden item is indistinguishable from an absent one; no scope is inferred from a shared collection. The host must install the boundary on every served read and revalidate live authority in the frame release transaction. Neither served installation nor release revalidation is implemented by this SPI contract.
+The host's authority requires a live `knowledge_read` grant for the named Mind and admits the Mind's own collection plus only its explicitly authorized shared collections. Each requested item and version passes disclosure — collection membership, the document's own entry-level disclosure, and the projected head at or ahead of the pinned version — before ranking, at hydration, and again when a version set is released. A hidden item is indistinguishable from an absent one; no scope is inferred from a shared collection. The served path installs the boundary on every read and exposes three served surfaces beyond search and hydration, each admitted through the same port and read from the projection only, never carrying body prose: the L0 document cards (node and document kind, canonical path, title, tags, summary, id, version, section count and size), ranked from the document-level index rather than row order; the container L1 answer — the container's own derived card (path, parent, name, depth, the agreed `kind`, the child count and a summary of that count, bounded independently of the corpus) plus its one-level direct children from the existing path derivation, in `(canonical_path, entry_id)` order — bounded by `B_L1` with a continuation carrying both ordering fields; and the document L1 outline, in position order, each entry carrying its complete pinned handle and byte size, bounded by `B_L1` with an omitted count and a continuation position, and answering the fixed oversized descriptor (entry id, kind, byte size, `oversized`, handle) plus a continuation past the skipped entry when a first entry alone cannot fit. A caller's budget is clamped to `B_L1` and charges the whole serialized page — envelope, flags, omitted count, continuation and entries — so no answer exceeds the declared budget, and a page whose envelope cannot fit refuses even when no entry remains. No page reports truncation without a continuation: one that cannot carry its first child refuses the same way, because a container child is navigation with no body to hydrate and no descriptor to emit. The fit is incremental: each entry is encoded once and only the small envelope is re-encoded per candidate count. A layer card is served only from a ready projection: an admitted document whose cursor is missing, not ready, or naming another version, commit or compiler refuses the read (`ViewStale`) instead of serving the migration's defaults, and the owning catch-up reindexes it before the caller retries. A budget below even the descriptor refuses as the caller's budget, never as the document's size. The served path also exposes two re-admission primitives, one for a frame's complete version set and one for a releasing frame's read set. The release checkpoint is `FrameSnapshot::revalidate_release`, which `mindcore_spi::frame::revalidate` runs after content, rules, memory and document heads and before assembly returns. The runtime's `FrameSnapshot` implementation reaches the served admission port, which re-derives the Mind's admitted collections and re-checks the `knowledge_read` grant at the host clock in one transaction; a grant revoked, expired or narrowed between admission and release refuses the frame with no rule body. The default `FrameSnapshot` refuses, so a second `FrameSnapshot` implementer cannot inherit an accept; only a snapshot that overrides the checkpoint releases a frame.
 
 ## Invariants
 
@@ -36,11 +36,24 @@ The host's authority must require a live `knowledge_read` grant for the named Mi
 - `crates/mindcore-spi/src/retrieval.rs` — the reserved `procedure` section kind
   (`PROCEDURE_KIND`) and its membership predicate (`is_reserved_kind`) beside `HARD_RULE_KINDS`.
 - `crates/mindcore-spi/src/frame.rs` — `B_PROC` and the `M1` procedure part (`FrameProcedure`,
-  `ProcedureHandle`, `MindFrame.m1_proc`).
+  `ProcedureHandle`, `MindFrame.m1_proc`); the release checkpoint `FrameSnapshot::revalidate_release`
+  and its call from `revalidate`.
 - `crates/mindcore-spoke/src/frame_reader.rs` — the procedure read beside the rules, with head and
   span proof and `unanchored` naming.
 - `crates/mindcore-spi/tests/knowledge_contract/` — contract and admission/version-binding tests.
-- Served-path wiring, candidate-set generation and release revalidation are wp2 work outside SPI.
+- `crates/mindcore-sqlite/src/knowledge.rs` — the admitted read set and its candidate versions.
+- `crates/mindcore-spoke/src/served_knowledge.rs` — the SQLite admission port, the projection-backed
+  binding, the served layered read (`search`, `hydrate`, the `l0` cards, the bounded `container` L1
+  child navigation, the bounded document `outline`) and its release transaction.
+- `crates/mindcore-sqlite/src/retrieval.rs` — the ranking channel; `search_admitted` binds the
+  candidate statement to the caller's admitted pairs, so a hidden row is never read, its tokens
+  move no statistic and its vector is never loaded.
+- `crates/mindcore-sqlite/migrations/0014_document_metadata.sql` — the declared document `kind`,
+  `tags` and `byte_size` a layer card reads from `document_index`; it marks every pre-existing
+  cursor not ready, so the next catch-up reindexes those rows before a card is served.
+- `crates/mindcore-spoke/src/entry/container.rs` — the deterministic container derivation
+  (`Derivation::of`) the served container card and its one-level children are built from.
+- `crates/mindcore-spoke/tests/layered_read.rs` — served-read acceptance tests.
 
 ## Lifecycle
 
@@ -50,7 +63,7 @@ A revocation committed before admission excludes the item. One committed between
 
 ## Interfaces
 
-The provider is a trusted internal seam; only the admitted wrapper is suitable for a host-facing path. A versioned handle is not a capability and does not resolve to a newer version. `ViewStale` belongs to current views, not pinned hydration. Provider capabilities do not confer authority.
+The provider is a trusted internal seam; only the admitted wrapper is suitable for a host-facing path. A versioned handle is not a capability and does not resolve to a newer version. `ViewStale` belongs to current views, not pinned hydration. Provider capabilities do not confer authority. The served read declares `search` and `hydrate` as its provider operations: anchor and drift surfaces refuse by name (`CapabilityUnavailable`), never an empty answer, and no refusal carries a table, cursor or authorization fingerprint. The layer views are served-face methods over the projection and body-free. Both L1 answers are bounded by `B_L1` over the whole serialized page, with a continuation; L0 is the single unpaged document-card surface (canonical path, title, kind, tags, summary, id, version, section count and size), read in one answer with no budget or continuation. A container's own card is separate — the child count and the agreed declaration, never a per-child list — and travels with its container L1 answer. The budget-and-continuation rule is L1's, not every view's. A container named as a leaf section is absent-like, and a listed outline entry hydrates from its own handle without another read.
 
 ## Constraints
 
@@ -68,4 +81,4 @@ There is no pipeline object, event bus, seventh stage or new shared-collection c
   authority.
 - Supersession, revocation or replay changes follow
   `2026-12-02-read-path-supersession-and-revocation.md` and require its contract and replay tests.
-- Served-path wiring and release revalidation land with the served-read owner, not in this SPI contract.
+- The SPI contract owns the release checkpoint's shape (`FrameSnapshot::revalidate_release`, which `revalidate` runs last and which refuses by default, so a second `FrameSnapshot` implementer cannot inherit an accept); the served-read owner owns its live-authority implementation and must override it. A change to either updates both.

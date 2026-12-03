@@ -113,13 +113,19 @@ pub struct SectionRow {
     pub fingerprint: String,
 }
 
-/// The document-level lexical input.
+/// The document-level lexical input and the declared metadata a layer card carries.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DocumentIndexRow {
     pub title: String,
     pub summary: String,
     /// The token set with positions, encoded as one JSON object per token.
     pub tokens: String,
+    /// The compiler's declared document `kind`, or `None` when the document has no card.
+    pub kind: Option<String>,
+    /// The compiler's declared document tags, in declaration order.
+    pub tags: Vec<String>,
+    /// The pinned version's own byte length.
+    pub byte_size: u64,
 }
 
 /// The section-level lexical input.
@@ -305,7 +311,7 @@ pub async fn read_document_in(
     }
 
     let document_index = match sqlx::query(
-        "SELECT title, summary, tokens FROM document_index \
+        "SELECT title, summary, tokens, kind, tags, byte_size FROM document_index \
          WHERE collection = ? AND entry_id = ?",
     )
     .bind(collection)
@@ -313,11 +319,17 @@ pub async fn read_document_in(
     .fetch_optional(&mut *conn)
     .await
     {
-        Ok(Some(row)) => Some(DocumentIndexRow {
-            title: row.get(0),
-            summary: row.get(1),
-            tokens: row.get(2),
-        }),
+        Ok(Some(row)) => {
+            let tags: String = row.get(4);
+            Some(DocumentIndexRow {
+                title: row.get(0),
+                summary: row.get(1),
+                tokens: row.get(2),
+                kind: row.get(3),
+                tags: serde_json::from_str(&tags).unwrap_or_default(),
+                byte_size: row.get::<i64, _>(5).max(0) as u64,
+            })
+        }
         Ok(None) => None,
         Err(error) => return storage("the document index could not be read", &error),
     };
@@ -444,12 +456,33 @@ pub async fn advance_cursor(
     let (collection, entry_id) = document;
     let next_version = ok!(stored_integer(next.version, "version"));
     let index_ready = i64::from(next.index_ready);
+    // The rebuild stamp advances on every replacement, including one that writes the triple it
+    // already names, and it draws from the persistent high-water the rebuild's drop never takes:
+    // a replayed cursor after `drop_derived` must continue above every stamp an earlier read has
+    // hashed, not restart at one. The water update and the stamped cursor commit in this one
+    // transaction, so stamps are strictly increasing across drops and replays.
+    let water: Result<i64, sqlx::Error> =
+        sqlx::query_scalar("SELECT seq FROM projection_rebuild_water WHERE id = 1")
+            .fetch_one(&mut *conn)
+            .await;
+    let stamp = match water {
+        Ok(water) => water + 1,
+        Err(error) => return storage("the rebuild stamp could not be read", &error),
+    };
+    match sqlx::query("UPDATE projection_rebuild_water SET seq = ? WHERE id = 1")
+        .bind(stamp)
+        .execute(&mut *conn)
+        .await
+    {
+        Ok(_) => {}
+        Err(error) => return storage("the rebuild stamp could not advance", &error),
+    }
     let held = match predecessor {
         None => sqlx::query(
             "INSERT INTO projection_cursors \
              (collection, entry_id, projected_version, projected_commit, compiler_version, \
-              index_ready) \
-             VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (collection, entry_id) DO NOTHING",
+              index_ready, rebuild_seq) \
+             VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (collection, entry_id) DO NOTHING",
         )
         .bind(collection)
         .bind(entry_id)
@@ -457,6 +490,7 @@ pub async fn advance_cursor(
         .bind(&next.commit)
         .bind(&next.compiler)
         .bind(index_ready)
+        .bind(stamp)
         .execute(&mut *conn)
         .await
         .map(|result| result.rows_affected() == 1),
@@ -464,7 +498,7 @@ pub async fn advance_cursor(
             let fence_version = ok!(stored_integer(fence.version, "projected_version"));
             sqlx::query(
                 "UPDATE projection_cursors SET projected_version = ?, projected_commit = ?, \
-                 compiler_version = ?, index_ready = ? \
+                 compiler_version = ?, index_ready = ?, rebuild_seq = ? \
                  WHERE collection = ? AND entry_id = ? AND projected_version = ? \
                    AND projected_commit = ? AND compiler_version = ?",
             )
@@ -472,6 +506,7 @@ pub async fn advance_cursor(
             .bind(&next.commit)
             .bind(&next.compiler)
             .bind(index_ready)
+            .bind(stamp)
             .bind(collection)
             .bind(entry_id)
             .bind(fence_version)
@@ -803,14 +838,18 @@ async fn write_index(conn: &mut SqliteConnection, rows: &ProjectionRows) -> Spok
     let document = &rows.document;
     if let Some(index) = &rows.document_index {
         let written = sqlx::query(
-            "INSERT INTO document_index (collection, entry_id, title, summary, tokens) \
-             VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO document_index \
+             (collection, entry_id, title, summary, tokens, kind, tags, byte_size) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&document.collection)
         .bind(&document.entry_id)
         .bind(&index.title)
         .bind(&index.summary)
         .bind(&index.tokens)
+        .bind(&index.kind)
+        .bind(serde_json::to_string(&index.tags).unwrap_or_else(|_| "[]".to_owned()))
+        .bind(index.byte_size as i64)
         .execute(&mut *conn)
         .await;
         if let Err(error) = written {
@@ -1070,6 +1109,9 @@ mod tests {
                 title: "Spec A".to_string(),
                 summary: "the a document".to_string(),
                 tokens: r#"{"a":[0]}"#.to_string(),
+                kind: None,
+                tags: Vec::new(),
+                byte_size: 0,
             }),
             section_index: (1..=2)
                 .map(|n| SectionIndexRow {

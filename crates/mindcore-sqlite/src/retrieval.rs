@@ -44,11 +44,13 @@ const RRF_K: f64 = 60.0;
 /// The joins are the projection's visibility predicate: a section is a candidate only while its
 /// document's cursor still names that document's row and the index rows are ready. A rebuild
 /// leaves no half-visible set, and a document another writer moved out of its cursor is not
-/// ranked on rows the read discipline would re-index first. The caller's admitted set is applied
-/// in `search` before the cap; this statement cannot know it.
+/// ranked on rows the read discipline would re-index first.
 ///
 /// `?2` asks for the vector bytes only when the query brings a vector: a lexical-only call never
-/// loads a candidate's embedding.
+/// loads a candidate's embedding. `?3` is the caller's admitted `(entry, version)` pairs, or NULL
+/// for a caller that ranks a whole collection: when it is present the statement reads exactly
+/// those documents, so a hidden or unauthorized row is never materialized, its tokens never move
+/// the statistics and its vector is never loaded.
 const CANDIDATES: &str = "\
 SELECT s.entry_id, s.section_id, s.kind, s.byte_start, si.tokens, \
        v.provider, v.model, v.model_version, v.dimensions, \
@@ -68,6 +70,10 @@ WHERE s.collection = ?1 \
   AND c.projected_version = d.version \
   AND c.projected_commit = d.commit_sha \
   AND c.compiler_version = d.compiler \
+  AND (?3 IS NULL OR EXISTS ( \
+        SELECT 1 FROM json_each(?3) AS pin \
+         WHERE json_extract(pin.value, '$[0]') = s.entry_id \
+           AND json_extract(pin.value, '$[1]') = d.version)) \
 ORDER BY s.entry_id, s.byte_start, s.section_id";
 
 /// The retrieval channel over one tenant's projection.
@@ -89,7 +95,28 @@ impl RetrievalChannel for SqliteRetrieval {
         collection: &str,
         input: &RetrievalInput,
     ) -> SpokeResult<RetrievalResponse> {
-        search(&self.pool, collection, input).await
+        search(&self.pool, collection, input, None).await
+    }
+
+    /// The candidate statement is bound to the admitted pairs: a row outside the set is not read,
+    /// so its tokens cannot move the lexical statistics and its vector is never loaded.
+    async fn search_admitted(
+        &self,
+        collection: &str,
+        input: &RetrievalInput,
+        pinned: &[(&str, u64)],
+    ) -> SpokeResult<RetrievalResponse> {
+        let pinned = match serde_json::to_string(pinned) {
+            Ok(pinned) => pinned,
+            Err(_) => {
+                return spoke_reject(
+                    SpokeRejectCode::InternalError,
+                    "the admitted set could not be rendered".to_owned(),
+                    None,
+                )
+            }
+        };
+        search(&self.pool, collection, input, Some(&pinned)).await
     }
 }
 
@@ -111,6 +138,7 @@ async fn search(
     pool: &SqlitePool,
     collection: &str,
     input: &RetrievalInput,
+    pinned: Option<&str>,
 ) -> SpokeResult<RetrievalResponse> {
     if let Some(query) = &input.query {
         // The pair is the identity: a vector length that disagrees with its declared dimension
@@ -137,6 +165,7 @@ async fn search(
     let rows = match sqlx::query(CANDIDATES)
         .bind(collection)
         .bind(input.query.is_some())
+        .bind(pinned)
         .fetch_all(pool)
         .await
     {
