@@ -429,9 +429,9 @@ impl mindcore_spi::frame::FrameSession for FrameComposition {
             Ok(mind) => mind.collection,
             Err(reject) => return Err(mindcore_spi::SpiError::Settlement(reject)),
         };
-        // The caller's `knowledge_read` grant is verified before any projection write: a catch-up
-        // is a write, and an unauthorized caller must not cause one. The decision re-runs the same
-        // check.
+        // The caller's `knowledge_read` grant is verified before the catch-up attempt: a catch-up
+        // is a write. The check and the write are separate transactions, so a revocation in
+        // between can still race; the release checkpoint catches it. The decision re-runs the check.
         let mut tx = match self.authority.pool.begin().await {
             Ok(tx) => tx,
             Err(_) => return Err(frame_spi_error()),
