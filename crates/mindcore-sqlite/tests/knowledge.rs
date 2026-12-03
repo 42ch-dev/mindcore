@@ -454,6 +454,14 @@ async fn stored_state(
     )
 }
 
+async fn stored_revoked_at(connection: &SqlitePool, entry_id: &str) -> Option<String> {
+    sqlx::query_scalar("SELECT revoked_at FROM knowledge_entries WHERE entry_id = ?1")
+        .bind(entry_id)
+        .fetch_one(connection)
+        .await
+        .expect("the revoked_at marker")
+}
+
 /// An owner-private entry: the viewpoint-free disclosure predicate hides it.
 fn private_entry(entry_id: &str, summary: &str) -> KnowledgeEntry {
     let mut entry = entry_with(entry_id, summary);
@@ -2322,6 +2330,7 @@ async fn a_retired_row_refuses_the_put_before_the_anchor_gates() {
 
     for entry_id in ["ke_revoked_fact", "ke_superseded_fact"] {
         let before = stored_state(&reader, entry_id).await;
+        let revoked_before = stored_revoked_at(&reader, entry_id).await;
         let mut entry = entry_with(entry_id, "anchor-less overwrite");
         entry.source_anchor = None;
         let reject = match port.put_knowledge_entry(entry, Some(2)).await {
@@ -2341,6 +2350,11 @@ async fn a_retired_row_refuses_the_put_before_the_anchor_gates() {
             stored_state(&reader, entry_id).await,
             before,
             "{entry_id}: the refused put changes no row"
+        );
+        assert_eq!(
+            stored_revoked_at(&reader, entry_id).await,
+            revoked_before,
+            "{entry_id}: the refused put changes no revocation marker"
         );
     }
 
