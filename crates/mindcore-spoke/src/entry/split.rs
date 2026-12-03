@@ -361,7 +361,14 @@ impl SplitKnowledgePort {
     ///
     /// The tenant database file names one authority; two roots that share a tenant name resolve
     /// to different files and therefore different guard keys.
+    ///
+    /// The unpaired refusal runs before `admitted`: a port the constructor rejected must refuse
+    /// without opening the tenant, because `for_tenant` creates the tenant directory, database and
+    /// migrations — a write for a composition this port can never serve.
     pub(crate) async fn authority_identity(&self, scope: &Scope) -> SpokeResult<String> {
+        if self.repos.is_none() {
+            return unpaired();
+        }
         match self.admitted(scope).await {
             SpokeResult::Ok(admitted) => SpokeResult::Ok(
                 admitted

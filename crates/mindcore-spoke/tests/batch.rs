@@ -2037,6 +2037,64 @@ mod documents {
     }
 
     #[tokio::test]
+    async fn an_unpaired_split_refuses_both_document_entries_without_opening_the_tenant() {
+        // Two different authority roots: the split constructor's pair rule rejects this port, so
+        // neither entry may reach `for_tenant`, which would create the tenant directory,
+        // database and migrations for a composition the port can never serve.
+        let dir = TempDir::new().expect("temporary directory");
+        let root = dir.path().to_path_buf();
+        let authorities = Arc::new(expect_ok(
+            TenantAuthorities::open(root.join("a")).await,
+            "authority root A",
+        ));
+        let other = expect_ok(
+            TenantAuthorities::open(root.join("b")).await,
+            "authority root B",
+        );
+        let legacy: Arc<dyn ScopedKnowledgePort + Send + Sync> =
+            Arc::new(RoutedKnowledgeStore::new(Arc::clone(&authorities)));
+        let split = SplitKnowledgePort::new(
+            Arc::clone(&authorities),
+            legacy,
+            Arc::new(TenantRepos::new(Arc::new(other))),
+        );
+        let mut cold: Scope =
+            serde_json::from_value(serde_json::json!({ "scope_id": MIND })).expect("scope");
+        bind_caller(&mut cold, PRINCIPAL, "cold", SESSION);
+        expect_refused(
+            documents(
+                &split,
+                &cold,
+                &identity("cold-gate"),
+                &[item("spec.alpha", "one")],
+                None,
+            )
+            .await,
+            "the gate over an unpaired split",
+        );
+        expect_refused(
+            documents_fallback(
+                &split,
+                &cold,
+                &identity("cold-sequence"),
+                &[item("spec.alpha", "one")],
+                None,
+                BatchRequirement::PerItem,
+            )
+            .await,
+            "the sequence over an unpaired split",
+        );
+        assert!(
+            !root.join("a").join("cold").exists(),
+            "no tenant was created under the split's root"
+        );
+        assert!(
+            !root.join("b").join("cold").exists(),
+            "no tenant was created under the store's root"
+        );
+    }
+
+    #[tokio::test]
     async fn a_changed_declaration_conflicts_before_any_item_is_written() {
         let fixture = open().await;
         let batch = identity("fallback-declaration");
