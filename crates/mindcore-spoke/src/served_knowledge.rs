@@ -15,7 +15,7 @@
 
 use async_trait::async_trait;
 use chrono::Utc;
-use sqlx::{Sqlite, Transaction};
+use sqlx::{Sqlite, SqlitePool, Transaction};
 use std::collections::HashMap;
 use std::future::Future;
 use std::num::NonZeroU64;
@@ -26,10 +26,17 @@ use mindcore_base::ids::SpaceId;
 use mindcore_base::knowledge::KnowledgeRevocation;
 use mindcore_knowledge::store::{open_contained, Attribution};
 use mindcore_knowledge::CanonicalCompiler;
-use mindcore_spi::knowledge::{Compiler, DocumentRef};
+use mindcore_spi::knowledge::{
+    AdmittedReadBinding, AnchoredEntry, Compiler, CurrentView, DocumentRef, DocumentStore,
+    DocumentVersion, Finding, HydratedSpan, KnowledgeError, MemoryReadBinding, ReadAdmission,
+    ReadBinding, ReadCapabilities, ReadScope, ReadTarget, SearchHit, SectionHandle,
+};
+use mindcore_spi::{RetrievalChannel, RetrievalInput, RetrievalResponse, VisibleSet};
 use mindcore_sqlite::entry::{read_claim, Claim, ClaimTarget};
+use mindcore_sqlite::retrieval::SqliteRetrieval;
 use mindcore_sqlite::{
-    bound_caller, bound_tenant, validate_admission_scope, TenantAuthorities, TenantDb,
+    admitted_collections, admitted_collections_in, bound_caller, bound_tenant, candidate_versions,
+    validate_admission_scope, TenantAuthorities, TenantDb,
 };
 use spoke_operations::{
     filter_knowledge_entries_by_scope, spoke_reject, GrantRequirement, ScopedKnowledgePort,
@@ -635,6 +642,441 @@ impl MindKnowledgePort {
             &target,
         )
         .await;
+    }
+}
+
+/// The served layered read's host admission port (`shared-knowledge-read-authority.md`): the
+/// caller's live `knowledge_read` grant in the named Mind's space, through the same evaluation
+/// every served face and the frame release transaction run — never a second copy of it — plus the
+/// disclosure each document version answers to. A version is disclosed when its document sits in
+/// the Mind's admitted read set at or ahead of the pinned version; anything else — a foreign
+/// collection, an unregistered document, a version ahead of the head, a tombstoned head — answers
+/// `NotFound`, exactly like an absent document, so hidden existence does not leak. The port holds
+/// the caller the face admitted; `ReadScope` itself is routing data, never proof of authority.
+pub struct SqliteReadAdmission {
+    pool: SqlitePool,
+    principal: String,
+}
+
+impl SqliteReadAdmission {
+    /// The admission port for one admitted caller, over the tenant's authority pool.
+    pub fn new(pool: SqlitePool, principal: impl Into<String>) -> Self {
+        Self {
+            pool,
+            principal: principal.into(),
+        }
+    }
+
+    /// The live grant and every named version's disclosure, read in one transaction: the decision
+    /// sees one committed authority state, and the release check runs the same evaluation the
+    /// admission did rather than a second copy of it. A version is disclosed when its collection is
+    /// in the Mind's admitted read set and the projected head is at or ahead of it; anything else —
+    /// a foreign collection, an unregistered document, a version ahead of the head, a tombstoned
+    /// head — answers `NotFound`, exactly like an absent document.
+    async fn verify(&self, mind: &str, versions: &[DocumentVersion]) -> Result<(), KnowledgeError> {
+        let mut tx = self.pool.begin().await.map_err(|_| read_unavailable())?;
+        if let SpokeResult::Reject(reject) = authorize_knowledge(
+            &mut tx,
+            &self.principal,
+            &SpaceId::new(mind),
+            &[KNOWLEDGE_READ],
+        )
+        .await
+        {
+            let _ = tx.rollback().await;
+            return Err(read_refusal(reject));
+        }
+        let collections = match admitted_collections_in(&mut tx, mind).await {
+            SpokeResult::Ok(collections) => collections,
+            SpokeResult::Reject(reject) => {
+                let _ = tx.rollback().await;
+                return Err(read_refusal(reject));
+            }
+        };
+        for version in versions {
+            if !collections.contains(&version.document.collection) {
+                let _ = tx.rollback().await;
+                return Err(KnowledgeError::NotFound(document_label(&version.document)));
+            }
+            let head: Option<i64> = match sqlx::query_scalar(
+                "SELECT version FROM documents WHERE collection = ? AND entry_id = ?",
+            )
+            .bind(&version.document.collection)
+            .bind(&version.document.entry_id)
+            .fetch_optional(&mut *tx)
+            .await
+            {
+                Ok(head) => head,
+                Err(_) => {
+                    let _ = tx.rollback().await;
+                    return Err(read_unavailable());
+                }
+            };
+            match head {
+                Some(head) if head >= 0 && head as u64 >= version.version => {}
+                _ => {
+                    let _ = tx.rollback().await;
+                    return Err(KnowledgeError::NotFound(document_label(&version.document)));
+                }
+            }
+        }
+        tx.commit().await.map_err(|_| read_unavailable())
+    }
+}
+
+/// The diagnostic spelling of an address. Never a key and never an existence signal: a refusal
+/// for a hidden item and one for an absent item print the same words.
+fn document_label(document: &DocumentRef) -> String {
+    format!("{}/{}", document.collection, document.entry_id)
+}
+
+/// The served face's fixed storage text: a driver message names local tables and columns and never
+/// reaches a peer.
+fn read_unavailable() -> KnowledgeError {
+    KnowledgeError::ProviderFailed("knowledge storage is unavailable".to_owned())
+}
+
+/// The one answer an admission failure gives the layer: an uncovered caller is a capability
+/// refusal (`knowledge_read`), and any other reject is the provider's fixed text. Nothing names the
+/// caller, the space, the row it declined or the storage that failed.
+fn read_refusal(reject: SpokeReject) -> KnowledgeError {
+    if reject.code == SpokeRejectCode::NotAuthorized {
+        KnowledgeError::CapabilityUnavailable(KNOWLEDGE_READ)
+    } else {
+        read_unavailable()
+    }
+}
+
+#[async_trait]
+impl ReadAdmission for SqliteReadAdmission {
+    async fn admit(&self, scope: &ReadScope, target: ReadTarget<'_>) -> Result<(), KnowledgeError> {
+        match target {
+            ReadTarget::Discovery => self.verify(&scope.mind, &[]).await,
+            ReadTarget::Version(version) => {
+                self.verify(&scope.mind, std::slice::from_ref(version))
+                    .await
+            }
+        }
+    }
+
+    /// The admitted candidate set before any provider read: the Mind's own collection and only
+    /// its explicitly granted shared containers, at their projected heads. Post-filtering of an
+    /// already-ranked result is not a substitute for this set (`knowledge-layered-read-contract.md`).
+    async fn candidates(&self, scope: &ReadScope) -> Result<Vec<DocumentVersion>, KnowledgeError> {
+        let collections = match admitted_collections(&self.pool, &scope.mind).await {
+            SpokeResult::Ok(collections) => collections,
+            SpokeResult::Reject(reject) => return Err(read_refusal(reject)),
+        };
+        match candidate_versions(&self.pool, &collections).await {
+            SpokeResult::Ok(candidates) => Ok(candidates),
+            SpokeResult::Reject(reject) => Err(read_refusal(reject)),
+        }
+    }
+}
+
+/// Candidate sections one admitted set may rank: the rows whose cursor agrees with the document
+/// row beside them and whose index rows are ready, retrieval's own visibility predicate. A
+/// document whose projection lags or whose cursor names another commit is not ranked at all — not
+/// filtered after the fact. Bound to one collection, so nothing outside the caller's read set is
+/// even read.
+const ADMITTED_SECTIONS: &str = "\
+SELECT s.entry_id, s.section_id, s.byte_start, s.byte_end, s.span_digest, d.version \
+FROM sections s \
+JOIN section_index si \
+  ON si.collection = s.collection AND si.entry_id = s.entry_id \
+ AND si.section_id = s.section_id \
+JOIN documents d ON d.collection = s.collection AND d.entry_id = s.entry_id \
+JOIN projection_cursors c ON c.collection = s.collection AND c.entry_id = s.entry_id \
+WHERE s.collection = ?1 \
+  AND c.index_ready = 1 \
+  AND c.projected_version = d.version \
+  AND c.projected_commit = d.commit_sha \
+  AND c.compiler_version = d.compiler \
+ORDER BY s.entry_id, s.byte_start, s.section_id";
+
+/// One section of one pinned candidate: the handle facts the ranking step needs after the
+/// provider has ranked the set.
+struct SectionFact {
+    section_id: String,
+    version: u64,
+    byte_start: i64,
+    byte_end: i64,
+    span_digest: String,
+}
+
+/// One admitted collection's ranks: the sections the provider may see and the handle each
+/// ranked section maps back to.
+type CollectionCandidates = (
+    VisibleSet,
+    std::collections::HashMap<(String, String), SectionFact>,
+);
+
+/// The product read binding over the S5 projection rows and the Git store: view and hydration
+/// semantics stay the memory binding's (one read path), and the projection adds the only thing
+/// the in-crate seam lacked — a search that ranks **only** the admitted candidate set and applies
+/// `limit` inside the provider, through the one product ranking channel.
+///
+/// The candidate set arrives from the admission port before this runs; a version the projection
+/// does not hold at exactly the pinned head contributes no row and takes no rank slot, and a
+/// ranking answer is refused unless it names admitted versions only. Deterministic throughout:
+/// the same rows, the same query and the same limit give the same order in any process, on any
+/// host.
+pub struct ProjectionReadBinding {
+    memory: MemoryReadBinding,
+    pool: SqlitePool,
+}
+
+impl ProjectionReadBinding {
+    /// The binding over one tenant's Git store and its authority pool.
+    pub fn new(pool: SqlitePool, documents: Arc<dyn DocumentStore>) -> Self {
+        Self {
+            memory: MemoryReadBinding::new(documents, Arc::new(CanonicalCompiler)),
+            pool,
+        }
+    }
+
+    /// Rank only the admitted candidate sections, through the product ranking channel, and map
+    /// the fused order back to pinned handles. Each candidate collection is read on its own
+    /// binding, so a collection outside the set is never queried; the per-collection fused orders
+    /// merge deterministically: score descending, then collection, entry and section id.
+    async fn admitted_search(
+        &self,
+        candidates: &[DocumentVersion],
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>, KnowledgeError> {
+        use sqlx::Row;
+
+        let mut pinned: std::collections::HashMap<(&str, &str), u64> =
+            std::collections::HashMap::new();
+        for candidate in candidates {
+            pinned.insert(
+                (
+                    candidate.document.collection.as_str(),
+                    candidate.document.entry_id.as_str(),
+                ),
+                candidate.version,
+            );
+        }
+        let mut sets: std::collections::BTreeMap<String, CollectionCandidates> =
+            std::collections::BTreeMap::new();
+        for collection in pinned.keys().map(|(collection, _)| *collection) {
+            let rows = sqlx::query(ADMITTED_SECTIONS)
+                .bind(collection)
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|_| read_unavailable())?;
+            for row in &rows {
+                let entry_id: String = row.get("entry_id");
+                let Some(&version) = pinned.get(&(collection, entry_id.as_str())) else {
+                    continue;
+                };
+                let head: i64 = row.get("version");
+                if head < 0 || head as u64 != version {
+                    continue;
+                }
+                let section_id: String = row.get("section_id");
+                let fact = SectionFact {
+                    byte_start: row.get("byte_start"),
+                    byte_end: row.get("byte_end"),
+                    span_digest: row.get("span_digest"),
+                    section_id: section_id.clone(),
+                    version,
+                };
+                let set = sets.entry(collection.to_owned()).or_default();
+                set.0.admit(entry_id.clone(), section_id.clone());
+                set.1.insert((entry_id, section_id), fact);
+            }
+        }
+        let retrieval = SqliteRetrieval::new(self.pool.clone());
+        let mut ranked: Vec<(f64, String, String, String)> = Vec::new();
+        for (collection, (visible, _)) in &sets {
+            let input = RetrievalInput {
+                text: query.to_owned(),
+                query: None,
+                // The caller's limit is the provider's cap; nothing outside the admitted set is
+                // ranked first, so post-filtering never rescues a hidden candidate.
+                k: limit,
+                per_document_cap: usize::MAX,
+                visible: visible.clone(),
+            };
+            let response: RetrievalResponse = match retrieval.search(collection, &input).await {
+                SpokeResult::Ok(response) => response,
+                SpokeResult::Reject(reject) => return Err(read_refusal(reject)),
+            };
+            for candidate in response.candidates {
+                ranked.push((
+                    candidate.score,
+                    collection.clone(),
+                    candidate.entry_id,
+                    candidate.section_id,
+                ));
+            }
+        }
+        ranked.sort_by(|left, right| {
+            right
+                .0
+                .total_cmp(&left.0)
+                .then_with(|| (&left.1, &left.2, &left.3).cmp(&(&right.1, &right.2, &right.3)))
+        });
+        ranked.truncate(limit);
+        let hits = ranked
+            .into_iter()
+            .map(|(score, collection, entry_id, section_id)| {
+                let facts = &sets[&collection].1;
+                let fact = &facts[&(entry_id.clone(), section_id.clone())];
+                SearchHit {
+                    handle: SectionHandle {
+                        document: DocumentRef {
+                            collection,
+                            entry_id,
+                        },
+                        version: fact.version,
+                        section: fact.section_id.clone(),
+                        span: fact.byte_start.max(0) as usize..fact.byte_end.max(0) as usize,
+                        span_digest: fact.span_digest.clone(),
+                    },
+                    score,
+                }
+            })
+            .collect();
+        Ok(hits)
+    }
+}
+
+/// The named refusal of a layer this served read does not carry: an unsupported surface answers
+/// its own capability, never an empty result a caller would trust as "nothing here".
+fn unserved<T>(capability: &'static str) -> Result<T, KnowledgeError> {
+    Err(KnowledgeError::CapabilityUnavailable(capability))
+}
+
+#[async_trait]
+impl ReadBinding for ProjectionReadBinding {
+    fn read_capabilities(&self) -> ReadCapabilities {
+        ReadCapabilities {
+            search: true,
+            hydrate: true,
+            // No anchor store, drift evidence or container surface is part of this read
+            // (`knowledge-layered-read-contract.md`); the capabilities say so, and the operations
+            // refuse by name instead of answering empty reads a caller would trust.
+            anchored: false,
+            findings: false,
+        }
+    }
+
+    async fn ensure_view(
+        &self,
+        scope: &ReadScope,
+        version: &DocumentVersion,
+    ) -> Result<CurrentView, KnowledgeError> {
+        self.memory.ensure_view(scope, version).await
+    }
+
+    async fn revalidate(&self, view: &CurrentView) -> Result<(), KnowledgeError> {
+        self.memory.revalidate(view).await
+    }
+
+    async fn search(
+        &self,
+        _scope: &ReadScope,
+        candidates: &[DocumentVersion],
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<SearchHit>, KnowledgeError> {
+        self.admitted_search(candidates, query, limit).await
+    }
+
+    async fn hydrate(
+        &self,
+        scope: &ReadScope,
+        handle: &SectionHandle,
+    ) -> Result<HydratedSpan, KnowledgeError> {
+        // Pinned: the store's bytes at the handle's own version, verified against the span and
+        // digest. No head is read, so the answer never carries `ViewStale`.
+        self.memory.hydrate(scope, handle).await
+    }
+
+    async fn anchored(
+        &self,
+        _scope: &ReadScope,
+        _handle: &SectionHandle,
+    ) -> Result<Vec<AnchoredEntry>, KnowledgeError> {
+        unserved("knowledge.read.anchored")
+    }
+
+    async fn findings(
+        &self,
+        _scope: &ReadScope,
+        _version: &DocumentVersion,
+    ) -> Result<Vec<Finding>, KnowledgeError> {
+        unserved("knowledge.read.findings")
+    }
+}
+
+/// The one assembled layered read a served face hands out: the projection-backed binding and the
+/// caller's own admission port, wrapped in the SPI admission boundary. Every read through
+/// [`ServedLayeredRead::reader`] is admitted first — discovery and per-version disclosure alike —
+/// and the grant predicate is the same one the frame's release transaction re-runs, so a
+/// revocation that lands between admission and release stops the frame there.
+pub struct ServedLayeredRead {
+    binding: ProjectionReadBinding,
+    admission: SqliteReadAdmission,
+    mind: String,
+}
+
+impl ServedLayeredRead {
+    /// The admitted wrapper over the assembled pair.
+    pub fn reader(&self) -> AdmittedReadBinding<'_> {
+        AdmittedReadBinding {
+            binding: &self.binding,
+            admission: &self.admission,
+        }
+    }
+
+    /// The routing scope naming the Mind and the collection a read addresses. It is an input to
+    /// admission, never proof of it.
+    pub fn scope(&self, collection: &str) -> ReadScope {
+        ReadScope {
+            mind: self.mind.clone(),
+            collection: collection.to_owned(),
+        }
+    }
+
+    /// The frame's release transaction: every version the frame carries is admitted again, in one
+    /// transaction, immediately before the frame is released. A grant revoked, expired or narrowed
+    /// between admission and release refuses here and stops the frame; a version that left the read
+    /// set or moved behind its pinned head answers `NotFound`, exactly like an absent document.
+    /// This is the same evaluation the reader's admission runs, so the two cannot drift.
+    pub async fn release(&self, frame: &[DocumentVersion]) -> Result<(), KnowledgeError> {
+        self.admission.verify(&self.mind, frame).await
+    }
+}
+
+impl MindKnowledgePort {
+    /// The served layered read for one admitted caller: the face's own `knowledge_read` grant
+    /// check first, then the projection-backed binding over the tenant's Git store and the
+    /// caller's own admission port. A scope that binds no caller, or a caller whose grant does
+    /// not cover `knowledge_read`, answers the one fixed refusal before anything is assembled.
+    pub async fn layered_read(&self, scope: &Scope) -> SpokeResult<ServedLayeredRead> {
+        let admitted = match self.authorize(scope, &[KNOWLEDGE_READ]).await {
+            SpokeResult::Ok(admitted) => admitted,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let store = match self.tenant_store(&admitted).await {
+            SpokeResult::Ok(store) => store,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        SpokeResult::Ok(ServedLayeredRead {
+            binding: ProjectionReadBinding::new(
+                admitted.authority.pool.clone(),
+                store as Arc<dyn DocumentStore>,
+            ),
+            admission: SqliteReadAdmission::new(
+                admitted.authority.pool.clone(),
+                admitted.principal.clone(),
+            ),
+            mind: scope.scope_id.clone(),
+        })
     }
 }
 

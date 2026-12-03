@@ -2,7 +2,7 @@
 
 ## Scope
 
-This contract defines the SPI admission boundary and the lifecycle rules for layered Knowledge reads. It does not assert served integration.
+This contract defines the SPI admission boundary and the lifecycle rules for layered Knowledge reads, and names the served implementation that installs it. It does not define frame assembly or the protocol surface above the served read.
 
 ## Current state
 
@@ -10,9 +10,9 @@ This contract defines the SPI admission boundary and the lifecycle rules for lay
 
 Current-view and findings requests carry the exact document version to admission and to the provider. A current-view provider refuses `ViewStale` if its head has moved, and `NotFound` if the requested version is ahead of the head or the document is a tombstone; findings must be read from the admitted version, never from a later head. The wrapper refuses a view or finding that names a different version.
 
-Post-filtering alone cannot protect ranking or limits from hidden candidates. The host must generate the admitted candidate set before retrieval, and a search provider must rank and limit only that set. The contract defines those obligations; production candidate generation and ranking isolation are not implemented here.
+Post-filtering alone cannot protect ranking or limits from hidden candidates. The host generates the admitted candidate set before retrieval: the Mind's registered collection plus only the shared containers a `shared_collection_access` row grants it, at their projected heads. The served binding ranks and limits inside that set, per collection, so a hidden candidate never takes a rank slot. Candidate generation, ranking isolation and the projection-backed binding live in `mindcore-sqlite::knowledge` and `mindcore-spoke::served_knowledge`, outside this contract.
 
-The host's authority must require a live `knowledge_read` grant for the named Mind and admit the Mind's own collection plus only its explicitly authorized shared collections. Each requested item and version must pass disclosure. A hidden item is indistinguishable from an absent one; no scope is inferred from a shared collection. The host must install the boundary on every served read and revalidate live authority in the frame release transaction. Neither served installation nor release revalidation is implemented by this SPI contract.
+The host's authority requires a live `knowledge_read` grant for the named Mind and admits the Mind's own collection plus only its explicitly authorized shared collections. Each requested item and version passes disclosure. A hidden item is indistinguishable from an absent one; no scope is inferred from a shared collection. The served path installs the boundary on every read, and the frame's release re-runs the same evaluation in one transaction, so a revocation committed between admission and release stops the frame.
 
 ## Invariants
 
@@ -40,7 +40,10 @@ The host's authority must require a live `knowledge_read` grant for the named Mi
 - `crates/mindcore-spoke/src/frame_reader.rs` — the procedure read beside the rules, with head and
   span proof and `unanchored` naming.
 - `crates/mindcore-spi/tests/knowledge_contract/` — contract and admission/version-binding tests.
-- Served-path wiring, candidate-set generation and release revalidation are wp2 work outside SPI.
+- `crates/mindcore-sqlite/src/knowledge.rs` — the admitted read set and its candidate versions.
+- `crates/mindcore-spoke/src/served_knowledge.rs` — the SQLite admission port, the projection-backed
+  binding, the served layered read and its release transaction.
+- `crates/mindcore-spoke/tests/layered_read.rs` — served-read acceptance tests.
 
 ## Lifecycle
 
@@ -50,7 +53,7 @@ A revocation committed before admission excludes the item. One committed between
 
 ## Interfaces
 
-The provider is a trusted internal seam; only the admitted wrapper is suitable for a host-facing path. A versioned handle is not a capability and does not resolve to a newer version. `ViewStale` belongs to current views, not pinned hydration. Provider capabilities do not confer authority.
+The provider is a trusted internal seam; only the admitted wrapper is suitable for a host-facing path. A versioned handle is not a capability and does not resolve to a newer version. `ViewStale` belongs to current views, not pinned hydration. Provider capabilities do not confer authority. The served read declares `search` and `hydrate` only: anchor and drift surfaces refuse by name (`CapabilityUnavailable`), never an empty answer, and no refusal carries a table, cursor or authorization fingerprint.
 
 ## Constraints
 

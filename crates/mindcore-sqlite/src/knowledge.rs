@@ -2574,6 +2574,94 @@ impl AdoptionWritePort for ScopedKnowledgeStore {
     }
 }
 
+/// The collections a Mind's admitted read set names: the Mind's own registered collection and
+/// only those shared containers a `shared_collection_access` row explicitly grants that space
+/// (`shared-knowledge-read-authority.md`). There is no default and nothing is inferred from a
+/// shared collection: a Mind with no registry row reads no primary collection, and a container
+/// with no row is not in any read set. Ascending by name, so the set's order is deterministic.
+pub async fn admitted_collections(pool: &SqlitePool, mind: &str) -> SpokeResult<Vec<String>> {
+    let mut conn = match pool.acquire().await {
+        Ok(conn) => conn,
+        Err(error) => return internal(format!("the read set could not be read: {error}")),
+    };
+    admitted_collections_on(&mut conn, mind).await
+}
+
+/// The same read set on the caller's transaction: a release check reads the grant and every
+/// head it discloses in one committed authority state.
+pub async fn admitted_collections_in(
+    transaction: &mut Transaction<'_, Sqlite>,
+    mind: &str,
+) -> SpokeResult<Vec<String>> {
+    admitted_collections_on(transaction, mind).await
+}
+
+async fn admitted_collections_on(
+    conn: &mut SqliteConnection,
+    mind: &str,
+) -> SpokeResult<Vec<String>> {
+    let primary = match crate::minds::registered_collection(&mut *conn, mind).await {
+        SpokeResult::Ok(primary) => primary,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    let shared: Vec<String> = match sqlx::query_scalar(
+        "SELECT collection FROM shared_collection_access WHERE space_id = ? ORDER BY collection",
+    )
+    .bind(mind)
+    .fetch_all(&mut *conn)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(error) => {
+            return internal(format!("shared collection rows could not be read: {error}"))
+        }
+    };
+    let mut collections = primary.into_iter().collect::<Vec<_>>();
+    collections.extend(shared);
+    SpokeResult::Ok(collections)
+}
+
+/// The admitted head set: every projected document head in the named collections, ascending by
+/// `(collection, entry_id)`. This is the pre-retrieval candidate set the served admission port
+/// hands the provider, so ranking and limiting run only over rows the caller's read set admits.
+pub async fn candidate_versions(
+    pool: &SqlitePool,
+    collections: &[String],
+) -> SpokeResult<Vec<mindcore_spi::knowledge::DocumentVersion>> {
+    use mindcore_spi::knowledge::{DocumentRef, DocumentVersion};
+    use sqlx::Row;
+
+    let mut candidates = Vec::new();
+    let mut collections: Vec<&String> = collections.iter().collect();
+    collections.sort();
+    for collection in collections {
+        let rows = match sqlx::query(
+            "SELECT entry_id, version FROM documents WHERE collection = ? ORDER BY entry_id",
+        )
+        .bind(collection)
+        .fetch_all(pool)
+        .await
+        {
+            Ok(rows) => rows,
+            Err(error) => {
+                return internal(format!("document heads could not be read: {error}"));
+            }
+        };
+        for row in rows {
+            let entry_id: String = row.get("entry_id");
+            let version: i64 = row.get("version");
+            candidates.push(DocumentVersion {
+                document: DocumentRef {
+                    collection: collection.clone(),
+                    entry_id,
+                },
+                version: version.max(0) as u64,
+            });
+        }
+    }
+    SpokeResult::Ok(candidates)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -3192,6 +3280,129 @@ mod tests {
         );
 
         other.close().await;
+        store.close().await;
+    }
+
+    /// The admitted read set names the Mind's registered collection and only the shared
+    /// containers a row grants: no row, no shared read; an unregistered Mind reads no primary.
+    #[tokio::test]
+    async fn admitted_collections_names_the_minds_collection_and_only_explicit_shared_rows() {
+        let temp = TempDir::new().expect("temp dir");
+        let store = MindStore::open(&temp.path().join("mindcore.db"))
+            .await
+            .expect("a migrated store");
+        let pool = store.pool();
+        {
+            let mut tx = pool.begin().await.expect("begin");
+            match crate::minds::create(
+                &mut tx,
+                &crate::minds::CreateMind {
+                    mind_id: Some(mindcore_base::ids::MindId::new("spc_wren")),
+                    display_name: None,
+                    owner: mindcore_base::boundary::CallerId::new("p_wren"),
+                },
+            )
+            .await
+            {
+                SpokeResult::Ok(_) => {}
+                SpokeResult::Reject(reject) => panic!("seed the mind: {reject:?}"),
+            }
+            tx.commit().await.expect("commit mind");
+        }
+        sqlx::query("INSERT INTO shared_collection_access (collection, space_id) VALUES ('shared:design', 'spc_wren')")
+            .execute(&pool)
+            .await
+            .expect("seed shared row");
+
+        let admitted = expect_ok(
+            admitted_collections(&pool, "spc_wren").await,
+            "the registered Mind's read set",
+        );
+        assert_eq!(
+            admitted,
+            vec![
+                crate::minds::knowledge_collection_of(&mindcore_base::ids::MindId::new("spc_wren")),
+                "shared:design".to_owned()
+            ],
+            "the primary collection sorts before the granted shared container"
+        );
+        assert!(
+            expect_ok(
+                admitted_collections(&pool, "spc_other").await,
+                "another Mind's read set"
+            )
+            .is_empty(),
+            "a Mind with no registry row and no shared row admits nothing"
+        );
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM shared_collection_access")
+            .fetch_one(&pool)
+            .await
+            .expect("count rows");
+        assert_eq!(rows, 1, "a Mind with no shared row grants no container");
+
+        store.close().await;
+    }
+
+    /// The candidate set names every projected head in the named collections, and nothing from
+    /// a collection outside the set.
+    #[tokio::test]
+    async fn candidate_versions_names_every_head_in_the_named_collections() {
+        let temp = TempDir::new().expect("temp dir");
+        let store = MindStore::open(&temp.path().join("mindcore.db"))
+            .await
+            .expect("a migrated store");
+        let pool = store.pool();
+        for (collection, entry_id) in [
+            ("mind:spc_wren", "spec.rules"),
+            ("mind:spc_wren", "spec.policy"),
+            ("shared:design", "spec.brief"),
+        ] {
+            sqlx::query("INSERT INTO documents (collection, entry_id, path, version, commit_sha, compiler, section_count, span_digest) VALUES (?, ?, ?, 3, ?, 'canonical-knowledge/2', 0, ?)")
+                .bind(collection)
+                .bind(entry_id)
+                .bind(entry_id)
+                .bind("a".repeat(40))
+                .bind("b".repeat(32))
+                .execute(&pool)
+                .await
+                .expect("seed document row");
+        }
+        let candidates = expect_ok(
+            candidate_versions(
+                &pool,
+                &["mind:spc_wren".to_owned(), "shared:design".to_owned()],
+            )
+            .await,
+            "the candidate set",
+        );
+        let named: Vec<(String, String, u64)> = candidates
+            .iter()
+            .map(|candidate| {
+                (
+                    candidate.document.collection.clone(),
+                    candidate.document.entry_id.clone(),
+                    candidate.version,
+                )
+            })
+            .collect();
+        assert_eq!(
+            named,
+            vec![
+                ("mind:spc_wren".to_owned(), "spec.policy".to_owned(), 3),
+                ("mind:spc_wren".to_owned(), "spec.rules".to_owned(), 3),
+                ("shared:design".to_owned(), "spec.brief".to_owned(), 3),
+            ],
+            "every head in the set is named once, ascending by collection then entry"
+        );
+        assert!(
+            expect_ok(
+                candidate_versions(&pool, &["shared:other".to_owned()]).await,
+                "another set"
+            )
+            .is_empty(),
+            "a collection outside the set contributes no candidate"
+        );
+
         store.close().await;
     }
 }
