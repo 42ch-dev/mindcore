@@ -400,6 +400,20 @@ impl Drop for Submission {
     }
 }
 
+/// Test-only observability seam: whether an execution guard for this identity is currently
+/// held by an in-flight invocation. Read-only — it observes the guard's own state and mutates
+/// nothing; production code never calls it, and it changes no locking or semantics.
+#[doc(hidden)]
+pub fn execution_guard_held(scope: &Scope, identity: &BatchIdentity) -> bool {
+    match document_submission_key(scope, identity) {
+        SpokeResult::Ok(key) => IN_FLIGHT
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(&key),
+        SpokeResult::Reject(_) => false,
+    }
+}
+
 fn submit(key: String) -> SpokeResult<Submission> {
     let mut in_flight = IN_FLIGHT
         .lock()

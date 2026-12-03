@@ -2463,23 +2463,15 @@ mod documents {
         let items = vec![item("spec.alpha", "one")];
         let gate_split = fixture.split.clone();
         let split = fixture.split.clone();
+        let fallback_split = split.clone();
         let scope_sequence = scope();
+        let scope_probe = scope_sequence.clone();
         let sequence_batch = batch.clone();
+        let probe_batch = sequence_batch.clone();
         let sequence_items = items.clone();
-        // The controlled pause, inverted: the authority's write lock is held BEFORE the sequence
-        // is spawned, so the sequence acquires the execution guard and then deterministically
-        // blocks at its first blocking database access — the uncommitted declaration is invisible
-        // to any poll, and the guard is demonstrably held for the whole call. The product
-        // ordering this relies on: the fallback's guard acquisition strictly precedes every
-        // blocking database access in its path.
-        let blocker = fixture
-            .pool
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .expect("the authority write lock");
         let sequence = tokio::spawn(async move {
             documents_fallback(
-                &split,
+                &fallback_split,
                 &scope_sequence,
                 &sequence_batch,
                 &sequence_items,
@@ -2488,13 +2480,34 @@ mod documents {
             )
             .await
         });
-        // One scheduling grant on the current-thread runtime: the sequence acquires the guard
-        // and parks.
-        tokio::task::yield_now().await;
-        // Exactly two outcomes exist here. With the guard surfaced, the mid-flight gate call is
-        // refused before any database access — the refusal is immediate. With the guard
-        // swallowed, the gate call proceeds into its own declaration and blocks behind the held
-        // lock until the bounded timeout answers Elapsed.
+        // The two-way handshake: the sequence acquires the execution guard as its first
+        // synchronous action, before any database access, and holds it until its call returns —
+        // so the probe can only report held while the sequence is demonstrably in flight. The
+        // poll is bounded (deliberately shorter than the gate call's own bound: a swallowed
+        // guard answers here, never at the gate call's timeout) and checks the task's join state
+        // on every iteration, surfacing an early failure in the loop.
+        let mut sequence = Some(sequence);
+        let started = std::time::Instant::now();
+        loop {
+            if sequence.as_ref().expect("the sequence task").is_finished() {
+                let answer = sequence
+                    .as_mut()
+                    .expect("the sequence task")
+                    .await
+                    .expect("the sequence task");
+                panic!("the sequence failed before acquiring the execution guard: {answer:?}");
+            }
+            if mindcore_spoke::entry::batch::execution_guard_held(&scope_probe, &probe_batch) {
+                break;
+            }
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(3),
+                "the sequence never acquired the execution guard"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        // The guard is proven held: the gate call submitted mid-flight is refused before any
+        // database access.
         let gate = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             documents(&gate_split, &scope(), &batch, &items, None),
@@ -2507,14 +2520,15 @@ mod documents {
             spoke_operations::SpokeRejectCode::RevisionConflict
         );
         assert_eq!(reason(&gate), Some(BATCH_IN_FLIGHT));
-        // Release the pause: the sequence's blocked declaration proceeds and it completes as the
-        // identity's only writer, bounded over its whole lifecycle.
-        drop(blocker);
-        let receipt = tokio::time::timeout(std::time::Duration::from_secs(10), sequence)
-            .await
-            .expect("the sequence finished")
-            .expect("the sequence task")
-            .unwrap_ok("the sequence");
+        // The sequence completes as the identity's only writer, bounded.
+        let receipt = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            sequence.as_mut().expect("the sequence task"),
+        )
+        .await
+        .expect("the sequence finished")
+        .expect("the sequence task")
+        .unwrap_ok("the sequence");
         assert_eq!(receipt.state, BatchState::Committed);
         assert_eq!(head(&fixture, "spec.alpha").await.expect("head").version, 1);
     }
