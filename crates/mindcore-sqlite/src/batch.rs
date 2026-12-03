@@ -13,7 +13,7 @@ use chrono::Utc;
 use serde_json::{Map, Value};
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
 use sqlx::sqlite::SqliteRow;
-use sqlx::{Row, Sqlite, SqlitePool, Transaction};
+use sqlx::{Row, Sqlite, SqliteConnection, SqlitePool, Transaction};
 
 macro_rules! ok {
     ($result:expr) => {
@@ -29,6 +29,32 @@ pub const GATE_MECHANISM: &str = "gate";
 
 /// The mechanism column value of a declaration bound by the sequential fallback.
 pub const SEQUENCE_MECHANISM: &str = "sequence";
+
+/// `details.reason` of the refusal an admission answers when the identity's declaration names the
+/// sequential fallback: the gate cannot admit or re-admit an identity the sequence owns.
+pub const BATCH_MECHANISM_MISMATCH: &str = "BATCH_MECHANISM_MISMATCH";
+
+/// The ownership consult an admission runs in its own transaction, keyed by the batch's gate
+/// request id: `Some(SEQUENCE_MECHANISM)` refuses the admission, `Some(GATE_MECHANISM)` or `None`
+/// allows it.
+pub async fn declaration_mechanism(
+    conn: &mut SqliteConnection,
+    principal_id: &str,
+    gate_request_id: &str,
+) -> SpokeResult<Option<String>> {
+    let mechanism: Result<Option<String>, sqlx::Error> = sqlx::query_scalar(
+        "SELECT mechanism FROM batch_declarations \
+         WHERE principal_id = ? AND gate_request_id = ?",
+    )
+    .bind(principal_id)
+    .bind(gate_request_id)
+    .fetch_optional(conn)
+    .await;
+    match mechanism {
+        Ok(mechanism) => SpokeResult::Ok(mechanism),
+        Err(error) => internal(format!("the declaration could not be consulted: {error}")),
+    }
+}
 
 /// The families whose boundary answers no request receipt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -352,34 +378,21 @@ pub async fn declare_batch(
                 return SpokeResult::Ok(Declared::MechanismMismatch);
             }
             // The transfer takes the gate's released intent with the identity, in this same
-            // transaction. The row is **marked, not deleted**: `settled` is terminal, so a gate
-            // invocation that already passed its declaration can neither re-admit the released
-            // intent (`advance_intent` answers `None` for a terminal row) nor admit it fresh —
-            // the row still holds the request key, and `intent::admit` answers a key conflict.
-            // Its recorded receipt is the truth of a released submission: the operation settled
-            // unpublished, so the gate's receipt lookup answers `incomplete` with no outcomes —
-            // never a success a caller could mistake for a write.
-            let reclaimed = match sqlx::query(
-                "UPDATE write_intents SET state = 'settled', receipt = 'incomplete', \
-                 outcomes = '[]', updated_at = ? \
-                 WHERE principal_id = ? AND request_id = ? AND state = 'released'",
-            )
-            .bind(timestamp())
-            .bind(declaration.principal_id)
-            .bind(declaration.gate_request_id)
-            .execute(&mut *transaction)
-            .await
-            {
-                Ok(result) => result,
-                Err(error) => {
-                    return internal(format!("the gate intent could not be reclaimed: {error}"))
-                }
-            };
-            // The compare-and-set is the winner of the interleaving: a gate retry that re-admitted
-            // the intent moved it to `staging`, this update matches nothing, and the sequence —
-            // the losing side of exactly this race — refuses instead of writing.
-            if reclaimed.rows_affected() == 0 {
-                return SpokeResult::Ok(Declared::MechanismMismatch);
+            // transaction: the row is deleted, so the gate can neither advance it (it answers no
+            // row at all) nor admit the request fresh — an admission for this request key
+            // consults this row in its own transaction and refuses while the declaration names
+            // the sequential fallback. The deleted row recorded a refused, unpublished operation
+            // — its receipt answered unknown and its claims were freed at the release — so
+            // removing it manufactures no receipt and changes nothing the gate could still
+            // answer from.
+            let reclaimed =
+                sqlx::query("DELETE FROM write_intents WHERE principal_id = ? AND request_id = ?")
+                    .bind(declaration.principal_id)
+                    .bind(declaration.gate_request_id)
+                    .execute(&mut *transaction)
+                    .await;
+            if let Err(error) = reclaimed {
+                return internal(format!("the gate intent could not be reclaimed: {error}"));
             }
             let transferred = sqlx::query(
                 "UPDATE batch_declarations SET mechanism = ? \
@@ -419,14 +432,15 @@ pub async fn declare_batch(
     };
     let inserted = sqlx::query(
         "INSERT INTO batch_declarations \
-         (principal_id, scope_id, batch_id, correction_round, request_digest, mechanism, \
-          created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+         (principal_id, scope_id, batch_id, correction_round, request_digest, gate_request_id, \
+          mechanism, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(declaration.principal_id)
     .bind(declaration.scope_id)
     .bind(declaration.batch_id)
     .bind(declaration.correction_round)
     .bind(declaration.request_digest)
+    .bind(declaration.gate_request_id)
     .bind(declaration.mechanism)
     .bind(timestamp())
     .execute(&mut *transaction)
@@ -752,9 +766,9 @@ mod tests {
             ok(declare_batch(&pool, &declaration(first, 0, GATE_MECHANISM, "b.0")).await),
             Declared::Replayed
         );
-        // A correction round is its own declaration.
+        // A correction round is its own declaration, with its own gate request id.
         assert_eq!(
-            ok(declare_batch(&pool, &declaration(second, 1, GATE_MECHANISM, "b.0")).await),
+            ok(declare_batch(&pool, &declaration(second, 1, GATE_MECHANISM, "b.gate-1")).await),
             Declared::Fresh
         );
         // A gate-bound identity with no gate intent anywhere proves nothing: a gate invocation may
@@ -914,7 +928,9 @@ mod tests {
             .await),
             None
         );
-        // Nor can the gate admit the request fresh: the marked row still holds the request key.
+        // Nor can the gate admit the request fresh: the admission consults the declaration in its
+        // own transaction and refuses by the ownership state — never replaying, never answering a
+        // fabricated receipt.
         let fresh = crate::entry::insert_intent(
             &pool,
             &NewIntent {
@@ -932,8 +948,20 @@ mod tests {
         .await;
         assert!(matches!(
             fresh,
-            SpokeResult::Reject(reject) if reject.code == SpokeRejectCode::IdempotencyConflict
+            SpokeResult::Reject(ref reject) if reject.code == SpokeRejectCode::RevisionConflict
         ));
+        let fresh = match fresh {
+            SpokeResult::Reject(reject) => reject,
+            SpokeResult::Ok(_) => unreachable!("checked above"),
+        };
+        assert_eq!(
+            fresh
+                .details
+                .as_ref()
+                .and_then(|details| details.get("reason"))
+                .and_then(Value::as_str),
+            Some(BATCH_MECHANISM_MISMATCH)
+        );
         // The sequence owns the identity now: the gate refuses it, the sequence replays, and other
         // bytes still conflict.
         assert_eq!(

@@ -1433,8 +1433,9 @@ pub const BATCH_FEATURE: &str = "batch";
 
 /// `details.reason` when a batch identity is submitted to the mechanism that does not own its
 /// declaration: the identity runs where it was first bound, and the caller resumes there or
-/// corrects under a new identity.
-pub const BATCH_MECHANISM_MISMATCH: &str = "BATCH_MECHANISM_MISMATCH";
+/// corrects under a new identity. The admission path answers the same value from the declaration
+/// record.
+pub const BATCH_MECHANISM_MISMATCH: &str = mindcore_sqlite::batch::BATCH_MECHANISM_MISMATCH;
 
 /// The capability a sequence cannot honour: all-or-nothing publication (`require_atomic`).
 pub const ATOMIC_CAPABILITY: &str = "knowledge.publish.atomic";

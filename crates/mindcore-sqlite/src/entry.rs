@@ -331,6 +331,21 @@ pub async fn insert_intent_row(
             &format!("the request id is {bytes} bytes; the domain is 1 to {MAX_REQUEST_ID_BYTES}"),
         );
     }
+    // The ownership consult, in this admission's own transaction: a request id a batch
+    // declaration has taken (the batch gate's own request id, transferred to the sequential
+    // fallback) cannot be admitted by the gate afterwards — the refusal names the ownership
+    // state, and the sequence remains the identity's only writer.
+    if let Some(mechanism) =
+        ok!(crate::batch::declaration_mechanism(conn, intent.principal_id, intent.request_id).await)
+    {
+        if mechanism != crate::batch::GATE_MECHANISM {
+            return refusal(
+                SpokeRejectCode::RevisionConflict,
+                crate::batch::BATCH_MECHANISM_MISMATCH,
+                "this batch identity already runs on the other document mechanism",
+            );
+        }
+    }
     let targets = ok!(encode_targets(intent.targets));
     let dependencies = ok!(encode_dependencies(intent.dependencies));
     let now = now_stamp();

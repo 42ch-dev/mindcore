@@ -2427,6 +2427,20 @@ mod documents {
             "the gate over the transferred identity",
         );
         assert_eq!(reason(&reject), Some(BATCH_MECHANISM_MISMATCH));
+        // The gate's request for this identity answers no fabricated settlement: the transfer
+        // took the identity without manufacturing a receipt, so the lookup says unknown — the
+        // delivered state in which nothing was published under the operation.
+        let store = expect_ok(fixture.repos.for_tenant(TENANT).await, "the store");
+        let batch_request_id = batch.request_id(MIND, "").unwrap_ok("digest");
+        let lookup = mindcore_spoke::entry::receipt::receipt(
+            &fixture.pool,
+            &store,
+            PRINCIPAL,
+            &batch_request_id,
+        )
+        .await
+        .unwrap_ok("the receipt lookup");
+        assert_eq!(lookup, mindcore_spoke::entry::receipt::Receipt::Unknown);
         let replay = expect_ok(
             documents_fallback(
                 &fixture.split,
@@ -2467,23 +2481,34 @@ mod documents {
             )
             .await
         });
-        let mut observed = false;
-        while !observed {
+        // The wait is bounded and the task's own early failure surfaces here: a regression that
+        // rejects or panics before declaring fails the test instead of hanging the poll.
+        let mut sequence = Some(sequence);
+        let started = std::time::Instant::now();
+        let sequence_answer = loop {
             let bound: i64 =
                 sqlx::query_scalar("SELECT COUNT(*) FROM batch_declarations WHERE batch_id = ?")
                     .bind(&batch.batch_id)
                     .fetch_one(&fixture.pool)
                     .await
                     .expect("the declaration poll");
-            observed = bound > 0;
-            if !observed {
-                std::thread::sleep(std::time::Duration::from_millis(2));
+            if bound > 0 || sequence.as_ref().expect("the sequence task").is_finished() {
+                break sequence
+                    .as_mut()
+                    .expect("the sequence task")
+                    .await
+                    .expect("the sequence task");
             }
-        }
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(10),
+                "the sequence never declared its identity"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        };
         let split = fixture.split.clone();
         let scope_gate = scope();
         let gate = documents(&split, &scope_gate, &batch, &items, None).await;
-        let sequence = sequence.await.expect("the sequence task");
+        let sequence = sequence_answer;
         let reject = expect_refused(gate, "the gate call that followed it in");
         assert_eq!(
             reject.code,
