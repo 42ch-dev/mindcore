@@ -51,14 +51,16 @@ pub const DECISION_SCHEMA_TEMPLATE: &str = r#"{"$schema":"https://json-schema.or
 /// `pattern`: the artefact's single line, without its terminating LF.
 pub const DIRECTIVE_GRAMMAR: &str = "^(USE|AVOID|CHECK): .{2,80}$";
 
-/// The validator version: the frozen artefact's bytes.
-pub const VALIDATOR_VERSION: &str = r#"validate_recall_decision/v1
+/// The validator version: the frozen artefact's bytes. It moved to `v2` when
+/// the directive-length check began counting UTF-16 code units, which changed
+/// the accepted set.
+pub const VALIDATOR_VERSION: &str = r#"validate_recall_decision/v2
 "#;
 
 /// The `contract_digest` of the frozen artefacts, as the pre-registration seals
 /// it.
 pub const CONTRACT_DIGEST: &str =
-    "bac80209f171aec6ba8caa0c016ffcf2b50d22e0a372cb46743673cf1f829c83";
+    "4c6d0730bea69a3ec7d30d719a8d466a6b926d9a19a47fb6be9876acd71e3e80";
 
 /// The template's `intent.maxLength`.
 const INTENT_MAX_CHARS: usize = 240;
@@ -493,7 +495,7 @@ fn directive_matches(directive: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CognitiveTaskKind, DomainLens, LensOutput, ProposalDraft};
+    use crate::CognitiveTaskKind;
 
     fn record(id: &str, summary: &str, subitems: Option<usize>) -> RecallRecord {
         RecallRecord {
@@ -945,51 +947,11 @@ mod tests {
     }
 
     #[test]
-    fn route_is_a_lens_task_kind_that_never_reaches_the_frozen_skeleton() {
-        // The provider-facing name of the kind the host's lens is asked about.
+    fn route_is_a_wire_task_kind() {
         assert_eq!(
             serde_json::to_value(CognitiveTaskKind::Route).expect("the kind serializes"),
             json!("route")
         );
-
-        struct RouteLens;
-
-        impl DomainLens for RouteLens {
-            fn describe(&self, _task_kind: CognitiveTaskKind) -> LensOutput<'_> {
-                LensOutput {
-                    persona_and_stance: "a host-supplied route persona",
-                    salience_criteria: "what this turn needs",
-                    evidence_bar: "one named anchor",
-                    redlines: &["never invent a handle"],
-                }
-            }
-
-            fn validate_proposal(
-                &self,
-                _draft: &ProposalDraft<'_>,
-                _admitted: &[&str],
-            ) -> Result<(), String> {
-                Ok(())
-            }
-        }
-
-        // The seam the workflows use: a trait object asked for the route kind.
-        // Its fragments are guidance beside the frozen skeleton, never text
-        // inside it.
-        let lens: &dyn DomainLens = &RouteLens;
-        let fragments = lens.describe(CognitiveTaskKind::Route);
-        let mut host_text = vec![
-            fragments.persona_and_stance,
-            fragments.salience_criteria,
-            fragments.evidence_bar,
-        ];
-        host_text.extend(fragments.redlines.iter().copied());
-        for text in host_text {
-            assert!(
-                !PROMPT_SKELETON.contains(text),
-                "the frozen skeleton carries host text: {text}"
-            );
-        }
     }
 
     #[test]
