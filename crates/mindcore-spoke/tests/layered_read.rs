@@ -26,7 +26,8 @@ use mindcore_spi::knowledge::{
 use mindcore_spoke::entry::catchup::catch_up_collection;
 use mindcore_spoke::entry::TenantRepos;
 use mindcore_spoke::{
-    MindKnowledgePort, ProjectionReadBinding, ServedLayeredRead, SqliteReadAdmission,
+    MindKnowledgePort, NodeKind, ProjectionReadBinding, ServedLayeredRead, SqliteReadAdmission,
+    B_L1,
 };
 use mindcore_sqlite::minds::{knowledge_collection_of, CreateMind};
 use mindcore_sqlite::{bind_caller, MindStore, RoutedKnowledgeStore, TenantAuthorities, TenantDb};
@@ -199,6 +200,50 @@ impl Harness {
             "the document's disclosure record",
         );
         tx.commit().await.expect("commit the entry row");
+    }
+
+    /// Publish one document whose metadata declares `kind` and `tags`, plus its disclosure row.
+    async fn publish_tagged(
+        &self,
+        collection: &str,
+        entry_id: &str,
+        marker: &str,
+        kind: &str,
+        tags: &[&str],
+    ) {
+        let body = format!(
+            "---\ncanonical_path: docs/{entry_id}.md\nsummary: the {marker} revision\n\
+             kind: {kind}\ntags: {}\n---\n\n# {entry_id}\n\n## rule {{#rule kind=policy}}\n\n\
+             keep {marker} days.\n",
+            tags.join(", ")
+        );
+        self.publish_body(collection, entry_id, body.as_bytes())
+            .await;
+    }
+
+    /// Publish one document's head from explicit bytes, with the plain disclosure record.
+    async fn publish_body(&self, collection: &str, entry_id: &str, body: &[u8]) {
+        let document = DocumentRef {
+            collection: collection.to_owned(),
+            entry_id: entry_id.to_owned(),
+        };
+        let attempt = self.store.begin_attempt().await.expect("an attempt");
+        let staged = self
+            .store
+            .stage(StageRequest {
+                document: &document,
+                path: &format!("docs/{entry_id}.md"),
+                bytes: body,
+                expected_base: None,
+                attempt: &attempt,
+            })
+            .await
+            .expect("a staged document");
+        self.store
+            .publish(&attempt, &staged)
+            .await
+            .expect("a published head");
+        self.seed_entry(collection, entry_id, None, None).await;
     }
 
     /// Publish `versions` ascending revisions of one document's head through the store.
@@ -672,26 +717,33 @@ async fn two_mind_scopes_read_their_own_admitted_subsets_of_one_shared_container
 
     // Container L1 is bounded child navigation under the same authority: each scope navigates
     // only the children its own disclosure admits.
-    let owner_children = expect_read_ok(owner.container(SHARED).await, "the owner's container L1");
+    let owner_children = expect_read_ok(
+        owner.container(SHARED, None, B_L1).await,
+        "the owner's container L1",
+    );
     assert_eq!(
         owner_children
+            .children
             .iter()
             .map(|child| child.entry_id.as_str())
             .collect::<Vec<_>>(),
         vec!["spec.a_private", "spec.brief"],
         "the owner navigates both admitted children"
     );
-    let reader_children =
-        expect_read_ok(reader.container(SHARED).await, "the reader's container L1");
+    let reader_children = expect_read_ok(
+        reader.container(SHARED, None, B_L1).await,
+        "the reader's container L1",
+    );
     assert_eq!(
         reader_children
+            .children
             .iter()
             .map(|child| child.entry_id.as_str())
             .collect::<Vec<_>>(),
         vec!["spec.brief"],
         "the other caller's navigation omits the child it does not admit"
     );
-    let reader_cards = expect_read_ok(reader.l0(SHARED).await, "the reader's L0");
+    let reader_cards = expect_read_ok(reader.l0(SHARED, None).await, "the reader's L0");
     assert_eq!(
         reader_cards.len(),
         1,
@@ -704,20 +756,28 @@ async fn two_mind_scopes_read_their_own_admitted_subsets_of_one_shared_container
     // Document L1 is the section outline of the admitted, pinned version; the private child's
     // outline is absent-like for the other caller.
     let outline = expect_read_ok(
-        owner.outline(SHARED, "spec.a_private", 1).await,
+        owner.outline(SHARED, "spec.a_private", 1, None, B_L1).await,
         "the owner's outline",
     );
     assert!(
-        outline.iter().any(|entry| entry.section_id == "rule"),
+        outline
+            .sections
+            .iter()
+            .any(|entry| entry.section_id == "rule"),
         "the outline names the section without its body"
     );
     assert!(
         outline
+            .sections
             .iter()
             .all(|entry| entry.byte_end >= entry.byte_start),
         "every outline entry carries its byte range"
     );
-    match reader.outline(SHARED, "spec.a_private", 1).await {
+    assert!(!outline.truncated && outline.oversized.is_none());
+    match reader
+        .outline(SHARED, "spec.a_private", 1, None, B_L1)
+        .await
+    {
         Err(KnowledgeError::NotFound(label)) => {
             assert_eq!(label, format!("{SHARED}/spec.a_private"))
         }
@@ -755,6 +815,322 @@ async fn two_mind_scopes_read_their_own_admitted_subsets_of_one_shared_container
         }
         other => panic!("a missing scope must be refused with no default: {other:?}"),
     }
+}
+
+/// AC: the container's child set is the selected *Mind's* admitted read set, never the
+/// principal's capabilities. One principal holds `knowledge_read` in both Minds and the container
+/// is shared with only one of them: holding the principal and the container fixed and changing the
+/// selected Mind changes the child subset, and the unshared Mind's child is absent-like.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_principal_sees_a_container_only_through_the_mind_that_was_granted_it() {
+    let harness = Harness::open(&[MIND, SECOND_MIND]).await;
+    harness.publish(SHARED, "spec.brief", &["shared"]).await;
+    harness.project(SHARED).await;
+    // The same principal holds the capability in both Minds.
+    harness.grant(MIND, READER, &["knowledge_read"]).await;
+    harness
+        .grant(SECOND_MIND, READER, &["knowledge_read"])
+        .await;
+    // The container is granted to one Mind only.
+    harness.share(SHARED, SECOND_MIND).await;
+    let port = harness.port();
+
+    let granted = expect_ok(
+        port.layered_read(&bound_scope(READER, SECOND_MIND)).await,
+        "the granted Mind's read",
+    );
+    let children = expect_read_ok(
+        granted.container(SHARED, None, B_L1).await,
+        "the granted Mind's container L1",
+    );
+    assert_eq!(
+        children
+            .children
+            .iter()
+            .map(|child| child.entry_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["spec.brief"],
+        "the Mind the container was granted to navigates its child"
+    );
+
+    // Same principal, same container, the other Mind: no shared row, so no child.
+    let other = expect_ok(
+        port.layered_read(&bound_scope(READER, MIND)).await,
+        "the other Mind's read",
+    );
+    let empty = expect_read_ok(
+        other.container(SHARED, None, B_L1).await,
+        "the other Mind's container L1",
+    );
+    assert!(
+        empty.children.is_empty(),
+        "an unshared container admits no child through this Mind"
+    );
+    assert!(
+        expect_read_ok(other.l0(SHARED, None).await, "the other Mind's L0").is_empty(),
+        "and no L0 card"
+    );
+    match other.outline(SHARED, "spec.brief", 1, None, B_L1).await {
+        Err(KnowledgeError::NotFound(label)) => {
+            assert_eq!(label, format!("{SHARED}/spec.brief"))
+        }
+        other => panic!("an unshared child's outline must be absent-like: {other:?}"),
+    }
+    let handle = handle_of(SHARED, "spec.brief", 1, "shared");
+    match other
+        .reader()
+        .hydrate(Some(&other.scope(SHARED)), &handle)
+        .await
+    {
+        Err(KnowledgeError::NotFound(label)) => {
+            assert_eq!(label, format!("{SHARED}/spec.brief"))
+        }
+        other => panic!("an unshared child must not hydrate: {other:?}"),
+    }
+}
+
+/// AC: L1 is bounded and resumable. A document whose outline exceeds the budget answers the
+/// entries that fit with `truncated`, the omitted count and a continuation position; the
+/// continuation returns the remainder in position order; every listed entry hydrates from its own
+/// handle. A first entry that alone cannot fit answers the fixed oversized descriptor and the
+/// continuation advances past it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_document_outline_is_budgeted_resumable_and_hydratable() {
+    let harness = Harness::open(&[MIND]).await;
+    let mut body = String::from(
+        "---\ncanonical_path: docs/spec.many.md\nsummary: the many revision\n---\n\n# many\n\n",
+    );
+    for index in 0..40 {
+        body.push_str(&format!(
+            "## section {index} {{#s{index} kind=note}}\n\nkeep alpha {index} days.\n\n"
+        ));
+    }
+    harness
+        .publish_body(&collection_of(MIND), "spec.many", body.as_bytes())
+        .await;
+    harness.project(&collection_of(MIND)).await;
+    harness.grant(MIND, READER, &["knowledge_read"]).await;
+    let collection = collection_of(MIND);
+    let served = expect_ok(
+        harness
+            .port()
+            .layered_read(&bound_scope(READER, MIND))
+            .await,
+        "the admitted read",
+    );
+
+    let first = expect_read_ok(
+        served
+            .outline(&collection, "spec.many", 1, None, 1024)
+            .await,
+        "the first outline page",
+    );
+    assert!(first.truncated, "the budget truncates a 40-section outline");
+    assert!(!first.sections.is_empty(), "some entries fit");
+    assert!(first.omitted > 0, "the omitted entries are counted");
+    let continuation = first.continuation.expect("a continuation position");
+
+    // Every listed entry hydrates from the handle it carries, with no other read.
+    let handle = first.sections[0].handle.clone();
+    let hydrated = expect_read_ok(
+        served
+            .reader()
+            .hydrate(Some(&served.scope(&collection)), &handle)
+            .await,
+        "the outline handle hydrates",
+    );
+    assert_eq!(
+        hydrated.handle, handle,
+        "the pinned handle is the one listed"
+    );
+
+    // The continuation returns the remainder in position order, with no entry lost.
+    let mut positions: Vec<usize> = first.sections.iter().map(|entry| entry.position).collect();
+    let mut cursor = Some(continuation);
+    while let Some(after) = cursor {
+        let page = expect_read_ok(
+            served
+                .outline(&collection, "spec.many", 1, Some(after), 1024)
+                .await,
+            "the next outline page",
+        );
+        positions.extend(page.sections.iter().map(|entry| entry.position));
+        cursor = page.continuation;
+    }
+    assert_eq!(
+        positions,
+        (0..40).collect::<Vec<_>>(),
+        "the continuation walks every section once, in position order"
+    );
+
+    // A first entry that alone cannot fit answers the descriptor, and the continuation skips it.
+    let descriptor_page = expect_read_ok(
+        served.outline(&collection, "spec.many", 1, None, 320).await,
+        "the oversized descriptor",
+    );
+    let descriptor = descriptor_page
+        .oversized
+        .expect("the first entry cannot fit the budget");
+    assert!(descriptor.oversized);
+    assert_eq!(descriptor.handle.section, "s0");
+    assert_eq!(descriptor_page.continuation, Some(1));
+    let after = expect_read_ok(
+        served
+            .outline(&collection, "spec.many", 1, Some(1), 1024)
+            .await,
+        "the page after the descriptor",
+    );
+    assert_eq!(
+        after.sections.first().map(|entry| entry.position),
+        Some(1),
+        "the entry after the skipped one is reachable"
+    );
+
+    // A budget too small for even the descriptor is the caller's budget, never the document's size.
+    match served.outline(&collection, "spec.many", 1, None, 16).await {
+        Err(KnowledgeError::InvalidDocument(reason)) => {
+            assert_eq!(reason, "LAYER_BUDGET_TOO_SMALL")
+        }
+        other => panic!("a budget below the descriptor must refuse: {other:?}"),
+    }
+}
+
+/// AC: container L1 is canonical-path ordered and resumable under the budget, and a later child is
+/// reachable through the continuation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_container_l1_is_path_ordered_and_resumable() {
+    let harness = Harness::open(&[MIND]).await;
+    for entry in ["spec.c", "spec.a", "spec.b"] {
+        harness
+            .publish(&collection_of(MIND), entry, &["alpha"])
+            .await;
+    }
+    harness.project(&collection_of(MIND)).await;
+    harness.grant(MIND, READER, &["knowledge_read"]).await;
+    let collection = collection_of(MIND);
+    let served = expect_ok(
+        harness
+            .port()
+            .layered_read(&bound_scope(READER, MIND))
+            .await,
+        "the admitted read",
+    );
+
+    let all = expect_read_ok(
+        served.container(&collection, None, B_L1).await,
+        "the whole container",
+    );
+    assert_eq!(
+        all.children
+            .iter()
+            .map(|child| child.canonical_path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["docs/spec.a.md", "docs/spec.b.md", "docs/spec.c.md"],
+        "children are in canonical-path order, not row order"
+    );
+    assert!(
+        all.children
+            .iter()
+            .all(|child| child.node_kind == NodeKind::Document),
+        "every child names its node kind"
+    );
+
+    // A page that fits one child resumes after it, and the later children stay reachable.
+    let first = expect_read_ok(
+        served.container(&collection, None, 200).await,
+        "the first container page",
+    );
+    assert!(first.truncated);
+    assert_eq!(first.children.len(), 1);
+    assert!(first.omitted >= 2);
+    let mut seen: Vec<String> = first
+        .children
+        .iter()
+        .map(|child| child.canonical_path.clone())
+        .collect();
+    let mut cursor = first.continuation;
+    while let Some(after) = cursor.as_deref() {
+        let page = expect_read_ok(
+            served.container(&collection, Some(after), 200).await,
+            "the next container page",
+        );
+        seen.extend(
+            page.children
+                .iter()
+                .map(|child| child.canonical_path.clone()),
+        );
+        cursor = page.continuation;
+    }
+    assert_eq!(
+        seen,
+        vec!["docs/spec.a.md", "docs/spec.b.md", "docs/spec.c.md"],
+        "the continuation walks every child once"
+    );
+}
+
+/// AC: L0 ranks from document-level rows, not from row order, and the card carries the declared
+/// metadata the layer contract lists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn l0_cards_carry_declared_metadata_and_rank_from_document_rows() {
+    let harness = Harness::open(&[MIND]).await;
+    harness
+        .publish_tagged(
+            &collection_of(MIND),
+            "spec.a",
+            "alpha",
+            "policy",
+            &["finance"],
+        )
+        .await;
+    harness
+        .publish_tagged(
+            &collection_of(MIND),
+            "spec.z",
+            "zulu",
+            "note",
+            &["ops", "runbook"],
+        )
+        .await;
+    harness.project(&collection_of(MIND)).await;
+    harness.grant(MIND, READER, &["knowledge_read"]).await;
+    let collection = collection_of(MIND);
+    let served = expect_ok(
+        harness
+            .port()
+            .layered_read(&bound_scope(READER, MIND))
+            .await,
+        "the admitted read",
+    );
+
+    let unranked = expect_read_ok(served.l0(&collection, None).await, "the unranked cards");
+    assert_eq!(
+        unranked
+            .iter()
+            .map(|card| card.entry_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["spec.a", "spec.z"],
+        "with no query the cards are in canonical-path order"
+    );
+    let ranked = expect_read_ok(
+        served.l0(&collection, Some("zulu")).await,
+        "the ranked cards",
+    );
+    assert_eq!(
+        ranked
+            .iter()
+            .map(|card| card.entry_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["spec.z", "spec.a"],
+        "the document whose own summary matches ranks first, not the row order"
+    );
+    let card = &ranked[0];
+    assert_eq!(card.node_kind, NodeKind::Document);
+    assert_eq!(card.kind.as_deref(), Some("note"));
+    assert_eq!(card.tags, vec!["ops".to_owned(), "runbook".to_owned()]);
+    assert_eq!(card.summary, "the zulu revision");
+    assert_eq!(card.version, 1);
+    assert!(card.size > 0, "the card carries the pinned size");
+    assert!(card.sections >= 1, "the card carries the section count");
 }
 
 /// AC: pinned handles never return `ViewStale`; hidden, deleted and foreign items are absent-like.
@@ -1038,21 +1414,27 @@ async fn l0_and_l1_bytes_are_identical_across_two_processes() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    let first = String::from_utf8_lossy(&first.stdout);
-    let second = String::from_utf8_lossy(&second.stdout);
-    assert_eq!(
-        first, second,
-        "two processes serialize byte-identical L0/L1 output for the same admitted set"
-    );
-    let l0 = first
-        .lines()
-        .find_map(|line| line.strip_prefix("L0:"))
-        .expect("the first process serialized its L0 cards");
-    let l1 = first
-        .lines()
-        .find_map(|line| line.strip_prefix("L1:"))
-        .expect("the first process serialized its container L1");
+    // Only the emitted payloads are compared: the test runner's own lines are not layer output.
+    let payload = |stdout: &[u8], prefix: &str| {
+        String::from_utf8_lossy(stdout)
+            .lines()
+            .find_map(|line| line.strip_prefix(prefix))
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let l0 = payload(&first.stdout, "L0:");
+    let l1 = payload(&first.stdout, "L1:");
     assert!(!l0.is_empty() && !l1.is_empty(), "both layers carry rows");
+    assert_eq!(
+        l0,
+        payload(&second.stdout, "L0:"),
+        "two processes serialize byte-identical L0 payloads for the same admitted set"
+    );
+    assert_eq!(
+        l1,
+        payload(&second.stdout, "L1:"),
+        "two processes serialize byte-identical L1 payloads for the same admitted set"
+    );
 
     // The parent's own served read is the same bytes, so the probe measures the production
     // interface rather than a fixture of it.
@@ -1063,9 +1445,9 @@ async fn l0_and_l1_bytes_are_identical_across_two_processes() {
             .await,
         "the admitted read",
     );
-    let cards = expect_read_ok(served.l0(&collection).await, "the parent's L0 cards");
+    let cards = expect_read_ok(served.l0(&collection, None).await, "the parent's L0 cards");
     let children = expect_read_ok(
-        served.container(&collection).await,
+        served.container(&collection, None, B_L1).await,
         "the parent's container L1",
     );
     assert_eq!(
@@ -1083,9 +1465,10 @@ async fn l0_and_l1_bytes_are_identical_across_two_processes() {
     assert_eq!(cards[0].canonical_path, "docs/spec.rules.md");
     assert_eq!(cards[0].summary, "the alpha revision");
     assert_eq!(cards[0].version, 1);
-    assert_eq!(children.len(), 1, "one admitted child");
-    assert_eq!(children[0].entry_id, "spec.rules");
-    assert_eq!(children[0].canonical_path, "docs/spec.rules.md");
+    assert_eq!(children.children.len(), 1, "one admitted child");
+    assert_eq!(children.children[0].entry_id, "spec.rules");
+    assert_eq!(children.children[0].canonical_path, "docs/spec.rules.md");
+    assert!(!children.truncated && children.continuation.is_none());
     // Neither layer carries body prose: the section body never leaves L2.
     let body = String::from_utf8_lossy(&bytes("spec.rules", "alpha")).to_lowercase();
     let body_line = body
@@ -1129,8 +1512,8 @@ async fn layered_read_byte_probe() {
         port.layered_read(&bound_scope(&principal, &mind)).await,
         "the admitted read",
     );
-    let cards = expect_read_ok(served.l0(&collection).await, "L0");
-    let children = expect_read_ok(served.container(&collection).await, "L1");
+    let cards = expect_read_ok(served.l0(&collection, None).await, "L0");
+    let children = expect_read_ok(served.container(&collection, None, B_L1).await, "L1");
     println!(
         "L0:{}",
         hex(&serde_json::to_vec(&cards).expect("the L0 bytes"))

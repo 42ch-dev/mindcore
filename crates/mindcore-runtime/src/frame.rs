@@ -772,6 +772,9 @@ mod tests {
                 title: "entry".into(),
                 summary: String::new(),
                 tokens: "{}".into(),
+                kind: None,
+                tags: Vec::new(),
+                byte_size: 0,
             }),
             section_index: vec![SectionIndexRow {
                 section_id: "section".into(),

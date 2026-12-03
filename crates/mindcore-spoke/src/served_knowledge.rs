@@ -927,20 +927,12 @@ impl ProjectionReadBinding {
             .fetch_all(&self.pool)
             .await
             .map_err(|_| read_unavailable())?;
-        let versions: std::collections::HashMap<&str, u64> = pinned
-            .iter()
-            .map(|(entry, version)| (*entry, *version))
-            .collect();
         let mut canonical = String::new();
         for row in &rows {
             let entry_id: String = row.get("entry_id");
-            let Some(&version) = versions.get(entry_id.as_str()) else {
-                // The statement binds the pinned pairs; a row outside them means the query and
-                // the set disagree, which is a refusal rather than an unadmitted rank input.
-                return Err(KnowledgeError::ProviderFailed(
-                    "an unadmitted section row".into(),
-                ));
-            };
+            // The version the statement matched, not an entry-keyed lookup: the pair is what the
+            // statement bound, so two pinned versions of one entry never collapse into one.
+            let version = row.get::<i64, _>("version").max(0) as u64;
             let section_id: String = row.get("section_id");
             let kind: String = row.get("kind");
             let commit: String = row.get("commit_sha");
@@ -1026,7 +1018,12 @@ impl ProjectionReadBinding {
                 per_document_cap: usize::MAX,
                 visible: sections.visible.clone(),
             };
-            let response: RetrievalResponse = match retrieval.search(collection, &input).await {
+            // The statement is bound to the admitted pairs: a section outside the set is never
+            // read, so it cannot move the statistics, take a cap slot or load a vector.
+            let response: RetrievalResponse = match retrieval
+                .search_admitted(collection, &input, &pinned[collection.as_str()])
+                .await
+            {
                 SpokeResult::Ok(response) => response,
                 SpokeResult::Reject(reject) => return Err(read_refusal(reject)),
             };
@@ -1184,69 +1181,174 @@ impl ReadBinding for ProjectionReadBinding {
     }
 }
 
-/// The most children one container L1 response carries: bounded navigation, so a large collection
-/// costs the caller a bounded answer.
-pub const B_CONTAINER: usize = 64;
+/// The declared L1 byte budget (`B_L1` in the layer contract). An answer stops before the entry
+/// that would exceed it and names the continuation, so no document is refused for its size.
+pub const B_L1: usize = 4096;
+
+/// The node kinds a layer answer names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeKind {
+    Collection,
+    Document,
+}
 
 /// One L0 card: the document-level view a caller budgets from. Declared metadata only — no body
 /// prose, no token set and no projection column.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct L0Card {
+    pub node_kind: NodeKind,
     pub collection: String,
     pub entry_id: String,
     pub canonical_path: String,
     pub title: String,
+    /// The compiler's declared document kind, when it declares one.
+    pub kind: Option<String>,
+    /// The compiler's declared tags, in declaration order.
+    pub tags: Vec<String>,
     pub summary: String,
     pub version: u64,
     pub sections: u64,
-}
-
-/// One L1 outline entry of a document: a section's identity and coordinates, never its body.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
-pub struct OutlineEntry {
-    pub section_id: String,
-    pub kind: String,
-    pub title: String,
-    pub byte_start: u64,
-    pub byte_end: u64,
-    pub span_digest: String,
+    /// The pinned version's own byte length.
+    pub size: u64,
 }
 
 /// One admitted child of a container: bounded navigation, never a child body.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct ContainerChild {
+    pub node_kind: NodeKind,
     pub entry_id: String,
     pub canonical_path: String,
-    pub title: String,
+    pub kind: Option<String>,
     pub version: u64,
+}
+
+/// One container L1 answer: admitted children in canonical-path order under the byte budget.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ContainerView {
+    pub children: Vec<ContainerChild>,
+    pub truncated: bool,
+    /// Children this answer did not carry; each is reachable through the continuation.
+    pub omitted: usize,
+    /// The canonical path of the last emitted child: the next call starts strictly after it.
+    pub continuation: Option<String>,
+}
+
+/// One document L1 outline entry: the section's coordinates and its complete pinned handle, so a
+/// caller holding only this answer can hydrate the section.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct OutlineEntry {
+    pub section_id: String,
+    pub kind: String,
+    pub title: String,
+    /// The section's index in position order, the continuation's unit.
+    pub position: usize,
+    pub byte_start: u64,
+    pub byte_end: u64,
+    pub byte_size: u64,
+    pub span_digest: String,
+    pub handle: SectionHandle,
+}
+
+/// The fixed descriptor an outline answers when the next entry alone cannot fit the budget: the
+/// entry is skipped, its handle is the only place its bytes can be fetched, and the continuation
+/// advances past it, so no later section is lost.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct OversizedEntry {
+    pub entry_id: String,
+    pub kind: String,
+    pub byte_size: u64,
+    pub oversized: bool,
+    pub handle: SectionHandle,
+}
+
+/// One document L1 answer: the entries that fit, the omitted count and where to resume.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct OutlineView {
+    pub sections: Vec<OutlineEntry>,
+    pub oversized: Option<OversizedEntry>,
+    pub truncated: bool,
+    pub omitted: usize,
+    /// The position the next call starts at, after the last emitted or skipped entry.
+    pub continuation: Option<usize>,
 }
 
 /// L0 cards for one collection, bound to the caller's admitted `(entry, version)` pairs.
 const L0_CARDS: &str = "\
-SELECT d.entry_id, d.path, d.version, d.section_count, i.title, i.summary \
+SELECT d.entry_id, d.path, d.version, d.section_count, i.title, i.summary, i.kind, i.tags, \
+       i.byte_size, i.tokens \
 FROM documents d \
 JOIN document_index i ON i.collection = d.collection AND i.entry_id = d.entry_id \
 JOIN json_each(?2) AS pin \
   ON json_extract(pin.value, '$[0]') = d.entry_id \
  AND json_extract(pin.value, '$[1]') = d.version \
-WHERE d.collection = ?1 \
-ORDER BY d.entry_id";
+WHERE d.collection = ?1";
 
 /// Bounded container navigation for one collection, bound to the caller's admitted pairs.
 const CONTAINER_CHILDREN: &str = "\
-SELECT d.entry_id, d.path, d.version, i.title \
+SELECT d.entry_id, d.path, d.version, i.kind \
 FROM documents d \
 JOIN document_index i ON i.collection = d.collection AND i.entry_id = d.entry_id \
 JOIN json_each(?2) AS pin \
   ON json_extract(pin.value, '$[0]') = d.entry_id \
  AND json_extract(pin.value, '$[1]') = d.version \
 WHERE d.collection = ?1 \
-ORDER BY d.entry_id LIMIT ?3";
+  AND (?3 IS NULL OR d.path > ?3) \
+ORDER BY d.path, d.entry_id";
+
+/// One pinned document's sections in position order: the outline's rows.
+const OUTLINE_SECTIONS: &str = "\
+SELECT s.section_id, s.kind, s.title, s.byte_start, s.byte_end, s.span_digest \
+FROM sections s \
+JOIN documents d ON d.collection = s.collection AND d.entry_id = s.entry_id \
+WHERE s.collection = ?1 AND s.entry_id = ?2 AND d.version = ?3 \
+ORDER BY s.byte_start, s.section_id";
 
 /// The `(entry, version)` pairs as the JSON array the layer statements join against.
 fn pinned_json(pairs: &[(String, u64)]) -> Result<String, KnowledgeError> {
     serde_json::to_string(pairs)
         .map_err(|_| KnowledgeError::ProviderFailed("the pinned set".into()))
+}
+
+/// One entry's contribution to the byte budget: its serialized length and the separating comma a
+/// list adds after it.
+fn budget_cost(entry: &impl serde::Serialize) -> Result<usize, KnowledgeError> {
+    serde_json::to_vec(entry)
+        .map(|bytes| bytes.len() + 1)
+        .map_err(|_| KnowledgeError::ProviderFailed("a layer entry".into()))
+}
+
+/// The refusal a caller's budget gives when even the smallest answer cannot fit it: the caller's
+/// budget, never the document's size.
+fn budget_too_small() -> KnowledgeError {
+    KnowledgeError::InvalidDocument("LAYER_BUDGET_TOO_SMALL".to_owned())
+}
+
+/// The document-level lexical score of one card: how many distinct query terms its own index row
+/// carries. L0 ranks from document-level rows, never from a section list or a row order.
+fn document_score(tokens: &str, terms: &[String]) -> usize {
+    let Ok(positions) =
+        serde_json::from_str::<std::collections::BTreeMap<String, Vec<usize>>>(tokens)
+    else {
+        return 0;
+    };
+    terms
+        .iter()
+        .filter(|term| positions.contains_key(term.as_str()))
+        .count()
+}
+
+/// The query's distinct lowercase terms, the document-level ranking input.
+fn layer_terms(query: Option<&str>) -> Vec<String> {
+    let mut terms: Vec<String> = query
+        .unwrap_or_default()
+        .split(|character: char| !character.is_alphanumeric())
+        .filter(|term| !term.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    terms.sort();
+    terms.dedup();
+    terms
 }
 
 /// The one assembled layered read a served face hands out: the projection-backed binding and the
@@ -1312,10 +1414,14 @@ impl ServedLayeredRead {
             .collect())
     }
 
-    /// L0: the document cards of one collection the caller is admitted to, ordered by entry id.
-    /// Derived from the projected document row and its declared metadata; a card carries no body,
-    /// no token set and no projection column.
-    pub async fn l0(&self, collection: &str) -> Result<Vec<L0Card>, KnowledgeError> {
+    /// L0: the document cards of one collection the caller is admitted to. Cards are ranked from
+    /// the document-level index against `query` — canonical-path order when there is none — so a
+    /// long document's sections never decide the card order.
+    pub async fn l0(
+        &self,
+        collection: &str,
+        query: Option<&str>,
+    ) -> Result<Vec<L0Card>, KnowledgeError> {
         use sqlx::Row;
 
         let scope = self.scope(collection);
@@ -1329,57 +1435,117 @@ impl ServedLayeredRead {
             .fetch_all(&self.binding.pool)
             .await
             .map_err(|_| read_unavailable())?;
-        Ok(rows
+        let terms = layer_terms(query);
+        let mut cards: Vec<(usize, L0Card)> = rows
             .into_iter()
-            .map(|row| L0Card {
-                collection: collection.to_owned(),
-                entry_id: row.get("entry_id"),
-                canonical_path: row.get("path"),
-                title: row.get("title"),
-                summary: row.get("summary"),
-                version: row.get::<i64, _>("version").max(0) as u64,
-                sections: row.get::<i64, _>("section_count").max(0) as u64,
+            .map(|row| {
+                let tokens: String = row.get("tokens");
+                let tags: String = row.get("tags");
+                (
+                    document_score(&tokens, &terms),
+                    L0Card {
+                        node_kind: NodeKind::Document,
+                        collection: collection.to_owned(),
+                        entry_id: row.get("entry_id"),
+                        canonical_path: row.get("path"),
+                        title: row.get("title"),
+                        kind: row.get("kind"),
+                        tags: serde_json::from_str(&tags).unwrap_or_default(),
+                        summary: row.get("summary"),
+                        version: row.get::<i64, _>("version").max(0) as u64,
+                        sections: row.get::<i64, _>("section_count").max(0) as u64,
+                        size: row.get::<i64, _>("byte_size").max(0) as u64,
+                    },
+                )
             })
-            .collect())
+            .collect();
+        cards.sort_by(|(left_score, left), (right_score, right)| {
+            right_score
+                .cmp(left_score)
+                .then_with(|| left.canonical_path.cmp(&right.canonical_path))
+                .then_with(|| left.entry_id.cmp(&right.entry_id))
+        });
+        Ok(cards.into_iter().map(|(_, card)| card).collect())
     }
 
-    /// Container L1: the admitted children of one collection in bounded navigation order —
-    /// child id, canonical path, title and version, never a child body.
-    pub async fn container(&self, collection: &str) -> Result<Vec<ContainerChild>, KnowledgeError> {
+    /// Container L1: the admitted children of one collection in canonical-path order under the
+    /// byte budget. The answer stops before the child that would exceed `budget` and names the
+    /// continuation — the last emitted canonical path — so later children stay reachable. A budget
+    /// too small for one child refuses as the caller's budget, never as the container's size.
+    pub async fn container(
+        &self,
+        collection: &str,
+        after: Option<&str>,
+        budget: usize,
+    ) -> Result<ContainerView, KnowledgeError> {
         use sqlx::Row;
 
         let scope = self.scope(collection);
         let pairs = self.admitted_pairs(&scope).await?;
         if pairs.is_empty() {
-            return Ok(Vec::new());
+            return Ok(ContainerView {
+                children: Vec::new(),
+                truncated: false,
+                omitted: 0,
+                continuation: None,
+            });
         }
         let rows = sqlx::query(CONTAINER_CHILDREN)
             .bind(collection)
             .bind(pinned_json(&pairs)?)
-            .bind(B_CONTAINER as i64)
+            .bind(after)
             .fetch_all(&self.binding.pool)
             .await
             .map_err(|_| read_unavailable())?;
-        Ok(rows
-            .into_iter()
-            .map(|row| ContainerChild {
+        let total = rows.len();
+        let mut children = Vec::new();
+        let mut used = 0usize;
+        for row in rows {
+            let child = ContainerChild {
+                node_kind: NodeKind::Document,
                 entry_id: row.get("entry_id"),
                 canonical_path: row.get("path"),
-                title: row.get("title"),
+                kind: row.get("kind"),
                 version: row.get::<i64, _>("version").max(0) as u64,
-            })
-            .collect())
+            };
+            let cost = budget_cost(&child)?;
+            if children.is_empty() && cost > budget {
+                return Err(budget_too_small());
+            }
+            if used + cost > budget {
+                break;
+            }
+            used += cost;
+            children.push(child);
+        }
+        let emitted = children.len();
+        let continuation = (emitted < total).then(|| {
+            children
+                .last()
+                .expect("an emitted child names the continuation")
+                .canonical_path
+                .clone()
+        });
+        Ok(ContainerView {
+            children,
+            truncated: emitted < total,
+            omitted: total - emitted,
+            continuation,
+        })
     }
 
-    /// Document L1: the section outline of one admitted, pinned version, in position order. The
-    /// rows are the pinned version's own; a moved head contributes no outline and the caller must
-    /// re-pin through a read, never receive another version's sections.
+    /// Document L1: the section outline of one admitted, pinned version, in position order under
+    /// the byte budget. Every entry carries its complete pinned handle, so a caller holding only
+    /// this answer hydrates any listed section. An entry that alone exceeds the budget answers the
+    /// fixed oversized descriptor and the continuation advances past it; `after` resumes there.
     pub async fn outline(
         &self,
         collection: &str,
         entry_id: &str,
         version: u64,
-    ) -> Result<Vec<OutlineEntry>, KnowledgeError> {
+        after: Option<usize>,
+        budget: usize,
+    ) -> Result<OutlineView, KnowledgeError> {
         use sqlx::Row;
 
         let scope = self.scope(collection);
@@ -1395,30 +1561,76 @@ impl ServedLayeredRead {
                 }),
             )
             .await?;
-        let rows = sqlx::query(
-            "SELECT s.section_id, s.kind, s.title, s.byte_start, s.byte_end, s.span_digest \
-             FROM sections s \
-             JOIN documents d ON d.collection = s.collection AND d.entry_id = s.entry_id \
-             WHERE s.collection = ? AND s.entry_id = ? AND d.version = ? \
-             ORDER BY s.byte_start, s.section_id",
-        )
-        .bind(collection)
-        .bind(entry_id)
-        .bind(version as i64)
-        .fetch_all(&self.binding.pool)
-        .await
-        .map_err(|_| read_unavailable())?;
-        Ok(rows
-            .into_iter()
-            .map(|row| OutlineEntry {
-                section_id: row.get("section_id"),
+        let rows = sqlx::query(OUTLINE_SECTIONS)
+            .bind(collection)
+            .bind(entry_id)
+            .bind(version as i64)
+            .fetch_all(&self.binding.pool)
+            .await
+            .map_err(|_| read_unavailable())?;
+        let total = rows.len();
+        let mut cursor = after.unwrap_or(0).min(total);
+        let mut sections = Vec::new();
+        let mut oversized = None;
+        let mut used = 0usize;
+        while cursor < total {
+            let row = &rows[cursor];
+            let byte_start = row.get::<i64, _>("byte_start").max(0) as u64;
+            let byte_end = row.get::<i64, _>("byte_end").max(0) as u64;
+            let section_id: String = row.get("section_id");
+            let span_digest: String = row.get("span_digest");
+            let entry = OutlineEntry {
+                section_id: section_id.clone(),
                 kind: row.get("kind"),
                 title: row.get("title"),
-                byte_start: row.get::<i64, _>("byte_start").max(0) as u64,
-                byte_end: row.get::<i64, _>("byte_end").max(0) as u64,
-                span_digest: row.get("span_digest"),
-            })
-            .collect())
+                position: cursor,
+                byte_start,
+                byte_end,
+                byte_size: byte_end.saturating_sub(byte_start),
+                span_digest: span_digest.clone(),
+                handle: SectionHandle {
+                    document: DocumentRef {
+                        collection: collection.to_owned(),
+                        entry_id: entry_id.to_owned(),
+                    },
+                    version,
+                    section: section_id,
+                    span: byte_start as usize..byte_end as usize,
+                    span_digest,
+                },
+            };
+            let cost = budget_cost(&entry)?;
+            if sections.is_empty() && used + cost > budget {
+                // Nothing has been emitted: the descriptor is the only answer that keeps the
+                // later entries reachable and the skipped one hydratable.
+                let descriptor = OversizedEntry {
+                    entry_id: entry_id.to_owned(),
+                    kind: entry.kind.clone(),
+                    byte_size: entry.byte_size,
+                    oversized: true,
+                    handle: entry.handle.clone(),
+                };
+                if budget_cost(&descriptor)? > budget {
+                    return Err(budget_too_small());
+                }
+                oversized = Some(descriptor);
+                cursor += 1;
+                break;
+            }
+            if used + cost > budget {
+                break;
+            }
+            used += cost;
+            sections.push(entry);
+            cursor += 1;
+        }
+        Ok(OutlineView {
+            sections,
+            oversized,
+            truncated: cursor < total,
+            omitted: total.saturating_sub(cursor),
+            continuation: (cursor < total).then_some(cursor),
+        })
     }
 }
 

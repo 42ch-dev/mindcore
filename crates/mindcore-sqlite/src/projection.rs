@@ -113,13 +113,19 @@ pub struct SectionRow {
     pub fingerprint: String,
 }
 
-/// The document-level lexical input.
+/// The document-level lexical input and the declared metadata a layer card carries.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DocumentIndexRow {
     pub title: String,
     pub summary: String,
     /// The token set with positions, encoded as one JSON object per token.
     pub tokens: String,
+    /// The compiler's declared document `kind`, or `None` when the document has no card.
+    pub kind: Option<String>,
+    /// The compiler's declared document tags, in declaration order.
+    pub tags: Vec<String>,
+    /// The pinned version's own byte length.
+    pub byte_size: u64,
 }
 
 /// The section-level lexical input.
@@ -305,7 +311,7 @@ pub async fn read_document_in(
     }
 
     let document_index = match sqlx::query(
-        "SELECT title, summary, tokens FROM document_index \
+        "SELECT title, summary, tokens, kind, tags, byte_size FROM document_index \
          WHERE collection = ? AND entry_id = ?",
     )
     .bind(collection)
@@ -313,11 +319,17 @@ pub async fn read_document_in(
     .fetch_optional(&mut *conn)
     .await
     {
-        Ok(Some(row)) => Some(DocumentIndexRow {
-            title: row.get(0),
-            summary: row.get(1),
-            tokens: row.get(2),
-        }),
+        Ok(Some(row)) => {
+            let tags: String = row.get(4);
+            Some(DocumentIndexRow {
+                title: row.get(0),
+                summary: row.get(1),
+                tokens: row.get(2),
+                kind: row.get(3),
+                tags: serde_json::from_str(&tags).unwrap_or_default(),
+                byte_size: row.get::<i64, _>(5).max(0) as u64,
+            })
+        }
         Ok(None) => None,
         Err(error) => return storage("the document index could not be read", &error),
     };
@@ -826,14 +838,18 @@ async fn write_index(conn: &mut SqliteConnection, rows: &ProjectionRows) -> Spok
     let document = &rows.document;
     if let Some(index) = &rows.document_index {
         let written = sqlx::query(
-            "INSERT INTO document_index (collection, entry_id, title, summary, tokens) \
-             VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO document_index \
+             (collection, entry_id, title, summary, tokens, kind, tags, byte_size) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&document.collection)
         .bind(&document.entry_id)
         .bind(&index.title)
         .bind(&index.summary)
         .bind(&index.tokens)
+        .bind(&index.kind)
+        .bind(serde_json::to_string(&index.tags).unwrap_or_else(|_| "[]".to_owned()))
+        .bind(index.byte_size as i64)
         .execute(&mut *conn)
         .await;
         if let Err(error) = written {
@@ -1093,6 +1109,9 @@ mod tests {
                 title: "Spec A".to_string(),
                 summary: "the a document".to_string(),
                 tokens: r#"{"a":[0]}"#.to_string(),
+                kind: None,
+                tags: Vec::new(),
+                byte_size: 0,
             }),
             section_index: (1..=2)
                 .map(|n| SectionIndexRow {

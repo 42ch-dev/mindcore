@@ -658,6 +658,9 @@ fn rows(
             title: path.clone(),
             summary,
             tokens: document_tokens,
+            kind: card.and_then(|card| card.kind.clone()),
+            tags: card.map(|card| card.tags.clone()).unwrap_or_default(),
+            byte_size: bytes.len() as u64,
         }),
         section_index: compiled
             .sections
@@ -2438,6 +2441,9 @@ mod tests {
             title: "the previous compiler's card".to_owned(),
             summary: "written by a compiler that no longer runs".to_owned(),
             tokens: format!(r#"{{"{OLD_TOKEN}":[0]}}"#),
+            kind: None,
+            tags: Vec::new(),
+            byte_size: 0,
         });
         expect_ok(
             projection::replace_document(pool, None, &rows).await,

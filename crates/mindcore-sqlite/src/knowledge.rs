@@ -2579,16 +2579,9 @@ impl AdoptionWritePort for ScopedKnowledgeStore {
 /// (`shared-knowledge-read-authority.md`). There is no default and nothing is inferred from a
 /// shared collection: a Mind with no registry row reads no primary collection, and a container
 /// with no row is not in any read set. Ascending by name, so the set's order is deterministic.
-pub async fn admitted_collections(pool: &SqlitePool, mind: &str) -> SpokeResult<Vec<String>> {
-    let mut conn = match pool.acquire().await {
-        Ok(conn) => conn,
-        Err(error) => return internal(format!("the read set could not be read: {error}")),
-    };
-    admitted_collections_on(&mut conn, mind).await
-}
-
-/// The same read set on the caller's transaction: a release check reads the grant and every
-/// head it discloses in one committed authority state.
+/// The Mind's admitted read set, on the caller's transaction: a release check and a served read
+/// derive the grant, the collections and every head they disclose in one committed authority
+/// state, so no read ever sees a half-applied authority change.
 pub async fn admitted_collections_in(
     transaction: &mut Transaction<'_, Sqlite>,
     mind: &str,
@@ -2637,22 +2630,10 @@ async fn admitted_collections_on(
 /// entry row has no disclosure record and is not admitted at all — absent-like, exactly as a
 /// hidden item is. Two callers who share one container therefore get the child subsets their own
 /// disclosures admit.
-pub async fn candidate_versions(
-    pool: &SqlitePool,
-    collections: &[String],
-    principal: &str,
-) -> SpokeResult<Vec<mindcore_spi::knowledge::DocumentVersion>> {
-    let mut conn = match pool.acquire().await {
-        Ok(conn) => conn,
-        Err(error) => return internal(format!("the read set could not be read: {error}")),
-    };
-    candidate_versions_on(&mut conn, collections, principal).await
-}
-
-/// The same candidate set on the caller's transaction, so one read derives the collections and
-/// every disclosed head from one committed authority state. The served read's candidate boundary
-/// uses it: a set and a grant that changed between two pool reads would otherwise leave an item in
-/// the ranking input that the caller no longer holds.
+/// The candidate set on the caller's transaction, so one read derives the collections and every
+/// disclosed head from one committed authority state. The served read's candidate boundary uses
+/// it: a set and a grant that changed between two pool reads would otherwise leave an item in the
+/// ranking input that the caller no longer holds.
 pub async fn candidate_versions_in(
     transaction: &mut Transaction<'_, Sqlite>,
     collections: &[String],
@@ -2739,7 +2720,7 @@ fn disclosed_to(payload: Option<&str>, retired: bool, principal: &str) -> bool {
 /// The disclosed head of one projected document, on the caller's transaction: `None` when the
 /// document is absent, carries no disclosure record, is retired, or is not disclosed to
 /// `principal`. The hydration and release checks read it through the same rule
-/// [`candidate_versions`] applies before ranking.
+/// [`candidate_versions_in`] applies before ranking.
 pub async fn disclosed_head_in(
     transaction: &mut Transaction<'_, Sqlite>,
     collection: &str,
@@ -2791,6 +2772,26 @@ async fn disclosed_head_on(
 
 #[cfg(test)]
 mod tests {
+    /// The admitted read set as a test reads it: one transaction, discarded after the read.
+    async fn admitted_read_set(pool: &SqlitePool, mind: &str) -> SpokeResult<Vec<String>> {
+        let mut tx = pool.begin().await.expect("a transaction");
+        let result = admitted_collections_in(&mut tx, mind).await;
+        let _ = tx.rollback().await;
+        result
+    }
+
+    /// The candidate set as a test reads it: one transaction, discarded after the read.
+    async fn candidate_read_set(
+        pool: &SqlitePool,
+        collections: &[String],
+        principal: &str,
+    ) -> SpokeResult<Vec<mindcore_spi::knowledge::DocumentVersion>> {
+        let mut tx = pool.begin().await.expect("a transaction");
+        let result = candidate_versions_in(&mut tx, collections, principal).await;
+        let _ = tx.rollback().await;
+        result
+    }
+
     use std::collections::HashMap;
     use std::num::NonZeroU64;
     use std::time::Duration;
@@ -3442,7 +3443,7 @@ mod tests {
             .expect("seed shared row");
 
         let admitted = expect_ok(
-            admitted_collections(&pool, "spc_wren").await,
+            admitted_read_set(&pool, "spc_wren").await,
             "the registered Mind's read set",
         );
         assert_eq!(
@@ -3455,7 +3456,7 @@ mod tests {
         );
         assert!(
             expect_ok(
-                admitted_collections(&pool, "spc_other").await,
+                admitted_read_set(&pool, "spc_other").await,
                 "another Mind's read set"
             )
             .is_empty(),
@@ -3466,6 +3467,24 @@ mod tests {
             .await
             .expect("count rows");
         assert_eq!(rows, 1, "a Mind with no shared row grants no container");
+
+        // A stale shared row for a space nobody registered grants nothing: the registry row is
+        // the precondition, so a leftover row cannot admit an unregistered Mind.
+        sqlx::query(
+            "INSERT INTO shared_collection_access (collection, space_id) \
+             VALUES ('shared:stale', 'spc_ghost')",
+        )
+        .execute(&pool)
+        .await
+        .expect("seed a stale shared row");
+        assert!(
+            expect_ok(
+                admitted_read_set(&pool, "spc_ghost").await,
+                "the unregistered Mind's read set"
+            )
+            .is_empty(),
+            "a shared row alone admits no unregistered Mind"
+        );
 
         store.close().await;
     }
@@ -3551,7 +3570,7 @@ mod tests {
         // neither its head nor its hydration can be reached.
         assert_eq!(
             named(expect_ok(
-                candidate_versions(&pool, &collections, "p_reader").await,
+                candidate_read_set(&pool, &collections, "p_reader").await,
                 "the candidate set"
             )),
             vec![
@@ -3579,7 +3598,7 @@ mod tests {
 
         assert_eq!(
             named(expect_ok(
-                candidate_versions(&pool, &collections, "p_reader").await,
+                candidate_read_set(&pool, &collections, "p_reader").await,
                 "another principal's candidate set"
             )),
             vec![
@@ -3590,7 +3609,7 @@ mod tests {
         );
         assert_eq!(
             named(expect_ok(
-                candidate_versions(&pool, &collections, "p_wren").await,
+                candidate_read_set(&pool, &collections, "p_wren").await,
                 "the owner's candidate set"
             ))
             .len(),
@@ -3615,7 +3634,7 @@ mod tests {
             .expect("revoke the row");
         assert_eq!(
             named(expect_ok(
-                candidate_versions(&pool, &collections, "p_wren").await,
+                candidate_read_set(&pool, &collections, "p_wren").await,
                 "the owner's set after revocation"
             ))
             .len(),

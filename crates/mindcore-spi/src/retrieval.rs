@@ -207,4 +207,18 @@ pub trait RetrievalChannel: Send + Sync {
         collection: &str,
         input: &RetrievalInput,
     ) -> SpokeResult<RetrievalResponse>;
+
+    /// The same ranking bound to the caller's admitted `(entry, version)` pairs. A channel that can
+    /// push the set into its candidate statement must do so: a row outside it that is read and
+    /// dropped later still moves the lexical statistics, takes a cap slot and loads its vector.
+    /// The default forwards to [`Self::search`], for a channel whose rows are already bounded.
+    async fn search_admitted(
+        &self,
+        collection: &str,
+        input: &RetrievalInput,
+        pinned: &[(&str, u64)],
+    ) -> SpokeResult<RetrievalResponse> {
+        let _ = pinned;
+        self.search(collection, input).await
+    }
 }

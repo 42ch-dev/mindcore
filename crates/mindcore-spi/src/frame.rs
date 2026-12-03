@@ -310,7 +310,7 @@ pub trait FrameSnapshot: Send + Sync {
     /// releasing it.
     ///
     /// The default refuses, with the same bodyless admission refusal a revoked knowledge scope
-    /// gives: a `FrameSession` implementer that forgets this hook releases nothing. The one
+    /// gives: a `FrameSnapshot` implementer that forgets this hook releases nothing. The one
     /// production override is the runtime frame composition's admitted snapshot
     /// (`crates/mindcore-runtime/src/frame.rs`).
     async fn revalidate_release(&self) -> Result<(), SpiError> {
@@ -1055,6 +1055,60 @@ mod tests {
         }
     }
 
+    /// A snapshot that does not override the release checkpoint: the trait's default must refuse
+    /// it, so a `FrameSnapshot` implementer cannot forget the hook and release a frame.
+    struct BareSnapshot<'a> {
+        snapshot: &'a Snapshot,
+    }
+
+    #[async_trait]
+    impl FrameSnapshot for BareSnapshot<'_> {
+        fn content(&self) -> &FrameContent {
+            &self.snapshot.content
+        }
+
+        async fn read_rules(&self) -> Result<RuleSet, SpiError> {
+            Ok(self.snapshot.rules.clone())
+        }
+
+        async fn document_heads(&self) -> Result<Vec<(String, String)>, SpiError> {
+            Ok(Vec::new())
+        }
+
+        async fn search(
+            &self,
+            input: &RetrievalInput,
+        ) -> Result<crate::RetrievalResponse, SpiError> {
+            self.snapshot.search(input).await
+        }
+
+        async fn recall(
+            &self,
+            request: &MemoryRecallRequest,
+            query: Option<&crate::VectorQuery>,
+        ) -> Result<crate::PageVectors, SpiError> {
+            self.snapshot.recall(request, query).await
+        }
+    }
+
+    struct BareSession {
+        principal: Principal,
+        snapshot: Snapshot,
+    }
+
+    #[async_trait]
+    impl FrameSession for BareSession {
+        fn principal(&self) -> &Principal {
+            &self.principal
+        }
+
+        async fn admit(&self, _: &str) -> Result<Box<dyn FrameSnapshot + '_>, SpiError> {
+            Ok(Box::new(BareSnapshot {
+                snapshot: &self.snapshot,
+            }))
+        }
+    }
+
     struct Session {
         principal: Principal,
         snapshot: Snapshot,
@@ -1116,6 +1170,39 @@ mod tests {
         assemble_session(&session, &request, now, None)
             .await
             .expect("the frame assembles")
+    }
+
+    /// The release checkpoint's default is a refusal, not an accept: a snapshot that does not
+    /// override it answers the same bodyless admission refusal a revoked scope gives.
+    #[tokio::test]
+    async fn a_snapshot_that_does_not_override_the_release_checkpoint_refuses() {
+        let session = BareSession {
+            principal: serde_json::from_value(json!({
+                "principal_id": "principal",
+                "extensions": {}
+            }))
+            .unwrap(),
+            snapshot: Snapshot {
+                content: content(),
+                rules: RuleSet {
+                    rules: Vec::new(),
+                    procedures: Vec::new(),
+                    facts: Vec::new(),
+                    conflicts: Vec::new(),
+                    unanchored: Vec::new(),
+                },
+            },
+        };
+        let request = request(1000);
+        let now = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 1, 1, 0, 0, 0).unwrap();
+        match assemble_session(&session, &request, now, None).await {
+            Err(SpiError::Settlement(refusal)) => {
+                assert_eq!(refusal.code, SpokeRejectCode::NotAuthorized);
+                assert_eq!(refusal.message, "knowledge scope not authorized");
+                assert!(refusal.details.is_none(), "the refusal is bodyless");
+            }
+            other => panic!("the default release checkpoint must refuse: {other:?}"),
+        }
     }
 
     fn continued(truncated: &[String]) -> Vec<Value> {

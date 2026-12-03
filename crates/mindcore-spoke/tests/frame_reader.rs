@@ -274,6 +274,9 @@ fn rows(
             title: entry_id.to_string(),
             summary: String::new(),
             tokens: r#"{}"#.to_string(),
+            kind: None,
+            tags: Vec::new(),
+            byte_size: 0,
         }),
         section_index: compiled
             .sections
