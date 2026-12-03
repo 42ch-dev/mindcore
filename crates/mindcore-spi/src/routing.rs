@@ -356,12 +356,24 @@ pub enum Epistemic {
 }
 
 /// One selected handle and, on a structured record, its sub-item indices.
+///
+/// `items` keeps its presence: `None` is an absent property, `Some` is a
+/// present one, so a text record carrying `items` — even an empty list — is
+/// refused, and an explicit `null` fails the schema.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Selection {
     pub id: String,
-    #[serde(default)]
-    pub items: Vec<usize>,
+    #[serde(default, deserialize_with = "present_items")]
+    pub items: Option<Vec<usize>>,
+}
+
+/// Absent stays `None` (the field's default); a present value must be an array.
+fn present_items<'de, D>(deserializer: D) -> Result<Option<Vec<usize>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Vec::<usize>::deserialize(deserializer)?))
 }
 
 /// Instantiate the frozen decision-schema template for one call: the handle
@@ -413,20 +425,25 @@ pub fn validate_recall_decision(
             .ok_or(DecisionRefusal::UnknownHandle)?;
         match entry.subitems {
             Some(count) => {
-                if selection.items.iter().any(|index| *index >= count) {
-                    return Err(DecisionRefusal::SubItemOutOfRange);
+                if let Some(selected) = &selection.items {
+                    if selected.iter().any(|index| *index >= count) {
+                        return Err(DecisionRefusal::SubItemOutOfRange);
+                    }
                 }
             }
-            None if !selection.items.is_empty() => {
+            None if selection.items.is_some() => {
                 return Err(DecisionRefusal::ItemsOnTextGroup);
             }
             None => {}
         }
         // A handle is `<prefix><n>`, so its first byte is the group's prefix.
-        *group_subitems.entry(&selection.id[..1]).or_default() += selection.items.len();
+        *group_subitems.entry(&selection.id[..1]).or_default() +=
+            selection.items.as_ref().map_or(0, Vec::len);
     }
 
-    if decision.selections.len() > budget.max_total_items {
+    // The instantiated schema's own `selections` bound: the budget, never above
+    // the handles this call sent.
+    if decision.selections.len() > budget.max_total_items.min(table.len()) {
         return Err(DecisionRefusal::OverTotalItems);
     }
     if group_subitems
@@ -457,8 +474,8 @@ pub fn validate_recall_decision(
     Ok(decision)
 }
 
-/// The frozen grammar `^(USE|AVOID|CHECK): .{2,80}$`, where `.` is any
-/// character but LF.
+/// The frozen grammar `^(USE|AVOID|CHECK): .{2,80}$` under ECMA-262, where `.`
+/// excludes every line terminator: LF, CR, U+2028 and U+2029.
 fn directive_matches(directive: &str) -> bool {
     let Some(rest) = ["USE", "AVOID", "CHECK"]
         .iter()
@@ -466,7 +483,10 @@ fn directive_matches(directive: &str) -> bool {
     else {
         return false;
     };
-    (2..=80).contains(&rest.chars().count()) && !rest.contains('\n')
+    (2..=80).contains(&rest.chars().count())
+        && !rest
+            .chars()
+            .any(|character| matches!(character, '\n' | '\r' | '\u{2028}' | '\u{2029}'))
 }
 
 #[cfg(test)]
@@ -665,7 +685,11 @@ mod tests {
         .expect("the decision validates");
         assert_eq!(decision.epistemic, Epistemic::Grounded);
         assert_eq!(decision.selections.len(), 2);
-        assert_eq!(decision.selections[0].items, [0, 1]);
+        assert_eq!(decision.selections[0].items, Some(vec![0, 1]));
+        assert_eq!(
+            decision.selections[1].items, None,
+            "an absent items property stays absent"
+        );
     }
 
     #[test]
@@ -704,6 +728,13 @@ mod tests {
             })
             .to_string(),
             json!({
+                "intent": "an answer",
+                "epistemic": "grounded",
+                "directives": [],
+                "selections": [{ "id": "A0", "items": null }],
+            })
+            .to_string(),
+            json!({
                 "intent": long_intent,
                 "epistemic": "grounded",
                 "directives": [],
@@ -738,15 +769,22 @@ mod tests {
             .unwrap_err(),
             DecisionRefusal::SubItemOutOfRange
         );
-        assert_eq!(
-            validate(&answer(
-                "grounded",
-                json!([]),
-                json!([{ "id": "A0", "items": [0] }])
-            ))
-            .unwrap_err(),
-            DecisionRefusal::ItemsOnTextGroup
-        );
+    }
+
+    #[test]
+    fn items_on_a_text_record_is_refused_even_when_empty() {
+        for items in [json!([0]), json!([])] {
+            assert_eq!(
+                validate(&answer(
+                    "grounded",
+                    json!([]),
+                    json!([{ "id": "A0", "items": items }])
+                ))
+                .unwrap_err(),
+                DecisionRefusal::ItemsOnTextGroup,
+                "{items}"
+            );
+        }
     }
 
     #[test]
@@ -785,12 +823,42 @@ mod tests {
     }
 
     #[test]
+    fn the_schema_item_limit_never_exceeds_the_handles_sent() {
+        let mut codec = EphemeralShortIdCodec::default();
+        codec
+            .encode(request(vec![RecallGroup {
+                prefix: "A",
+                kind: RouteGroupKind::Text,
+                records: vec![record("mem_1", "a promise", None)],
+            }]))
+            .expect("the envelope encodes");
+        let budget = RecallSelectionBudget {
+            max_total_items: 2,
+            ..budget()
+        };
+        let repeated = answer(
+            "grounded",
+            json!([]),
+            json!([{ "id": "A0" }, { "id": "A0" }]),
+        );
+        assert_eq!(
+            validate_recall_decision(&repeated, codec.table(), &budget, CONTRACT_DIGEST)
+                .unwrap_err(),
+            DecisionRefusal::OverTotalItems,
+            "one handle admits one selection even under a budget of two"
+        );
+    }
+
+    #[test]
     fn a_directive_outside_the_grammar_is_refused() {
         for directive in [
             "DO: something",
             "USE: a",
             "USE the gate",
             "CHECK: two\nlines",
+            "CHECK: two\rlines",
+            "CHECK: two\u{2028}lines",
+            "CHECK: two\u{2029}lines",
         ] {
             assert_eq!(
                 validate(&answer(
