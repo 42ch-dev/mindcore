@@ -467,8 +467,8 @@ async fn history_log_and_diff_replay_versions_the_ranked_surface_does_not_hold()
         "nothing was removed: {diff:?}"
     );
 
-    // After the cold reads, the projection, both indexes and the vector table are exactly what the
-    // head wrote: a replay, a log and a diff moved no head and added no row.
+    // After the cold reads, the projection and both lexical indexes are exactly what the head
+    // wrote: a replay, a log and a diff moved no head and added no row.
     let projected: i64 =
         sqlx::query_scalar("SELECT version FROM documents WHERE collection = ? AND entry_id = ?")
             .bind(&collection)
