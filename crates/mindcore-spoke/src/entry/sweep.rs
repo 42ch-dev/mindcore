@@ -179,13 +179,21 @@ impl Sweeper {
         };
         // The roll-forward moves document heads, so it takes the publication fence the gate and a
         // guarded row write take: a settlement cannot advance a head between a guarded write's
-        // head check and its commit. The pass is parked here for the fixture that holds that fence.
+        // head check and its commit. The fixture's key is the store it settles, so no other
+        // tenant's pass can satisfy or block it, and the hooks mark the two boundaries a held
+        // fence must own: the attempt, and the head move behind it.
         #[cfg(test)]
-        gate::park(&format!("sweep-settle:{tenant}"));
+        let sweep_key = format!("sweep-settle:{}", db.repo_path.display());
+        #[cfg(test)]
+        gate::park(&sweep_key);
+        #[cfg(test)]
+        gate::settlement_attempted(&sweep_key);
         let fence = match super::gate::publish_fence(&db.pool).await {
             SpokeResult::Ok(fence) => fence,
             SpokeResult::Reject(reject) => return Err(reject),
         };
+        #[cfg(test)]
+        gate::settlement_started(&sweep_key);
         let settled = store.settle_pending();
         drop(fence);
         let settled = match settled {
@@ -270,7 +278,10 @@ impl Sweeper {
                     }
                 }
                 #[cfg(test)]
-                gate::park(&format!("sweep:{principal_id}:{request_id}"));
+                gate::park(&format!(
+                    "sweep:{}:{principal_id}:{request_id}",
+                    db.repo_path.display()
+                ));
                 match release(&db.pool, &store, &observed).await {
                     SpokeResult::Ok(Release::Released) => {
                         report.released.push(request_id);
@@ -543,6 +554,10 @@ pub(crate) mod gate {
         armed: BTreeSet<String>,
         parked: BTreeSet<String>,
         released: BTreeSet<String>,
+        /// Settlements that reached their publication-fence attempt, by key.
+        attempted: BTreeSet<String>,
+        /// Settlements that were about to roll heads forward, by key.
+        started: BTreeSet<String>,
     }
 
     static STATE: LazyLock<(Mutex<State>, Condvar)> =
@@ -575,29 +590,88 @@ pub(crate) mod gate {
         }
     }
 
+    /// Record that one settlement reached its publication-fence attempt for `key`.
+    pub(crate) fn settlement_attempted(key: &str) {
+        record(key, |state| &mut state.attempted);
+    }
+
+    /// Record that one settlement is about to roll heads forward for `key`.
+    pub(crate) fn settlement_started(key: &str) {
+        record(key, |state| &mut state.started);
+    }
+
+    fn record(key: &str, set: fn(&mut State) -> &mut BTreeSet<String>) {
+        let (lock, wake) = state();
+        let mut state = lock.lock().expect("sweep gate");
+        set(&mut state).insert(key.to_string());
+        wake.notify_all();
+    }
+
     /// Block until a thread is parked at this key, failing after `timeout`.
     ///
     /// The bound is what keeps a pass that exits before parking from hanging the suite; the
     /// caller releases the key on error, so a parked pass can still finish.
     pub(crate) fn wait_until_parked(key: &str, timeout: std::time::Duration) -> Result<(), String> {
+        wait_until(
+            key,
+            timeout,
+            |state| state.parked.contains(key),
+            "reached gate",
+        )
+    }
+
+    /// Block until a settlement attempted its fence for `key`, failing after `timeout`.
+    ///
+    /// This is the boundary a held publication fence must hold: the pass has entered its
+    /// settlement, so a head that still has not moved was not moved by a late wakeup.
+    pub(crate) fn wait_until_settlement_attempted(
+        key: &str,
+        timeout: std::time::Duration,
+    ) -> Result<(), String> {
+        wait_until(
+            key,
+            timeout,
+            |state| state.attempted.contains(key),
+            "attempted the settlement fence at",
+        )
+    }
+
+    /// Block until a settlement starts moving heads for `key`, failing after `timeout`.
+    ///
+    /// A settlement that is fenced can never answer `Ok` while the fence is held, so the caller
+    /// asserts on the error: a success is a settlement that ignored the fence.
+    pub(crate) fn wait_until_settlement_started(
+        key: &str,
+        timeout: std::time::Duration,
+    ) -> Result<(), String> {
+        wait_until(
+            key,
+            timeout,
+            |state| state.started.contains(key),
+            "started settling at",
+        )
+    }
+
+    fn wait_until(
+        key: &str,
+        timeout: std::time::Duration,
+        seen: impl Fn(&State) -> bool,
+        what: &str,
+    ) -> Result<(), String> {
         let (lock, wake) = state();
         let mut state = lock.lock().expect("sweep gate");
         let deadline = std::time::Instant::now() + timeout;
-        while !state.parked.contains(key) {
+        while !seen(&state) {
             let now = std::time::Instant::now();
             if now >= deadline {
-                return Err(format!(
-                    "no sweep pass reached gate {key} within {timeout:?}"
-                ));
+                return Err(format!("no sweep pass {what} {key} within {timeout:?}"));
             }
             let (next, waited) = wake
                 .wait_timeout(state, deadline - now)
                 .expect("sweep gate");
             state = next;
-            if waited.timed_out() && !state.parked.contains(key) {
-                return Err(format!(
-                    "no sweep pass reached gate {key} within {timeout:?}"
-                ));
+            if waited.timed_out() && !seen(&state) {
+                return Err(format!("no sweep pass {what} {key} within {timeout:?}"));
             }
         }
         Ok(())
@@ -687,6 +761,12 @@ mod tests {
             Duration::from_secs(600),
             pass_budget,
         ))
+    }
+
+    /// The park key one tenant pass uses for one row: the store's own root, so two fixtures in
+    /// one process cannot satisfy or block each other's gate.
+    fn row_gate(db: &TenantDb, principal: &str, request: &str) -> String {
+        format!("sweep:{}:{principal}:{request}", db.repo_path.display())
     }
 
     async fn sweep(sweeper: &Arc<Sweeper>) -> SweepReport {
@@ -1263,7 +1343,8 @@ mod tests {
         // Park the pass ahead of req-one's release, land the stop while it waits, then let the
         // row in flight finish: the check runs at the top of every later row and every tenant.
         let stop = Arc::new(AtomicBool::new(false));
-        let key = format!("sweep:{PRINCIPAL}:req-one");
+        let key = row_gate(&acme.db, PRINCIPAL, "req-one");
+        let _released = gate::ReleaseOnDrop(&key);
         gate::arm(&key);
         let passing = sweeper(&world, 64);
         let flagged = Arc::clone(&stop);
@@ -1573,7 +1654,7 @@ mod tests {
         let operation = operation(PRINCIPAL, "req-late");
 
         // Park the pass after its batch read, decide the batch, then let it continue into release.
-        let key = format!("sweep:{PRINCIPAL}:req-late");
+        let key = row_gate(&tenant.db, PRINCIPAL, "req-late");
         gate::arm(&key);
         let release = gate::ReleaseOnDrop(&key);
         let sweeper = sweeper(&world, 64);
@@ -2216,7 +2297,7 @@ mod tests {
         // Park the pass after its batch read; decide with beta's head locked, so the decision
         // publishes alpha and leaves beta unpublished; then let the pass continue.
         let guard = lock_head(tenant, "beta");
-        let key = format!("sweep:{PRINCIPAL}:req-late2");
+        let key = row_gate(&tenant.db, PRINCIPAL, "req-late2");
         gate::arm(&key);
         let release = gate::ReleaseOnDrop(&key);
         let pass = sweeper(&world, 64);
@@ -2359,7 +2440,8 @@ mod tests {
 
         // Park the pass after its snapshot, run the concurrent read to its repair, then let the
         // pass continue into a decider that finds the receipt already stored.
-        let key = format!("sweep:{PRINCIPAL}:req-race");
+        let key = row_gate(&tenant.db, PRINCIPAL, "req-race");
+        let _released = gate::ReleaseOnDrop(&key);
         gate::arm(&key);
         let sweeper = sweeper(&world, 64);
         let running = tokio::task::spawn_blocking(move || match sweeper.run_once() {

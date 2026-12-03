@@ -2247,8 +2247,10 @@ mod tests {
             "the held head never moved"
         );
 
-        let key = "sweep-settle:acme";
-        sweep::gate::arm(key);
+        let key = format!("sweep-settle:{}", fixture.db.repo_path.display());
+        sweep::gate::arm(&key);
+        // A fixture that fails before its release must not leave a later pass parked at this key.
+        let _released = sweep::gate::ReleaseOnDrop(&key);
         let sweeper = Arc::new(crate::entry::sweep::Sweeper::new(
             Arc::clone(&fixture.authorities),
             Arc::clone(&fixture.repos),
@@ -2256,7 +2258,7 @@ mod tests {
             64,
         ));
         let running = tokio::task::spawn_blocking(move || sweeper.run_once());
-        sweep::gate::wait_until_parked(key, std::time::Duration::from_secs(10))
+        sweep::gate::wait_until_parked(&key, std::time::Duration::from_secs(10))
             .expect("the pass parked before its settlement");
         // The guard a row-writing face holds while it reads a head and commits against it.
         let fence = expect_ok(
@@ -2265,12 +2267,22 @@ mod tests {
         );
         // The head lock was the only other reason the roll-forward stayed busy.
         std::fs::remove_file(&head_lock).expect("the released head lock");
-        sweep::gate::release(key);
+        sweep::gate::release(&key);
 
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        // The pass has entered its settlement and attempted the fence while this one is held, so a
+        // head that is still absent now was not moved by a late wakeup.
+        sweep::gate::wait_until_settlement_attempted(&key, std::time::Duration::from_secs(10))
+            .expect("the settlement attempted the fence while it was held");
         assert!(
             head(&fixture, "spec.b").await.is_none(),
             "the settlement moved a head inside the fence"
+        );
+        // A fenced settlement can never reach its head move while the fence is held; an unfenced
+        // one answers `Ok` here as soon as it starts, and that is the failure.
+        assert!(
+            sweep::gate::wait_until_settlement_started(&key, std::time::Duration::from_secs(1))
+                .is_err(),
+            "the settlement rolled forward while the fence was held"
         );
         assert!(
             !running.is_finished(),
