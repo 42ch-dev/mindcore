@@ -2524,10 +2524,15 @@ impl KnowledgeEntryPort for ScopedKnowledgeStore {
         )
         .await
         {
-            SpokeResult::Ok(row) => match decode(&row.payload) {
-                SpokeResult::Ok(stored) => Some(stored),
-                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-            },
+            SpokeResult::Ok(row) => {
+                if row.superseded_by.is_some() || row.revoked_at.is_some() {
+                    return not_authorized();
+                }
+                match decode(&row.payload) {
+                    SpokeResult::Ok(stored) => Some(stored),
+                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                }
+            }
             SpokeResult::Reject(reject)
                 if reject.code == SpokeRejectCode::KnowledgeEntryNotFound =>
             {

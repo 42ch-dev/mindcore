@@ -454,6 +454,14 @@ async fn stored_state(
     )
 }
 
+async fn stored_revoked_at(connection: &SqlitePool, entry_id: &str) -> Option<String> {
+    sqlx::query_scalar("SELECT revoked_at FROM knowledge_entries WHERE entry_id = ?1")
+        .bind(entry_id)
+        .fetch_one(connection)
+        .await
+        .expect("the revoked_at marker")
+}
+
 /// An owner-private entry: the viewpoint-free disclosure predicate hides it.
 fn private_entry(entry_id: &str, summary: &str) -> KnowledgeEntry {
     let mut entry = entry_with(entry_id, summary);
@@ -2247,14 +2255,14 @@ async fn a_superseded_entry_refuses_puts_and_appends() {
         .await;
     assert_eq!(
         expect_reject(conditional, "conditional put of a marked row"),
-        SpokeRejectCode::InvalidInput
+        SpokeRejectCode::NotAuthorized
     );
     let create = port
         .put_knowledge_entry(entry_with("ke_source", "created again"), None)
         .await;
     assert_eq!(
         expect_reject(create, "create-only put of a marked row"),
-        SpokeRejectCode::InvalidInput
+        SpokeRejectCode::NotAuthorized
     );
 
     let mut tx = reader
@@ -2280,6 +2288,75 @@ async fn a_superseded_entry_refuses_puts_and_appends() {
         marked,
         "a refused write changes no row, record or preimage"
     );
+
+    store.close().await;
+    reader.close().await;
+    remove_database(&path);
+}
+
+/// A retired row refuses the put before either anchor gate judges the payload: the embedded put
+/// answers the served put's `NOT_AUTHORIZED`, not `SOURCE_ANCHOR_REQUIRED`, for an anchor-less
+/// payload at the current revision, and the stored row is untouched.
+#[tokio::test]
+async fn a_retired_row_refuses_the_put_before_the_anchor_gates() {
+    let path = database_path("retired-put-order");
+    let store = MindStore::open(&path).await.expect("open store");
+    let port = store.knowledge(KnowledgeScope::new("wren"));
+    let reader = second_connection(&path).await;
+
+    expect_ok(
+        port.put_knowledge_entry(entry_with("ke_revoked_fact", "withdraw me"), None)
+            .await,
+        "create the Fact to revoke",
+    );
+    expect_ok(
+        port.revoke_entry("ke_revoked_fact").await,
+        "revoke the Fact",
+    );
+    expect_ok(
+        port.put_knowledge_entry(entry_with("ke_superseded_fact", "replace me"), None)
+            .await,
+        "create the Fact to supersede",
+    );
+    expect_ok(
+        port.put_knowledge_entry(entry_with("ke_successor", "the replacement"), None)
+            .await,
+        "create the successor",
+    );
+    expect_ok(
+        supersede(&port, "ke_superseded_fact", 1, "ke_successor").await,
+        "mark the Fact superseded",
+    );
+
+    for entry_id in ["ke_revoked_fact", "ke_superseded_fact"] {
+        let before = stored_state(&reader, entry_id).await;
+        let revoked_before = stored_revoked_at(&reader, entry_id).await;
+        let mut entry = entry_with(entry_id, "anchor-less overwrite");
+        entry.source_anchor = None;
+        let reject = match port.put_knowledge_entry(entry, Some(2)).await {
+            SpokeResult::Ok(value) => panic!("a retired put must be refused, got {value:?}"),
+            SpokeResult::Reject(reject) => reject,
+        };
+        assert_eq!(
+            reject.code,
+            SpokeRejectCode::NotAuthorized,
+            "{entry_id}: a retired row is refused before the anchor gates"
+        );
+        assert!(
+            reject.details.is_none(),
+            "{entry_id}: the retired refusal leaks no marker detail"
+        );
+        assert_eq!(
+            stored_state(&reader, entry_id).await,
+            before,
+            "{entry_id}: the refused put changes no row"
+        );
+        assert_eq!(
+            stored_revoked_at(&reader, entry_id).await,
+            revoked_before,
+            "{entry_id}: the refused put changes no revocation marker"
+        );
+    }
 
     store.close().await;
     reader.close().await;
