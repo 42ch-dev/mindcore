@@ -193,6 +193,15 @@ The status set is `dismissed`, `accepted`, `acknowledged` and `reanchored`. The 
 reviewer's judgement about the evidence and are written by a decision alone; `reanchored` is
 written only by the re-anchor below, because it asserts a write as well.
 
+**Every review call is admitted against the document it names.** The caller's own live grant, the
+Mind's admitted read set and the document's own disclosure record decide whether the review state is
+reachable at all — the same three decisions the cold history path makes, through
+`history_document_admitted_in`. A document outside the read set, without a disclosure record, retired
+or disclosed to another viewpoint answers one absence for the listing, a decision and a re-anchor.
+The listing is then filtered to the owners whose collection the Mind may read: evidence is
+tenant-wide, the review state a caller sees is not, so a foreign owner is neither listed nor
+decidable.
+
 ### 4.1.1 Re-anchor
 
 A re-anchor moves one finding's owner anchor to the document's current text: the reviewer names the
@@ -203,11 +212,27 @@ scope's bound caller, which must be the reviewer) and its own answer is the rece
 revision it settled at. No fifth writer exists, and no automatic repair does: neither a rebuild nor
 a refresh writes a decision or an anchor.
 
-Two refusals follow from the shape of the owners, not from policy. A Cognition record is
-append-only, so its anchor is fixed once committed and a re-anchor there refuses by name; and a
-target that names any version but the head refuses, because a review answers the text that moved.
-A replay whose owner already names the target writes nothing and answers the stored revision, so a
-call that published and then failed to record its decision completes on retry.
+The owner must be a row the scope writes: the boundary lands in the Mind's registered collection, so
+an owner named in another collection is refused (`OWNER_NOT_IN_SCOPE`) rather than read from one
+collection and written into another.
+
+**The write is recorded before it is made, and a replay answers the record.** Opening an operation
+requires the finding to still be evidence of the document, so a forged key can never open one; the
+record names the reviewer, the owner row and the target, so another principal cannot adopt it and a
+different target cannot reuse it. A replay of a written operation answers the stored revision without
+writing; a pending operation is written again rather than inferred from an anchor that already names
+the target; and an anchor that names the target with no operation behind it refuses
+(`ALREADY_AT_TARGET`) — the flow never claims a write somebody else made. The operation and its
+decision are marked written in one transaction.
+
+**The head is fenced around the write.** The target must be the document's head immediately before
+the boundary write, and the head is read again after it: the two stores cannot share a transaction,
+so a publication that lands inside the window would leave the anchor citing a version that is no
+longer the head. When that happens the owner's previous payload is written back and the pending
+operation is cleared, so the call refuses (`HEAD_MOVED`) and records nothing. Two further refusals
+follow from the shapes, not from policy: a Cognition record is append-only, so its anchor is fixed
+once committed, and a target naming any version but the head is refused before the write
+(`TARGET_NOT_HEAD`).
 
 ### 4.2 Survival
 
@@ -316,7 +341,9 @@ binding does not depend on a ref that publication cleans up.
 - The review flow: `crates/mindcore-spoke/src/served_review.rs` (the served face — findings,
   decisions, re-anchor). `crates/mindcore-sqlite/migrations/0015_review_reanchored.sql` widens the
   decision status set to admit `reanchored`; it moves the authoritative rows verbatim and touches no
-  derived table.
+  derived table. `crates/mindcore-sqlite/migrations/0016_reanchor_operations.sql` adds
+  `finding_reanchor_operations`, the re-anchor's own write record, authoritative beside the
+  decisions and absent from the drop list.
 
 The two migrations stay separable. `0006` references no projection row by foreign key and names a
 document only by `(collection, entry_id, version)`; the tenant pool opens with `foreign_keys(true)`

@@ -596,6 +596,55 @@ async fn migration_0015_carries_decisions_forward_and_admits_the_reanchor_status
     pool.close().await;
 }
 
+/// `0016` adds the re-anchor's own write record without disturbing the decisions already there, and
+/// the derived-set drop never names it.
+#[tokio::test]
+async fn migration_0016_adds_the_operation_record_beside_the_decisions() {
+    let temp = tempfile::TempDir::new().expect("a private temporary root");
+    let path = temp.path().join("authority.sqlite3");
+    let pool = raw_pool(&path).await;
+    subset_migrator(&|version| version <= 15, false)
+        .run(&pool)
+        .await
+        .expect("apply 0001–0015");
+    sqlx::query(
+        "INSERT INTO finding_review_decisions (             collection, owner_kind, owner_identity, document_collection, document_entry_id,              section_id, finding_kind, document_version, status, reviewer, decided_at, note         ) VALUES ('mind_wren', 'fact', '[\"mind_wren\",\"ke_one\"]', 'mind_wren', 'spec.source',                    'alpha', 'section_modified', 2, 'dismissed', 'p_reviewer',                    '2026-12-04T09:00:00Z', NULL)",
+    )
+    .execute(&pool)
+    .await
+    .expect("a decision before the upgrade");
+
+    subset_migrator(&|version| version == 16, true)
+        .run(&pool)
+        .await
+        .expect("0016 applies on a database at 0015");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM finding_review_decisions")
+            .fetch_one(&pool)
+            .await
+            .expect("the decisions"),
+        1,
+        "the operation record lands beside the decisions, not over them"
+    );
+    sqlx::query(
+        "INSERT INTO finding_reanchor_operations (             collection, owner_kind, owner_identity, document_collection, document_entry_id,              section_id, finding_kind, document_version, reviewer, owner_collection,              owner_entry_id, target_version, target_section, state, revision, started_at,              finished_at         ) VALUES ('mind_wren', 'fact', '[\"mind_wren\",\"ke_one\"]', 'mind_wren',                    'spec.source', 'alpha', 'section_modified', 2, 'p_reviewer', 'mind_wren',                    'ke_one', 2, 'alpha', 'pending', NULL, '2026-12-04T09:00:00Z', NULL)",
+    )
+    .execute(&pool)
+    .await
+    .expect("a pending operation is storable");
+    let written = sqlx::query(
+        "UPDATE finding_reanchor_operations SET state = 'written', revision = 2,                 finished_at = '2026-12-04T09:00:01Z' WHERE owner_entry_id = 'ke_one'",
+    )
+    .execute(&pool)
+    .await;
+    assert!(written.is_ok(), "a written operation names its revision");
+    assert!(
+        !DERIVED_SET.contains(&"finding_reanchor_operations"),
+        "an authoritative operation record is not dropped by a rebuild"
+    );
+    pool.close().await;
+}
+
 /// The rebuild's one drop list is `projection::DERIVED_SET`, and its contents are the contract:
 /// the authoritative decision table is not in it, the drop clears every name the two migrations
 /// hold — the projection's seven and the derived views' three — and a review decision survives

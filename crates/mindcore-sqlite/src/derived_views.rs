@@ -1,10 +1,12 @@
-//! The derived views' statement layer: finding evidence, the review decisions it joins, the inbound
-//! lineage index and the container cache identity.
+//! The derived views' statement layer: finding evidence, the review decisions it joins, the
+//! re-anchor operations behind those decisions, the inbound lineage index and the container cache
+//! identity.
 //!
-//! Three of the four tables are derived and dropped by name on a rebuild (`finding_evidence`,
-//! `lineage_inbound`, `container_cache_keys`); `finding_review_decisions` is authoritative and no
-//! rebuild touches it. The one drop list is [`crate::projection::DERIVED_SET`], which carries all
-//! ten names; this module owns no drop of its own.
+//! `finding_evidence`, `lineage_inbound`, `container_cache_keys` and the cited shapes are derived and
+//! dropped by name on a rebuild; `finding_review_decisions` and `finding_reanchor_operations` are
+//! authoritative and no rebuild touches them. The one drop list is
+//! [`crate::projection::DERIVED_SET`], which carries all ten names; this module owns no drop of its
+//! own.
 //!
 //! Evidence and a decision meet on one seven-member key, [`FindingKey`], so a recompute replaces
 //! the evidence row and leaves the decision joined to it (`D14`).
@@ -522,8 +524,22 @@ pub async fn read_review_items(
 
 /// Writes one review decision, replacing an earlier decision on the same key.
 pub async fn write_decision(pool: &SqlitePool, decision: &Decision) -> SpokeResult<()> {
+    let mut tx = ok!(begin(pool, "the review decision transaction").await);
+    let written = upsert_decision(&mut tx, decision).await;
+    if let Err(error) = written {
+        return storage("the review decision could not be written", &error);
+    }
+    commit(tx, "the review decision transaction").await
+}
+
+/// One decision's upsert on the caller's connection: the one statement both the plain decision
+/// write and a re-anchor's finishing transaction run.
+async fn upsert_decision(
+    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    decision: &Decision,
+) -> Result<(), sqlx::Error> {
     let identity = decision.key.owner_identity.to_string();
-    let written = sqlx::query(
+    sqlx::query(
         "INSERT INTO finding_review_decisions (\
              collection, owner_kind, owner_identity, document_collection, document_entry_id, \
              section_id, finding_kind, document_version, status, reviewer, decided_at, note\
@@ -545,12 +561,9 @@ pub async fn write_decision(pool: &SqlitePool, decision: &Decision) -> SpokeResu
     .bind(&decision.reviewer)
     .bind(&decision.decided_at)
     .bind(&decision.note)
-    .execute(pool)
-    .await;
-    match written {
-        Ok(_) => SpokeResult::Ok(()),
-        Err(error) => storage("the review decision could not be written", &error),
-    }
+    .execute(&mut **tx)
+    .await
+    .map(|_| ())
 }
 
 /// Every decision recorded for one document, orphans included.
@@ -590,6 +603,196 @@ pub async fn read_decisions(
         });
     }
     SpokeResult::Ok(decisions)
+}
+
+/// One re-anchor's persisted write record (`0016_reanchor_operations.sql`).
+///
+/// The record is what makes a replay honest: it is created only while the finding is still evidence
+/// of its document, so a replay can be answered from it without demanding the evidence row the write
+/// itself consumed, and a forged key can never obtain one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReanchorOperation {
+    pub key: FindingKey,
+    pub reviewer: String,
+    /// The owner row the operation writes, named separately from the key.
+    pub owner_collection: String,
+    pub owner_entry_id: String,
+    pub target_version: u64,
+    /// The anchor's section; the empty string anchors the whole document.
+    pub target_section: String,
+    /// The revision the boundary write settled at; `None` until the operation is written.
+    pub revision: Option<u64>,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+}
+
+/// Opens one re-anchor operation, answering whether this call inserted it.
+///
+/// A row already present under the key is left untouched: the caller re-reads it and decides whether
+/// the call continues it or refuses. `false` is therefore "someone else (or an earlier attempt) owns
+/// this key", never "nothing happened".
+pub async fn begin_reanchor(pool: &SqlitePool, operation: &ReanchorOperation) -> SpokeResult<bool> {
+    let identity = operation.key.owner_identity.to_string();
+    let inserted = sqlx::query(
+        "INSERT INTO finding_reanchor_operations (\
+             collection, owner_kind, owner_identity, document_collection, document_entry_id, \
+             section_id, finding_kind, document_version, reviewer, owner_collection, \
+             owner_entry_id, target_version, target_section, state, revision, started_at, \
+             finished_at\
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, NULL) \
+         ON CONFLICT (collection, owner_kind, owner_identity, document_collection, \
+                      document_entry_id, section_id, finding_kind, document_version) \
+         DO NOTHING",
+    )
+    .bind(&operation.key.collection)
+    .bind(&operation.key.owner_kind)
+    .bind(&identity)
+    .bind(&operation.key.document_collection)
+    .bind(&operation.key.document_entry_id)
+    .bind(&operation.key.section_id)
+    .bind(&operation.key.finding_kind)
+    .bind(operation.key.document_version)
+    .bind(&operation.reviewer)
+    .bind(&operation.owner_collection)
+    .bind(&operation.owner_entry_id)
+    .bind(ok!(stored_integer(
+        operation.target_version,
+        "target_version"
+    )))
+    .bind(&operation.target_section)
+    .bind(&operation.started_at)
+    .execute(pool)
+    .await;
+    match inserted {
+        Ok(done) => SpokeResult::Ok(done.rows_affected() == 1),
+        Err(error) => storage("the re-anchor operation could not be opened", &error),
+    }
+}
+
+/// The re-anchor operation recorded for one finding key, if one is.
+pub async fn read_reanchor(
+    pool: &SqlitePool,
+    key: &FindingKey,
+) -> SpokeResult<Option<ReanchorOperation>> {
+    let identity = key.owner_identity.to_string();
+    let row = sqlx::query(
+        "SELECT collection, owner_kind, owner_identity, document_collection, document_entry_id, \
+                section_id, finding_kind, document_version, reviewer, owner_collection, \
+                owner_entry_id, target_version, target_section, revision, started_at, finished_at \
+         FROM finding_reanchor_operations \
+         WHERE collection = ? AND owner_kind = ? AND owner_identity = ? \
+           AND document_collection = ? AND document_entry_id = ? AND section_id = ? \
+           AND finding_kind = ? AND document_version = ?",
+    )
+    .bind(&key.collection)
+    .bind(&key.owner_kind)
+    .bind(&identity)
+    .bind(&key.document_collection)
+    .bind(&key.document_entry_id)
+    .bind(&key.section_id)
+    .bind(&key.finding_kind)
+    .bind(key.document_version)
+    .fetch_optional(pool)
+    .await;
+    let row = match row {
+        Ok(row) => row,
+        Err(error) => return storage("the re-anchor operation could not be read", &error),
+    };
+    let Some(row) = row else {
+        return SpokeResult::Ok(None);
+    };
+    let operation = ReanchorOperation {
+        key: ok!(key_from_row(&row)),
+        reviewer: ok!(column(&row, "reviewer")),
+        owner_collection: ok!(column(&row, "owner_collection")),
+        owner_entry_id: ok!(column(&row, "owner_entry_id")),
+        target_version: ok!(non_negative(
+            row.get::<i64, _>("target_version"),
+            "target_version"
+        )),
+        target_section: ok!(column(&row, "target_section")),
+        revision: row
+            .get::<Option<i64>, _>("revision")
+            .map(|revision| revision as u64),
+        started_at: ok!(column(&row, "started_at")),
+        finished_at: row.get("finished_at"),
+    };
+    SpokeResult::Ok(Some(operation))
+}
+
+/// Marks one pending re-anchor written and records its decision, in one transaction.
+///
+/// The two halves are the operation's receipt and the review state it produced; a crash between
+/// them would leave a written anchor with no decision, so they commit together. An operation that
+/// is already written, or absent, refuses instead of rewriting it.
+pub async fn finish_reanchor(
+    pool: &SqlitePool,
+    key: &FindingKey,
+    revision: u64,
+    decision: &Decision,
+) -> SpokeResult<()> {
+    let mut tx = ok!(begin(pool, "the re-anchor finish transaction").await);
+    let identity = key.owner_identity.to_string();
+    let stored_revision = ok!(stored_integer(revision, "revision"));
+    let finished = sqlx::query(
+        "UPDATE finding_reanchor_operations \
+         SET state = 'written', revision = ?, finished_at = ? \
+         WHERE collection = ? AND owner_kind = ? AND owner_identity = ? \
+           AND document_collection = ? AND document_entry_id = ? AND section_id = ? \
+           AND finding_kind = ? AND document_version = ? AND state = 'pending'",
+    )
+    .bind(stored_revision)
+    .bind(&decision.decided_at)
+    .bind(&key.collection)
+    .bind(&key.owner_kind)
+    .bind(&identity)
+    .bind(&key.document_collection)
+    .bind(&key.document_entry_id)
+    .bind(&key.section_id)
+    .bind(&key.finding_kind)
+    .bind(key.document_version)
+    .execute(&mut *tx)
+    .await;
+    match finished {
+        Ok(done) if done.rows_affected() == 1 => {}
+        Ok(_) => {
+            return corrupt(
+                "finding_reanchor_operations",
+                "it is not this key's pending row",
+            )
+        }
+        Err(error) => return storage("the re-anchor operation could not be finished", &error),
+    }
+    if let Err(error) = upsert_decision(&mut tx, decision).await {
+        return storage("the review decision could not be written", &error);
+    }
+    commit(tx, "the re-anchor finish transaction").await
+}
+
+/// Removes one pending re-anchor operation: the write it was opened for was compensated, so it
+/// never happened. A written operation is never removed.
+pub async fn clear_reanchor(pool: &SqlitePool, key: &FindingKey) -> SpokeResult<()> {
+    let identity = key.owner_identity.to_string();
+    let removed = sqlx::query(
+        "DELETE FROM finding_reanchor_operations \
+         WHERE collection = ? AND owner_kind = ? AND owner_identity = ? \
+           AND document_collection = ? AND document_entry_id = ? AND section_id = ? \
+           AND finding_kind = ? AND document_version = ? AND state = 'pending'",
+    )
+    .bind(&key.collection)
+    .bind(&key.owner_kind)
+    .bind(&identity)
+    .bind(&key.document_collection)
+    .bind(&key.document_entry_id)
+    .bind(&key.section_id)
+    .bind(&key.finding_kind)
+    .bind(key.document_version)
+    .execute(pool)
+    .await;
+    match removed {
+        Ok(_) => SpokeResult::Ok(()),
+        Err(error) => storage("the re-anchor operation could not be cleared", &error),
+    }
 }
 
 /// The whole inbound index in one transaction: the index is a function of the retained records, so
