@@ -24,6 +24,7 @@
 
 mod codec;
 mod envelope;
+mod route;
 mod validator;
 
 #[cfg(test)]
@@ -33,6 +34,11 @@ pub use codec::{CodecRefusal, EphemeralShortIdCodec, ShortIdEntry, ShortIdTable}
 pub use envelope::{
     EnvelopeGroup, EnvelopeItem, RecallEnvelope, RecallEnvelopeRequest, RecallGroup, RecallRecord,
     RecallSelectionBudget, RouteGroupKind,
+};
+pub(crate) use route::{required_router, route_session};
+pub use route::{
+    ActiveRecallRouter, Delivered, HostSelection, Route, RouteDegrade, RouteRecallRequest,
+    RoutedPack, RouterCapabilities, RouterIdentity, RoutingPrompt,
 };
 pub use validator::{
     decision_schema, validate_recall_decision, ActiveRecallDecision, DecisionRefusal, Epistemic,

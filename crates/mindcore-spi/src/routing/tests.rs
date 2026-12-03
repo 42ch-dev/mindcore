@@ -31,6 +31,7 @@ fn request<'a>(groups: Vec<RecallGroup<'a>>) -> RecallEnvelopeRequest<'a> {
         mind_vitals: vec![("mood", "steady")],
         already_injected: vec!["mem_2"],
         groups,
+        ranked_prefix: "R",
         recent_turns: vec!["a turn"],
         current_input: "what did we agree?",
         budget: budget(),

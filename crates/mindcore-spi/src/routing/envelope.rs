@@ -26,7 +26,8 @@ pub struct RecallRecord {
     /// The stable id; it never reaches the envelope.
     pub record_id: String,
     pub revision: u64,
-    /// The record's provenance anchor, carried for release re-verification.
+    /// The record's provenance anchor as the caller admitted it; it is not re-read at release
+    /// (I-000256).
     pub anchor: Value,
     /// What the router is shown in place of the record.
     pub summary: String,
@@ -54,8 +55,11 @@ pub struct RecallEnvelopeRequest<'a> {
     /// Stable ids the main model already holds; the envelope names their
     /// handles only.
     pub already_injected: Vec<&'a str>,
-    /// Host-named groups in order; the ranked soft candidates are the last.
+    /// The host-named groups, in order.
     pub groups: Vec<RecallGroup<'a>>,
+    /// The handle prefix of the ranked soft group, appended last by the kernel
+    /// that built it. Host-chosen, like every other prefix.
+    pub ranked_prefix: &'a str,
     pub recent_turns: Vec<&'a str>,
     pub current_input: &'a str,
     pub budget: RecallSelectionBudget,

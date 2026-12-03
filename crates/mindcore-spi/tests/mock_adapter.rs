@@ -13,11 +13,12 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 
 use mindcore_spi::{
-    adopt_knowledge_entry, AbsorbCandidateOutcome, AdoptionOutcome, AdoptionWritePort,
-    CognitiveTaskKind, ContextPack, DefaultPolicy, DeliberateOutcome, DeliberateRequest,
-    DomainLens, Embedder, EmbeddingIdentity, LensOutput, MindCapabilities, MindWorkflows,
-    NoEmbeddings, PolicyDecision, PolicyHook, PromptReasoner, ProposalDraft, Reasoner,
-    SettlementDraft, SpiError, StructuredReasonRequest,
+    adopt_knowledge_entry, AbsorbCandidateOutcome, ActiveRecallRouter, AdoptionOutcome,
+    AdoptionWritePort, CognitiveTaskKind, ContextPack, DefaultPolicy, DeliberateOutcome,
+    DeliberateRequest, DomainLens, Embedder, EmbeddingIdentity, LensOutput, MindCapabilities,
+    MindWorkflows, NoEmbeddings, PolicyDecision, PolicyHook, PromptReasoner, ProposalDraft,
+    Reasoner, RouterCapabilities, RouterIdentity, RoutingPrompt, SettlementDraft, SpiError,
+    StructuredReasonRequest,
 };
 use spoke_operations::{spoke_reject, KnowledgeEntryPort, SpokeRejectCode, SpokeResult};
 use spoke_schemas::ops::memory_candidates_review_request::Decision;
@@ -150,6 +151,30 @@ impl DomainLens for MockLens {
     }
 }
 
+/// The router capability as a host would supply it: a serving identity, an
+/// advertisement and one raw decision the kernel validates.
+struct MockRouter {
+    identity: RouterIdentity,
+}
+
+#[async_trait]
+impl ActiveRecallRouter for MockRouter {
+    fn identity(&self) -> &RouterIdentity {
+        &self.identity
+    }
+
+    fn capabilities(&self) -> RouterCapabilities {
+        RouterCapabilities {
+            max_input_tokens: 16_384,
+            supports_grammar_constrained_json: true,
+        }
+    }
+
+    async fn route(&self, _prompt: RoutingPrompt<'_>) -> Result<String, SpiError> {
+        Ok(r#"{"intent":"none","epistemic":"abstain","directives":[],"selections":[]}"#.into())
+    }
+}
+
 fn reason_request(schema: &Value) -> StructuredReasonRequest<'_> {
     StructuredReasonRequest {
         task_kind: CognitiveTaskKind::Absorb,
@@ -196,6 +221,16 @@ impl MindWorkflows for MockWorkflows {
         unimplemented!("conformance stub")
     }
 
+    async fn route_recall(
+        &self,
+        _principal: &Principal,
+        _request: &mindcore_spi::RouteRecallRequest<'_>,
+        _lens: Option<&dyn DomainLens>,
+        _caps: &MindCapabilities<'_>,
+    ) -> Result<mindcore_spi::RoutedPack, SpiError> {
+        unimplemented!("conformance stub")
+    }
+
     async fn assemble_mind_frame(
         &self,
         _principal: &Principal,
@@ -227,21 +262,32 @@ fn external_impls_bind_to_every_capability_trait() {
     let policy = AutoPolicy;
     let lens = MockLens;
     let workflows = MockWorkflows;
+    let router = MockRouter {
+        identity: RouterIdentity {
+            provider_id: "mock-host".to_string(),
+            model_id: "mock-route".to_string(),
+            model_version: "v1".to_string(),
+            contract_digest: mindcore_spi::CONTRACT_DIGEST.to_string(),
+        },
+    };
 
     let embedder_dyn: &dyn Embedder = &embedder;
     let reasoner_dyn: &dyn Reasoner = &reasoner;
     let policy_dyn: &dyn PolicyHook = &policy;
     let lens_dyn: &dyn DomainLens = &lens;
+    let router_dyn: &dyn ActiveRecallRouter = &router;
     let workflows_dyn: &dyn MindWorkflows = &workflows;
     let _ = (
         embedder_dyn,
         reasoner_dyn,
         policy_dyn,
         lens_dyn,
+        router_dyn,
         workflows_dyn,
     );
 
     let _caps = MindCapabilities {
+        router: Some(router_dyn),
         embedder: Some(embedder_dyn),
         reasoner: Some(reasoner_dyn),
         policy_hook: Some(policy_dyn),

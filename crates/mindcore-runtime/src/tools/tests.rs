@@ -113,6 +113,16 @@ impl MindWorkflows for Fake {
             .expect("a deliberate reply is configured")
     }
 
+    async fn route_recall(
+        &self,
+        _principal: &Principal,
+        _request: &mindcore_spi::RouteRecallRequest<'_>,
+        _lens: Option<&dyn DomainLens>,
+        _caps: &MindCapabilities<'_>,
+    ) -> Result<mindcore_spi::RoutedPack, SpiError> {
+        Err(SpiError::RouterUnavailable)
+    }
+
     async fn assemble_mind_frame(
         &self,
         _principal: &Principal,
@@ -1076,6 +1086,7 @@ async fn workflow_failures_map_to_stable_reject_kinds() {
             "embedding_failed",
         ),
         (SpiError::ReasonerUnavailable, "reasoner_unavailable"),
+        (SpiError::RouterUnavailable, "router_unavailable"),
         (
             SpiError::ReasonerFailed("socket closed".into()),
             "reasoner_failed",

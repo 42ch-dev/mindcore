@@ -247,9 +247,8 @@ fn kernel_identifiers_and_phase_1a_exclusions() {
         "egress_policy",
         "QuarantinedRestore",
         "external_forgetting_list",
-        "ActiveRecallRouter",
-        "route_recall",
-        "RouteRecall",
+        // The active-recall router landed after the Stage 1 gate (M29): the
+        // trait, `route_recall` and its request type are served now.
         "dual_speed",
         "trajectory_sink",
         "linked_evidence",
@@ -438,6 +437,7 @@ fn four_write_boundaries_are_present() {
                 "recall_context",
                 "absorb",
                 "deliberate",
+                "route_recall",
                 "page_fact",
                 "snapshot_fact",
             ],

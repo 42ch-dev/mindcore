@@ -41,11 +41,13 @@ pub use retrieval::{
     VisibleSet,
 };
 pub use routing::{
-    contract_digest, decision_schema, validate_recall_decision, ActiveRecallDecision, CodecRefusal,
-    DecisionRefusal, EnvelopeGroup, EnvelopeItem, EphemeralShortIdCodec, Epistemic, RecallEnvelope,
-    RecallEnvelopeRequest, RecallGroup, RecallRecord, RecallSelectionBudget, RouteGroupKind,
-    Selection, ShortIdEntry, ShortIdTable, CONTRACT_DIGEST, DECISION_SCHEMA_TEMPLATE,
-    DIRECTIVE_GRAMMAR, PROMPT_SKELETON, VALIDATOR_VERSION,
+    contract_digest, decision_schema, validate_recall_decision, ActiveRecallDecision,
+    ActiveRecallRouter, CodecRefusal, DecisionRefusal, Delivered, EnvelopeGroup, EnvelopeItem,
+    EphemeralShortIdCodec, Epistemic, HostSelection, RecallEnvelope, RecallEnvelopeRequest,
+    RecallGroup, RecallRecord, RecallSelectionBudget, Route, RouteDegrade, RouteGroupKind,
+    RouteRecallRequest, RoutedPack, RouterCapabilities, RouterIdentity, RoutingPrompt, Selection,
+    ShortIdEntry, ShortIdTable, CONTRACT_DIGEST, DECISION_SCHEMA_TEMPLATE, DIRECTIVE_GRAMMAR,
+    PROMPT_SKELETON, VALIDATOR_VERSION,
 };
 pub use workflows::{
     page_fact, snapshot_fact, AbsorbSnapshot, CandidateLifecycle, CaptureOutcome,
@@ -83,6 +85,9 @@ pub enum SpiError {
     /// No reasoner was injected where one is required.
     #[error("reasoner is unavailable")]
     ReasonerUnavailable,
+    /// No router was injected where a route is required.
+    #[error("router is unavailable")]
+    RouterUnavailable,
     /// The prompt transport or provider refused; never a partial success.
     #[error("reasoner failed: {0}")]
     ReasonerFailed(String),
@@ -426,6 +431,9 @@ pub struct MindCapabilities<'a> {
     pub embedder: Option<&'a dyn Embedder>,
     /// Structured-reasoning capability, when the host provides one.
     pub reasoner: Option<&'a dyn Reasoner>,
+    /// Active-recall routing capability, when the host provides one. No
+    /// default installs a router.
+    pub router: Option<&'a dyn ActiveRecallRouter>,
     /// Settlement policy hook; [`DefaultPolicy`] when `None`.
     pub policy_hook: Option<&'a dyn PolicyHook>,
 }
@@ -569,6 +577,22 @@ pub trait MindWorkflows: Send + Sync {
         lens: Option<&dyn DomainLens>,
         caps: &MindCapabilities<'_>,
     ) -> Result<DeliberateOutcome, SpiError>;
+
+    /// Assemble a routed pack: the frame's substrate plus one router call over
+    /// the authorized soft candidates.
+    ///
+    /// Without a router this refuses with [`SpiError::RouterUnavailable`] and
+    /// returns no pack. A failed, overdue, unparseable or refused route, or one
+    /// whose envelope cannot be brought under the router's `max_input_tokens`,
+    /// answers the un-routed authorized pack with [`RoutedPack::route_degrade`]
+    /// naming exactly one cause.
+    async fn route_recall(
+        &self,
+        principal: &Principal,
+        request: &RouteRecallRequest<'_>,
+        lens: Option<&dyn DomainLens>,
+        caps: &MindCapabilities<'_>,
+    ) -> Result<RoutedPack, SpiError>;
 
     /// Assemble a frame. Phase 1A requires an authenticated frame session; `deps` is retained for
     /// source compatibility and is not read. A session-less call refuses rather than assembling from

@@ -60,6 +60,7 @@ pub struct MindProviders {
 impl MindProviders {
     pub(crate) fn capabilities(&self) -> MindCapabilities<'_> {
         MindCapabilities {
+            router: None,
             embedder: self.embedder.as_deref(),
             reasoner: self.reasoner.as_deref(),
             policy_hook: self.policy_hook.as_deref(),
@@ -502,6 +503,7 @@ pub(crate) fn workflow_reject(error: SpiError) -> SpokeReject {
         SpiError::EmbeddingsUnavailable => workflow_internal("embeddings_unavailable"),
         SpiError::EmbeddingFailed(_) => workflow_internal("embedding_failed"),
         SpiError::ReasonerUnavailable => workflow_internal("reasoner_unavailable"),
+        SpiError::RouterUnavailable => workflow_internal("router_unavailable"),
         SpiError::ReasonerFailed(_) => workflow_internal("reasoner_failed"),
         SpiError::InvalidReasonerOutput(_) => workflow_internal("invalid_reasoner_output"),
     }
