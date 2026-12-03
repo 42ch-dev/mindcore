@@ -2357,7 +2357,12 @@ impl MemoryAdapter {
             .get("items")
             .and_then(Value::as_array)
             .filter(|items| !items.is_empty())
-            .ok_or_else(|| Reject::invalid("a batch declares at least one item"))?;
+            .ok_or_else(|| {
+                Reject::invalid("a batch declares at least one item").detail(
+                    "reason",
+                    Value::String(crate::entry::batch::BATCH_EMPTY.to_string()),
+                )
+            })?;
         let mut ids = std::collections::HashSet::with_capacity(raw_items.len());
         for item in raw_items {
             let item_id = item
@@ -2380,6 +2385,10 @@ impl MemoryAdapter {
             }
         }
         let principal_id = principal_id(principal);
+        // The request-level provenance shape is item-independent: validate it once and refuse
+        // the whole batch before any candidate or receipt is written. Per-item anchor failures
+        // stay per-item.
+        provenance_value(object, principal_id, op.now, None)?;
         let mut items_out = Vec::with_capacity(raw_items.len());
         let mut classified = 0usize;
         for item in raw_items {

@@ -1360,6 +1360,9 @@ pub async fn memory(
     if identity.family != Family::Memory {
         return invalid(BATCH_IDENTITY_INVALID, "the identity names another family");
     }
+    if items.is_empty() {
+        return invalid(BATCH_EMPTY, "the batch declares no item");
+    }
     let mut ids = Vec::with_capacity(items.len());
     for item in items {
         ids.push(item.item_id.as_str());
@@ -1423,14 +1426,10 @@ pub async fn memory(
             }
         },
     });
-    let request_object = match request.as_object() {
-        Some(object) => object.clone(),
-        None => return internal("the capture request is not an object"),
-    };
-    let (stage, _replayed) = match adapter
-        .capture_with_replay(tx, principal, request.clone())
-        .await
-    {
+    // `memory()` never sets request-level anchors or source_context_ids, so the reconstruction
+    // below reads the same (empty) provenance context the staging branch saw.
+    let request_context = Map::new();
+    let (stage, _replayed) = match adapter.capture_with_replay(tx, principal, request).await {
         SpokeResult::Ok(stage) => stage,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
@@ -1466,7 +1465,7 @@ pub async fn memory(
             .unwrap_or_default();
         match crate::content::batch_item_disposition(
             item,
-            &request_object,
+            &request_context,
             principal.principal_id.as_str(),
             chrono::Utc::now(),
         ) {
@@ -1550,7 +1549,7 @@ pub async fn cognition(
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     }
     let Some(first) = items.first() else {
-        return invalid(BATCH_IDENTITY_INVALID, "the batch declares no item");
+        return invalid(BATCH_EMPTY, "the batch declares no item");
     };
     let space_id = first.request.space_id.to_owned();
     let holder_id = first.request.holder.id.as_str().to_owned();

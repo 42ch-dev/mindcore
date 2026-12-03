@@ -1580,6 +1580,58 @@ mod memory {
     }
 
     #[tokio::test]
+    async fn an_empty_memory_batch_is_refused() {
+        let fixture = open().await;
+        let reject = match run(&fixture, &identity("mem-empty-batch"), &[]).await {
+            SpokeResult::Reject(reject) => reject,
+            SpokeResult::Ok(_) => panic!("the empty batch was accepted"),
+        };
+        assert_eq!(reject.code, spoke_operations::SpokeRejectCode::InvalidInput);
+        assert_eq!(reason(&reject), Some("BATCH_EMPTY"));
+    }
+
+    #[tokio::test]
+    async fn a_bad_request_level_provenance_refuses_the_whole_batch() {
+        let fixture = open().await;
+        let adapter = MemoryAdapter::new(true);
+        let mut tx = fixture.pool.begin().await.expect("begin");
+        let request = serde_json::json!({
+            "space_id": SPACE,
+            "subject_id": SUBJECT,
+            "capture_scope": { "visibility": "shared" },
+            "content": { "text": "" },
+            "anchors": "not-an-array",
+            "idempotency_key": "prov-bad",
+            "extensions": {
+                "mindcore": {
+                    "batch": {
+                        "batch_id": "prov-bad",
+                        "correction_round": 0,
+                        "items": [{
+                            "item_id": "m-1",
+                            "content": { "text": "the north gate is closed at dusk" },
+                            "source_id": "docs/x",
+                            "quote_span": { "start": 0, "end": 5 }
+                        }]
+                    }
+                }
+            },
+        });
+        let result = adapter.capture(&mut tx, &principal(), request).await;
+        drop(tx);
+        assert!(
+            matches!(result, SpokeResult::Reject(_)),
+            "a request-level provenance fault refuses the whole batch: {result:?}"
+        );
+        assert_eq!(candidates(&fixture).await, 0);
+        assert_eq!(
+            receipts(&fixture).await,
+            0,
+            "no decided receipt was written"
+        );
+    }
+
+    #[tokio::test]
     async fn a_batch_capture_preserves_the_requests_own_provenance() {
         let fixture = open().await;
         let adapter = MemoryAdapter::new(true);
@@ -2053,6 +2105,17 @@ mod cognition {
             "kind": "proposition",
         }))
         .expect("target")
+    }
+
+    #[tokio::test]
+    async fn an_empty_cognition_batch_is_refused() {
+        let fixture = open().await;
+        let reject = match run(&fixture, &identity("cog-empty"), &[]).await {
+            SpokeResult::Reject(reject) => reject,
+            SpokeResult::Ok(_) => panic!("the empty batch was accepted"),
+        };
+        assert_eq!(reject.code, spoke_operations::SpokeRejectCode::InvalidInput);
+        assert_eq!(reason(&reject), Some("BATCH_EMPTY"));
     }
 
     #[tokio::test]
