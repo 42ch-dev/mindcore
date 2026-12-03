@@ -2332,8 +2332,23 @@ impl ScopedKnowledgePort for MindKnowledgePort {
         entry: KnowledgeEntry,
         expected_base_revision: Option<u64>,
     ) -> SpokeResult<KnowledgeEntry> {
-        // The ordinary put is the guarded put with a guard that changes nothing: one boundary, one
-        // authorization, one store body, one receipt.
+        // A document is not a row: the write gate is its only writer and it cannot join a caller's
+        // transaction, so the ordinary path routes a document exactly as before (the split's own
+        // document branch and its receipt). Every row write is the guarded boundary with a guard that
+        // changes nothing — one authorization, one store body, one receipt.
+        if entry.entry_type == crate::entry::split::DOCUMENT_TYPE {
+            match self
+                .authorize(scope, &[KNOWLEDGE_WRITE, KNOWLEDGE_READ])
+                .await
+            {
+                SpokeResult::Ok(_) => {}
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            }
+            return self
+                .store
+                .put_scoped_knowledge_entry(scope, entry, expected_base_revision)
+                .await;
+        }
         self.put_scoped_knowledge_entry_guarded(
             scope,
             entry,
