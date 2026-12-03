@@ -31,6 +31,11 @@ a grant that does not cover the operation are one `NOT_AUTHORIZED` with no `deta
 and the store call do not share a snapshot, so a grant revoked between them can let one in-flight
 write through (`I-000154`).
 
+Frame rule Facts are admitted independently of document-section suppression: only live Facts
+visible under the admitted scope reach the rule reader. Revoked, superseded and undisclosed Facts
+are excluded; a section decision never grants or removes Fact visibility. Public frame content
+remains unavailable.
+
 ### Revision history
 
 `knowledge_entry_revisions` holds one row per replaced revision:

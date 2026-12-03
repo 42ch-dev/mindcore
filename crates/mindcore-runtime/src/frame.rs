@@ -1,22 +1,38 @@
 //! Tenant-bound storage and retrieval for the future frame path.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use mindcore_spi::frame::{FrameAdmission, RuleReader, RuleSet};
+use mindcore_base::ids::SpaceId;
+use mindcore_knowledge::store::GitDocumentStore;
+use mindcore_spi::frame::{FrameAdmission, RuleReader, RuleSet, SectionKey};
+use mindcore_spi::retrieval::HARD_RULE_KINDS;
 use mindcore_spi::DocumentStore;
+use mindcore_spi::{Suppression, VisibleSet};
 use mindcore_spoke::entry::TenantRepos;
 use mindcore_spoke::frame_reader::{load_hard_rules, StoreRuleVersionFence};
+use mindcore_spoke::{admitted_mind, authorize_knowledge, MindKnowledgePort};
 use mindcore_sqlite::{principal_tenant, retrieval::SqliteRetrieval, TenantDb};
-use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
-use spoke_schemas::Principal;
+use spoke_operations::{
+    filter_knowledge_entries_by_scope, SpokeReject, SpokeRejectCode, SpokeResult,
+};
+use spoke_schemas::{KnowledgeEntry, Principal};
+use sqlx::Row;
 
 // No frame is exposed until the caller can supply content admission and the remaining ports.
 #[allow(dead_code)]
 pub(crate) struct FrameComposition {
     principal: Principal,
     authority: Arc<TenantDb>,
-    documents: Arc<dyn DocumentStore>,
+    documents: Arc<GitDocumentStore>,
     retrieval: SqliteRetrieval,
+}
+
+#[allow(dead_code)]
+pub(crate) struct FrameAdmissionDecision {
+    pub(crate) admission: FrameAdmission,
+    pub(crate) visible: VisibleSet,
+    pub(crate) suppressed: Vec<SectionKey>,
 }
 
 #[allow(dead_code)]
@@ -36,7 +52,7 @@ impl FrameComposition {
             SpokeResult::Ok(db) => db,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let documents: Arc<dyn DocumentStore> = match repos.for_tenant(tenant).await {
+        let documents = match repos.for_tenant(tenant).await {
             SpokeResult::Ok(store) => store,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
@@ -69,6 +85,193 @@ impl FrameComposition {
             documents: self.documents(),
         }
     }
+
+    pub(crate) async fn admit_frame_content(
+        &self,
+        mind_id: &str,
+    ) -> SpokeResult<FrameAdmissionDecision> {
+        let pool = &self.authority.pool;
+        let mind = match admitted_mind(pool, self.principal.principal_id.as_str(), mind_id).await {
+            Ok(mind) => mind,
+            Err(reject) => return SpokeResult::Reject(reject),
+        };
+        let mut tx = match pool.begin().await {
+            Ok(tx) => tx,
+            Err(_) => return frame_storage_error(),
+        };
+        if let SpokeResult::Reject(reject) = authorize_knowledge(
+            &mut tx,
+            self.principal.principal_id.as_str(),
+            &SpaceId::new(mind_id),
+            &["knowledge_read"],
+        )
+        .await
+        {
+            return SpokeResult::Reject(reject);
+        }
+        if tx.commit().await.is_err() {
+            return frame_storage_error();
+        }
+        if let SpokeResult::Reject(reject) =
+            MindKnowledgePort::ensure_collection(pool, self.documents.as_ref(), &mind.collection)
+                .await
+        {
+            return SpokeResult::Reject(reject);
+        }
+        let rows = match sqlx::query(
+            "SELECT s.entry_id, s.section_id, s.kind, s.span_digest, d.path \
+             FROM sections s JOIN documents d ON d.collection = s.collection AND d.entry_id = s.entry_id \
+             WHERE s.collection = ? ORDER BY s.entry_id, s.section_id",
+        ).bind(&mind.collection).fetch_all(pool).await {
+            Ok(rows) => rows,
+            Err(_) => return frame_storage_error(),
+        };
+        let mut sections = BTreeMap::new();
+        for row in rows {
+            let key = (
+                mind.collection.clone(),
+                row.get::<String, _>("entry_id"),
+                row.get::<String, _>("section_id"),
+            );
+            sections.insert(
+                key,
+                (
+                    row.get::<String, _>("kind"),
+                    row.get::<String, _>("path"),
+                    row.get::<String, _>("span_digest"),
+                ),
+            );
+        }
+        let rows = match sqlx::query(
+            "SELECT source_collection, source_entry_id, source_section_id, target_collection, target_entry_id, target_section_id \
+             FROM supersedes_index WHERE source_collection = ? ORDER BY source_entry_id, source_section_id",
+        ).bind(&mind.collection).fetch_all(pool).await {
+            Ok(rows) => rows,
+            Err(_) => return frame_storage_error(),
+        };
+        let mut edges: BTreeMap<SectionKey, BTreeSet<SectionKey>> = BTreeMap::new();
+        for row in rows {
+            let source = (
+                row.get("source_collection"),
+                row.get("source_entry_id"),
+                row.get("source_section_id"),
+            );
+            let target = (
+                row.get("target_collection"),
+                row.get("target_entry_id"),
+                row.get("target_section_id"),
+            );
+            if sections.contains_key(&source) && sections.contains_key(&target) {
+                edges.entry(source).or_default().insert(target);
+            }
+        }
+        let mut conflicts = BTreeSet::new();
+        let mut visited = BTreeSet::new();
+        for (source, targets) in &edges {
+            if targets.len() > 1 {
+                conflicts.insert(source.clone());
+                conflicts.extend(targets.iter().cloned());
+            }
+            if visited.contains(source) {
+                continue;
+            }
+            let mut path = Vec::new();
+            let mut positions = BTreeMap::new();
+            let mut current = source;
+            while let Some(next) = edges
+                .get(current)
+                .filter(|targets| targets.len() == 1)
+                .and_then(|targets| targets.first())
+            {
+                if let Some(&start) = positions.get(current) {
+                    conflicts.extend(path[start..].iter().map(|key: &&SectionKey| (*key).clone()));
+                    break;
+                }
+                if visited.contains(current) {
+                    break;
+                }
+                positions.insert(current, path.len());
+                path.push(current);
+                current = next;
+            }
+            visited.extend(path);
+        }
+        type DeclaredRules<'a> =
+            BTreeMap<(&'a str, &'a str, &'a str), Vec<(&'a SectionKey, &'a str)>>;
+        let mut declared = DeclaredRules::new();
+        for (key, (kind, path, digest)) in &sections {
+            if HARD_RULE_KINDS.contains(&kind.as_str()) {
+                declared
+                    .entry((path, kind, &key.2))
+                    .or_default()
+                    .push((key, digest));
+            }
+        }
+        for group in declared.values() {
+            if group.iter().any(|(_, digest)| *digest != group[0].1) {
+                conflicts.extend(group.iter().map(|(key, _)| (*key).clone()));
+            }
+        }
+        let mut admission = FrameAdmission::default();
+        let mut visible = VisibleSet::new();
+        let mut suppressed = Vec::new();
+        for (key, (kind, _, _)) in sections {
+            let decision = if conflicts.contains(&key) {
+                Suppression::Conflict
+            } else if edges.contains_key(&key) {
+                suppressed.push(key.clone());
+                Suppression::Suppressed
+            } else {
+                if !HARD_RULE_KINDS.contains(&kind.as_str()) {
+                    visible.admit(&key.1, &key.2);
+                }
+                Suppression::Applicable
+            };
+            admission.sections.insert(key, decision);
+        }
+        let facts = match sqlx::query(
+            "SELECT entry_id, payload FROM knowledge_entries WHERE collection = ? \
+             AND superseded_by IS NULL AND revoked_at IS NULL \
+             AND json_extract(payload, '$.entry_type') = 'rule' ORDER BY entry_id",
+        )
+        .bind(&mind.collection)
+        .fetch_all(pool)
+        .await
+        {
+            Ok(rows) => rows,
+            Err(_) => return frame_storage_error(),
+        };
+        let scope = crate::base_scope(mind_id.to_owned());
+        for row in facts {
+            let payload: String = row.get("payload");
+            let fact: KnowledgeEntry = match serde_json::from_str(&payload) {
+                Ok(fact) => fact,
+                Err(_) => return frame_storage_error(),
+            };
+            match filter_knowledge_entries_by_scope(std::slice::from_ref(&fact), &scope) {
+                SpokeResult::Ok(visible) if !visible.is_empty() => {
+                    admission
+                        .facts
+                        .insert((mind.collection.clone(), row.get("entry_id")));
+                }
+                SpokeResult::Ok(_) => {}
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            }
+        }
+        SpokeResult::Ok(FrameAdmissionDecision {
+            admission,
+            visible,
+            suppressed,
+        })
+    }
+}
+
+fn frame_storage_error<T>() -> SpokeResult<T> {
+    SpokeResult::Reject(SpokeReject {
+        code: SpokeRejectCode::InternalError,
+        message: "knowledge storage is unavailable".into(),
+        details: None,
+    })
 }
 
 #[async_trait::async_trait]
@@ -228,5 +431,285 @@ mod tests {
         assert!(
             matches!(other.retrieval.search("mind", &input).await, SpokeResult::Ok(response) if response.candidates.is_empty())
         );
+    }
+
+    #[tokio::test]
+    async fn production_admission_uses_live_grants_and_ensured_projection() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let authorities = Arc::new(
+            match TenantAuthorities::open(temp.path().join("root")).await {
+                SpokeResult::Ok(value) => value,
+                SpokeResult::Reject(error) => panic!("{error:?}"),
+            },
+        );
+        let repos = Arc::new(TenantRepos::new(authorities));
+        let composition =
+            match FrameComposition::for_authenticated_principal(principal("acme"), &repos).await {
+                SpokeResult::Ok(value) => value,
+                SpokeResult::Reject(error) => panic!("{error:?}"),
+            };
+        let pool = &composition.authority.pool;
+        let mut tx = pool.begin().await.unwrap();
+        let mind = match mindcore_sqlite::minds::create(
+            &mut tx,
+            &mindcore_sqlite::minds::CreateMind {
+                mind_id: None,
+                display_name: None,
+                owner: mindcore_base::boundary::CallerId::new("test"),
+            },
+        )
+        .await
+        {
+            SpokeResult::Ok(value) => value,
+            SpokeResult::Reject(error) => panic!("{error:?}"),
+        };
+        tx.commit().await.unwrap();
+        let other_tenant =
+            match FrameComposition::for_authenticated_principal(principal("other"), &repos).await {
+                SpokeResult::Ok(value) => value,
+                SpokeResult::Reject(error) => panic!("{error:?}"),
+            };
+        assert!(matches!(
+            other_tenant.admit_frame_content(mind.id.as_str()).await,
+            SpokeResult::Reject(SpokeReject {
+                code: SpokeRejectCode::NotAuthorized,
+                ..
+            })
+        ));
+        let collection = mindcore_sqlite::minds::knowledge_collection_of(&mind.id);
+        let document = DocumentRef {
+            collection: collection.clone(),
+            entry_id: "spec.rules".into(),
+        };
+        let attempt = composition.documents.begin_attempt().await.unwrap();
+        let staged = composition.documents.stage(StageRequest {
+            document: &document,
+            path: "docs/spec.rules",
+            bytes: b"---\ncanonical_path: docs/spec.rules\nsummary: Rules\n---\n\n# Rules\n\n## Keep {#keep kind=rule}\n\nKeep this.\n\n## Note {#note kind=note}\n\nVisible.\n",
+            expected_base: None,
+            attempt: &attempt,
+        }).await.unwrap();
+        composition
+            .documents
+            .publish(&attempt, &staged)
+            .await
+            .unwrap();
+        let template: String = sqlx::query_scalar(
+            "SELECT payload FROM knowledge_entries WHERE collection = ? AND entry_id = ?",
+        )
+        .bind(&collection)
+        .bind(&mind.carrier_entry_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        let mut fact: serde_json::Value = serde_json::from_str(&template).unwrap();
+        fact["entry_id"] = serde_json::json!("spec.rules");
+        fact["entry_type"] = serde_json::json!("rule");
+        let mut hidden = fact.clone();
+        hidden["entry_id"] = serde_json::json!("private");
+        hidden["disclosure"] = serde_json::json!("owner-private");
+        hidden["owner"] = serde_json::json!("other");
+        for (id, payload) in [("spec.rules", fact), ("private", hidden)] {
+            sqlx::query("INSERT INTO knowledge_entries (collection, entry_id, revision, payload, created_at, updated_at) VALUES (?, ?, 1, ?, '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z')")
+                .bind(&collection).bind(id).bind(payload.to_string()).execute(pool).await.unwrap();
+        }
+        for (id, successor, revoked) in [
+            ("old", Some("spec.rules"), None),
+            ("revoked", None, Some("2020-01-01T00:00:00Z")),
+        ] {
+            sqlx::query("INSERT INTO knowledge_entries (collection, entry_id, revision, payload, created_at, updated_at, superseded_by, revoked_at) VALUES (?, ?, 1, json_set(?, '$.entry_id', ?, '$.entry_type', 'rule'), '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z', ?, ?)")
+                .bind(&collection).bind(id).bind(&template).bind(id).bind(successor).bind(revoked).execute(pool).await.unwrap();
+        }
+        sqlx::query("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 513) \
+            INSERT INTO knowledge_entries (collection, entry_id, revision, payload, created_at, updated_at) \
+            SELECT ?, 'soft-' || i, 1, json_set(?, '$.entry_id', 'soft-' || i, '$.entry_type', 'note'), '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z' FROM n")
+            .bind(&collection).bind(&template).execute(pool).await.unwrap();
+        let decision = match composition.admit_frame_content(mind.id.as_str()).await {
+            SpokeResult::Ok(value) => value,
+            SpokeResult::Reject(error) => panic!("{error:?}"),
+        };
+        assert!(decision.visible.contains("spec.rules", "note"));
+        assert!(!decision.visible.contains("spec.rules", "keep"));
+        assert!(decision.admission.fact_admitted(&collection, "spec.rules"));
+        assert!(!decision.admission.fact_admitted(&collection, "private"));
+        assert!(!decision.admission.fact_admitted(&collection, "old"));
+        assert!(!decision.admission.fact_admitted(&collection, "revoked"));
+        let fence = composition.rule_version_fence();
+        let loaded = composition
+            .read_rules(
+                composition.documents(),
+                &collection,
+                &decision.admission,
+                &fence,
+            )
+            .await;
+        assert!(
+            matches!(loaded, SpokeResult::Ok(rules) if rules.rules.iter().any(|rule| rule.section_id == "keep"))
+        );
+        sqlx::query("INSERT INTO supersedes_index VALUES (?, 'spec.rules', 'keep', 'outside', 'other', 'hidden', 'section')")
+            .bind(&collection).execute(pool).await.unwrap();
+        let decision = match composition.admit_frame_content(mind.id.as_str()).await {
+            SpokeResult::Ok(value) => value,
+            SpokeResult::Reject(error) => panic!("{error:?}"),
+        };
+        assert_eq!(
+            decision.admission.sections[&(collection.clone(), "spec.rules".into(), "keep".into())],
+            Suppression::Applicable
+        );
+        sqlx::query("DELETE FROM supersedes_index WHERE binding_id = 'outside'")
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO supersedes_index VALUES (?, 'spec.rules', 'keep', 'binding-a', ?, 'spec.rules', 'note')")
+            .bind(&collection).bind(&collection).execute(pool).await.unwrap();
+        let decision = match composition.admit_frame_content(mind.id.as_str()).await {
+            SpokeResult::Ok(value) => value,
+            SpokeResult::Reject(error) => panic!("{error:?}"),
+        };
+        assert_eq!(
+            decision.suppressed,
+            [(collection.clone(), "spec.rules".into(), "keep".into())]
+        );
+        let loaded = composition
+            .read_rules(
+                composition.documents(),
+                &collection,
+                &decision.admission,
+                &fence,
+            )
+            .await;
+        assert!(
+            matches!(loaded, SpokeResult::Ok(rules) if rules.rules.is_empty() && rules.facts.len() == 1)
+        );
+        sqlx::query("INSERT INTO supersedes_index VALUES (?, 'spec.rules', 'keep', 'binding-c', ?, 'spec.rules', 'keep')")
+            .bind(&collection).bind(&collection).execute(pool).await.unwrap();
+        let decision = match composition.admit_frame_content(mind.id.as_str()).await {
+            SpokeResult::Ok(value) => value,
+            SpokeResult::Reject(error) => panic!("{error:?}"),
+        };
+        assert_eq!(
+            decision.admission.sections[&(collection.clone(), "spec.rules".into(), "keep".into())],
+            Suppression::Conflict
+        );
+        assert!(!decision.visible.contains("spec.rules", "note"));
+        sqlx::query("DELETE FROM supersedes_index WHERE binding_id = 'binding-c'")
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO supersedes_index VALUES (?, 'spec.rules', 'note', 'binding-b', ?, 'spec.rules', 'keep')")
+            .bind(&collection).bind(&collection).execute(pool).await.unwrap();
+        let decision = match composition.admit_frame_content(mind.id.as_str()).await {
+            SpokeResult::Ok(value) => value,
+            SpokeResult::Reject(error) => panic!("{error:?}"),
+        };
+        let loaded = composition
+            .read_rules(
+                composition.documents(),
+                &collection,
+                &decision.admission,
+                &fence,
+            )
+            .await;
+        assert!(
+            matches!(loaded, SpokeResult::Ok(rules) if rules.conflicts.len() == 1 && rules.facts.len() == 1)
+        );
+        sqlx::query("DELETE FROM supersedes_index WHERE source_collection = ?")
+            .bind(&collection)
+            .execute(pool)
+            .await
+            .unwrap();
+        let mut decision = match composition.admit_frame_content(mind.id.as_str()).await {
+            SpokeResult::Ok(value) => value,
+            SpokeResult::Reject(error) => panic!("{error:?}"),
+        };
+        let attempt = composition.documents.begin_attempt().await.unwrap();
+        let updated = composition.documents.stage(StageRequest {
+            document: &document,
+            path: "docs/spec.rules",
+            bytes: b"---\ncanonical_path: docs/spec.rules\nsummary: Rules\n---\n\n# Rules\n\n## Keep {#keep kind=rule}\n\nChanged.\n",
+            expected_base: Some(staged.version),
+            attempt: &attempt,
+        }).await.unwrap();
+        composition
+            .documents
+            .publish(&attempt, &updated)
+            .await
+            .unwrap();
+        assert!(matches!(
+            composition
+                .read_rules(
+                    composition.documents(),
+                    &collection,
+                    &decision.admission,
+                    &fence
+                )
+                .await,
+            SpokeResult::Reject(_)
+        ));
+        decision
+            .admission
+            .sections
+            .values_mut()
+            .for_each(|decision| *decision = Suppression::Suppressed);
+        assert!(
+            matches!(composition.read_rules(composition.documents(), &collection, &decision.admission, &fence).await, SpokeResult::Ok(rules) if rules.rules.is_empty() && rules.facts.len() == 1)
+        );
+        let other_document = DocumentRef {
+            collection: collection.clone(),
+            entry_id: "spec.other".into(),
+        };
+        let attempt = composition.documents.begin_attempt().await.unwrap();
+        let other = composition.documents.stage(StageRequest {
+            document: &other_document,
+            path: "docs/spec.rules",
+            bytes: b"---\ncanonical_path: docs/spec.rules\nsummary: Rules\n---\n\n# Rules\n\n## Keep {#keep kind=rule}\n\nDifferent.\n",
+            expected_base: None,
+            attempt: &attempt,
+        }).await.unwrap();
+        composition
+            .documents
+            .publish(&attempt, &other)
+            .await
+            .unwrap();
+        let decision = match composition.admit_frame_content(mind.id.as_str()).await {
+            SpokeResult::Ok(value) => value,
+            SpokeResult::Reject(error) => panic!("{error:?}"),
+        };
+        assert_eq!(
+            decision.admission.sections[&(collection.clone(), "spec.rules".into(), "keep".into())],
+            Suppression::Conflict
+        );
+        assert_eq!(
+            decision.admission.sections[&(collection.clone(), "spec.other".into(), "keep".into())],
+            Suppression::Conflict
+        );
+        sqlx::query(
+            "UPDATE memory_grants SET capabilities_json = '[\"recall\"]' WHERE space_id = ?",
+        )
+        .bind(mind.id.as_str())
+        .execute(pool)
+        .await
+        .unwrap();
+        assert!(matches!(
+            composition.admit_frame_content(mind.id.as_str()).await,
+            SpokeResult::Reject(SpokeReject {
+                code: SpokeRejectCode::NotAuthorized,
+                ..
+            })
+        ));
+        sqlx::query(
+            "UPDATE memory_grants SET revoked_at = '2020-01-01T00:00:00Z' WHERE space_id = ?",
+        )
+        .bind(mind.id.as_str())
+        .execute(pool)
+        .await
+        .unwrap();
+        assert!(matches!(
+            composition.admit_frame_content(mind.id.as_str()).await,
+            SpokeResult::Reject(SpokeReject {
+                code: SpokeRejectCode::NotAuthorized,
+                ..
+            })
+        ));
     }
 }

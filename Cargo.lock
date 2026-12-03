@@ -3050,6 +3050,7 @@ dependencies = [
  "chrono",
  "ed25519-dalek 3.0.0",
  "mindcore-base",
+ "mindcore-knowledge",
  "mindcore-spi",
  "mindcore-spoke",
  "mindcore-sqlite",

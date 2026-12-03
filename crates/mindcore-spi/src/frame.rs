@@ -121,7 +121,8 @@ pub struct RuleConflict {
     pub section_id: String,
 }
 
-/// Narrow hard-rule reader over authenticated section and fact admission.
+/// Narrow hard-rule reader: Facts are independently admitted before being returned, and conflicts
+/// remain in the result. Production admission comes from the authenticated tenant composition.
 #[async_trait]
 pub trait RuleReader: Send + Sync {
     async fn read_rules(
@@ -138,7 +139,8 @@ pub type SectionKey = (String, String, String);
 /// Ordered identity of an independently admitted fact.
 pub type FactKey = (String, String);
 
-/// The section and independently admitted fact decisions for a frame.
+/// The section and independently admitted fact decisions for a frame. Production generates these
+/// from the authenticated tenant and current grants; absent sections and facts are excluded.
 #[derive(Default)]
 pub struct FrameAdmission {
     pub sections: BTreeMap<SectionKey, Suppression>,
@@ -171,7 +173,8 @@ impl RuleSuppression for FrameAdmission {
     }
 }
 
-/// Explicit, host-supplied frame dependencies; no provider or clock is held here.
+/// Frame dependencies. Production obtains every handle and the admission decision from one
+/// authenticated composition; no provider or clock is held here.
 pub struct FrameDeps<'a> {
     pub retrieval: &'a dyn RetrievalChannel,
     pub rule_reader: &'a dyn RuleReader,

@@ -11,6 +11,7 @@ publish = false
 async-trait.workspace = true
 chrono.workspace = true
 mindcore-base = { path = "../mindcore-base" }
+mindcore-knowledge = { path = "../mindcore-knowledge" }
 mindcore-sqlite = { path = "../mindcore-sqlite" }
 mindcore-spi = { path = "../mindcore-spi" }
 mindcore-spoke = { path = "../mindcore-spoke" }

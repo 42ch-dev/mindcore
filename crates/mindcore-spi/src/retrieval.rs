@@ -1,9 +1,9 @@
 //! The retrieval channel contract the frame consumes: one query over one collection's projected
 //! section rows.
 //!
-//! The channel ranks the caller's admitted visible set and nothing else. The serving face computes
-//! that set from the caller's admission and the read path's suppression decision and supplies it
-//! with the query, so a section it does not name can never be returned, counted, capped or scored.
+//! The channel ranks the admitted visible set and nothing else. Production generates that set and
+//! rule suppression together from the authenticated tenant's admission and lineage, so a section
+//! it does not name can never be returned, counted, capped or scored.
 //! A candidate is identified by `(collection, entry_id, section_id)` and carries no `DocumentRef`:
 //! a ranked section is not yet a routing target, and qualified document references arrive with the
 //! admitted read set (S6), not here. The caller also names the admitted primary collection, so a
@@ -35,9 +35,8 @@ pub enum Suppression {
 
 /// The caller's section-level admission and suppression decision for the narrow reader.
 ///
-/// The frame assembly supplies the implementation over the read path's suppression index (the
-/// T-W-backed `Supersedes` and revocation state) and the caller's admitted set. A refused decision
-/// refuses the whole load: a rule set is never assembled from a partial decision.
+/// Production supplies the authenticated tenant's disclosed inventory and suppression index.
+/// An absent section is suppressed; a refused decision refuses the whole load.
 #[async_trait]
 pub trait RuleSuppression: Send + Sync {
     async fn decide(
