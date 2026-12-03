@@ -11,3 +11,9 @@ ALTER TABLE document_index ADD COLUMN tags TEXT NOT NULL DEFAULT '[]'
 
 ALTER TABLE document_index ADD COLUMN byte_size INTEGER NOT NULL DEFAULT 0
     CHECK (byte_size >= 0);
+
+-- A projection that was already current before this migration has index rows without the three
+-- fields above, and catch-up would answer `Current` for it and never refresh them. Mark every
+-- cursor not ready: the next catch-up reindexes each head from its pinned bytes (the reindex plan),
+-- so a card is never served from the migration's defaults.
+UPDATE projection_cursors SET index_ready = 0;

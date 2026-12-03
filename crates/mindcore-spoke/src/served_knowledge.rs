@@ -47,6 +47,7 @@ use spoke_schemas::{KnowledgeEntry, Scope};
 
 use crate::admission;
 use crate::entry::catchup::{self, CatchUpOutcome};
+use crate::entry::container::{self, Constraint, Derivation};
 use crate::entry::evidence::{self, Gap, Unclassifiable};
 use crate::entry::routing::{self, Reading};
 use crate::entry::TenantRepos;
@@ -1223,15 +1224,45 @@ pub struct ContainerChild {
     pub version: u64,
 }
 
-/// One container L1 answer: admitted children in canonical-path order under the byte budget.
+/// The L0 card of a container node, derived from its admitted direct children — never a stored
+/// descriptor (`derived-views-and-review.md` §2.1, §2.2).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ContainerCard {
+    pub node_kind: NodeKind,
+    pub canonical_path: String,
+    /// The path without its last segment; `None` for a top-level container.
+    pub parent: Option<String>,
+    /// The path's last segment.
+    pub name: String,
+    pub depth: usize,
+    /// The derivation's deterministic summary of the visible children.
+    pub summary: String,
+    /// The kind the children agree on, when they agree on one.
+    pub kind: Option<String>,
+    /// The tags the visible children declare, in ascending order.
+    pub tags: Vec<String>,
+    /// The number of direct children this card was derived from.
+    pub children: u64,
+}
+
+/// A container continuation: both ordering fields, so two children sharing a canonical path are
+/// never skipped by a page boundary.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct ContainerCursor {
+    pub canonical_path: String,
+    pub entry_id: String,
+}
+
+/// One container L1 answer: the derived card, its direct children in `(canonical_path, entry_id)`
+/// order under the byte budget, and the continuation past the last emitted child.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct ContainerView {
+    pub card: ContainerCard,
     pub children: Vec<ContainerChild>,
     pub truncated: bool,
     /// Children this answer did not carry; each is reachable through the continuation.
     pub omitted: usize,
-    /// The canonical path of the last emitted child: the next call starts strictly after it.
-    pub continuation: Option<String>,
+    pub continuation: Option<ContainerCursor>,
 }
 
 /// One document L1 outline entry: the section's coordinates and its complete pinned handle, so a
@@ -1284,16 +1315,15 @@ JOIN json_each(?2) AS pin \
  AND json_extract(pin.value, '$[1]') = d.version \
 WHERE d.collection = ?1";
 
-/// Bounded container navigation for one collection, bound to the caller's admitted pairs.
-const CONTAINER_CHILDREN: &str = "\
-SELECT d.entry_id, d.path, d.version, i.kind \
+/// The admitted documents of one collection with the metadata the container derivation reads.
+const CONTAINER_ROWS: &str = "\
+SELECT d.entry_id, d.path, d.version, i.kind, i.tags \
 FROM documents d \
 JOIN document_index i ON i.collection = d.collection AND i.entry_id = d.entry_id \
 JOIN json_each(?2) AS pin \
   ON json_extract(pin.value, '$[0]') = d.entry_id \
  AND json_extract(pin.value, '$[1]') = d.version \
 WHERE d.collection = ?1 \
-  AND (?3 IS NULL OR d.path > ?3) \
 ORDER BY d.path, d.entry_id";
 
 /// One pinned document's sections in position order: the outline's rows.
@@ -1310,12 +1340,52 @@ fn pinned_json(pairs: &[(String, u64)]) -> Result<String, KnowledgeError> {
         .map_err(|_| KnowledgeError::ProviderFailed("the pinned set".into()))
 }
 
-/// One entry's contribution to the byte budget: its serialized length and the separating comma a
-/// list adds after it.
-fn budget_cost(entry: &impl serde::Serialize) -> Result<usize, KnowledgeError> {
-    serde_json::to_vec(entry)
-        .map(|bytes| bytes.len() + 1)
-        .map_err(|_| KnowledgeError::ProviderFailed("a layer entry".into()))
+/// The largest prefix of `total` items whose whole serialized page fits `budget`: the envelope,
+/// the flags, the omitted count, the continuation and the entries all count. A page never exceeds
+/// the declared budget, and the last page always fits.
+fn fitting_prefix<T: serde::Serialize>(
+    total: usize,
+    budget: usize,
+    build: impl Fn(usize) -> T,
+) -> Result<usize, KnowledgeError> {
+    let mut take = total;
+    loop {
+        let page = build(take);
+        let size = serde_json::to_vec(&page)
+            .map_err(|_| KnowledgeError::ProviderFailed("a layer page".into()))?
+            .len();
+        if size <= budget || take == 0 {
+            return Ok(take);
+        }
+        take -= 1;
+    }
+}
+
+/// The L0 card of a container, derived from the admitted children the derivation saw.
+fn container_card(derivation: &Derivation) -> ContainerCard {
+    let kind = derivation
+        .constraints
+        .iter()
+        .find_map(|constraint| match constraint {
+            Constraint::Agreed { key, value, .. } if key == "kind" => Some(value.clone()),
+            _ => None,
+        });
+    let tags: std::collections::BTreeSet<String> = derivation
+        .children
+        .iter()
+        .flat_map(|child| child.tags.iter().cloned())
+        .collect();
+    ContainerCard {
+        node_kind: NodeKind::Collection,
+        canonical_path: derivation.metadata.path.clone(),
+        parent: derivation.metadata.parent.clone(),
+        name: derivation.metadata.name.clone(),
+        depth: derivation.metadata.depth,
+        summary: derivation.summary.clone(),
+        kind,
+        tags: tags.into_iter().collect(),
+        children: derivation.children.len() as u64,
+    }
 }
 
 /// The refusal a caller's budget gives when even the smallest answer cannot fit it: the caller's
@@ -1468,76 +1538,96 @@ impl ServedLayeredRead {
         Ok(cards.into_iter().map(|(_, card)| card).collect())
     }
 
-    /// Container L1: the admitted children of one collection in canonical-path order under the
-    /// byte budget. The answer stops before the child that would exceed `budget` and names the
-    /// continuation — the last emitted canonical path — so later children stay reachable. A budget
-    /// too small for one child refuses as the caller's budget, never as the container's size.
+    /// Container L1: the admitted L0 card of one container node and its direct children — the
+    /// existing deterministic derivation over the admitted projected metadata, one level only —
+    /// in `(canonical_path, entry_id)` order under the byte budget. The whole page, envelope and
+    /// continuation included, fits `budget` (clamped to `B_L1`); a page that ends between two
+    /// children sharing a path resumes after both.
     pub async fn container(
         &self,
         collection: &str,
-        after: Option<&str>,
+        path: &str,
+        after: Option<&ContainerCursor>,
         budget: usize,
     ) -> Result<ContainerView, KnowledgeError> {
         use sqlx::Row;
 
+        let budget = budget.min(B_L1);
         let scope = self.scope(collection);
         let pairs = self.admitted_pairs(&scope).await?;
-        if pairs.is_empty() {
-            return Ok(ContainerView {
-                children: Vec::new(),
-                truncated: false,
-                omitted: 0,
-                continuation: None,
+        let mut admitted = Vec::new();
+        if !pairs.is_empty() {
+            let rows = sqlx::query(CONTAINER_ROWS)
+                .bind(collection)
+                .bind(pinned_json(&pairs)?)
+                .fetch_all(&self.binding.pool)
+                .await
+                .map_err(|_| read_unavailable())?;
+            for row in &rows {
+                let tags: String = row.get("tags");
+                admitted.push(container::Child {
+                    document: DocumentRef {
+                        collection: collection.to_owned(),
+                        entry_id: row.get("entry_id"),
+                    },
+                    version: row.get::<i64, _>("version").max(0) as u64,
+                    path: row.get("path"),
+                    kind: row.get("kind"),
+                    tags: serde_json::from_str(&tags).unwrap_or_default(),
+                });
+            }
+        }
+        let derivation = Derivation::of(path, &admitted);
+        let card = container_card(&derivation);
+        let mut children: Vec<ContainerChild> = derivation
+            .children
+            .iter()
+            .map(|child| ContainerChild {
+                node_kind: NodeKind::Document,
+                entry_id: child.document.entry_id.clone(),
+                canonical_path: child.path.clone(),
+                kind: child.kind.clone(),
+                version: child.version,
+            })
+            .collect();
+        children.sort_by(|left, right| {
+            (left.canonical_path.as_str(), left.entry_id.as_str())
+                .cmp(&(right.canonical_path.as_str(), right.entry_id.as_str()))
+        });
+        if let Some(after) = after {
+            children.retain(|child| {
+                (child.canonical_path.as_str(), child.entry_id.as_str())
+                    > (after.canonical_path.as_str(), after.entry_id.as_str())
             });
         }
-        let rows = sqlx::query(CONTAINER_CHILDREN)
-            .bind(collection)
-            .bind(pinned_json(&pairs)?)
-            .bind(after)
-            .fetch_all(&self.binding.pool)
-            .await
-            .map_err(|_| read_unavailable())?;
-        let total = rows.len();
-        let mut children = Vec::new();
-        let mut used = 0usize;
-        for row in rows {
-            let child = ContainerChild {
-                node_kind: NodeKind::Document,
-                entry_id: row.get("entry_id"),
-                canonical_path: row.get("path"),
-                kind: row.get("kind"),
-                version: row.get::<i64, _>("version").max(0) as u64,
-            };
-            let cost = budget_cost(&child)?;
-            if children.is_empty() && cost > budget {
-                return Err(budget_too_small());
-            }
-            if used + cost > budget {
-                break;
-            }
-            used += cost;
-            children.push(child);
+        let total = children.len();
+        let build = |take: usize| ContainerView {
+            card: card.clone(),
+            children: children[..take].to_vec(),
+            truncated: take < total,
+            omitted: total - take,
+            continuation: (take < total && take > 0).then(|| {
+                let last = &children[take - 1];
+                ContainerCursor {
+                    canonical_path: last.canonical_path.clone(),
+                    entry_id: last.entry_id.clone(),
+                }
+            }),
+        };
+        let take = fitting_prefix(total, budget, build)?;
+        if take == 0 && total > 0 {
+            // One child's navigation cannot fit the caller's budget: that is the budget, never the
+            // container's size.
+            return Err(budget_too_small());
         }
-        let emitted = children.len();
-        let continuation = (emitted < total).then(|| {
-            children
-                .last()
-                .expect("an emitted child names the continuation")
-                .canonical_path
-                .clone()
-        });
-        Ok(ContainerView {
-            children,
-            truncated: emitted < total,
-            omitted: total - emitted,
-            continuation,
-        })
+        Ok(build(take))
     }
 
-    /// Document L1: the section outline of one admitted, pinned version, in position order under
-    /// the byte budget. Every entry carries its complete pinned handle, so a caller holding only
-    /// this answer hydrates any listed section. An entry that alone exceeds the budget answers the
-    /// fixed oversized descriptor and the continuation advances past it; `after` resumes there.
+    /// Document L1: the section outline of one admitted, pinned version, in position order. Every
+    /// entry carries its complete pinned handle, so a caller holding only this answer hydrates any
+    /// listed section. The whole page — entries, flags, omitted count and continuation — fits
+    /// `budget` (clamped to `B_L1`). An entry that alone cannot fit answers the fixed oversized
+    /// descriptor and the continuation advances past it; `after` resumes at that position.
     pub async fn outline(
         &self,
         collection: &str,
@@ -1548,6 +1638,7 @@ impl ServedLayeredRead {
     ) -> Result<OutlineView, KnowledgeError> {
         use sqlx::Row;
 
+        let budget = budget.min(B_L1);
         let scope = self.scope(collection);
         self.admission
             .admit(
@@ -1569,68 +1660,74 @@ impl ServedLayeredRead {
             .await
             .map_err(|_| read_unavailable())?;
         let total = rows.len();
-        let mut cursor = after.unwrap_or(0).min(total);
-        let mut sections = Vec::new();
-        let mut oversized = None;
-        let mut used = 0usize;
-        while cursor < total {
-            let row = &rows[cursor];
-            let byte_start = row.get::<i64, _>("byte_start").max(0) as u64;
-            let byte_end = row.get::<i64, _>("byte_end").max(0) as u64;
-            let section_id: String = row.get("section_id");
-            let span_digest: String = row.get("span_digest");
-            let entry = OutlineEntry {
-                section_id: section_id.clone(),
-                kind: row.get("kind"),
-                title: row.get("title"),
-                position: cursor,
-                byte_start,
-                byte_end,
-                byte_size: byte_end.saturating_sub(byte_start),
-                span_digest: span_digest.clone(),
-                handle: SectionHandle {
-                    document: DocumentRef {
-                        collection: collection.to_owned(),
-                        entry_id: entry_id.to_owned(),
+        let start = after.unwrap_or(0).min(total);
+        let entries: Vec<OutlineEntry> = rows
+            .iter()
+            .enumerate()
+            .skip(start)
+            .map(|(position, row)| {
+                let byte_start = row.get::<i64, _>("byte_start").max(0) as u64;
+                let byte_end = row.get::<i64, _>("byte_end").max(0) as u64;
+                let section_id: String = row.get("section_id");
+                let span_digest: String = row.get("span_digest");
+                OutlineEntry {
+                    section_id: section_id.clone(),
+                    kind: row.get("kind"),
+                    title: row.get("title"),
+                    position,
+                    byte_start,
+                    byte_end,
+                    byte_size: byte_end.saturating_sub(byte_start),
+                    span_digest: span_digest.clone(),
+                    handle: SectionHandle {
+                        document: DocumentRef {
+                            collection: collection.to_owned(),
+                            entry_id: entry_id.to_owned(),
+                        },
+                        version,
+                        section: section_id,
+                        span: byte_start as usize..byte_end as usize,
+                        span_digest,
                     },
-                    version,
-                    section: section_id,
-                    span: byte_start as usize..byte_end as usize,
-                    span_digest,
-                },
-            };
-            let cost = budget_cost(&entry)?;
-            if sections.is_empty() && used + cost > budget {
-                // Nothing has been emitted: the descriptor is the only answer that keeps the
-                // later entries reachable and the skipped one hydratable.
-                let descriptor = OversizedEntry {
-                    entry_id: entry_id.to_owned(),
-                    kind: entry.kind.clone(),
-                    byte_size: entry.byte_size,
-                    oversized: true,
-                    handle: entry.handle.clone(),
-                };
-                if budget_cost(&descriptor)? > budget {
-                    return Err(budget_too_small());
                 }
-                oversized = Some(descriptor);
-                cursor += 1;
-                break;
-            }
-            if used + cost > budget {
-                break;
-            }
-            used += cost;
-            sections.push(entry);
-            cursor += 1;
+            })
+            .collect();
+        let remaining = entries.len();
+        let build = |take: usize| OutlineView {
+            sections: entries[..take].to_vec(),
+            oversized: None,
+            truncated: take < remaining,
+            omitted: remaining - take,
+            continuation: (take < remaining).then_some(start + take),
+        };
+        let take = fitting_prefix(remaining, budget, build)?;
+        if take > 0 || remaining == 0 {
+            return Ok(build(take));
         }
-        Ok(OutlineView {
-            sections,
-            oversized,
-            truncated: cursor < total,
-            omitted: total.saturating_sub(cursor),
-            continuation: (cursor < total).then_some(cursor),
-        })
+        // Nothing fits: the fixed descriptor is the only answer that keeps the later entries
+        // reachable and the skipped one hydratable.
+        let first = &entries[0];
+        let descriptor = OversizedEntry {
+            entry_id: entry_id.to_owned(),
+            kind: first.kind.clone(),
+            byte_size: first.byte_size,
+            oversized: true,
+            handle: first.handle.clone(),
+        };
+        let view = OutlineView {
+            sections: Vec::new(),
+            oversized: Some(descriptor),
+            truncated: true,
+            omitted: remaining - 1,
+            continuation: Some(start + 1),
+        };
+        let size = serde_json::to_vec(&view)
+            .map_err(|_| KnowledgeError::ProviderFailed("a layer page".into()))?
+            .len();
+        if size > budget {
+            return Err(budget_too_small());
+        }
+        Ok(view)
     }
 }
 

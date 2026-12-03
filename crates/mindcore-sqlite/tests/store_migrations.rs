@@ -506,3 +506,86 @@ async fn a_database_that_applied_0007_takes_0008() {
     assert_eq!(carrier_index, 1, "0008 indexes the carrier guard lookup");
     store.close().await;
 }
+
+/// F-009: a projection that was already current before `0013` carries no metadata in its index
+/// rows, and catch-up would answer `Current` for it. The migration marks the cursor not ready, so
+/// the next catch-up reindexes the head from its pinned bytes instead of serving the defaults.
+#[tokio::test]
+async fn a_projection_current_before_0013_is_marked_for_reindex() {
+    let temp = tempfile::tempdir().expect("private temporary root");
+    let path = temp.path().join("mindcore.db");
+    let embedded = sqlx::migrate!("./migrations");
+    assert_published_bytes(&embedded);
+    let published = sqlx::migrate::Migrator {
+        migrations: std::borrow::Cow::Owned(
+            embedded
+                .migrations
+                .iter()
+                .filter(|migration| migration.version <= 12)
+                .cloned()
+                .collect(),
+        ),
+        ignore_missing: true,
+        ..embedded
+    };
+    let pool = raw_pool(&path).await;
+    published.run(&pool).await.expect("write a 0012 database");
+    let commit = "a".repeat(40);
+    let digest = "b".repeat(32);
+    sqlx::query(
+        "INSERT INTO documents \
+         (collection, entry_id, path, version, commit_sha, compiler, section_count, span_digest) \
+         VALUES ('mind:wren', 'spec.tagged', 'docs/spec.tagged.md', 1, ?1, \
+                 'canonical-knowledge/2', 1, ?2)",
+    )
+    .bind(&commit)
+    .bind(&digest)
+    .execute(&pool)
+    .await
+    .expect("the document row");
+    sqlx::query(
+        "INSERT INTO document_index (collection, entry_id, title, summary, tokens) \
+         VALUES ('mind:wren', 'spec.tagged', 'spec.tagged', 'the tagged revision', '{}')",
+    )
+    .execute(&pool)
+    .await
+    .expect("the pre-0013 index row");
+    sqlx::query(
+        "INSERT INTO projection_cursors \
+         (collection, entry_id, projected_version, projected_commit, compiler_version, \
+          index_ready, rebuild_seq) \
+         VALUES ('mind:wren', 'spec.tagged', 1, ?1, 'canonical-knowledge/2', 1, 1)",
+    )
+    .bind(&commit)
+    .execute(&pool)
+    .await
+    .expect("the ready cursor");
+    pool.close().await;
+
+    let store = MindStore::open(&path)
+        .await
+        .expect("a 0012 database opens and takes 0013");
+    let ready: i64 = sqlx::query_scalar(
+        "SELECT index_ready FROM projection_cursors \
+         WHERE collection = 'mind:wren' AND entry_id = 'spec.tagged'",
+    )
+    .fetch_one(&store.pool())
+    .await
+    .expect("the cursor row");
+    assert_eq!(
+        ready, 0,
+        "0013 marks a pre-existing projection for reindex, so its defaults are never served"
+    );
+    let kind: Option<String> = sqlx::query_scalar(
+        "SELECT kind FROM document_index \
+         WHERE collection = 'mind:wren' AND entry_id = 'spec.tagged'",
+    )
+    .fetch_one(&store.pool())
+    .await
+    .expect("the index row");
+    assert!(
+        kind.is_none(),
+        "the old row keeps its values until the reindex rewrites it"
+    );
+    store.close().await;
+}

@@ -23,11 +23,11 @@ use mindcore_spi::knowledge::{
     AdmittedReadBinding, Compiler, DocumentRef, DocumentStore, DocumentVersion, KnowledgeError,
     SectionHandle, StageRequest,
 };
-use mindcore_spoke::entry::catchup::catch_up_collection;
+use mindcore_spoke::entry::catchup::{catch_up_collection, CatchUpOutcome};
 use mindcore_spoke::entry::TenantRepos;
 use mindcore_spoke::{
-    MindKnowledgePort, NodeKind, ProjectionReadBinding, ServedLayeredRead, SqliteReadAdmission,
-    B_L1,
+    ContainerCursor, ContainerView, MindKnowledgePort, NodeKind, OutlineView, OversizedEntry,
+    ProjectionReadBinding, ServedLayeredRead, SqliteReadAdmission, B_L1,
 };
 use mindcore_sqlite::minds::{knowledge_collection_of, CreateMind};
 use mindcore_sqlite::{bind_caller, MindStore, RoutedKnowledgeStore, TenantAuthorities, TenantDb};
@@ -718,8 +718,20 @@ async fn two_mind_scopes_read_their_own_admitted_subsets_of_one_shared_container
     // Container L1 is bounded child navigation under the same authority: each scope navigates
     // only the children its own disclosure admits.
     let owner_children = expect_read_ok(
-        owner.container(SHARED, None, B_L1).await,
+        owner.container(SHARED, "docs", None, B_L1).await,
         "the owner's container L1",
+    );
+    assert_eq!(
+        owner_children.card.node_kind,
+        NodeKind::Collection,
+        "the container answer carries its own derived L0 card"
+    );
+    assert_eq!(owner_children.card.canonical_path, "docs");
+    assert_eq!(owner_children.card.children, 2);
+    assert!(
+        owner_children.card.summary.contains("spec.a_private@1"),
+        "the card summary is derived from the admitted children: {}",
+        owner_children.card.summary
     );
     assert_eq!(
         owner_children
@@ -731,8 +743,16 @@ async fn two_mind_scopes_read_their_own_admitted_subsets_of_one_shared_container
         "the owner navigates both admitted children"
     );
     let reader_children = expect_read_ok(
-        reader.container(SHARED, None, B_L1).await,
+        reader.container(SHARED, "docs", None, B_L1).await,
         "the reader's container L1",
+    );
+    assert_eq!(
+        reader_children.card.children, 1,
+        "the card counts only the children this scope admits"
+    );
+    assert!(
+        !reader_children.card.summary.contains("spec.a_private"),
+        "a hidden child is absent from the derived summary"
     );
     assert_eq!(
         reader_children
@@ -840,7 +860,7 @@ async fn one_principal_sees_a_container_only_through_the_mind_that_was_granted_i
         "the granted Mind's read",
     );
     let children = expect_read_ok(
-        granted.container(SHARED, None, B_L1).await,
+        granted.container(SHARED, "docs", None, B_L1).await,
         "the granted Mind's container L1",
     );
     assert_eq!(
@@ -859,12 +879,16 @@ async fn one_principal_sees_a_container_only_through_the_mind_that_was_granted_i
         "the other Mind's read",
     );
     let empty = expect_read_ok(
-        other.container(SHARED, None, B_L1).await,
+        other.container(SHARED, "docs", None, B_L1).await,
         "the other Mind's container L1",
     );
     assert!(
         empty.children.is_empty(),
         "an unshared container admits no child through this Mind"
+    );
+    assert_eq!(
+        empty.card.children, 0,
+        "and the derived card counts no child"
     );
     assert!(
         expect_read_ok(other.l0(SHARED, None).await, "the other Mind's L0").is_empty(),
@@ -964,16 +988,43 @@ async fn a_document_outline_is_budgeted_resumable_and_hydratable() {
     );
 
     // A first entry that alone cannot fit answers the descriptor, and the continuation skips it.
+    // The budget is the descriptor page's exact size: nothing else fits, the descriptor does.
+    let expected_descriptor = OutlineView {
+        sections: Vec::new(),
+        oversized: Some(OversizedEntry {
+            entry_id: "spec.many".to_owned(),
+            kind: first.sections[0].kind.clone(),
+            byte_size: first.sections[0].byte_size,
+            oversized: true,
+            handle: first.sections[0].handle.clone(),
+        }),
+        truncated: true,
+        omitted: 39,
+        continuation: Some(1),
+    };
+    let descriptor_budget = serde_json::to_vec(&expected_descriptor)
+        .expect("the descriptor bytes")
+        .len();
     let descriptor_page = expect_read_ok(
-        served.outline(&collection, "spec.many", 1, None, 320).await,
+        served
+            .outline(&collection, "spec.many", 1, None, descriptor_budget)
+            .await,
         "the oversized descriptor",
     );
     let descriptor = descriptor_page
         .oversized
+        .clone()
         .expect("the first entry cannot fit the budget");
     assert!(descriptor.oversized);
     assert_eq!(descriptor.handle.section, "s0");
     assert_eq!(descriptor_page.continuation, Some(1));
+    assert!(
+        serde_json::to_vec(&descriptor_page)
+            .expect("the descriptor page bytes")
+            .len()
+            <= descriptor_budget,
+        "the descriptor page fits the budget"
+    );
     let after = expect_read_ok(
         served
             .outline(&collection, "spec.many", 1, Some(1), 1024)
@@ -987,7 +1038,10 @@ async fn a_document_outline_is_budgeted_resumable_and_hydratable() {
     );
 
     // A budget too small for even the descriptor is the caller's budget, never the document's size.
-    match served.outline(&collection, "spec.many", 1, None, 16).await {
+    match served
+        .outline(&collection, "spec.many", 1, None, descriptor_budget - 1)
+        .await
+    {
         Err(KnowledgeError::InvalidDocument(reason)) => {
             assert_eq!(reason, "LAYER_BUDGET_TOO_SMALL")
         }
@@ -1017,7 +1071,7 @@ async fn a_container_l1_is_path_ordered_and_resumable() {
     );
 
     let all = expect_read_ok(
-        served.container(&collection, None, B_L1).await,
+        served.container(&collection, "docs", None, B_L1).await,
         "the whole container",
     );
     assert_eq!(
@@ -1034,38 +1088,160 @@ async fn a_container_l1_is_path_ordered_and_resumable() {
             .all(|child| child.node_kind == NodeKind::Document),
         "every child names its node kind"
     );
+    assert_eq!(
+        all.card.node_kind,
+        NodeKind::Collection,
+        "the answer carries the container's own derived card"
+    );
+    // A caller cannot buy a bigger page than the declared budget.
+    let clamped = expect_read_ok(
+        served.container(&collection, "docs", None, B_L1 * 8).await,
+        "the clamped container page",
+    );
+    assert!(
+        serde_json::to_vec(&clamped).expect("the page bytes").len() <= B_L1,
+        "the answer never exceeds B_L1"
+    );
+    assert_eq!(all.card.canonical_path, "docs");
+    assert_eq!(all.card.parent, None);
+    assert_eq!(all.card.name, "docs");
+    assert_eq!(all.card.children, 3);
 
-    // A page that fits one child resumes after it, and the later children stay reachable.
+    // A page that fits one child resumes after it, and the later children stay reachable. The
+    // budget is the exact size of the one-child page, so the whole page — card, envelope and
+    // continuation — fits and a second child does not.
+    let one_child = ContainerView {
+        card: all.card.clone(),
+        children: all.children[..1].to_vec(),
+        truncated: true,
+        omitted: all.children.len() - 1,
+        continuation: Some(ContainerCursor {
+            canonical_path: all.children[0].canonical_path.clone(),
+            entry_id: all.children[0].entry_id.clone(),
+        }),
+    };
+    let budget = serde_json::to_vec(&one_child)
+        .expect("the page bytes")
+        .len();
     let first = expect_read_ok(
-        served.container(&collection, None, 200).await,
+        served.container(&collection, "docs", None, budget).await,
         "the first container page",
     );
     assert!(first.truncated);
     assert_eq!(first.children.len(), 1);
-    assert!(first.omitted >= 2);
+    assert_eq!(first.omitted, 2);
+    assert!(
+        serde_json::to_vec(&first).expect("the page bytes").len() <= budget,
+        "the serialized page fits the budget"
+    );
     let mut seen: Vec<String> = first
         .children
         .iter()
-        .map(|child| child.canonical_path.clone())
+        .map(|child| child.entry_id.clone())
         .collect();
-    let mut cursor = first.continuation;
-    while let Some(after) = cursor.as_deref() {
+    let mut cursor = first.continuation.clone();
+    while let Some(after) = cursor {
         let page = expect_read_ok(
-            served.container(&collection, Some(after), 200).await,
+            served
+                .container(&collection, "docs", Some(&after), budget)
+                .await,
             "the next container page",
         );
-        seen.extend(
-            page.children
-                .iter()
-                .map(|child| child.canonical_path.clone()),
+        assert!(
+            serde_json::to_vec(&page).expect("the page bytes").len() <= budget,
+            "every page fits the budget"
         );
+        seen.extend(page.children.iter().map(|child| child.entry_id.clone()));
         cursor = page.continuation;
     }
     assert_eq!(
         seen,
-        vec!["docs/spec.a.md", "docs/spec.b.md", "docs/spec.c.md"],
+        vec!["spec.a", "spec.b", "spec.c"],
         "the continuation walks every child once"
     );
+}
+
+/// F-008: two children may share a canonical path. A page boundary between them must not skip the
+/// second: the continuation is `(canonical_path, entry_id)`, and both are reachable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_container_page_boundary_keeps_same_path_children_reachable() {
+    let harness = Harness::open(&[MIND]).await;
+    for entry in ["spec.first", "spec.second"] {
+        let body = format!(
+            "---\ncanonical_path: docs/shared.md\nsummary: the {entry} revision\n---\n\n\
+             # {entry}\n\n## rule {{#rule kind=policy}}\n\nkeep alpha days.\n"
+        );
+        harness
+            .publish_body(&collection_of(MIND), entry, body.as_bytes())
+            .await;
+    }
+    harness.project(&collection_of(MIND)).await;
+    harness.grant(MIND, READER, &["knowledge_read"]).await;
+    let collection = collection_of(MIND);
+    let served = expect_ok(
+        harness
+            .port()
+            .layered_read(&bound_scope(READER, MIND))
+            .await,
+        "the admitted read",
+    );
+
+    let all = expect_read_ok(
+        served.container(&collection, "docs", None, B_L1).await,
+        "the whole container",
+    );
+    assert_eq!(
+        all.children
+            .iter()
+            .map(|child| (child.canonical_path.as_str(), child.entry_id.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            ("docs/shared.md", "spec.first"),
+            ("docs/shared.md", "spec.second")
+        ],
+        "both same-path children are admitted"
+    );
+
+    // A budget that carries exactly one child ends the page between the two.
+    let one_child = ContainerView {
+        card: all.card.clone(),
+        children: all.children[..1].to_vec(),
+        truncated: true,
+        omitted: 1,
+        continuation: Some(ContainerCursor {
+            canonical_path: all.children[0].canonical_path.clone(),
+            entry_id: all.children[0].entry_id.clone(),
+        }),
+    };
+    let budget = serde_json::to_vec(&one_child)
+        .expect("the page bytes")
+        .len();
+    let first = expect_read_ok(
+        served.container(&collection, "docs", None, budget).await,
+        "the page that ends between them",
+    );
+    assert!(first.truncated, "the page ends between the two children");
+    assert_eq!(first.children.len(), 1);
+    let cursor = first.continuation.clone().expect("a cursor");
+    assert_eq!(cursor.canonical_path, "docs/shared.md");
+    assert_eq!(cursor.entry_id, "spec.first");
+
+    let second = expect_read_ok(
+        served
+            .container(&collection, "docs", Some(&cursor), budget)
+            .await,
+        "the page after the boundary",
+    );
+    assert_eq!(
+        second
+            .children
+            .iter()
+            .map(|child| child.entry_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["spec.second"],
+        "the same-path child after the boundary is still reachable"
+    );
+    assert!(!second.truncated);
 }
 
 /// AC: L0 ranks from document-level rows, not from row order, and the card carries the declared
@@ -1131,6 +1307,78 @@ async fn l0_cards_carry_declared_metadata_and_rank_from_document_rows() {
     assert_eq!(card.version, 1);
     assert!(card.size > 0, "the card carries the pinned size");
     assert!(card.sections >= 1, "the card carries the section count");
+}
+
+/// F-009: a projection that predates `0013` is reindexed before a card serves its metadata. The
+/// migration leaves the old index row's defaults and marks the cursor not ready; the next catch-up
+/// reindexes the head from its pinned bytes, and the card then carries the declared metadata.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upgraded_projection_is_reindexed_before_a_card_serves_its_metadata() {
+    let harness = Harness::open(&[MIND]).await;
+    let collection = collection_of(MIND);
+    harness
+        .publish_tagged(&collection, "spec.tagged", "alpha", "policy", &["finance"])
+        .await;
+    harness.project(&collection).await;
+
+    // The state `0013` leaves: the pre-migration index row and a cursor that is not ready.
+    sqlx::query(
+        "UPDATE document_index SET kind = NULL, tags = '[]', byte_size = 0 \
+         WHERE collection = ? AND entry_id = ?",
+    )
+    .bind(&collection)
+    .bind("spec.tagged")
+    .execute(&harness.pool)
+    .await
+    .expect("the pre-0013 row");
+    sqlx::query(
+        "UPDATE projection_cursors SET index_ready = 0 WHERE collection = ? AND entry_id = ?",
+    )
+    .bind(&collection)
+    .bind("spec.tagged")
+    .execute(&harness.pool)
+    .await
+    .expect("the upgrade marker");
+
+    // The next catch-up reindexes the head from its pinned bytes.
+    match catch_up_collection(&harness.pool, harness.store.as_ref(), &collection).await {
+        SpokeResult::Ok(outcome) => assert_eq!(
+            outcome.documents,
+            vec![(
+                DocumentRef {
+                    collection: collection.clone(),
+                    entry_id: "spec.tagged".to_owned(),
+                },
+                CatchUpOutcome::Reindexed,
+            )],
+            "the upgraded cursor is reindexed, not answered as current"
+        ),
+        SpokeResult::Reject(reject) => panic!("the reindex: {reject:?}"),
+    }
+    let (kind, tags, byte_size): (Option<String>, String, i64) = sqlx::query_as(
+        "SELECT kind, tags, byte_size FROM document_index WHERE collection = ? AND entry_id = ?",
+    )
+    .bind(&collection)
+    .bind("spec.tagged")
+    .fetch_one(&harness.pool)
+    .await
+    .expect("the refreshed row");
+    assert_eq!(kind.as_deref(), Some("policy"), "the declared kind is back");
+    assert_eq!(tags, r#"["finance"]"#, "the declared tags are back");
+    assert!(byte_size > 0, "the pinned byte size is back");
+
+    harness.grant(MIND, READER, &["knowledge_read"]).await;
+    let served = expect_ok(
+        harness
+            .port()
+            .layered_read(&bound_scope(READER, MIND))
+            .await,
+        "the admitted read",
+    );
+    let cards = expect_read_ok(served.l0(&collection, None).await, "the refreshed card");
+    assert_eq!(cards[0].kind.as_deref(), Some("policy"));
+    assert_eq!(cards[0].tags, vec!["finance".to_owned()]);
+    assert_eq!(cards[0].size as i64, byte_size);
 }
 
 /// AC: pinned handles never return `ViewStale`; hidden, deleted and foreign items are absent-like.
@@ -1447,7 +1695,7 @@ async fn l0_and_l1_bytes_are_identical_across_two_processes() {
     );
     let cards = expect_read_ok(served.l0(&collection, None).await, "the parent's L0 cards");
     let children = expect_read_ok(
-        served.container(&collection, None, B_L1).await,
+        served.container(&collection, "docs", None, B_L1).await,
         "the parent's container L1",
     );
     assert_eq!(
@@ -1513,7 +1761,10 @@ async fn layered_read_byte_probe() {
         "the admitted read",
     );
     let cards = expect_read_ok(served.l0(&collection, None).await, "L0");
-    let children = expect_read_ok(served.container(&collection, None, B_L1).await, "L1");
+    let children = expect_read_ok(
+        served.container(&collection, "docs", None, B_L1).await,
+        "L1",
+    );
     println!(
         "L0:{}",
         hex(&serde_json::to_vec(&cards).expect("the L0 bytes"))
