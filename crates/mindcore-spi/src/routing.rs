@@ -51,9 +51,9 @@ pub const DECISION_SCHEMA_TEMPLATE: &str = r#"{"$schema":"https://json-schema.or
 /// `pattern`: the artefact's single line, without its terminating LF.
 pub const DIRECTIVE_GRAMMAR: &str = "^(USE|AVOID|CHECK): .{2,80}$";
 
-/// The validator version: the frozen artefact's bytes. It moved to `v2` when
-/// the directive-length check began counting UTF-16 code units, which changed
-/// the accepted set.
+/// The validator version: the frozen artefact's bytes. `v2` re-seals validator
+/// behaviour (UTF-16 directive counting, presence rules) that already shipped
+/// under the stale `v1` label; it does not introduce those checks.
 pub const VALIDATOR_VERSION: &str = r#"validate_recall_decision/v2
 "#;
 
