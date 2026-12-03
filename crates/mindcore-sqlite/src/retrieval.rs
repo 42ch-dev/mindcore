@@ -24,8 +24,8 @@ use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use mindcore_spi::retrieval::{
-    ChannelReadiness, RetrievalCandidate, RetrievalChannel, RetrievalInput, RetrievalReadiness,
-    RetrievalResponse, VectorQuery, HARD_RULE_KINDS,
+    is_reserved_kind, ChannelReadiness, RetrievalCandidate, RetrievalChannel, RetrievalInput,
+    RetrievalReadiness, RetrievalResponse, VectorQuery,
 };
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
 use sqlx::{Row, SqlitePool};
@@ -155,8 +155,9 @@ async fn search(
     let mut truncated = 0usize;
     for row in &rows {
         let kind: &str = row.get("kind");
-        // The frame loads reserved kinds whole; they are never a candidate and never a statistic.
-        if HARD_RULE_KINDS.contains(&kind) {
+        // The frame loads reserved kinds into their own slots; a procedure included: neither is
+        // ever a candidate or a statistic.
+        if is_reserved_kind(kind) {
             continue;
         }
         // Both identifiers stay borrowed from the row through admission and the cap, so a row the

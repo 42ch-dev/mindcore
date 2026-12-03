@@ -6,7 +6,7 @@ use std::sync::Arc;
 use mindcore_base::ids::SpaceId;
 use mindcore_knowledge::store::GitDocumentStore;
 use mindcore_spi::frame::{FrameAdmission, RuleReader, RuleSet, SectionKey};
-use mindcore_spi::retrieval::HARD_RULE_KINDS;
+use mindcore_spi::retrieval::{is_reserved_kind, HARD_RULE_KINDS};
 use mindcore_spi::DocumentStore;
 use mindcore_spi::{Suppression, VisibleSet};
 use mindcore_spoke::entry::TenantRepos;
@@ -249,7 +249,7 @@ impl FrameComposition {
                 suppressed.push(key.clone());
                 Suppression::Suppressed
             } else {
-                if !HARD_RULE_KINDS.contains(&kind.as_str()) {
+                if !is_reserved_kind(&kind) {
                     visible.admit(&key.1, &key.2);
                 }
                 Suppression::Applicable

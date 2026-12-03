@@ -29,16 +29,26 @@
 //! section is decided before any of that state is read, so a hidden document's projection neither
 //! leaks nor blocks the load.
 //!
+//! **Soft procedures are read beside the rules, under the soft rule.** A section whose `kind` is
+//! `procedure` is returned in [`RuleSet::procedures`], in document position then section id, for
+//! the frame's procedure part. It is soft content: a span that cannot be proven at the published
+//! head — no live head, a missing blob, a disagreeing cursor or digest — is named in
+//! [`RuleSet::unanchored`] and skipped, never a refusal, because a procedure must not halt the
+//! frame (SPS). Only a failure to read the head at all refuses.
+//!
 //! The reader names one collection — the admitted scope's primary collection — and every statement
 //! is bound to it. A rule in a shared collection is not the primary collection's and is not read
 //! before the admitted read set exists (S6).
 
 use std::collections::BTreeMap;
 
-use mindcore_spi::frame::{FrameAdmission, RuleConflict, RuleFact, RuleSection, RuleSet};
-use mindcore_spi::knowledge::{DocumentRef, DocumentStore, DocumentVersion};
+use mindcore_spi::frame::{
+    FrameAdmission, ProcedureSection, RuleConflict, RuleFact, RuleSection, RuleSet,
+};
+use mindcore_spi::knowledge::{DocumentRef, DocumentStore, DocumentVersion, KnowledgeError};
 use mindcore_spi::retrieval::{
     RuleSuppression, RuleVersionFence, Suppression, HARD_RULE_ENTRY_TYPE, HARD_RULE_KINDS,
+    PROCEDURE_KIND,
 };
 use serde_json::Value;
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
@@ -51,26 +61,30 @@ pub struct StoreRuleVersionFence<'a> {
 
 #[async_trait::async_trait]
 impl RuleVersionFence for StoreRuleVersionFence<'_> {
-    async fn head(&self, collection: &str, entry_id: &str) -> SpokeResult<mindcore_spi::RuleHead> {
+    async fn head(
+        &self,
+        collection: &str,
+        entry_id: &str,
+    ) -> SpokeResult<Option<mindcore_spi::RuleHead>> {
         let document = DocumentRef {
             collection: collection.to_owned(),
             entry_id: entry_id.to_owned(),
         };
         match self.documents.changes(&document).await {
-            Ok(history) => match history.into_iter().last() {
-                Some(head) if !head.deleted => SpokeResult::Ok(mindcore_spi::RuleHead {
-                    version: head.version,
-                    commit: head.commit.0,
-                }),
-                _ => spoke_reject(
-                    SpokeRejectCode::InternalError,
-                    "the rule document has no live published head",
-                    None,
-                ),
-            },
-            Err(_) => spoke_reject(
+            // Absent or tombstoned: a state, not a failure. The caller decides what it costs — a
+            // rule set is incomplete without it, a procedure is named and skipped.
+            Ok(history) => {
+                SpokeResult::Ok(history.into_iter().last().filter(|head| !head.deleted).map(
+                    |head| mindcore_spi::RuleHead {
+                        version: head.version,
+                        commit: head.commit.0,
+                    },
+                ))
+            }
+            Err(KnowledgeError::NotFound(_)) => SpokeResult::Ok(None),
+            Err(error) => spoke_reject(
                 SpokeRejectCode::InternalError,
-                "the rule document's published head is unavailable",
+                format!("the document's published head is unavailable: {error}"),
                 None,
             ),
         }
@@ -100,6 +114,20 @@ SELECT collection, entry_id, revision, payload FROM knowledge_entries \
 WHERE collection = ?1 AND revoked_at IS NULL \
   AND json_extract(payload, '$.entry_type') = ?2 \
 ORDER BY entry_id";
+
+/// The soft-procedure sections of one collection, in document position then section id.
+///
+/// Unlike a rule section, a procedure is soft content: a row whose span cannot be proven at the
+/// published head is named and skipped, never a refusal (SPS).
+const PROCEDURE_SECTIONS: &str = "\
+SELECT s.collection, s.entry_id, s.section_id, s.kind, s.byte_start, s.byte_end, s.span_digest, \
+       d.version, d.commit_sha, d.compiler, \
+       c.projected_version, c.projected_commit, c.compiler_version \
+FROM sections s \
+JOIN documents d ON d.collection = s.collection AND d.entry_id = s.entry_id \
+LEFT JOIN projection_cursors c ON c.collection = d.collection AND c.entry_id = d.entry_id \
+WHERE s.collection = ?1 AND s.kind = 'procedure' \
+ORDER BY s.entry_id, s.byte_start, s.section_id";
 
 /// Load `collection`'s hard rules whole.
 ///
@@ -167,9 +195,21 @@ pub async fn load_hard_rules(
         };
         // Cursor and row can be stale together, so their agreement alone is not freshness: the
         // document's published head — version and commit — is the authority an applicable rule is
-        // checked against. The compiler stamp stays with the cursor/document agreement above.
+        // checked against. The compiler stamp stays with the cursor/document agreement above. A
+        // document with no live published head cannot carry a rule: the rule set would silently
+        // lose it, so the load refuses by name.
         let head = match fence.head(collection, &entry_id).await {
-            SpokeResult::Ok(head) => head,
+            SpokeResult::Ok(Some(head)) => head,
+            SpokeResult::Ok(None) => {
+                return spoke_reject(
+                    SpokeRejectCode::InternalError,
+                    format!(
+                        "rule section {collection}/{entry_id}/{section_id} has no live published \
+                         head, so the rule set would be incomplete"
+                    ),
+                    None,
+                );
+            }
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         let commit: String = row.get("commit_sha");
@@ -315,11 +355,132 @@ pub async fn load_hard_rules(
         );
     }
 
+    let rows = match sqlx::query(PROCEDURE_SECTIONS)
+        .bind(collection)
+        .fetch_all(pool)
+        .await
+    {
+        Ok(rows) => rows,
+        Err(error) => return storage("the procedure sections could not be read", &error),
+    };
+    let mut procedures = Vec::new();
+    let mut unanchored = Vec::new();
+    for row in &rows {
+        let kind: String = row.get("kind");
+        debug_assert_eq!(
+            kind, PROCEDURE_KIND,
+            "the statement selects only procedure sections"
+        );
+        let entry_id: String = row.get("entry_id");
+        let section_id: String = row.get("section_id");
+        match admission.decide(collection, &entry_id, &section_id).await {
+            SpokeResult::Ok(Suppression::Applicable) => {}
+            SpokeResult::Ok(Suppression::Suppressed) => continue,
+            SpokeResult::Ok(Suppression::Conflict) => {
+                conflicts.push(section(collection, &entry_id, &section_id));
+                continue;
+            }
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        }
+        // A procedure never halts the frame, so a span that cannot be proven is named and skipped
+        // instead of refusing the load.
+        if cursor_agrees(row).is_err() {
+            unanchored.push(section(collection, &entry_id, &section_id));
+            continue;
+        }
+        let version = match u64::try_from(row.get::<i64, _>("version")) {
+            Ok(version) => version,
+            Err(_) => {
+                unanchored.push(section(collection, &entry_id, &section_id));
+                continue;
+            }
+        };
+        let head = match fence.head(collection, &entry_id).await {
+            SpokeResult::Ok(Some(head)) => head,
+            // No live published head: the span cannot be pinned, so the procedure is named and
+            // skipped. A procedure never halts, and a global head-read failure still propagates.
+            SpokeResult::Ok(None) => {
+                unanchored.push(section(collection, &entry_id, &section_id));
+                continue;
+            }
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let commit: String = row.get("commit_sha");
+        if version != head.version || commit != head.commit {
+            unanchored.push(section(collection, &entry_id, &section_id));
+            continue;
+        }
+        let byte_start = match usize::try_from(row.get::<i64, _>("byte_start")) {
+            Ok(offset) => offset,
+            Err(_) => {
+                unanchored.push(section(collection, &entry_id, &section_id));
+                continue;
+            }
+        };
+        let byte_end = match usize::try_from(row.get::<i64, _>("byte_end")) {
+            Ok(offset) => offset,
+            Err(_) => {
+                unanchored.push(section(collection, &entry_id, &section_id));
+                continue;
+            }
+        };
+        let span_digest: String = row.get("span_digest");
+        let key = (entry_id.clone(), version);
+        if !blobs.contains_key(&key) {
+            let document = DocumentRef {
+                collection: collection.to_string(),
+                entry_id: entry_id.clone(),
+            };
+            match store.blob(&DocumentVersion { document, version }).await {
+                Ok(bytes) => {
+                    blobs.insert(key.clone(), bytes);
+                }
+                Err(_) => {
+                    unanchored.push(section(collection, &entry_id, &section_id));
+                    continue;
+                }
+            }
+        }
+        let bytes = blobs
+            .get(&key)
+            .expect("the document's bytes were just read or already held");
+        let Some(span) = bytes.get(byte_start..byte_end) else {
+            unanchored.push(section(collection, &entry_id, &section_id));
+            continue;
+        };
+        if span_digest_bytes(span) != span_digest {
+            unanchored.push(section(collection, &entry_id, &section_id));
+            continue;
+        }
+        procedures.push(ProcedureSection {
+            collection: collection.to_string(),
+            entry_id,
+            section_id,
+            kind,
+            version,
+            byte_start,
+            byte_end,
+            span_digest,
+            bytes: span.to_vec(),
+        });
+    }
+
     SpokeResult::Ok(RuleSet {
         rules: sections,
+        procedures,
         facts,
         conflicts,
+        unanchored,
     })
+}
+
+/// The section identity a flag names.
+fn section(collection: &str, entry_id: &str, section_id: &str) -> RuleConflict {
+    RuleConflict {
+        collection: collection.to_string(),
+        entry_id: entry_id.to_string(),
+        section_id: section_id.to_string(),
+    }
 }
 
 /// Whether the rule document's cursor names the document row beside it.

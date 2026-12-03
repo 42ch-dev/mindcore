@@ -22,6 +22,14 @@ pub const HARD_RULE_KINDS: [&str; 2] = ["rule", "rule.waivable"];
 /// The reserved hard-rule Fact `entry_type` (HCR).
 pub const HARD_RULE_ENTRY_TYPE: &str = "rule";
 
+/// The reserved soft-procedure section kind (SPS).
+pub const PROCEDURE_KIND: &str = "procedure";
+
+/// Whether `kind` is loaded into its own `M1` part rather than ranked into `M2`.
+pub fn is_reserved_kind(kind: &str) -> bool {
+    HARD_RULE_KINDS.contains(&kind) || kind == PROCEDURE_KIND
+}
+
 /// The caller's decision for one reserved-kind section.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Suppression {
@@ -58,14 +66,17 @@ pub struct RuleHead {
     pub commit: String,
 }
 
-/// The published head of one rule document, as the caller knows it.
+/// The published head of one document, as the caller knows it.
 ///
 /// A document row and its projection cursor can fall behind the published head together, so their
 /// agreement does not prove freshness. An applicable rule compiled from a version or commit other
-/// than this head is refused, never served. An implementation that cannot name the head refuses.
+/// than this head is refused, never served. `Ok(None)` is the state "no live published head" — the
+/// document is absent or tombstoned — and is distinct from a refusal, which means the head could
+/// not be read. A document with no live head cannot carry a rule; a procedure is named and skipped
+/// instead (SPS).
 #[async_trait]
 pub trait RuleVersionFence: Send + Sync {
-    async fn head(&self, collection: &str, entry_id: &str) -> SpokeResult<RuleHead>;
+    async fn head(&self, collection: &str, entry_id: &str) -> SpokeResult<Option<RuleHead>>;
 }
 
 /// The sections one query may disclose, as the serving face decided them.

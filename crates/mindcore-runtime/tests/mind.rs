@@ -2420,7 +2420,7 @@ mod frame_refusal {
     }
     #[async_trait]
     impl RuleVersionFence for Unreachable {
-        async fn head(&self, _: &str, _: &str) -> SpokeResult<RuleHead> {
+        async fn head(&self, _: &str, _: &str) -> SpokeResult<Option<RuleHead>> {
             panic!("a refused frame must not read versions")
         }
     }
@@ -3136,7 +3136,7 @@ mod frame_refusal {
             let candidate = documents.stage(StageRequest {
                 document: &doc,
                 path: "docs/frame.md",
-                bytes: b"---\ncanonical_path: docs/frame.md\nsummary: Frame\n---\n\n# Frame\n\n## Rule {#rule kind=rule}\n\nKeep this.\n\n## Note {#note kind=note}\n\nvisible frame knowledge\n",
+                bytes: b"---\ncanonical_path: docs/frame.md\nsummary: Frame\n---\n\n# Frame\n\n## Rule {#rule kind=rule}\n\nKeep this.\n\n## Procedure {#procedure kind=procedure}\n\nFollow the frame procedure.\n\n## Note {#note kind=note}\n\nvisible frame knowledge\n",
                 expected_base: Some(version),
                 attempt: &attempt,
             }).await.unwrap();
@@ -3190,6 +3190,96 @@ mod frame_refusal {
             .completeness_flags
             .unanchored
             .contains(&frame.watermark.memory_snapshot[0].0));
+        let procedure = direct
+            .m1_proc
+            .iter()
+            .find(|procedure| procedure.section_id == "procedure")
+            .expect("the procedure part loads after the hard part");
+        assert!(procedure
+            .body
+            .as_ref()
+            .and_then(Value::as_str)
+            .is_some_and(|body| body.contains("Follow the frame procedure.")));
+        assert!(!direct.m2.iter().any(|item| matches!(
+            item,
+            FrameItem::Knowledge { section_id, .. } if section_id == "procedure"
+        )));
+        assert!(direct
+            .m1
+            .iter()
+            .any(|rule| rule.section_id.as_deref() == Some("rule")));
+        assert!(direct
+            .m1
+            .iter()
+            .all(|rule| rule.section_id.as_deref() != Some("procedure")));
+        let procedure_digest: String = sqlx::query_scalar(
+            "SELECT span_digest FROM sections \
+             WHERE collection = ? AND entry_id = 'frame.doc' AND section_id = 'procedure'",
+        )
+        .bind(&collection)
+        .fetch_one(&authority.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE sections SET span_digest = ?1 \
+             WHERE collection = ?2 AND entry_id = 'frame.doc' AND section_id = 'procedure'",
+        )
+        .bind("0".repeat(32))
+        .bind(&collection)
+        .execute(&authority.pool)
+        .await
+        .unwrap();
+        let unanchored_procedure = workflows
+            .assemble_mind_frame(&owner, &frame_request, &deps, now, None)
+            .await
+            .unwrap();
+        assert!(unanchored_procedure
+            .m1_proc
+            .iter()
+            .all(|procedure| procedure.section_id != "procedure"));
+        assert!(unanchored_procedure
+            .completeness_flags
+            .unanchored
+            .contains(&json!([collection, "frame.doc", "procedure"]).to_string()));
+        sqlx::query(
+            "UPDATE sections SET span_digest = ?1 \
+             WHERE collection = ?2 AND entry_id = 'frame.doc' AND section_id = 'procedure'",
+        )
+        .bind(&procedure_digest)
+        .bind(&collection)
+        .execute(&authority.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO supersedes_index VALUES \
+             (?, 'frame.doc', 'procedure', 'm20-procedure', ?, 'frame.doc', 'note')",
+        )
+        .bind(&collection)
+        .bind(&collection)
+        .execute(&authority.pool)
+        .await
+        .unwrap();
+        let superseded_procedure = workflows
+            .assemble_mind_frame(&owner, &frame_request, &deps, now, None)
+            .await
+            .unwrap();
+        assert!(superseded_procedure
+            .completeness_flags
+            .suppressed
+            .contains(&json!([collection, "frame.doc", "procedure"]).to_string()));
+        assert!(superseded_procedure
+            .m1_proc
+            .iter()
+            .all(|procedure| procedure.section_id != "procedure"));
+        sqlx::query(
+            "DELETE FROM supersedes_index \
+             WHERE source_collection = ? AND source_entry_id = 'frame.doc' \
+               AND source_section_id = 'procedure'",
+        )
+        .bind(&collection)
+        .execute(&authority.pool)
+        .await
+        .unwrap();
         let identity = mindcore_spi::EmbeddingIdentity {
             provider_id: "test".into(),
             model_id: "frame".into(),
@@ -3431,7 +3521,7 @@ mod frame_refusal {
         assert!(!halted.completeness_flags.overflowed_rule_ids.is_empty());
         assert_eq!(halted.completeness_flags.overflow_budget, 1);
         assert_eq!(
-            halted.completeness_flags.token_meter.m1,
+            halted.completeness_flags.token_meter.m1_hard,
             halted.completeness_flags.overflow_needed_tokens
         );
         assert_eq!(halted.completeness_flags.token_meter.total, 1);

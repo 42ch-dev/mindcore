@@ -10,12 +10,13 @@ fn frame() -> MindFrame {
     serde_json::from_value(json!({
         "m0": "identity",
         "m1": [{"collection":"rules", "entry_id":"r", "section_id":"s", "kind":"hard", "body":{"text":"whole hard rule"}}],
+        "m1_proc": [],
         "m2": [
             {"source":"memory", "record_id":"m", "body":{"text":"evidence"}, "version":7, "anchor":{"source_id":"origin", "extensions":{"mindcore":{"quote_span":{"start":1,"end":5}}}}},
             {"source":"knowledge", "collection":"c", "entry_id":"e", "section_id":"s"}
         ],
         "m_delta": "", "mod_hints": [],
-        "completeness_flags": {"rule_overflow":false,"overflow_halt":false,"overflowed_rule_ids":[],"overflow_needed_tokens":0,"overflow_budget":0,"conflict_pending":false,"conflict_ids":[],"suppressed":[],"unanchored":[],"truncated":[],"token_meter":{"total":0,"min_reserve":0,"m0":0,"m1":0,"m2":0,"m_delta":0,"m2_remain":0}},
+        "completeness_flags": {"rule_overflow":false,"overflow_halt":false,"overflowed_rule_ids":[],"overflow_needed_tokens":0,"overflow_budget":0,"conflict_pending":false,"conflict_ids":[],"suppressed":[],"unanchored":[],"truncated":[],"token_meter":{"total":0,"min_reserve":0,"m0":0,"m1_hard":0,"m1_proc":0,"m2":0,"m_delta":0,"m2_remain":0}},
         "watermark":{"memory_snapshot":[],"memory_vectors":[],"grant_snapshot":"g","knowledge_rev":0,"projection":[],"document_heads":[],"now":"2026-01-01T00:00:00Z"},
         "host_ext_keys":[]
     })).unwrap()
@@ -36,6 +37,44 @@ fn evidence_keeps_whole_rules_and_only_real_anchors() {
     for key in ["source_id", "quote_span", "version"] {
         assert!(knowledge.get(key).is_none());
     }
+}
+
+#[test]
+fn procedures_render_after_the_hard_part_and_before_evidence() {
+    let mut frame = frame();
+    frame.m1_proc.push(
+        serde_json::from_value(json!({
+            "collection": "rules",
+            "entry_id": "r",
+            "section_id": "p",
+            "kind": "procedure",
+            "position": 10,
+            "byte_size": 14,
+            "oversized": false,
+            "body": {"text": "do it this way"},
+            "handle": {
+                "collection": "rules", "entry_id": "r", "version": 1,
+                "section_id": "p", "byte_start": 10, "byte_end": 24,
+                "span_digest": "0123456789abcdef0123456789abcdef"
+            }
+        }))
+        .unwrap(),
+    );
+    let output = render(&frame);
+    let lines: Vec<_> = output.lines().collect();
+    let rule = lines
+        .iter()
+        .position(|line| line.contains("whole hard rule"))
+        .unwrap();
+    let procedure = lines
+        .iter()
+        .position(|line| line.contains("do it this way"))
+        .unwrap();
+    let evidence = lines
+        .iter()
+        .position(|line| line.contains("evidence"))
+        .unwrap();
+    assert!(rule < procedure && procedure < evidence);
 }
 
 #[test]

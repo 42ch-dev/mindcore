@@ -34,6 +34,20 @@ const BYTES: &[u8] = b"---\ncanonical_path: docs/spec.rules\nsummary: Rules\n---
 ## Optional {#optional kind=rule.waivable}\n\nPrefer short names.\n\n\
 ## Note {#note kind=note}\n\nsoft content\n";
 
+/// A document carrying one hard rule and two procedures, in document position order.
+const PROCEDURE_BYTES: &[u8] = b"---\ncanonical_path: docs/spec.proc\nsummary: Procedures\n---\n\n\
+# Procedures\n\n\
+## Keep {#keep kind=rule}\n\nKeep thirty days.\n\n\
+## First {#first kind=procedure}\n\nDo the first thing.\n\n\
+## Second {#second kind=procedure}\n\nDo the second thing.\n";
+
+/// A procedure-only document: no hard rule, so a frame built from it has no hard part.
+const PROCEDURE_ONLY_BYTES: &[u8] =
+    b"---\ncanonical_path: docs/spec.proc-only\nsummary: Procedures\n---\n\n\
+# Procedures\n\n\
+## First {#first kind=procedure}\n\nDo the first thing.\n\n\
+## Second {#second kind=procedure}\n\nDo the second thing.\n";
+
 /// The caller's section suppression decision, keyed by `(entry_id, section_id)`; anything absent
 /// is applicable. The real implementation is the T-W-backed index the frame assembly supplies.
 struct SyntheticSuppression(BTreeMap<(String, String), Suppression>);
@@ -68,8 +82,9 @@ impl RuleSuppression for SyntheticSuppression {
 }
 
 /// The authoritative published head the caller supplies. The fixtures publish version one at
-/// `COMMIT`; a case that names a document overrides what the fence reports for it.
-struct SyntheticFence(BTreeMap<(String, String), RuleHead>);
+/// `COMMIT`; a case that names a document overrides what the fence reports for it, and a case that
+/// names none reports no live head.
+struct SyntheticFence(BTreeMap<(String, String), Option<RuleHead>>);
 
 impl SyntheticFence {
     fn new() -> Self {
@@ -78,22 +93,28 @@ impl SyntheticFence {
 
     fn with(mut self, collection: &str, entry_id: &str, head: RuleHead) -> Self {
         self.0
-            .insert((collection.to_string(), entry_id.to_string()), head);
+            .insert((collection.to_string(), entry_id.to_string()), Some(head));
+        self
+    }
+
+    fn without(mut self, collection: &str, entry_id: &str) -> Self {
+        self.0
+            .insert((collection.to_string(), entry_id.to_string()), None);
         self
     }
 }
 
 #[async_trait]
 impl RuleVersionFence for SyntheticFence {
-    async fn head(&self, collection: &str, entry_id: &str) -> SpokeResult<RuleHead> {
+    async fn head(&self, collection: &str, entry_id: &str) -> SpokeResult<Option<RuleHead>> {
         SpokeResult::Ok(
             self.0
                 .get(&(collection.to_string(), entry_id.to_string()))
                 .cloned()
-                .unwrap_or(RuleHead {
+                .unwrap_or(Some(RuleHead {
                     version: 1,
                     commit: COMMIT.to_string(),
-                }),
+                })),
         )
     }
 }
@@ -110,7 +131,7 @@ async fn store_fence_tracks_the_published_commit_and_version() {
     };
     assert!(matches!(
         fence.head("mind_a", "rules").await,
-        SpokeResult::Reject(_)
+        SpokeResult::Ok(None)
     ));
     let attempt = documents.begin_attempt().await.unwrap();
     let first = documents
@@ -137,7 +158,7 @@ async fn store_fence_tracks_the_published_commit_and_version() {
     documents.publish(&attempt, &second).await.unwrap();
     assert!(matches!(
         fence.head("mind_a", "rules").await,
-        SpokeResult::Ok(head) if head.version == 2 && head.commit == second.commit.0
+        SpokeResult::Ok(Some(head)) if head.version == 2 && head.commit == second.commit.0
     ));
 }
 
@@ -190,6 +211,15 @@ async fn store(temp: &TempDir) -> MindStore {
 }
 
 async fn publish(store: &MemoryDocumentStore, collection: &str, entry_id: &str) -> u64 {
+    publish_bytes(store, collection, entry_id, BYTES).await
+}
+
+async fn publish_bytes(
+    store: &MemoryDocumentStore,
+    collection: &str,
+    entry_id: &str,
+    bytes: &[u8],
+) -> u64 {
     let document = DocumentRef {
         collection: collection.to_string(),
         entry_id: entry_id.to_string(),
@@ -200,7 +230,7 @@ async fn publish(store: &MemoryDocumentStore, collection: &str, entry_id: &str) 
         .stage(StageRequest {
             document: &document,
             path: &path,
-            bytes: BYTES,
+            bytes,
             expected_base: None,
             attempt: &attempt,
         })
@@ -259,8 +289,12 @@ fn rows(
 }
 
 fn compile() -> Compilation {
+    compile_of(BYTES)
+}
+
+fn compile_of(bytes: &[u8]) -> Compilation {
     let compiled = CanonicalCompiler
-        .compile(BYTES)
+        .compile(bytes)
         .expect("the fixture compiles");
     assert!(
         compiled.violations.is_empty(),
@@ -407,6 +441,195 @@ async fn hard_rule_sections_are_loaded_whole_at_the_pinned_version() {
         .rules
         .iter()
         .all(|section| section.section_id != "note"));
+}
+
+/// Soft procedures ride beside the hard rules: loaded whole at the pinned version, in document
+/// position then section id, and never among the rules (SPS).
+#[tokio::test]
+async fn procedures_are_loaded_whole_in_position_order_beside_the_rules() {
+    let temp = TempDir::new().expect("temporary root");
+    let store = store(&temp).await;
+    let pool = store.pool();
+    let documents = MemoryDocumentStore::new();
+    let version = publish_bytes(&documents, "mind_a", "spec.proc", PROCEDURE_BYTES).await;
+    let compiled = compile_of(PROCEDURE_BYTES);
+    seed(
+        &pool,
+        &rows("mind_a", "spec.proc", version, PROCEDURE_BYTES, &compiled),
+    )
+    .await;
+
+    let rules = load(&pool, &documents, "mind_a", &SyntheticSuppression::new()).await;
+    assert_eq!(rules.rules.len(), 1, "{:?}", rules.rules);
+    assert_eq!(
+        rules
+            .procedures
+            .iter()
+            .map(|procedure| procedure.section_id.as_str())
+            .collect::<Vec<_>>(),
+        ["first", "second"]
+    );
+    assert!(rules.unanchored.is_empty());
+    for section in &compiled.sections {
+        if section.kind != "procedure" {
+            continue;
+        }
+        let loaded = rules
+            .procedures
+            .iter()
+            .find(|procedure| procedure.section_id == section.id)
+            .unwrap_or_else(|| panic!("{} was loaded with the procedures", section.id));
+        assert_eq!(loaded.kind, "procedure");
+        assert_eq!(loaded.version, version);
+        assert_eq!(
+            (loaded.byte_start, loaded.byte_end),
+            (section.span.start, section.span.end)
+        );
+        assert_eq!(loaded.span_digest, section.span_digest);
+        assert_eq!(loaded.bytes, PROCEDURE_BYTES[section.span.clone()].to_vec());
+    }
+}
+
+/// A procedure is soft: a span that cannot be proven at the published head is named and skipped,
+/// never a refusal, while the rules of the same document load as before (SPS).
+#[tokio::test]
+async fn an_unprovable_procedure_is_named_and_skipped_not_refused() {
+    let temp = TempDir::new().expect("temporary root");
+    let store = store(&temp).await;
+    let pool = store.pool();
+    let documents = MemoryDocumentStore::new();
+    let version = publish_bytes(&documents, "mind_a", "spec.proc", PROCEDURE_BYTES).await;
+    let compiled = compile_of(PROCEDURE_BYTES);
+    seed(
+        &pool,
+        &rows("mind_a", "spec.proc", version, PROCEDURE_BYTES, &compiled),
+    )
+    .await;
+    sqlx::query(
+        "UPDATE sections SET span_digest = ?1 \
+         WHERE collection = ?2 AND entry_id = ?3 AND section_id = 'second'",
+    )
+    .bind("0".repeat(32))
+    .bind("mind_a")
+    .bind("spec.proc")
+    .execute(&pool)
+    .await
+    .expect("the tampered row");
+
+    let rules = load(&pool, &documents, "mind_a", &SyntheticSuppression::new()).await;
+    assert_eq!(rules.rules.len(), 1);
+    assert_eq!(
+        rules
+            .procedures
+            .iter()
+            .map(|procedure| procedure.section_id.as_str())
+            .collect::<Vec<_>>(),
+        ["first"]
+    );
+    assert_eq!(
+        rules
+            .unanchored
+            .iter()
+            .map(|section| (section.entry_id.as_str(), section.section_id.as_str()))
+            .collect::<Vec<_>>(),
+        [("spec.proc", "second")]
+    );
+}
+
+/// A procedure whose document has no live published head is named in `unanchored[]` and skipped;
+/// the load still succeeds because a procedure never halts the frame. A rule in the same state
+/// still refuses: a rule set that silently lost it is the failure the reader exists to prevent
+/// (SPS, HCR).
+#[tokio::test]
+async fn a_procedure_without_an_obtainable_head_is_named_and_the_load_succeeds() {
+    let temp = TempDir::new().expect("temporary root");
+    let store = store(&temp).await;
+    let pool = store.pool();
+    let documents = MemoryDocumentStore::new();
+    let version = publish_bytes(&documents, "mind_a", "spec.proc-only", PROCEDURE_ONLY_BYTES).await;
+    let compiled = compile_of(PROCEDURE_ONLY_BYTES);
+    seed(
+        &pool,
+        &rows(
+            "mind_a",
+            "spec.proc-only",
+            version,
+            PROCEDURE_ONLY_BYTES,
+            &compiled,
+        ),
+    )
+    .await;
+
+    let suppression = SyntheticSuppression::new();
+    let procedure_admission = admission(&pool, "mind_a", &suppression).await;
+    let absent = SyntheticFence::new().without("mind_a", "spec.proc-only");
+    let rules =
+        match load_hard_rules(&pool, &documents, "mind_a", &procedure_admission, &absent).await {
+            SpokeResult::Ok(rules) => rules,
+            SpokeResult::Reject(reject) => {
+                panic!("a procedure without a published head refused the load: {reject:?}")
+            }
+        };
+    assert!(rules.rules.is_empty());
+    assert!(rules.procedures.is_empty());
+    assert_eq!(
+        rules
+            .unanchored
+            .iter()
+            .map(|section| section.section_id.as_str())
+            .collect::<Vec<_>>(),
+        ["first", "second"]
+    );
+
+    let version = publish_bytes(&documents, "mind_a", "spec.rules", BYTES).await;
+    let compiled = compile();
+    seed(
+        &pool,
+        &rows("mind_a", "spec.rules", version, BYTES, &compiled),
+    )
+    .await;
+    let rules_admission = admission(&pool, "mind_a", &suppression).await;
+    let absent = SyntheticFence::new().without("mind_a", "spec.rules");
+    match load_hard_rules(&pool, &documents, "mind_a", &rules_admission, &absent).await {
+        SpokeResult::Ok(rules) => panic!("a rule without a published head was served: {rules:?}"),
+        SpokeResult::Reject(reject) => {
+            assert!(
+                reject.message.contains("no live published head")
+                    && reject.message.contains("keep"),
+                "{reject:?}"
+            );
+        }
+    }
+}
+
+/// A suppressed procedure — a superseded or revoked one in the caller's decision — is not loaded,
+/// while an applicable sibling still is (RPS, SPS).
+#[tokio::test]
+async fn a_suppressed_procedure_is_not_loaded() {
+    let temp = TempDir::new().expect("temporary root");
+    let store = store(&temp).await;
+    let pool = store.pool();
+    let documents = MemoryDocumentStore::new();
+    let version = publish_bytes(&documents, "mind_a", "spec.proc", PROCEDURE_BYTES).await;
+    let compiled = compile_of(PROCEDURE_BYTES);
+    seed(
+        &pool,
+        &rows("mind_a", "spec.proc", version, PROCEDURE_BYTES, &compiled),
+    )
+    .await;
+
+    let suppression =
+        SyntheticSuppression::new().with("spec.proc", "first", Suppression::Suppressed);
+    let rules = load(&pool, &documents, "mind_a", &suppression).await;
+    assert_eq!(
+        rules
+            .procedures
+            .iter()
+            .map(|procedure| procedure.section_id.as_str())
+            .collect::<Vec<_>>(),
+        ["second"]
+    );
+    assert!(rules.unanchored.is_empty());
 }
 
 /// Bytes that do not hash to the row's `span_digest` are refused, never served as a repaired
