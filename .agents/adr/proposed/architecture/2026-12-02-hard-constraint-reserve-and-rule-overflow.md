@@ -41,12 +41,12 @@ hard  <- LoadWhole(reserved kinds, reserved entry_type, admitted set minus suppr
 IF Tokens(hard) > B_total - B_min_reserve:
     SET rule_overflow, overflow_halt; SKIP to RELEASE with M1 = hard and nothing ranked
 M0, M_delta       <- identity and revision tail
-B_m2_remain       <- B_total - Tokens(M0) - Tokens(M1) - Tokens(M_delta)
+B_m2_remain       <- B_total - B_min_reserve - Tokens(M0) - Tokens(M1) - Tokens(M_delta)
 M2                <- rank and greedily pack soft Knowledge and Memory candidates into B_m2_remain
 RELEASE           <- one final transaction re-reads grants and snapshot; a moved one refuses, halted frame or not
 ```
 
-`B_min_reserve` is the floor kept for soft content; rules may occupy everything above it. In Phase 1A it is a kernel constant whose value is frozen in the Stage 1 pre-registration; no caller sets it, so every arm packs under the same reserve. The tokeniser, `B_total` and `k` are frozen in the same document.
+`B_min_reserve` is kept outside the packed frame; neither hard rules nor soft content may spend it. In Phase 1A it is a kernel constant whose value is frozen in the Stage 1 pre-registration; no caller sets it, so every arm packs under the same reserve. The tokeniser, `B_total` and `k` are frozen in the same document.
 
 **Overflow is explicit and halts.** When the applicable rules do not fit, the frame sets `rule_overflow = true` and `overflow_halt = true`. A halted frame carries every applicable rule whole with its token count, the flags `overflowed_rule_ids[]` (the rules that did not fit), `overflow_needed_tokens` and `overflow_budget` (the budget they had), and the watermark. It carries no `M2`: nothing was ranked or packed. `overflow_halt` tells the host that the frame is not usable for a decision. Nothing is truncated, no rule is prioritised over another, and no rule is dropped to make the rest fit. A halted frame still carries content — every applicable rule whole — so it leaves through the same release step as any content-bearing frame: step 7 of `2026-12-02-mind-frame-deterministic-assembly.md` re-verifies the grants and the snapshot before it is returned, and a revocation that lands between admission and release refuses the halted frame instead of releasing rule bodies.
 

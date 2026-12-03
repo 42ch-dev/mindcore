@@ -73,8 +73,17 @@ async fn admit_carrier_location(
     space: &SpaceId,
     space_id: &str,
 ) -> Result<(Vec<MemoryGrantRow>, AdmittedMind), SpokeReject> {
+    admit_carrier_location_at(tx, principal_id, space, space_id, Utc::now()).await
+}
+
+async fn admit_carrier_location_at(
+    tx: &mut Tx<'_>,
+    principal_id: &str,
+    space: &SpaceId,
+    space_id: &str,
+    now: chrono::DateTime<Utc>,
+) -> Result<(Vec<MemoryGrantRow>, AdmittedMind), SpokeReject> {
     let rows = caller_grants(tx, principal_id, space).await?;
-    let now = Utc::now();
     if !rows.iter().any(|row| admission::live_grant(row, now)) {
         return Err(Reject::admission_refusal().into_spoke());
     }
@@ -106,6 +115,16 @@ pub async fn admitted_mind(
     principal_id: &str,
     space_id: &str,
 ) -> Result<AdmittedMind, SpokeReject> {
+    admitted_mind_at(pool, principal_id, space_id, Utc::now()).await
+}
+
+/// Admit using a trusted host-supplied authorization instant.
+pub async fn admitted_mind_at(
+    pool: &SqlitePool,
+    principal_id: &str,
+    space_id: &str,
+    now: chrono::DateTime<Utc>,
+) -> Result<AdmittedMind, SpokeReject> {
     let mut conn = pool.acquire().await.map_err(|e| {
         Reject::internal(format!("the mind admission could not open: {e}")).into_spoke()
     })?;
@@ -113,7 +132,7 @@ pub async fn admitted_mind(
         Reject::internal(format!("the mind admission could not begin: {e}")).into_spoke()
     })?;
     let space = SpaceId::new(space_id.to_string());
-    let located = admit_carrier_location(&mut tx, principal_id, &space, space_id).await;
+    let located = admit_carrier_location_at(&mut tx, principal_id, &space, space_id, now).await;
     let _ = tx.rollback().await;
     located.map(|(_, mind)| mind)
 }
@@ -215,6 +234,7 @@ pub struct MemoryWorkflowBinding {
     /// The served surface binds none; its carrier access resolves the registry
     /// row of the request's `space_id` instead.
     carrier_binding: Option<(String, String, String)>,
+    frame_authorization_time: Option<chrono::DateTime<Utc>>,
 }
 
 impl MemoryWorkflowBinding {
@@ -227,7 +247,15 @@ impl MemoryWorkflowBinding {
             pool,
             publisher: None,
             carrier_binding: None,
+            frame_authorization_time: None,
         }
+    }
+
+    /// Bind a trusted host authorization instant for frame-only reads.
+    #[must_use]
+    pub fn with_frame_authorization_time(mut self, now: chrono::DateTime<Utc>) -> Self {
+        self.frame_authorization_time = Some(now);
+        self
     }
 
     /// Publish journaled file targets into the host's medium.
@@ -591,7 +619,14 @@ impl MemoryWorkflowBinding {
     ) -> Result<Vec<RetainedRecord>, SpiError> {
         let raw = serde_json::to_value(request)
             .map_err(|error| internal(format!("recall request could not be rendered: {error}")))?;
-        let stage = match self.adapter.recall(transaction, principal, raw).await {
+        let recall = if let Some(now) = self.frame_authorization_time {
+            self.adapter
+                .recall_at(transaction, principal, raw, now)
+                .await
+        } else {
+            self.adapter.recall(transaction, principal, raw).await
+        };
+        let stage = match recall {
             SpokeResult::Ok(stage) => stage,
             SpokeResult::Reject(reject) => return Err(SpiError::Settlement(reject)),
         };
@@ -601,6 +636,26 @@ impl MemoryWorkflowBinding {
                 "memory.recall returned an unserveable stage: {other:?}"
             ))),
         }
+    }
+
+    /// Read only the authorized Memory page, without the legacy Knowledge slot.
+    pub async fn frame_memory_page(
+        &self,
+        principal: &Principal,
+        request: &MemoryRecallRequest,
+    ) -> Result<Vec<RetainedRecord>, SpiError> {
+        let mut transaction =
+            self.pool.begin().await.map_err(|error| {
+                internal(format!("recall transaction could not begin: {error}"))
+            })?;
+        let records = self
+            .authorized_page(&mut transaction, principal, request)
+            .await?;
+        transaction
+            .commit()
+            .await
+            .map_err(|error| internal(format!("recall transaction could not commit: {error}")))?;
+        Ok(records)
     }
 }
 

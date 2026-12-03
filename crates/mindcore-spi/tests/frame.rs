@@ -1,11 +1,3 @@
-#[path = "support/frame.rs"]
-mod frame_support;
-
-#[tokio::test]
-async fn public_frame_entry_refuses_before_dependencies() {
-    frame_support::assert_refusal(None).await;
-}
-
 #[test]
 fn memory_item_preserves_provenance_in_wire_round_trip() {
     use mindcore_spi::frame_binding::FrameItem;

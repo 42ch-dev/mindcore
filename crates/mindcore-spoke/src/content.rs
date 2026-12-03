@@ -1330,7 +1330,17 @@ impl MemoryAdapter {
         principal: &Principal,
         request: Value,
     ) -> SpokeResult<MemoryStage> {
-        settle(self.recall_body(tx, principal, request).await)
+        settle(self.recall_body(tx, principal, request, Utc::now()).await)
+    }
+
+    pub(crate) async fn recall_at(
+        &self,
+        tx: &mut Tx<'_>,
+        principal: &Principal,
+        request: Value,
+        now: chrono::DateTime<Utc>,
+    ) -> SpokeResult<MemoryStage> {
+        settle(self.recall_body(tx, principal, request, now).await)
     }
 
     async fn recall_body(
@@ -1338,6 +1348,7 @@ impl MemoryAdapter {
         tx: &mut Tx<'_>,
         principal: &Principal,
         raw: Value,
+        now: chrono::DateTime<Utc>,
     ) -> AResult<MemoryStage> {
         wire::reject_cognition_filter(&raw)?;
         let request: MemoryRecallRequest = wire::decode(&raw, "memory.recall request")?;
@@ -1350,8 +1361,7 @@ impl MemoryAdapter {
         let space = SpaceId::new(request.space_id.to_string());
         let subject_id = request.subject_id.to_string();
         let (placement, filter) = read_selection(object)?;
-        let now = Utc::now();
-        let rows = admission::admit_mind(tx, principal_id, &space).await?;
+        let rows = admission::admit_mind_at(tx, principal_id, &space, now).await?;
         let wire_grants = admission::live_wire_grants(&rows, now)?;
         if !admission::covered(
             &wire_grants,

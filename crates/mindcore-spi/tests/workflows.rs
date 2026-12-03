@@ -629,7 +629,7 @@ fn budget(tokens: usize) -> NonZeroUsize {
 #[tokio::test]
 async fn workflow_frame_refuses_before_dependencies() {
     let workflows = SpiMindWorkflows::new(StubBinding::new(vec![snapshot(vec![], vec![])]));
-    frame_support::assert_refusal(Some(&workflows)).await;
+    frame_support::assert_refusal(&workflows).await;
 }
 
 #[tokio::test]

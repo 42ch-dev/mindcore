@@ -19,11 +19,13 @@ use crate::{
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Watermark {
     pub memory_snapshot: Vec<(String, u64)>,
+    pub memory_vectors: Vec<(String, Option<String>)>,
     pub grant_snapshot: String,
     pub knowledge_rev: u64,
     pub projection: Vec<ProjectionWatermark>,
     pub document_heads: Vec<(String, String)>,
     pub now: DateTime<Utc>,
+    pub authorization_time: DateTime<Utc>,
 }
 
 /// A document projection cursor.
@@ -100,6 +102,7 @@ pub struct RetrievalModContext<'a> {
 
 /// A pure modifier of the admitted, unsuppressed, non-hard M2 candidate list.
 pub trait RetrievalMod: Send + Sync {
+    fn id(&self) -> &str;
     fn modify(&self, context: &RetrievalModContext<'_>, candidates: &[FrameItem])
         -> Vec<FrameItem>;
 }
@@ -288,9 +291,24 @@ pub trait MemoryAnchorVerifier: Send + Sync {
 /// use mindcore_spi::frame::FrameSession;
 /// fn access(session: &dyn FrameSession) { session.freshness(); }
 /// ```
+/// Trusted host clock for grant expiry, independent of caller-supplied frame time.
+pub trait FrameClock: Send + Sync {
+    fn now(&self) -> DateTime<Utc>;
+}
+
+/// Default host wall clock.
+pub struct SystemFrameClock;
+
+impl FrameClock for SystemFrameClock {
+    fn now(&self) -> DateTime<Utc> {
+        Utc::now()
+    }
+}
+
 #[async_trait]
 pub trait FrameSession: Send + Sync {
     fn principal(&self) -> &Principal;
+    fn authorization_time(&self) -> DateTime<Utc>;
     fn fact_anchor_verifier(&self) -> Option<&dyn FactAnchorVerifier> {
         None
     }
@@ -336,6 +354,26 @@ fn valid_fact_anchor(anchor: Option<&Value>) -> bool {
             })
 }
 
+fn vector_snapshot(records: &[crate::PageVector]) -> Vec<(String, Option<String>)> {
+    let mut vectors: Vec<_> = records
+        .iter()
+        .map(|row| {
+            (
+                crate::workflows::record_id(&row.record).to_owned(),
+                row.vector.as_ref().map(|vector| {
+                    let mut hasher = blake3::Hasher::new();
+                    for value in vector {
+                        hasher.update(&value.to_bits().to_le_bytes());
+                    }
+                    hasher.finalize().to_hex().to_string()
+                }),
+            )
+        })
+        .collect();
+    vectors.sort_by(|left, right| left.0.cmp(&right.0));
+    vectors
+}
+
 async fn revalidate(
     session: &dyn FrameSession,
     request: &FrameRequest<'_>,
@@ -360,7 +398,9 @@ async fn revalidate(
         })
         .collect();
     snapshot.sort();
-    if snapshot != watermark.memory_snapshot {
+    if snapshot != watermark.memory_snapshot
+        || vector_snapshot(&records) != watermark.memory_vectors
+    {
         return Err(moved_frame());
     }
     if current.document_heads().await? != watermark.document_heads {
@@ -391,6 +431,7 @@ pub(crate) async fn assemble_session(
             )));
         }
     }
+    let authorization_time = session.authorization_time();
     let admitted = session.admit(request.mind_id).await?;
     let document_heads = admitted.document_heads().await?;
     let content = admitted.content();
@@ -421,24 +462,32 @@ pub(crate) async fn assemble_session(
     }
     let mut unanchored = content.unanchored.clone();
     for fact in rules.facts {
-        if valid_fact_anchor(fact.source_anchor.as_ref())
-            && session
-                .fact_anchor_verifier()
-                .is_some_and(|verifier| verifier.verify(&fact).unwrap_or(false))
-        {
-            m1.push(FrameRule {
-                collection: fact.collection,
-                entry_id: fact.entry_id,
-                section_id: None,
-                kind: "rule".into(),
-                body: fact.payload,
-            });
-        } else {
+        if !valid_fact_anchor(fact.source_anchor.as_ref()) {
             return Err(SpiError::InvalidInput(format!(
-                "UNANCHORED_HARD_RULE: source verification unavailable or failed for {}",
+                "UNANCHORED_HARD_RULE: invalid source anchor for {}",
                 fact.entry_id
             )));
         }
+        let verifier = session.fact_anchor_verifier().ok_or_else(|| {
+            SpiError::Settlement(SpokeReject {
+                code: SpokeRejectCode::CapabilityPortMissing,
+                message: "UNANCHORED_HARD_RULE: source verifier unavailable".into(),
+                details: None,
+            })
+        })?;
+        if !verifier.verify(&fact)? {
+            return Err(SpiError::InvalidInput(format!(
+                "UNANCHORED_HARD_RULE: source verification failed for {}",
+                fact.entry_id
+            )));
+        }
+        m1.push(FrameRule {
+            collection: fact.collection,
+            entry_id: fact.entry_id,
+            section_id: None,
+            kind: "rule".into(),
+            body: fact.payload,
+        });
     }
     let input = &request.retrieval;
     let records = admitted
@@ -456,11 +505,13 @@ pub(crate) async fn assemble_session(
     snapshot.sort();
     let watermark = Watermark {
         memory_snapshot: snapshot,
+        memory_vectors: vector_snapshot(&records),
         grant_snapshot: content.grant_snapshot.clone(),
         knowledge_rev: content.knowledge_rev,
         projection: content.projection.clone(),
         document_heads,
         now,
+        authorization_time,
     };
     if request
         .watermark
@@ -623,6 +674,7 @@ pub(crate) async fn assemble_session(
         m2.extend(k);
         m2.extend(m);
     }
+    let mut mod_hints = Vec::new();
     if let Some(modifier) = retrieval_mod {
         let modified = modifier.modify(
             &RetrievalModContext {
@@ -641,9 +693,11 @@ pub(crate) async fn assemble_session(
             remaining.swap_remove(index);
         }
         m2 = modified;
+        mod_hints.push(modifier.id().to_owned());
     }
     meter.m2_remain = request
         .budget
+        .saturating_sub(request.min_reserve)
         .saturating_sub(hard_tokens)
         .saturating_sub(meter.m0)
         .saturating_sub(meter.m_delta);
@@ -678,7 +732,7 @@ pub(crate) async fn assemble_session(
         m1,
         m2: packed,
         m_delta: request.scene_ctx.to_owned(),
-        mod_hints: Vec::new(),
+        mod_hints,
         completeness_flags: CompletenessFlags {
             conflict_pending: !conflict_ids.is_empty(),
             conflict_ids,
@@ -691,19 +745,4 @@ pub(crate) async fn assemble_session(
         watermark,
         host_ext_keys: request.host_ext.keys().cloned().collect(),
     })
-}
-
-/// Refuse until frame content and production document bindings are available.
-pub async fn assemble(
-    _deps: &FrameDeps<'_>,
-    _principal: &Principal,
-    _request: &FrameRequest<'_>,
-    _now: DateTime<Utc>,
-    _retrieval_mod: Option<&dyn RetrievalMod>,
-) -> Result<MindFrame, SpiError> {
-    Err(SpiError::Settlement(SpokeReject {
-        code: SpokeRejectCode::CapabilityPortMissing,
-        message: "frame content requires the memory DTO and production document, rule admission and freshness bindings".to_owned(),
-        details: None,
-    }))
 }

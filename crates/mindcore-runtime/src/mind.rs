@@ -187,11 +187,34 @@ impl Mind {
         mind_id: &str,
         repos: &Arc<mindcore_spoke::entry::TenantRepos>,
     ) -> SpokeResult<Self> {
-        let composition =
-            match FrameComposition::for_authenticated_principal(principal.clone(), repos).await {
-                SpokeResult::Ok(composition) => composition,
-                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-            };
+        Self::open_authenticated_with_clock(
+            store,
+            principal,
+            mind_id,
+            repos,
+            Arc::new(mindcore_spi::frame::SystemFrameClock),
+        )
+        .await
+    }
+
+    /// Open with an authorization instant from a trusted host clock.
+    pub async fn open_authenticated_with_clock(
+        store: &MindStore,
+        principal: Principal,
+        mind_id: &str,
+        repos: &Arc<mindcore_spoke::entry::TenantRepos>,
+        clock: Arc<dyn mindcore_spi::frame::FrameClock>,
+    ) -> SpokeResult<Self> {
+        let composition = match FrameComposition::for_authenticated_principal_with_clock(
+            principal.clone(),
+            repos,
+            clock,
+        )
+        .await
+        {
+            SpokeResult::Ok(composition) => composition,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
         let store_path: Result<String, _> =
             sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name = 'main'")
                 .fetch_one(&store.pool())

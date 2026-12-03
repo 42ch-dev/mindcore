@@ -115,13 +115,17 @@ impl MindWorkflows for Fake {
 
     async fn assemble_mind_frame(
         &self,
-        principal: &Principal,
-        request: &mindcore_spi::FrameRequest<'_>,
-        deps: &mindcore_spi::FrameDeps<'_>,
-        now: chrono::DateTime<chrono::Utc>,
-        retrieval_mod: Option<&dyn mindcore_spi::RetrievalMod>,
+        _principal: &Principal,
+        _request: &mindcore_spi::FrameRequest<'_>,
+        _deps: &mindcore_spi::FrameDeps<'_>,
+        _now: chrono::DateTime<chrono::Utc>,
+        _retrieval_mod: Option<&dyn mindcore_spi::RetrievalMod>,
     ) -> Result<mindcore_spi::MindFrame, SpiError> {
-        mindcore_spi::frame::assemble(deps, principal, request, now, retrieval_mod).await
+        Err(SpiError::Settlement(spoke_operations::SpokeReject {
+            code: spoke_operations::SpokeRejectCode::CapabilityPortMissing,
+            message: "frame session unavailable".into(),
+            details: None,
+        }))
     }
 }
 

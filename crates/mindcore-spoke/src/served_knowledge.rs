@@ -83,11 +83,21 @@ pub async fn authorize_knowledge(
     space: &SpaceId,
     capabilities: &[&str],
 ) -> SpokeResult<()> {
+    authorize_knowledge_at(tx, principal, space, capabilities, Utc::now()).await
+}
+
+/// Authorize using a trusted host-supplied instant.
+pub async fn authorize_knowledge_at(
+    tx: &mut Transaction<'_, Sqlite>,
+    principal: &str,
+    space: &SpaceId,
+    capabilities: &[&str],
+    now: chrono::DateTime<Utc>,
+) -> SpokeResult<()> {
     let rows = match mindcore_sqlite::decodable_grants(tx, space, Some(principal)).await {
         Ok(rows) => rows,
         Err(_) => return storage_unavailable(),
     };
-    let now = Utc::now();
     let grants = match admission::live_wire_grants(&rows, now) {
         Ok(grants) => grants,
         Err(_) => return storage_unavailable(),

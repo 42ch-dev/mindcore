@@ -153,7 +153,7 @@ impl MindcoreServe {
         Arc::new(SpiMindWorkflows::new(binding))
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) async fn frame_composition_for_authenticated_principal(
         &self,
         principal: Principal,
@@ -166,9 +166,25 @@ impl MindcoreServe {
         &self,
         principal: Principal,
     ) -> SpokeResult<Arc<dyn mindcore_spi::frame::FrameSession>> {
-        match self
-            .frame_composition_for_authenticated_principal(principal)
-            .await
+        self.frame_session_for_authenticated_principal_with_clock(
+            principal,
+            Arc::new(mindcore_spi::frame::SystemFrameClock),
+        )
+        .await
+    }
+
+    /// Create a session with an authorization instant from a trusted host clock.
+    pub async fn frame_session_for_authenticated_principal_with_clock(
+        &self,
+        principal: Principal,
+        clock: Arc<dyn mindcore_spi::frame::FrameClock>,
+    ) -> SpokeResult<Arc<dyn mindcore_spi::frame::FrameSession>> {
+        match frame::FrameComposition::for_authenticated_principal_with_clock(
+            principal,
+            &self.repos,
+            clock,
+        )
+        .await
         {
             SpokeResult::Ok(composition) => SpokeResult::Ok(Arc::new(composition)),
             SpokeResult::Reject(reject) => SpokeResult::Reject(reject),

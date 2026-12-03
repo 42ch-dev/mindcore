@@ -281,12 +281,20 @@ pub(crate) async fn admit_mind(
     principal: &str,
     space: &SpaceId,
 ) -> AResult<Vec<MemoryGrantRow>> {
+    admit_mind_at(tx, principal, space, Utc::now()).await
+}
+
+pub(crate) async fn admit_mind_at(
+    tx: &mut Tx<'_>,
+    principal: &str,
+    space: &SpaceId,
+    now: chrono::DateTime<Utc>,
+) -> AResult<Vec<MemoryGrantRow>> {
     let rows = mindcore_sqlite::decodable_grants(tx, space, Some(principal))
         .await
         .map_err(|error| {
             Reject::internal(format!("the mind admission could not be read: {error}"))
         })?;
-    let now = Utc::now();
     if !rows.iter().any(|row| live_grant(row, now)) {
         return Err(Reject::admission_refusal());
     }

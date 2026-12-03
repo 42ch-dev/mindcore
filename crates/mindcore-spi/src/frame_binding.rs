@@ -10,10 +10,12 @@ use std::collections::BTreeMap;
 #[serde(remote = "Watermark")]
 struct WatermarkDto {
     memory_snapshot: Vec<(String, u64)>,
+    memory_vectors: Vec<(String, Option<String>)>,
     grant_snapshot: String,
     knowledge_rev: u64,
     projection: Vec<ProjectionWatermark>,
     document_heads: Vec<(String, String)>,
+    authorization_time: DateTime<Utc>,
     now: DateTime<Utc>,
 }
 

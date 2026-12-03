@@ -105,7 +105,7 @@ impl RuleVersionFence for Probes {
     }
 }
 
-pub async fn assert_refusal(workflow: Option<&dyn MindWorkflows>) {
+pub async fn assert_refusal(workflow: &dyn MindWorkflows) {
     let probes = Probes::default();
     let store = MemoryDocumentStore::default();
     let mut admission = FrameAdmission::default();
@@ -148,13 +148,9 @@ pub async fn assert_refusal(workflow: Option<&dyn MindWorkflows>) {
     };
     let principal: Principal =
         serde_json::from_value(json!({"principal_id":"prn_unadmitted", "extensions":{}})).unwrap();
-    let result = if let Some(workflow) = workflow {
-        workflow
-            .assemble_mind_frame(&principal, &request, &deps, now, None)
-            .await
-    } else {
-        frame::assemble(&deps, &principal, &request, now, None).await
-    };
+    let result = workflow
+        .assemble_mind_frame(&principal, &request, &deps, now, None)
+        .await;
     assert!(
         matches!(&result, Err(SpiError::Settlement(error)) if error.code == SpokeRejectCode::CapabilityPortMissing)
     );

@@ -188,13 +188,18 @@ provides admitted rule reads, scoped retrieval and authorized memory recall, not
 The workflow ignores caller-supplied frame dependencies when a session is bound. `MindcoreServe::surface` holds
 no frame session, existing workflow tools do not construct one, and no SPOKE frame carrier is
 advertised.
-Frames carry a sorted memory revision snapshot, a digest of the caller's grant rows, the Knowledge
-revision, projection cursors and the supplied time. An optional watermark requests replay and a
-moved watermark is refused. Before
+Frames carry a sorted memory revision snapshot and the presence and digest of ranking vectors, a
+digest of the caller's grant rows, the Knowledge revision, projection cursors and the supplied time.
+An optional watermark requests replay and a moved watermark is refused. Before
 returning either a normal or halted frame, the workflow repeats admission, rule reads and memory
 recall and refuses a changed snapshot. These are separate reads, not an atomic cross-store release:
-changes after their respective checks can race the return. Anchor validation and the memory revision
-tail remain incomplete and are identified in `truncated`.
+changes after their respective checks can race the return. Without a trusted Fact verifier, admitted
+hard-rule Facts refuse the frame; without a trusted Memory verifier, unverified Memory is excluded
+and reported. The incomplete memory revision tail is identified in `truncated`.
+The authenticated host supplies the authorization clock when constructing a frame session; the
+session fixes that instant for admission, Memory reads and release revalidation, independently of
+the caller's frame timestamp. The watermark records both instants. A host must create a fresh
+session for a fresh authorization instant; revocations remain checked from live stored grant state.
 
 Connect owns the signed `{ "arguments": {…} }` request and `{ "result": … }` success wrappers. The following keys define closed argument objects; `request` and `target` use the corresponding existing SPOKE DTOs. Results use the listed fields and snake-case branch tags:
 
