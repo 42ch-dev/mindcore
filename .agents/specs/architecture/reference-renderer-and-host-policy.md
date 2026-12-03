@@ -47,6 +47,10 @@ every directive and over the tentative reading below.
 against the confirmed evidence and the current explicit request, and let those win where they
 disagree. The check is prompt text; it is not enforceable here.
 
+Route text is emitted on one line: every line terminator (LF, CR, U+2028, U+2029) and other
+control character in the `intent` or in a directive becomes a space, so neither can start a line
+that passes for a directive or a heading.
+
 A halted frame or pack renders part 1 alone. A dropped pack (`route_degrade` set) and an
 `abstain` route leave parts 2 and 3 empty.
 
@@ -79,6 +83,6 @@ makes no router call; the deep path is one explicit `route_recall` call.
 | --- | --- |
 | No kernel crate returns prompt text for a frame or a pack | `tests/boundary.rs`, signature scan of the eight kernel crates |
 | No kernel dual-speed trigger, mode or `always_active` read | `tests/boundary.rs`, identifier scan of the same crates |
-| No store, model, clock, network or state term in this module | `tests/boundary.rs`, token scan of `src/` |
+| No store, model, clock, network or state term in this module; no forged route line | `tests/boundary.rs` token scan of `src/`, `tests/behavior.rs` `intent_cannot_forge_a_directive_line` |
 | Delivery order, halt, drop, abstain and the two route parts | `tests/behavior.rs` |
 | Byte-identical text across runs | `tests/behavior.rs`, two child processes |

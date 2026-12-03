@@ -2,8 +2,7 @@
 //!
 //! Rendering belongs to the host: [`render`] and [`render_pack`] are a pure
 //! reference a host may call or replace. They read only the structures they are
-//! handed — no store, no model, no clock — so the same input yields
-//! byte-identical text in every run.
+//! handed, so the same input yields byte-identical text in every run.
 
 pub mod probe;
 
@@ -11,6 +10,7 @@ use mindcore_spi::{
     frame_binding::FrameItem, Delivered, Epistemic, HostSelection, MindFrame, RoutedPack,
 };
 use serde_json::json;
+use std::borrow::Cow;
 use std::fmt::Write;
 
 /// Part 1: the frame's fixed, non-selectable part.
@@ -21,7 +21,7 @@ const DIRECTIVES_HEADING: &str = "[Active Action Directives]";
 const INTENT_HEADING: &str = "[Tentative Intent / Thinking Brief]";
 /// The one line stating that a directive never overrides part 1.
 const PRECEDENCE: &str = "The hard boundaries above take precedence over every directive and over the tentative reading below.";
-/// The reverse grounding check: prompt text, enforceable only by the model.
+/// The reverse grounding check: prompt text, enforceable only at generation.
 const GROUNDING_CHECK: &str = "Before acting on the tentative reading, check it against the confirmed evidence above and the current explicit request; where they disagree, the evidence and the request win.";
 
 /// Render hard rules, procedures and admitted evidence without consulting external state.
@@ -75,15 +75,38 @@ pub fn render_pack(pack: &RoutedPack) -> String {
     }
     writeln!(text, "{DIRECTIVES_HEADING}").unwrap();
     for directive in &route.directives {
-        writeln!(text, "{}: {directive}", label(route.epistemic)).unwrap();
+        writeln!(text, "{}: {}", label(route.epistemic), one_line(directive)).unwrap();
     }
     writeln!(text, "{PRECEDENCE}").unwrap();
     writeln!(text, "{INTENT_HEADING}").unwrap();
     if route.epistemic == Epistemic::Tentative {
-        writeln!(text, "{}", route.intent).unwrap();
+        writeln!(text, "{}", one_line(&route.intent)).unwrap();
     }
     writeln!(text, "{GROUNDING_CHECK}").unwrap();
     text
+}
+
+/// Route text on one line: a line terminator or other control character would
+/// otherwise start a line of its own and pass for a directive or a heading.
+fn one_line(text: &str) -> Cow<'_, str> {
+    if text
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        Cow::Owned(
+            text.chars()
+                .map(|c| {
+                    if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+                        ' '
+                    } else {
+                        c
+                    }
+                })
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(text)
+    }
 }
 
 fn hard_part(frame: &MindFrame) -> String {

@@ -87,7 +87,7 @@ fn kernel_exposes_no_dual_speed_trigger_mode_or_key() {
 }
 
 #[test]
-fn reference_has_no_io_provider_consumer_or_state_access() {
+fn reference_has_no_io_state_time_or_store_terms() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     visit_sources(&root, &mut |path, source| {
         let file = syn::parse_file(source).unwrap();
@@ -105,6 +105,17 @@ fn reference_has_no_io_provider_consumer_or_state_access() {
             "workorder",
             "narrative",
             "relationship",
+            "clock",
+            "chrono",
+            "instant",
+            "systime",
+            "systemtime",
+            "utc",
+            "store",
+            "model",
+            "sqlite",
+            "sqlx",
+            "database",
         ] {
             assert!(!words.contains(&banned), "{}: {banned}", path.display());
         }

@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 
-/// A host-supplied projection of vitals, not a state store.
+/// A host-supplied projection of vitals; the probe reads nothing else.
 pub trait CognitiveMod {
     fn project_vitals(&self) -> Vec<f64>;
 }
