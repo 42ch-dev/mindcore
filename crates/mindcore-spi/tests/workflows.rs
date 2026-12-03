@@ -1,6 +1,9 @@
 //! Workflow behaviour over a pinned binding double: the recall page order,
 //! hybrid rerank, pack budget and snapshot revalidation, with no storage.
 
+#[path = "support/frame.rs"]
+mod frame_support;
+
 use std::collections::HashMap;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -190,6 +193,16 @@ impl StubBinding {
             .expect("settled fills")
             .clone()
     }
+}
+
+#[tokio::test]
+async fn external_binding_without_frame_admission_refuses() {
+    let binding = StubBinding::new(vec![]);
+    assert!(matches!(
+        binding.admit_frame(&principal(), "spc_1").await,
+        Err(SpiError::Settlement(refusal))
+            if refusal.code == SpokeRejectCode::CapabilityPortMissing
+    ));
 }
 
 /// The cache partition of one identity, as the double keys it.
@@ -611,6 +624,12 @@ fn ids(pack: &mindcore_spi::ContextPack) -> Vec<&str> {
 
 fn budget(tokens: usize) -> NonZeroUsize {
     NonZeroUsize::new(tokens).expect("non-zero budget")
+}
+
+#[tokio::test]
+async fn workflow_frame_refuses_before_dependencies() {
+    let workflows = SpiMindWorkflows::new(StubBinding::new(vec![snapshot(vec![], vec![])]));
+    frame_support::assert_refusal(&workflows).await;
 }
 
 #[tokio::test]

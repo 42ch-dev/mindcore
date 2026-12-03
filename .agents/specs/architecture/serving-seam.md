@@ -182,6 +182,32 @@ A stored document whose `content.structured` (or a pending `proposed.content.str
 
 The host's peer resolver supplies the `Principal` from the authenticated responder session, not from arguments. `ToolHandler` receives only JSON arguments, so a handler binds to its responder session (weak reference, no ownership cycle). Missing peer/principal is `NotAuthorized`. Do not share a handler closure bound to one session with a different session. Provider capabilities and `DomainLens` are host inputs. Workflows continue to enforce their own live memory/knowledge grants and settlement boundaries.
 
+The authenticated frame session factory selects tenant authority and document storage from one
+repository cache after principal resolution. A session binds the authenticated principal and
+provides admitted rule reads, scoped retrieval and authorized memory recall, not a document store.
+The workflow ignores caller-supplied frame dependencies when a session is bound. `MindcoreServe::surface` holds
+no frame session, existing workflow tools do not construct one, and no SPOKE frame carrier is
+advertised.
+Frames carry a sorted memory revision snapshot and the presence and digest of ranking vectors, a
+digest of the caller's grant rows, the Knowledge revision, projection cursors and the supplied time.
+An optional watermark requests replay and a moved watermark is refused. Before
+returning either a normal or halted frame, the workflow repeats admission, rule reads and memory
+recall and refuses a changed snapshot. These are separate reads, not an atomic cross-store release:
+changes after their respective checks can race the return. Without a trusted Fact verifier, admitted
+hard-rule Facts refuse the frame; without a trusted Memory verifier, unverified Memory is excluded
+and reported. `truncated` carries budget-dropped items plus fixed `unavailable:*` capability markers
+(the frame ADR lists the exact seeded values), not per-item absence signals.
+The authenticated host supplies the trusted authorization clock when constructing a frame session.
+Admission, each Memory read and release revalidation query that clock at their operation boundaries,
+independently of the caller's assembly timestamp. The watermark records the caller's timestamp;
+the authorization instant is not part of the frame, wire representation, or replay identity.
+Current admission and release checks still enforce live grant expiry and revocation. The host must
+not let a frame caller control the authorization clock.
+For section-level `supersedes_index` edges, a target outside the visible section inventory,
+including a missing target in the same collection, is dropped and its source remains applicable.
+Structural conflicts are reported independently; declared-key conflicts group only sections that
+survive structural suppression and conflicts.
+
 Connect owns the signed `{ "arguments": {…} }` request and `{ "result": … }` success wrappers. The following keys define closed argument objects; `request` and `target` use the corresponding existing SPOKE DTOs. Results use the listed fields and snake-case branch tags:
 
 | Capability id and op | Arguments | Result |

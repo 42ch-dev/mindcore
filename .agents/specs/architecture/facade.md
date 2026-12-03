@@ -19,6 +19,15 @@ about grants: it caches no grant and acts on no status from the row, so a frozen
 every later operation re-reads the live state on its own transaction. The handle is not a grant:
 it confers no access beyond what the caller's live grants admit on every operation.
 
+`Mind::open_authenticated(store, principal, mind_id, repos)` resolves the principal's tenant and
+requires `store` to name that tenant's authority database before reading the registry. A mismatch
+is refused. It opens the registry using the authenticated principal's id and binds the tenant
+storage to the handle. The handle caches no grant. Frame assembly on this authenticated handle
+uses that composition; ordinary opens have no session and refuse frame assembly with
+`CapabilityPortMissing`. The request's Mind must match the handle's Mind.
+The authenticated facade and `MindWorkflows` use the same frame assembly and watermark checks.
+Their release revalidation is optimistic and does not make the SQLite and Git reads atomic.
+
 Two inputs are the host's and the handle never invents them, as on the served surface: the journal
 publisher `review` settles through, supplied with `with_journal_publisher` (`journal_dir(root)` is
 the one publisher the crate offers), and the providers `deliberate` reasons with, supplied with

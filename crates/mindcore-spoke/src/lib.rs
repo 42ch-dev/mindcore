@@ -29,9 +29,11 @@ pub mod frame_reader;
 pub use reject::is_mind_admission_refusal;
 pub use serve::{ServedMemory, TransferService};
 pub use served_history::MindHistoryPort;
-pub use served_knowledge::{authorize_knowledge, MindKnowledgePort};
+pub use served_knowledge::{authorize_knowledge, authorize_knowledge_at, MindKnowledgePort};
 pub use transfer::OPERATIONS as TRANSFER_OPERATIONS;
-pub use workflows::{admitted_carrier_entry, admitted_mind, AdmittedMind, MemoryWorkflowBinding};
+pub use workflows::{
+    admitted_carrier_entry, admitted_mind, admitted_mind_at, AdmittedMind, MemoryWorkflowBinding,
+};
 
 pub(crate) use mindcore_base::ids::mint;
 

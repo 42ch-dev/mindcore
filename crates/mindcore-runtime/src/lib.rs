@@ -22,6 +22,7 @@
 //! handle a caller opens over one Mind.
 
 mod adoption;
+mod frame;
 mod history_dedup;
 
 pub mod journal;
@@ -150,6 +151,46 @@ impl MindcoreServe {
         let binding = MemoryWorkflowBinding::new(self.store.pool(), self.reflections)
             .with_publisher(move |targets| publish(targets));
         Arc::new(SpiMindWorkflows::new(binding))
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn frame_composition_for_authenticated_principal(
+        &self,
+        principal: Principal,
+    ) -> SpokeResult<frame::FrameComposition> {
+        frame::FrameComposition::for_authenticated_principal(principal, &self.repos).await
+    }
+
+    /// Create a frame session from a principal authenticated by the host.
+    /// Grant expiry is checked at each operation using the trusted system clock, not caller time.
+    pub async fn frame_session_for_authenticated_principal(
+        &self,
+        principal: Principal,
+    ) -> SpokeResult<Arc<dyn mindcore_spi::frame::FrameSession>> {
+        self.frame_session_for_authenticated_principal_with_clock(
+            principal,
+            Arc::new(mindcore_spi::frame::SystemFrameClock),
+        )
+        .await
+    }
+
+    /// Create a session using a trusted host clock queried for each authorization operation.
+    /// The host must not supply a clock controlled by the frame caller.
+    pub async fn frame_session_for_authenticated_principal_with_clock(
+        &self,
+        principal: Principal,
+        clock: Arc<dyn mindcore_spi::frame::FrameClock>,
+    ) -> SpokeResult<Arc<dyn mindcore_spi::frame::FrameSession>> {
+        match frame::FrameComposition::for_authenticated_principal_with_clock(
+            principal,
+            &self.repos,
+            clock,
+        )
+        .await
+        {
+            SpokeResult::Ok(composition) => SpokeResult::Ok(Arc::new(composition)),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
     }
 
     /// Assemble the ports, manifest and tool registrations for `ConnectResponderOptions`.

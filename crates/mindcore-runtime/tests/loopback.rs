@@ -1300,6 +1300,65 @@ fn assert_wire_deny<T: std::fmt::Debug>(result: SpokeResult<T>, op: &str, wire_c
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tenantless_principal_uses_existing_tools_without_opening_frame_repository() {
+    let fixture = Fixture::open().await;
+    anchor_record(&fixture.store.pool(), "rec_north_gate").await;
+    sqlx::query("UPDATE memory_grants SET capabilities_json = '[\"recall\",\"capture\"]', shared_access = 1 WHERE grant_id = 'grt_recall'")
+        .execute(&fixture.store.pool()).await.unwrap();
+    let (dir, serve) = fixture.serve();
+    let repo = tenant_root(dir.path())
+        .join("tenants")
+        .join(TENANT)
+        .join("knowledge.git");
+    assert!(!repo.exists());
+    let mut options = faces(
+        hello("runtime", &["spoke-baseline"]),
+        None,
+        MindProviders {
+            reasoner: Some(Arc::new(NoChangeReasoner)),
+            ..Default::default()
+        },
+    );
+    let peer = dialer_peer_id();
+    options.principals = Arc::new(move |id| {
+        if id == peer {
+            spoke_ok(
+                serde_json::from_value(json!({"principal_id": PRINCIPAL, "extensions": {}}))
+                    .unwrap(),
+            )
+        } else {
+            spoke_reject(SpokeRejectCode::NotAuthorized, "unknown peer", None)
+        }
+    });
+    let surface = surface(&serve, options).await;
+    let session = connect(
+        &surface,
+        &[RECALL_CONTEXT, ABSORB, DELIBERATE, READ_COGNITION],
+    )
+    .await;
+    for (tool, args) in [
+        (RECALL_CONTEXT, recall_arguments()),
+        (DELIBERATE, deliberate_arguments()),
+        (READ_COGNITION, cognition_arguments(SPACE)),
+        (ABSORB, absorb_arguments_in(SPACE)),
+    ] {
+        let result = session.adapter.invoke_tool(tool, args).await;
+        if tool == ABSORB {
+            assert!(matches!(
+                result,
+                SpokeResult::Reject(SpokeReject {
+                    code: SpokeRejectCode::NotFound,
+                    ..
+                })
+            ));
+        } else {
+            expect_ok(result, tool);
+        }
+        assert!(!repo.exists(), "{tool} opened the frame repository");
+    }
+}
+
 /// A remote consumer reaches the store: `recall_context` runs the real workflow over the fixture's
 /// protocol memory tables, admitted from the responder's authenticated peer, and the manifest
 /// advertises exactly the tools it installs.
@@ -8829,4 +8888,83 @@ async fn adoption_fault_at_any_statement_leaves_both_collections_unchanged() {
         "the copy the retried call wrote",
     );
     assert_eq!(stored.entry_id, "ke_fault");
+}
+
+#[derive(serde::Deserialize)]
+struct GoldenEnvelope<'a> {
+    #[serde(borrow)]
+    request_id: &'a serde_json::value::RawValue,
+    #[serde(borrow)]
+    signature: &'a serde_json::value::RawValue,
+}
+
+fn mask_wire_frame(frame: &str, envelope: &GoldenEnvelope<'_>) -> String {
+    let mut spans = [envelope.request_id.get(), envelope.signature.get()].map(|value| {
+        let start = value.as_ptr() as usize - frame.as_ptr() as usize;
+        (start, start + value.len())
+    });
+    spans.sort_unstable();
+    let mut masked = String::with_capacity(frame.len());
+    let mut cursor = 0;
+    for (start, end) in spans {
+        masked.push_str(&frame[cursor..start]);
+        masked.push_str("\"<masked>\"");
+        cursor = end;
+    }
+    masked.push_str(&frame[cursor..]);
+    masked
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recall_context_wire_matches_cdb5990() {
+    let sample = r#"{"signature" : "a\"b", "payload":{"request_id":"keep"}, "request_id":"id"}"#;
+    let sample_envelope: GoldenEnvelope<'_> = serde_json::from_str(sample).unwrap();
+    assert_eq!(
+        mask_wire_frame(sample, &sample_envelope),
+        r#"{"signature" : "<masked>", "payload":{"request_id":"keep"}, "request_id":"<masked>"}"#
+    );
+
+    let fixture = Fixture::open().await;
+    let (_dir, serve) = fixture.serve();
+    let embedder = Arc::new(RotatingEmbedder::new(
+        axes_identity("1"),
+        axes_identity("2"),
+    ));
+    let surface = surface(
+        &serve,
+        faces(
+            hello("runtime", &[]),
+            None,
+            MindProviders {
+                embedder: Some(embedder.clone()),
+                ..MindProviders::default()
+            },
+        ),
+    )
+    .await;
+    let session = connect(&surface, &[RECALL_CONTEXT]).await;
+    session.wire.drain();
+    session.wire.drain_sent();
+    expect_ok(
+        session
+            .adapter
+            .invoke_tool(RECALL_CONTEXT, query_recall_arguments())
+            .await,
+        "recall",
+    );
+    assert!(embedder.embedded().iter().any(|text| text == "north gate"));
+    let frames = session.wire.drain();
+    assert_eq!(frames.len(), 1, "unexpected response frames: {frames:?}");
+    let requests = session.wire.drain_sent();
+    assert_eq!(requests.len(), 1, "unexpected request frames: {requests:?}");
+    let request: Value = serde_json::from_str(&requests[0]).unwrap();
+    assert_eq!(request["op"], RECALL_CONTEXT);
+
+    let envelope: GoldenEnvelope<'_> = serde_json::from_str(&frames[0]).unwrap();
+    let response_id: String = serde_json::from_str(envelope.request_id.get()).unwrap();
+    assert_eq!(request["request_id"], response_id);
+    assert_eq!(
+        mask_wire_frame(&frames[0], &envelope).as_bytes(),
+        include_bytes!("recall_context_base_cdb5990.golden")
+    );
 }

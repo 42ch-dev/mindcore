@@ -46,6 +46,7 @@ use spoke_schemas::{
 use sqlx::SqlitePool;
 use std::sync::Arc;
 
+use crate::frame::FrameComposition;
 use crate::tools::workflow_reject;
 
 /// The host's journal publisher: the handle never invents one.
@@ -64,6 +65,7 @@ pub struct Mind {
     adapter: MemoryAdapter,
     publisher: Option<Arc<JournalPublisher>>,
     providers: crate::MindProviders,
+    frame: Option<Arc<FrameComposition>>,
 }
 
 /// One memory capture in plain arguments; the handle renders the wire body with the Mind's
@@ -171,12 +173,85 @@ impl Mind {
                 row,
                 adapter: MemoryAdapter::new(false),
                 publisher: None,
+                frame: None,
                 providers: crate::MindProviders::default(),
             }),
             SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
         }
     }
 
+    /// Open a Mind bound to the host-authenticated principal and its tenant repositories.
+    /// Frame grant expiry uses the trusted system clock at each operation, not caller time.
+    pub async fn open_authenticated(
+        store: &MindStore,
+        principal: Principal,
+        mind_id: &str,
+        repos: &Arc<mindcore_spoke::entry::TenantRepos>,
+    ) -> SpokeResult<Self> {
+        Self::open_authenticated_with_clock(
+            store,
+            principal,
+            mind_id,
+            repos,
+            Arc::new(mindcore_spi::frame::SystemFrameClock),
+        )
+        .await
+    }
+
+    /// Open with a trusted host clock queried for each frame authorization operation.
+    /// The host must not supply a clock controlled by the frame caller.
+    pub async fn open_authenticated_with_clock(
+        store: &MindStore,
+        principal: Principal,
+        mind_id: &str,
+        repos: &Arc<mindcore_spoke::entry::TenantRepos>,
+        clock: Arc<dyn mindcore_spi::frame::FrameClock>,
+    ) -> SpokeResult<Self> {
+        let composition = match FrameComposition::for_authenticated_principal_with_clock(
+            principal.clone(),
+            repos,
+            clock,
+        )
+        .await
+        {
+            SpokeResult::Ok(composition) => composition,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let store_path: Result<String, _> =
+            sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name = 'main'")
+                .fetch_one(&store.pool())
+                .await;
+        let authority_path: Result<String, _> =
+            sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name = 'main'")
+                .fetch_one(&composition.authority().pool)
+                .await;
+        let (store_path, authority_path) = match (store_path, authority_path) {
+            (Ok(store_path), Ok(authority_path)) => (store_path, authority_path),
+            _ => {
+                return reject(
+                    SpokeRejectCode::InternalError,
+                    "knowledge storage is unavailable",
+                    "retryable",
+                )
+            }
+        };
+        if store_path.is_empty()
+            || !matches!((std::fs::canonicalize(store_path), std::fs::canonicalize(authority_path)), (Ok(store), Ok(authority)) if store == authority)
+        {
+            return SpokeResult::Reject(SpokeReject {
+                code: SpokeRejectCode::NotAuthorized,
+                message: "knowledge scope not authorized".into(),
+                details: None,
+            });
+        }
+        let caller = CallerId::new(principal.principal_id.as_str());
+        let mut mind = match Self::open(store, &caller, &MindId::new(mind_id)).await {
+            SpokeResult::Ok(mind) => mind,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        mind.frame = Some(Arc::new(composition));
+        SpokeResult::Ok(mind)
+    }
     /// Publish journaled file targets into the host's medium.
     ///
     /// The closure returns `Ok(())` only after every target's exact bytes are durable. It runs
@@ -875,6 +950,38 @@ impl Mind {
             records: view.records,
             mind_state,
         }))
+    }
+
+    /// Assemble a frame using the authenticated composition, when present.
+    pub async fn assemble_mind_frame(
+        &self,
+        request: &mindcore_spi::FrameRequest<'_>,
+        deps: &mindcore_spi::FrameDeps<'_>,
+        now: DateTime<Utc>,
+        retrieval_mod: Option<&dyn mindcore_spi::RetrievalMod>,
+    ) -> SpokeResult<mindcore_spi::MindFrame> {
+        if request.mind_id != self.row.id.as_str() {
+            return reject(
+                SpokeRejectCode::InvalidInput,
+                "frame request does not name this Mind",
+                "not_retryable",
+            );
+        }
+        let binding = MemoryWorkflowBinding::new(self.pool.clone(), false);
+        let mut workflows = SpiMindWorkflows::new(binding);
+        let authenticated = if let Some(frame) = &self.frame {
+            workflows = workflows.with_frame_session(frame.clone());
+            frame.principal().clone()
+        } else {
+            principal(&self.caller)
+        };
+        match workflows
+            .assemble_mind_frame(&authenticated, request, deps, now, retrieval_mod)
+            .await
+        {
+            Ok(frame) => SpokeResult::Ok(frame),
+            Err(error) => SpokeResult::Reject(workflow_reject(error)),
+        }
     }
 
     /// Deliberate one target over the evidence: `SpiMindWorkflows::deliberate`

@@ -3047,9 +3047,11 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
+ "blake3",
  "chrono",
  "ed25519-dalek 3.0.0",
  "mindcore-base",
+ "mindcore-knowledge",
  "mindcore-spi",
  "mindcore-spoke",
  "mindcore-sqlite",
@@ -3069,6 +3071,7 @@ name = "mindcore-spi"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "blake3",
  "chrono",
  "futures-timer",
  "mindcore-base",

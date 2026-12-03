@@ -94,6 +94,55 @@ async fn open_returns_the_handle_of_the_mind_the_caller_may_see() {
 }
 
 #[tokio::test]
+async fn authenticated_open_binds_the_registry_caller_and_requires_a_tenant() {
+    let (dir, _host_store) = fixture().await;
+    let authorities = Arc::new(ok(mindcore_sqlite::TenantAuthorities::open(
+        dir.path().join("tenants"),
+    )
+    .await));
+    let authority = ok(authorities.for_tenant("acme").await);
+    let store = MindStore::open(&authority.directory.join("authority.sqlite3"))
+        .await
+        .unwrap();
+    let foreign_authority = ok(authorities.for_tenant("other").await);
+    let foreign_store = MindStore::open(&foreign_authority.directory.join("authority.sqlite3"))
+        .await
+        .unwrap();
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let foreign = ok(minds::create(&foreign_store, &request(OWNER)).await);
+    let repos = Arc::new(mindcore_spoke::entry::TenantRepos::new(authorities));
+    let principal = serde_json::from_value(json!({
+        "principal_id": OWNER, "extensions": {"mindcore": {"tenant": "acme"}}
+    }))
+    .unwrap();
+    let handle = ok(Mind::open_authenticated(&store, principal, created.id.as_str(), &repos).await);
+    assert_eq!(handle.row(), &created);
+    let principal = serde_json::from_value(json!({
+        "principal_id": OWNER, "extensions": {"mindcore": {"tenant": "acme"}}
+    }))
+    .unwrap();
+    assert_eq!(
+        reject_code(
+            Mind::open_authenticated(&foreign_store, principal, foreign.id.as_str(), &repos).await
+        ),
+        SpokeRejectCode::NotAuthorized
+    );
+    let bare = serde_json::from_value(json!({"principal_id": OWNER, "extensions": {}})).unwrap();
+    assert_eq!(
+        reject_code(Mind::open_authenticated(&store, bare, created.id.as_str(), &repos).await),
+        SpokeRejectCode::NotAuthorized
+    );
+    let outsider = serde_json::from_value(json!({
+        "principal_id": "outsider", "extensions": {"mindcore": {"tenant": "acme"}}
+    }))
+    .unwrap();
+    assert_eq!(
+        reject_code(Mind::open_authenticated(&store, outsider, created.id.as_str(), &repos).await),
+        SpokeRejectCode::NotFound
+    );
+}
+
+#[tokio::test]
 async fn a_foreign_mind_refuses_the_registry_not_found() {
     let (_dir, store) = fixture().await;
     let created = ok(minds::create(&store, &request(OWNER)).await);
@@ -2334,4 +2383,1161 @@ async fn a_public_anchored_put_cannot_reshape_the_carrier() {
         serde_json::to_value(before).expect("the carrier serializes"),
         "the refused put left the carrier's type, anchor, revision and cognition unchanged"
     );
+}
+
+mod frame_refusal {
+    use super::*;
+    use async_trait::async_trait;
+    use chrono::DateTime;
+    use mindcore_spi::frame::{FrameAdmission, FrameDeps, FrameRequest, RuleReader, RuleSet};
+    use mindcore_spi::knowledge::memory::MemoryDocumentStore;
+    use mindcore_spi::{
+        DocumentStore, RetrievalChannel, RetrievalInput, RetrievalResponse, RuleHead,
+        RuleVersionFence, VisibleSet,
+    };
+    use mindcore_spi::{MindWorkflows, SpiMindWorkflows};
+    use mindcore_spoke::MemoryWorkflowBinding;
+    use spoke_schemas::Principal;
+
+    struct Unreachable;
+    #[async_trait]
+    impl RetrievalChannel for Unreachable {
+        async fn search(&self, _: &str, _: &RetrievalInput) -> SpokeResult<RetrievalResponse> {
+            panic!("a refused frame must not read candidates")
+        }
+    }
+    #[async_trait]
+    impl RuleReader for Unreachable {
+        async fn read_rules(
+            &self,
+            _: &dyn DocumentStore,
+            _: &str,
+            _: &FrameAdmission,
+            _: &dyn RuleVersionFence,
+        ) -> SpokeResult<RuleSet> {
+            panic!("a refused frame must not read rules")
+        }
+    }
+    #[async_trait]
+    impl RuleVersionFence for Unreachable {
+        async fn head(&self, _: &str, _: &str) -> SpokeResult<RuleHead> {
+            panic!("a refused frame must not read versions")
+        }
+    }
+
+    #[derive(Default)]
+    struct ProviderCounter(std::sync::atomic::AtomicUsize);
+
+    #[async_trait]
+    impl mindcore_spi::Embedder for ProviderCounter {
+        fn identity(&self) -> Option<&mindcore_spi::EmbeddingIdentity> {
+            None
+        }
+        async fn embed_batch(&self, _: &[String]) -> Result<Vec<Vec<f32>>, SpiError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(SpiError::EmbeddingsUnavailable)
+        }
+    }
+
+    #[async_trait]
+    impl mindcore_spi::Reasoner for ProviderCounter {
+        async fn reason_structured(
+            &self,
+            _: mindcore_spi::StructuredReasonRequest<'_>,
+        ) -> Result<Value, SpiError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(SpiError::ReasonerUnavailable)
+        }
+    }
+    struct FixedClock(DateTime<Utc>);
+    impl mindcore_spi::frame::FrameClock for FixedClock {
+        fn now(&self) -> DateTime<Utc> {
+            self.0
+        }
+    }
+
+    struct ManualClock(std::sync::Mutex<DateTime<Utc>>);
+    impl mindcore_spi::frame::FrameClock for ManualClock {
+        fn now(&self) -> DateTime<Utc> {
+            *self.0.lock().unwrap()
+        }
+    }
+
+    struct VerifiedSession(Arc<dyn mindcore_spi::frame::FrameSession>, bool);
+
+    impl mindcore_spi::frame::FactAnchorVerifier for VerifiedSession {
+        fn verify(&self, fact: &mindcore_spi::frame::RuleFact) -> Result<bool, SpiError> {
+            let anchor = fact.source_anchor.as_ref().unwrap();
+            if anchor["source_id"] == "unavailable-source" {
+                return Err(SpiError::InvalidInput("source unavailable".into()));
+            }
+            let digest = blake3::hash(b"hello").to_hex().to_string();
+            Ok(anchor["source_id"] == "source"
+                && anchor["extensions"]["mindcore"]["quote_span"]["span_digest"] == digest[..32])
+        }
+    }
+
+    impl mindcore_spi::frame::MemoryAnchorVerifier for VerifiedSession {
+        fn verify(
+            &self,
+            source_id: &str,
+            span: &Value,
+            body: &str,
+            revision: u64,
+        ) -> Result<bool, SpiError> {
+            if self.1 {
+                return Err(SpiError::InvalidInput("memory verifier failed".into()));
+            }
+            let source = "visible frame memory";
+            Ok(source_id == "docs/frame-capture"
+                && span == &json!({"start": 0, "end": source.len()})
+                && body == source
+                && revision == 1)
+        }
+    }
+
+    #[async_trait]
+    impl mindcore_spi::frame::FrameSession for VerifiedSession {
+        fn principal(&self) -> &Principal {
+            self.0.principal()
+        }
+        fn fact_anchor_verifier(&self) -> Option<&dyn mindcore_spi::frame::FactAnchorVerifier> {
+            Some(self)
+        }
+        fn memory_anchor_verifier(&self) -> Option<&dyn mindcore_spi::frame::MemoryAnchorVerifier> {
+            Some(self)
+        }
+        async fn admit(
+            &self,
+            mind_id: &str,
+        ) -> Result<Box<dyn mindcore_spi::frame::FrameSnapshot + '_>, SpiError> {
+            self.0.admit(mind_id).await
+        }
+    }
+
+    struct MovingSession {
+        inner: Arc<dyn mindcore_spi::frame::FrameSession>,
+        pool: sqlx::SqlitePool,
+        sql: &'static str,
+        admissions: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl mindcore_spi::frame::FrameSession for MovingSession {
+        fn principal(&self) -> &Principal {
+            self.inner.principal()
+        }
+
+        async fn admit(
+            &self,
+            mind_id: &str,
+        ) -> Result<Box<dyn mindcore_spi::frame::FrameSnapshot + '_>, SpiError> {
+            if self
+                .admissions
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                == 1
+            {
+                sqlx::query(self.sql)
+                    .bind(mind_id)
+                    .execute(&self.pool)
+                    .await
+                    .unwrap();
+            }
+            self.inner.admit(mind_id).await
+        }
+    }
+
+    struct FillingSession {
+        inner: Arc<dyn mindcore_spi::frame::FrameSession>,
+        pool: sqlx::SqlitePool,
+        hash: String,
+        record_id: String,
+        revision: u64,
+        admissions: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl mindcore_spi::frame::FrameSession for FillingSession {
+        fn principal(&self) -> &Principal {
+            self.inner.principal()
+        }
+        fn memory_anchor_verifier(&self) -> Option<&dyn mindcore_spi::frame::MemoryAnchorVerifier> {
+            self.inner.memory_anchor_verifier()
+        }
+        async fn admit(
+            &self,
+            mind_id: &str,
+        ) -> Result<Box<dyn mindcore_spi::frame::FrameSnapshot + '_>, SpiError> {
+            if self
+                .admissions
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                == 1
+            {
+                ok(mindcore_sqlite::vectors::upsert_record_vector(
+                    &self.pool,
+                    &self.record_id,
+                    &self.hash,
+                    self.revision,
+                    &[0.0, 1.0],
+                )
+                .await);
+            }
+            self.inner.admit(mind_id).await
+        }
+    }
+
+    struct PublishingSession {
+        inner: Arc<dyn mindcore_spi::frame::FrameSession>,
+        documents: Arc<dyn DocumentStore>,
+        attempt: mindcore_spi::knowledge::AttemptCredential,
+        candidate: mindcore_spi::knowledge::StagedCandidate,
+        admissions: std::sync::atomic::AtomicUsize,
+        after_admission: bool,
+    }
+
+    #[async_trait]
+    impl mindcore_spi::frame::FrameSession for PublishingSession {
+        fn principal(&self) -> &Principal {
+            self.inner.principal()
+        }
+
+        async fn admit(
+            &self,
+            mind_id: &str,
+        ) -> Result<Box<dyn mindcore_spi::frame::FrameSnapshot + '_>, SpiError> {
+            let move_head = self
+                .admissions
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                == 1;
+            if move_head && !self.after_admission {
+                self.documents
+                    .publish(&self.attempt, &self.candidate)
+                    .await
+                    .unwrap();
+            }
+            let snapshot = self.inner.admit(mind_id).await?;
+            if move_head && self.after_admission {
+                self.documents
+                    .publish(&self.attempt, &self.candidate)
+                    .await
+                    .unwrap();
+            }
+            Ok(snapshot)
+        }
+    }
+
+    struct Reverse;
+    impl mindcore_spi::RetrievalMod for Reverse {
+        fn id(&self) -> &str {
+            "reverse"
+        }
+
+        fn modify(
+            &self,
+            _: &mindcore_spi::frame::RetrievalModContext<'_>,
+            candidates: &[mindcore_spi::frame_binding::FrameItem],
+        ) -> Vec<mindcore_spi::frame_binding::FrameItem> {
+            candidates.iter().rev().cloned().collect()
+        }
+    }
+
+    struct Inject;
+    impl mindcore_spi::RetrievalMod for Inject {
+        fn id(&self) -> &str {
+            "inject"
+        }
+
+        fn modify(
+            &self,
+            _: &mindcore_spi::frame::RetrievalModContext<'_>,
+            _: &[mindcore_spi::frame_binding::FrameItem],
+        ) -> Vec<mindcore_spi::frame_binding::FrameItem> {
+            vec![mindcore_spi::frame_binding::FrameItem::Knowledge {
+                collection: "foreign".into(),
+                entry_id: "foreign".into(),
+                section_id: "foreign".into(),
+            }]
+        }
+    }
+
+    #[tokio::test]
+    async fn process_frame() {
+        let Ok(root) = std::env::var("MINDCORE_FRAME_TEST_ROOT") else {
+            return;
+        };
+        let mind = std::env::var("MINDCORE_FRAME_TEST_MIND").unwrap();
+        let now = DateTime::parse_from_rfc3339(&std::env::var("MINDCORE_FRAME_TEST_NOW").unwrap())
+            .unwrap()
+            .with_timezone(&Utc);
+        let authorization_time =
+            DateTime::parse_from_rfc3339(&std::env::var("MINDCORE_FRAME_TEST_AUTH_NOW").unwrap())
+                .unwrap()
+                .with_timezone(&Utc);
+        let authorities = Arc::new(ok(mindcore_sqlite::TenantAuthorities::open(
+            std::path::Path::new(&root).join("tenants"),
+        )
+        .await));
+        let authority = ok(authorities.for_tenant("acme").await);
+        let store = MindStore::open(&authority.directory.join("authority.sqlite3"))
+            .await
+            .unwrap();
+        let repos = Arc::new(mindcore_spoke::entry::TenantRepos::new(authorities));
+        let owner: Principal = serde_json::from_value(json!({
+            "principal_id": OWNER, "extensions": {"mindcore": {"tenant": "acme"}}
+        }))
+        .unwrap();
+        let handle = ok(Mind::open_authenticated_with_clock(
+            &store,
+            owner,
+            &mind,
+            &repos,
+            Arc::new(FixedClock(authorization_time)),
+        )
+        .await);
+        let collection = mindcore_sqlite::minds::knowledge_collection_of(&MindId::new(&mind));
+        let admission = FrameAdmission::default();
+        let documents = MemoryDocumentStore::default();
+        let deps = FrameDeps {
+            retrieval: &Unreachable,
+            rule_reader: &Unreachable,
+            admission: &admission,
+            freshness: &Unreachable,
+            documents: &documents,
+        };
+        let request = FrameRequest {
+            mind_id: &mind,
+            memory: serde_json::from_value(json!({
+                "space_id": mind, "subject_id": SUBJECT,
+                "selection": {"mode": "subject_all"}, "budget": {"max_items": 10}
+            }))
+            .unwrap(),
+            counterparty_id: "other",
+            scene_ctx: "scene",
+            collection: &collection,
+            retrieval: RetrievalInput {
+                text: "visible frame".into(),
+                query: None,
+                k: 10,
+                per_document_cap: 10,
+                visible: VisibleSet::new(),
+            },
+            budget: 1000,
+            min_reserve: 0,
+            tokenizer: str::len,
+            host_ext: Default::default(),
+            watermark: None,
+        };
+        let frame = ok(handle.assemble_mind_frame(&request, &deps, now, None).await);
+        println!("FRAME_BYTES={}", serde_json::to_string(&frame).unwrap());
+    }
+
+    #[tokio::test]
+    async fn facade_refuses_before_caller_supplied_dependencies() {
+        let (_dir, store) = fixture().await;
+        let created = ok(minds::create(&store, &request(OWNER)).await);
+        let handle = ok(Mind::open(&store, &CallerId::new(OWNER), &created.id).await);
+        let document_store = MemoryDocumentStore::default();
+        let admission = FrameAdmission::default();
+        let deps = FrameDeps {
+            retrieval: &Unreachable,
+            rule_reader: &Unreachable,
+            admission: &admission,
+            freshness: &Unreachable,
+            documents: &document_store,
+        };
+        let now = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut request = FrameRequest {
+            mind_id: created.id.as_str(),
+            memory: serde_json::from_value(json!({
+                "space_id": created.id.as_str(),
+                "subject_id": "subject",
+                "selection": { "mode": "shared_only" },
+                "budget": { "max_items": 1 }
+            }))
+            .unwrap(),
+            counterparty_id: "counterparty",
+            scene_ctx: "scene",
+            collection: "collection",
+            retrieval: RetrievalInput {
+                text: "query".into(),
+                query: None,
+                k: 1,
+                per_document_cap: 1,
+                visible: VisibleSet::new(),
+            },
+            budget: 100,
+            min_reserve: 0,
+            tokenizer: str::len,
+            host_ext: Default::default(),
+            watermark: None,
+        };
+        assert_eq!(
+            reject_code(handle.assemble_mind_frame(&request, &deps, now, None).await),
+            SpokeRejectCode::CapabilityPortMissing
+        );
+        let workflows = SpiMindWorkflows::new(MemoryWorkflowBinding::new(store.pool(), false));
+        let owner: Principal =
+            serde_json::from_value(json!({"principal_id": OWNER, "extensions": {}})).unwrap();
+        let outsider: Principal =
+            serde_json::from_value(json!({"principal_id": "caller_else", "extensions": {}}))
+                .unwrap();
+        assert!(matches!(
+            workflows.assemble_mind_frame(&owner, &request, &deps, now, None).await,
+            Err(SpiError::Settlement(refusal)) if refusal.code == SpokeRejectCode::CapabilityPortMissing
+        ));
+        assert!(matches!(
+            workflows.assemble_mind_frame(&outsider, &request, &deps, now, None).await,
+            Err(SpiError::Settlement(refusal)) if refusal.code == SpokeRejectCode::NotAuthorized
+        ));
+        request.memory = serde_json::from_value(json!({
+            "space_id": "different_mind",
+            "subject_id": "subject",
+            "selection": { "mode": "shared_only" },
+            "budget": { "max_items": 1 }
+        }))
+        .unwrap();
+        assert!(matches!(
+            workflows
+                .assemble_mind_frame(&owner, &request, &deps, now, None)
+                .await,
+            Err(SpiError::InvalidInput(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn authenticated_entries_return_memory_and_knowledge() {
+        use mindcore_spi::frame_binding::FrameItem;
+        use mindcore_spi::knowledge::{DocumentRef, StageRequest};
+
+        let dir = TempDir::new().unwrap();
+        let authorities = Arc::new(ok(mindcore_sqlite::TenantAuthorities::open(
+            dir.path().join("tenants"),
+        )
+        .await));
+        let authority = ok(authorities.for_tenant("acme").await);
+        let store = MindStore::open(&authority.directory.join("authority.sqlite3"))
+            .await
+            .unwrap();
+        let created = ok(minds::create(&store, &request(OWNER)).await);
+        let foreign = ok(minds::create(&store, &request("foreign_owner")).await);
+        ensure_subject(&store, created.id.as_str()).await;
+        let repos = Arc::new(mindcore_spoke::entry::TenantRepos::new(authorities.clone()));
+        let owner: Principal = serde_json::from_value(json!({
+            "principal_id": OWNER, "extensions": {"mindcore": {"tenant": "acme"}}
+        }))
+        .unwrap();
+        let now = Utc::now();
+        let clock = Arc::new(ManualClock(std::sync::Mutex::new(now)));
+        let handle = ok(Mind::open_authenticated_with_clock(
+            &store,
+            owner.clone(),
+            created.id.as_str(),
+            &repos,
+            clock.clone(),
+        )
+        .await)
+        .with_journal_publisher(journal_dir(dir.path()));
+        let candidate = capture_candidate(&handle, "frame-capture", "visible frame memory").await;
+        ok(handle.review(&candidate, &promote(), "frame-review").await);
+        let providers = Arc::new(ProviderCounter::default());
+        let handle = handle.with_providers(MindProviders {
+            embedder: Some(providers.clone()),
+            reasoner: Some(providers.clone()),
+            ..MindProviders::default()
+        });
+
+        let collection = mindcore_sqlite::minds::knowledge_collection_of(&created.id);
+        let documents = ok(repos.for_tenant("acme").await);
+        let doc = DocumentRef {
+            collection: collection.clone(),
+            entry_id: "frame.doc".into(),
+        };
+        let attempt = documents.begin_attempt().await.unwrap();
+        let staged = documents.stage(StageRequest {
+            document: &doc, path: "docs/frame.md",
+            bytes: b"---\ncanonical_path: docs/frame.md\nsummary: Frame\n---\n\n# Frame\n\n## Rule {#rule kind=rule}\n\nKeep this.\n\n## Note {#note kind=note}\n\nvisible frame knowledge\n",
+            expected_base: None, attempt: &attempt,
+        }).await.unwrap();
+        documents.publish(&attempt, &staged).await.unwrap();
+        let foreign_doc = DocumentRef {
+            collection: mindcore_sqlite::minds::knowledge_collection_of(&foreign.id),
+            entry_id: "private.doc".into(),
+        };
+        let foreign_attempt = documents.begin_attempt().await.unwrap();
+        let foreign_staged = documents.stage(StageRequest {
+            document: &foreign_doc,
+            path: "docs/private.md",
+            bytes: b"---\ncanonical_path: docs/private.md\nsummary: Private\n---\n\n# Private\n\n## Secret {#secret kind=rule}\n\nPrivate rule.\n",
+            expected_base: None,
+            attempt: &foreign_attempt,
+        }).await.unwrap();
+        documents
+            .publish(&foreign_attempt, &foreign_staged)
+            .await
+            .unwrap();
+
+        let admission = FrameAdmission::default();
+        let documents_stub = MemoryDocumentStore::default();
+        let deps = FrameDeps {
+            retrieval: &Unreachable,
+            rule_reader: &Unreachable,
+            admission: &admission,
+            freshness: &Unreachable,
+            documents: &documents_stub,
+        };
+        let mut frame_request = FrameRequest {
+            mind_id: created.id.as_str(),
+            memory: serde_json::from_value(json!({
+                "space_id": created.id.as_str(), "subject_id": SUBJECT,
+                "selection": {"mode": "subject_all"}, "budget": {"max_items": 10}
+            }))
+            .unwrap(),
+            counterparty_id: "other",
+            scene_ctx: "scene",
+            collection: &collection,
+            retrieval: RetrievalInput {
+                text: "visible frame".into(),
+                query: None,
+                k: 10,
+                per_document_cap: 10,
+                visible: VisibleSet::new(),
+            },
+            budget: 1000,
+            min_reserve: 0,
+            tokenizer: str::len,
+            host_ext: Default::default(),
+            watermark: None,
+        };
+        let frame = ok(handle
+            .assemble_mind_frame(&frame_request, &deps, now, None)
+            .await);
+        assert!(frame
+            .m1
+            .iter()
+            .any(|rule| rule.section_id.as_deref() == Some("rule")));
+        assert!(frame.m2.iter().any(
+            |item| matches!(item, FrameItem::Knowledge { section_id, .. } if section_id == "note")
+        ));
+        assert!(!frame
+            .m2
+            .iter()
+            .any(|item| matches!(item, FrameItem::Memory { .. })));
+        assert!(frame
+            .completeness_flags
+            .unanchored
+            .contains(&frame.watermark.memory_snapshot[0].0));
+        assert_eq!(frame.watermark.memory_snapshot.len(), 1);
+
+        let binding = MemoryWorkflowBinding::new(store.pool(), false);
+        let absent_binding = MemoryWorkflowBinding::new(store.pool(), false);
+        let failing_binding = MemoryWorkflowBinding::new(store.pool(), false);
+        let serve =
+            mindcore_runtime::MindcoreServe::new(store, authorities, repos, false, |_| Ok(()));
+        let session = ok(serve
+            .frame_session_for_authenticated_principal_with_clock(owner.clone(), clock.clone())
+            .await);
+        assert!(matches!(
+            session.admit(foreign.id.as_str()).await,
+            Err(SpiError::Settlement(refusal)) if refusal.code == SpokeRejectCode::NotAuthorized
+        ));
+        let absent = SpiMindWorkflows::new(absent_binding).with_frame_session(session.clone());
+        let direct_unverified = absent
+            .assemble_mind_frame(&owner, &frame_request, &deps, now, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_vec(&frame).unwrap(),
+            serde_json::to_vec(&direct_unverified).unwrap()
+        );
+        frame_request.watermark = Some(frame.watermark.clone());
+        let replay = absent
+            .assemble_mind_frame(&owner, &frame_request, &deps, now, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_vec(&frame).unwrap(),
+            serde_json::to_vec(&replay).unwrap()
+        );
+        let expiry = now + chrono::Duration::seconds(10);
+        sqlx::query("UPDATE memory_grants SET expires_at = ? WHERE space_id = ?")
+            .bind(expiry.to_rfc3339())
+            .bind(created.id.as_str())
+            .execute(&authority.pool)
+            .await
+            .unwrap();
+        frame_request.watermark = None;
+        let before_expiry = absent
+            .assemble_mind_frame(&owner, &frame_request, &deps, now, None)
+            .await
+            .unwrap();
+        for authorization_time in [now, now + chrono::Duration::seconds(5)] {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "frame_refusal::process_frame", "--nocapture"])
+                .env("MINDCORE_FRAME_TEST_ROOT", dir.path())
+                .env("MINDCORE_FRAME_TEST_MIND", created.id.as_str())
+                .env("MINDCORE_FRAME_TEST_NOW", now.to_rfc3339())
+                .env(
+                    "MINDCORE_FRAME_TEST_AUTH_NOW",
+                    authorization_time.to_rfc3339(),
+                )
+                .output()
+                .unwrap();
+            assert!(
+                child.status.success(),
+                "{}",
+                String::from_utf8_lossy(&child.stderr)
+            );
+            let output = String::from_utf8(child.stdout).unwrap();
+            let bytes = output
+                .split("FRAME_BYTES=")
+                .nth(1)
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap();
+            assert_eq!(
+                bytes.as_bytes(),
+                serde_json::to_vec(&before_expiry).unwrap()
+            );
+        }
+        frame_request.watermark = Some(before_expiry.watermark.clone());
+        *clock.0.lock().unwrap() = now + chrono::Duration::seconds(5);
+        let repeated = absent
+            .assemble_mind_frame(&owner, &frame_request, &deps, now, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_vec(&before_expiry).unwrap(),
+            serde_json::to_vec(&repeated).unwrap()
+        );
+        let handle_replay = ok(handle
+            .assemble_mind_frame(&frame_request, &deps, now, None)
+            .await);
+        assert_eq!(
+            serde_json::to_vec(&before_expiry).unwrap(),
+            serde_json::to_vec(&handle_replay).unwrap()
+        );
+        *clock.0.lock().unwrap() = expiry + chrono::Duration::seconds(1);
+        assert!(matches!(
+            absent.assemble_mind_frame(&owner, &frame_request, &deps, now, None).await,
+            Err(SpiError::Settlement(refusal)) if refusal.code == SpokeRejectCode::NotAuthorized
+        ));
+        assert!(matches!(
+            handle.assemble_mind_frame(&frame_request, &deps, now, None).await,
+            SpokeResult::Reject(refusal) if refusal.code == SpokeRejectCode::NotAuthorized
+        ));
+        let watermark = frame_request.watermark.take();
+        assert!(matches!(
+            absent.assemble_mind_frame(&owner, &frame_request, &deps, now, None).await,
+            Err(SpiError::Settlement(refusal)) if refusal.code == SpokeRejectCode::NotAuthorized
+        ));
+        frame_request.watermark = watermark;
+        *clock.0.lock().unwrap() = now;
+        sqlx::query("UPDATE memory_grants SET revoked_at = ? WHERE space_id = ?")
+            .bind(now.to_rfc3339())
+            .bind(created.id.as_str())
+            .execute(&authority.pool)
+            .await
+            .unwrap();
+        assert!(matches!(
+            absent.assemble_mind_frame(&owner, &frame_request, &deps, now, None).await,
+            Err(SpiError::Settlement(refusal)) if refusal.code == SpokeRejectCode::NotAuthorized
+        ));
+        sqlx::query(
+            "UPDATE memory_grants SET expires_at = NULL, revoked_at = NULL WHERE space_id = ?",
+        )
+        .bind(created.id.as_str())
+        .execute(&authority.pool)
+        .await
+        .unwrap();
+        frame_request.watermark = Some(frame.watermark.clone());
+        frame_request.watermark.as_mut().unwrap().knowledge_rev += 1;
+        assert!(matches!(
+            absent.assemble_mind_frame(&owner, &frame_request, &deps, now, None).await,
+            Err(SpiError::Settlement(refusal)) if refusal.code == SpokeRejectCode::RevisionConflict
+        ));
+        frame_request.watermark = None;
+        for (sql, budget) in [
+            (
+                "UPDATE knowledge_rev SET rev = rev + 1 WHERE id = 1 AND ? IS NOT NULL",
+                1000,
+            ),
+            (
+                "UPDATE knowledge_rev SET rev = rev + 1 WHERE id = 1 AND ? IS NOT NULL",
+                1,
+            ),
+            (
+                "UPDATE memory_grants SET revision = revision + 1 WHERE space_id = ?",
+                1000,
+            ),
+            (
+                "UPDATE memory_grants SET revision = revision + 1 WHERE space_id = ?",
+                1,
+            ),
+            (
+                "UPDATE memory_grants SET revoked_at = '2020-01-01T00:00:00Z' WHERE space_id = ?",
+                1000,
+            ),
+            (
+                "UPDATE memory_grants SET revoked_at = '2020-01-01T00:00:00Z' WHERE space_id = ?",
+                1,
+            ),
+        ] {
+            frame_request.budget = budget;
+            let moving =
+                SpiMindWorkflows::new(MemoryWorkflowBinding::new(authority.pool.clone(), false))
+                    .with_frame_session(Arc::new(MovingSession {
+                        inner: session.clone(),
+                        pool: authority.pool.clone(),
+                        sql,
+                        admissions: std::sync::atomic::AtomicUsize::new(0),
+                    }));
+            assert!(moving
+                .assemble_mind_frame(&owner, &frame_request, &deps, now, None)
+                .await
+                .is_err());
+            sqlx::query("UPDATE memory_grants SET revoked_at = NULL WHERE space_id = ?")
+                .bind(created.id.as_str())
+                .execute(&authority.pool)
+                .await
+                .unwrap();
+        }
+        let new_doc = DocumentRef {
+            collection: collection.clone(),
+            entry_id: "unprojected.doc".into(),
+        };
+        let attempt = documents.begin_attempt().await.unwrap();
+        let candidate = documents.stage(StageRequest {
+            document: &new_doc,
+            path: "docs/unprojected.md",
+            bytes: b"---\ncanonical_path: docs/unprojected.md\nsummary: Unprojected\n---\n\n# Unprojected\n",
+            expected_base: None,
+            attempt: &attempt,
+        }).await.unwrap();
+        frame_request.budget = 1000;
+        let moving =
+            SpiMindWorkflows::new(MemoryWorkflowBinding::new(authority.pool.clone(), false))
+                .with_frame_session(Arc::new(PublishingSession {
+                    inner: session.clone(),
+                    documents: documents.clone(),
+                    attempt,
+                    candidate,
+                    after_admission: true,
+                    admissions: std::sync::atomic::AtomicUsize::new(0),
+                }));
+        assert!(matches!(
+            moving.assemble_mind_frame(&owner, &frame_request, &deps, now, None).await,
+            Err(SpiError::Settlement(refusal)) if refusal.code == SpokeRejectCode::RevisionConflict
+        ));
+        for (version, budget) in [(1, 1000), (2, 1)] {
+            let attempt = documents.begin_attempt().await.unwrap();
+            let candidate = documents.stage(StageRequest {
+                document: &doc,
+                path: "docs/frame.md",
+                bytes: b"---\ncanonical_path: docs/frame.md\nsummary: Frame\n---\n\n# Frame\n\n## Rule {#rule kind=rule}\n\nKeep this.\n\n## Note {#note kind=note}\n\nvisible frame knowledge\n",
+                expected_base: Some(version),
+                attempt: &attempt,
+            }).await.unwrap();
+            frame_request.budget = budget;
+            let moving =
+                SpiMindWorkflows::new(MemoryWorkflowBinding::new(authority.pool.clone(), false))
+                    .with_frame_session(Arc::new(PublishingSession {
+                        inner: session.clone(),
+                        documents: documents.clone(),
+                        attempt,
+                        candidate,
+                        after_admission: false,
+                        admissions: std::sync::atomic::AtomicUsize::new(0),
+                    }));
+            assert!(moving
+                .assemble_mind_frame(&owner, &frame_request, &deps, now, None)
+                .await
+                .is_err());
+        }
+        frame_request.budget = 1000;
+        let failing = SpiMindWorkflows::new(failing_binding)
+            .with_frame_session(Arc::new(VerifiedSession(session.clone(), true)));
+        let workflows = SpiMindWorkflows::new(binding)
+            .with_frame_session(Arc::new(VerifiedSession(session.clone(), false)));
+        frame_request.budget = 1;
+        let overflow = failing
+            .assemble_mind_frame(&owner, &frame_request, &deps, now, None)
+            .await
+            .unwrap();
+        assert!(
+            overflow.completeness_flags.rule_overflow && overflow.completeness_flags.overflow_halt
+        );
+        assert!(overflow.m2.is_empty());
+        assert_eq!(overflow.m1, frame.m1);
+        assert!(overflow
+            .completeness_flags
+            .truncated
+            .iter()
+            .any(|marker| marker == "unavailable:memory-anchor-enumeration"));
+        frame_request.budget = 1000;
+        assert!(matches!(
+            failing.assemble_mind_frame(&owner, &frame_request, &deps, now, None).await,
+            Err(SpiError::InvalidInput(message)) if message == "memory verifier failed"
+        ));
+        let direct = workflows
+            .assemble_mind_frame(&owner, &frame_request, &deps, now, None)
+            .await
+            .unwrap();
+        assert!(direct.m2.iter().any(|item| matches!(item, FrameItem::Memory { body, anchor, .. } if body["text"] == "visible frame memory" && anchor["source_id"] == "docs/frame-capture")));
+        assert!(!direct
+            .completeness_flags
+            .unanchored
+            .contains(&frame.watermark.memory_snapshot[0].0));
+        let identity = mindcore_spi::EmbeddingIdentity {
+            provider_id: "test".into(),
+            model_id: "frame".into(),
+            model_version: "1".into(),
+            dim: 2,
+        };
+        frame_request.retrieval.query = Some(mindcore_spi::retrieval::VectorQuery {
+            identity: identity.clone(),
+            vector: vec![1.0, 0.0],
+        });
+        let before_fill = workflows
+            .assemble_mind_frame(&owner, &frame_request, &deps, now, None)
+            .await
+            .unwrap();
+        let hash = ok(mindcore_sqlite::vectors::identity_hash(
+            &identity.provider_id,
+            &identity.model_id,
+            &identity.model_version,
+            identity.dim,
+        ));
+        let (record_id, revision) = before_fill.watermark.memory_snapshot[0].clone();
+        ok(mindcore_sqlite::vectors::upsert_record_vector(
+            &authority.pool,
+            &record_id,
+            &hash,
+            revision,
+            &[1.0, 0.0],
+        )
+        .await);
+        frame_request.watermark = Some(before_fill.watermark);
+        assert!(matches!(
+            workflows.assemble_mind_frame(&owner, &frame_request, &deps, now, None).await,
+            Err(SpiError::Settlement(refusal)) if refusal.code == SpokeRejectCode::RevisionConflict
+        ));
+        frame_request.watermark = None;
+        let moving_vectors =
+            SpiMindWorkflows::new(MemoryWorkflowBinding::new(authority.pool.clone(), false))
+                .with_frame_session(Arc::new(FillingSession {
+                    inner: Arc::new(VerifiedSession(session.clone(), false)),
+                    pool: authority.pool.clone(),
+                    hash: hash.clone(),
+                    record_id,
+                    revision,
+                    admissions: std::sync::atomic::AtomicUsize::new(0),
+                }));
+        assert!(matches!(
+            moving_vectors.assemble_mind_frame(&owner, &frame_request, &deps, now, None).await,
+            Err(SpiError::Settlement(refusal)) if refusal.code == SpokeRejectCode::RevisionConflict
+        ));
+        frame_request.watermark = None;
+        frame_request.retrieval.query = None;
+        let original_provenance: String =
+            sqlx::query_scalar("SELECT provenance_json FROM memory_records WHERE space_id = ?")
+                .bind(created.id.as_str())
+                .fetch_one(&authority.pool)
+                .await
+                .unwrap();
+        sqlx::query("UPDATE memory_records SET provenance_json = json_set(provenance_json, '$.anchors[0].source_id', 'missing-source') WHERE space_id = ?")
+            .bind(created.id.as_str()).execute(&authority.pool).await.unwrap();
+        let rejected = workflows
+            .assemble_mind_frame(&owner, &frame_request, &deps, now, None)
+            .await
+            .unwrap();
+        assert!(!rejected
+            .m2
+            .iter()
+            .any(|item| matches!(item, FrameItem::Memory { .. })));
+        assert_eq!(
+            rejected.completeness_flags.unanchored,
+            frame.completeness_flags.unanchored
+        );
+        sqlx::query("UPDATE memory_records SET provenance_json = ? WHERE space_id = ?")
+            .bind(original_provenance)
+            .bind(created.id.as_str())
+            .execute(&authority.pool)
+            .await
+            .unwrap();
+        let template: String = sqlx::query_scalar(
+            "SELECT payload FROM knowledge_entries WHERE collection = ? AND entry_id = ?",
+        )
+        .bind(&collection)
+        .bind(&created.carrier_entry_id)
+        .fetch_one(&authority.pool)
+        .await
+        .unwrap();
+        sqlx::query("WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i < 513) \
+            INSERT INTO knowledge_entries (collection, entry_id, revision, payload, created_at, updated_at) \
+            SELECT ?, 'frame-soft-' || i, 1, json_set(?, '$.entry_id', 'frame-soft-' || i, '$.entry_type', 'note'), '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z' FROM n")
+            .bind(&collection).bind(&template).execute(&authority.pool).await.unwrap();
+        let large = workflows
+            .assemble_mind_frame(&owner, &frame_request, &deps, now, None)
+            .await
+            .unwrap();
+        assert!(!large.completeness_flags.overflow_halt);
+        frame_request.budget = 1;
+        let large_halted = workflows
+            .assemble_mind_frame(&owner, &frame_request, &deps, now, None)
+            .await
+            .unwrap();
+        assert!(large_halted.completeness_flags.overflow_halt);
+        assert_eq!(large_halted.m1, large.m1);
+        frame_request.budget = 1000;
+        sqlx::query(
+            "DELETE FROM knowledge_entries WHERE collection = ? AND entry_id LIKE 'frame-soft-%'",
+        )
+        .bind(&collection)
+        .execute(&authority.pool)
+        .await
+        .unwrap();
+        for (id, anchor) in [
+            ("missing-anchor", Value::Null),
+            (
+                "invalid-anchor",
+                json!({"schema_version": 1, "source_id": "source", "extensions": {"mindcore": {}}}),
+            ),
+            (
+                "valid-anchor",
+                json!({"schema_version": 1, "source_id": "source", "extensions": {"mindcore": {"quote_span": {
+                    "version": 1, "section_id": "section", "byte_start": 0, "byte_end": 5,
+                    "span_digest": &blake3::hash(b"hello").to_hex().to_string()[..32]
+                }}}}),
+            ),
+            (
+                "invalid-range",
+                json!({"schema_version": 1, "source_id": "source", "extensions": {"mindcore": {"quote_span": {
+                    "version": 1, "section_id": "section", "byte_start": 5, "byte_end": 5,
+                    "span_digest": "0123456789abcdef0123456789abcdef"
+                }}}}),
+            ),
+            (
+                "wrong-source",
+                json!({"schema_version": 1, "source_id": "missing-source", "extensions": {"mindcore": {"quote_span": {
+                    "version": 1, "section_id": "section", "byte_start": 0, "byte_end": 5,
+                    "span_digest": &blake3::hash(b"hello").to_hex().to_string()[..32]
+                }}}}),
+            ),
+            (
+                "wrong-digest",
+                json!({"schema_version": 1, "source_id": "source", "extensions": {"mindcore": {"quote_span": {
+                    "version": 1, "section_id": "section", "byte_start": 0, "byte_end": 5,
+                    "span_digest": "0123456789abcdef0123456789abcdef"
+                }}}}),
+            ),
+            (
+                "unavailable-source",
+                json!({"schema_version": 1, "source_id": "unavailable-source", "extensions": {"mindcore": {"quote_span": {
+                    "version": 1, "section_id": "section", "byte_start": 0, "byte_end": 5,
+                    "span_digest": &blake3::hash(b"hello").to_hex().to_string()[..32]
+                }}}}),
+            ),
+        ] {
+            let mut payload: Value = serde_json::from_str(&template).unwrap();
+            payload["entry_id"] = json!(id);
+            payload["entry_type"] = json!("rule");
+            payload["source_anchor"] = anchor;
+            sqlx::query("INSERT INTO knowledge_entries (collection, entry_id, revision, payload, created_at, updated_at) VALUES (?, ?, 1, ?, '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z')")
+                .bind(&collection).bind(id).bind(payload.to_string()).execute(&authority.pool).await.unwrap();
+            if id == "valid-anchor" {
+                let verified = workflows
+                    .assemble_mind_frame(&owner, &frame_request, &deps, now, None)
+                    .await
+                    .unwrap();
+                assert!(verified.m1.iter().any(|rule| rule.entry_id == id));
+                assert!(matches!(
+                    absent.assemble_mind_frame(&owner, &frame_request, &deps, now, None).await,
+                    Err(SpiError::Settlement(reject)) if reject.code == spoke_operations::SpokeRejectCode::CapabilityPortMissing
+                        && reject.message.contains("UNANCHORED_HARD_RULE")
+                ));
+            } else if id == "unavailable-source" {
+                assert!(matches!(
+                    workflows.assemble_mind_frame(&owner, &frame_request, &deps, now, None).await,
+                    Err(SpiError::InvalidInput(message)) if message == "source unavailable"
+                ));
+            } else {
+                assert!(matches!(
+                    workflows.assemble_mind_frame(&owner, &frame_request, &deps, now, None).await,
+                    Err(SpiError::InvalidInput(message)) if message.contains("UNANCHORED_HARD_RULE") && message.contains(id)
+                ));
+            }
+            sqlx::query("DELETE FROM knowledge_entries WHERE collection = ? AND entry_id = ?")
+                .bind(&collection)
+                .bind(id)
+                .execute(&authority.pool)
+                .await
+                .unwrap();
+        }
+        let reversed = workflows
+            .assemble_mind_frame(&owner, &frame_request, &deps, now, Some(&Reverse))
+            .await
+            .unwrap();
+        assert_eq!(reversed.m1, direct.m1);
+        assert_eq!(reversed.mod_hints, ["reverse"]);
+        assert!(direct.mod_hints.is_empty());
+        assert_eq!(
+            reversed.m2,
+            direct.m2.iter().rev().cloned().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            reversed.completeness_flags.suppressed,
+            direct.completeness_flags.suppressed
+        );
+        assert!(matches!(
+            workflows.assemble_mind_frame(&owner, &frame_request, &deps, now, Some(&Inject)).await,
+            Err(SpiError::InvalidInput(message)) if message.contains("RETRIEVAL_MOD_OUTSIDE_CANDIDATES")
+        ));
+        frame_request
+            .host_ext
+            .insert("decision".into(), json!(true));
+        assert!(matches!(
+            workflows.assemble_mind_frame(&owner, &frame_request, &deps, now, None).await,
+            Err(SpiError::InvalidInput(message)) if message.contains("HOST_EXT_DECISION_BEARING")
+        ));
+        frame_request.host_ext.clear();
+        let (record_id, provenance): (String, String) = sqlx::query_as(
+            "SELECT record_id, provenance_json FROM memory_records WHERE space_id = ?",
+        )
+        .bind(created.id.as_str())
+        .fetch_one(&authority.pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE memory_records SET provenance_json = json_set(provenance_json, '$.anchors', json('[]')) WHERE record_id = ?")
+            .bind(&record_id).execute(&authority.pool).await.unwrap();
+        frame_request.budget = 1;
+        let halted = workflows
+            .assemble_mind_frame(&owner, &frame_request, &deps, now, Some(&Inject))
+            .await
+            .unwrap();
+        assert!(halted.completeness_flags.rule_overflow);
+        assert!(halted.completeness_flags.overflow_halt);
+        assert_eq!(halted.m1, direct.m1);
+        assert!(halted.m2.is_empty());
+        assert!(halted.completeness_flags.unanchored.contains(&record_id));
+        sqlx::query("UPDATE memory_records SET provenance_json = ? WHERE record_id = ?")
+            .bind(provenance)
+            .bind(&record_id)
+            .execute(&authority.pool)
+            .await
+            .unwrap();
+        assert!(!halted.completeness_flags.overflowed_rule_ids.is_empty());
+        assert_eq!(halted.completeness_flags.overflow_budget, 1);
+        assert_eq!(
+            halted.completeness_flags.token_meter.m1,
+            halted.completeness_flags.overflow_needed_tokens
+        );
+        assert_eq!(halted.completeness_flags.token_meter.total, 1);
+        frame_request.budget = direct
+            .m1
+            .iter()
+            .map(|rule| serde_json::to_string(rule).unwrap().len())
+            .sum::<usize>()
+            + frame_request.mind_id.len()
+            + frame_request.scene_ctx.len();
+        let squeezed = workflows
+            .assemble_mind_frame(&owner, &frame_request, &deps, now, None)
+            .await
+            .unwrap();
+        assert!(!squeezed.completeness_flags.overflow_halt);
+        assert!(squeezed.m2.is_empty());
+        assert!(squeezed.completeness_flags.truncated.len() > 1);
+        frame_request.budget += 40;
+        frame_request.min_reserve = 40;
+        let reserved = workflows
+            .assemble_mind_frame(&owner, &frame_request, &deps, now, None)
+            .await
+            .unwrap();
+        assert_eq!(reserved.completeness_flags.token_meter.m2_remain, 0);
+        assert!(reserved.m2.is_empty());
+        frame_request.min_reserve = 0;
+        frame_request.budget -= 40;
+        frame_request.budget -= 1;
+        assert!(matches!(
+            workflows.assemble_mind_frame(&owner, &frame_request, &deps, now, None).await,
+            Err(SpiError::InvalidInput(message)) if message.contains("FRAME_MANDATORY_BUDGET_EXCEEDED")
+        ));
+        frame_request.budget = 1000;
+        assert_eq!(providers.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(frame
+            .completeness_flags
+            .truncated
+            .iter()
+            .any(|marker| marker == "unavailable:anchor-validation"));
+        assert!(frame
+            .completeness_flags
+            .truncated
+            .iter()
+            .any(|marker| marker == "unavailable:revision-tail"));
+        assert!(!frame.completeness_flags.conflict_pending);
+        sqlx::query("INSERT INTO supersedes_index VALUES (?, 'frame.doc', 'rule', 'frame-conflict-a', ?, 'frame.doc', 'note')")
+            .bind(&collection).bind(&collection).execute(&authority.pool).await.unwrap();
+        let suppressed = workflows
+            .assemble_mind_frame(&owner, &frame_request, &deps, now, None)
+            .await
+            .unwrap();
+        assert!(suppressed
+            .completeness_flags
+            .suppressed
+            .contains(&json!([collection, "frame.doc", "rule"]).to_string()));
+        assert!(!suppressed
+            .m1
+            .iter()
+            .any(|rule| rule.section_id.as_deref() == Some("rule")));
+        frame_request.budget = frame_request.mind_id.len() + frame_request.scene_ctx.len() - 1;
+        assert!(matches!(
+            workflows.assemble_mind_frame(&owner, &frame_request, &deps, now, None).await,
+            Err(SpiError::InvalidInput(message)) if message.contains("FRAME_MANDATORY_BUDGET_EXCEEDED")
+        ));
+        frame_request.budget = 1000;
+        sqlx::query("INSERT INTO supersedes_index VALUES (?, 'frame.doc', 'rule', 'frame-conflict-b', ?, 'frame.doc', 'rule')")
+            .bind(&collection).bind(&collection).execute(&authority.pool).await.unwrap();
+        let conflict_frame = workflows
+            .assemble_mind_frame(&owner, &frame_request, &deps, now, None)
+            .await
+            .unwrap();
+        assert!(conflict_frame.completeness_flags.conflict_pending);
+        assert_eq!(
+            conflict_frame.completeness_flags.conflict_ids,
+            vec![
+                json!([collection, "frame.doc", "note"]).to_string(),
+                json!([collection, "frame.doc", "rule"]).to_string(),
+            ]
+        );
+        assert!(!conflict_frame
+            .m1
+            .iter()
+            .any(|rule| rule.section_id.as_deref() == Some("rule")));
+        let outsider: Principal =
+            serde_json::from_value(json!({"principal_id": "outsider", "extensions": {}})).unwrap();
+        assert!(
+            matches!(workflows.assemble_mind_frame(&outsider, &frame_request, &deps, now, None).await,
+            Err(SpiError::Settlement(refusal)) if refusal.code == SpokeRejectCode::NotAuthorized)
+        );
+        frame_request.mind_id = "another-mind";
+        assert_eq!(
+            reject_code(
+                handle
+                    .assemble_mind_frame(&frame_request, &deps, now, None)
+                    .await
+            ),
+            SpokeRejectCode::InvalidInput
+        );
+        frame_request.memory = serde_json::from_value(json!({
+            "space_id": "another-mind", "subject_id": SUBJECT,
+            "selection": {"mode": "subject_all"}, "budget": {"max_items": 10}
+        }))
+        .unwrap();
+        assert!(
+            matches!(workflows.assemble_mind_frame(&owner, &frame_request, &deps, now, None).await,
+            Err(SpiError::Settlement(refusal)) if refusal.code == SpokeRejectCode::NotAuthorized)
+        );
+    }
 }

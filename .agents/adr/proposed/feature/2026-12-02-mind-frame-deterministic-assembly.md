@@ -1,6 +1,6 @@
 # ADR: MindFrame is assembled by a zero-provider deterministic kernel path, separate from recall_context
 
-Status: proposed — the assembly, its watermark and its completeness flags do not exist; the pure scoring split and the in-process entry point are built in Phase 1A, and the latency target is unmeasured until Track U runs
+Status: proposed — an authenticated in-process baseline returns frames, watermarks and partial completeness flags; it implements the hard reserve, `M2` packing, watermark replay refusal and optimistic (non-atomic) release revalidation. `M_delta` revision tail, the full completeness flag set and latency remain proposed/unmeasured until Track U runs.
 Date: 2026-12-02
 Scope: The `assemble_mind_frame` contract — its inputs, the one `RetrievalMod` seam, the slot map onto the Knowledge, Memory and Cognition ledgers, the zero-provider fast path, the determinism conditions, the watermark, `completeness_flags`, the `host_ext` audit rule, the delivery forms that reach it before the gate, and the Track U suite that verifies it
 Related: `2026-12-02-generic-core-and-consumer-boundary.md`, `2026-12-02-zero-mod-core-kernel-boundary.md`, `2026-12-02-mindframe-consumption-and-delivery-contract.md`, `2026-12-02-soft-procedure-slot.md`, `2026-12-02-host-profile-contract.md`, `2026-12-02-mod-lifecycle-and-data-sovereignty.md`, `2026-12-02-end-to-end-knowledge-lifecycle.md`, `2026-12-02-consumption-acceptance-and-evaluation.md`, `2026-12-02-knowledge-production-and-admission.md`, `2026-12-02-batch-production-and-capability-degrade.md`, `2026-12-02-hard-constraint-reserve-and-rule-overflow.md`, `2026-12-02-read-path-supersession-and-revocation.md`, `2026-12-02-provenance-anchors-across-kmc.md`, `2026-12-02-stage-1-paired-benchmark-and-stop-or-go-gate.md`, `2026-12-02-gated-knowledge-lifecycle-after-s5.md`, `2026-12-02-production-hardening-and-data-control.md`, `2026-11-27-hybrid-knowledge-index-strategy.md`, `2026-11-27-dual-store-knowledge-boundary.md`, `2026-11-25-three-delivery-forms.md`, `2026-11-27-per-document-versioning.md`, `2026-12-02-active-recall-router-capability.md`, `2026-12-02-recall-envelope-short-id-validation.md`, `2026-12-02-dual-speed-recall-orchestration.md`
@@ -12,6 +12,13 @@ The only context surface is `tools.mindcore.recall_context`. It ranks one memory
 The product direction needs a different object: a frame with fixed slots, a reproducible watermark, completeness flags, and a local assembly latency inside a 5–15 ms band. Four things are undecided in the written algorithm and each one blocks a test. The slot-to-ledger map is undefined — where a memory record renders, whether Cognition has a slot, and which fusion applies to which ledger. "100% reproducible" collides with validity windows, because two assemblies at different instants read different states. The latency target collides with S5's read discipline, where a read that names a document projects it to head first. And only one delivery form can reach a pack today, while three forms reach one kernel.
 
 ## Proposal
+
+The in-process entry binds an authenticated `FrameSession`: the session generates section and
+Fact admission and exposes only admitted rule reads, scoped retrieval and authorized memory.
+Memory recall uses the explicit subject and selection in `MemoryRecallRequest`; its live records
+carry content, revision and anchor into `FrameItem::Memory`. The session supplies stored vectors
+under the requested identity to the pure scorer, without invoking a provider. The process-wide
+workflow and unauthenticated Mind handle have no session and refuse frame assembly.
 
 **Inputs.**
 
@@ -83,7 +90,7 @@ It lists only the documents the frame read, plus one revision for the Facts: `kn
 | `conflict_pending`, `conflict_ids[]` | a suppression was undecidable; the named items were packed on neither side |
 | `suppressed[]` | the superseded items removed from the candidate set |
 | `unanchored[]` | the items refused for a missing or unverifiable anchor |
-| `truncated[]` | the ranked items that did not fit `B_m2_remain`; after the gate, the oversized-procedure descriptor carrying its complete pinned handle (`2026-12-02-soft-procedure-slot.md`) |
+| `truncated[]` | budget-dropped ranked items; every successful frame also seeds the fixed markers `unavailable:anchor-validation`, `unavailable:revision-tail` and `unavailable:source-bytes`, and a halted frame adds `unavailable:memory-anchor-enumeration`. These are fixed capability markers, not per-item absence signals; `unavailable:revision-tail` reports that the `M_delta` revision tail is not delivered in this baseline and is removed when Track U delivers it. After the gate, the oversized-procedure descriptor carrying its complete pinned handle (`2026-12-02-soft-procedure-slot.md`) |
 | `token_meter` | tokens per slot, `B_total`, `B_min_reserve`, `B_m2_remain` |
 
 **`host_ext` audit rule.** The kernel accepts an empty `host_ext` or one whose keys are on the Phase 1A allowlist (`correlation_id`, `timestamp`), records the keys on `host_ext_keys`, reads none of the values for any decision, and refuses any other key with `HOST_EXT_DECISION_BEARING`. The key names no consumer: the first consumer passes its own identifier as the correlation id (`2026-12-02-generic-core-and-consumer-boundary.md`). Refusal over silent ignoring: a consumer whose guard logic was dropped must find out, not proceed as if it ran.

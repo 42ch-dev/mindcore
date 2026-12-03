@@ -9,7 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::future::{poll_fn, Future};
 use std::num::NonZeroUsize;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -104,6 +104,15 @@ pub struct RecordFill {
 #[async_trait]
 #[allow(clippy::too_many_arguments)]
 pub trait WorkflowBinding: Send + Sync {
+    /// Admit a frame request before any frame dependency can be read.
+    async fn admit_frame(&self, _principal: &Principal, _mind_id: &str) -> Result<(), SpiError> {
+        Err(SpiError::Settlement(SpokeReject {
+            code: SpokeRejectCode::CapabilityPortMissing,
+            message: "frame admission is unavailable on this workflow binding".to_owned(),
+            details: None,
+        }))
+    }
+
     /// Read the current authorized snapshot for `request`.
     async fn recall_snapshot(
         &self,
@@ -408,6 +417,7 @@ pub struct CitedRecord {
 /// The workflow engine over one [`WorkflowBinding`].
 pub struct SpiMindWorkflows {
     binding: Box<dyn WorkflowBinding>,
+    frame_session: Option<Arc<dyn crate::frame::FrameSession>>,
     /// The one recent validated query vector: replaced, never grown. A recall
     /// installs it only after it reauthorized the page, and [`Self::retire_identity`]
     /// clears it.
@@ -433,10 +443,17 @@ impl SpiMindWorkflows {
     pub fn new(binding: impl WorkflowBinding + 'static) -> Self {
         Self {
             binding: Box::new(binding),
+            frame_session: None,
             query_slot: Mutex::new(None),
             #[cfg(test)]
             query_slot_probes: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    /// Bind frame assembly to an authenticated session.
+    pub fn with_frame_session(mut self, session: Arc<dyn crate::frame::FrameSession>) -> Self {
+        self.frame_session = Some(session);
+        self
     }
 
     /// How many recalls have looked the in-memory query slot up.
@@ -1113,6 +1130,43 @@ impl MindWorkflows for SpiMindWorkflows {
         caps: &MindCapabilities<'_>,
     ) -> Result<DeliberateOutcome, SpiError> {
         SpiMindWorkflows::deliberate(self, principal, request, lens, caps).await
+    }
+
+    async fn assemble_mind_frame(
+        &self,
+        principal: &Principal,
+        request: &crate::FrameRequest<'_>,
+        _deps: &crate::FrameDeps<'_>,
+        now: chrono::DateTime<chrono::Utc>,
+        retrieval_mod: Option<&dyn crate::RetrievalMod>,
+    ) -> Result<crate::MindFrame, SpiError> {
+        if self.frame_session.is_none() {
+            self.binding.admit_frame(principal, request.mind_id).await?;
+        }
+        if request.memory.space_id.as_str() != request.mind_id {
+            return Err(SpiError::InvalidInput(
+                "frame memory request must name the frame Mind".to_owned(),
+            ));
+        }
+        let session = self.frame_session.as_ref().ok_or_else(|| {
+            SpiError::Settlement(SpokeReject {
+                code: SpokeRejectCode::CapabilityPortMissing,
+                message: "an authenticated frame session is required".to_owned(),
+                details: None,
+            })
+        })?;
+        if serde_json::to_value(principal)
+            .map_err(|error| SpiError::InvalidInput(error.to_string()))?
+            != serde_json::to_value(session.principal())
+                .map_err(|error| SpiError::InvalidInput(error.to_string()))?
+        {
+            return Err(SpiError::Settlement(SpokeReject {
+                code: SpokeRejectCode::NotAuthorized,
+                message: "frame principal does not match the authenticated session".to_owned(),
+                details: None,
+            }));
+        }
+        crate::frame::assemble_session(session.as_ref(), request, now, retrieval_mod).await
     }
 }
 
@@ -2179,9 +2233,7 @@ impl SpiMindWorkflows {
             vectors.push(vector);
         }
 
-        let scores = hybrid_scores(&texts, query, &query_vector, &vectors);
-        let mut order: Vec<usize> = (0..records.len()).collect();
-        order.sort_by(|&left, &right| scores[right].total_cmp(&scores[left]));
+        let order = score(&texts, query, &query_vector, &vectors);
         let mut records = reorder(records, &order);
         if let Some(reasoner) = caps.reasoner {
             let permutation = reasoner_permutation(reasoner, query, &records).await?;
@@ -2226,6 +2278,19 @@ fn checked_vectors(
         }
     }
     Ok(vectors)
+}
+
+/// Rank the supplied texts and vectors by descending hybrid score, preserving ties.
+pub(crate) fn score(
+    texts: &[&str],
+    query: &str,
+    query_vector: &[f32],
+    vectors: &[Option<Vec<f32>>],
+) -> Vec<usize> {
+    let scores = hybrid_scores(texts, query, query_vector, vectors);
+    let mut order: Vec<usize> = (0..texts.len()).collect();
+    order.sort_by(|&left, &right| scores[right].total_cmp(&scores[left]));
+    order
 }
 
 /// `0.5 × normalised_BM25 + 0.5 × (1 + cosine)/2` over the page only.
@@ -2435,14 +2500,14 @@ fn serialized_len<T: Serialize>(item: &T) -> Result<usize, SpiError> {
         .map_err(|error| SpiError::InvalidInput(error.to_string()))
 }
 
-fn record_id(record: &RetainedRecord) -> &str {
+pub(crate) fn record_id(record: &RetainedRecord) -> &str {
     match record {
         RetainedRecord::LiveRecord(record) => record.record_id.as_str(),
         RetainedRecord::TombstonedRecord(record) => record.record_id.as_str(),
     }
 }
 
-fn record_revision(record: &RetainedRecord) -> u64 {
+pub(crate) fn record_revision(record: &RetainedRecord) -> u64 {
     match record {
         RetainedRecord::LiveRecord(record) => record.revision.get(),
         RetainedRecord::TombstonedRecord(record) => record.revision.get(),
@@ -2700,6 +2765,21 @@ mod tests {
             0,
             "a refused page never looks the query slot up"
         );
+    }
+
+    #[test]
+    fn score_preserves_legacy_stable_order() {
+        let texts = ["same text", "same text", "unrelated"];
+        let vectors = vec![
+            Some(vec![1.0, 0.0]),
+            Some(vec![1.0, 0.0]),
+            Some(vec![0.0, 1.0]),
+        ];
+        let scores = hybrid_scores(&texts, "same", &[1.0, 0.0], &vectors);
+        let mut legacy: Vec<usize> = (0..texts.len()).collect();
+        legacy.sort_by(|&left, &right| scores[right].total_cmp(&scores[left]));
+        assert_eq!(score(&texts, "same", &[1.0, 0.0], &vectors), legacy);
+        assert_eq!(legacy, [0, 1, 2]);
     }
 
     /// A caller that passes fewer vectors than texts gets a defined score

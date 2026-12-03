@@ -47,6 +47,14 @@ Fact state, and the live predicate is read by the knowledge face and the narrow 
 `supersedes_index`, derived state in `DERIVED_SET` rebuilt from the retained lineage records like
 every other derived row.
 
+Frame section admission uses the same collection catch-up and lineage refresh before inventorying
+projected sections. An applicable hard rule additionally requires cursor agreement and the
+published document's matching version and commit before its bytes are read. Authenticated frame
+sessions use these generated decisions for rule loading and non-hard retrieval.
+Frame watermarks carry the collection's projection cursors. Release repeats admission and rule
+loading, comparing the resulting cursors and rules; Git publication can still race these separate
+reads, so this is optimistic revalidation rather than a cross-store transaction.
+
 ### 1.2 The cursor
 
 A cursor names exactly one document and exactly one version:

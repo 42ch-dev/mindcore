@@ -194,6 +194,21 @@ impl MindWorkflows for MockWorkflows {
     ) -> Result<DeliberateOutcome, SpiError> {
         unimplemented!("conformance stub")
     }
+
+    async fn assemble_mind_frame(
+        &self,
+        _principal: &Principal,
+        _request: &mindcore_spi::FrameRequest<'_>,
+        _deps: &mindcore_spi::FrameDeps<'_>,
+        _now: chrono::DateTime<chrono::Utc>,
+        _retrieval_mod: Option<&dyn mindcore_spi::RetrievalMod>,
+    ) -> Result<mindcore_spi::MindFrame, SpiError> {
+        Err(SpiError::Settlement(spoke_operations::SpokeReject {
+            code: spoke_operations::SpokeRejectCode::CapabilityPortMissing,
+            message: "frame session unavailable".into(),
+            details: None,
+        }))
+    }
 }
 
 #[test]

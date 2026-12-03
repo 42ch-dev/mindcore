@@ -83,11 +83,21 @@ pub async fn authorize_knowledge(
     space: &SpaceId,
     capabilities: &[&str],
 ) -> SpokeResult<()> {
+    authorize_knowledge_at(tx, principal, space, capabilities, Utc::now()).await
+}
+
+/// Authorize using a trusted host-supplied instant.
+pub async fn authorize_knowledge_at(
+    tx: &mut Transaction<'_, Sqlite>,
+    principal: &str,
+    space: &SpaceId,
+    capabilities: &[&str],
+    now: chrono::DateTime<Utc>,
+) -> SpokeResult<()> {
     let rows = match mindcore_sqlite::decodable_grants(tx, space, Some(principal)).await {
         Ok(rows) => rows,
         Err(_) => return storage_unavailable(),
     };
-    let now = Utc::now();
     let grants = match admission::live_wire_grants(&rows, now) {
         Ok(grants) => grants,
         Err(_) => return storage_unavailable(),
@@ -528,13 +538,16 @@ impl MindKnowledgePort {
             SpokeResult::Ok(store) => store,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let outcome = match catchup::catch_up_collection(
-            &admitted.authority.pool,
-            store.as_ref(),
-            collection,
-        )
-        .await
-        {
+        Self::ensure_collection(&admitted.authority.pool, store.as_ref(), collection).await
+    }
+
+    /// Bring a tenant collection's projection and derived lineage up to its published heads.
+    pub async fn ensure_collection(
+        pool: &sqlx::SqlitePool,
+        store: &mindcore_knowledge::store::GitDocumentStore,
+        collection: &str,
+    ) -> SpokeResult<()> {
+        let outcome = match catchup::catch_up_collection(pool, store, collection).await {
             SpokeResult::Ok(outcome) => outcome,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
@@ -562,16 +575,11 @@ impl MindKnowledgePort {
         // obligation. A pass that failed after committing an advance left a row in
         // `projection_refresh_pending`, and only a refresh that reads the table discharges it —
         // this walk finding every head `Current` means no *new* advance, never no debt.
-        match evidence::refresh(
-            &admitted.authority.pool,
-            store.as_ref(),
-            &advanced,
-            |document, version| {
-                let pool = admitted.authority.pool.clone();
-                let document = document.clone();
-                async move { evidence::projected_shape(&pool, &document, version).await }
-            },
-        )
+        match evidence::refresh(pool, store, &advanced, |document, version| {
+            let pool = pool.clone();
+            let document = document.clone();
+            async move { evidence::projected_shape(&pool, &document, version).await }
+        })
         .await
         {
             SpokeResult::Ok(rebuilt) => {

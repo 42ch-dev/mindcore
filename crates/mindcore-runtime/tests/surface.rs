@@ -192,6 +192,26 @@ fn expect_ok<T>(result: SpokeResult<T>, context: &str) -> T {
     }
 }
 
+#[tokio::test]
+async fn surface_does_not_resolve_a_principal_or_open_a_tenant() {
+    let Fixture {
+        _dir: dir,
+        store,
+        tenants,
+    } = Fixture::open().await;
+    let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
+    let serve = MindcoreServe::new(store, tenants, repos, false, |_| Ok(()));
+    let mut options = faces(metadata("runtime"));
+    options.principals = Arc::new(|_| panic!("surface must not resolve a peer"));
+    expect_ok(serve.surface(options).await, "assemble surface");
+    assert_eq!(
+        std::fs::read_dir(dir.path().join("authority/tenants"))
+            .unwrap()
+            .count(),
+        0
+    );
+}
+
 /// The three Mind tools and their judgment family are the only served capabilities: no knowledge,
 /// history or adoption face is composed, so none is advertised and none is served.
 #[tokio::test]

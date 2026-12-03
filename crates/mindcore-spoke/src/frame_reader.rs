@@ -9,14 +9,12 @@
 //! with its stored payload and its `source_anchor` exactly as stored, so the anchor round-trips
 //! and a packed item can be walked back to the bytes it came from.
 //!
-//! **Fact admission belongs to the frame pack.** The reader returns every live rule Fact as
-//! stored; the pack that receives them applies the caller's Fact admission, so this module never
-//! decides whether a returned Fact may enter a frame.
+//! Fact admission is independent of section suppression and is enforced at this reader boundary.
 //!
 //! **Suppression is the caller's decision.** A reserved-kind section is returned only when the
 //! caller's [`RuleSuppression`] says it is applicable. A section a valid successor retires, or one
 //! the caller is not admitted to, is dropped; a section whose suppression is undecidable is not
-//! returned as applicable and is named in [`HardRules::conflicts`], so the assembly caller can set
+//! returned as applicable and is named in [`RuleSet::conflicts`], so the assembly caller can set
 //! `conflict_pending` (HCR:35,85; RPS). The trait keeps this module independent of the lineage
 //! index: the T-W-backed implementation is supplied by the frame assembly that owns migration
 //! `0008`'s tables.
@@ -37,6 +35,7 @@
 
 use std::collections::BTreeMap;
 
+use mindcore_spi::frame::{FrameAdmission, RuleConflict, RuleFact, RuleSection, RuleSet};
 use mindcore_spi::knowledge::{DocumentRef, DocumentStore, DocumentVersion};
 use mindcore_spi::retrieval::{
     RuleSuppression, RuleVersionFence, Suppression, HARD_RULE_ENTRY_TYPE, HARD_RULE_KINDS,
@@ -45,50 +44,37 @@ use serde_json::Value;
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
 use sqlx::{Row, SqlitePool};
 
-/// One reserved-kind section, hydrated at the pinned projection version.
-#[derive(Clone, Debug, PartialEq)]
-pub struct RuleSection {
-    pub collection: String,
-    pub entry_id: String,
-    pub section_id: String,
-    pub kind: String,
-    /// The projection version the bytes were read at.
-    pub version: u64,
-    /// The section's bytes, hashed to the row's `span_digest` on the way out.
-    pub bytes: Vec<u8>,
+/// Reads the published version and commit from one document history snapshot.
+pub struct StoreRuleVersionFence<'a> {
+    pub documents: &'a dyn DocumentStore,
 }
 
-/// One live Fact whose payload carries the reserved `entry_type`.
-///
-/// It is returned as stored and unadmitted: the frame pack applies the caller's Fact admission.
-#[derive(Clone, Debug, PartialEq)]
-pub struct RuleFact {
-    pub collection: String,
-    pub entry_id: String,
-    /// The stored `source_anchor`, unchanged; `None` when the payload carries none.
-    pub source_anchor: Option<Value>,
-    /// The whole stored payload, so a frame carries the Fact as stored.
-    pub payload: Value,
-}
-
-/// One reserved-kind section whose suppression could not be decided.
-///
-/// It is excluded from [`HardRules::sections`]: an undecidable rule is not applicable. The
-/// assembly caller reports it (HCR's `conflict_pending`) instead of packing it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RuleConflict {
-    pub collection: String,
-    pub entry_id: String,
-    pub section_id: String,
-}
-
-/// Every applicable hard rule of one collection, plus the rules it could not decide.
-#[derive(Clone, Debug, PartialEq)]
-pub struct HardRules {
-    pub collection: String,
-    pub sections: Vec<RuleSection>,
-    pub facts: Vec<RuleFact>,
-    pub conflicts: Vec<RuleConflict>,
+#[async_trait::async_trait]
+impl RuleVersionFence for StoreRuleVersionFence<'_> {
+    async fn head(&self, collection: &str, entry_id: &str) -> SpokeResult<mindcore_spi::RuleHead> {
+        let document = DocumentRef {
+            collection: collection.to_owned(),
+            entry_id: entry_id.to_owned(),
+        };
+        match self.documents.changes(&document).await {
+            Ok(history) => match history.into_iter().last() {
+                Some(head) if !head.deleted => SpokeResult::Ok(mindcore_spi::RuleHead {
+                    version: head.version,
+                    commit: head.commit.0,
+                }),
+                _ => spoke_reject(
+                    SpokeRejectCode::InternalError,
+                    "the rule document has no live published head",
+                    None,
+                ),
+            },
+            Err(_) => spoke_reject(
+                SpokeRejectCode::InternalError,
+                "the rule document's published head is unavailable",
+                None,
+            ),
+        }
+    }
 }
 
 /// The reserved-kind sections of one collection, with the document row and its cursor.
@@ -108,14 +94,10 @@ LEFT JOIN projection_cursors c ON c.collection = d.collection AND c.entry_id = d
 WHERE s.collection = ?1 AND s.kind IN ('rule', 'rule.waivable') \
 ORDER BY s.entry_id, s.byte_start, s.section_id";
 
-/// The live Facts of one collection whose payload carries the reserved `entry_type`.
-///
-/// The liveness predicate is the read path's: a superseded row is retired, and a revoked row is
-/// not loaded even though its row and payload stay (RPS). `revoked_at` arrives with migration
-/// `0008`, which this database carries.
+/// Candidate Facts are filtered by the caller's admitted read set, including supersession.
 const RULE_FACTS: &str = "\
-SELECT collection, entry_id, payload FROM knowledge_entries \
-WHERE collection = ?1 AND superseded_by IS NULL AND revoked_at IS NULL \
+SELECT collection, entry_id, revision, payload FROM knowledge_entries \
+WHERE collection = ?1 AND revoked_at IS NULL \
   AND json_extract(payload, '$.entry_type') = ?2 \
 ORDER BY entry_id";
 
@@ -127,9 +109,9 @@ pub async fn load_hard_rules(
     pool: &SqlitePool,
     store: &dyn DocumentStore,
     collection: &str,
-    suppression: &dyn RuleSuppression,
+    admission: &FrameAdmission,
     fence: &dyn RuleVersionFence,
-) -> SpokeResult<HardRules> {
+) -> SpokeResult<RuleSet> {
     let rows = match sqlx::query(RULE_SECTIONS)
         .bind(collection)
         .fetch_all(pool)
@@ -153,7 +135,7 @@ pub async fn load_hard_rules(
         // only. A suppressed or unadmitted section is skipped before its version, cursor or bytes
         // are read, so a hidden document's projection state is neither exposed nor allowed to
         // refuse an otherwise valid load.
-        match suppression.decide(collection, &entry_id, &section_id).await {
+        match admission.decide(collection, &entry_id, &section_id).await {
             SpokeResult::Ok(Suppression::Applicable) => {}
             SpokeResult::Ok(Suppression::Suppressed) => continue,
             SpokeResult::Ok(Suppression::Conflict) => {
@@ -284,7 +266,24 @@ pub async fn load_hard_rules(
     };
     let mut facts = Vec::new();
     for row in &rows {
+        let entry_id: String = row.get("entry_id");
+        if !admission.fact_admitted(collection, &entry_id) {
+            continue;
+        }
         let payload: String = row.get("payload");
+        let revision: i64 = row.get("revision");
+        if !admission.fact_matches(
+            collection,
+            &entry_id,
+            revision,
+            blake3::hash(payload.as_bytes()).as_bytes(),
+        ) {
+            return spoke_reject(
+                SpokeRejectCode::InternalError,
+                "the admitted rule fact changed",
+                None,
+            );
+        }
         let payload: Value = match serde_json::from_str(&payload) {
             Ok(payload) => payload,
             Err(error) => {
@@ -297,15 +296,27 @@ pub async fn load_hard_rules(
             .cloned();
         facts.push(RuleFact {
             collection: row.get("collection"),
-            entry_id: row.get("entry_id"),
+            entry_id,
             source_anchor,
             payload,
         });
     }
+    if facts.len()
+        != admission
+            .facts
+            .keys()
+            .filter(|(c, _)| c == collection)
+            .count()
+    {
+        return spoke_reject(
+            SpokeRejectCode::InternalError,
+            "the admitted rule fact changed",
+            None,
+        );
+    }
 
-    SpokeResult::Ok(HardRules {
-        collection: collection.to_string(),
-        sections,
+    SpokeResult::Ok(RuleSet {
+        rules: sections,
         facts,
         conflicts,
     })

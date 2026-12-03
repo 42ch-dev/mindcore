@@ -9,8 +9,10 @@ publish = false
 
 [dependencies]
 async-trait.workspace = true
+blake3 = "1"
 chrono.workspace = true
 mindcore-base = { path = "../mindcore-base" }
+mindcore-knowledge = { path = "../mindcore-knowledge" }
 mindcore-sqlite = { path = "../mindcore-sqlite" }
 mindcore-spi = { path = "../mindcore-spi" }
 mindcore-spoke = { path = "../mindcore-spoke" }
@@ -26,5 +28,6 @@ tokio = { workspace = true, features = ["sync", "time"] }
 base64 = "0.23"
 ed25519-dalek = "3"
 serde_jcs = "0.4"
+serde_json = { workspace = true, features = ["raw_value"] }
 tempfile = "3.27.0"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

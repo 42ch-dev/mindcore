@@ -13,15 +13,14 @@ use sqlx::{Row, SqlitePool};
 use tempfile::TempDir;
 
 use mindcore_knowledge::{CanonicalCompiler, VERSION};
+use mindcore_spi::frame::{FrameAdmission, RuleConflict, RuleFact, RuleSection, RuleSet};
 use mindcore_spi::knowledge::{
     Compilation, Compiler, DocumentRef, DocumentStore, MemoryDocumentStore, StageRequest,
 };
 use mindcore_spi::retrieval::{
     RuleHead, RuleSuppression, RuleVersionFence, Suppression, HARD_RULE_ENTRY_TYPE,
 };
-use mindcore_spoke::frame_reader::{
-    load_hard_rules, HardRules, RuleConflict, RuleFact, RuleSection,
-};
+use mindcore_spoke::frame_reader::{load_hard_rules, StoreRuleVersionFence};
 use mindcore_sqlite::projection::{
     replace_document, DocumentIndexRow, DocumentRow, ProjectionRows, SectionIndexRow, SectionRow,
 };
@@ -97,6 +96,77 @@ impl RuleVersionFence for SyntheticFence {
                 }),
         )
     }
+}
+
+#[tokio::test]
+async fn store_fence_tracks_the_published_commit_and_version() {
+    let documents = MemoryDocumentStore::new();
+    let document = DocumentRef {
+        collection: "mind_a".to_owned(),
+        entry_id: "rules".to_owned(),
+    };
+    let fence = StoreRuleVersionFence {
+        documents: &documents,
+    };
+    assert!(matches!(
+        fence.head("mind_a", "rules").await,
+        SpokeResult::Reject(_)
+    ));
+    let attempt = documents.begin_attempt().await.unwrap();
+    let first = documents
+        .stage(StageRequest {
+            document: &document,
+            path: "docs/rules.md",
+            bytes: BYTES,
+            expected_base: None,
+            attempt: &attempt,
+        })
+        .await
+        .unwrap();
+    documents.publish(&attempt, &first).await.unwrap();
+    let second = documents
+        .stage(StageRequest {
+            document: &document,
+            path: "docs/rules.md",
+            bytes: b"new rules",
+            expected_base: Some(1),
+            attempt: &attempt,
+        })
+        .await
+        .unwrap();
+    documents.publish(&attempt, &second).await.unwrap();
+    assert!(matches!(
+        fence.head("mind_a", "rules").await,
+        SpokeResult::Ok(head) if head.version == 2 && head.commit == second.commit.0
+    ));
+}
+
+#[tokio::test]
+async fn rule_reader_rejects_projection_from_another_commit_at_the_same_version() {
+    let temp = TempDir::new().unwrap();
+    let store = store(&temp).await;
+    let pool = store.pool();
+    let documents = MemoryDocumentStore::new();
+    let version = publish(&documents, "mind_a", "spec.rules").await;
+    seed(
+        &pool,
+        &rows("mind_a", "spec.rules", version, BYTES, &compile()),
+    )
+    .await;
+    let fence = StoreRuleVersionFence {
+        documents: &documents,
+    };
+    assert!(matches!(
+        load_hard_rules(
+            &pool,
+            &documents,
+            "mind_a",
+            &admission(&pool, "mind_a", &SyntheticSuppression::new()).await,
+            &fence,
+        )
+        .await,
+        SpokeResult::Reject(_)
+    ));
 }
 
 async fn store(temp: &TempDir) -> MindStore {
@@ -229,27 +299,71 @@ async fn entry(
     .expect("the fixture entry");
 }
 
+async fn admission(
+    pool: &SqlitePool,
+    collection: &str,
+    suppression: &dyn RuleSuppression,
+) -> FrameAdmission {
+    let mut admission = FrameAdmission::default();
+    let sections = sqlx::query("SELECT entry_id, section_id FROM sections WHERE collection = ?")
+        .bind(collection)
+        .fetch_all(pool)
+        .await
+        .unwrap();
+    for row in sections {
+        let entry: String = row.get("entry_id");
+        let section: String = row.get("section_id");
+        let decision = match suppression.decide(collection, &entry, &section).await {
+            SpokeResult::Ok(value) => value,
+            SpokeResult::Reject(error) => panic!("{error:?}"),
+        };
+        admission
+            .sections
+            .insert((collection.to_string(), entry, section), decision);
+    }
+    let facts = sqlx::query(
+        "SELECT entry_id, revision, payload FROM knowledge_entries WHERE collection = ? \
+         AND superseded_by IS NULL AND revoked_at IS NULL AND json_extract(payload, '$.entry_type') = 'rule'",
+    )
+    .bind(collection)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    for row in facts {
+        let payload: String = row.get("payload");
+        admission.facts.insert(
+            (collection.to_string(), row.get("entry_id")),
+            (
+                row.get("revision"),
+                *blake3::hash(payload.as_bytes()).as_bytes(),
+            ),
+        );
+    }
+    admission
+}
+
 async fn load(
     pool: &SqlitePool,
     store: &MemoryDocumentStore,
     collection: &str,
     suppression: &dyn RuleSuppression,
-) -> HardRules {
-    match load_hard_rules(pool, store, collection, suppression, &SyntheticFence::new()).await {
+) -> RuleSet {
+    let admission = admission(pool, collection, suppression).await;
+    match load_hard_rules(pool, store, collection, &admission, &SyntheticFence::new()).await {
         SpokeResult::Ok(rules) => rules,
         SpokeResult::Reject(reject) => panic!("the rules were refused: {reject:?}"),
     }
 }
 
-fn expect_rule_section<'a>(rules: &'a HardRules, section_id: &str) -> &'a RuleSection {
+fn expect_rule_section<'a>(rules: &'a RuleSet, section_id: &str) -> &'a RuleSection {
     rules
-        .sections
+        .rules
         .iter()
         .find(|section| section.section_id == section_id)
         .unwrap_or_else(|| panic!("{section_id} was loaded with the rules"))
 }
 
-fn expect_rule_fact<'a>(rules: &'a HardRules, entry_id: &str) -> &'a RuleFact {
+fn expect_rule_fact<'a>(rules: &'a RuleSet, entry_id: &str) -> &'a RuleFact {
     rules
         .facts
         .iter()
@@ -274,8 +388,7 @@ async fn hard_rule_sections_are_loaded_whole_at_the_pinned_version() {
     .await;
 
     let rules = load(&pool, &documents, "mind_a", &SyntheticSuppression::new()).await;
-    assert_eq!(rules.collection, "mind_a");
-    assert_eq!(rules.sections.len(), 2, "{:?}", rules.sections);
+    assert_eq!(rules.rules.len(), 2, "{:?}", rules.rules);
     assert!(rules.conflicts.is_empty());
     for section in &compiled.sections {
         if !matches!(section.kind.as_str(), "rule" | "rule.waivable") {
@@ -291,7 +404,7 @@ async fn hard_rule_sections_are_loaded_whole_at_the_pinned_version() {
         );
     }
     assert!(rules
-        .sections
+        .rules
         .iter()
         .all(|section| section.section_id != "note"));
 }
@@ -319,7 +432,7 @@ async fn a_section_whose_bytes_do_not_hash_to_its_digest_is_refused() {
         &pool,
         &documents,
         "mind_a",
-        &SyntheticSuppression::new(),
+        &admission(&pool, "mind_a", &SyntheticSuppression::new()).await,
         &SyntheticFence::new(),
     )
     .await
@@ -360,7 +473,7 @@ async fn a_stale_or_missing_cursor_refuses_the_load_by_name() {
         &pool,
         &documents,
         "mind_a",
-        &SyntheticSuppression::new(),
+        &admission(&pool, "mind_a", &SyntheticSuppression::new()).await,
         &SyntheticFence::new(),
     )
     .await
@@ -382,7 +495,7 @@ async fn a_stale_or_missing_cursor_refuses_the_load_by_name() {
         &pool,
         &documents,
         "mind_a",
-        &SyntheticSuppression::new(),
+        &admission(&pool, "mind_a", &SyntheticSuppression::new()).await,
         &SyntheticFence::new(),
     )
     .await
@@ -427,7 +540,7 @@ async fn a_rule_behind_the_published_head_refuses_the_load_by_name() {
         &pool,
         &documents,
         "mind_a",
-        &SyntheticSuppression::new(),
+        &admission(&pool, "mind_a", &SyntheticSuppression::new()).await,
         &advanced,
     )
     .await
@@ -455,7 +568,7 @@ async fn a_rule_behind_the_published_head_refuses_the_load_by_name() {
         &pool,
         &documents,
         "mind_a",
-        &SyntheticSuppression::new(),
+        &admission(&pool, "mind_a", &SyntheticSuppression::new()).await,
         &rewritten,
     )
     .await
@@ -473,11 +586,8 @@ async fn a_rule_behind_the_published_head_refuses_the_load_by_name() {
 
     // The published head naming the projected version and commit keeps the pinned hydration.
     let rules = load(&pool, &documents, "mind_a", &SyntheticSuppression::new()).await;
-    assert_eq!(rules.sections.len(), 2, "{:?}", rules.sections);
-    assert!(rules
-        .sections
-        .iter()
-        .all(|section| section.version == version));
+    assert_eq!(rules.rules.len(), 2, "{:?}", rules.rules);
+    assert!(rules.rules.iter().all(|section| section.version == version));
 }
 
 /// The freshness fence sits behind the suppression decision: a hidden rule document whose head
@@ -506,18 +616,19 @@ async fn a_hidden_rule_behind_the_head_neither_refuses_nor_leaks_into_the_load()
     let suppression = SyntheticSuppression::new()
         .with("spec.hidden", "keep", Suppression::Suppressed)
         .with("spec.hidden", "optional", Suppression::Conflict);
-    let rules = match load_hard_rules(&pool, &documents, "mind_a", &suppression, &fence).await {
+    let admission = admission(&pool, "mind_a", &suppression).await;
+    let rules = match load_hard_rules(&pool, &documents, "mind_a", &admission, &fence).await {
         SpokeResult::Ok(rules) => rules,
         SpokeResult::Reject(reject) => panic!("a hidden stale head refused the load: {reject:?}"),
     };
     assert_eq!(
-        rules.sections.len(),
+        rules.rules.len(),
         2,
         "the admitted rule document loads whole: {:?}",
-        rules.sections
+        rules.rules
     );
     assert!(rules
-        .sections
+        .rules
         .iter()
         .all(|section| section.entry_id == "spec.a"));
     assert_eq!(
@@ -552,11 +663,11 @@ async fn a_valid_successor_suppresses_the_old_rule() {
     assert!(rules.conflicts.is_empty());
     assert!(
         rules
-            .sections
+            .rules
             .iter()
             .all(|section| section.section_id != "keep"),
         "the superseded rule is not loaded: {:?}",
-        rules.sections
+        rules.rules
     );
     expect_rule_section(&rules, "optional");
 }
@@ -591,18 +702,18 @@ async fn an_unadmitted_stale_rule_neither_refuses_nor_leaks_into_the_load() {
     let rules = load(&pool, &documents, "mind_a", &suppression).await;
     assert!(rules.conflicts.is_empty());
     assert_eq!(
-        rules.sections.len(),
+        rules.rules.len(),
         2,
         "the admitted rule document loads whole: {:?}",
-        rules.sections
+        rules.rules
     );
     assert!(
         rules
-            .sections
+            .rules
             .iter()
             .all(|section| section.entry_id == "spec.a"),
         "no hidden section is exposed: {:?}",
-        rules.sections
+        rules.rules
     );
     assert!(
         !format!("{rules:?}").contains("spec.hidden"),
@@ -629,11 +740,11 @@ async fn a_conflicting_suppression_is_reported_not_returned() {
     let rules = load(&pool, &documents, "mind_a", &suppression).await;
     assert!(
         rules
-            .sections
+            .rules
             .iter()
             .all(|section| section.section_id != "keep"),
         "a conflicted rule is not applicable: {:?}",
-        rules.sections
+        rules.rules
     );
     assert_eq!(
         rules.conflicts,
@@ -737,6 +848,157 @@ async fn a_fact_anchor_round_trips_unchanged() {
     assert_eq!(fact.payload, payload);
 }
 
+#[tokio::test]
+async fn fact_admission_is_independent_of_section_suppression() {
+    let temp = TempDir::new().unwrap();
+    let store = store(&temp).await;
+    let pool = store.pool();
+    let documents = MemoryDocumentStore::new();
+    let version = publish(&documents, "mind_a", "spec.rules").await;
+    seed(
+        &pool,
+        &rows("mind_a", "spec.rules", version, BYTES, &compile()),
+    )
+    .await;
+    entry(
+        &pool,
+        "mind_a",
+        "spec.rules",
+        json!({
+            "entry_type": HARD_RULE_ENTRY_TYPE, "source_anchor": {"secret": true}
+        }),
+        None,
+    )
+    .await;
+    let mut decision = admission(&pool, "mind_a", &SyntheticSuppression::new()).await;
+    let admitted = decision
+        .facts
+        .remove(&("mind_a".into(), "spec.rules".into()))
+        .unwrap();
+    let result = load_hard_rules(
+        &pool,
+        &documents,
+        "mind_a",
+        &decision,
+        &SyntheticFence::new(),
+    )
+    .await;
+    assert!(
+        matches!(&result, SpokeResult::Ok(rules) if !rules.rules.is_empty() && rules.facts.is_empty())
+    );
+    decision
+        .facts
+        .insert(("mind_a".into(), "spec.rules".into()), admitted);
+    decision
+        .sections
+        .values_mut()
+        .for_each(|value| *value = Suppression::Suppressed);
+    let result = load_hard_rules(
+        &pool,
+        &documents,
+        "mind_a",
+        &decision,
+        &SyntheticFence::new(),
+    )
+    .await;
+    assert!(
+        matches!(&result, SpokeResult::Ok(rules) if rules.rules.is_empty() && rules.facts.len() == 1)
+    );
+
+    sqlx::query("UPDATE knowledge_entries SET payload = json_set(payload, '$.disclosure', 'owner-private'), revision = revision + 1 WHERE collection = 'mind_a' AND entry_id = 'spec.rules'")
+        .execute(&pool).await.unwrap();
+    assert!(matches!(
+        load_hard_rules(
+            &pool,
+            &documents,
+            "mind_a",
+            &decision,
+            &SyntheticFence::new()
+        )
+        .await,
+        SpokeResult::Reject(_)
+    ));
+}
+
+#[tokio::test]
+async fn admitted_fact_changed_to_non_rule_or_deleted_refuses() {
+    let temp = TempDir::new().unwrap();
+    let store = store(&temp).await;
+    let pool = store.pool();
+    let documents = MemoryDocumentStore::new();
+    entry(
+        &pool,
+        "mind_a",
+        "rule.keep",
+        json!({"entry_type": HARD_RULE_ENTRY_TYPE, "canonical_name": "keep"}),
+        None,
+    )
+    .await;
+    let decision = admission(&pool, "mind_a", &SyntheticSuppression::new()).await;
+    assert!(matches!(
+        load_hard_rules(&pool, &documents, "mind_a", &decision, &SyntheticFence::new()).await,
+        SpokeResult::Ok(rules) if rules.facts.len() == 1 && rules.facts[0].entry_id == "rule.keep"
+    ));
+    sqlx::query("UPDATE knowledge_entries SET revoked_at = '2026-12-02T00:00:00Z' WHERE collection = 'mind_a' AND entry_id = 'rule.keep'")
+        .execute(&pool).await.unwrap();
+    assert!(matches!(
+        load_hard_rules(
+            &pool,
+            &documents,
+            "mind_a",
+            &decision,
+            &SyntheticFence::new()
+        )
+        .await,
+        SpokeResult::Reject(_)
+    ));
+    sqlx::query("UPDATE knowledge_entries SET revoked_at = NULL WHERE collection = 'mind_a' AND entry_id = 'rule.keep'")
+        .execute(&pool).await.unwrap();
+    sqlx::query("UPDATE knowledge_entries SET payload = json_set(payload, '$.entry_type', 'note'), revision = revision + 1 WHERE collection = 'mind_a' AND entry_id = 'rule.keep'")
+        .execute(&pool).await.unwrap();
+    assert!(matches!(
+        load_hard_rules(
+            &pool,
+            &documents,
+            "mind_a",
+            &decision,
+            &SyntheticFence::new()
+        )
+        .await,
+        SpokeResult::Reject(_)
+    ));
+    entry(
+        &pool,
+        "mind_a",
+        "rule.delete",
+        json!({"entry_type": HARD_RULE_ENTRY_TYPE, "canonical_name": "delete"}),
+        None,
+    )
+    .await;
+    let decision = admission(&pool, "mind_a", &SyntheticSuppression::new()).await;
+    assert!(matches!(
+        load_hard_rules(&pool, &documents, "mind_a", &decision, &SyntheticFence::new()).await,
+        SpokeResult::Ok(rules) if rules.facts.len() == 1 && rules.facts[0].entry_id == "rule.delete"
+    ));
+    sqlx::query(
+        "DELETE FROM knowledge_entries WHERE collection = 'mind_a' AND entry_id = 'rule.delete'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert!(matches!(
+        load_hard_rules(
+            &pool,
+            &documents,
+            "mind_a",
+            &decision,
+            &SyntheticFence::new()
+        )
+        .await,
+        SpokeResult::Reject(_)
+    ));
+}
+
 /// The reader names one collection: a rule section and a rule Fact of another collection are
 /// never read (the admitted primary collection is the only candidate set before S6).
 #[tokio::test]
@@ -765,9 +1027,9 @@ async fn the_reader_names_one_collection_and_reads_nothing_outside_it() {
 
     let rules = load(&pool, &documents, "mind_a", &SyntheticSuppression::new()).await;
     assert!(rules
-        .sections
+        .rules
         .iter()
         .all(|section| section.collection == "mind_a" && section.entry_id == "spec.a"));
     assert!(rules.facts.iter().all(|fact| fact.collection == "mind_a"));
-    assert!(!rules.sections.is_empty() && !rules.facts.is_empty());
+    assert!(!rules.rules.is_empty() && !rules.facts.is_empty());
 }
