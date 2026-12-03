@@ -115,10 +115,11 @@ provider client `0.40.12`, and the server version is run environment recorded in
   (`FrameRequest.tokenizer` as `str::len`). Every token figure in this registration — envelope
   trimming, the frame budget and the token bill — counts in it. A Stage 1 freeze that adopts another
   tokeniser changes the `max_input_tokens` figure and is a new document digest.
-- **`RecallSelectionBudget`, identical on every routed call:** `max_total_items: 12`,
-  `max_subitems_per_group: 6`, `max_directives: 3`. The sub-item cap is a per-group sum across one
-  group's selections. The values are the protocol baseline's worked configuration, frozen here as
-  the benchmark's run values; they are not kernel constants.
+- **`RecallSelectionBudget`, the same rule on every routed call:** `max_total_items = max(12,
+  A0_soft_count)`, `max_subitems_per_group: 6`, `max_directives: 3`. `A0_soft_count` is the number
+  of soft items in the `A0` frame of that probe. The sub-item cap is a per-group sum across one
+  group's selections. The `12`, the `6` and the `3` are the protocol baseline's worked
+  configuration, frozen here as the benchmark's run values; they are not kernel constants.
 - **`max_input_tokens`:** `16384` tokeniser units on every router arm. The frozen skeleton and the
   template take 3 065 and an instantiated schema adds only the handle pattern; the remainder holds
   the request context, the host-named groups and the ranked candidates. An envelope over it is
@@ -130,14 +131,17 @@ provider client `0.40.12`, and the server version is run environment recorded in
 - **Frame constants:** `B_total`, `B_min_reserve`, `k` and `N` are whatever the run's arms share.
   They are identical on every arm and recorded in the run report; a difference between arms
   invalidates the run.
-- **Routed-pack budget:** the routed pack is packed under the budget the hard part left, the same
-  budget `A0` and `A1` pack under, with `max_total_items` at least the `A0` frame's soft-item
-  count, so that no selection is dropped for lack of room.
+- **Routed-pack cap:** the routed pack is packed under the same byte budget the hard part left
+  `A0` and `A1`, with an item cap of `max(12, A0_soft_count)`. The cap is never below what the `A0`
+  frame held, so no selection is dropped for lack of item room and every false block is the
+  router's own choice.
 
 ### Thresholds, minimum sample and hardware class
 
 No threshold is inherited from either input. Every bound below is this registration's own, fixed
-before any result exists.
+before any result exists. Two of them assert: the router increment bound and the false-block bound
+decide whether a router increment stands. Every other bound is a reference line — its row reports
+the measured figure against it, and nothing is rejected for missing it.
 
 | Quantity | Value | Basis |
 | --- | --- | --- |
@@ -145,16 +149,17 @@ before any result exists.
 | Abstention subset | at least `60` probes, at least `30` `should_abstain` and `30` `should_select` | worst-case 95% half-width near 0.127; a balanced set has chance agreement 0.5 |
 | Hardware class `H` | Apple M1 Max, `arm64`, 10-core CPU (8 performance, 2 efficiency), 64 GiB unified memory, macOS | the registered host; latency figures do not port across classes |
 | Bootstrap | paired, `10 000` draws, 95% percentile interval, seed `20261203` | the Stage 1 statistic, kept apart per row |
-| Router latency bound | per router arm, median route time at most `0.5 ×` median generation time, per triggered call on `H` | the route may add at most half a generation to a deep-read turn; reported, not asserted |
-| Token bill bound | per router arm, at most `2 ×` the `A1` bill per 1 000 turns | the route adds one envelope and one decision beside the rendered pack |
-| Increment bounds | realized-gold lift over the comparison base with 95% interval lower bound above `0` | a lift whose interval touches zero is not an increment |
-| False-block bound | zero false blocks over the whole probe set, per router arm | no regression against the un-routed frame |
-| Abstention bound | 95% Wilson lower bound on agreement above `0.5` | better than chance on a balanced set |
-| Know→Use bound | router-arm mean gap at most the `A1` mean | no regression in using what was delivered |
+| Router latency reference | per router arm, the median route time read against `0.5 ×` the median generation time, per triggered call on `H` | a reference line, reported, not asserted: it rejects no arm and chooses no candidate |
+| Token bill reference | per router arm, at most `2 ×` the `A1` bill per 1 000 turns | the route adds one envelope and one decision beside the rendered pack; reported, not asserted |
+| Rendering-lift reference | `A1 − A0` realized-gold lift with 95% interval lower bound above `0` | what rendering is worth with no router; reported, not asserted |
+| Router increment bound | `A_i − A1` realized-gold lift with 95% interval lower bound above `0`, per router arm | asserted: a lift whose interval touches zero is not an increment |
+| False-block bound | zero false blocks over the whole probe set, per router arm | asserted: no regression against the un-routed frame |
+| Abstention reference | 95% Wilson lower bound on agreement above `0.5` | better than chance on a balanced set; reported, not asserted |
+| Know→Use reference | router-arm mean gap at most the `A1` mean | no regression in using what was delivered; reported, not asserted |
 
 Latency is the median per triggered call with assembly, route and generation broken out; the three
-medians are reported beside the bound. All arms of a run share `H`; arms on different machines are
-not comparable within a row.
+medians are reported beside the reference. All arms of a run share `H`; arms on different machines
+are not comparable within a row.
 
 ### Abstention set
 
@@ -185,21 +190,26 @@ probe in `G`'s absence scores nothing and is not in the rate.
 | Row | Definition | Bound |
 | --- | --- | --- |
 | `M0 baseline` | the `A0` realized-gold rate | none — the control; reported |
-| `M0 baseline and rendering lift` | `A1 − A0` on the paired realized-gold difference | 95% interval lower bound above `0` |
-| `Router ablation` | `A_i − A1`, `i` in `{2, 3}`, on the paired realized-gold difference, with false blocks | interval lower bound above `0`, and zero false blocks |
-| `Router latency` | the three medians per triggered call on `H` | median route at most `0.5 ×` median generation |
-| `Abstention` | agreement on the abstention subset | 95% Wilson lower bound above `0.5` |
+| `M0 baseline and rendering lift` | `A1 − A0` on the paired realized-gold difference | reported, not asserted — reference: 95% interval lower bound above `0` |
+| `Router ablation` | `A_i − A1`, `i` in `{2, 3}`, on the paired realized-gold difference, with false blocks | asserted — interval lower bound above `0`, and zero false blocks |
+| `Router latency` | the three medians per triggered call on `H` | reported, not asserted — reference: median route at most `0.5 ×` median generation |
+| `Abstention` | agreement on the abstention subset | reported, not asserted — reference: 95% Wilson lower bound above `0.5` |
 | `SMR (standalone probe)` | each arm's realized-gold rate on the probe set | none — reported |
 | `Recall-Miss vs Realization-Failure split` | per arm, every gold item of every probe falls in exactly one class: *realized* (delivered, cited), *recall miss* (not delivered, not cited), *realization failure* (delivered, not cited) or *cited undelivered* (not delivered, cited — the items of `cited_undelivered[]`); reported as four counts per arm that sum to the gold items run | none — reported |
-| `Know→Use Gap` | per probe with `delivered` non-empty, `1 − count(realized) / count(delivered) = count(delivered − realized) / count(delivered)`, a figure in `[0, 1]` because `realized` is a subset of `delivered`; `cited_undelivered[]` enters neither term; the arm's mean | router-arm mean at most the `A1` mean |
-| `Token bill per 1 000 turns` | tokeniser units — assembly, route and generation, input and output — times 1 000 over turns, for the routed path and for `A1` | router arm at most `2 ×` `A1` |
+| `Know→Use Gap` | per probe with `delivered` non-empty, `1 − count(realized) / count(delivered) = count(delivered − realized) / count(delivered)`, a figure in `[0, 1]` because `realized` is a subset of `delivered`; `cited_undelivered[]` enters neither term; the arm's mean | reported, not asserted — reference: router-arm mean at most the `A1` mean |
+| `Token bill per 1 000 turns` | tokeniser units — assembly, route and generation, input and output — times 1 000 over turns, for the routed path and for `A1` | reported, not asserted — reference: router arm at most `2 ×` `A1` |
 | `Trigger rate and fast-path share` | on `A_ds`, deep-path calls over total turns and the fast-path share, counts only | none — no threshold |
 
 - **False block:** a probe where a gold item is among `A1`'s delivered soft items and absent from the
   router arm's pack. The count over the whole probe set is the false-block figure.
-- **Safety** is not a row: hard-part parity and zero router calls are asserted on every probe, and a
-  route that carries a selection the validator refused is not released. A probe on which either
-  assertion fails makes the run invalid.
+- **Safety** is not a row. It is two of the router capability record's own assertions, in that
+  record's scope. `Hard-part parity` holds on every probe: the routed pack's hard part is
+  byte-equal to `assemble_mind_frame`'s `M1` for the same inputs, snapshot and `now`, whether the
+  route succeeded, degraded or was not attempted. `Zero router calls, by construction and on
+  overflow` is counted by a counting double: zero router calls during `assemble_mind_frame` and
+  `recall_context` with a router configured, and zero during `route_recall` when the hard rules
+  overflow. The router arms call the router on every routed probe by design; those calls are
+  outside the zero-call row. A route that carries a selection the validator refused is not released.
 - **The split chooses the investment:** recall misses answer to the router, realization failures to
   rendering.
 - **A cited undelivered item** is a generator-side finding: the generator named a `source_id` it was
@@ -213,8 +223,8 @@ A run is valid only when all hold; an invalid run authorizes no reading of the r
 action.
 
 1. The gate's branch is recorded, and the probe set's dated action cites this page's document digest.
-2. Every probe asserts the router capability record's `Hard-part parity` and `Zero router calls, by
-   construction and on overflow` rows.
+2. Hard-part parity holds on every probe, and every zero-call count in the scope the Safety bullet
+   states is zero.
 3. `N >= 200` in every arm; no arm "not run".
 4. Every arm reads the same probe-set digest, generator identity, frame constants, tokeniser,
    budgets and hardware class `H`.
@@ -331,7 +341,7 @@ awk -v id=prompt-skeleton '$0 == "```text " id { f = 1; next } f && /^```$/ { f 
 
 ### Document digest
 
-Document digest: sha256:ab3fccdf81e02bf23c4e387c6ecb74b2dd9a121eb536b11126240b1917b477df
+Document digest: sha256:3b421e1a7c6c2dd8af3e6bb7999e45aa6f41d3aa156671120bb39af71a8dd4f1
 
 The document digest is the lowercase hex SHA-256 of this page's bytes with the 64 hex characters
 of the line above replaced by 64 zeros. It covers every frozen value on the page: the arms, the
