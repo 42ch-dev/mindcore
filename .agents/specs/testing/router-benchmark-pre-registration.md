@@ -409,8 +409,6 @@ awk 'BEGIN { z = sprintf("%064d", 0) }
 
 ### Registration record
 
-- **Amendment, 2026-12-03 (digest correction):** the sealed Document digest line was stale after the wording correction; this entry re-seals the page. No frozen value or artefact changed by this line.
-
 - **Date:** 2026-12-03.
 - **Owner:** the architecture seat that authored this page.
 - **Action:** the router benchmark pre-registration is frozen before any router is built. Recorded
@@ -426,7 +424,7 @@ awk 'BEGIN { z = sprintf("%064d", 0) }
   had already changed in the rounds before that while the label still read `v1`, so `v2` re-seals
   the validator those checks describe and the accepted set and the sealed identity agree again;
   every router arm is *not yet ablated* again on every surface. This document-only change then
-  re-sealed this amendment text and the Document digest (`9f8aab95…` → `4c05502b…` → the value
+  re-sealed this amendment text and the Document digest (a stale digest line was corrected with no other change) (`9f8aab95…` → `4c05502b…` → the value
   sealed above); the four frozen artefacts and `contract_digest` are unchanged by it. Earlier
   rounds: the hardware class is a validity gate and `A_ds` reports the trigger rate and the
   fast-path share without being scored on the realized-gold rows; the baselines `A0`/`A1` are named
