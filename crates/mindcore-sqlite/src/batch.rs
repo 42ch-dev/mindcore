@@ -352,20 +352,34 @@ pub async fn declare_batch(
                 return SpokeResult::Ok(Declared::MechanismMismatch);
             }
             // The transfer takes the gate's released intent with the identity, in this same
-            // transaction: the row is the only thing that could re-admit the identity on the gate
-            // side, so once it is gone a gate invocation that already passed its declaration finds
-            // no record to advance and refuses, and one that comes later reads the transferred
-            // ownership. The row recorded a refused, unpublished operation — its receipt answered
-            // unknown and its claims were freed at the release — so removing it changes nothing
-            // the gate could still answer from.
-            let reclaimed =
-                sqlx::query("DELETE FROM write_intents WHERE principal_id = ? AND request_id = ?")
-                    .bind(declaration.principal_id)
-                    .bind(declaration.gate_request_id)
-                    .execute(&mut *transaction)
-                    .await;
-            if let Err(error) = reclaimed {
-                return internal(format!("the gate intent could not be reclaimed: {error}"));
+            // transaction. The row is **marked, not deleted**: `settled` is terminal, so a gate
+            // invocation that already passed its declaration can neither re-admit the released
+            // intent (`advance_intent` answers `None` for a terminal row) nor admit it fresh —
+            // the row still holds the request key, and `intent::admit` answers a key conflict.
+            // Its recorded receipt is the truth of a released submission: the operation settled
+            // unpublished, so the gate's receipt lookup answers `incomplete` with no outcomes —
+            // never a success a caller could mistake for a write.
+            let reclaimed = match sqlx::query(
+                "UPDATE write_intents SET state = 'settled', receipt = 'incomplete', \
+                 outcomes = '[]', updated_at = ? \
+                 WHERE principal_id = ? AND request_id = ? AND state = 'released'",
+            )
+            .bind(timestamp())
+            .bind(declaration.principal_id)
+            .bind(declaration.gate_request_id)
+            .execute(&mut *transaction)
+            .await
+            {
+                Ok(result) => result,
+                Err(error) => {
+                    return internal(format!("the gate intent could not be reclaimed: {error}"))
+                }
+            };
+            // The compare-and-set is the winner of the interleaving: a gate retry that re-admitted
+            // the intent moved it to `staging`, this update matches nothing, and the sequence —
+            // the losing side of exactly this race — refuses instead of writing.
+            if reclaimed.rows_affected() == 0 {
+                return SpokeResult::Ok(Declared::MechanismMismatch);
             }
             let transferred = sqlx::query(
                 "UPDATE batch_declarations SET mechanism = ? \
@@ -900,6 +914,26 @@ mod tests {
             .await),
             None
         );
+        // Nor can the gate admit the request fresh: the marked row still holds the request key.
+        let fresh = crate::entry::insert_intent(
+            &pool,
+            &NewIntent {
+                principal_id: "p",
+                request_id: "b.0",
+                session_id: "s",
+                request_digest: first,
+                tool: "knowledge-port",
+                compiler: "canonical-knowledge/2",
+                targets: &targets,
+                dependencies: &[],
+                lease_expires_at: "2026-12-03T00:00:00.000Z",
+            },
+        )
+        .await;
+        assert!(matches!(
+            fresh,
+            SpokeResult::Reject(reject) if reject.code == SpokeRejectCode::IdempotencyConflict
+        ));
         // The sequence owns the identity now: the gate refuses it, the sequence replays, and other
         // bytes still conflict.
         assert_eq!(

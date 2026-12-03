@@ -1211,7 +1211,12 @@ pub async fn documents(
     // whose gate invocation is between its declaration and its admission, and a released intent
     // cannot be re-admitted while a transfer owns the identity.
     let _execution = match document_submission_key(scope, identity) {
-        SpokeResult::Ok(key) => submit(key),
+        SpokeResult::Ok(key) => match submit(key) {
+            // A competing invocation of this identity is refused here, not silently proceeded
+            // past: the guard is what keeps one identity on one mechanism at a time.
+            SpokeResult::Ok(submission) => submission,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        },
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
     // The declaration is bound before the decision point, exactly as the fallback binds it before
@@ -1564,7 +1569,12 @@ pub async fn documents_fallback(
     // invocation at a time.
     #[allow(clippy::disallowed_methods)]
     let _execution = match document_submission_key(scope, identity) {
-        SpokeResult::Ok(key) => submit(key),
+        SpokeResult::Ok(key) => match submit(key) {
+            // A competing invocation of this identity is refused here, not silently proceeded
+            // past: the guard is what keeps one identity on one mechanism at a time.
+            SpokeResult::Ok(submission) => submission,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        },
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
     match split
