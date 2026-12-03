@@ -49,8 +49,8 @@ every other derived row.
 
 Frame section admission uses the same collection catch-up and lineage refresh before inventorying
 projected sections. An applicable hard rule additionally requires cursor agreement and the
-published document's matching version and commit before its bytes are read. Frame content release
-remains disabled.
+published document's matching version and commit before its bytes are read. Authenticated frame
+sessions use these generated decisions for rule loading and non-hard retrieval.
 
 ### 1.2 The cursor
 

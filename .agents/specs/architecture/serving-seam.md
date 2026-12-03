@@ -182,10 +182,12 @@ A stored document whose `content.structured` (or a pending `proposed.content.str
 
 The host's peer resolver supplies the `Principal` from the authenticated responder session, not from arguments. `ToolHandler` receives only JSON arguments, so a handler binds to its responder session (weak reference, no ownership cycle). Missing peer/principal is `NotAuthorized`. Do not share a handler closure bound to one session with a different session. Provider capabilities and `DomainLens` are host inputs. Workflows continue to enforce their own live memory/knowledge grants and settlement boundaries.
 
-The authenticated frame composition factory selects tenant authority and document storage from
-one repository cache after principal resolution. `MindcoreServe::surface` holds no frame
-composition, and existing workflow tools do not construct one. No SPOKE frame carrier is
-advertised; frame content remains unavailable.
+The authenticated frame session factory selects tenant authority and document storage from one
+repository cache after principal resolution. A session binds the authenticated principal and
+provides generated admission, rule, document, retrieval and authorized memory handles. The workflow
+ignores caller-supplied frame dependencies when a session is bound. `MindcoreServe::surface` holds
+no frame session, existing workflow tools do not construct one, and no SPOKE frame carrier is
+advertised.
 
 Connect owns the signed `{ "arguments": {…} }` request and `{ "result": … }` success wrappers. The following keys define closed argument objects; `request` and `target` use the corresponding existing SPOKE DTOs. Results use the listed fields and snake-case branch tags:
 

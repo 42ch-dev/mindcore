@@ -2427,6 +2427,31 @@ mod frame_refusal {
         }
     }
 
+    #[derive(Default)]
+    struct ProviderCounter(std::sync::atomic::AtomicUsize);
+
+    #[async_trait]
+    impl mindcore_spi::Embedder for ProviderCounter {
+        fn identity(&self) -> Option<&mindcore_spi::EmbeddingIdentity> {
+            None
+        }
+        async fn embed_batch(&self, _: &[String]) -> Result<Vec<Vec<f32>>, SpiError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(SpiError::EmbeddingsUnavailable)
+        }
+    }
+
+    #[async_trait]
+    impl mindcore_spi::Reasoner for ProviderCounter {
+        async fn reason_structured(
+            &self,
+            _: mindcore_spi::StructuredReasonRequest<'_>,
+        ) -> Result<Value, SpiError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(SpiError::ReasonerUnavailable)
+        }
+    }
+
     #[tokio::test]
     async fn facade_refuses_before_caller_supplied_dependencies() {
         let (_dir, store) = fixture().await;
@@ -2503,5 +2528,140 @@ mod frame_refusal {
                 .await,
             Err(SpiError::InvalidInput(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn authenticated_entries_return_memory_and_knowledge() {
+        use mindcore_spi::frame_binding::FrameItem;
+        use mindcore_spi::knowledge::{DocumentRef, StageRequest};
+
+        let dir = TempDir::new().unwrap();
+        let authorities = Arc::new(ok(mindcore_sqlite::TenantAuthorities::open(
+            dir.path().join("tenants"),
+        )
+        .await));
+        let authority = ok(authorities.for_tenant("acme").await);
+        let store = MindStore::open(&authority.directory.join("authority.sqlite3"))
+            .await
+            .unwrap();
+        let created = ok(minds::create(&store, &request(OWNER)).await);
+        ensure_subject(&store, created.id.as_str()).await;
+        let repos = Arc::new(mindcore_spoke::entry::TenantRepos::new(authorities.clone()));
+        let owner: Principal = serde_json::from_value(json!({
+            "principal_id": OWNER, "extensions": {"mindcore": {"tenant": "acme"}}
+        }))
+        .unwrap();
+        let handle =
+            ok(Mind::open_authenticated(&store, owner.clone(), created.id.as_str(), &repos).await)
+                .with_journal_publisher(journal_dir(dir.path()));
+        let candidate = capture_candidate(&handle, "frame-capture", "visible frame memory").await;
+        ok(handle.review(&candidate, &promote(), "frame-review").await);
+        let providers = Arc::new(ProviderCounter::default());
+        let handle = handle.with_providers(MindProviders {
+            embedder: Some(providers.clone()),
+            reasoner: Some(providers.clone()),
+            ..MindProviders::default()
+        });
+
+        let collection = mindcore_sqlite::minds::knowledge_collection_of(&created.id);
+        let documents = ok(repos.for_tenant("acme").await);
+        let doc = DocumentRef {
+            collection: collection.clone(),
+            entry_id: "frame.doc".into(),
+        };
+        let attempt = documents.begin_attempt().await.unwrap();
+        let staged = documents.stage(StageRequest {
+            document: &doc, path: "docs/frame.md",
+            bytes: b"---\ncanonical_path: docs/frame.md\nsummary: Frame\n---\n\n# Frame\n\n## Rule {#rule kind=rule}\n\nKeep this.\n\n## Note {#note kind=note}\n\nvisible frame knowledge\n",
+            expected_base: None, attempt: &attempt,
+        }).await.unwrap();
+        documents.publish(&attempt, &staged).await.unwrap();
+
+        let admission = FrameAdmission::default();
+        let documents_stub = MemoryDocumentStore::default();
+        let deps = FrameDeps {
+            retrieval: &Unreachable,
+            rule_reader: &Unreachable,
+            admission: &admission,
+            freshness: &Unreachable,
+            documents: &documents_stub,
+        };
+        let now = Utc::now();
+        let mut frame_request = FrameRequest {
+            mind_id: created.id.as_str(),
+            memory: serde_json::from_value(json!({
+                "space_id": created.id.as_str(), "subject_id": SUBJECT,
+                "selection": {"mode": "subject_all"}, "budget": {"max_items": 10}
+            }))
+            .unwrap(),
+            counterparty_id: "other",
+            scene_ctx: "scene",
+            collection: &collection,
+            retrieval: RetrievalInput {
+                text: "visible frame".into(),
+                query: None,
+                k: 10,
+                per_document_cap: 10,
+                visible: VisibleSet::new(),
+            },
+            budget: 1000,
+            host_ext: Default::default(),
+            watermark: Watermark {
+                memory_snapshot: vec![],
+                knowledge_rev: 0,
+                projection: vec![],
+                now,
+            },
+        };
+        let frame = ok(handle
+            .assemble_mind_frame(&frame_request, &deps, now, None)
+            .await);
+        assert!(frame
+            .m1
+            .iter()
+            .any(|rule| rule.section_id.as_deref() == Some("rule")));
+        assert!(frame.m2.iter().any(
+            |item| matches!(item, FrameItem::Knowledge { section_id, .. } if section_id == "note")
+        ));
+        assert!(frame.m2.iter().any(|item| matches!(item, FrameItem::Memory { body, anchor, .. } if body["text"] == "visible frame memory" && anchor["source_id"] == "docs/frame-capture")));
+        assert_eq!(frame.watermark.memory_snapshot.len(), 1);
+
+        let binding = MemoryWorkflowBinding::new(store.pool(), false);
+        let serve =
+            mindcore_runtime::MindcoreServe::new(store, authorities, repos, false, |_| Ok(()));
+        let session = ok(serve
+            .frame_session_for_authenticated_principal(owner.clone())
+            .await);
+        let workflows = SpiMindWorkflows::new(binding).with_frame_session(session);
+        let direct = workflows
+            .assemble_mind_frame(&owner, &frame_request, &deps, now, None)
+            .await
+            .unwrap();
+        assert_eq!(direct, frame);
+        assert_eq!(providers.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let outsider: Principal =
+            serde_json::from_value(json!({"principal_id": "outsider", "extensions": {}})).unwrap();
+        assert!(
+            matches!(workflows.assemble_mind_frame(&outsider, &frame_request, &deps, now, None).await,
+            Err(SpiError::Settlement(refusal)) if refusal.code == SpokeRejectCode::NotAuthorized)
+        );
+        frame_request.mind_id = "another-mind";
+        assert_eq!(
+            reject_code(
+                handle
+                    .assemble_mind_frame(&frame_request, &deps, now, None)
+                    .await
+            ),
+            SpokeRejectCode::InvalidInput
+        );
+        frame_request.memory = serde_json::from_value(json!({
+            "space_id": "another-mind", "subject_id": SUBJECT,
+            "selection": {"mode": "subject_all"}, "budget": {"max_items": 10}
+        }))
+        .unwrap();
+        assert!(
+            matches!(workflows.assemble_mind_frame(&owner, &frame_request, &deps, now, None).await,
+            Err(SpiError::Settlement(refusal)) if refusal.code == SpokeRejectCode::NotAuthorized)
+        );
     }
 }

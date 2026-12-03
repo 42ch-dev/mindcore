@@ -30,6 +30,7 @@ pub(crate) struct FrameComposition {
 
 #[allow(dead_code)]
 pub(crate) struct FrameAdmissionDecision {
+    pub(crate) collection: String,
     pub(crate) admission: FrameAdmission,
     pub(crate) visible: VisibleSet,
     pub(crate) suppressed: Vec<SectionKey>,
@@ -263,6 +264,7 @@ impl FrameComposition {
             }
         }
         SpokeResult::Ok(FrameAdmissionDecision {
+            collection: mind.collection,
             admission,
             visible,
             suppressed,
@@ -296,6 +298,105 @@ impl RuleReader for FrameComposition {
         )
         .await
     }
+}
+
+#[async_trait::async_trait]
+impl mindcore_spi::RuleVersionFence for FrameComposition {
+    async fn head(&self, collection: &str, entry_id: &str) -> SpokeResult<mindcore_spi::RuleHead> {
+        mindcore_spi::RuleVersionFence::head(&self.rule_version_fence(), collection, entry_id).await
+    }
+}
+
+#[async_trait::async_trait]
+impl mindcore_spi::frame::FrameSession for FrameComposition {
+    fn principal(&self) -> &Principal {
+        &self.principal
+    }
+    fn retrieval(&self) -> &dyn mindcore_spi::RetrievalChannel {
+        &self.retrieval
+    }
+    fn rule_reader(&self) -> &dyn RuleReader {
+        self
+    }
+    fn freshness(&self) -> &dyn mindcore_spi::RuleVersionFence {
+        self
+    }
+    fn documents(&self) -> &dyn DocumentStore {
+        self.documents.as_ref()
+    }
+
+    async fn admit(
+        &self,
+        mind_id: &str,
+    ) -> Result<mindcore_spi::frame::FrameContent, mindcore_spi::SpiError> {
+        let decision = match self.admit_frame_content(mind_id).await {
+            SpokeResult::Ok(decision) => decision,
+            SpokeResult::Reject(reject) => return Err(mindcore_spi::SpiError::Settlement(reject)),
+        };
+        let rev: i64 = sqlx::query_scalar("SELECT rev FROM knowledge_rev WHERE id = 1")
+            .fetch_one(&self.authority.pool)
+            .await
+            .map_err(|_| frame_spi_error())?;
+        let rows = sqlx::query("SELECT collection, entry_id, projected_version, projected_commit, compiler_version FROM projection_cursors WHERE collection = ? ORDER BY entry_id")
+            .bind(&decision.collection).fetch_all(&self.authority.pool).await.map_err(|_| frame_spi_error())?;
+        let projection = rows
+            .into_iter()
+            .map(|row| mindcore_spi::frame::ProjectionWatermark {
+                collection: row.get("collection"),
+                entry_id: row.get("entry_id"),
+                projected_version: row.get::<i64, _>("projected_version") as u64,
+                projected_commit: row.get("projected_commit"),
+                compiler_version: row.get("compiler_version"),
+            })
+            .collect();
+        Ok(mindcore_spi::frame::FrameContent {
+            collection: decision.collection,
+            admission: decision.admission,
+            visible: decision.visible,
+            knowledge_rev: rev as u64,
+            projection,
+        })
+    }
+
+    async fn recall(
+        &self,
+        request: &spoke_schemas::MemoryRecallRequest,
+        query: Option<&mindcore_spi::VectorQuery>,
+    ) -> Result<mindcore_spi::PageVectors, mindcore_spi::SpiError> {
+        let binding =
+            mindcore_spoke::MemoryWorkflowBinding::new(self.authority.pool.clone(), false);
+        let snapshot =
+            mindcore_spi::WorkflowBinding::recall_snapshot(&binding, &self.principal, request)
+                .await?;
+        if let Some(query) = query {
+            let expected = mindcore_spi::page_fact(&snapshot.records);
+            mindcore_spi::WorkflowBinding::recall_vectors(
+                &binding,
+                &self.principal,
+                request,
+                &query.identity,
+                &expected,
+            )
+            .await
+        } else {
+            Ok(snapshot
+                .records
+                .into_iter()
+                .map(|record| mindcore_spi::PageVector {
+                    record,
+                    vector: None,
+                })
+                .collect())
+        }
+    }
+}
+
+fn frame_spi_error() -> mindcore_spi::SpiError {
+    mindcore_spi::SpiError::Settlement(SpokeReject {
+        code: SpokeRejectCode::InternalError,
+        message: "knowledge storage is unavailable".into(),
+        details: None,
+    })
 }
 
 #[cfg(test)]

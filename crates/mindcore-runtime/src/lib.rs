@@ -161,6 +161,20 @@ impl MindcoreServe {
         frame::FrameComposition::for_authenticated_principal(principal, &self.repos).await
     }
 
+    /// Create a frame session from a principal authenticated by the host.
+    pub async fn frame_session_for_authenticated_principal(
+        &self,
+        principal: Principal,
+    ) -> SpokeResult<Arc<dyn mindcore_spi::frame::FrameSession>> {
+        match self
+            .frame_composition_for_authenticated_principal(principal)
+            .await
+        {
+            SpokeResult::Ok(composition) => SpokeResult::Ok(Arc::new(composition)),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
+    }
+
     /// Assemble the ports, manifest and tool registrations for `ConnectResponderOptions`.
     ///
     /// Nothing is served until the host creates its responder and calls

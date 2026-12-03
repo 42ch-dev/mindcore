@@ -195,6 +195,177 @@ pub struct FrameDeps<'a> {
     pub documents: &'a dyn DocumentStore,
 }
 
+/// An authenticated session's per-request content decisions.
+pub struct FrameContent {
+    pub collection: String,
+    pub admission: FrameAdmission,
+    pub visible: crate::VisibleSet,
+    pub knowledge_rev: u64,
+    pub projection: Vec<ProjectionWatermark>,
+}
+
+/// The storage-independent capabilities bound to one authenticated principal.
+#[async_trait]
+pub trait FrameSession: Send + Sync {
+    fn principal(&self) -> &Principal;
+    fn retrieval(&self) -> &dyn RetrievalChannel;
+    fn rule_reader(&self) -> &dyn RuleReader;
+    fn freshness(&self) -> &dyn RuleVersionFence;
+    fn documents(&self) -> &dyn DocumentStore;
+    async fn admit(&self, mind_id: &str) -> Result<FrameContent, SpiError>;
+    async fn recall(
+        &self,
+        request: &MemoryRecallRequest,
+        query: Option<&crate::VectorQuery>,
+    ) -> Result<crate::PageVectors, SpiError>;
+}
+
+/// Assemble using only capabilities obtained from the authenticated session.
+pub(crate) async fn assemble_session(
+    session: &dyn FrameSession,
+    request: &FrameRequest<'_>,
+    now: DateTime<Utc>,
+    retrieval_mod: Option<&dyn RetrievalMod>,
+) -> Result<MindFrame, SpiError> {
+    if retrieval_mod.is_some() {
+        return Err(SpiError::InvalidInput(
+            "frame modifiers are not available".into(),
+        ));
+    }
+    for key in request.host_ext.keys() {
+        if key != "correlation_id" && key != "timestamp" {
+            return Err(SpiError::InvalidInput(format!(
+                "unsupported host_ext key: {key}"
+            )));
+        }
+    }
+    let content = session.admit(request.mind_id).await?;
+    if request.collection != content.collection {
+        return Err(SpiError::InvalidInput(
+            "frame collection does not match the admitted Mind".into(),
+        ));
+    }
+    let rules = match session
+        .rule_reader()
+        .read_rules(
+            session.documents(),
+            &content.collection,
+            &content.admission,
+            session.freshness(),
+        )
+        .await
+    {
+        SpokeResult::Ok(rules) => rules,
+        SpokeResult::Reject(reject) => return Err(SpiError::Settlement(reject)),
+    };
+    let mut m1 = Vec::new();
+    for rule in rules.rules {
+        let body = String::from_utf8(rule.bytes)
+            .map_err(|_| SpiError::InvalidInput("rule content is not UTF-8".into()))?;
+        m1.push(FrameRule {
+            collection: rule.collection,
+            entry_id: rule.entry_id,
+            section_id: Some(rule.section_id),
+            kind: rule.kind,
+            body: Value::String(body),
+        });
+    }
+    for fact in rules.facts {
+        m1.push(FrameRule {
+            collection: fact.collection,
+            entry_id: fact.entry_id,
+            section_id: None,
+            kind: "rule".into(),
+            body: fact.payload,
+        });
+    }
+    let mut input = request.retrieval.clone();
+    input.visible = content.visible;
+    let knowledge = match session
+        .retrieval()
+        .search(&content.collection, &input)
+        .await
+    {
+        SpokeResult::Ok(result) => result.candidates,
+        SpokeResult::Reject(reject) => return Err(SpiError::Settlement(reject)),
+    };
+    let records = session
+        .recall(&request.memory, input.query.as_ref())
+        .await?;
+    let snapshot = records
+        .iter()
+        .map(|row| {
+            (
+                crate::workflows::record_id(&row.record).to_owned(),
+                crate::workflows::record_revision(&row.record),
+            )
+        })
+        .collect();
+    let mut admitted: Vec<_> = records
+        .into_iter()
+        .filter_map(|row| match row.record {
+            spoke_schemas::RetainedRecord::LiveRecord(record) => Some((record, row.vector)),
+            spoke_schemas::RetainedRecord::TombstonedRecord(_) => None,
+        })
+        .collect();
+    admitted.sort_by(|left, right| left.0.record_id.as_str().cmp(right.0.record_id.as_str()));
+    let (live, vectors): (Vec<_>, Vec<_>) = admitted.into_iter().unzip();
+    let texts: Vec<_> = live
+        .iter()
+        .map(|record| record.content.text.as_str())
+        .collect();
+    let query_vector = input
+        .query
+        .as_ref()
+        .map_or(&[][..], |query| query.vector.as_slice());
+    let order = crate::workflows::score(&texts, &input.text, query_vector, &vectors);
+    let mut memory = Vec::with_capacity(live.len());
+    for index in order {
+        let record = &live[index];
+        let body = serde_json::to_value(&record.content)
+            .map_err(|error| SpiError::InvalidInput(error.to_string()))?;
+        let anchor = serde_json::to_value(record.provenance.anchors.first())
+            .map_err(|error| SpiError::InvalidInput(error.to_string()))?;
+        memory.push(FrameItem::Memory {
+            record_id: record.record_id.as_str().to_owned(),
+            body,
+            version: record.revision.get(),
+            anchor,
+        });
+    }
+    let mut knowledge = knowledge.into_iter().map(|item| FrameItem::Knowledge {
+        collection: item.collection,
+        entry_id: item.entry_id,
+        section_id: item.section_id,
+    });
+    let mut memory = memory.into_iter();
+    let mut m2 = Vec::new();
+    loop {
+        let k = knowledge.next();
+        let m = memory.next();
+        if k.is_none() && m.is_none() {
+            break;
+        }
+        m2.extend(k);
+        m2.extend(m);
+    }
+    Ok(MindFrame {
+        m0: request.mind_id.to_owned(),
+        m1,
+        m2,
+        m_delta: request.scene_ctx.to_owned(),
+        mod_hints: Vec::new(),
+        completeness_flags: CompletenessFlags::default(),
+        watermark: Watermark {
+            memory_snapshot: snapshot,
+            knowledge_rev: content.knowledge_rev,
+            projection: content.projection,
+            now,
+        },
+        host_ext_keys: request.host_ext.keys().cloned().collect(),
+    })
+}
+
 /// Refuse until frame content and production document bindings are available.
 pub async fn assemble(
     _deps: &FrameDeps<'_>,

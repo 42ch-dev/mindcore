@@ -22,8 +22,9 @@ it confers no access beyond what the caller's live grants admit on every operati
 `Mind::open_authenticated(store, principal, mind_id, repos)` resolves the principal's tenant and
 requires `store` to name that tenant's authority database before reading the registry. A mismatch
 is refused. It opens the registry using the authenticated principal's id and binds the tenant
-storage to the handle. The handle caches no grant. This binding does not release frame content:
-both authenticated and ordinary opens still refuse the frame entry with `CapabilityPortMissing`.
+storage to the handle. The handle caches no grant. Frame assembly on this authenticated handle
+uses that composition; ordinary opens have no session and refuse frame assembly with
+`CapabilityPortMissing`. The request's Mind must match the handle's Mind.
 
 Two inputs are the host's and the handle never invents them, as on the served surface: the journal
 publisher `review` settles through, supplied with `with_journal_publisher` (`journal_dir(root)` is

@@ -65,8 +65,7 @@ pub struct Mind {
     adapter: MemoryAdapter,
     publisher: Option<Arc<JournalPublisher>>,
     providers: crate::MindProviders,
-    #[allow(dead_code)]
-    frame: Option<FrameComposition>,
+    frame: Option<Arc<FrameComposition>>,
 }
 
 /// One memory capture in plain arguments; the handle renders the wire body with the Mind's
@@ -225,7 +224,7 @@ impl Mind {
             SpokeResult::Ok(mind) => mind,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        mind.frame = Some(composition);
+        mind.frame = Some(Arc::new(composition));
         SpokeResult::Ok(mind)
     }
     /// Publish journaled file targets into the host's medium.
@@ -928,7 +927,7 @@ impl Mind {
         }))
     }
 
-    /// Admit the handle's Mind, then refuse until frame assembly is available.
+    /// Assemble a frame using the authenticated composition, when present.
     pub async fn assemble_mind_frame(
         &self,
         request: &mindcore_spi::FrameRequest<'_>,
@@ -944,9 +943,15 @@ impl Mind {
             );
         }
         let binding = MemoryWorkflowBinding::new(self.pool.clone(), false);
-        let workflows = SpiMindWorkflows::new(binding);
+        let mut workflows = SpiMindWorkflows::new(binding);
+        let authenticated = if let Some(frame) = &self.frame {
+            workflows = workflows.with_frame_session(frame.clone());
+            frame.principal().clone()
+        } else {
+            principal(&self.caller)
+        };
         match workflows
-            .assemble_mind_frame(&principal(&self.caller), request, deps, now, retrieval_mod)
+            .assemble_mind_frame(&authenticated, request, deps, now, retrieval_mod)
             .await
         {
             Ok(frame) => SpokeResult::Ok(frame),

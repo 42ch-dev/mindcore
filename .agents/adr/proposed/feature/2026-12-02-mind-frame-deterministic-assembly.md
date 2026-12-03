@@ -13,6 +13,13 @@ The product direction needs a different object: a frame with fixed slots, a repr
 
 ## Proposal
 
+The in-process entry binds an authenticated `FrameSession`: the session generates section and
+Fact admission and supplies document, rule, retrieval, freshness and authorized memory handles.
+Memory recall uses the explicit subject and selection in `MemoryRecallRequest`; its live records
+carry content, revision and anchor into `FrameItem::Memory`. The session supplies stored vectors
+under the requested identity to the pure scorer, without invoking a provider. The process-wide
+workflow and unauthenticated Mind handle have no session and refuse frame assembly.
+
 **Inputs.**
 
 ```text
