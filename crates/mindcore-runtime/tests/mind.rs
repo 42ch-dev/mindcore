@@ -3028,11 +3028,12 @@ mod frame_refusal {
             handle.assemble_mind_frame(&frame_request, &deps, now, None).await,
             SpokeResult::Reject(refusal) if refusal.code == SpokeRejectCode::NotAuthorized
         ));
-        frame_request.watermark = None;
+        let watermark = frame_request.watermark.take();
         assert!(matches!(
             absent.assemble_mind_frame(&owner, &frame_request, &deps, now, None).await,
             Err(SpiError::Settlement(refusal)) if refusal.code == SpokeRejectCode::NotAuthorized
         ));
+        frame_request.watermark = watermark;
         *clock.0.lock().unwrap() = now;
         sqlx::query("UPDATE memory_grants SET revoked_at = ? WHERE space_id = ?")
             .bind(now.to_rfc3339())
