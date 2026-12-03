@@ -13,6 +13,10 @@
 //!
 //! A dropped route is never silent: the pack is the un-routed authorized pack and
 //! [`RoutedPack::route_degrade`] names exactly one cause.
+//!
+//! Every group in the envelope is selectable. The pack delivers the ranked
+//! candidates as its soft part (`M2`) and the host-named records the route
+//! selected on [`RoutedPack::host_selections`], each in selection order.
 
 use std::time::Duration;
 
@@ -75,10 +79,9 @@ pub struct RoutingPrompt<'a> {
 /// A router is a provider like [`Reasoner`](crate::Reasoner): it holds no
 /// per-Mind state, receives no hard rule and is never reachable from
 /// `assemble_mind_frame`. It answers with raw text; the kernel validates it.
-/// Every group in the envelope is selectable content, but only the ranked
-/// candidates can be delivered on the pack: host-named groups are context the
-/// router reads, and a selection naming one of their records drops the whole
-/// route (see [`RoutedPack`]).
+/// Every group in the envelope is selectable content: a ranked handle names a
+/// packed soft candidate, a host-named handle a record the caller already
+/// admitted, and both are delivered (see [`RoutedPack`]).
 #[async_trait]
 pub trait ActiveRecallRouter: Send + Sync {
     fn identity(&self) -> &RouterIdentity;
@@ -101,8 +104,7 @@ pub enum RouteDegrade {
     DeadlineExceeded,
     /// The reply was not one complete decision the validator could read.
     InvalidOutput,
-    /// The reply parsed but a contract check refused it, including a selection
-    /// the pack cannot deliver.
+    /// The reply parsed but a contract check refused it.
     DecisionRefused,
     /// The envelope could not be brought under the router's `max_input_tokens`.
     EnvelopeOverBudget,
@@ -120,21 +122,47 @@ pub struct Route {
     pub directives: Vec<String>,
 }
 
+/// One record the route selected from a host-named group.
+///
+/// The caller admitted these records when it built the request; the kernel kept
+/// their identity, revision, anchor and summary in this call's handle table and
+/// resolves the selected ones back here, in selection order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HostSelection {
+    /// The group prefix the record was named under.
+    pub prefix: String,
+    /// Stable id of the admitted record.
+    pub record_id: String,
+    /// The revision the caller admitted.
+    pub revision: u64,
+    /// The record's provenance anchor, carried for release re-verification.
+    pub anchor: Value,
+    /// What the main model is shown in place of the record.
+    pub summary: String,
+    /// The sub-item indices the route chose, in selection order; empty when it
+    /// named none.
+    pub subitems: Vec<usize>,
+}
+
 /// One routed pack: the frame plus, on success, the route over its soft part.
 ///
-/// `frame.m2` holds the items the route selected, in selection order; on a drop
-/// or a halt it holds the un-routed candidates in the substrate's order.
-/// `frame.m1` and `frame.m1_proc` are the frame's, byte-identical for the same
-/// inputs, snapshot and `now`.
+/// `frame.m2` holds the ranked items the route selected, in selection order; on a
+/// drop or a halt it holds the un-routed candidates in the substrate's order.
+/// `host_selections` holds the host-named records it selected, in selection
+/// order. `frame.m1` and `frame.m1_proc` are the frame's, byte-identical for the
+/// same inputs, snapshot and `now`.
 ///
-/// Only the ranked soft candidates are deliverable. A selection naming a record
-/// of a host-named group — the operation has no frame item for it — drops the
-/// whole route rather than releasing a partial selection.
+/// Both selections come from one decision: a route that selects from both kinds
+/// carries both, and a selection the kernel cannot resolve drops the whole route
+/// rather than releasing a partial one.
 #[derive(Debug, Clone)]
 pub struct RoutedPack {
     pub frame: MindFrame,
     /// The released route; absent whenever the route was dropped or never attempted.
     pub route: Option<Route>,
+    /// The records the route selected from the host-named groups, in selection
+    /// order; empty on a drop or a halt.
+    pub host_selections: Vec<HostSelection>,
     /// The one named cause when a route was dropped after the flags.
     pub route_degrade: Option<RouteDegrade>,
 }
@@ -180,6 +208,7 @@ pub(crate) async fn route_session(
         return Ok(RoutedPack {
             frame,
             route: None,
+            host_selections: Vec::new(),
             route_degrade: None,
         });
     }
@@ -223,7 +252,7 @@ async fn routed(
     // ranked candidates go first, lowest rank last; a host-named group is never
     // trimmed, so an envelope only they exceed drops the route.
     let mut codec = EphemeralShortIdCodec::default();
-    let (wire, schema, handles) = loop {
+    let (wire, schema, sent) = loop {
         let encoded = codec.encode(envelope.clone()).map_err(|refusal| {
             SpiError::InvalidInput(format!("ROUTING_ENVELOPE_REFUSED: {refusal:?}"))
         })?;
@@ -237,12 +266,7 @@ async fn routed(
             input = input.saturating_add((tokenizer)(&instantiated));
         }
         if input <= capabilities.max_input_tokens {
-            let handles: Vec<String> = encoded
-                .groups
-                .last()
-                .map(|group| group.items.iter().map(|item| item.handle.clone()).collect())
-                .unwrap_or_default();
-            break (wire, schema, handles);
+            break (wire, schema, encoded);
         }
         let Some(ranked) = envelope.groups.last_mut() else {
             return Ok(dropped(frame, RouteDegrade::EnvelopeOverBudget));
@@ -251,6 +275,23 @@ async fn routed(
             return Ok(dropped(frame, RouteDegrade::EnvelopeOverBudget));
         }
     };
+    // What this call sent, and what the pack can carry: a ranked handle names its
+    // packed item, a host-named handle the record the caller admitted.
+    let mut deliverable = std::collections::BTreeMap::new();
+    for (group, source) in sent.groups.iter().zip(envelope.groups.iter()) {
+        let ranked = group.prefix == ranked_prefix;
+        for (index, item) in group.items.iter().enumerate() {
+            let selection = if ranked {
+                Deliverable::Ranked(index)
+            } else {
+                Deliverable::Host {
+                    prefix: group.prefix.as_str(),
+                    record: &source.records[index],
+                }
+            };
+            deliverable.insert(item.handle.as_str(), selection);
+        }
+    }
     let prompt = RoutingPrompt {
         system_prompt: &system_prompt,
         envelope: &wire,
@@ -277,7 +318,8 @@ async fn routed(
         }
         Err(_) => return Ok(dropped(frame, RouteDegrade::DecisionRefused)),
     };
-    let Some(selected) = select(&frame.m2, &handles, &decision.selections) else {
+    let Some((selected, host_selections)) = select(&frame.m2, &deliverable, &decision.selections)
+    else {
         return Ok(dropped(frame, RouteDegrade::DecisionRefused));
     };
     let mut m2_tokens = 0usize;
@@ -297,6 +339,7 @@ async fn routed(
             epistemic: decision.epistemic,
             directives: decision.directives,
         }),
+        host_selections,
         route_degrade: None,
     })
 }
@@ -305,6 +348,7 @@ fn dropped(frame: MindFrame, reason: RouteDegrade) -> RoutedPack {
     RoutedPack {
         frame,
         route: None,
+        host_selections: Vec::new(),
         route_degrade: Some(reason),
     }
 }
@@ -360,28 +404,69 @@ fn summary_text(body: &Value) -> String {
     }
 }
 
-/// Resolve the decision's selections back to the packed items, in selection
-/// order, or refuse the whole route.
+/// One selection this call can carry.
+enum Deliverable<'a> {
+    /// The packed soft item at this position, in `frame.m2` order.
+    Ranked(usize),
+    /// A record the caller admitted under a host-named group.
+    Host {
+        prefix: &'a str,
+        record: &'a RecallRecord,
+    },
+}
+
+/// Resolve the decision's selections in selection order, or refuse the whole
+/// route.
 ///
-/// `handles` are the ranked group's handles exactly as this call sent them, so
-/// they are the authorized deliverable set: each one names the packed item at
-/// that position. A handle outside them — including every handle of a host-named
-/// group, which the pack has no item for — refuses the route rather than
-/// releasing a partial selection.
-fn select(
+/// `deliverable` is built from the envelope this call actually sent, so it is
+/// the authorized candidate set: a ranked handle names its packed item, a
+/// host-named handle the record the caller admitted under that group. A handle
+/// outside it refuses the route — no partial selection is released. A record
+/// selected twice is delivered once, its sub-item indices merged in the order
+/// they were named.
+fn select<'a>(
     items: &[FrameItem],
-    handles: &[String],
+    deliverable: &std::collections::BTreeMap<&str, Deliverable<'a>>,
     selections: &[Selection],
-) -> Option<Vec<FrameItem>> {
-    let mut chosen = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
+) -> Option<(Vec<FrameItem>, Vec<HostSelection>)> {
+    let mut ranked = Vec::new();
+    let mut ranked_seen = std::collections::BTreeSet::new();
+    let mut host: Vec<HostSelection> = Vec::new();
+    let mut host_at: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
     for selection in selections {
-        let index = handles.iter().position(|handle| *handle == selection.id)?;
-        if seen.insert(index) {
-            chosen.push(items.get(index)?.clone());
+        match deliverable.get(selection.id.as_str())? {
+            Deliverable::Ranked(index) => {
+                if ranked_seen.insert(*index) {
+                    ranked.push(items.get(*index)?.clone());
+                }
+            }
+            Deliverable::Host { prefix, record } => {
+                let chosen = selection.items.clone().unwrap_or_default();
+                match host_at.get(selection.id.as_str()) {
+                    Some(position) => {
+                        let entry = &mut host[*position];
+                        for index in chosen {
+                            if !entry.subitems.contains(&index) {
+                                entry.subitems.push(index);
+                            }
+                        }
+                    }
+                    None => {
+                        host_at.insert(selection.id.as_str(), host.len());
+                        host.push(HostSelection {
+                            prefix: (*prefix).to_string(),
+                            record_id: record.record_id.clone(),
+                            revision: record.revision,
+                            anchor: record.anchor.clone(),
+                            summary: record.summary.clone(),
+                            subitems: chosen,
+                        });
+                    }
+                }
+            }
         }
     }
-    Some(chosen)
+    Some((ranked, host))
 }
 
 #[cfg(test)]

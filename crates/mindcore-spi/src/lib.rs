@@ -43,11 +43,11 @@ pub use retrieval::{
 pub use routing::{
     contract_digest, decision_schema, validate_recall_decision, ActiveRecallDecision,
     ActiveRecallRouter, CodecRefusal, DecisionRefusal, EnvelopeGroup, EnvelopeItem,
-    EphemeralShortIdCodec, Epistemic, RecallEnvelope, RecallEnvelopeRequest, RecallGroup,
-    RecallRecord, RecallSelectionBudget, Route, RouteDegrade, RouteGroupKind, RouteRecallRequest,
-    RoutedPack, RouterCapabilities, RouterIdentity, RoutingPrompt, Selection, ShortIdEntry,
-    ShortIdTable, CONTRACT_DIGEST, DECISION_SCHEMA_TEMPLATE, DIRECTIVE_GRAMMAR, PROMPT_SKELETON,
-    VALIDATOR_VERSION,
+    EphemeralShortIdCodec, Epistemic, HostSelection, RecallEnvelope, RecallEnvelopeRequest,
+    RecallGroup, RecallRecord, RecallSelectionBudget, Route, RouteDegrade, RouteGroupKind,
+    RouteRecallRequest, RoutedPack, RouterCapabilities, RouterIdentity, RoutingPrompt, Selection,
+    ShortIdEntry, ShortIdTable, CONTRACT_DIGEST, DECISION_SCHEMA_TEMPLATE, DIRECTIVE_GRAMMAR,
+    PROMPT_SKELETON, VALIDATOR_VERSION,
 };
 pub use workflows::{
     page_fact, snapshot_fact, AbsorbSnapshot, CandidateLifecycle, CaptureOutcome,

@@ -570,32 +570,73 @@ async fn a_revocation_during_a_failed_router_call_refuses_the_release() {
 }
 
 #[tokio::test]
-async fn a_host_group_selection_is_refused_rather_than_released_partially() {
+async fn a_host_only_route_delivers_the_admitted_record() {
     let mut request = route_request(frame_request(100_000), Duration::from_secs(1));
     request.routing.groups.push(host_group());
     let router =
         CountingRouter::answering(decision("grounded", json!([]), json!([{ "id": "H0" }])));
     let pack = unpack(&router, &session(3), &request).await;
 
-    assert_eq!(pack.route_degrade, Some(RouteDegrade::DecisionRefused));
-    assert!(pack.route.is_none());
-    assert_eq!(pack.frame.m2.len(), 3, "the un-routed pack is whole");
+    assert!(pack.route_degrade.is_none());
+    assert!(pack.route.is_some());
+    assert!(pack.frame.m2.is_empty(), "no ranked item was selected");
+    assert_eq!(
+        pack.host_selections,
+        [HostSelection {
+            prefix: "H".into(),
+            record_id: "mem_1".into(),
+            revision: 1,
+            anchor: json!({ "kind": "memory_record", "id": "mem_1" }),
+            summary: "an open promise".into(),
+            subitems: Vec::new(),
+        }]
+    );
 }
 
 #[tokio::test]
-async fn a_mixed_selection_is_refused_whole() {
+async fn a_mixed_route_delivers_ranked_items_and_host_records() {
     let mut request = route_request(frame_request(100_000), Duration::from_secs(1));
     request.routing.groups.push(host_group());
     let router = CountingRouter::answering(decision(
         "grounded",
         json!([]),
-        json!([{ "id": "R0" }, { "id": "H0", "items": [0] }]),
+        json!([{ "id": "R1" }, { "id": "H0", "items": [1] }]),
     ));
     let pack = unpack(&router, &session(3), &request).await;
 
-    assert_eq!(pack.route_degrade, Some(RouteDegrade::DecisionRefused));
-    assert!(pack.route.is_none(), "no partial selection is released");
-    assert_eq!(pack.frame.m2.len(), 3);
+    assert!(pack.route_degrade.is_none());
+    assert_eq!(pack.frame.m2.len(), 1, "the ranked selection only");
+    let FrameItem::Knowledge { entry_id, .. } = &pack.frame.m2[0] else {
+        panic!("the ranked item is a knowledge candidate");
+    };
+    assert_eq!(entry_id, "doc.1");
+    assert_eq!(
+        pack.host_selections,
+        [HostSelection {
+            prefix: "H".into(),
+            record_id: "mem_1".into(),
+            revision: 1,
+            anchor: json!({ "kind": "memory_record", "id": "mem_1" }),
+            summary: "an open promise".into(),
+            subitems: vec![1],
+        }]
+    );
+}
+
+#[tokio::test]
+async fn host_subitems_keep_the_selection_order_and_a_repeated_handle_is_delivered_once() {
+    let mut request = route_request(frame_request(100_000), Duration::from_secs(1));
+    request.routing.groups.push(host_group());
+    let router = CountingRouter::answering(decision(
+        "grounded",
+        json!([]),
+        json!([{ "id": "H0", "items": [1] }, { "id": "H0", "items": [0, 1] }]),
+    ));
+    let pack = unpack(&router, &session(2), &request).await;
+
+    assert!(pack.route_degrade.is_none());
+    assert_eq!(pack.host_selections.len(), 1);
+    assert_eq!(pack.host_selections[0].subitems, [1, 0]);
 }
 
 #[tokio::test]
@@ -608,6 +649,7 @@ async fn a_provider_failure_is_a_named_degrade_with_the_unrouted_pack() {
 
     assert_eq!(pack.route_degrade, Some(RouteDegrade::ProviderFailed));
     assert!(pack.route.is_none());
+    assert!(pack.host_selections.is_empty());
     assert_eq!(pack.frame.m2, frame.m2);
     assert_eq!(pack.frame.m1, frame.m1);
 }
