@@ -2621,12 +2621,21 @@ async fn admitted_collections_on(
     SpokeResult::Ok(collections)
 }
 
-/// The admitted head set: every projected document head in the named collections, ascending by
-/// `(collection, entry_id)`. This is the pre-retrieval candidate set the served admission port
-/// hands the provider, so ranking and limiting run only over rows the caller's read set admits.
+/// The admitted head set: every projected document head the Mind's read set names and `principal`
+/// may see, ascending by `(collection, entry_id)`. This is the pre-retrieval candidate set the
+/// served admission port hands the provider, so ranking and limiting run only over rows the caller
+/// is admitted to.
+///
+/// Collection membership is not the whole decision. A document that also carries its own
+/// `knowledge_entries` row is subject to that row's disclosure: a retired row (superseded or
+/// revoked) hides it, and `owner-private` disclosure hides it from every viewpoint but its owner.
+/// A document with no entry row carries no entry-level declaration and is admitted by its
+/// collection alone. Two callers who share one container therefore get the child subsets their own
+/// disclosures admit.
 pub async fn candidate_versions(
     pool: &SqlitePool,
     collections: &[String],
+    principal: &str,
 ) -> SpokeResult<Vec<mindcore_spi::knowledge::DocumentVersion>> {
     use mindcore_spi::knowledge::{DocumentRef, DocumentVersion};
     use sqlx::Row;
@@ -2635,12 +2644,10 @@ pub async fn candidate_versions(
     let mut collections: Vec<&String> = collections.iter().collect();
     collections.sort();
     for collection in collections {
-        let rows = match sqlx::query(
-            "SELECT entry_id, version FROM documents WHERE collection = ? ORDER BY entry_id",
-        )
-        .bind(collection)
-        .fetch_all(pool)
-        .await
+        let rows = match sqlx::query(DISCLOSED_HEADS)
+            .bind(collection)
+            .fetch_all(pool)
+            .await
         {
             Ok(rows) => rows,
             Err(error) => {
@@ -2648,6 +2655,11 @@ pub async fn candidate_versions(
             }
         };
         for row in rows {
+            let payload: Option<String> = row.get("payload");
+            let retired: i64 = row.get("retired");
+            if !disclosed_to(payload.as_deref(), retired != 0, principal) {
+                continue;
+            }
             let entry_id: String = row.get("entry_id");
             let version: i64 = row.get("version");
             candidates.push(DocumentVersion {
@@ -2660,6 +2672,87 @@ pub async fn candidate_versions(
         }
     }
     SpokeResult::Ok(candidates)
+}
+
+/// One projected head and the entry-level disclosure fields beside it, in collection order.
+const DISCLOSED_HEADS: &str = "\
+SELECT d.entry_id, d.version, e.payload, \
+       CASE WHEN e.payload IS NOT NULL \
+             AND (e.revoked_at IS NOT NULL OR e.superseded_by IS NOT NULL) \
+            THEN 1 ELSE 0 END AS retired \
+FROM documents d \
+LEFT JOIN knowledge_entries e \
+  ON e.collection = d.collection AND e.entry_id = d.entry_id \
+WHERE d.collection = ?1 \
+ORDER BY d.entry_id";
+
+/// The one document-level disclosure decision: a retired entry row hides the document, and a live
+/// row delegates to the served knowledge predicate at the caller's own viewpoint. A document with
+/// no entry row has no entry-level declaration.
+fn disclosed_to(payload: Option<&str>, retired: bool, principal: &str) -> bool {
+    if retired {
+        return false;
+    }
+    match payload {
+        None => true,
+        Some(payload) => match decode(payload) {
+            SpokeResult::Ok(entry) => knowledge_entry_visible_to_viewpoint(&entry, Some(principal)),
+            // An undecodable row cannot prove disclosure; it discloses nothing.
+            SpokeResult::Reject(_) => false,
+        },
+    }
+}
+
+/// The disclosed head of one projected document, on the caller's transaction: `None` when the
+/// document is absent, retired, or not disclosed to `principal`. The hydration and release checks
+/// read it through the same rule [`candidate_versions`] applies before ranking.
+pub async fn disclosed_head_in(
+    transaction: &mut Transaction<'_, Sqlite>,
+    collection: &str,
+    entry_id: &str,
+    principal: &str,
+) -> SpokeResult<Option<u64>> {
+    disclosed_head_on(transaction, collection, entry_id, principal).await
+}
+
+async fn disclosed_head_on(
+    conn: &mut SqliteConnection,
+    collection: &str,
+    entry_id: &str,
+    principal: &str,
+) -> SpokeResult<Option<u64>> {
+    use sqlx::Row;
+
+    let row = match sqlx::query(
+        "SELECT d.version, e.payload, \
+                CASE WHEN e.payload IS NOT NULL \
+                      AND (e.revoked_at IS NOT NULL OR e.superseded_by IS NOT NULL) \
+                     THEN 1 ELSE 0 END AS retired \
+         FROM documents d \
+         LEFT JOIN knowledge_entries e \
+           ON e.collection = d.collection AND e.entry_id = d.entry_id \
+         WHERE d.collection = ? AND d.entry_id = ?",
+    )
+    .bind(collection)
+    .bind(entry_id)
+    .fetch_optional(&mut *conn)
+    .await
+    {
+        Ok(row) => row,
+        Err(error) => {
+            return internal(format!("the document head could not be read: {error}"));
+        }
+    };
+    let Some(row) = row else {
+        return SpokeResult::Ok(None);
+    };
+    let payload: Option<String> = row.get("payload");
+    let retired: i64 = row.get("retired");
+    if !disclosed_to(payload.as_deref(), retired != 0, principal) {
+        return SpokeResult::Ok(None);
+    }
+    let version: i64 = row.get("version");
+    SpokeResult::Ok(Some(version.max(0) as u64))
 }
 
 #[cfg(test)]
@@ -3343,10 +3436,15 @@ mod tests {
         store.close().await;
     }
 
-    /// The candidate set names every projected head in the named collections, and nothing from
-    /// a collection outside the set.
+    /// The candidate set names every projected head the caller may see in the named collections,
+    /// and nothing from a collection outside the set. A document's own live entry row is the
+    /// per-document disclosure: `owner-private` hides it from every other viewpoint, and a retired
+    /// row hides it from everyone, before ranking ever sees it.
     #[tokio::test]
-    async fn candidate_versions_names_every_head_in_the_named_collections() {
+    async fn candidate_versions_names_every_disclosed_head_in_the_named_collections() {
+        use spoke_schemas::knowledge_entry::{KnowledgeEntryDisclosure, KnowledgeEntryOwner};
+        use std::str::FromStr;
+
         let temp = TempDir::new().expect("temp dir");
         let store = MindStore::open(&temp.path().join("mindcore.db"))
             .await
@@ -3367,26 +3465,24 @@ mod tests {
                 .await
                 .expect("seed document row");
         }
-        let candidates = expect_ok(
-            candidate_versions(
-                &pool,
-                &["mind:spc_wren".to_owned(), "shared:design".to_owned()],
-            )
-            .await,
-            "the candidate set",
-        );
-        let named: Vec<(String, String, u64)> = candidates
-            .iter()
-            .map(|candidate| {
-                (
-                    candidate.document.collection.clone(),
-                    candidate.document.entry_id.clone(),
-                    candidate.version,
-                )
-            })
-            .collect();
+        let collections = ["mind:spc_wren".to_owned(), "shared:design".to_owned()];
+        let named = |candidates: Vec<mindcore_spi::knowledge::DocumentVersion>| {
+            candidates
+                .into_iter()
+                .map(|candidate| {
+                    (
+                        candidate.document.collection,
+                        candidate.document.entry_id,
+                        candidate.version,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
         assert_eq!(
-            named,
+            named(expect_ok(
+                candidate_versions(&pool, &collections, "p_reader").await,
+                "the candidate set"
+            )),
             vec![
                 ("mind:spc_wren".to_owned(), "spec.policy".to_owned(), 3),
                 ("mind:spc_wren".to_owned(), "spec.rules".to_owned(), 3),
@@ -3396,12 +3492,99 @@ mod tests {
         );
         assert!(
             expect_ok(
-                candidate_versions(&pool, &["shared:other".to_owned()]).await,
+                candidate_versions(&pool, &["shared:other".to_owned()], "p_reader").await,
                 "another set"
             )
             .is_empty(),
             "a collection outside the set contributes no candidate"
         );
+
+        // The same container, one child owner-private to another principal.
+        let private = KnowledgeEntry {
+            adoption_anchor: None,
+            body: KnowledgeEntryBody::default(),
+            canonical_name: KnowledgeEntryCanonicalName::try_from("Brief").expect("a name"),
+            created_at: None,
+            disclosure: Some(
+                KnowledgeEntryDisclosure::from_str("owner-private").expect("a disclosure"),
+            ),
+            entry_id: "spec.brief".to_owned(),
+            entry_type: "spec".to_owned(),
+            extensions: Default::default(),
+            modules: Default::default(),
+            owner: Some(KnowledgeEntryOwner::try_from("p_wren").expect("a non-empty owner")),
+            revision: None,
+            schema_version: NonZeroU64::new(1).expect("non-zero schema"),
+            source_anchor: None,
+            status: "confirmed".to_owned(),
+            updated_at: None,
+        };
+        sqlx::query(
+            "INSERT INTO knowledge_entries (collection, entry_id, revision, payload, created_at, \
+             updated_at) VALUES ('shared:design', 'spec.brief', 1, ?, ?, ?)",
+        )
+        .bind(serde_json::to_string(&private).expect("the entry payload"))
+        .bind("2026-12-03T00:00:00.000Z")
+        .bind("2026-12-03T00:00:00.000Z")
+        .execute(&pool)
+        .await
+        .expect("seed the private entry row");
+
+        assert_eq!(
+            named(expect_ok(
+                candidate_versions(&pool, &collections, "p_reader").await,
+                "another principal's candidate set"
+            )),
+            vec![
+                ("mind:spc_wren".to_owned(), "spec.policy".to_owned(), 3),
+                ("mind:spc_wren".to_owned(), "spec.rules".to_owned(), 3),
+            ],
+            "a private child is not in another principal's candidate set"
+        );
+        assert_eq!(
+            named(expect_ok(
+                candidate_versions(&pool, &collections, "p_wren").await,
+                "the owner's candidate set"
+            ))
+            .len(),
+            3,
+            "the owner still ranks the private child"
+        );
+        for (principal, expected) in [("p_wren", Some(3u64)), ("p_reader", None)] {
+            let mut tx = pool.begin().await.expect("begin");
+            let head = expect_ok(
+                disclosed_head_in(&mut tx, "shared:design", "spec.brief", principal).await,
+                "the disclosed head",
+            );
+            tx.rollback().await.expect("rollback");
+            assert_eq!(head, expected, "{principal}'s hydration decision");
+        }
+
+        // A retired row hides the document from its owner too.
+        sqlx::query("UPDATE knowledge_entries SET revoked_at = ? WHERE entry_id = 'spec.brief'")
+            .bind("2026-12-03T12:00:00.000Z")
+            .execute(&pool)
+            .await
+            .expect("revoke the row");
+        assert_eq!(
+            named(expect_ok(
+                candidate_versions(&pool, &collections, "p_wren").await,
+                "the owner's set after revocation"
+            ))
+            .len(),
+            2,
+            "a revoked entry row removes the document from its owner's set"
+        );
+        let mut tx = pool.begin().await.expect("begin");
+        assert_eq!(
+            expect_ok(
+                disclosed_head_in(&mut tx, "shared:design", "spec.brief", "p_wren").await,
+                "a revoked row's head"
+            ),
+            None,
+            "a revoked row discloses nothing"
+        );
+        tx.rollback().await.expect("rollback");
 
         store.close().await;
     }

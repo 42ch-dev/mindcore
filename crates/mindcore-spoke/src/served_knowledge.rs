@@ -36,7 +36,7 @@ use mindcore_sqlite::entry::{read_claim, Claim, ClaimTarget};
 use mindcore_sqlite::retrieval::SqliteRetrieval;
 use mindcore_sqlite::{
     admitted_collections, admitted_collections_in, bound_caller, bound_tenant, candidate_versions,
-    validate_admission_scope, TenantAuthorities, TenantDb,
+    disclosed_head_in, validate_admission_scope, TenantAuthorities, TenantDb,
 };
 use spoke_operations::{
     filter_knowledge_entries_by_scope, spoke_reject, GrantRequirement, ScopedKnowledgePort,
@@ -670,9 +670,11 @@ impl SqliteReadAdmission {
     /// The live grant and every named version's disclosure, read in one transaction: the decision
     /// sees one committed authority state, and the release check runs the same evaluation the
     /// admission did rather than a second copy of it. A version is disclosed when its collection is
-    /// in the Mind's admitted read set and the projected head is at or ahead of it; anything else —
-    /// a foreign collection, an unregistered document, a version ahead of the head, a tombstoned
-    /// head — answers `NotFound`, exactly like an absent document.
+    /// in the Mind's admitted read set, its own entry row is not retired or private to another
+    /// viewpoint, and the projected head is at or ahead of it; anything else — a foreign
+    /// collection, an unregistered document, a retired row, a private document of another owner, a
+    /// version ahead of the head, a tombstoned head — answers `NotFound`, exactly like an absent
+    /// document.
     async fn verify(&self, mind: &str, versions: &[DocumentVersion]) -> Result<(), KnowledgeError> {
         let mut tx = self.pool.begin().await.map_err(|_| read_unavailable())?;
         if let SpokeResult::Reject(reject) = authorize_knowledge(
@@ -698,22 +700,22 @@ impl SqliteReadAdmission {
                 let _ = tx.rollback().await;
                 return Err(KnowledgeError::NotFound(document_label(&version.document)));
             }
-            let head: Option<i64> = match sqlx::query_scalar(
-                "SELECT version FROM documents WHERE collection = ? AND entry_id = ?",
+            let head = match disclosed_head_in(
+                &mut tx,
+                &version.document.collection,
+                &version.document.entry_id,
+                &self.principal,
             )
-            .bind(&version.document.collection)
-            .bind(&version.document.entry_id)
-            .fetch_optional(&mut *tx)
             .await
             {
-                Ok(head) => head,
-                Err(_) => {
+                SpokeResult::Ok(head) => head,
+                SpokeResult::Reject(reject) => {
                     let _ = tx.rollback().await;
-                    return Err(read_unavailable());
+                    return Err(read_refusal(reject));
                 }
             };
             match head {
-                Some(head) if head >= 0 && head as u64 >= version.version => {}
+                Some(head) if head >= version.version => {}
                 _ => {
                     let _ = tx.rollback().await;
                     return Err(KnowledgeError::NotFound(document_label(&version.document)));
@@ -767,7 +769,7 @@ impl ReadAdmission for SqliteReadAdmission {
             SpokeResult::Ok(collections) => collections,
             SpokeResult::Reject(reject) => return Err(read_refusal(reject)),
         };
-        match candidate_versions(&self.pool, &collections).await {
+        match candidate_versions(&self.pool, &collections, &self.principal).await {
             SpokeResult::Ok(candidates) => Ok(candidates),
             SpokeResult::Reject(reject) => Err(read_refusal(reject)),
         }
@@ -780,7 +782,8 @@ impl ReadAdmission for SqliteReadAdmission {
 /// filtered after the fact. Bound to one collection, so nothing outside the caller's read set is
 /// even read.
 const ADMITTED_SECTIONS: &str = "\
-SELECT s.entry_id, s.section_id, s.byte_start, s.byte_end, s.span_digest, d.version \
+SELECT s.entry_id, s.section_id, s.byte_start, s.byte_end, s.span_digest, d.version, \
+       d.commit_sha, si.tokens \
 FROM sections s \
 JOIN section_index si \
   ON si.collection = s.collection AND si.entry_id = s.entry_id \
@@ -803,13 +806,6 @@ struct SectionFact {
     byte_end: i64,
     span_digest: String,
 }
-
-/// One admitted collection's ranks: the sections the provider may see and the handle each
-/// ranked section maps back to.
-type CollectionCandidates = (
-    VisibleSet,
-    std::collections::HashMap<(String, String), SectionFact>,
-);
 
 /// The product read binding over the S5 projection rows and the Git store: view and hydration
 /// semantics stay the memory binding's (one read path), and the projection adds the only thing
@@ -835,18 +831,79 @@ impl ProjectionReadBinding {
         }
     }
 
+    /// One collection's admitted sections for the pinned versions: the sections the provider may
+    /// see, the handle facts they map back to, and a digest of every value ranking reads — the
+    /// pinned version, the commit, the tokens and the span. Two passes that agree on the digest
+    /// ranked the same projection state.
+    async fn admitted_sections(
+        &self,
+        collection: &str,
+        pinned: &std::collections::HashMap<(&str, &str), u64>,
+    ) -> Result<AdmittedSections, KnowledgeError> {
+        use sqlx::Row;
+
+        let rows = sqlx::query(ADMITTED_SECTIONS)
+            .bind(collection)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|_| read_unavailable())?;
+        let mut sections = AdmittedSections {
+            visible: VisibleSet::new(),
+            facts: std::collections::HashMap::new(),
+            digest: String::new(),
+        };
+        let mut canonical = String::new();
+        for row in &rows {
+            let entry_id: String = row.get("entry_id");
+            let Some(&version) = pinned.get(&(collection, entry_id.as_str())) else {
+                continue;
+            };
+            let head: i64 = row.get("version");
+            if head < 0 || head as u64 != version {
+                continue;
+            }
+            let section_id: String = row.get("section_id");
+            let commit: String = row.get("commit_sha");
+            let tokens: String = row.get("tokens");
+            let byte_start: i64 = row.get("byte_start");
+            let byte_end: i64 = row.get("byte_end");
+            let span_digest: String = row.get("span_digest");
+            canonical.push_str(&format!(
+                "{entry_id}\u{1f}{section_id}\u{1f}{version}\u{1f}{commit}\u{1f}{byte_start}\
+                 \u{1f}{byte_end}\u{1f}{span_digest}\u{1f}{tokens}\n"
+            ));
+            sections.visible.admit(entry_id.clone(), section_id.clone());
+            sections.facts.insert(
+                (entry_id, section_id.clone()),
+                SectionFact {
+                    section_id,
+                    version,
+                    byte_start,
+                    byte_end,
+                    span_digest,
+                },
+            );
+        }
+        sections.digest = blake3::hash(canonical.as_bytes()).to_hex()[..32].to_string();
+        Ok(sections)
+    }
+
     /// Rank only the admitted candidate sections, through the product ranking channel, and map
     /// the fused order back to pinned handles. Each candidate collection is read on its own
     /// binding, so a collection outside the set is never queried; the per-collection fused orders
     /// merge deterministically: score descending, then collection, entry and section id.
+    ///
+    /// The rows the ranking channel reads and the spans this answer carries must be one projection
+    /// state. SQLite gives one statement one state, so the facts pass is repeated after ranking and
+    /// the read is refused (`ViewStale`) unless both passes saw the same versions, tokens and
+    /// spans: a reprojection between them never scores one version's tokens under another
+    /// version's handle.
     async fn admitted_search(
         &self,
         candidates: &[DocumentVersion],
         query: &str,
         limit: usize,
     ) -> Result<Vec<SearchHit>, KnowledgeError> {
-        use sqlx::Row;
-
         let mut pinned: std::collections::HashMap<(&str, &str), u64> =
             std::collections::HashMap::new();
         for candidate in candidates {
@@ -858,39 +915,25 @@ impl ProjectionReadBinding {
                 candidate.version,
             );
         }
-        let mut sets: std::collections::BTreeMap<String, CollectionCandidates> =
+        let mut collections: Vec<String> = pinned
+            .keys()
+            .map(|(collection, _)| (*collection).to_owned())
+            .collect();
+        collections.sort();
+        let mut sets: std::collections::BTreeMap<String, AdmittedSections> =
             std::collections::BTreeMap::new();
-        for collection in pinned.keys().map(|(collection, _)| *collection) {
-            let rows = sqlx::query(ADMITTED_SECTIONS)
-                .bind(collection)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(|_| read_unavailable())?;
-            for row in &rows {
-                let entry_id: String = row.get("entry_id");
-                let Some(&version) = pinned.get(&(collection, entry_id.as_str())) else {
-                    continue;
-                };
-                let head: i64 = row.get("version");
-                if head < 0 || head as u64 != version {
-                    continue;
-                }
-                let section_id: String = row.get("section_id");
-                let fact = SectionFact {
-                    byte_start: row.get("byte_start"),
-                    byte_end: row.get("byte_end"),
-                    span_digest: row.get("span_digest"),
-                    section_id: section_id.clone(),
-                    version,
-                };
-                let set = sets.entry(collection.to_owned()).or_default();
-                set.0.admit(entry_id.clone(), section_id.clone());
-                set.1.insert((entry_id, section_id), fact);
-            }
+        for collection in &collections {
+            let sections = self.admitted_sections(collection, &pinned).await?;
+            sets.insert(collection.clone(), sections);
         }
+        // Test-only: a unit test reprojects a document here, between the pass that was ranked and
+        // the pass that witnesses it.
+        #[cfg(test)]
+        pause_ranking_probe().await;
+
         let retrieval = SqliteRetrieval::new(self.pool.clone());
         let mut ranked: Vec<(f64, String, String, String)> = Vec::new();
-        for (collection, (visible, _)) in &sets {
+        for (collection, sections) in &sets {
             let input = RetrievalInput {
                 text: query.to_owned(),
                 query: None,
@@ -898,7 +941,7 @@ impl ProjectionReadBinding {
                 // ranked first, so post-filtering never rescues a hidden candidate.
                 k: limit,
                 per_document_cap: usize::MAX,
-                visible: visible.clone(),
+                visible: sections.visible.clone(),
             };
             let response: RetrievalResponse = match retrieval.search(collection, &input).await {
                 SpokeResult::Ok(response) => response,
@@ -913,6 +956,13 @@ impl ProjectionReadBinding {
                 ));
             }
         }
+        for collection in &collections {
+            let again = self.admitted_sections(collection, &pinned).await?;
+            if again.digest != sets[collection].digest {
+                // The projection moved under the ranking read: the answer would mix two states.
+                return Err(KnowledgeError::ViewStale);
+            }
+        }
         ranked.sort_by(|left, right| {
             right
                 .0
@@ -923,7 +973,7 @@ impl ProjectionReadBinding {
         let hits = ranked
             .into_iter()
             .map(|(score, collection, entry_id, section_id)| {
-                let facts = &sets[&collection].1;
+                let facts = &sets[&collection].facts;
                 let fact = &facts[&(entry_id.clone(), section_id.clone())];
                 SearchHit {
                     handle: SectionHandle {
@@ -941,6 +991,33 @@ impl ProjectionReadBinding {
             })
             .collect();
         Ok(hits)
+    }
+}
+
+/// One collection's admitted sections as one facts pass returned them.
+struct AdmittedSections {
+    visible: VisibleSet,
+    facts: std::collections::HashMap<(String, String), SectionFact>,
+    /// BLAKE3-128 of every ordered row's ranked inputs; equal digests mean equal projection state.
+    digest: String,
+}
+
+/// Test-only: the pause between the section pass and the ranking read, so a unit test can
+/// reproject a document under it deterministically.
+#[cfg(test)]
+pub(crate) static RANKING_PAUSE: std::sync::Mutex<
+    Option<(Arc<tokio::sync::Barrier>, Arc<tokio::sync::Barrier>)>,
+> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+async fn pause_ranking_probe() {
+    let pair = RANKING_PAUSE
+        .lock()
+        .ok()
+        .and_then(|installed| installed.clone());
+    if let Some((reached, resume)) = pair {
+        reached.wait().await;
+        resume.wait().await;
     }
 }
 
@@ -1042,11 +1119,19 @@ impl ServedLayeredRead {
         }
     }
 
-    /// The frame's release transaction: every version the frame carries is admitted again, in one
-    /// transaction, immediately before the frame is released. A grant revoked, expired or narrowed
-    /// between admission and release refuses here and stops the frame; a version that left the read
-    /// set or moved behind its pinned head answers `NotFound`, exactly like an absent document.
-    /// This is the same evaluation the reader's admission runs, so the two cannot drift.
+    /// Re-admit every version a frame carries, in one transaction: the primitive a release
+    /// boundary calls with the complete version set it is about to release. A grant revoked,
+    /// expired or narrowed since the read refuses here, and a version that left the read set,
+    /// became undisclosed or moved behind its pinned head answers `NotFound`, exactly like an
+    /// absent document. It reuses the reader's own evaluation, so the two cannot drift.
+    ///
+    /// This is **not installed on any release path yet**. The frame release boundary is
+    /// `mindcore_spi::frame::revalidate` (`crates/mindcore-spi/src/frame.rs:380`, called from
+    /// `assemble_session`) and its `FrameSession` implementation is
+    /// `crates/mindcore-runtime/src/frame.rs:407`; both are outside this crate's served-read
+    /// scope, and the SPI frame types are frozen. Until the assembly binds these versions into
+    /// that checkpoint, a revocation after a read still stops no frame by itself: that is the
+    /// M19 wp2 release-integration blocker, not a property of this method.
     pub async fn release(&self, frame: &[DocumentVersion]) -> Result<(), KnowledgeError> {
         self.admission.verify(&self.mind, frame).await
     }
@@ -1631,5 +1716,114 @@ mod tests {
             !dir.path().join("export/document.md").exists(),
             "the refused export wrote no version from either store"
         );
+    }
+
+    /// Finding 2: the ranked rows and the returned spans must be one projection state. A
+    /// reprojection with the same section id between the facts pass and the ranking read would
+    /// score one version's tokens under the other version's handle; the read refuses instead.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_reprojection_under_the_ranking_read_refuses_instead_of_mixing_versions() {
+        use mindcore_spi::knowledge::StageRequest;
+
+        let dir = tempfile::TempDir::new().expect("temporary root");
+        let authorities = match TenantAuthorities::open(dir.path().join("root")).await {
+            SpokeResult::Ok(authorities) => Arc::new(authorities),
+            SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
+        };
+        let authority = match authorities.for_tenant("acme").await {
+            SpokeResult::Ok(authority) => authority,
+            SpokeResult::Reject(reject) => panic!("acme: {reject:?}"),
+        };
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
+        let store = match repos.for_tenant("acme").await {
+            SpokeResult::Ok(store) => store,
+            SpokeResult::Reject(reject) => panic!("the tenant store: {reject:?}"),
+        };
+        let pool = authority.pool.clone();
+        let collection = "mind:spc_wren";
+        let document = DocumentRef {
+            collection: collection.to_owned(),
+            entry_id: "spec.rules".to_owned(),
+        };
+        let attempt = store.begin_attempt().await.expect("an attempt");
+        let first = store
+            .stage(StageRequest {
+                document: &document,
+                path: "docs/spec.rules.md",
+                bytes: &bytes("alpha"),
+                expected_base: None,
+                attempt: &attempt,
+            })
+            .await
+            .expect("a staged first version");
+        store
+            .publish(&attempt, &first)
+            .await
+            .expect("the first head");
+        match crate::entry::catchup::catch_up_collection(&pool, store.as_ref(), collection).await {
+            SpokeResult::Ok(_) => {}
+            SpokeResult::Reject(reject) => panic!("the first projection: {reject:?}"),
+        }
+
+        let binding = ProjectionReadBinding::new(
+            pool.clone(),
+            store.clone() as Arc<dyn mindcore_spi::knowledge::DocumentStore>,
+        );
+        let candidates = vec![DocumentVersion {
+            document: document.clone(),
+            version: 1,
+        }];
+        let scope = ReadScope {
+            mind: "spc_wren".to_owned(),
+            collection: collection.to_owned(),
+        };
+        let reached = Arc::new(tokio::sync::Barrier::new(2));
+        let resume = Arc::new(tokio::sync::Barrier::new(2));
+        *RANKING_PAUSE.lock().expect("the probe") =
+            Some((Arc::clone(&reached), Arc::clone(&resume)));
+        let search =
+            tokio::spawn(async move { binding.search(&scope, &candidates, "keep", 10).await });
+        tokio::time::timeout(std::time::Duration::from_secs(10), reached.wait())
+            .await
+            .expect("the search reached the pause");
+        let second = store
+            .stage(StageRequest {
+                document: &document,
+                path: "docs/spec.rules.md",
+                bytes: &bytes("beta"),
+                expected_base: Some(1),
+                attempt: &attempt,
+            })
+            .await
+            .expect("a staged second version");
+        store
+            .publish(&attempt, &second)
+            .await
+            .expect("the second head");
+        match crate::entry::catchup::catch_up_collection(&pool, store.as_ref(), collection).await {
+            SpokeResult::Ok(_) => {}
+            SpokeResult::Reject(reject) => panic!("the second projection: {reject:?}"),
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(10), resume.wait())
+            .await
+            .expect("the search resumed");
+        *RANKING_PAUSE.lock().expect("the probe") = None;
+
+        match search.await.expect("the search task") {
+            Err(KnowledgeError::ViewStale) => {}
+            other => panic!(
+                "a reprojection under the ranking read must refuse, not mix versions: {other:?}"
+            ),
+        }
+    }
+
+    /// One canonical document whose `marker` revision carries distinct tokens and spans, so a
+    /// mixed version is visible in the answer.
+    fn bytes(marker: &str) -> Vec<u8> {
+        format!(
+            "---\ncanonical_path: docs/spec.rules.md\nsummary: the {marker} revision\n---\n\n\
+             # spec.rules\n\n## rule {{#rule kind=policy}}\n\nkeep {marker} days.\n"
+        )
+        .into_bytes()
     }
 }

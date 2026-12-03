@@ -30,6 +30,7 @@ use mindcore_spoke::{
 use mindcore_sqlite::minds::{knowledge_collection_of, CreateMind};
 use mindcore_sqlite::{bind_caller, MindStore, RoutedKnowledgeStore, TenantAuthorities, TenantDb};
 use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
+use spoke_schemas::KnowledgeEntry;
 use spoke_schemas::Scope;
 
 const TENANT: &str = "acme";
@@ -40,6 +41,11 @@ const OWNER: &str = "p_wren";
 const READER: &str = "p_reader";
 const STRANGER: &str = "p_stranger";
 const SHARED: &str = "shared:design";
+const PROBE_REPO: &str = "MINDCORE_LAYERED_READ_PROBE_REPO";
+const PROBE_COLLECTION: &str = "MINDCORE_LAYERED_READ_PROBE_COLLECTION";
+const PROBE_ENTRY: &str = "MINDCORE_LAYERED_READ_PROBE_ENTRY";
+const PROBE_VERSION: &str = "MINDCORE_LAYERED_READ_PROBE_VERSION";
+const PROBE_MARKER: &str = "MINDCORE_LAYERED_READ_PROBE_MARKER";
 const SESSION: &str = "1733020800000000000-1";
 
 /// One canonical document whose `marker` revision carries distinct bytes and distinct index
@@ -172,6 +178,42 @@ impl Harness {
             catch_up_collection(&self.pool, self.store.as_ref(), collection).await,
             "the projection walk",
         );
+    }
+
+    /// Write `entry_id`'s own entry row with `owner-private` disclosure, the way the write gate
+    /// stores a private document. The projection head is separate: a document is not a row.
+    async fn private_entry(&self, entry_id: &str, owner: &str) {
+        use spoke_schemas::knowledge_entry::{KnowledgeEntryDisclosure, KnowledgeEntryOwner};
+        use std::str::FromStr;
+
+        let entry = KnowledgeEntry {
+            adoption_anchor: None,
+            body: spoke_schemas::knowledge_entry::KnowledgeEntryBody::default(),
+            canonical_name: spoke_schemas::knowledge_entry::KnowledgeEntryCanonicalName::try_from(
+                entry_id.to_owned(),
+            )
+            .expect("a non-empty canonical name"),
+            created_at: None,
+            disclosure: Some(
+                KnowledgeEntryDisclosure::from_str("owner-private").expect("a disclosure"),
+            ),
+            entry_id: entry_id.to_owned(),
+            entry_type: "spec".to_owned(),
+            extensions: Default::default(),
+            modules: Default::default(),
+            owner: Some(KnowledgeEntryOwner::try_from(owner).expect("a non-empty owner")),
+            revision: None,
+            schema_version: std::num::NonZeroU64::new(1).expect("non-zero schema"),
+            source_anchor: None,
+            status: "confirmed".to_owned(),
+            updated_at: None,
+        };
+        let mut tx = self.pool.begin().await.expect("begin the entry row");
+        expect_ok(
+            mindcore_sqlite::write_entry(&mut tx, SHARED, entry, None).await,
+            "the document's own entry row",
+        );
+        tx.commit().await.expect("commit the entry row");
     }
 
     /// The authority the assertions read raw rows through.
@@ -331,10 +373,11 @@ async fn a_caller_without_knowledge_read_reaches_neither_search_nor_hydrate() {
     assert_fixed_refusal(&refused, "no scope is inferred from the grant");
 }
 
-/// AC: a revocation between admission and release stops the frame, through the same evaluation the
-/// admission ran.
+/// The release primitive re-runs the admission evaluation: a revocation that lands after a read
+/// refuses the version set the boundary would try to release. (The frame assembly does not call it
+/// yet — that integration is the wp2 release blocker, reported, not faked.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_revocation_between_admission_and_release_stops_the_frame() {
+async fn the_release_primitive_refuses_a_revocation_that_landed_after_the_read() {
     let harness = Harness::open(&[MIND]).await;
     harness
         .publish(&collection_of(MIND), "spec.rules", &["alpha"])
@@ -381,7 +424,9 @@ async fn a_revocation_between_admission_and_release_stops_the_frame() {
 }
 
 /// AC: the same shared container under two Mind scopes returns each scope's admitted child subset,
-/// and a missing scope is refused with no default.
+/// and a missing scope is refused with no default. The container is granted to both Minds, so the
+/// difference can only come from each document's own disclosure: a child owner-private to one
+/// caller is absent for the other — it does not rank, take a limit slot, or hydrate.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_mind_scopes_read_their_own_admitted_subsets_of_one_shared_container() {
     let harness = Harness::open(&[MIND, SECOND_MIND]).await;
@@ -391,7 +436,8 @@ async fn two_mind_scopes_read_their_own_admitted_subsets_of_one_shared_container
     harness
         .publish(&collection_of(SECOND_MIND), "spec.ash", &["beta"])
         .await;
-    harness.publish(SHARED, "spec.brief", &["gamma"]).await;
+    harness.publish(SHARED, "spec.brief", &["shared"]).await;
+    harness.publish(SHARED, "spec.a_private", &["shared"]).await;
     for collection in [
         collection_of(MIND),
         collection_of(SECOND_MIND),
@@ -399,52 +445,109 @@ async fn two_mind_scopes_read_their_own_admitted_subsets_of_one_shared_container
     ] {
         harness.project(&collection).await;
     }
+    harness.private_entry("spec.a_private", OWNER).await;
     harness.grant(MIND, READER, &["knowledge_read"]).await;
     harness
         .grant(SECOND_MIND, READER, &["knowledge_read"])
         .await;
-    // Only the first Mind is granted the shared container.
+    // Both Minds are granted the same shared container.
     harness.share(SHARED, MIND).await;
+    harness.share(SHARED, SECOND_MIND).await;
     let port = harness.port();
 
-    let wren = expect_ok(
-        port.layered_read(&bound_scope(READER, MIND)).await,
-        "the first Mind's read",
+    let owner = expect_ok(
+        port.layered_read(&bound_scope(OWNER, MIND)).await,
+        "the owner's read",
     );
-    let ash = expect_ok(
+    let reader = expect_ok(
         port.layered_read(&bound_scope(READER, SECOND_MIND)).await,
-        "the second Mind's read",
+        "the reader's read",
     );
-    let wren_hits = expect_read_ok(
-        wren.reader()
-            .search(Some(&wren.scope(&collection_of(MIND))), "keep", 10)
+    let owner_hits = expect_read_ok(
+        owner
+            .reader()
+            .search(Some(&owner.scope(&collection_of(MIND))), "shared", 10)
             .await,
-        "the first Mind's search",
+        "the owner's search",
     );
     assert_eq!(
-        hit_addresses(&wren_hits),
+        hit_addresses(&owner_hits),
         vec![
-            format!("{}/spec.wren#rule", collection_of(MIND)),
+            format!("{SHARED}/spec.a_private#rule"),
             format!("{SHARED}/spec.brief#rule"),
         ],
-        "the granted Mind reads its own document and the shared child"
+        "the owner of the private child reads both children of the shared container"
     );
-
-    let ash_hits = expect_read_ok(
-        ash.reader()
-            .search(Some(&ash.scope(&collection_of(SECOND_MIND))), "keep", 10)
+    let reader_hits = expect_read_ok(
+        reader
+            .reader()
+            .search(
+                Some(&reader.scope(&collection_of(SECOND_MIND))),
+                "shared",
+                10,
+            )
             .await,
-        "the second Mind's search",
+        "the reader's search",
     );
     assert_eq!(
-        hit_addresses(&ash_hits),
-        vec![format!("{}/spec.ash#rule", collection_of(SECOND_MIND))],
-        "the same shared container contributes nothing to a Mind with no row for it"
+        hit_addresses(&reader_hits),
+        vec![format!("{SHARED}/spec.brief#rule")],
+        "the same container yields only the child this scope's disclosure admits"
     );
 
-    let missing = wren
+    // The hidden child takes no limit slot: under limit one each scope gets its own first child.
+    let owner_first = expect_read_ok(
+        owner
+            .reader()
+            .search(Some(&owner.scope(&collection_of(MIND))), "shared", 1)
+            .await,
+        "the owner's first child",
+    );
+    assert_eq!(
+        hit_addresses(&owner_first),
+        vec![format!("{SHARED}/spec.a_private#rule")],
+        "the owner's first child is the private one it admits"
+    );
+    let reader_first = expect_read_ok(
+        reader
+            .reader()
+            .search(
+                Some(&reader.scope(&collection_of(SECOND_MIND))),
+                "shared",
+                1,
+            )
+            .await,
+        "the reader's first child",
+    );
+    assert_eq!(
+        hit_addresses(&reader_first),
+        vec![format!("{SHARED}/spec.brief#rule")],
+        "the hidden child never occupies the reader's slot"
+    );
+
+    // Hydration of the hidden child is absent-like, never a refusal that confirms it exists.
+    let private = handle_of(SHARED, "spec.a_private", 1, "shared");
+    match reader
         .reader()
-        .search(None, "keep", 10)
+        .hydrate(Some(&reader.scope(SHARED)), &private)
+        .await
+    {
+        Err(KnowledgeError::NotFound(label)) => {
+            assert_eq!(label, format!("{SHARED}/spec.a_private"))
+        }
+        other => panic!("a private child must be absent-like: {other:?}"),
+    }
+    expect_read_ok(
+        owner
+            .reader()
+            .hydrate(Some(&owner.scope(SHARED)), &private)
+            .await,
+        "the owner hydrates the private child",
+    );
+
+    let missing = reader
+        .reader()
+        .search(None, "shared", 10)
         .await
         .expect_err("a missing scope reaches no provider");
     match missing {
@@ -690,77 +793,131 @@ async fn a_high_privilege_prewarm_cannot_change_a_lower_privilege_result() {
     assert_eq!(cached, 0, "no served read prewarms a container view");
 }
 
-/// AC: L0 and L1 bytes are identical across independent reads. Two separately opened store handles
-/// and two separate tasks read the same pinned handle; the answer is byte-identical. (A second
-/// process or host is not exercised in this unit test.)
+/// AC: L0/L1 bytes are identical across two processes. Each child is a real second process of
+/// this test binary; it serializes its own L0 bytes and L1 handle, and the parent compares the two
+/// outputs byte for byte. Cross-host parity is not physically available in a single-machine test
+/// run and is reported as infeasible rather than simulated (see the wp2 report).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn l0_and_l1_bytes_are_identical_across_two_independent_reads() {
+async fn l0_and_l1_bytes_are_identical_across_two_processes() {
     let harness = Harness::open(&[MIND]).await;
     harness
         .publish(&collection_of(MIND), "spec.rules", &["alpha"])
         .await;
     harness.project(&collection_of(MIND)).await;
-    let path = harness.authority().repo_path.clone();
-    let handle = handle_of(&collection_of(MIND), "spec.rules", 1, "alpha");
+    let executable = std::env::current_exe().expect("the test binary");
+    let probe = |executable: &std::path::Path| {
+        std::process::Command::new(executable)
+            .args([
+                "--exact",
+                "layered_read_byte_probe",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(PROBE_REPO, &harness.authority().repo_path)
+            .env(PROBE_COLLECTION, collection_of(MIND))
+            .env(PROBE_ENTRY, "spec.rules")
+            .env(PROBE_VERSION, "1")
+            .env(PROBE_MARKER, "alpha")
+            .output()
+            .expect("the child process runs")
+    };
+    let first = probe(&executable);
+    let second = probe(&executable);
+    for output in [&first, &second] {
+        assert!(
+            output.status.success(),
+            "the child probe exited with {:?}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let first = String::from_utf8_lossy(&first.stdout);
+    let second = String::from_utf8_lossy(&second.stdout);
+    let l0 = first
+        .lines()
+        .find_map(|line| line.strip_prefix("L0:"))
+        .expect("the first process serialized its L0 bytes");
+    assert!(!l0.is_empty(), "the pinned span has bytes");
+    assert!(
+        first.lines().any(|line| line.starts_with("L1:")),
+        "the first process serialized its L1 handle"
+    );
+    assert_eq!(
+        first, second,
+        "two processes serialize byte-identical L0/L1 output for the same pinned handle"
+    );
 
-    let first_store = Arc::new(GitDocumentStore::open(&path).expect("the first store handle"));
-    let second_store = Arc::new(GitDocumentStore::open(&path).expect("the second store handle"));
-    let first = {
-        let store = Arc::clone(&first_store);
-        let handle = handle.clone();
-        tokio::spawn(async move {
-            let binding =
-                mindcore_spi::knowledge::MemoryReadBinding::new(store, Arc::new(CanonicalCompiler));
-            binding
-                .hydrate(
-                    &mindcore_spi::knowledge::ReadScope {
-                        mind: MIND.to_owned(),
-                        collection: collection_of(MIND),
-                    },
-                    &handle,
-                )
-                .await
-        })
+    // The parent's own answer is the same bytes, so the probe is not measuring something else.
+    let handle = handle_of(&collection_of(MIND), "spec.rules", 1, "alpha");
+    let binding = mindcore_spi::knowledge::MemoryReadBinding::new(
+        harness.store.clone() as Arc<dyn DocumentStore>,
+        Arc::new(CanonicalCompiler),
+    );
+    let in_process = expect_read_ok(
+        binding
+            .hydrate(
+                &mindcore_spi::knowledge::ReadScope {
+                    mind: MIND.to_owned(),
+                    collection: collection_of(MIND),
+                },
+                &handle,
+            )
+            .await,
+        "the parent's own hydration",
+    );
+    let hex: String = in_process
+        .bytes
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(l0, hex, "the child's L0 bytes are the parent's");
+}
+
+/// The child half of [`l0_and_l1_bytes_are_identical_across_two_processes`]: read one pinned
+/// handle from the named repository and print its serialized L0 bytes and L1 handle.
+#[tokio::test]
+#[ignore = "re-executed by l0_and_l1_bytes_are_identical_across_two_processes"]
+async fn layered_read_byte_probe() {
+    let Ok(repo) = std::env::var(PROBE_REPO) else {
+        return;
     };
-    let second = {
-        let store = Arc::clone(&second_store);
-        let handle = handle.clone();
-        tokio::spawn(async move {
-            let binding =
-                mindcore_spi::knowledge::MemoryReadBinding::new(store, Arc::new(CanonicalCompiler));
-            binding
-                .hydrate(
-                    &mindcore_spi::knowledge::ReadScope {
-                        mind: MIND.to_owned(),
-                        collection: collection_of(MIND),
-                    },
-                    &handle,
-                )
-                .await
+    let collection = std::env::var(PROBE_COLLECTION).expect("the probe collection");
+    let entry_id = std::env::var(PROBE_ENTRY).expect("the probe entry");
+    let version: u64 = std::env::var(PROBE_VERSION)
+        .expect("the probe version")
+        .parse()
+        .expect("a numeric version");
+    let marker = std::env::var(PROBE_MARKER).expect("the probe marker");
+    let store = Arc::new(GitDocumentStore::open(repo).expect("the store handle"));
+    let binding =
+        mindcore_spi::knowledge::MemoryReadBinding::new(store, Arc::new(CanonicalCompiler));
+    let handle = handle_of(&collection, &entry_id, version, &marker);
+    let hydrated = binding
+        .hydrate(
+            &mindcore_spi::knowledge::ReadScope {
+                mind: "probe".to_owned(),
+                collection: collection.clone(),
+            },
+            &handle,
+        )
+        .await
+        .expect("the pinned hydration");
+    let hex: String = hydrated
+        .bytes
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    println!("L0:{hex}");
+    println!(
+        "L1:{}",
+        json!({
+            "collection": hydrated.handle.document.collection,
+            "entry_id": hydrated.handle.document.entry_id,
+            "version": hydrated.handle.version,
+            "section": hydrated.handle.section,
+            "span": [hydrated.handle.span.start, hydrated.handle.span.end],
+            "span_digest": hydrated.handle.span_digest,
         })
-    };
-    let first = expect_read_ok(
-        first.await.expect("the first read"),
-        "the first process-local read",
-    );
-    let second = expect_read_ok(
-        second.await.expect("the second read"),
-        "the second process-local read",
-    );
-    assert_eq!(first.bytes, second.bytes, "L0 bytes are identical");
-    assert_eq!(
-        first.handle, second.handle,
-        "the L1 handle is identical for the same pinned version"
-    );
-    let first_bytes = CanonicalCompiler
-        .compile(&bytes("spec.rules", "alpha"))
-        .expect("the fixture compiles");
-    let second_bytes = CanonicalCompiler
-        .compile(&bytes("spec.rules", "alpha"))
-        .expect("the fixture compiles again");
-    assert_eq!(
-        first_bytes.sections, second_bytes.sections,
-        "the L1 outline is a deterministic function of the pinned bytes"
     );
 }
 
