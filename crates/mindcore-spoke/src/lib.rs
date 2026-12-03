@@ -19,6 +19,7 @@ mod reject;
 mod serve;
 mod served_history;
 mod served_knowledge;
+mod served_review;
 mod transfer;
 mod wire;
 mod workflows;
@@ -34,6 +35,7 @@ pub use served_knowledge::{
     ContainerView, L0Card, MindKnowledgePort, NodeKind, OutlineEntry, OutlineView, OversizedEntry,
     ProjectionReadBinding, ServedLayeredRead, SqliteReadAdmission, B_L1,
 };
+pub use served_review::{AnchorTarget, Findings, MindReviewDecisions, Reanchored};
 pub use transfer::OPERATIONS as TRANSFER_OPERATIONS;
 pub use workflows::{
     admitted_carrier_entry, admitted_mind, admitted_mind_at, AdmittedMind, MemoryWorkflowBinding,
