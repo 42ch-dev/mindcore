@@ -32,7 +32,9 @@ use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use sqlx::SqlitePool;
 use tempfile::TempDir;
 
-use mindcore_base::knowledge::{adoption_anchor, KnowledgeScope, ADOPTION_ANCHOR_RESERVED};
+use mindcore_base::knowledge::{
+    adoption_anchor, AdoptionWritePort, KnowledgeScope, ADOPTION_ANCHOR_RESERVED,
+};
 use mindcore_sqlite::{
     bind_caller, validate_admission_scope, MindStore, RoutedKnowledgeStore, TenantAuthorities,
     SERVED_KNOWLEDGE_LIST_LIMIT,
@@ -1700,7 +1702,7 @@ async fn the_served_put_is_the_anchor_gate_backstop() {
     let mut adopted = entry("ke_adopted", "an adopted copy");
     adopted.adoption_anchor = adoption_anchor("spc_shared", "ke_shared_north_gate", 1);
     let stored = expect_ok(
-        local.write_carrier_entry(adopted, None).await,
+        local.write_adopted_entry(adopted).await,
         "seed an anchored copy on the adoption seam",
     );
     assert_eq!(stored.revision, Some(1));

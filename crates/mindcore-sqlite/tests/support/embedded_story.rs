@@ -15,7 +15,7 @@ use mindcore_base::cognition::{
 };
 use mindcore_base::ids::{MindId, SpaceId};
 use mindcore_base::ir::MemoryRepository;
-use mindcore_base::knowledge::{adoption_anchor, KnowledgeScope};
+use mindcore_base::knowledge::{adoption_anchor, AdoptionWritePort, KnowledgeScope};
 use mindcore_spoke::{MemoryAdapter, MemoryStage};
 use mindcore_sqlite::cognition::{read_carrier, write_carrier};
 use mindcore_sqlite::minds::{CreateMind, Mind, CARRIER_ENTRY_ID};
@@ -552,7 +552,7 @@ pub async fn run_story(label: &str) {
         shared_seeded.revision.unwrap_or(1),
     );
     let adopted = expect_ok(
-        wren.write_carrier_entry(adoption, None).await,
+        wren.write_adopted_entry(adoption).await,
         "write the personal entry",
     );
     assert_eq!(adopted.revision, Some(1));

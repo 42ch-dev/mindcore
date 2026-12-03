@@ -425,11 +425,31 @@ impl ScopedKnowledgeStore {
     /// One carrier write on the create path: this store's own `write_entry`, never the Fact put
     /// seam. Mind create and the adoption destination write the same way, so an anchor-less
     /// carrier is created here by design.
+    ///
+    /// An adoption anchor is reserved to the adoption seam, so this public path refuses one and
+    /// stores nothing; only the adoption seam's own inner write may mint it.
     pub async fn write_carrier_entry(
         &self,
         entry: KnowledgeEntry,
         expected_base_revision: Option<u64>,
     ) -> SpokeResult<KnowledgeEntry> {
+        self.write_carrier_entry_inner(entry, expected_base_revision, false)
+            .await
+    }
+
+    /// The shared carrier write behind the public create path and the adoption destination.
+    ///
+    /// `allow_adoption_anchor` is the seam's only difference: the adoption copy is the one row
+    /// allowed to carry an anchor no stored row has, and every other caller must go without.
+    async fn write_carrier_entry_inner(
+        &self,
+        entry: KnowledgeEntry,
+        expected_base_revision: Option<u64>,
+        allow_adoption_anchor: bool,
+    ) -> SpokeResult<KnowledgeEntry> {
+        if !allow_adoption_anchor && entry.adoption_anchor.is_some() {
+            return adoption_anchor_reserved(&entry.entry_id);
+        }
         let mut transaction = match self.pool.begin_with("BEGIN IMMEDIATE").await {
             Ok(transaction) => transaction,
             Err(error) => return internal(format!("carrier write could not begin: {error}")),
@@ -2545,7 +2565,7 @@ impl KnowledgeEntryPort for ScopedKnowledgeStore {
 #[async_trait::async_trait]
 impl AdoptionWritePort for ScopedKnowledgeStore {
     async fn write_adopted_entry(&self, entry: KnowledgeEntry) -> SpokeResult<KnowledgeEntry> {
-        self.write_carrier_entry(entry, None).await
+        self.write_carrier_entry_inner(entry, None, true).await
     }
 }
 

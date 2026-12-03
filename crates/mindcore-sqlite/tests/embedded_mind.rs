@@ -8,7 +8,7 @@ mod embedded_story;
 
 use std::collections::HashMap;
 
-use mindcore_base::knowledge::{adoption_anchor, KnowledgeScope};
+use mindcore_base::knowledge::{adoption_anchor, AdoptionWritePort, KnowledgeScope};
 use mindcore_sqlite::MindStore;
 use serde_json::{json, Map};
 use spoke_operations::{KnowledgeEntryPort, SpokeRejectCode};
@@ -37,7 +37,7 @@ async fn refusals_leave_state_unchanged() {
     adoption.adoption_anchor = adoption_anchor(SOURCE_SCOPE, "ke_shared_north_gate", 1);
     // The copy arrives on the adoption seam; a public create may not introduce its anchor.
     let personal = expect_ok(
-        wren.write_carrier_entry(adoption, None).await,
+        wren.write_adopted_entry(adoption).await,
         "write the personal entry",
     );
 
