@@ -551,15 +551,10 @@ async fn knowledge_lifecycle_preserves_history_and_adopted_provenance() {
     {
         SpokeResult::Ok(value) => panic!("a write to a superseded entry returned {value:?}"),
         SpokeResult::Reject(reject) => {
-            assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
-            let details = reject
-                .details
-                .as_ref()
-                .expect("the superseded refusal names its marker");
-            assert_eq!(
-                details.get("superseded_by"),
-                Some(&Value::Bool(true)),
-                "the refusal reports occupancy, never the successor's id"
+            assert_eq!(reject.code, SpokeRejectCode::NotAuthorized);
+            assert!(
+                reject.details.is_none(),
+                "the retired refusal leaks no marker or CAS detail"
             );
         }
     }
