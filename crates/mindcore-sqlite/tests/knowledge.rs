@@ -2682,7 +2682,7 @@ async fn a_local_put_preserves_a_stored_adoption_anchor_or_refuses() {
     // The copy is created on the adoption path; a public create of the same payload is refused
     // below, because a payload anchor on a create grants no exemption.
     let stored = expect_ok(
-        port.write_carrier_entry(created, None).await,
+        port.write_adopted_entry(created).await,
         "create the adopted copy on the internal seam",
     );
     assert_eq!(stored.revision, Some(1));
@@ -3416,10 +3416,11 @@ async fn adoption_never_overwrites_a_destination_occupant_or_adopts_a_stale_revi
     );
     // An adopted-copy create is an adoption-path write, not a public put.
     let elsewhere = expect_ok(
-        dst.write_carrier_entry(
-            adopted_elsewhere("ke_other_scope_gate", "ke_other_scope_gate", 1),
-            None,
-        )
+        dst.write_adopted_entry(adopted_elsewhere(
+            "ke_other_scope_gate",
+            "ke_other_scope_gate",
+            1,
+        ))
         .await,
         "seed an occupant anchored to another source scope",
     );
@@ -4180,6 +4181,70 @@ async fn an_anchorless_source_adopts_and_a_public_put_of_the_copy_is_still_refus
             .await
             .expect("count the destination rows");
     assert_eq!(stored, 1, "the refused put stored nothing");
+    store.close().await;
+    remove_database(&path);
+}
+
+/// SEC-01: `write_carrier_entry` is public and reaches `write_entry` directly, so it must refuse
+/// the adoption anchor itself and store nothing — the anchor's exemption belongs to the adoption
+/// seam alone, which still creates the copy.
+#[tokio::test]
+async fn a_public_carrier_write_cannot_mint_the_adoption_anchor() {
+    let path = database_path("carrier-adoption-reserved");
+    let store = MindStore::open(&path).await.expect("open store");
+    let port = store.knowledge(KnowledgeScope::new("wren"));
+
+    let mut forged = entry_with("ke_carrier_forged", "a copy no adoption made");
+    forged.source_anchor = None;
+    forged.adoption_anchor = adoption_anchor(SHARED_SCOPE, "ke_shared_gate", 1);
+    let reject = match port.write_carrier_entry(forged.clone(), None).await {
+        SpokeResult::Ok(value) => {
+            panic!(
+                "a public carrier write carrying an adoption anchor must be refused, got {value:?}"
+            )
+        }
+        SpokeResult::Reject(reject) => reject,
+    };
+    assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
+    assert_eq!(
+        reject
+            .details
+            .as_ref()
+            .and_then(|details| details.get("reason"))
+            .and_then(Value::as_str),
+        Some(ADOPTION_ANCHOR_RESERVED),
+        "the refusal names the reserved adoption anchor"
+    );
+    let stored: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM knowledge_entries WHERE collection = 'wren' AND entry_id = ?",
+    )
+    .bind("ke_carrier_forged")
+    .fetch_one(&store.pool())
+    .await
+    .expect("count the entry");
+    assert_eq!(stored, 0, "the refused carrier write stored nothing");
+
+    let mut plain = entry_with("ke_carrier_plain", "a legitimate carrier");
+    plain.source_anchor = None;
+    let written = expect_ok(
+        port.write_carrier_entry(plain, None).await,
+        "a legitimate anchor-less carrier write",
+    );
+    assert_eq!(written.revision, Some(1));
+
+    let adopted = expect_ok(
+        port.write_adopted_entry(forged).await,
+        "the adoption seam still creates the copy",
+    );
+    assert_eq!(adopted.revision, Some(1));
+    assert!(
+        adopted.adoption_anchor.is_some(),
+        "the copy carries its adoption anchor"
+    );
+    assert!(
+        adopted.source_anchor.is_none(),
+        "the copy's provenance is the adoption anchor alone"
+    );
     store.close().await;
     remove_database(&path);
 }

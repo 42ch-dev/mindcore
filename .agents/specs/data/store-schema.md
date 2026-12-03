@@ -92,7 +92,7 @@ All three mean recreate. A busy or locked database, an I/O error or a permission
 - The whole embedded set: `crates/mindcore-sqlite/migrations/0001_init.sql` through
   `0008_revocation_and_supersedes.sql`, applied in order by `MindStore::open` in
   `crates/mindcore-sqlite/src/store.rs`.
-- The revocation marker, the store-level counter and the `Supersedes` index reader:
+- The revocation marker, the store-level counter and the `Supersedes` index writer:
   `crates/mindcore-sqlite/src/knowledge.rs` (`revoke_entry`, the live reads) and
   `crates/mindcore-sqlite/src/derived_views.rs`; the adoption seam is
   `crates/mindcore-base/src/knowledge.rs` (`AdoptionWritePort`) with the SQLite implementation in
