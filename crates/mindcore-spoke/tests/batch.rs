@@ -469,6 +469,17 @@ mod facts {
     }
 
     #[tokio::test]
+    async fn an_empty_facts_batch_is_refused() {
+        let fixture = open().await;
+        let reject = expect_reject(
+            facts(&fixture.port, &scope(), &identity("facts-empty"), &[]).await,
+            "the empty batch",
+        );
+        assert_eq!(reject.code, spoke_operations::SpokeRejectCode::InvalidInput);
+        assert_eq!(reason(&reject), Some("BATCH_EMPTY"));
+    }
+
+    #[tokio::test]
     async fn an_update_commits_at_the_next_revision() {
         let fixture = open().await;
         let created = expect_ok(
@@ -1128,6 +1139,18 @@ mod documents {
     }
 
     #[tokio::test]
+    async fn an_empty_documents_batch_is_refused() {
+        let fixture = open().await;
+        let reject =
+            match documents(&fixture.split, &scope(), &identity("docs-empty"), &[], None).await {
+                SpokeResult::Reject(reject) => reject,
+                SpokeResult::Ok(_) => panic!("the empty batch was accepted"),
+            };
+        assert_eq!(reject.code, spoke_operations::SpokeRejectCode::InvalidInput);
+        assert_eq!(reason(&reject), Some("BATCH_EMPTY"));
+    }
+
+    #[tokio::test]
     async fn changed_dependencies_conflict_under_the_same_identity() {
         let fixture = open().await;
         let batch = identity("docs-deps");
@@ -1554,6 +1577,89 @@ mod memory {
         assert_eq!(receipt.incomplete[0].position, 1);
         assert_eq!(receipt.incomplete[0].code.as_deref(), Some("INVALID_INPUT"));
         assert_eq!(candidates(&fixture).await, 2);
+    }
+
+    #[tokio::test]
+    async fn a_batch_capture_preserves_the_requests_own_provenance() {
+        let fixture = open().await;
+        let adapter = MemoryAdapter::new(true);
+        let request_anchor = serde_json::json!({
+            "schema_version": 1,
+            "source_id": "docs/other",
+            "span": { "start": 0, "end": 1 },
+            "extensions": { "mindcore": { "quote_span": { "start": 0, "end": 1 } } }
+        });
+        let text = "the north gate is closed at dusk";
+        let single = serde_json::json!({
+            "space_id": SPACE,
+            "subject_id": SUBJECT,
+            "capture_scope": { "visibility": "shared" },
+            "content": { "text": text },
+            "anchors": [request_anchor.clone()],
+            "source_context_ids": ["ctx_1", "ctx_2"],
+            "extensions": {
+                "mindcore": {
+                    "source_id": "docs/x",
+                    "quote_span": { "start": 0, "end": 5 }
+                }
+            },
+            "idempotency_key": "prov-single",
+        });
+        let batch = serde_json::json!({
+            "space_id": SPACE,
+            "subject_id": SUBJECT,
+            "capture_scope": { "visibility": "shared" },
+            "content": { "text": "" },
+            "anchors": [request_anchor],
+            "source_context_ids": ["ctx_1", "ctx_2"],
+            "idempotency_key": "prov-batch",
+            "extensions": {
+                "mindcore": {
+                    "batch": {
+                        "batch_id": "prov",
+                        "correction_round": 0,
+                        "items": [{
+                            "item_id": "m-1",
+                            "content": { "text": text },
+                            "source_id": "docs/x",
+                            "quote_span": { "start": 0, "end": 5 }
+                        }]
+                    }
+                }
+            },
+        });
+        for request in [single, batch] {
+            let mut tx = fixture.pool.begin().await.expect("begin");
+            expect_ok(
+                adapter.capture(&mut tx, &principal(), request).await,
+                "the capture",
+            );
+            tx.commit().await.expect("commit");
+        }
+        let provenances: Vec<String> =
+            sqlx::query_scalar("SELECT provenance_json FROM memory_candidates")
+                .fetch_all(&fixture.pool)
+                .await
+                .expect("provenances");
+        assert_eq!(provenances.len(), 2);
+        let parsed: Vec<Value> = provenances
+            .iter()
+            .map(|value| serde_json::from_str(value).expect("provenance json"))
+            .collect();
+        assert_eq!(parsed[0]["anchors"], parsed[1]["anchors"]);
+        assert_eq!(
+            parsed[0]["source_context_ids"],
+            parsed[1]["source_context_ids"]
+        );
+        assert_eq!(
+            parsed[0]["source_context_ids"],
+            serde_json::json!(["ctx_1", "ctx_2"])
+        );
+        assert_eq!(
+            parsed[0]["anchors"].as_array().map(Vec::len),
+            Some(2),
+            "the request anchor is preserved and the item anchor is appended once"
+        );
     }
 
     #[tokio::test]

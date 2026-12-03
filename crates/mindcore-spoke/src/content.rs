@@ -2100,7 +2100,7 @@ pub(crate) enum BatchItemDisposition {
     Candidate {
         content: Value,
         kind_hint: Option<String>,
-        anchor: Value,
+        provenance: Value,
         disposition: String,
         rationale: Vec<String>,
         occurred_at: Option<String>,
@@ -2120,13 +2120,12 @@ pub(crate) enum BatchItemDisposition {
 fn candidate_wire(
     content: &Value,
     kind_hint: Option<&str>,
-    anchor: &Value,
+    provenance: &Value,
     disposition: &str,
     rationale: &[String],
     space: &str,
     subject_id: &str,
     capture_scope: Value,
-    principal_id: &str,
     created_at: &str,
     occurred_at: Option<&str>,
 ) -> Value {
@@ -2140,12 +2139,7 @@ fn candidate_wire(
             "disposition": disposition,
             "rationale_codes": rationale,
         },
-        "provenance": {
-            "source_context_ids": Vec::<String>::new(),
-            "anchors": [anchor],
-            "captured_by": principal_id,
-            "captured_at": created_at,
-        },
+        "provenance": provenance,
         "status": "pending",
         "proposed": {
             "kind": kind_hint.unwrap_or("note"),
@@ -2178,7 +2172,9 @@ fn refused(code: SpokeRejectCode, reason: impl Into<String>) -> BatchItemDisposi
 /// of the batch: the next item is still attempted (`wp1-design.md` §11.1).
 pub(crate) fn batch_item_disposition(
     item: &Map<String, Value>,
-    fallback_kind: Option<&str>,
+    request: &Map<String, Value>,
+    principal: &str,
+    now: chrono::DateTime<Utc>,
 ) -> BatchItemDisposition {
     let source_id = item
         .get("source_id")
@@ -2223,6 +2219,7 @@ pub(crate) fn batch_item_disposition(
     {
         return refused(reject.code, reject.message);
     }
+    let fallback_kind = request.get("kind_hint").and_then(Value::as_str);
     let kind_hint = match item.get("kind_hint") {
         None | Some(Value::Null) => fallback_kind.map(str::to_owned),
         Some(Value::String(hint)) => Some(hint.clone()),
@@ -2260,20 +2257,36 @@ pub(crate) fn batch_item_disposition(
         "span": span,
         "extensions": { ANCHOR_NAMESPACE: { "quote_span": span } },
     });
+    // The request's own provenance, exactly as the single-item path builds it: the request-level
+    // anchors and source_context_ids are preserved, and the item's anchor is appended once.
+    let provenance = match provenance_value(request, principal, now, Some(&anchor)) {
+        Ok(provenance) => provenance,
+        Err(reject) => {
+            let reason = reject
+                .details
+                .get("reason")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_else(|| reject.message.clone());
+            return BatchItemDisposition::Refused {
+                code: reject.code.as_str().to_owned(),
+                reason,
+            };
+        }
+    };
     // Validate the candidate shape once, with the item's own content and classification, so a
     // conversion failure is this item's refusal rather than the batch's abort and a replay can
     // reproduce it from the same pure inputs.
     let probe_wire = candidate_wire(
         &content,
         kind_hint.as_deref(),
-        &anchor,
+        &provenance,
         classification.disposition,
         &rationale,
         "batch-probe",
         "batch-probe",
         json!({ "visibility": "shared" }),
-        "batch-probe",
-        &policy::timestamp(chrono::Utc::now()),
+        &policy::timestamp(now),
         occurred_at.as_deref(),
     );
     if let Err(reject) = candidate_from_wire(probe_wire) {
@@ -2291,7 +2304,7 @@ pub(crate) fn batch_item_disposition(
     BatchItemDisposition::Candidate {
         content,
         kind_hint,
-        anchor,
+        provenance,
         disposition: classification.disposition.to_owned(),
         rationale,
         occurred_at,
@@ -2379,8 +2392,7 @@ impl MemoryAdapter {
                 .and_then(Value::as_str)
                 .expect("validated above")
                 .to_owned();
-            let fallback_kind = object.get("kind_hint").and_then(Value::as_str);
-            match batch_item_disposition(item, fallback_kind) {
+            match batch_item_disposition(item, object, principal_id, op.now) {
                 BatchItemDisposition::Refused { code, reason } => {
                     items_out.push(json!({
                         "item_id": item_id,
@@ -2396,7 +2408,7 @@ impl MemoryAdapter {
                 BatchItemDisposition::Candidate {
                     content,
                     kind_hint,
-                    anchor,
+                    provenance,
                     disposition,
                     rationale,
                     occurred_at,
@@ -2404,13 +2416,12 @@ impl MemoryAdapter {
                     let candidate_wire = candidate_wire(
                         &content,
                         kind_hint.as_deref(),
-                        &anchor,
+                        &provenance,
                         &disposition,
                         &rationale,
                         op.space.as_str(),
                         subject_id,
                         placement_wire(placement),
-                        principal_id,
                         &policy::timestamp(op.now),
                         occurred_at.as_deref(),
                     );

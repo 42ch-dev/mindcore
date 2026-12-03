@@ -26,6 +26,9 @@ pub const BATCH_IDENTITY_INVALID: &str = "BATCH_IDENTITY_INVALID";
 /// `details.reason` of a second concurrent submission of one batch identity.
 pub const BATCH_IN_FLIGHT: &str = "BATCH_IN_FLIGHT";
 
+/// `details.reason` of a batch that declares no item.
+pub const BATCH_EMPTY: &str = "BATCH_EMPTY";
+
 /// `details.reason` of a batch identity answered with other bytes.
 pub const REQUEST_DIGEST_MISMATCH: &str = "REQUEST_DIGEST_MISMATCH";
 
@@ -426,6 +429,9 @@ pub async fn facts(
 ) -> SpokeResult<BatchReceipt> {
     if identity.family != Family::Facts {
         return invalid(BATCH_IDENTITY_INVALID, "the identity names another family");
+    }
+    if items.is_empty() {
+        return invalid(BATCH_EMPTY, "the batch declares no item");
     }
     // The journal identity is the authenticated scope's, never a caller argument: two principals
     // that choose one batch id never read each other's rows.
@@ -1124,6 +1130,9 @@ pub async fn documents(
     if identity.family != Family::Documents {
         return invalid(BATCH_IDENTITY_INVALID, "the identity names another family");
     }
+    if items.is_empty() {
+        return invalid(BATCH_EMPTY, "the batch declares no item");
+    }
     let mut ids = Vec::with_capacity(items.len());
     for item in items {
         ids.push(item.item_id.as_str());
@@ -1414,7 +1423,14 @@ pub async fn memory(
             }
         },
     });
-    let (stage, _replayed) = match adapter.capture_with_replay(tx, principal, request).await {
+    let request_object = match request.as_object() {
+        Some(object) => object.clone(),
+        None => return internal("the capture request is not an object"),
+    };
+    let (stage, _replayed) = match adapter
+        .capture_with_replay(tx, principal, request.clone())
+        .await
+    {
         SpokeResult::Ok(stage) => stage,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
@@ -1448,7 +1464,12 @@ pub async fn memory(
             .get(position)
             .map(|item| item.item_id.clone())
             .unwrap_or_default();
-        match crate::content::batch_item_disposition(item, None) {
+        match crate::content::batch_item_disposition(
+            item,
+            &request_object,
+            principal.principal_id.as_str(),
+            chrono::Utc::now(),
+        ) {
             crate::content::BatchItemDisposition::Refused { code, reason } => {
                 incomplete.push(RefusedItem {
                     position,
