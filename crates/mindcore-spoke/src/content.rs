@@ -328,9 +328,6 @@ impl MemoryAdapter {
         };
         admission::authorize(&self.repository, tx, &admission, op.now).await?;
         if let Some(receipt) = admission::probe(&self.repository, tx, &op).await? {
-            if batch_member {
-                return Self::replay_batch(&receipt).map(|stage| (stage, true));
-            }
             return Self::replay::<MemoryCaptureResponse>(&receipt).map(|stage| (stage, true));
         }
         admission::gate(&self.repository, tx, &admission).await?;
@@ -2272,9 +2269,13 @@ impl MemoryAdapter {
             classified += 1;
             items_out.push(json!({ "item_id": item_id, "candidate_id": candidate_id }));
         }
-        let result = json!({ "items": items_out, "classified": classified });
+        let candidate_ids: Vec<Value> = items_out
+            .iter()
+            .filter_map(|item| item.get("candidate_id").cloned())
+            .collect();
+        let result = json!({ "candidate_ids": candidate_ids, "classified": classified });
         let receipt = admission::committed_receipt(op, &mint("rct"), result);
         self.repository.insert_receipt(tx, &receipt, None).await?;
-        Ok(MemoryStage::Ready(project::receipt_body(&receipt)))
+        Self::ready::<MemoryCaptureResponse>(project::receipt_body(&receipt))
     }
 }

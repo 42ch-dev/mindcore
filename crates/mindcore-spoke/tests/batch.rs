@@ -619,6 +619,7 @@ mod documents {
         pool: SqlitePool,
         split: Arc<SplitKnowledgePort>,
         repos: Arc<TenantRepos>,
+        repo_path: std::path::PathBuf,
     }
 
     async fn open() -> Fixture {
@@ -657,6 +658,7 @@ mod documents {
         ));
         Fixture {
             _dir: dir,
+            repo_path: db.repo_path.clone(),
             pool: db.pool.clone(),
             split,
             repos,
@@ -831,6 +833,94 @@ mod documents {
         assert_eq!(head.version, 1, "the head did not move");
     }
 
+    fn encode(component: &str) -> String {
+        component
+            .bytes()
+            .map(|byte| match byte {
+                b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' => char::from(byte).to_string(),
+                other => format!("%{other:02X}"),
+            })
+            .collect()
+    }
+
+    /// Hold one document's head ref, the way a concurrent writer's lock does.
+    fn lock_head(fixture: &Fixture, entry_id: &str) -> std::path::PathBuf {
+        let lock = fixture.repo_path.join(format!(
+            "refs/mindcore/docs/{}/{}/head.lock",
+            encode(&format!("mind:{MIND}")),
+            encode(entry_id)
+        ));
+        std::fs::create_dir_all(lock.parent().expect("parent")).expect("dirs");
+        std::fs::write(&lock, b"held elsewhere").expect("lock");
+        lock
+    }
+
+    #[tokio::test]
+    async fn a_busy_target_answers_in_flight_and_settles_on_replay() {
+        let fixture = open().await;
+        // Open the tenant's repository first: the lock lives inside it, and a non-empty
+        // directory cannot be initialized as a bare repository.
+        expect_ok(fixture.repos.for_tenant(TENANT).await, "the store");
+        let lock = lock_head(&fixture, "spec.beta");
+        let items = vec![item("spec.alpha", "one"), item("spec.beta", "two")];
+        let batch = identity("docs-busy");
+        let first = expect_ok(
+            documents(&fixture.split, &scope(), &batch, &items, None).await,
+            "the batch",
+        );
+        assert_eq!(
+            first.state,
+            BatchState::InFlight,
+            "a busy target leaves the batch decided and unsettled"
+        );
+        assert!(first.committed.is_empty() && first.incomplete.is_empty());
+        std::fs::remove_file(&lock).expect("release the lock");
+        let replay = expect_ok(
+            documents(&fixture.split, &scope(), &batch, &items, None).await,
+            "the replay",
+        );
+        assert_eq!(replay.state, BatchState::Committed);
+        assert_eq!(replay.committed.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn an_unpublished_item_has_a_single_item_retry_identity() {
+        let fixture = open().await;
+        expect_ok(
+            documents(
+                &fixture.split,
+                &scope(),
+                &identity("docs-seed"),
+                &[item("spec.alpha", "one")],
+                None,
+            )
+            .await,
+            "the seed",
+        );
+        // A single-item retry uses the item's own request id, never the batch's.
+        let batch = identity("docs-retry");
+        let batch_key = batch.request_id(MIND, "").unwrap_ok("digest");
+        let item_key = batch.request_id(MIND, "alpha").unwrap_ok("digest");
+        assert_ne!(batch_key, item_key);
+        let mut retry = entry("spec.alpha");
+        retry.extensions = serde_json::from_value(serde_json::json!({
+            "mindcore": {
+                "request_id": item_key,
+                "document": String::from_utf8(bytes("spec.alpha", "retried")).expect("bytes"),
+            }
+        }))
+        .expect("extensions");
+        let updated = expect_ok(
+            fixture
+                .split
+                .put_scoped_knowledge_entry(&scope(), retry, Some(1))
+                .await,
+            "the retry",
+        );
+        assert_eq!(updated.revision, Some(2));
+        assert_eq!(head(&fixture, "spec.alpha").await.expect("head").version, 2);
+    }
+
     #[tokio::test]
     async fn a_duplicate_authority_create_refuses_the_whole_batch() {
         let fixture = open().await;
@@ -932,7 +1022,7 @@ mod memory {
             "INSERT INTO memory_grants \
              (grant_id, space_id, subject_id, principal_id, capabilities_json, context_ids_json, \
               shared_access, expires_at, revoked_at, revision, created_at) \
-             VALUES ('grt_capture', ?, NULL, ?, '[\"capture\"]', '[]', 1, NULL, NULL, 1, ?)",
+             VALUES ('grt_capture', ?, NULL, ?, '[\"capture\", \"review\", \"records_write\"]', '[]', 1, NULL, NULL, 1, ?)",
         )
         .bind(SPACE)
         .bind(PRINCIPAL)
@@ -1098,6 +1188,76 @@ mod memory {
             spoke_operations::SpokeRejectCode::IdempotencyConflict
         );
         assert_eq!(candidates(&fixture).await, 1);
+    }
+
+    #[tokio::test]
+    async fn a_candidate_review_replays_under_the_item_request_id() {
+        let fixture = open().await;
+        let batch = identity("mem-review");
+        let items = vec![item("m-1", "the north gate is closed at dusk")];
+        let receipt = expect_ok(run(&fixture, &batch, &items).await, "the batch");
+        let candidate_id = match &receipt.committed[0].identity {
+            mindcore_spoke::entry::batch::CommittedIdentity::Candidate { candidate_id } => {
+                candidate_id.clone()
+            }
+            other => panic!("unexpected identity {other:?}"),
+        };
+        let review_key = batch.request_id(SPACE, "m-1").unwrap_ok("digest");
+        let adapter = MemoryAdapter::new(true);
+        let review = |candidate: String, key: String| {
+            serde_json::json!({
+                "space_id": SPACE,
+                "candidate_id": candidate,
+                "decision": { "action": "promote" },
+                "expected_revision": 1,
+                "idempotency_key": key,
+            })
+        };
+
+        let mut tx = fixture.pool.begin().await.expect("begin");
+        let stage = expect_ok(
+            adapter
+                .review_candidate(
+                    &mut tx,
+                    &principal(),
+                    review(candidate_id.clone(), review_key.clone()),
+                )
+                .await,
+            "the review",
+        );
+        let (space, receipt_id) = match stage {
+            MemoryStage::JournalPending { space, receipt_id } => (space, receipt_id),
+            other => panic!("expected a journal-pending stage, got {other:?}"),
+        };
+        expect_ok(
+            adapter.settle_journal(&mut tx, &space, &receipt_id).await,
+            "the settlement",
+        );
+        tx.commit().await.expect("commit the review");
+
+        let records: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_records")
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("records");
+        assert_eq!(records, 1);
+
+        let mut tx = fixture.pool.begin().await.expect("replay begin");
+        let replayed = expect_ok(
+            adapter
+                .review_candidate(&mut tx, &principal(), review(candidate_id, review_key))
+                .await,
+            "the replayed review",
+        );
+        tx.commit().await.expect("commit the replay");
+        assert!(
+            matches!(replayed, MemoryStage::Ready(_)),
+            "a replay answers the recorded settlement: {replayed:?}"
+        );
+        let after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_records")
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("records");
+        assert_eq!(after, 1, "no second record");
     }
 
     #[tokio::test]
@@ -1516,5 +1676,471 @@ mod cognition {
         .await
         .expect("records");
         assert_eq!(records, 1, "nothing was appended twice");
+    }
+}
+
+mod cross {
+    use super::*;
+
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use mindcore_base::boundary::CallerId;
+    use mindcore_base::ids::MindId;
+    use mindcore_spi::knowledge::DocumentStore;
+    use mindcore_spi::{
+        Evidence, MindCapabilities, PolicyDecision, PolicyHook, Reasoner, SettlementDraft,
+        SpiError, SpiMindWorkflows, StructuredReasonRequest,
+    };
+    use mindcore_spoke::entry::batch::{
+        cognition, documents, facts, memory, BatchIdentity, CognitionItem, DocumentItem, FactItem,
+        MemoryItem,
+    };
+    use mindcore_spoke::entry::split::SplitKnowledgePort;
+    use mindcore_spoke::entry::TenantRepos;
+    use mindcore_spoke::{MemoryAdapter, MemoryWorkflowBinding, MindKnowledgePort};
+    use mindcore_sqlite::minds::knowledge_collection_of;
+    use mindcore_sqlite::{bind_caller, RoutedKnowledgeStore, TenantAuthorities, TenantDb};
+    use serde_json::json;
+    use spoke_operations::ScopedKnowledgePort;
+    use spoke_schemas::{Principal, Scope};
+    use sqlx::SqlitePool;
+    use tempfile::TempDir;
+
+    const MIND: &str = "spc_batch_cross";
+    const TENANT: &str = "acme";
+    const PRINCIPAL: &str = "p_cross";
+    const SESSION: &str = "1733020800000000000-1";
+    const SUBJECT: &str = "subj_cross";
+    const CARRIER: &str = "ke_cross";
+    const NOW: &str = "2026-12-03T00:00:00.000Z";
+
+    struct Fixture {
+        _dir: TempDir,
+        db: Arc<TenantDb>,
+        pool: SqlitePool,
+        port: MindKnowledgePort,
+        split: Arc<SplitKnowledgePort>,
+        repos: Arc<TenantRepos>,
+        workflows: SpiMindWorkflows,
+    }
+
+    async fn open() -> Fixture {
+        let dir = TempDir::new().expect("dir");
+        let authorities = Arc::new(expect_ok(
+            TenantAuthorities::open(dir.path().join("authority")).await,
+            "authority",
+        ));
+        let db = expect_ok(authorities.for_tenant(TENANT).await, "tenant");
+        let mut tx = db.pool.begin().await.expect("begin");
+        expect_ok(
+            mindcore_sqlite::minds::create(
+                &mut tx,
+                &mindcore_sqlite::minds::CreateMind {
+                    mind_id: Some(MindId::new(MIND)),
+                    display_name: None,
+                    owner: CallerId::new(PRINCIPAL),
+                },
+            )
+            .await,
+            "the Mind",
+        );
+        tx.commit().await.expect("commit");
+        let collection = knowledge_collection_of(&MindId::new(MIND));
+        sqlx::query(
+            "INSERT INTO memory_subjects \
+             (space_id, subject_id, kind_ns, kind_id, status, fenced_contexts_json, revision, \
+              created_at) VALUES (?, ?, NULL, NULL, 'active', '[]', 1, ?)",
+        )
+        .bind(MIND)
+        .bind(SUBJECT)
+        .bind(NOW)
+        .execute(&db.pool)
+        .await
+        .expect("subject");
+        sqlx::query(
+            "INSERT INTO memory_records \
+             (record_id, space_id, subject_id, kind, content_json, scope_visibility, \
+              scope_context_id, provenance_json, import_ref_json, occurred_at, tombstone_json, \
+              revision, created_at, updated_at) \
+             VALUES ('rec_cross', ?, ?, 'fact', ?, 'shared', NULL, ?, NULL, NULL, NULL, 1, ?, ?)",
+        )
+        .bind(MIND)
+        .bind(SUBJECT)
+        .bind(json!({ "text": "the cross-family gate test passed" }).to_string())
+        .bind(
+            json!({
+                "source_context_ids": [],
+                "anchors": [{
+                    "schema_version": 1,
+                    "source_id": "docs/cross",
+                    "extensions": { "mindcore": { "quote_span": { "start": 0, "end": 5 } } }
+                }],
+                "captured_by": "adapter",
+                "captured_at": NOW
+            })
+            .to_string(),
+        )
+        .bind(NOW)
+        .bind(NOW)
+        .execute(&db.pool)
+        .await
+        .expect("record");
+        sqlx::query(
+            "INSERT INTO knowledge_entries \
+             (collection, entry_id, revision, payload, created_at, updated_at) \
+             VALUES (?, ?, 1, ?, ?, ?)",
+        )
+        .bind(&collection)
+        .bind(CARRIER)
+        .bind(
+            json!({
+                "schema_version": 1,
+                "entry_id": CARRIER,
+                "entry_type": "character",
+                "canonical_name": "ke_cross carrier",
+                "status": "confirmed",
+                "revision": 1,
+                "body": {},
+                "extensions": {}
+            })
+            .to_string(),
+        )
+        .bind(NOW)
+        .bind(NOW)
+        .execute(&db.pool)
+        .await
+        .expect("carrier");
+        sqlx::query("UPDATE minds SET carrier_entry_id = ? WHERE space_id = ?")
+            .bind(CARRIER)
+            .bind(MIND)
+            .execute(&db.pool)
+            .await
+            .expect("the carrier route");
+        sqlx::query(
+            "INSERT INTO memory_grants \
+             (grant_id, space_id, subject_id, principal_id, capabilities_json, context_ids_json, \
+              shared_access, expires_at, revoked_at, revision, created_at) \
+             VALUES ('grt_cross', ?, NULL, ?, ?, '[]', 1, NULL, NULL, 1, ?)",
+        )
+        .bind(MIND)
+        .bind(PRINCIPAL)
+        .bind(
+            json!([
+                "knowledge_read",
+                "knowledge_write",
+                "capture",
+                "review",
+                "records_write",
+                "recall"
+            ])
+            .to_string(),
+        )
+        .bind(NOW)
+        .execute(&db.pool)
+        .await
+        .expect("grant");
+        expect_ok(
+            mindcore_sqlite::entry::activate(&db.pool).await,
+            "activation",
+        );
+        let legacy = Arc::new(RoutedKnowledgeStore::new(Arc::clone(&authorities)));
+        let legacy_store: Arc<dyn ScopedKnowledgePort + Send + Sync> = legacy.clone();
+        let revocation: Arc<dyn mindcore_base::knowledge::KnowledgeRevocation + Send + Sync> =
+            legacy.clone();
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
+        let split = Arc::new(SplitKnowledgePort::new(
+            Arc::clone(&authorities),
+            legacy_store,
+            Arc::clone(&repos),
+        ));
+        let store: Arc<dyn ScopedKnowledgePort + Send + Sync> = split.clone();
+        let port = MindKnowledgePort::new(
+            Arc::clone(&authorities),
+            Arc::clone(&repos),
+            store,
+            revocation,
+        );
+        let workflows = SpiMindWorkflows::new(MemoryWorkflowBinding::new(db.pool.clone(), true));
+        Fixture {
+            _dir: dir,
+            pool: db.pool.clone(),
+            db,
+            port,
+            split,
+            repos,
+            workflows,
+        }
+    }
+
+    fn scope() -> Scope {
+        let mut scope: Scope = serde_json::from_value(json!({ "scope_id": MIND })).expect("scope");
+        bind_caller(&mut scope, PRINCIPAL, TENANT, SESSION);
+        scope
+    }
+
+    fn principal() -> Principal {
+        serde_json::from_value(json!({ "principal_id": PRINCIPAL, "extensions": {} }))
+            .expect("principal")
+    }
+
+    fn batch(family: Family) -> BatchIdentity {
+        BatchIdentity {
+            batch_id: "cross".to_owned(),
+            family,
+            correction_round: 0,
+        }
+    }
+
+    fn doc(entry_id: &str) -> DocumentItem<'static> {
+        DocumentItem {
+            item_id: "d-1".to_owned(),
+            entry: serde_json::from_value(json!({
+                "schema_version": 1,
+                "entry_id": entry_id,
+                "entry_type": "spec",
+                "canonical_name": "cross document",
+                "status": "confirmed",
+                "body": {},
+                "extensions": {},
+            }))
+            .expect("entry"),
+            collection: None,
+            base: None,
+            bytes: Some(
+                format!(
+                    "---\ncanonical_path: docs/{entry_id}\nsummary: Cross\n---\n\n# Cross\n\n\
+                     ## rule {{#rule kind=note}}\n\ncross-family\n"
+                )
+                .into_bytes(),
+            ),
+        }
+    }
+
+    fn fact() -> FactItem {
+        FactItem {
+            item_id: "f-1".to_owned(),
+            entry: serde_json::from_value(json!({
+                "schema_version": 1,
+                "entry_id": "fact_cross",
+                "entry_type": "fact",
+                "canonical_name": "cross fact",
+                "status": "confirmed",
+                "body": { "summary": "cross" },
+                "extensions": {},
+                "source_anchor": {
+                    "schema_version": 1,
+                    "source_id": "docs/cross",
+                    "extensions": { "mindcore": {} },
+                },
+            }))
+            .expect("fact"),
+            base: None,
+        }
+    }
+
+    fn memory_item() -> MemoryItem {
+        MemoryItem {
+            item_id: "m-1".to_owned(),
+            content: json!({ "text": "the cross-family gate is closed at dusk" }),
+            kind_hint: Some("episode".to_owned()),
+            occurred_at: None,
+            source_id: "docs/cross".to_owned(),
+            quote_span: json!({ "start": 0, "end": 5 }),
+        }
+    }
+
+    static EVIDENCE: [Evidence<'static>; 1] = [Evidence {
+        id: "ev_cross",
+        text: "the cross-family gate test passed",
+    }];
+
+    struct Reasoner0;
+
+    #[async_trait]
+    impl Reasoner for Reasoner0 {
+        async fn reason_structured(
+            &self,
+            _request: StructuredReasonRequest<'_>,
+        ) -> Result<serde_json::Value, SpiError> {
+            Ok(json!({
+                "recommendation": { "kind": "promote", "target_kind": "adr" },
+                "rationale": "the cross-family gate test passed",
+                "evidence_ids": ["ev_cross"],
+                "record_ids": ["rec_cross"],
+                "record": {
+                    "kind": "belief",
+                    "order": 1,
+                    "q": {
+                        "value": 0.7,
+                        "assertion": "belief_attribution",
+                        "method": "single_self_report",
+                        "calibration": "uncalibrated"
+                    },
+                    "assessor_role": "holder_self_report",
+                    "basis": {
+                        "kind": "evidence",
+                        "evidence": [{
+                            "kind": "memory_record",
+                            "namespace": "mindcore",
+                            "id": "rec_cross"
+                        }]
+                    }
+                }
+            }))
+        }
+    }
+
+    struct AutoPolicy;
+
+    #[async_trait]
+    impl PolicyHook for AutoPolicy {
+        async fn evaluate_settlement(
+            &self,
+            _draft: SettlementDraft<'_>,
+        ) -> Result<PolicyDecision, SpiError> {
+            Ok(PolicyDecision::AutoSettle)
+        }
+    }
+
+    #[tokio::test]
+    async fn one_batch_id_answers_four_independent_receipts() {
+        let fixture = open().await;
+
+        let documents = expect_ok(
+            documents(
+                &fixture.split,
+                &scope(),
+                &batch(Family::Documents),
+                &[doc("spec.cross")],
+                None,
+            )
+            .await,
+            "documents",
+        );
+        let facts = expect_ok(
+            facts(
+                &fixture.port,
+                &fixture.db,
+                PRINCIPAL,
+                &scope(),
+                &batch(Family::Facts),
+                &[fact()],
+            )
+            .await,
+            "facts",
+        );
+        let adapter = MemoryAdapter::new(true);
+        let memory = {
+            let mut tx = fixture.pool.begin().await.expect("memory begin");
+            let receipt = expect_ok(
+                memory(
+                    &adapter,
+                    &mut tx,
+                    &principal(),
+                    &batch(Family::Memory),
+                    MIND,
+                    SUBJECT,
+                    &json!({ "visibility": "shared" }),
+                    &[memory_item()],
+                )
+                .await,
+                "memory",
+            );
+            tx.commit().await.expect("memory commit");
+            receipt
+        };
+        let holder: spoke_schemas::data::cognition::CognitionReference =
+            serde_json::from_value(json!({
+                "kind": "knowledge_entry",
+                "namespace": "mindcore",
+                "id": CARRIER
+            }))
+            .expect("holder");
+        let target: spoke_schemas::data::cognition::CognitionTarget =
+            serde_json::from_value(json!({
+                "carrier": { "kind": "knowledge_entry", "namespace": "mindcore", "id": CARRIER },
+                "target_id": "prop_cross",
+                "kind": "proposition"
+            }))
+            .expect("target");
+        let items = vec![CognitionItem {
+            item_id: "c-1".to_owned(),
+            request: mindcore_spi::DeliberateRequest {
+                space_id: MIND,
+                subject_id: Some(SUBJECT),
+                assessment_context_id: None,
+                holder: &holder,
+                target: &target,
+                evidence: &EVIDENCE,
+                timeout: Duration::from_secs(30),
+            },
+        }];
+        let reasoner = Reasoner0;
+        let policy = AutoPolicy;
+        let caps = MindCapabilities {
+            reasoner: Some(&reasoner),
+            policy_hook: Some(&policy),
+            ..Default::default()
+        };
+        let cognition = expect_ok(
+            cognition(
+                &fixture.workflows,
+                &fixture.db,
+                &principal(),
+                &batch(Family::Cognition),
+                &items,
+                None,
+                &caps,
+            )
+            .await,
+            "cognition",
+        );
+
+        for receipt in [&documents, &facts, &memory, &cognition] {
+            assert_eq!(receipt.state, BatchState::Committed, "{receipt:?}");
+            assert_eq!(receipt.n, 1);
+        }
+        assert_eq!(documents.family, Family::Documents);
+        assert_eq!(facts.family, Family::Facts);
+        assert_eq!(memory.family, Family::Memory);
+        assert_eq!(cognition.family, Family::Cognition);
+        assert_eq!(
+            (documents.mode, memory.mode, cognition.mode),
+            (Mode::Gate, Mode::Sequential, Mode::Sequential)
+        );
+
+        let collection = knowledge_collection_of(&MindId::new(MIND));
+        let store = expect_ok(fixture.repos.for_tenant(TENANT).await, "the store");
+        let head = store
+            .head(&mindcore_spi::knowledge::DocumentRef {
+                collection: collection.clone(),
+                entry_id: "spec.cross".to_owned(),
+            })
+            .await
+            .expect("the document head")
+            .expect("the document exists");
+        assert_eq!(head.version, 1);
+        let fact_row: i64 = sqlx::query_scalar(
+            "SELECT revision FROM knowledge_entries WHERE collection = ? AND entry_id = 'fact_cross'",
+        )
+        .bind(&collection)
+        .fetch_one(&fixture.pool)
+        .await
+        .expect("the fact row");
+        assert_eq!(fact_row, 1);
+        let candidates: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM memory_candidates")
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("candidates");
+        assert_eq!(candidates, 1);
+        let records: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM cognition_records WHERE entry_id = ?")
+                .bind(CARRIER)
+                .fetch_one(&fixture.pool)
+                .await
+                .expect("cognition records");
+        assert_eq!(records, 1);
     }
 }
