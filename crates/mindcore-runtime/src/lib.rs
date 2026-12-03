@@ -22,6 +22,7 @@
 //! handle a caller opens over one Mind.
 
 mod adoption;
+mod frame;
 mod history_dedup;
 
 pub mod journal;

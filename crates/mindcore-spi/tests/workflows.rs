@@ -195,6 +195,16 @@ impl StubBinding {
     }
 }
 
+#[tokio::test]
+async fn external_binding_without_frame_admission_refuses() {
+    let binding = StubBinding::new(vec![]);
+    assert!(matches!(
+        binding.admit_frame(&principal(), "spc_1").await,
+        Err(SpiError::Settlement(refusal))
+            if refusal.code == SpokeRejectCode::CapabilityPortMissing
+    ));
+}
+
 /// The cache partition of one identity, as the double keys it.
 fn partition(identity: &EmbeddingIdentity) -> String {
     format!(
