@@ -287,6 +287,187 @@ fn a_receipt_serializes_with_the_delivered_state_names() {
     assert_eq!(wire["state"], "committed");
 }
 
+#[test]
+fn backfill_coverage_reports_the_four_states_and_grants_nothing() {
+    use mindcore_spoke::entry::batch::{
+        backfill_coverage, BackfillCoverage, CommittedIdentity, CommittedItem, GateAnswer,
+        RefusedItem, Retry,
+    };
+
+    // One receipt per declared list: `produced` items committed, the rest refused with a code, so
+    // the receipt partitions `n` the way a real batch does.
+    let receipt = |n: usize, produced: usize| {
+        let batch = identity("coverage", Family::Facts, 0);
+        let committed: Vec<CommittedItem> = (0..produced)
+            .map(|index| CommittedItem {
+                position: index,
+                item_id: format!("i-{index}"),
+                identity: CommittedIdentity::Fact {
+                    collection: "c".to_owned(),
+                    entry_id: format!("e-{index}"),
+                    revision: 1,
+                },
+            })
+            .collect();
+        let incomplete: Vec<RefusedItem> = (produced..n)
+            .map(|index| RefusedItem {
+                position: index,
+                item_id: format!("i-{index}"),
+                code: Some(BATCH_IDENTITY_INVALID.to_owned()),
+                reason: "refused".to_owned(),
+                retry: Retry::Alone,
+            })
+            .collect();
+        BatchReceipt::derive(
+            &batch,
+            Mode::Sequential,
+            n,
+            "0".repeat(64),
+            committed,
+            incomplete,
+            vec![],
+            GateAnswer::Decided,
+        )
+        .unwrap_ok("receipt")
+    };
+    // Nothing intended, and nothing produced though items were declared and refused.
+    assert_eq!(backfill_coverage([], &[]), BackfillCoverage::None);
+    assert_eq!(
+        backfill_coverage([("specs", &[receipt(3, 0)][..])], &["specs"]),
+        BackfillCoverage::None
+    );
+    // Every declared item produced.
+    assert_eq!(
+        backfill_coverage(
+            [
+                ("specs", &[receipt(3, 3)][..]),
+                ("knowledge", &[receipt(2, 2)][..])
+            ],
+            &["specs"],
+        ),
+        BackfillCoverage::Complete
+    );
+    // The hot classes done, the rest lagging: the hot state, not a partial share.
+    assert_eq!(
+        backfill_coverage(
+            [
+                ("specs", &[receipt(3, 3)][..]),
+                ("knowledge", &[receipt(4, 1)][..])
+            ],
+            &["specs"],
+        ),
+        BackfillCoverage::Tier1Hot
+    );
+    // A hot class with no declared item is not covered progress: the share is reported instead.
+    assert_eq!(
+        backfill_coverage([("knowledge", &[receipt(4, 1)][..])], &["specs"]),
+        BackfillCoverage::Partial(0.25)
+    );
+    // Skipped and incomplete items are declared, not produced.
+    assert_eq!(
+        backfill_coverage([("specs", &[receipt(4, 4), receipt(4, 0)][..])], &[]),
+        BackfillCoverage::Partial(0.5)
+    );
+    // The metric is a pure function of receipts: no autonomy level, gate or permission exists on
+    // the value to grant.
+}
+
+#[test]
+fn the_declared_digest_is_replay_equal_over_the_declared_items() {
+    use mindcore_spoke::entry::batch::{documents_declared_digest, DocumentItem};
+    use spoke_schemas::KnowledgeEntry;
+
+    // The digest a producer records for its declared set (BPD "Replay equality"): one pipeline
+    // over the canonical bytes in declared order. The `bucket-100` row that compares it with the
+    // Stage 1 fixture producer's own load stays open until that producer exists; this pins the
+    // product side of the comparison.
+    fn declared_item(
+        collection: &'static str,
+        entry_id: &str,
+        body: &str,
+        base: Option<u64>,
+    ) -> DocumentItem<'static> {
+        let bytes: Vec<u8> = format!(
+            "---\ncanonical_path: {collection}/{entry_id}\nsummary: Test\n---\n\n\
+             # Test\n\n## rule {{#rule kind=note}}\n\n{body}\n"
+        )
+        .into_bytes();
+        let entry: KnowledgeEntry = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "entry_id": entry_id,
+            "entry_type": "spec",
+            "canonical_name": format!("{entry_id} name"),
+            "status": "confirmed",
+            "body": {},
+            "extensions": {},
+        }))
+        .expect("entry");
+        DocumentItem {
+            item_id: entry_id.to_owned(),
+            entry,
+            collection: Some(collection),
+            base,
+            bytes: Some(bytes),
+        }
+    }
+    let batch = identity("bucket-100", Family::Documents, 0);
+    // The four bucket collections, in the manifest's declared order.
+    let manifest = [
+        ("adr", "architecture/batch", "adr bytes"),
+        ("derived", "d-0001", "derived bytes"),
+        ("knowledge", "00-intro", "knowledge bytes"),
+        ("specs", "architecture/batch", "spec bytes"),
+    ];
+    let loaded: Vec<DocumentItem> = manifest
+        .iter()
+        .map(|(collection, entry_id, body)| declared_item(collection, entry_id, body, None))
+        .collect();
+    let recorded = documents_declared_digest(&batch, &loaded).unwrap_ok("declared digest");
+    // The same declared list answers the same digest on every load.
+    assert_eq!(
+        documents_declared_digest(&batch, &loaded).unwrap_ok("replayed digest"),
+        recorded
+    );
+    // The digest names the canonical bytes.
+    let mut altered = loaded.clone();
+    altered[0].bytes = Some(b"changed bytes".to_vec());
+    assert_ne!(
+        documents_declared_digest(&batch, &altered).unwrap_ok("altered digest"),
+        recorded
+    );
+    // It names the declared order.
+    let mut reordered = loaded.clone();
+    reordered.swap(0, 3);
+    assert_ne!(
+        documents_declared_digest(&batch, &reordered).unwrap_ok("reordered digest"),
+        recorded
+    );
+    // It names the target and the caller's fence.
+    let mut retargeted = loaded.clone();
+    retargeted[2].collection = Some("docs");
+    assert_ne!(
+        documents_declared_digest(&batch, &retargeted).unwrap_ok("retargeted digest"),
+        recorded
+    );
+    let mut rebased = loaded.clone();
+    rebased[1].base = Some(1);
+    assert_ne!(
+        documents_declared_digest(&batch, &rebased).unwrap_ok("rebased digest"),
+        recorded
+    );
+    // And the correction round is part of the identity: a corrected set is a new digest.
+    assert_ne!(
+        documents_declared_digest(&identity("bucket-100", Family::Documents, 1), &loaded)
+            .unwrap_ok("corrected digest"),
+        recorded
+    );
+    // Another family has no declared document list.
+    match documents_declared_digest(&identity("bucket-100", Family::Memory, 0), &loaded) {
+        SpokeResult::Reject(reject) => assert_eq!(reason(&reject), Some(BATCH_IDENTITY_INVALID)),
+        SpokeResult::Ok(_) => panic!("another family answered a document digest"),
+    }
+}
+
 mod facts {
     use super::*;
 
@@ -477,6 +658,80 @@ mod facts {
         );
         assert_eq!(reject.code, spoke_operations::SpokeRejectCode::InvalidInput);
         assert_eq!(reason(&reject), Some("BATCH_EMPTY"));
+    }
+
+    #[tokio::test]
+    async fn a_correction_round_is_a_new_identity_and_the_old_one_still_conflicts() {
+        let fixture = open().await;
+        let base = identity("facts-correction");
+        let first = expect_ok(
+            facts(
+                &fixture.port,
+                &scope(),
+                &base,
+                &[item("a", "one", true), item("b", "one", true)],
+            )
+            .await,
+            "round 0",
+        );
+        assert_eq!(first.state, BatchState::Committed);
+        assert_eq!(first.correction_round, 0);
+        // The correction is a new identity: the caller's token with the next round and the
+        // corrected bytes, never a retry under the old one.
+        let corrected = BatchIdentity {
+            batch_id: "facts-correction".to_owned(),
+            family: Family::Facts,
+            correction_round: 1,
+        };
+        let second = expect_ok(
+            facts(
+                &fixture.port,
+                &scope(),
+                &corrected,
+                &[item_with("spec.fact_b", "corrected", Some(1))],
+            )
+            .await,
+            "round 1",
+        );
+        assert_eq!(second.state, BatchState::Committed);
+        assert_eq!(second.correction_round, 1);
+        // The rounds keep separate journal rows under one batch id.
+        let rounds: Vec<i64> = sqlx::query_scalar(
+            "SELECT DISTINCT correction_round FROM batch_items \
+             WHERE batch_id = ? ORDER BY correction_round",
+        )
+        .bind("facts-correction")
+        .fetch_all(&fixture.pool)
+        .await
+        .expect("the journal rows");
+        assert_eq!(rounds, [0, 1]);
+        // The predecessor's identity with the corrected bytes is a conflict: the same
+        // identity never names two byte sequences.
+        let conflicting = vec![
+            item("a", "one", true),
+            item_with("spec.fact_b", "corrected", Some(1)),
+        ];
+        let reject = expect_reject(
+            facts(&fixture.port, &scope(), &base, &conflicting).await,
+            "round 0 with new bytes",
+        );
+        assert_eq!(
+            reject.code,
+            spoke_operations::SpokeRejectCode::IdempotencyConflict
+        );
+        // And the round-0 replay, original bytes, still answers the original receipt.
+        let replay = expect_ok(
+            facts(
+                &fixture.port,
+                &scope(),
+                &base,
+                &[item("a", "one", true), item("b", "one", true)],
+            )
+            .await,
+            "round 0 replay",
+        );
+        assert_eq!(replay, first);
+        assert_eq!(revisions(&fixture, &["spec.fact_b"]).await, [2]);
     }
 
     #[tokio::test]
@@ -726,6 +981,18 @@ mod facts {
             revisions(&fixture, &["spec.fact_f1", "spec.fact_f2", "spec.fact_f3"]).await,
             [1, 1, 1]
         );
+        // A Fact is attributed by the producer journal alone: no row rides the document gate's
+        // intent key, which is the other family's authority.
+        let journal: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM batch_items")
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("the journal rows");
+        assert_eq!(journal, 3);
+        let intents: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM write_intents")
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("the intent rows");
+        assert_eq!(intents, 0);
     }
 
     #[tokio::test]
@@ -816,7 +1083,10 @@ mod documents {
     use mindcore_base::boundary::CallerId;
     use mindcore_base::ids::MindId;
     use mindcore_spi::DocumentStore;
-    use mindcore_spoke::entry::batch::{documents, BatchIdentity, DocumentItem};
+    use mindcore_spoke::entry::batch::{
+        documents, documents_declared_digest, documents_fallback, BatchIdentity, CommittedIdentity,
+        DocumentItem, Retry,
+    };
     use mindcore_spoke::entry::split::SplitKnowledgePort;
     use mindcore_spoke::entry::TenantRepos;
     use mindcore_sqlite::minds::CreateMind;
@@ -956,6 +1226,13 @@ mod documents {
         .expect("the intent rows")
     }
 
+    async fn batch_item_rows(fixture: &Fixture) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM batch_items")
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("the journal rows")
+    }
+
     async fn head(
         fixture: &Fixture,
         entry_id: &str,
@@ -1004,6 +1281,9 @@ mod documents {
         for entry_id in ["spec.alpha", "spec.beta", "spec.gamma"] {
             assert!(head(&fixture, entry_id).await.is_some(), "{entry_id}");
         }
+        // A document is attributed by the gate's own receipt: the producer journal, which exists
+        // for Facts and Cognition, keeps no document row.
+        assert_eq!(batch_item_rows(&fixture).await, 0);
     }
 
     #[tokio::test]
@@ -1226,6 +1506,304 @@ mod documents {
                 .await
                 .expect("the refused intent");
         assert_eq!(state, "released", "the refusal released its reservation");
+    }
+
+    /// One item whose canonical path does not carry its entry id: the gate refuses it at
+    /// validation, which is a total pre-decision refusal of the whole batch.
+    fn mismatched_item(entry_id: &str) -> DocumentItem<'static> {
+        let bytes: Vec<u8> = "---\ncanonical_path: docs/mismatch\nsummary: Test\n---\n\n# Test\n\n\
+             ## rule {#rule kind=note}\n\nbody\n"
+            .as_bytes()
+            .to_vec();
+        DocumentItem {
+            item_id: entry_id.trim_start_matches("spec.").to_owned(),
+            entry: entry(entry_id),
+            collection: None,
+            base: None,
+            bytes: Some(bytes),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_gate_refusal_stays_total_and_the_sequence_publishes_one() {
+        let fixture = open().await;
+        let items = vec![item("spec.alpha", "one"), mismatched_item("spec.beta")];
+        // The gate run answers the refusal as the refusal it is: nothing publishes, no
+        // receipt, and nothing downgrades the request on the caller's behalf.
+        match documents(
+            &fixture.split,
+            &scope(),
+            &identity("docs-strict"),
+            &items,
+            None,
+        )
+        .await
+        {
+            SpokeResult::Reject(_) => {}
+            SpokeResult::Ok(_) => panic!("the strict refusal answered a receipt"),
+        }
+        assert!(
+            head(&fixture, "spec.alpha").await.is_none(),
+            "nothing published"
+        );
+        // The fallback is a separate entry point the caller takes itself; a sequence honours
+        // weaker semantics and so publishes the valid item and reports the invalid one alone.
+        let receipt = expect_ok(
+            documents_fallback(
+                &fixture.split,
+                &scope(),
+                &identity("docs-loose"),
+                &items,
+                None,
+            )
+            .await,
+            "the fallback",
+        );
+        assert_eq!(receipt.mode, Mode::Sequential);
+        assert_eq!(receipt.state, BatchState::Incomplete);
+        assert_eq!(receipt.committed.len(), 1);
+        assert_eq!(receipt.committed[0].item_id, "alpha");
+        assert_eq!(receipt.incomplete.len(), 1);
+        assert_eq!(receipt.incomplete[0].item_id, "beta");
+        assert_eq!(receipt.incomplete[0].retry, Retry::Alone);
+        assert_eq!(head(&fixture, "spec.alpha").await.expect("head").version, 1);
+    }
+
+    #[tokio::test]
+    async fn the_fallback_matches_the_gate_item_for_item_on_admitted_items() {
+        // Two fresh stores, one mechanism each: the equivalence claim is about per-item
+        // outcomes on admitted items, and each store sees the batch exactly once.
+        let sequential_fixture = open().await;
+        let gate_fixture = open().await;
+        let items = vec![
+            item("spec.alpha", "one"),
+            item("spec.beta", "two"),
+            item("spec.gamma", "three"),
+        ];
+        let sequential = expect_ok(
+            documents_fallback(
+                &sequential_fixture.split,
+                &scope(),
+                &identity("equivalence-seq"),
+                &items,
+                None,
+            )
+            .await,
+            "the fallback run",
+        );
+        let gate = expect_ok(
+            documents(
+                &gate_fixture.split,
+                &scope(),
+                &identity("equivalence-gate"),
+                &items,
+                None,
+            )
+            .await,
+            "the gate run",
+        );
+        assert_eq!(gate.state, BatchState::Committed);
+        assert_eq!(sequential.state, gate.state);
+        // Matched outcome domain: same declared digest, same per-item identities. The commit
+        // ids are each store's own; the published version and address are the item's.
+        assert_eq!(sequential.item_list_digest, gate.item_list_digest);
+        assert_eq!(sequential.n, gate.n);
+        assert_eq!(sequential.committed.len(), gate.committed.len());
+        for (sequential_item, gate_item) in sequential.committed.iter().zip(&gate.committed) {
+            assert_eq!(sequential_item.position, gate_item.position);
+            assert_eq!(sequential_item.item_id, gate_item.item_id);
+            match (&sequential_item.identity, &gate_item.identity) {
+                (
+                    CommittedIdentity::Document {
+                        collection: sequential_collection,
+                        entry_id: sequential_entry,
+                        version: sequential_version,
+                        ..
+                    },
+                    CommittedIdentity::Document {
+                        collection: gate_collection,
+                        entry_id: gate_entry,
+                        version: gate_version,
+                        ..
+                    },
+                ) => {
+                    assert_eq!(sequential_collection, gate_collection);
+                    assert_eq!(sequential_entry, gate_entry);
+                    assert_eq!(sequential_version, gate_version);
+                }
+                (one, other) => panic!("identity kinds differ: {one:?} vs {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_fallback_replay_never_rewrites_a_committed_item() {
+        let fixture = open().await;
+        let batch = identity("fallback-replay");
+        let items = vec![item("spec.alpha", "one"), item("spec.beta", "two")];
+        let first = expect_ok(
+            documents_fallback(&fixture.split, &scope(), &batch, &items, None).await,
+            "the fallback",
+        );
+        assert_eq!(first.state, BatchState::Committed);
+        let replay = expect_ok(
+            documents_fallback(&fixture.split, &scope(), &batch, &items, None).await,
+            "the replay",
+        );
+        assert_eq!(replay, first, "the replay answers the recorded outcomes");
+        for entry_id in ["spec.alpha", "spec.beta"] {
+            assert_eq!(head(&fixture, entry_id).await.expect("head").version, 1);
+        }
+        // Each item keeps exactly one intent: the replay is the decider's answer, not a
+        // second write.
+        for item_id in ["alpha", "beta"] {
+            let request_id = batch.request_id(MIND, item_id).unwrap_ok("digest");
+            assert_eq!(intent_rows(&fixture, &request_id).await, 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_busy_sequence_item_is_refused_alone_and_never_in_flight() {
+        let fixture = open().await;
+        expect_ok(fixture.repos.for_tenant(TENANT).await, "the store");
+        let lock = lock_head(&fixture, "spec.beta");
+        let items = vec![item("spec.alpha", "one"), item("spec.beta", "two")];
+        let receipt = expect_ok(
+            documents_fallback(
+                &fixture.split,
+                &scope(),
+                &identity("fallback-busy"),
+                &items,
+                None,
+            )
+            .await,
+            "the fallback",
+        );
+        assert_eq!(receipt.mode, Mode::Sequential);
+        assert_eq!(receipt.state, BatchState::Incomplete);
+        assert_eq!(receipt.committed.len(), 1);
+        assert_eq!(receipt.incomplete.len(), 1);
+        assert_eq!(receipt.incomplete[0].item_id, "beta");
+        // A sequence has no decided-but-unsettled batch: the busy item is answered with the
+        // store's own reason, retryable alone, and the receipt never says in_flight.
+        assert!(
+            receipt.incomplete[0].reason.contains("ref lock is busy"),
+            "the store's own reason: {:?}",
+            receipt.incomplete[0]
+        );
+        assert_eq!(receipt.incomplete[0].retry, Retry::Alone);
+        std::fs::remove_file(&lock).expect("release the lock");
+        let replay = expect_ok(
+            documents_fallback(
+                &fixture.split,
+                &scope(),
+                &identity("fallback-busy"),
+                &items,
+                None,
+            )
+            .await,
+            "the replay",
+        );
+        assert_eq!(replay.state, BatchState::Committed);
+        assert_eq!(replay.committed.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn the_same_fallback_identity_with_different_bytes_conflicts() {
+        let fixture = open().await;
+        let batch = identity("fallback-conflict");
+        expect_ok(
+            documents_fallback(
+                &fixture.split,
+                &scope(),
+                &batch,
+                &[item("spec.alpha", "one")],
+                None,
+            )
+            .await,
+            "the fallback",
+        );
+        let receipt = expect_ok(
+            documents_fallback(
+                &fixture.split,
+                &scope(),
+                &batch,
+                &[item("spec.alpha", "different bytes")],
+                None,
+            )
+            .await,
+            "the conflicting replay",
+        );
+        // The item's own request id now names another operation: the gate refuses that item
+        // alone and the committed head never moves.
+        assert_eq!(receipt.state, BatchState::Incomplete);
+        assert_eq!(receipt.incomplete.len(), 1);
+        assert_eq!(
+            receipt.incomplete[0].code,
+            Some(
+                spoke_operations::SpokeRejectCode::IdempotencyConflict
+                    .as_str()
+                    .to_owned()
+            )
+        );
+        assert_eq!(receipt.committed.len(), 0);
+        assert_eq!(head(&fixture, "spec.alpha").await.expect("head").version, 1);
+    }
+
+    #[tokio::test]
+    async fn the_gate_run_and_the_declared_digest_pipeline_answer_one_digest() {
+        let fixture = open().await;
+        let batch = identity("docs-digest");
+        let items = vec![item("spec.alpha", "one"), item("spec.beta", "two")];
+        let receipt = expect_ok(
+            documents(&fixture.split, &scope(), &batch, &items, None).await,
+            "the batch",
+        );
+        assert_eq!(
+            receipt.item_list_digest,
+            documents_declared_digest(&batch, &items).unwrap_ok("digest"),
+            "the declared pipeline a producer records is the digest the receipt publishes"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_declared_fence_travels_with_every_sequence_item() {
+        let fixture = open().await;
+        let batch = identity("fallback-deps");
+        let items = vec![item("spec.alpha", "one")];
+        expect_ok(
+            documents_fallback(&fixture.split, &scope(), &batch, &items, None).await,
+            "the unfenced sequence",
+        );
+        // The fence is part of each item's write, exactly as it is for a single put: the same
+        // identity under other preconditions is another operation, never a silent replay.
+        let dependencies = serde_json::json!([{
+            "collection": format!("mind:{MIND}"),
+            "entry_id": "spec.other",
+            "version": 1
+        }]);
+        let fenced = expect_ok(
+            documents_fallback(
+                &fixture.split,
+                &scope(),
+                &batch,
+                &items,
+                Some(&dependencies),
+            )
+            .await,
+            "the fenced replay",
+        );
+        assert_eq!(fenced.state, BatchState::Incomplete);
+        assert_eq!(fenced.committed.len(), 0);
+        assert_eq!(
+            fenced.incomplete[0].code,
+            Some(
+                spoke_operations::SpokeRejectCode::IdempotencyConflict
+                    .as_str()
+                    .to_owned()
+            )
+        );
+        assert_eq!(head(&fixture, "spec.alpha").await.expect("head").version, 1);
     }
 }
 

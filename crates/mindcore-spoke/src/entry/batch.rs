@@ -7,6 +7,13 @@
 //! cross-family transaction. This module holds the identity and receipt algebra (pure) and the
 //! per-family drivers; the journal statements live beside the write entry's own
 //! (`mindcore_sqlite::batch`).
+//!
+//! wp2 adds the explicit sequential fallback ([`documents_fallback`]) — the `Batch` degrade, whose
+//! feature name [`BATCH_FEATURE`] a carrier declares — the declared-list digest the gate run
+//! publishes and a producer's own load of the same declared list answers
+//! ([`documents_declared_digest`]), and the backfill coverage computed from receipts
+//! ([`backfill_coverage`]). Facts, Memory and Cognition need no fallback entry point: one boundary
+//! call per item is their native mechanism, and their drivers already answer `Mode::Sequential`.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -1332,6 +1339,357 @@ fn document_digest(item: &DocumentItem<'_>) -> SpokeResult<String> {
         "base": item.base,
         "bytes": item.bytes,
     }))
+}
+
+/// The declared `item_list_digest` of a document batch: the one declared pipeline (`wp1-design.md`
+/// §5.1) over the item list as a producer holds it.
+///
+/// The gate run publishes this digest as its receipt's `item_list_digest` and as the gate request's
+/// `request_digest`, so a producer that hashes its declared list with this function and a batch
+/// that writes the same list answer one identity — the condition `tooling/eval` may switch its
+/// loader on (BPD:130). Pure: no admission, no write, no clock, and the same list answers the same
+/// digest on every replay.
+pub fn documents_declared_digest(
+    identity: &BatchIdentity,
+    items: &[DocumentItem<'_>],
+) -> SpokeResult<String> {
+    if identity.family != Family::Documents {
+        return invalid(BATCH_IDENTITY_INVALID, "the identity names another family");
+    }
+    let mut list = Vec::with_capacity(items.len());
+    for (position, item) in items.iter().enumerate() {
+        let item_digest = match document_digest(item) {
+            SpokeResult::Ok(item_digest) => item_digest,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        list.push(ListItem {
+            position,
+            item_id: item.item_id.clone(),
+            digest: Some(item_digest),
+            skip: None,
+        });
+    }
+    item_list_digest(identity.family, identity.correction_round, &list)
+}
+
+/// The peer batch carrier contract the S9 extension phase consumes
+/// (`2026-11-27-spoke-knowledge-protocol-gaps.md`).
+///
+/// A carrier carries the request bytes the in-process entry points build — one [`BatchIdentity`],
+/// the declared item ids with their derived request ids ([`BatchIdentity::request_id`]) and the
+/// declared `item_list_digest` ([`documents_declared_digest`]) — and answers the [`BatchReceipt`]
+/// wire shape, never a receipt of its own. S9 declares this name in the manifest's
+/// `extensions.mindcore.features[]`; a peer that reads no `batch` feature takes
+/// [`documents_fallback`] for documents and the single-item face for the other three families, and
+/// never assumes the capability. The versioned declaration object is the carrier's to define; this
+/// side owns only the name, the bytes and the answer.
+pub const BATCH_FEATURE: &str = "batch";
+
+/// The explicit sequential fallback for a document batch (`mode: sequential`).
+///
+/// This is the `Batch` degrade: the entry point a caller takes **itself** when the batch
+/// capability is unavailable — a surface with no batch operation, a peer before the carriers, a
+/// provider that answers `CapabilityUnavailable`. No batch entry point constructs this call on a
+/// caller's behalf: [`documents`] answers the gate's total pre-decision refusal as the refusal it
+/// is, so a caller that relies on strict semantics — `require_atomic`, or that total refusal — is
+/// refused and is never silently downgraded; choosing the weaker sequence is the caller's act.
+///
+/// Equivalence with the gate run is claimed only inside a matched outcome domain and matched
+/// publication preconditions. A pre-decision refusal is outside it: the gate run refuses the whole
+/// list and publishes nothing, while the sequence refuses the offending item alone. So is a list
+/// whose items are not independent: the declared `dependencies` fence travels with every item, so
+/// an item written before another item's write moves a fenced version answers preconditions the
+/// decision point did not have.
+///
+/// Each item is one ordinary single put through the same gate, under the item's own derived
+/// request id ([`BatchIdentity::request_id`]) — the same identity the single-item retry of
+/// [`Retry::Alone`](crate::entry::batch::Retry::Alone) uses, so the two paths are interchangeable
+/// and a replay of the fallback never rewrites a committed item. The per-item answers aggregate
+/// into one `BatchReceipt` with `Mode::Sequential`. A sequence has no decided-but-unsettled batch:
+/// a target another writer holds answers the single put's own refusal with the store's reason,
+/// retryable alone, and the receipt never answers `in_flight` or `unknown`.
+pub async fn documents_fallback(
+    split: &crate::entry::split::SplitKnowledgePort,
+    scope: &Scope,
+    identity: &BatchIdentity,
+    items: &[DocumentItem<'_>],
+    dependencies: Option<&Value>,
+) -> SpokeResult<BatchReceipt> {
+    if identity.family != Family::Documents {
+        return invalid(BATCH_IDENTITY_INVALID, "the identity names another family");
+    }
+    if items.is_empty() {
+        return invalid(BATCH_EMPTY, "the batch declares no item");
+    }
+    let mut ids = Vec::with_capacity(items.len());
+    for item in items {
+        ids.push(item.item_id.as_str());
+    }
+    match validate_items(ids) {
+        SpokeResult::Ok(()) => {}
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    }
+    let list_digest = match documents_declared_digest(identity, items) {
+        SpokeResult::Ok(list_digest) => list_digest,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    let mut committed = Vec::with_capacity(items.len());
+    let mut incomplete = Vec::new();
+    for (position, item) in items.iter().enumerate() {
+        let request_id = match identity.request_id(scope.scope_id.as_str(), item.item_id.as_str()) {
+            SpokeResult::Ok(request_id) => request_id,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let wire = match wire_put_entry(item, &request_id, dependencies) {
+            SpokeResult::Ok(wire) => wire,
+            SpokeResult::Reject(reject) => {
+                incomplete.push(RefusedItem {
+                    position,
+                    item_id: item.item_id.clone(),
+                    code: Some(reject.code.as_str().to_owned()),
+                    reason: reject.message,
+                    retry: Retry::Alone,
+                });
+                continue;
+            }
+        };
+        let answered = match split
+            .put_scoped_knowledge_entry(scope, wire, item.base)
+            .await
+        {
+            SpokeResult::Ok(answered) => answered,
+            SpokeResult::Reject(reject) => {
+                incomplete.push(RefusedItem {
+                    position,
+                    item_id: item.item_id.clone(),
+                    code: Some(reject.code.as_str().to_owned()),
+                    reason: reject.message,
+                    retry: Retry::Alone,
+                });
+                continue;
+            }
+        };
+        match fallback_outcome(position, item, &answered) {
+            SpokeResult::Ok(FallbackSlot::Committed(committed_item)) => {
+                committed.push(committed_item)
+            }
+            SpokeResult::Ok(FallbackSlot::Refused(refused)) => incomplete.push(refused),
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        }
+    }
+    BatchReceipt::derive(
+        identity,
+        Mode::Sequential,
+        items.len(),
+        list_digest,
+        committed,
+        incomplete,
+        Vec::new(),
+        GateAnswer::Decided,
+    )
+}
+
+/// One item as the single-put wire shape carries it: the entry with its intent members set under
+/// the host namespace — the batch's own derived request id, the qualified target when the item
+/// names one, the document bytes and the declared dependency fence.
+///
+/// The bytes travel as the wire's string member, so a non-UTF-8 item is refused alone — the gate
+/// itself never sees it.
+fn wire_put_entry(
+    item: &DocumentItem<'_>,
+    request_id: &str,
+    dependencies: Option<&Value>,
+) -> SpokeResult<KnowledgeEntry> {
+    let document = match item.bytes.as_deref() {
+        Some(bytes) => match std::str::from_utf8(bytes) {
+            Ok(text) => Some(text.to_owned()),
+            Err(_) => {
+                return SpokeResult::Reject(SpokeReject {
+                    code: SpokeRejectCode::InvalidInput,
+                    message: "the document bytes are not UTF-8 text".to_owned(),
+                    details: None,
+                });
+            }
+        },
+        // Omission is the tombstone, exactly as a served put without the member is.
+        None => None,
+    };
+    let mut entry = item.entry.clone();
+    let namespace = entry
+        .extensions
+        .entry(crate::entry::split::host_key())
+        .or_default();
+    namespace.insert(
+        crate::entry::split::REQUEST_ID_MEMBER.to_owned(),
+        Value::String(request_id.to_owned()),
+    );
+    if let Some(collection) = item.collection {
+        namespace.insert(
+            crate::entry::split::DOCUMENT_REF_MEMBER.to_owned(),
+            json!({
+                "collection": collection,
+                "entry_id": entry.entry_id,
+            }),
+        );
+    }
+    if let Some(document) = document {
+        namespace.insert(
+            crate::entry::split::DOCUMENT_MEMBER.to_owned(),
+            Value::String(document),
+        );
+    }
+    if let Some(dependencies) = dependencies {
+        namespace.insert(
+            crate::entry::split::DEPENDENCIES_MEMBER.to_owned(),
+            dependencies.clone(),
+        );
+    }
+    SpokeResult::Ok(entry)
+}
+
+/// Project one single-put answer onto the item's receipt slot.
+///
+/// A publish that names no identity is the gate's own fault, answered as `internal`; every
+/// per-item outcome — committed or refused — is a normal slot.
+enum FallbackSlot {
+    Committed(CommittedItem),
+    Refused(RefusedItem),
+}
+
+fn fallback_outcome(
+    position: usize,
+    item: &DocumentItem<'_>,
+    answered: &KnowledgeEntry,
+) -> SpokeResult<FallbackSlot> {
+    let refused = |reason: String| {
+        FallbackSlot::Refused(RefusedItem {
+            position,
+            item_id: item.item_id.clone(),
+            code: None,
+            reason,
+            retry: Retry::Alone,
+        })
+    };
+    let Some(member) = answered
+        .extensions
+        .get(&crate::entry::split::host_key())
+        .and_then(|namespace| namespace.get(crate::entry::split::RECEIPT_MEMBER))
+    else {
+        return internal("a single put answered without its write receipt");
+    };
+    let state = member
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
+    let outcome = member
+        .get("outcomes")
+        .and_then(Value::as_array)
+        .and_then(|outcomes| outcomes.first());
+    let published = outcome
+        .and_then(|outcome| outcome.get("published"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if published {
+        let version = outcome
+            .and_then(|outcome| outcome.get("version"))
+            .and_then(Value::as_u64);
+        let commit = outcome
+            .and_then(|outcome| outcome.get("commit"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let collection = outcome
+            .and_then(|outcome| outcome.get("collection"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let entry_id = outcome
+            .and_then(|outcome| outcome.get("entry_id"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        match (collection, entry_id, version, commit) {
+            (Some(collection), Some(entry_id), Some(version), Some(commit)) => {
+                return SpokeResult::Ok(FallbackSlot::Committed(CommittedItem {
+                    position,
+                    item_id: item.item_id.clone(),
+                    identity: CommittedIdentity::Document {
+                        collection,
+                        entry_id,
+                        version,
+                        commit,
+                    },
+                }));
+            }
+            _ => return internal("a published fallback item names no version or commit"),
+        }
+    }
+    if state == "in_flight" {
+        // A sequence has no decided-but-unsettled batch: the item is unconfirmed, retryable
+        // alone, and the receipt never answers `in_flight`.
+        SpokeResult::Ok(refused("in_flight".to_owned()))
+    } else {
+        let reason = outcome
+            .and_then(|outcome| outcome.get("reason"))
+            .and_then(Value::as_str)
+            .unwrap_or(state);
+        SpokeResult::Ok(refused(reason.to_owned()))
+    }
+}
+
+/// Backfill coverage computed from batch receipts — a reported progress metric that never grants
+/// autonomy: readiness is orthogonal to coverage by design
+/// (`2026-12-02-production-hardening-and-data-control.md`). The value is a pure function of the
+/// receipts; it carries no permission, level or gate.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BackfillCoverage {
+    /// Nothing was intended, or nothing intended has been produced yet.
+    None,
+    /// Every tier-1 hot class has produced all its declared items; other classes lag.
+    Tier1Hot,
+    /// The produced share of the intended items, `0.0..1.0`.
+    Partial(f64),
+    /// Every class has produced every declared item.
+    Complete,
+}
+
+/// Compute backfill coverage from receipts, one per batch identity (a replay answers the same
+/// receipt, so a caller passes each identity once).
+///
+/// An asset class has produced the share of its declared items that receipts report `committed`;
+/// skipped and incomplete items are declared, not produced. `tier1` names the hot classes whose
+/// completion alone answers [`BackfillCoverage::Tier1Hot`] while other classes lag; a tier-1 name
+/// that declared no item, or that no receipt was given for, is not complete.
+pub fn backfill_coverage<'a>(
+    classes: impl IntoIterator<Item = (&'a str, &'a [BatchReceipt])>,
+    tier1: &[&str],
+) -> BackfillCoverage {
+    let mut declared_by_class: Vec<(&str, usize, usize)> = Vec::new();
+    for (name, receipts) in classes {
+        let declared: usize = receipts.iter().map(|receipt| receipt.n).sum();
+        let produced: usize = receipts.iter().map(|receipt| receipt.committed.len()).sum();
+        declared_by_class.push((name, declared, produced));
+    }
+    let total_declared: usize = declared_by_class
+        .iter()
+        .map(|(_, declared, _)| *declared)
+        .sum();
+    let total_produced: usize = declared_by_class
+        .iter()
+        .map(|(_, _, produced)| *produced)
+        .sum();
+    if total_declared == 0 || total_produced == 0 {
+        return BackfillCoverage::None;
+    }
+    if total_produced == total_declared {
+        return BackfillCoverage::Complete;
+    }
+    let complete = |name: &str| {
+        declared_by_class.iter().any(|(class, declared, produced)| {
+            *class == name && *declared > 0 && declared == produced
+        })
+    };
+    if !tier1.is_empty() && tier1.iter().all(|name| complete(name)) {
+        return BackfillCoverage::Tier1Hot;
+    }
+    BackfillCoverage::Partial(total_produced as f64 / total_declared as f64)
 }
 
 /// One Memory item a batch captures.

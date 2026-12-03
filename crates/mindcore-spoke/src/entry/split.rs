@@ -59,22 +59,22 @@ pub const DOCUMENT_PREFIX: &str = "spec.";
 pub const DOCUMENT_LABEL_INVALID: &str = "DOCUMENT_LABEL_INVALID";
 
 /// The host namespace the caller's write intent rides in.
-const HOST_NAMESPACE: &str = "mindcore";
+pub(crate) const HOST_NAMESPACE: &str = "mindcore";
 
 /// The member carrying the document's bytes. Absent is a tombstone, which is a delete (§3.1).
-const DOCUMENT_MEMBER: &str = "document";
+pub(crate) const DOCUMENT_MEMBER: &str = "document";
 
 /// The member carrying the qualified target, when the write names one.
-const DOCUMENT_REF_MEMBER: &str = "document_ref";
+pub(crate) const DOCUMENT_REF_MEMBER: &str = "document_ref";
 
 /// The member carrying the caller's request id, the intent key (§3.1).
-const REQUEST_ID_MEMBER: &str = "request_id";
+pub(crate) const REQUEST_ID_MEMBER: &str = "request_id";
 
 /// The member carrying the declared dependency fence (§3.1).
-const DEPENDENCIES_MEMBER: &str = "dependencies";
+pub(crate) const DEPENDENCIES_MEMBER: &str = "dependencies";
 
 /// The response member the receipt travels in (§3.4).
-const RECEIPT_MEMBER: &str = "write_receipt";
+pub(crate) const RECEIPT_MEMBER: &str = "write_receipt";
 
 /// The calling surface's own name; not caller-supplied (§2.1 step 1).
 const TOOL: &str = "knowledge-port";
@@ -83,7 +83,7 @@ const TOOL: &str = "knowledge-port";
 /// expire on the same clock.
 const LEASE_SECONDS: i64 = 600;
 
-fn host_key() -> EntryKey {
+pub(crate) fn host_key() -> EntryKey {
     EntryKey::try_from(HOST_NAMESPACE).expect("the host namespace matches the key pattern")
 }
 
