@@ -394,7 +394,7 @@ awk -v id=prompt-skeleton '$0 == "```text " id { f = 1; next } f && /^```$/ { f 
 
 ### Document digest
 
-Document digest: sha256:b4923184451af1dc6af2fdca87f34d52c05c4404bab25c1470808daf1b407758
+Document digest: sha256:99b92022a440902f59f7da9972526bb7199359b0e7c4736091191c0c2725eb26
 
 The document digest is the lowercase hex SHA-256 of this page's bytes with the 64 hex characters
 of the line above replaced by 64 zeros. It covers every frozen value on the page: the arms, the
