@@ -46,6 +46,7 @@ use spoke_schemas::{
 use sqlx::SqlitePool;
 use std::sync::Arc;
 
+use crate::frame::FrameComposition;
 use crate::tools::workflow_reject;
 
 /// The host's journal publisher: the handle never invents one.
@@ -64,6 +65,8 @@ pub struct Mind {
     adapter: MemoryAdapter,
     publisher: Option<Arc<JournalPublisher>>,
     providers: crate::MindProviders,
+    #[allow(dead_code)]
+    frame: Option<FrameComposition>,
 }
 
 /// One memory capture in plain arguments; the handle renders the wire body with the Mind's
@@ -171,12 +174,31 @@ impl Mind {
                 row,
                 adapter: MemoryAdapter::new(false),
                 publisher: None,
+                frame: None,
                 providers: crate::MindProviders::default(),
             }),
             SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
         }
     }
 
+    /// Open a Mind bound to the host-authenticated principal and its tenant repositories.
+    pub async fn open_authenticated(
+        store: &MindStore,
+        principal: Principal,
+        mind_id: &str,
+        repos: &Arc<mindcore_spoke::entry::TenantRepos>,
+    ) -> SpokeResult<Self> {
+        let caller = CallerId::new(principal.principal_id.as_str());
+        let mut mind = match Self::open(store, &caller, &MindId::new(mind_id)).await {
+            SpokeResult::Ok(mind) => mind,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        mind.frame = match FrameComposition::for_authenticated_principal(principal, repos).await {
+            SpokeResult::Ok(composition) => Some(composition),
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        SpokeResult::Ok(mind)
+    }
     /// Publish journaled file targets into the host's medium.
     ///
     /// The closure returns `Ok(())` only after every target's exact bytes are durable. It runs

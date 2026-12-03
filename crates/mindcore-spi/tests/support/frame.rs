@@ -1,13 +1,14 @@
 use async_trait::async_trait;
 use chrono::{TimeZone, Utc};
-use mindcore_spi::frame::{self, FrameAdmission, FrameDeps, FrameRequest, RuleReader, Watermark};
-use mindcore_spi::frame_binding::FrameRule;
+use mindcore_spi::frame::{
+    self, FrameAdmission, FrameDeps, FrameRequest, RuleReader, RuleSet, Watermark,
+};
 use mindcore_spi::knowledge::memory::MemoryDocumentStore;
 use mindcore_spi::retrieval::{ChannelReadiness, RetrievalCandidate, RetrievalReadiness};
 use mindcore_spi::{
     CognitiveTaskKind, DocumentStore, Embedder, EmbeddingIdentity, MindWorkflows, Reasoner,
-    RetrievalChannel, RetrievalInput, RetrievalResponse, RuleHead, RuleSuppression,
-    RuleVersionFence, SpiError, StructuredReasonRequest, Suppression, VisibleSet,
+    RetrievalChannel, RetrievalInput, RetrievalResponse, RuleHead, RuleVersionFence, SpiError,
+    StructuredReasonRequest, Suppression, VisibleSet,
 };
 use serde_json::{json, Value};
 use spoke_operations::{SpokeRejectCode, SpokeResult};
@@ -77,17 +78,22 @@ impl RuleReader for Probes {
         &self,
         _: &dyn DocumentStore,
         collection: &str,
-        _: &dyn RuleSuppression,
+        _: &FrameAdmission,
         _: &dyn RuleVersionFence,
-    ) -> SpokeResult<Vec<FrameRule>> {
+    ) -> SpokeResult<RuleSet> {
         self.reader.fetch_add(1, Ordering::SeqCst);
-        SpokeResult::Ok(vec![FrameRule {
-            collection: collection.into(),
-            entry_id: "secret".into(),
-            section_id: Some("rule".into()),
-            kind: "rule".into(),
-            body: json!("private rule"),
-        }])
+        SpokeResult::Ok(RuleSet {
+            rules: vec![frame::RuleSection {
+                collection: collection.into(),
+                entry_id: "secret".into(),
+                section_id: "rule".into(),
+                kind: "rule".into(),
+                version: 1,
+                bytes: b"private rule".to_vec(),
+            }],
+            facts: vec![],
+            conflicts: vec![],
+        })
     }
 }
 
@@ -163,7 +169,7 @@ pub async fn assert_refusal(workflow: Option<&dyn MindWorkflows>) {
     assert_eq!(probes.reasoner.load(Ordering::SeqCst), 0);
 
     assert!(
-        matches!(probes.read_rules(&store, "collection", &admission, &probes).await, SpokeResult::Ok(rules) if !rules.is_empty())
+        matches!(probes.read_rules(&store, "collection", &admission, &probes).await, SpokeResult::Ok(rules) if !rules.rules.is_empty())
     );
     assert!(
         matches!(probes.search("collection", &request.retrieval).await, SpokeResult::Ok(response) if !response.candidates.is_empty())

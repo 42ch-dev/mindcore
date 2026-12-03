@@ -1,10 +1,11 @@
 //! In-process frame assembly contracts.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
 use spoke_schemas::{MemoryRecallRequest, Principal};
 
@@ -84,22 +85,72 @@ pub trait RetrievalMod: Send + Sync {
         -> Vec<FrameItem>;
 }
 
-/// Narrow hard-rule reader over the admitted suppression decision.
+/// Hard rules, independently admitted facts, and section conflicts.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RuleSet {
+    pub rules: Vec<RuleSection>,
+    pub facts: Vec<RuleFact>,
+    pub conflicts: Vec<RuleConflict>,
+}
+
+/// A reserved section hydrated at its pinned projection version.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RuleSection {
+    pub collection: String,
+    pub entry_id: String,
+    pub section_id: String,
+    pub kind: String,
+    pub version: u64,
+    pub bytes: Vec<u8>,
+}
+
+/// An independently admitted live rule fact.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RuleFact {
+    pub collection: String,
+    pub entry_id: String,
+    pub source_anchor: Option<Value>,
+    pub payload: Value,
+}
+
+/// A reserved section whose suppression is conflicted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuleConflict {
+    pub collection: String,
+    pub entry_id: String,
+    pub section_id: String,
+}
+
+/// Narrow hard-rule reader over authenticated section and fact admission.
 #[async_trait]
 pub trait RuleReader: Send + Sync {
     async fn read_rules(
         &self,
         documents: &dyn DocumentStore,
         collection: &str,
-        suppression: &dyn RuleSuppression,
+        admission: &FrameAdmission,
         freshness: &dyn RuleVersionFence,
-    ) -> SpokeResult<Vec<FrameRule>>;
+    ) -> SpokeResult<RuleSet>;
 }
 
-/// The admitted section decisions used by both the channel and the rule reader.
+/// Ordered identities used by authenticated frame admission.
+pub type SectionKey = (String, String, String);
+/// Ordered identity of an independently admitted fact.
+pub type FactKey = (String, String);
+
+/// The section and independently admitted fact decisions for a frame.
 #[derive(Default)]
 pub struct FrameAdmission {
-    pub sections: BTreeMap<(String, String, String), Suppression>,
+    pub sections: BTreeMap<SectionKey, Suppression>,
+    pub facts: BTreeSet<FactKey>,
+}
+
+impl FrameAdmission {
+    pub fn fact_admitted(&self, collection: &str, entry_id: &str) -> bool {
+        self.facts
+            .iter()
+            .any(|(c, e)| c == collection && e == entry_id)
+    }
 }
 
 #[async_trait]

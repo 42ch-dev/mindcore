@@ -94,6 +94,36 @@ async fn open_returns_the_handle_of_the_mind_the_caller_may_see() {
 }
 
 #[tokio::test]
+async fn authenticated_open_binds_the_registry_caller_and_requires_a_tenant() {
+    let (dir, store) = fixture().await;
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let authorities = Arc::new(ok(mindcore_sqlite::TenantAuthorities::open(
+        dir.path().join("tenants"),
+    )
+    .await));
+    let repos = Arc::new(mindcore_spoke::entry::TenantRepos::new(authorities));
+    let principal = serde_json::from_value(json!({
+        "principal_id": OWNER, "extensions": {"mindcore": {"tenant": "acme"}}
+    }))
+    .unwrap();
+    let handle = ok(Mind::open_authenticated(&store, principal, created.id.as_str(), &repos).await);
+    assert_eq!(handle.row(), &created);
+    let bare = serde_json::from_value(json!({"principal_id": OWNER, "extensions": {}})).unwrap();
+    assert_eq!(
+        reject_code(Mind::open_authenticated(&store, bare, created.id.as_str(), &repos).await),
+        SpokeRejectCode::NotAuthorized
+    );
+    let outsider = serde_json::from_value(json!({
+        "principal_id": "outsider", "extensions": {"mindcore": {"tenant": "acme"}}
+    }))
+    .unwrap();
+    assert_eq!(
+        reject_code(Mind::open_authenticated(&store, outsider, created.id.as_str(), &repos).await),
+        SpokeRejectCode::NotFound
+    );
+}
+
+#[tokio::test]
 async fn a_foreign_mind_refuses_the_registry_not_found() {
     let (_dir, store) = fixture().await;
     let created = ok(minds::create(&store, &request(OWNER)).await);
@@ -2340,12 +2370,13 @@ mod frame_refusal {
     use super::*;
     use async_trait::async_trait;
     use chrono::DateTime;
-    use mindcore_spi::frame::{FrameAdmission, FrameDeps, FrameRequest, RuleReader, Watermark};
-    use mindcore_spi::frame_binding::FrameRule;
+    use mindcore_spi::frame::{
+        FrameAdmission, FrameDeps, FrameRequest, RuleReader, RuleSet, Watermark,
+    };
     use mindcore_spi::knowledge::memory::MemoryDocumentStore;
     use mindcore_spi::{
         DocumentStore, RetrievalChannel, RetrievalInput, RetrievalResponse, RuleHead,
-        RuleSuppression, RuleVersionFence, VisibleSet,
+        RuleVersionFence, VisibleSet,
     };
     use mindcore_spi::{MindWorkflows, SpiMindWorkflows};
     use mindcore_spoke::MemoryWorkflowBinding;
@@ -2364,9 +2395,9 @@ mod frame_refusal {
             &self,
             _: &dyn DocumentStore,
             _: &str,
-            _: &dyn RuleSuppression,
+            _: &FrameAdmission,
             _: &dyn RuleVersionFence,
-        ) -> SpokeResult<Vec<FrameRule>> {
+        ) -> SpokeResult<RuleSet> {
             panic!("a refused frame must not read rules")
         }
     }
