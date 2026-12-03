@@ -29,3 +29,6 @@ Current-state specifications of the Mindcore repository. Each page describes the
 - [knowledge-derived-views.md](architecture/knowledge-derived-views.md) — container derivation without
   an independent identity, the cache identity and privilege separation, evidence and review
   decisions, and the inbound lineage index.
+- [reference-renderer-and-host-policy.md](architecture/reference-renderer-and-host-policy.md) — the
+  optional reference crate: rendering a frame and a routed pack into text, the purity boundary, the
+  declared probe inputs and the reference read-path policy.

@@ -1,0 +1,84 @@
+# Architecture: the reference renderer and the host-side speed policy
+
+## Scope
+
+`crates/mindcore-reference`: the optional, non-default crate that renders a `MindFrame` or a
+`RoutedPack` into prompt text, and computes the declared features a host's dual-speed policy reads
+before it chooses a read path. This page covers the text layout, the purity boundary, the probe's
+declared inputs and the reference path rule.
+
+It leaves out the frame and pack contracts (`mindcore-spi`), the router capability and its
+decision validator, and the router benchmark that reports the measured trigger rate.
+
+### Non-goals
+
+- **No contract.** Rendering is the host's; the structures are the contract. A host may replace
+  every function on this page and still be conforming.
+- **No kernel trigger, mode or key.** No kernel crate declares a dual-speed type or reads a
+  host flag; the deep path is the host's explicit `route_recall` call, never a request key.
+- **No store, model or clock access.** The crate reads only the values it is handed.
+- **No rate assertion.** The trigger rate and the fast-path share are reported by the router
+  benchmark from counters the host keeps outside this crate; nothing here asserts a share.
+
+## Current state
+
+### The rendered layout
+
+`render(&MindFrame)` emits part 1 alone. `render_pack(&RoutedPack)` emits part 1, then the pack's
+evidence, then the route's two parts.
+
+**Part 1 — `[Confirmed Evidence & Hard Boundaries]`.** Every `M1` hard rule and `m1_proc`
+procedure as one JSON line each, whole and unmodified. This part is the same for a frame and for
+a pack over that frame: a route changes nothing in it.
+
+**Evidence.** In `RoutedPack::delivery` order, so a host-named record the route placed first
+renders first. `Delivered::Ranked(i)` renders `frame.m2[i]`: a memory item by `record_id`, `body`,
+`source_id`, `quote_span`, `version` and `anchor_status`, a knowledge item by its identity triple
+and `anchor_status: "unavailable"`. `Delivered::Host(i)` renders the host selection by `prefix`,
+`record_id`, `summary`, the caller-admitted `anchor`, `revision` and `subitems`. A dropped pack
+carries no delivery, so its un-routed candidates render in the frame's own order.
+
+**Part 2 — `[Active Action Directives]`.** Each directive in decision order, prefixed with the
+route's epistemic label, then one line stating that the hard boundaries above take precedence over
+every directive and over the tentative reading below.
+
+**Part 3 — `[Tentative Intent / Thinking Brief]`.** The route's `intent` when the epistemic is
+`tentative`, then the fixed reverse grounding check: before acting on the reading, check it
+against the confirmed evidence and the current explicit request, and let those win where they
+disagree. The check is prompt text; it is not enforceable here.
+
+A halted frame or pack renders part 1 alone. A dropped pack (`route_degrade` set) and an
+`abstain` route leave parts 2 and 3 empty.
+
+### Purity
+
+Both functions are pure over their arguments: the same input yields byte-identical text, which a
+test asserts by rendering in two child processes and comparing. The crate's boundary test refuses
+store, model, clock and network terms in this module, and refuses any kernel crate signature that
+returns prompt text for a `MindFrame` or a `RoutedPack`.
+
+### Probe inputs
+
+`ProbeInput` carries the query, the authorized candidate set, the recent-turn window, an explicit
+host flag and an optional `CognitiveMod`. `probe` counts lexical overlap between the query and the
+candidates and between the query and the recent window — the features a Zero-Mod host can compute
+— and takes vitals only from the loaded mod's projection. It reads no mod state, calls no model
+and keeps no history; with no mod, vitals are absent rather than defaulted.
+
+### Read-path policy
+
+`HostConfig::path` answers `ReadPath::Fast` or `ReadPath::Deep` from the declared features only:
+the host's `always_active` configuration, its explicit flag, or no candidate overlap with the
+query. This rule is the reference crate's, not the kernel's, and a host replaces it with its own.
+`always_active` is host configuration, not a Profile slot and not a request key. The fast path
+makes no router call; the deep path is one explicit `route_recall` call.
+
+## Boundary
+
+| Check | Where |
+| --- | --- |
+| No kernel crate returns prompt text for a frame or a pack | `tests/boundary.rs`, signature scan of the eight kernel crates |
+| No kernel dual-speed trigger, mode or `always_active` read | `tests/boundary.rs`, identifier scan of the same crates |
+| No store, model, clock, network or state term in this module | `tests/boundary.rs`, token scan of `src/` |
+| Delivery order, halt, drop, abstain and the two route parts | `tests/behavior.rs` |
+| Byte-identical text across runs | `tests/behavior.rs`, two child processes |

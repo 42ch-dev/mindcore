@@ -39,6 +39,24 @@ fn visit_sources(dir: &Path, f: &mut impl FnMut(&Path, &str)) {
     }
 }
 
+const KERNEL_CRATES: [&str; 8] = [
+    "mindcore-base",
+    "mindcore-spi",
+    "mindcore-runtime",
+    "mindcore-sqlite",
+    "mindcore-knowledge",
+    "mindcore-spoke",
+    "mindcore-binding",
+    "mindcore-daemon",
+];
+
+fn kernel_sources(f: &mut impl FnMut(&Path, &str)) {
+    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    for name in KERNEL_CRATES {
+        visit_sources(&crates.join(name).join("src"), f);
+    }
+}
+
 #[test]
 fn kernel_does_not_render_frames_or_packs() {
     assert_eq!(
@@ -46,22 +64,26 @@ fn kernel_does_not_render_frames_or_packs() {
         ["render"]
     );
     assert!(violations("pub fn label(frame: &MindFrame) -> usize { 0 }").is_empty());
-    let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-    for name in [
-        "mindcore-base",
-        "mindcore-spi",
-        "mindcore-runtime",
-        "mindcore-sqlite",
-        "mindcore-knowledge",
-        "mindcore-spoke",
-        "mindcore-binding",
-        "mindcore-daemon",
-    ] {
-        visit_sources(&crates.join(name).join("src"), &mut |path, source| {
-            let found = violations(source);
-            assert!(found.is_empty(), "{}: {found:?}", path.display());
-        });
+    kernel_sources(&mut |path, source| {
+        let found = violations(source);
+        assert!(found.is_empty(), "{}: {found:?}", path.display());
+    });
+}
+
+#[test]
+fn kernel_exposes_no_dual_speed_trigger_mode_or_key() {
+    fn named(source: &str) -> Option<&'static str> {
+        let lower = source.to_ascii_lowercase();
+        ["dualspeed", "dual_speed", "force_deep", "forcedeep"]
+            .into_iter()
+            .find(|banned| lower.contains(banned))
     }
+    assert_eq!(named("pub struct DualSpeedTrigger;"), Some("dualspeed"));
+    assert_eq!(named("pub fn assemble(frame: &MindFrame) {}"), None);
+    kernel_sources(&mut |path, source| match named(source) {
+        Some(banned) => panic!("{}: {banned}", path.display()),
+        None => assert!(!source.contains("always_active"), "{}", path.display()),
+    });
 }
 
 #[test]

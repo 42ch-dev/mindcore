@@ -13,6 +13,28 @@ pub struct HostConfig {
     pub always_active: bool,
 }
 
+impl HostConfig {
+    /// The host's own choice of path for one turn, over the declared features
+    /// only: `always_active`, an explicit flag, or no admitted candidate matching
+    /// the query. This reference policy is the host's, not the kernel's; a host
+    /// replaces it with its own.
+    pub fn path(&self, features: &ProbeFeatures) -> ReadPath {
+        if self.always_active || features.host_flag || features.candidate_overlap == 0 {
+            ReadPath::Deep
+        } else {
+            ReadPath::Fast
+        }
+    }
+}
+
+/// Which read path the host runs on one turn: the fast path makes no router
+/// call, and the deep path is the host's explicit one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadPath {
+    Fast,
+    Deep,
+}
+
 pub struct ProbeInput<'a> {
     pub query: &'a str,
     pub candidates: &'a [&'a str],
