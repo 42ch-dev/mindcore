@@ -195,7 +195,8 @@ returning either a normal or halted frame, the workflow repeats admission, rule 
 recall and refuses a changed snapshot. These are separate reads, not an atomic cross-store release:
 changes after their respective checks can race the return. Without a trusted Fact verifier, admitted
 hard-rule Facts refuse the frame; without a trusted Memory verifier, unverified Memory is excluded
-and reported. The incomplete memory revision tail is identified in `truncated`.
+and reported. The incomplete memory revision tail and absent capabilities are identified in
+`truncated` with `unavailable:*` markers, alongside budget-dropped items.
 The authenticated host supplies the trusted authorization clock when constructing a frame session.
 Admission, each Memory read and release revalidation query that clock at their operation boundaries,
 independently of the caller's assembly timestamp. The watermark records the caller's timestamp;

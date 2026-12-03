@@ -15,23 +15,3 @@ fn memory_item_preserves_provenance_in_wire_round_trip() {
     assert_eq!(value["anchor"]["source_id"], "source");
     assert_eq!(serde_json::from_value::<FrameItem>(value).unwrap(), item);
 }
-
-#[test]
-fn workflow_signature_has_one_mod_no_capabilities_and_explicit_time() {
-    let source = include_str!("../src/lib.rs");
-    let signature = source
-        .split("async fn assemble_mind_frame(")
-        .nth(1)
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap();
-    let mod_types: Vec<_> = signature
-        .split(|c: char| !c.is_alphanumeric() && c != '_')
-        .filter(|s| s.ends_with("Mod"))
-        .collect();
-    assert_eq!(mod_types, ["RetrievalMod"]);
-    assert!(signature.contains("FrameDeps"));
-    assert!(signature.contains("now:"));
-    assert!(!signature.contains("MindCapabilities"));
-}

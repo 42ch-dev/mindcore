@@ -206,8 +206,10 @@ impl RuleSuppression for FrameAdmission {
     }
 }
 
-/// Frame dependencies. Production obtains every handle and the admission decision from one
-/// authenticated composition; no provider or clock is held here.
+/// Frame dependencies, retained for source compatibility. Phase 1A assembly requires an
+/// authenticated `FrameSession` and does not read these handles; a session-less call refuses.
+/// Production obtains every handle and the admission decision from one authenticated composition;
+/// no provider or clock is held here.
 pub struct FrameDeps<'a> {
     pub retrieval: &'a dyn RetrievalChannel,
     pub rule_reader: &'a dyn RuleReader,

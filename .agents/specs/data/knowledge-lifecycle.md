@@ -33,8 +33,9 @@ write through (`I-000154`).
 
 Frame rule Facts are admitted independently of document-section suppression: only live Facts
 visible under the admitted scope reach the rule reader. Admission binds each Fact's revision and
-BLAKE3 payload digest; the reader refuses if an admitted Fact changes, disappears, is revoked or
-superseded, or no longer has the rule type. Undisclosed Facts are excluded; a successor outside
+BLAKE3 payload digest; the reader refuses if an admitted Fact changes, disappears or is revoked, or
+no longer has the rule type. Admission excludes superseded Facts, and release revalidation re-derives
+admission, so a Fact superseded after admission is refused at release. Undisclosed Facts are excluded; a successor outside
 the caller's visible inventory does not suppress its predecessor for that caller. A section
 decision never grants or removes Fact visibility. Frame replay compares the stored Knowledge
 revision and revalidates admitted rules before return; this revalidation is not atomic with concurrent writes.

@@ -46,7 +46,7 @@ M2                <- rank and greedily pack soft Knowledge and Memory candidates
 RELEASE           <- one final transaction re-reads grants and snapshot; a moved one refuses, halted frame or not
 ```
 
-`B_min_reserve` is kept outside the packed frame; neither hard rules nor soft content may spend it. In Phase 1A it is a kernel constant whose value is frozen in the Stage 1 pre-registration; no caller sets it, so every arm packs under the same reserve. The tokeniser, `B_total` and `k` are frozen in the same document.
+`B_min_reserve` is kept outside the packed frame; neither hard rules nor soft content may spend it. In Phase 1A its value is frozen in the Stage 1 pre-registration. The authenticated baseline still exposes `FrameRequest.min_reserve`; hosts must pass that frozen constant, so every arm packs under the same reserve. Host tuning is a Phase 1B mechanism. The tokeniser, `B_total` and `k` are frozen in the same document.
 
 **Overflow is explicit and halts.** When the applicable rules do not fit, the frame sets `rule_overflow = true` and `overflow_halt = true`. A halted frame carries every applicable rule whole with its token count, the flags `overflowed_rule_ids[]` (the rules that did not fit), `overflow_needed_tokens` and `overflow_budget` (the budget they had), and the watermark. It carries no `M2`: nothing was ranked or packed. `overflow_halt` tells the host that the frame is not usable for a decision. Nothing is truncated, no rule is prioritised over another, and no rule is dropped to make the rest fit. A halted frame still carries content — every applicable rule whole — so it leaves through the same release step as any content-bearing frame: step 7 of `2026-12-02-mind-frame-deterministic-assembly.md` re-verifies the grants and the snapshot before it is returned, and a revocation that lands between admission and release refuses the halted frame instead of releasing rule bodies.
 
@@ -72,7 +72,7 @@ RELEASE           <- one final transaction re-reads grants and snapshot; a moved
 - **Scene-scoped applicability through a metadata field.** Fewer rules per frame. Rejected: the grammar declares no such field; it is a compiler change and an invented vocabulary.
 - **A third Fact `entry_type`, `rule.waivable`.** Symmetric with sections. Rejected: no requirement names a waivable Fact rule; the spelling is added when one does.
 - **Raise the 512-row list bound so rules fit the list.** No loader. Rejected: the bound guards a list, it does not guarantee that rules are loaded first or whole.
-- **`B_min_reserve` as a caller parameter in Phase 1A.** Tunable per host. Rejected: arms must pack under one reserve; host tuning is a Phase 1B host mechanism.
+- **`B_min_reserve` as a caller-tunable parameter in Phase 1A.** Rejected for arm comparability. The baseline `FrameRequest` field exists for source compatibility, but hosts pass the Stage 1 frozen constant; host tuning is a Phase 1B host mechanism.
 - **N-level hard-priority budget tiers — the router inputs' five tiers, with a top tier holding the host's authorization scope and a consumer's named red lines and promises.** More structure. Rejected: hard content identified by a consumer's slot name is a consumer rule inside a kernel algorithm, and authorization rendered as a tier is scope as prompt content (`2026-12-02-generic-core-and-consumer-boundary.md`); the top tier is the reserved spellings only and the lower tiers order soft candidates.
 
 ## Acceptance criteria

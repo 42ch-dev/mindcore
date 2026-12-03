@@ -558,7 +558,9 @@ pub trait MindWorkflows: Send + Sync {
         caps: &MindCapabilities<'_>,
     ) -> Result<DeliberateOutcome, SpiError>;
 
-    /// Assemble a frame through explicitly supplied in-process dependencies.
+    /// Assemble a frame. Phase 1A requires an authenticated frame session; `deps` is retained for
+    /// source compatibility and is not read. A session-less call refuses rather than assembling from
+    /// caller-supplied dependencies.
     async fn assemble_mind_frame(
         &self,
         principal: &Principal,
