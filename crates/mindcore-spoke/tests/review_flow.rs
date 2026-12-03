@@ -95,6 +95,48 @@ impl Harness {
             .publish(&bytes("alpha body, revised", "beta body"))
             .await;
         harness
+            .seed_document(&harness.collection, "spec.source", None, None)
+            .await;
+        harness
+    }
+
+    /// One live disclosure row for a document: without one the document is not admitted at all, and
+    /// `owner-private` discloses it to its owner alone.
+    async fn seed_document(
+        &self,
+        collection: &str,
+        entry_id: &str,
+        disclosure: Option<&str>,
+        owner: Option<&str>,
+    ) {
+        use spoke_schemas::knowledge_entry::{KnowledgeEntryDisclosure, KnowledgeEntryOwner};
+        use std::str::FromStr;
+
+        let entry = KnowledgeEntry {
+            adoption_anchor: None,
+            body: KnowledgeEntryBody::default(),
+            canonical_name: KnowledgeEntryCanonicalName::try_from(entry_id.to_owned())
+                .expect("a canonical name"),
+            created_at: None,
+            disclosure: disclosure
+                .map(|value| KnowledgeEntryDisclosure::from_str(value).expect("a disclosure")),
+            entry_id: entry_id.to_owned(),
+            entry_type: "spec".to_owned(),
+            extensions: Default::default(),
+            modules: Default::default(),
+            owner: owner.map(|value| KnowledgeEntryOwner::try_from(value).expect("an owner")),
+            revision: None,
+            schema_version: std::num::NonZeroU64::new(1).expect("a non-zero schema"),
+            source_anchor: None,
+            status: "confirmed".to_owned(),
+            updated_at: None,
+        };
+        let mut tx = self.pool.begin().await.expect("begin the disclosure row");
+        expect_ok(
+            mindcore_sqlite::write_entry(&mut tx, collection, entry, None).await,
+            "the disclosure row",
+        );
+        tx.commit().await.expect("commit the disclosure row");
     }
 
     /// The served review face over this harness's authority and document-store caches.
@@ -114,7 +156,16 @@ impl Harness {
     }
 
     async fn publish(&self, body: &[u8]) -> u64 {
-        let document = self.document();
+        self.publish_in(&self.collection.clone(), "spec.source", body)
+            .await
+    }
+
+    /// Publishes one document's next head in an explicit collection.
+    async fn publish_in(&self, collection: &str, entry_id: &str, body: &[u8]) -> u64 {
+        let document = DocumentRef {
+            collection: collection.to_owned(),
+            entry_id: entry_id.to_owned(),
+        };
         let attempt = self.store.begin_attempt().await.expect("an attempt");
         let head = self
             .store
@@ -126,7 +177,7 @@ impl Harness {
             .store
             .stage(StageRequest {
                 document: &document,
-                path: "docs/spec.source",
+                path: &format!("docs/{entry_id}.md"),
                 bytes: body,
                 expected_base: head,
                 attempt: &attempt,
@@ -149,6 +200,12 @@ impl Harness {
 
     /// One anchored Fact, written through the ordinary row boundary the way a producer writes it.
     async fn seed_owner(&self, entry_id: &str, anchor: &Value) {
+        self.seed_owner_in(&self.collection.clone(), entry_id, anchor)
+            .await;
+    }
+
+    /// One anchored Fact in an explicit collection: the owner another Mind's write names.
+    async fn seed_owner_in(&self, collection: &str, entry_id: &str, anchor: &Value) {
         let entry = KnowledgeEntry {
             adoption_anchor: None,
             body: KnowledgeEntryBody {
@@ -179,10 +236,50 @@ impl Harness {
         };
         let mut tx = self.pool.begin().await.expect("begin the owner row");
         expect_ok(
-            mindcore_sqlite::write_entry(&mut tx, &self.collection, entry, None).await,
+            mindcore_sqlite::write_entry(&mut tx, collection, entry, None).await,
             "the owner row",
         );
         tx.commit().await.expect("commit the owner row");
+    }
+
+    /// Discloses one document to its owner alone, as a viewpoint-private record does.
+    async fn hide_document(&self, collection: &str, entry_id: &str, owner: &str) {
+        sqlx::query(
+            "UPDATE knowledge_entries \
+             SET payload = json_set(payload, '$.disclosure', 'owner-private', '$.owner', ?) \
+             WHERE collection = ? AND entry_id = ?",
+        )
+        .bind(owner)
+        .bind(collection)
+        .bind(entry_id)
+        .execute(&self.pool)
+        .await
+        .expect("the disclosure rewrite");
+    }
+
+    /// Rewrites an owner's stored payload directly: the anchor moving by some path that is not the
+    /// review flow.
+    async fn write_anchor_direct(&self, entry_id: &str, anchor: &Value) {
+        let (payload, _) = self.owner_row(entry_id).await;
+        let mut payload = payload;
+        payload["source_anchor"]["extensions"]["mindcore"]["document_anchor"] = anchor.clone();
+        sqlx::query(
+            "UPDATE knowledge_entries SET payload = ? WHERE collection = ? AND entry_id = ?",
+        )
+        .bind(payload.to_string())
+        .bind(&self.collection)
+        .bind(entry_id)
+        .execute(&self.pool)
+        .await
+        .expect("the anchor rewrite");
+    }
+
+    /// The row count of one review table.
+    async fn count(&self, table: &str) -> i64 {
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
+            .fetch_one(&self.pool)
+            .await
+            .expect("the row count")
     }
 
     /// One Cognition record anchored to the document, under its own carrier row.
@@ -252,10 +349,15 @@ impl Harness {
 
     /// The stored payload and revision of one owner row.
     async fn owner_row(&self, entry_id: &str) -> (Value, i64) {
+        self.owner_row_in(&self.collection.clone(), entry_id).await
+    }
+
+    /// The stored payload and revision of one owner row in an explicit collection.
+    async fn owner_row_in(&self, collection: &str, entry_id: &str) -> (Value, i64) {
         let (payload, revision): (String, i64) = sqlx::query_as(
             "SELECT payload, revision FROM knowledge_entries WHERE collection = ? AND entry_id = ?",
         )
-        .bind(&self.collection)
+        .bind(collection)
         .bind(entry_id)
         .fetch_one(&self.pool)
         .await
@@ -292,6 +394,37 @@ fn anchor(version: u64, section: Option<&str>) -> Value {
         anchor["section"] = json!(section);
     }
     anchor
+}
+
+/// An anchor naming `collection`'s `spec.source`, at `version`, on `alpha`.
+fn anchor_of(collection: &str, version: u64) -> Value {
+    json!({
+        "collection": collection,
+        "entry_id": "spec.source",
+        "version": version,
+        "section": "alpha",
+    })
+}
+
+/// One hand-built finding key: the shape a caller can name without reading the listing.
+fn key_of(
+    owner_collection: &str,
+    owner_entry: &str,
+    document: &DocumentRef,
+    section: &str,
+) -> FindingKey {
+    let owner = mindcore_sqlite::derived_views::Owner::Fact {
+        collection: owner_collection,
+        entry_id: owner_entry,
+    };
+    FindingKey::new(
+        &owner,
+        &document.collection,
+        &document.entry_id,
+        section,
+        "section_modified",
+        2,
+    )
 }
 
 fn principal_of(principal_id: &str) -> Principal {
@@ -656,7 +789,7 @@ async fn a_reanchor_refuses_a_stale_target_and_a_record_owner() {
                 &fact_key,
                 &AnchorTarget {
                     version: 1,
-                    section: Some("alpha".to_owned()),
+                    section: Some("beta".to_owned()),
                 },
             )
             .await,
@@ -855,4 +988,303 @@ async fn a_reanchored_decision_survives_a_full_rebuild() {
         vec![key],
         "the decision stays on the key it was decided on"
     );
+}
+
+/// A document outside the Mind's admitted read set has no review state: the listing, a decision and a
+/// re-anchor all answer the one absence.
+#[tokio::test]
+async fn a_document_outside_the_read_set_has_no_review_state() {
+    let harness = Harness::open().await;
+    let elsewhere = "shared:elsewhere";
+    harness
+        .publish_in(elsewhere, "spec.source", &bytes("alpha body", "beta body"))
+        .await;
+    harness
+        .seed_document(elsewhere, "spec.source", None, None)
+        .await;
+    harness
+        .seed_owner_in(elsewhere, "ke_other", &anchor_of(elsewhere, 1))
+        .await;
+    harness
+        .grant(REVIEWER, &["knowledge_write", "knowledge_read"])
+        .await;
+    let document = DocumentRef {
+        collection: elsewhere.to_owned(),
+        entry_id: "spec.source".to_owned(),
+    };
+    let key = key_of(elsewhere, "ke_other", &document, "alpha");
+    let target = AnchorTarget {
+        version: 2,
+        section: Some("alpha".to_owned()),
+    };
+
+    let refused = expect_refused(
+        harness
+            .review()
+            .findings(&principal_of(REVIEWER), &bound_scope(REVIEWER), &document)
+            .await,
+        "the listing of a document outside the read set",
+    );
+    assert_eq!(refused.code, SpokeRejectCode::NotFound, "{refused:?}");
+    assert!(refused.details.is_none(), "the absence carries no details");
+
+    let refused = expect_refused(
+        harness
+            .review()
+            .decide(
+                &principal_of(REVIEWER),
+                &bound_scope(REVIEWER),
+                &document,
+                &key,
+                DecisionStatus::Dismissed,
+                None,
+            )
+            .await,
+        "a decision about a document outside the read set",
+    );
+    assert_eq!(refused.code, SpokeRejectCode::NotFound, "{refused:?}");
+    assert!(refused.details.is_none());
+
+    let refused = expect_refused(
+        harness
+            .review()
+            .reanchor(
+                &harness.port(),
+                &principal_of(REVIEWER),
+                &bound_scope(REVIEWER),
+                &document,
+                &key,
+                &target,
+            )
+            .await,
+        "a re-anchor of a document outside the read set",
+    );
+    assert_eq!(refused.code, SpokeRejectCode::NotFound, "{refused:?}");
+    assert!(refused.details.is_none());
+    assert!(harness.decision_rows().await.is_empty());
+    assert_eq!(harness.count("finding_reanchor_operations").await, 0);
+}
+
+/// A foreign owner is not this Mind's review state: filtered out of the listing, refused by a
+/// decision, and refused by a re-anchor because its row is outside the writable collection.
+#[tokio::test]
+async fn a_foreign_owner_is_not_review_state() {
+    let harness = Harness::open().await;
+    harness
+        .seed_owner("ke_fact", &anchor(1, Some("alpha")))
+        .await;
+    harness
+        .seed_owner_in(
+            "shared:elsewhere",
+            "ke_other",
+            &anchor_of("shared:elsewhere", 1),
+        )
+        .await;
+    harness
+        .grant(REVIEWER, &["knowledge_write", "knowledge_read"])
+        .await;
+
+    let findings = expect_ok(
+        harness
+            .review()
+            .findings(
+                &principal_of(REVIEWER),
+                &bound_scope(REVIEWER),
+                &harness.document(),
+            )
+            .await,
+        "the filtered findings",
+    );
+    assert_eq!(
+        findings.items.len(),
+        1,
+        "only the Mind's own owner is listed"
+    );
+    assert_eq!(
+        findings.items[0].evidence.key.collection,
+        harness.collection
+    );
+
+    let foreign = key_of("shared:elsewhere", "ke_other", &harness.document(), "alpha");
+    let refused = expect_refused(
+        harness
+            .review()
+            .decide(
+                &principal_of(REVIEWER),
+                &bound_scope(REVIEWER),
+                &harness.document(),
+                &foreign,
+                DecisionStatus::Dismissed,
+                None,
+            )
+            .await,
+        "a decision about a foreign owner",
+    );
+    assert_eq!(refused.code, SpokeRejectCode::NotFound, "{refused:?}");
+    assert_eq!(reason_of(&refused), "FINDING_NOT_FOUND");
+
+    let refused = expect_refused(
+        harness
+            .review()
+            .reanchor(
+                &harness.port(),
+                &principal_of(REVIEWER),
+                &bound_scope(REVIEWER),
+                &harness.document(),
+                &foreign,
+                &AnchorTarget {
+                    version: 2,
+                    section: Some("alpha".to_owned()),
+                },
+            )
+            .await,
+        "a re-anchor of a foreign owner",
+    );
+    assert_eq!(reason_of(&refused), "OWNER_NOT_IN_SCOPE", "{refused:?}");
+    assert_eq!(
+        harness.owner_row_in("shared:elsewhere", "ke_other").await.1,
+        1,
+        "the foreign owner is not written"
+    );
+    assert!(harness.decision_rows().await.is_empty());
+}
+
+/// A document disclosed to another viewpoint is hidden from this caller's review state.
+#[tokio::test]
+async fn a_hidden_document_has_no_review_state() {
+    let harness = Harness::open().await;
+    harness
+        .hide_document(&harness.collection, "spec.source", "p_other")
+        .await;
+    harness
+        .grant(REVIEWER, &["knowledge_write", "knowledge_read"])
+        .await;
+    let refused = expect_refused(
+        harness
+            .review()
+            .findings(
+                &principal_of(REVIEWER),
+                &bound_scope(REVIEWER),
+                &harness.document(),
+            )
+            .await,
+        "a document disclosed to another viewpoint",
+    );
+    assert_eq!(refused.code, SpokeRejectCode::NotFound, "{refused:?}");
+    assert!(refused.details.is_none());
+}
+
+/// A re-anchor is answered from its own recorded operation: a key nobody re-anchored is refused even
+/// when the owner's anchor already names the target.
+#[tokio::test]
+async fn a_reanchor_refuses_a_forged_key_and_an_unrelated_anchor_move() {
+    let harness = Harness::open().await;
+    harness
+        .seed_owner("ke_fact", &anchor(1, Some("alpha")))
+        .await;
+    harness
+        .grant(REVIEWER, &["knowledge_write", "knowledge_read"])
+        .await;
+    let key = only_finding(&harness).await;
+
+    // A key with no evidence at all: refused, and no operation is opened for it.
+    let mut forged = key.clone();
+    forged.section_id = "beta".to_owned();
+    let refused = expect_refused(
+        harness
+            .review()
+            .reanchor(
+                &harness.port(),
+                &principal_of(REVIEWER),
+                &bound_scope(REVIEWER),
+                &harness.document(),
+                &forged,
+                &AnchorTarget {
+                    version: 2,
+                    section: Some("beta".to_owned()),
+                },
+            )
+            .await,
+        "a forged key",
+    );
+    assert_eq!(refused.code, SpokeRejectCode::NotFound, "{refused:?}");
+    assert_eq!(harness.count("finding_reanchor_operations").await, 0);
+
+    // The anchor moved by another path to the very target the caller names: with no operation behind
+    // it, `reanchored` would claim a write nobody made.
+    harness
+        .write_anchor_direct("ke_fact", &anchor(2, Some("alpha")))
+        .await;
+    let refused = expect_refused(
+        harness
+            .review()
+            .reanchor(
+                &harness.port(),
+                &principal_of(REVIEWER),
+                &bound_scope(REVIEWER),
+                &harness.document(),
+                &key,
+                &AnchorTarget {
+                    version: 2,
+                    section: Some("alpha".to_owned()),
+                },
+            )
+            .await,
+        "an anchor moved by another path",
+    );
+    assert_eq!(refused.code, SpokeRejectCode::InvalidInput, "{refused:?}");
+    assert_eq!(reason_of(&refused), "ALREADY_AT_TARGET");
+    assert!(harness.decision_rows().await.is_empty());
+    assert_eq!(harness.count("finding_reanchor_operations").await, 0);
+}
+
+/// A principal that did not run the re-anchor cannot replay it, even holding both grants.
+#[tokio::test]
+async fn another_reviewer_cannot_replay_a_reanchor() {
+    let harness = Harness::open().await;
+    harness
+        .seed_owner("ke_fact", &anchor(1, Some("alpha")))
+        .await;
+    harness
+        .grant(REVIEWER, &["knowledge_write", "knowledge_read"])
+        .await;
+    harness
+        .grant(READER, &["knowledge_write", "knowledge_read"])
+        .await;
+    let key = only_finding(&harness).await;
+    let target = AnchorTarget {
+        version: 2,
+        section: Some("alpha".to_owned()),
+    };
+    expect_ok(
+        harness
+            .review()
+            .reanchor(
+                &harness.port(),
+                &principal_of(REVIEWER),
+                &bound_scope(REVIEWER),
+                &harness.document(),
+                &key,
+                &target,
+            )
+            .await,
+        "the first re-anchor",
+    );
+
+    let refused = expect_refused(
+        harness
+            .review()
+            .reanchor(
+                &harness.port(),
+                &principal_of(READER),
+                &bound_scope(READER),
+                &harness.document(),
+                &key,
+                &target,
+            )
+            .await,
+        "another reviewer's replay",
+    );
+    assert_eq!(refused.code, SpokeRejectCode::InvalidInput, "{refused:?}");
+    assert_eq!(reason_of(&refused), "REANCHOR_OWNED_ELSEWHERE");
 }
