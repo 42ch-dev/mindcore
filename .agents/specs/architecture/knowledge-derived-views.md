@@ -219,11 +219,21 @@ collection and written into another.
 **The write is recorded before it is made, and a replay answers the record.** Opening an operation
 requires the finding to still be evidence of the document, so a forged key can never open one; the
 record names the reviewer, the owner row and the target, so another principal cannot adopt it and a
-different target cannot reuse it. A replay of a written operation answers the stored revision without
-writing; a pending operation is written again rather than inferred from an anchor that already names
-the target; and an anchor that names the target with no operation behind it refuses
-(`ALREADY_AT_TARGET`) — the flow never claims a write somebody else made. The operation and its
-decision are marked written in one transaction.
+different target cannot reuse it. A replay of a written operation answers the stored revision without writing. An operation that is
+not written but whose owner already names the recorded target is the crash-after-put case: the call
+finishes from the owner's own revision without a second put. An anchor that names the target with no
+operation behind it refuses (`ALREADY_AT_TARGET`) — the flow never claims a write somebody else
+made.
+
+The operation has three states. It is opened `pending` (no write attempted), its write is claimed as
+`writing` with the claim's instant and a lease, and it is finished `written`. The claim is what keeps
+two calls from entering the write branch together: one takes it, a second meets a live claim and
+stands back (`REANCHOR_IN_FLIGHT`), and only a claim past its lease may be taken over — the crash
+between the claim and the finish. A boundary refusal releases the claim and keeps the operation; a
+compensation that landed clears it; a failed compensation, and a pre-write head check that refuses an
+operation already claimed, keep it. The record is the only evidence of a write that may have landed,
+so it is never deleted while that is unknown, and the operation and its decision are marked written in
+one transaction.
 
 **The head is fenced around the write.** The target must be the document's head immediately before
 the boundary write, and the head is read again after it: the two stores cannot share a transaction,

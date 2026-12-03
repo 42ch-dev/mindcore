@@ -12,10 +12,11 @@ use sqlx::{AssertSqlSafe, SqlitePool};
 use tempfile::TempDir;
 
 use mindcore_sqlite::derived_views::{
-    read_cache_identity, read_decisions, read_inbound, read_inbound_by_source, read_review_items,
-    replace_evidence, replace_inbound, replace_supersedes, write_cache_identity,
+    begin_reanchor, claim_reanchor, clear_reanchor, finish_reanchor, read_cache_identity,
+    read_decisions, read_inbound, read_inbound_by_source, read_reanchor, read_review_items,
+    release_reanchor, replace_evidence, replace_inbound, replace_supersedes, write_cache_identity,
     write_cited_shapes, write_decision, CacheIdentity, Cited, CitedShape, Decision, DecisionStatus,
-    Evidence, FindingKey, Inbound, Owner, Supersedes,
+    Evidence, FindingKey, Inbound, Owner, ReanchorOperation, ReanchorState, Supersedes,
 };
 use mindcore_sqlite::projection::{drop_derived, record_refresh, DERIVED_SET};
 use mindcore_sqlite::MindStore;
@@ -641,6 +642,124 @@ async fn migration_0016_adds_the_operation_record_beside_the_decisions() {
     assert!(
         !DERIVED_SET.contains(&"finding_reanchor_operations"),
         "an authoritative operation record is not dropped by a rebuild"
+    );
+    pool.close().await;
+}
+
+/// One operation is claimed once: a fresh claim wins, a live claim is not taken, a lease-expired one
+/// is, another reviewer never takes it, and a written operation is neither claimed nor cleared.
+#[tokio::test]
+async fn a_reanchor_operation_is_claimed_once_and_a_written_one_is_never_cleared() {
+    let (_temp, pool) = store().await;
+    let key = FindingKey::new(
+        &Owner::Fact {
+            collection: "c1",
+            entry_id: "ke_one",
+        },
+        "c1",
+        "spec.source",
+        "alpha",
+        "section_modified",
+        2,
+    );
+    let operation = ReanchorOperation {
+        key: key.clone(),
+        reviewer: "caller_wren".to_string(),
+        owner_collection: "c1".to_string(),
+        owner_entry_id: "ke_one".to_string(),
+        target_version: 2,
+        target_section: "alpha".to_string(),
+        state: ReanchorState::Pending,
+        attempted_at: None,
+        revision: None,
+        started_at: "2026-12-01T10:00:00.000000000Z".to_string(),
+        finished_at: None,
+    };
+    assert!(
+        begin_reanchor(&pool, &operation)
+            .await
+            .expect_result("the opening write"),
+        "the key was open"
+    );
+    assert!(
+        !begin_reanchor(&pool, &operation)
+            .await
+            .expect_result("the repeated opening write"),
+        "a second caller never reopens the key"
+    );
+
+    // A claim at a cutoff after the attempt's own instant reads it as abandoned and takes it.
+    let future = "2100-01-01T00:00:00.000000000Z";
+    let past = "2000-01-01T00:00:00.000000000Z";
+    assert_eq!(
+        claim_reanchor(&pool, &key, "caller_wren", future)
+            .await
+            .expect_result("the first claim"),
+        Some(false),
+        "a pending operation is claimed fresh"
+    );
+    assert_eq!(
+        claim_reanchor(&pool, &key, "caller_wren", past)
+            .await
+            .expect_result("a claim beside a live one"),
+        None,
+        "a live claim is not taken"
+    );
+    assert_eq!(
+        claim_reanchor(&pool, &key, "someone_else", future)
+            .await
+            .expect_result("another reviewer's claim"),
+        None,
+        "a claim belongs to its reviewer"
+    );
+    assert_eq!(
+        claim_reanchor(&pool, &key, "caller_wren", future)
+            .await
+            .expect_result("a claim over a lease-expired one"),
+        Some(true),
+        "a lease-expired claim is taken over"
+    );
+
+    release_reanchor(&pool, &key, "caller_wren")
+        .await
+        .expect_result("the released claim");
+    let released = read_reanchor(&pool, &key)
+        .await
+        .expect_result("the released operation")
+        .expect("the operation row");
+    assert_eq!(released.state, ReanchorState::Pending);
+    assert_eq!(released.attempted_at, None);
+
+    finish_reanchor(
+        &pool,
+        &key,
+        3,
+        &decision(key.clone(), DecisionStatus::Reanchored),
+    )
+    .await
+    .expect_result("the finishing write");
+    let written = read_reanchor(&pool, &key)
+        .await
+        .expect_result("the written operation")
+        .expect("the operation row");
+    assert_eq!(written.state, ReanchorState::Written);
+    assert_eq!(written.revision, Some(3));
+    assert_eq!(
+        claim_reanchor(&pool, &key, "caller_wren", future)
+            .await
+            .expect_result("a claim of a written operation"),
+        None,
+        "a written operation is never claimed again"
+    );
+    clear_reanchor(&pool, &key)
+        .await
+        .expect_result("a clear of a written operation");
+    assert!(
+        read_reanchor(&pool, &key)
+            .await
+            .expect_result("the operation after the clear")
+            .is_some(),
+        "a written operation is never removed"
     );
     pool.close().await;
 }

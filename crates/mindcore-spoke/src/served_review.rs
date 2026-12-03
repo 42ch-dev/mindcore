@@ -37,8 +37,9 @@ use mindcore_base::ids::SpaceId;
 use mindcore_knowledge::store::GitDocumentStore;
 use mindcore_spi::knowledge::{DocumentRef, DocumentStore};
 use mindcore_sqlite::derived_views::{
-    begin_reanchor, clear_reanchor, finish_reanchor, read_reanchor, read_review_items,
-    write_decision, Decision, DecisionStatus, FindingKey, ReanchorOperation, ReviewItem,
+    begin_reanchor, claim_reanchor, clear_reanchor, finish_reanchor, read_reanchor,
+    read_review_items, release_reanchor, write_decision, Decision, DecisionStatus, FindingKey,
+    ReanchorOperation, ReanchorState, ReviewItem,
 };
 use mindcore_sqlite::{
     admitted_collections_in, bound_caller, bound_tenant, history_document_admitted_in,
@@ -94,6 +95,13 @@ pub const HEAD_MOVED: &str = "HEAD_MOVED";
 
 /// `details.reason` of an operation that is written but whose owner no longer names its target.
 pub const REANCHOR_OWNER_TAKEN: &str = "REANCHOR_OWNER_TAKEN";
+
+/// `details.reason` of a re-anchor another call is writing right now: the caller stands back.
+pub const REANCHOR_IN_FLIGHT: &str = "REANCHOR_IN_FLIGHT";
+
+/// How long a claimed write may go unfinished before another call may take it: a caller that stopped
+/// without releasing its claim (a crash between the claim and the finish).
+const REANCHOR_LEASE_SECONDS: i64 = 60;
 
 /// The extension namespace the Fact anchor rides in (`entry/evidence.rs` §3.1).
 const ANCHOR_NAMESPACE: &str = "mindcore";
@@ -402,12 +410,32 @@ impl MindReviewDecisions {
                     SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
                 }
             }
-            // Pending: the operation was opened and its write was never recorded, so it is written
-            // again — idempotently, through the same boundary — rather than inferred from an anchor
-            // that may have been moved by some other path.
+            // The operation is not written. When the owner already names the recorded target, the
+            // boundary write landed and only the record is missing — the crash-after-put case — so the
+            // call finishes from the owner's own revision without a second put.
+            if stored == (target.version, target.section.clone()) {
+                return finish(
+                    &admitted.db.pool,
+                    key,
+                    &reviewer,
+                    revision,
+                    owner,
+                    decided_at(),
+                )
+                .await;
+            }
             return self
                 .write_and_finish(
-                    port, scope, &admitted, document, key, target, &reviewer, entry, revision,
+                    port,
+                    scope,
+                    &admitted,
+                    document,
+                    key,
+                    target,
+                    &reviewer,
+                    entry,
+                    revision,
+                    operation.state,
                 )
                 .await;
         }
@@ -435,6 +463,8 @@ impl MindReviewDecisions {
             owner_entry_id: owner.entry_id.clone(),
             target_version: target.version,
             target_section: target.stored_section(),
+            state: ReanchorState::Pending,
+            attempted_at: None,
             revision: None,
             started_at: decided_at(),
             finished_at: None,
@@ -450,17 +480,38 @@ impl MindReviewDecisions {
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         }
         self.write_and_finish(
-            port, scope, &admitted, document, key, target, &reviewer, entry, revision,
+            port,
+            scope,
+            &admitted,
+            document,
+            key,
+            target,
+            &reviewer,
+            entry,
+            revision,
+            ReanchorState::Pending,
         )
         .await
     }
 
-    /// Writes the owner, verifies the head afterwards, and finishes the operation.
+    /// Claims the operation's write, writes the owner, verifies the head, and finishes.
     ///
-    /// The head is checked immediately before the boundary write. The check is repeated after it
-    /// because the two stores cannot share a transaction: a publication that lands between the two
-    /// leaves the anchor citing a version that is no longer the head, so the previous payload is
-    /// written back and the pending operation is cleared — the call refuses and nothing is recorded.
+    /// Three rules hold the write together.
+    ///
+    /// The head is checked immediately before the boundary write. When that check already refuses, the
+    /// operation is cleared only if no write can have happened — it was still `pending`, never
+    /// claimed. A `writing` operation is kept: a previous attempt may have landed, and the record is
+    /// the only evidence of it (`HEAD_MOVED` / `TARGET_NOT_HEAD` refuse with it intact).
+    ///
+    /// The write is claimed before it runs, so two calls cannot both enter it: a fresh `pending`
+    /// operation is claimed once, a `writing` one only after its lease expired. A caller that loses the
+    /// claim refuses `REANCHOR_IN_FLIGHT` and touches nothing.
+    ///
+    /// The head is read again after the write, because the two stores cannot share a transaction. A
+    /// publication that landed between the two leaves the anchor citing a version that is not the
+    /// head, so the previous payload is written back; only a compensation that landed clears the
+    /// operation. A failed compensation, and a boundary refusal, keep it — the record is what a retry
+    /// (or an operator) reads. A boundary refusal releases the claim without deleting the row.
     #[allow(clippy::too_many_arguments)]
     async fn write_and_finish(
         &self,
@@ -473,13 +524,26 @@ impl MindReviewDecisions {
         reviewer: &str,
         mut entry: KnowledgeEntry,
         revision: u64,
+        prior: ReanchorState,
     ) -> SpokeResult<Reanchored> {
         if let SpokeResult::Reject(reject) =
             require_head(&admitted.store, document, target, TARGET_NOT_HEAD).await
         {
-            // Nothing was written, so the pending operation is not this call's any more.
-            let _ = clear_reanchor(&admitted.db.pool, key).await;
+            if prior == ReanchorState::Pending {
+                let _ = clear_reanchor(&admitted.db.pool, key).await;
+            }
             return SpokeResult::Reject(reject);
+        }
+        let cutoff = reanchor_cutoff();
+        match claim_reanchor(&admitted.db.pool, key, reviewer, &cutoff).await {
+            SpokeResult::Ok(Some(_)) => {}
+            SpokeResult::Ok(None) => {
+                return invalid(
+                    REANCHOR_IN_FLIGHT,
+                    "another call is writing this re-anchor; retry once it settles",
+                )
+            }
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         }
         #[cfg(test)]
         faults::park().await;
@@ -493,24 +557,43 @@ impl MindReviewDecisions {
         {
             SpokeResult::Ok(written) => written.revision.unwrap_or(revision + 1),
             SpokeResult::Reject(reject) => {
-                let _ = clear_reanchor(&admitted.db.pool, key).await;
+                // Nothing landed, so the claim is released and the operation stays for a retry.
+                let _ = release_reanchor(&admitted.db.pool, key, reviewer).await;
                 return SpokeResult::Reject(reject);
             }
         };
         if let SpokeResult::Reject(reject) =
             require_head(&admitted.store, document, target, HEAD_MOVED).await
         {
-            // The document advanced under the write: put the owner back where the reviewer found it,
-            // then clear the operation so the key is open again.
-            let restored = port
-                .put_scoped_knowledge_entry(scope, previous, Some(written))
-                .await;
-            let _ = clear_reanchor(&admitted.db.pool, key).await;
-            return match restored {
-                SpokeResult::Ok(_) => SpokeResult::Reject(reject),
-                SpokeResult::Reject(restore) => SpokeResult::Reject(restore),
+            // The document advanced under the write: put the owner back where the reviewer found it.
+            // Only a compensation that landed may clear the operation; a failed one keeps it, with
+            // the anchor still naming the target, for the retry that finishes it.
+            #[cfg(test)]
+            let expected = if faults::restore_stale() {
+                revision
+            } else {
+                written
             };
+            #[cfg(not(test))]
+            let expected = written;
+            let restored = port
+                .put_scoped_knowledge_entry(scope, previous, Some(expected))
+                .await;
+            match restored {
+                SpokeResult::Ok(_) => {
+                    let _ = clear_reanchor(&admitted.db.pool, key).await;
+                    return SpokeResult::Reject(reject);
+                }
+                SpokeResult::Reject(_) => {}
+            }
+            return invalid(
+                HEAD_MOVED,
+                "the document advanced under the write and the owner could not be put back; \
+                 the operation is kept for a retry",
+            );
         }
+        #[cfg(test)]
+        faults::park_finish().await;
         finish(
             &admitted.db.pool,
             key,
@@ -842,6 +925,12 @@ fn decided_at() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true)
 }
 
+/// The instant before which a claimed write counts as abandoned: one lease behind now.
+fn reanchor_cutoff() -> String {
+    (Utc::now() - chrono::Duration::seconds(REANCHOR_LEASE_SECONDS))
+        .to_rfc3339_opts(SecondsFormat::Nanos, true)
+}
+
 fn invalid<T>(reason: &str, message: &str) -> SpokeResult<T> {
     let mut details = Map::new();
     details.insert("reason".to_owned(), Value::String(reason.to_owned()));
@@ -872,6 +961,9 @@ pub(crate) mod faults {
     use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
     static PARK: Mutex<Option<(UnboundedSender<()>, UnboundedReceiver<()>)>> = Mutex::new(None);
+    static PARK_FINISH: Mutex<Option<(UnboundedSender<()>, UnboundedReceiver<()>)>> =
+        Mutex::new(None);
+    static RESTORE_STALE: Mutex<bool> = Mutex::new(false);
 
     /// Arm the next re-anchor's write: `arrived` fires when it is parked, `release` lets it go.
     pub(crate) fn arm(arrived: UnboundedSender<()>, release: UnboundedReceiver<()>) {
@@ -886,6 +978,38 @@ pub(crate) mod faults {
         };
         let _ = arrived.send(());
         let _ = release.recv().await;
+    }
+
+    /// Arm the next re-anchor's finish (after its write, before its record), once.
+    pub(crate) fn arm_finish(arrived: UnboundedSender<()>, release: UnboundedReceiver<()>) {
+        *PARK_FINISH.lock().expect("the re-anchor finish park") = Some((arrived, release));
+    }
+
+    /// Park the calling finish when armed, once.
+    pub(crate) async fn park_finish() {
+        let taken = PARK_FINISH
+            .lock()
+            .expect("the re-anchor finish park")
+            .take();
+        let Some((arrived, mut release)) = taken else {
+            return;
+        };
+        let _ = arrived.send(());
+        let _ = release.recv().await;
+    }
+
+    /// Make the next compensating write name the pre-write revision, so its CAS genuinely refuses:
+    /// the owner moved under the compensation.
+    pub(crate) fn arm_restore_stale() {
+        *RESTORE_STALE.lock().expect("the restore fault") = true;
+    }
+
+    /// Whether the compensating write must fail its fence, consuming the arm.
+    pub(crate) fn restore_stale() -> bool {
+        let mut armed = RESTORE_STALE.lock().expect("the restore fault");
+        let was = *armed;
+        *armed = false;
+        was
     }
 }
 
@@ -1111,15 +1235,65 @@ mod tests {
             .expect("seed the grant");
         }
 
-        async fn owner_payload(&self) -> Value {
-            let payload: String = sqlx::query_scalar(
-                "SELECT payload FROM knowledge_entries WHERE collection = ? AND entry_id = 'ke_fact'",
+        async fn owner_row(&self, entry_id: &str) -> (Value, i64) {
+            let (payload, revision): (String, i64) = sqlx::query_as(
+                "SELECT payload, revision FROM knowledge_entries \
+                 WHERE collection = ? AND entry_id = ?",
             )
             .bind(&self.collection)
+            .bind(entry_id)
             .fetch_one(&self.pool)
             .await
             .expect("the owner row");
-            serde_json::from_str(&payload).expect("the stored payload is JSON")
+            (
+                serde_json::from_str(&payload).expect("the stored payload is JSON"),
+                revision,
+            )
+        }
+
+        async fn owner_payload(&self) -> Value {
+            self.owner_row("ke_fact").await.0
+        }
+
+        /// The stored state and revision of the one operation row, if any.
+        async fn operation(&self) -> Option<(String, Option<i64>)> {
+            sqlx::query_as(
+                "SELECT state, revision FROM finding_reanchor_operations \
+                 WHERE owner_entry_id = 'ke_fact'",
+            )
+            .fetch_optional(&self.pool)
+            .await
+            .expect("the operation row")
+        }
+
+        /// One operation row as a call that stopped after claiming its write leaves it.
+        async fn insert_writing_operation(&self, key: &FindingKey, target: &AnchorTarget) {
+            sqlx::query(
+                "INSERT INTO finding_reanchor_operations (\
+                     collection, owner_kind, owner_identity, document_collection, \
+                     document_entry_id, section_id, finding_kind, document_version, reviewer, \
+                     owner_collection, owner_entry_id, target_version, target_section, state, \
+                     attempted_at, revision, started_at, finished_at\
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ke_fact', ?, ?, 'writing', ?, NULL, ?, \
+                           NULL)",
+            )
+            .bind(&key.collection)
+            .bind(&key.owner_kind)
+            .bind(key.owner_identity.to_string())
+            .bind(&key.document_collection)
+            .bind(&key.document_entry_id)
+            .bind(&key.section_id)
+            .bind(&key.finding_kind)
+            .bind(key.document_version)
+            .bind(OWNER)
+            .bind(&self.collection)
+            .bind(i64::try_from(target.version).expect("a version"))
+            .bind(target.stored_section())
+            .bind("2026-12-04T09:00:00.000000000Z")
+            .bind("2026-12-04T09:00:00.000000000Z")
+            .execute(&self.pool)
+            .await
+            .expect("the crashed operation row");
         }
 
         async fn count(&self, table: &str) -> i64 {
@@ -1154,32 +1328,76 @@ mod tests {
         scope
     }
 
-    /// A publication that lands between the head check and the boundary write must not leave the
-    /// anchor citing a version that is no longer the head: the write is compensated, the pending
-    /// operation is cleared and the call refuses.
-    #[tokio::test]
-    async fn a_publication_inside_the_write_window_compensates_the_reanchor() {
-        let fixture = Fixture::open().await;
+    /// One interleaving test at a time: the fault hooks are process-wide statics, and a parallel test
+    /// would otherwise steal or release another test's arm. The guard is async because it is held
+    /// across awaits.
+    static FAULT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    async fn fault_guard() -> tokio::sync::MutexGuard<'static, ()> {
+        FAULT_LOCK.lock().await
+    }
+
+    /// The finding a seeded v1 anchor produces at the head, and the target a re-anchor names.
+    async fn key_and_target(fixture: &Fixture) -> (FindingKey, AnchorTarget) {
         fixture.seed_owner(anchor(1)).await;
         fixture.grant().await;
         let caller = principal();
         let request_scope = scope();
         let document = fixture.document();
-        let key = match fixture
+        let findings = fixture
             .review()
             .findings(&caller, &request_scope, &document)
-            .await
-        {
+            .await;
+        let key = match findings {
             SpokeResult::Ok(findings) => {
                 assert_eq!(findings.items.len(), 1, "the drifted anchor is the finding");
                 findings.items[0].evidence.key.clone()
             }
             SpokeResult::Reject(reject) => panic!("the findings: {reject:?}"),
         };
-        let target = AnchorTarget {
-            version: 2,
-            section: Some("alpha".to_owned()),
-        };
+        (
+            key,
+            AnchorTarget {
+                version: 2,
+                section: Some("alpha".to_owned()),
+            },
+        )
+    }
+
+    fn reason_of(reject: &spoke_operations::SpokeReject) -> &str {
+        reject
+            .details
+            .as_ref()
+            .and_then(|details| details.get("reason"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    }
+
+    fn expect_refused<T: std::fmt::Debug>(
+        result: SpokeResult<T>,
+        context: &str,
+    ) -> spoke_operations::SpokeReject {
+        match result {
+            SpokeResult::Ok(value) => panic!("{context}: unexpectedly accepted with {value:?}"),
+            SpokeResult::Reject(reject) => reject,
+        }
+    }
+
+    fn expect_ok<T>(result: SpokeResult<T>, context: &str) -> T {
+        match result {
+            SpokeResult::Ok(value) => value,
+            SpokeResult::Reject(reject) => panic!("{context}: {reject:?}"),
+        }
+    }
+
+    /// A publication that lands between the head check and the boundary write must not leave the
+    /// anchor citing a version that is no longer the head: the write is compensated, the pending
+    /// operation is cleared and the call refuses.
+    #[tokio::test]
+    async fn a_publication_inside_the_write_window_compensates_the_reanchor() {
+        let _guard = fault_guard().await;
+        let fixture = Fixture::open().await;
+        let (key, target) = key_and_target(&fixture).await;
 
         let (arrived, mut reached) = unbounded_channel();
         let (release, parked) = unbounded_channel();
@@ -1223,5 +1441,187 @@ mod tests {
             0,
             "the aborted operation leaves the key open"
         );
+    }
+    /// A crash after the boundary put and before the record leaves the operation claimed and the
+    /// owner at the target: the retry finishes it from the owner's own revision, with no second put.
+    #[tokio::test]
+    async fn a_crash_after_the_put_finishes_without_a_second_write() {
+        let _guard = fault_guard().await;
+        let fixture = Fixture::open().await;
+        let (key, target) = key_and_target(&fixture).await;
+        let review = fixture.review();
+        let port = fixture.port();
+        let caller = principal();
+        let request_scope = scope();
+        let document = fixture.document();
+
+        let (arrived, mut reached) = unbounded_channel();
+        let (_release, parked) = unbounded_channel();
+        faults::arm_finish(arrived, parked);
+        let crash = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            review.reanchor(&port, &caller, &request_scope, &document, &key, &target),
+        )
+        .await;
+        assert!(crash.is_err(), "the call was dropped before its record");
+        let _ = reached.try_recv();
+        assert_eq!(
+            fixture.operation().await,
+            Some(("writing".to_owned(), None)),
+            "the claim survives the crash"
+        );
+        let (payload, revision) = fixture.owner_row("ke_fact").await;
+        assert_eq!(revision, 2, "the put landed");
+        assert_eq!(
+            payload["source_anchor"]["extensions"]["mindcore"]["document_anchor"],
+            anchor(2)
+        );
+        assert_eq!(fixture.count("finding_review_decisions").await, 0);
+
+        let reanchored = expect_ok(
+            review
+                .reanchor(&port, &caller, &request_scope, &document, &key, &target)
+                .await,
+            "the retry after the crash",
+        );
+        assert_eq!(reanchored.revision, 2, "the retry writes nothing new");
+        assert_eq!(fixture.owner_row("ke_fact").await.1, 2);
+        assert_eq!(
+            fixture.operation().await,
+            Some(("written".to_owned(), Some(2))),
+            "the record now names the write it found"
+        );
+        assert_eq!(fixture.count("finding_review_decisions").await, 1);
+    }
+
+    /// Two retries of one operation: the second stands back while the first holds the claim, and only
+    /// one boundary put happens.
+    #[tokio::test]
+    async fn two_concurrent_retries_enter_the_write_branch_once() {
+        let _guard = fault_guard().await;
+        let fixture = Fixture::open().await;
+        let (key, target) = key_and_target(&fixture).await;
+        let review = fixture.review();
+        let port = fixture.port();
+        let caller = principal();
+        let request_scope = scope();
+        let document = fixture.document();
+
+        let (arrived, mut reached) = unbounded_channel();
+        let (release, parked) = unbounded_channel();
+        faults::arm(arrived, parked);
+        let first = review.reanchor(&port, &caller, &request_scope, &document, &key, &target);
+        let second = async {
+            let _ = reached.recv().await;
+            let answer = review
+                .reanchor(&port, &caller, &request_scope, &document, &key, &target)
+                .await;
+            let _ = release.send(());
+            answer
+        };
+        let (first, second) = tokio::join!(first, second);
+        let first = expect_ok(first, "the call that holds the claim");
+        assert_eq!(first.revision, 2);
+        let refused = expect_refused(second, "the concurrent retry");
+        assert_eq!(refused.code, SpokeRejectCode::InvalidInput, "{refused:?}");
+        assert_eq!(reason_of(&refused), REANCHOR_IN_FLIGHT);
+        assert_eq!(
+            fixture.owner_row("ke_fact").await.1,
+            2,
+            "one boundary put, not two"
+        );
+        assert_eq!(
+            fixture.operation().await,
+            Some(("written".to_owned(), Some(2)))
+        );
+        assert_eq!(fixture.count("finding_review_decisions").await, 1);
+    }
+
+    /// A compensation that cannot land keeps the operation, and the retry finishes it without a put.
+    #[tokio::test]
+    async fn a_failed_compensation_keeps_the_operation_and_a_retry_finishes_it() {
+        let _guard = fault_guard().await;
+        let fixture = Fixture::open().await;
+        let (key, target) = key_and_target(&fixture).await;
+        let review = fixture.review();
+        let port = fixture.port();
+        let caller = principal();
+        let request_scope = scope();
+        let document = fixture.document();
+
+        let (arrived, mut reached) = unbounded_channel();
+        let (release, parked) = unbounded_channel();
+        faults::arm(arrived, parked);
+        faults::arm_restore_stale();
+        let reanchor = review.reanchor(&port, &caller, &request_scope, &document, &key, &target);
+        let publish = async {
+            let _ = reached.recv().await;
+            fixture.publish(&bytes("alpha body, revised again")).await;
+            let _ = release.send(());
+        };
+        let (answer, ()) = tokio::join!(reanchor, publish);
+        let refused = expect_refused(answer, "a re-anchor whose compensation fails");
+        assert_eq!(reason_of(&refused), HEAD_MOVED, "{refused:?}");
+        assert_eq!(
+            fixture.operation().await,
+            Some(("writing".to_owned(), None)),
+            "the operation survives the failed compensation"
+        );
+        assert_eq!(
+            fixture.owner_payload().await["source_anchor"]["extensions"]["mindcore"]
+                ["document_anchor"],
+            anchor(2),
+            "the write stands; only a landed compensation puts it back"
+        );
+        assert_eq!(fixture.count("finding_review_decisions").await, 0);
+
+        let reanchored = expect_ok(
+            review
+                .reanchor(&port, &caller, &request_scope, &document, &key, &target)
+                .await,
+            "the retry over the compensated operation",
+        );
+        assert_eq!(
+            reanchored.revision, 2,
+            "the retry completes, it does not rewrite"
+        );
+        assert_eq!(
+            fixture.operation().await,
+            Some(("written".to_owned(), Some(2)))
+        );
+        assert_eq!(fixture.count("finding_review_decisions").await, 1);
+    }
+
+    /// A crashed operation whose document advanced cannot be completed or compensated: it refuses and
+    /// keeps the record, because the write it may have made is the only evidence of it.
+    #[tokio::test]
+    async fn a_crashed_operation_whose_head_advanced_refuses_with_the_operation_intact() {
+        let _guard = fault_guard().await;
+        let fixture = Fixture::open().await;
+        let (key, target) = key_and_target(&fixture).await;
+        fixture.insert_writing_operation(&key, &target).await;
+        fixture.publish(&bytes("alpha body, revised again")).await;
+
+        let refused = expect_refused(
+            fixture
+                .review()
+                .reanchor(
+                    &fixture.port(),
+                    &principal(),
+                    &scope(),
+                    &fixture.document(),
+                    &key,
+                    &target,
+                )
+                .await,
+            "a crashed operation whose head advanced",
+        );
+        assert_eq!(reason_of(&refused), TARGET_NOT_HEAD, "{refused:?}");
+        assert_eq!(
+            fixture.operation().await,
+            Some(("writing".to_owned(), None)),
+            "the operation is kept until its write is proven finished or restored"
+        );
+        assert_eq!(fixture.count("finding_review_decisions").await, 0);
     }
 }
