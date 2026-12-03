@@ -7,6 +7,10 @@
 //! the frame's. Hard rules are fixed and non-selectable: the envelope is built
 //! from `M2` alone, and a halt answers the halted frame with no router call.
 //!
+//! The assembly's release re-verification runs again after the provider call, so
+//! a grant revoked while the router ran refuses the release instead of releasing
+//! admitted content — on every path, a dropped route included.
+//!
 //! A dropped route is never silent: the pack is the un-routed authorized pack and
 //! [`RoutedPack::route_degrade`] names exactly one cause.
 
@@ -21,7 +25,7 @@ use super::{
     decision_schema, validate_recall_decision, DecisionRefusal, EphemeralShortIdCodec, Epistemic,
     RecallEnvelopeRequest, RecallGroup, RecallRecord, RouteGroupKind, Selection, PROMPT_SKELETON,
 };
-use crate::frame::{assemble_session, FrameRequest, FrameSession, MindFrame};
+use crate::frame::{assemble_session_releasing, FrameRequest, FrameSession, MindFrame};
 use crate::frame_binding::FrameItem;
 use crate::workflows::{before_deadline, deadline_after, task_prompt};
 use crate::{CognitiveTaskKind, DomainLens, MindCapabilities, SpiError};
@@ -45,19 +49,23 @@ pub struct RouterIdentity {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RouterCapabilities {
     /// The largest prompt, in the frame's tokeniser units, the router accepts.
+    /// Every byte the provider is sent counts: the fixed prompt, the envelope
+    /// and, on a grammar-constrained router, the instantiated decision schema.
     /// The kernel trims the ranked candidates before the call.
     pub max_input_tokens: usize,
-    /// Whether the provider takes the instantiated decision schema. The
+    /// Whether the provider takes the instantiated decision schema. When it
+    /// does, the schema is sent and counts against `max_input_tokens`; the
     /// validator runs either way.
     pub supports_grammar_constrained_json: bool,
 }
 
 /// One routing call handed to the provider: the fixed skeleton (plus a lens's
-/// guidance), the envelope and the schema this call instantiates.
+/// guidance), the envelope and — when the router takes one — the schema this
+/// call instantiates.
 pub struct RoutingPrompt<'a> {
     pub system_prompt: &'a str,
     pub envelope: &'a str,
-    pub output_schema: &'a Value,
+    pub output_schema: Option<&'a Value>,
     pub timeout: Duration,
 }
 
@@ -67,6 +75,10 @@ pub struct RoutingPrompt<'a> {
 /// A router is a provider like [`Reasoner`](crate::Reasoner): it holds no
 /// per-Mind state, receives no hard rule and is never reachable from
 /// `assemble_mind_frame`. It answers with raw text; the kernel validates it.
+/// Every group in the envelope is selectable content, but only the ranked
+/// candidates can be delivered on the pack: host-named groups are context the
+/// router reads, and a selection naming one of their records drops the whole
+/// route (see [`RoutedPack`]).
 #[async_trait]
 pub trait ActiveRecallRouter: Send + Sync {
     fn identity(&self) -> &RouterIdentity;
@@ -89,7 +101,8 @@ pub enum RouteDegrade {
     DeadlineExceeded,
     /// The reply was not one complete decision the validator could read.
     InvalidOutput,
-    /// The reply parsed but a contract check refused it.
+    /// The reply parsed but a contract check refused it, including a selection
+    /// the pack cannot deliver.
     DecisionRefused,
     /// The envelope could not be brought under the router's `max_input_tokens`.
     EnvelopeOverBudget,
@@ -113,6 +126,10 @@ pub struct Route {
 /// or a halt it holds the un-routed candidates in the substrate's order.
 /// `frame.m1` and `frame.m1_proc` are the frame's, byte-identical for the same
 /// inputs, snapshot and `now`.
+///
+/// Only the ranked soft candidates are deliverable. A selection naming a record
+/// of a host-named group — the operation has no frame item for it — drops the
+/// whole route rather than releasing a partial selection.
 #[derive(Debug, Clone)]
 pub struct RoutedPack {
     pub frame: MindFrame,
@@ -145,18 +162,20 @@ pub(crate) fn required_router<'a>(
 }
 
 /// Assemble the substrate and run one router call on an authenticated session.
+///
+/// The assembly's release re-verification runs again after the provider call,
+/// so a grant revoked, expired or narrowed while the router ran refuses the
+/// release instead of releasing admitted content. The halted frame is the one
+/// path without a second check: its own release check ran inside the assembly
+/// and no provider call followed it.
 pub(crate) async fn route_session(
     session: &dyn FrameSession,
     request: &RouteRecallRequest<'_>,
     lens: Option<&dyn DomainLens>,
     router: &dyn ActiveRecallRouter,
 ) -> Result<RoutedPack, SpiError> {
-    let identity = router.identity().clone();
-    let capabilities = router.capabilities();
-    let system_prompt = task_prompt(PROMPT_SKELETON, CognitiveTaskKind::Route, lens);
-    let frame = assemble_session(session, &request.frame, request.now, None).await?;
-    // The halt is the substrate's: nothing is ranked, so no envelope is built
-    // and the router is never called.
+    let (frame, release) =
+        assemble_session_releasing(session, &request.frame, request.now, None).await?;
     if frame.completeness_flags.overflow_halt {
         return Ok(RoutedPack {
             frame,
@@ -164,6 +183,22 @@ pub(crate) async fn route_session(
             route_degrade: None,
         });
     }
+    let pack = routed(frame, request, lens, router).await?;
+    release.revalidate(session, &request.frame).await?;
+    Ok(pack)
+}
+
+/// Build the envelope, call the router and release the route.
+async fn routed(
+    frame: MindFrame,
+    request: &RouteRecallRequest<'_>,
+    lens: Option<&dyn DomainLens>,
+    router: &dyn ActiveRecallRouter,
+) -> Result<RoutedPack, SpiError> {
+    let identity = router.identity().clone();
+    let capabilities = router.capabilities();
+    let grammar_constrained = capabilities.supports_grammar_constrained_json;
+    let system_prompt = task_prompt(PROMPT_SKELETON, CognitiveTaskKind::Route, lens);
     let tokenizer = request.frame.tokenizer;
     let ranked_prefix = request.routing.ranked_prefix;
     let mut groups = request.routing.groups.clone();
@@ -183,19 +218,31 @@ pub(crate) async fn route_session(
         budget: request.routing.budget,
         ranked_prefix,
     };
-    // Trimming: the ranked candidates go first, lowest rank last. A host-named
-    // group is never trimmed, so an envelope only they exceed drops the route.
+    // Trimming measures every byte the provider is sent: the fixed prompt, the
+    // envelope and, on a grammar-constrained router, the instantiated schema. The
+    // ranked candidates go first, lowest rank last; a host-named group is never
+    // trimmed, so an envelope only they exceed drops the route.
     let mut codec = EphemeralShortIdCodec::default();
-    let wire = loop {
+    let (wire, schema, handles) = loop {
         let encoded = codec.encode(envelope.clone()).map_err(|refusal| {
             SpiError::InvalidInput(format!("ROUTING_ENVELOPE_REFUSED: {refusal:?}"))
         })?;
         let wire = serde_json::to_string(&encoded)
             .map_err(|error| SpiError::InvalidInput(error.to_string()))?;
-        if (tokenizer)(&system_prompt).saturating_add((tokenizer)(&wire))
-            <= capabilities.max_input_tokens
-        {
-            break wire;
+        let schema = decision_schema(codec.table(), &envelope.budget);
+        let mut input = (tokenizer)(&system_prompt).saturating_add((tokenizer)(&wire));
+        if grammar_constrained {
+            let instantiated = serde_json::to_string(&schema)
+                .map_err(|error| SpiError::InvalidInput(error.to_string()))?;
+            input = input.saturating_add((tokenizer)(&instantiated));
+        }
+        if input <= capabilities.max_input_tokens {
+            let handles: Vec<String> = encoded
+                .groups
+                .last()
+                .map(|group| group.items.iter().map(|item| item.handle.clone()).collect())
+                .unwrap_or_default();
+            break (wire, schema, handles);
         }
         let Some(ranked) = envelope.groups.last_mut() else {
             return Ok(dropped(frame, RouteDegrade::EnvelopeOverBudget));
@@ -204,11 +251,10 @@ pub(crate) async fn route_session(
             return Ok(dropped(frame, RouteDegrade::EnvelopeOverBudget));
         }
     };
-    let schema = decision_schema(codec.table(), &envelope.budget);
     let prompt = RoutingPrompt {
         system_prompt: &system_prompt,
         envelope: &wire,
-        output_schema: &schema,
+        output_schema: grammar_constrained.then_some(&schema),
         timeout: request.timeout,
     };
     let output = match before_deadline(deadline_after(request.timeout), router.route(prompt)).await
@@ -231,7 +277,9 @@ pub(crate) async fn route_session(
         }
         Err(_) => return Ok(dropped(frame, RouteDegrade::DecisionRefused)),
     };
-    let selected = select(&frame.m2, ranked_prefix, &decision.selections);
+    let Some(selected) = select(&frame.m2, &handles, &decision.selections) else {
+        return Ok(dropped(frame, RouteDegrade::DecisionRefused));
+    };
     let mut m2_tokens = 0usize;
     for item in &selected {
         let serialized = serde_json::to_string(item)
@@ -312,26 +360,28 @@ fn summary_text(body: &Value) -> String {
     }
 }
 
-/// Resolve the decision's ranked handles back to the packed items, in selection
-/// order. A handle is `<prefix><n>`, so it names the n-th ranked candidate; the
-/// validator has already refused any handle outside the table.
-fn select(items: &[FrameItem], prefix: &str, selections: &[Selection]) -> Vec<FrameItem> {
+/// Resolve the decision's selections back to the packed items, in selection
+/// order, or refuse the whole route.
+///
+/// `handles` are the ranked group's handles exactly as this call sent them, so
+/// they are the authorized deliverable set: each one names the packed item at
+/// that position. A handle outside them — including every handle of a host-named
+/// group, which the pack has no item for — refuses the route rather than
+/// releasing a partial selection.
+fn select(
+    items: &[FrameItem],
+    handles: &[String],
+    selections: &[Selection],
+) -> Option<Vec<FrameItem>> {
     let mut chosen = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for selection in selections {
-        let index = selection
-            .id
-            .strip_prefix(prefix)
-            .and_then(|index| index.parse::<usize>().ok());
-        if let Some(index) = index {
-            if seen.insert(index) {
-                if let Some(item) = items.get(index) {
-                    chosen.push(item.clone());
-                }
-            }
+        let index = handles.iter().position(|handle| *handle == selection.id)?;
+        if seen.insert(index) {
+            chosen.push(items.get(index)?.clone());
         }
     }
-    chosen
+    Some(chosen)
 }
 
 #[cfg(test)]

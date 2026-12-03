@@ -280,7 +280,7 @@ pub struct FrameDeps<'a> {
 }
 
 /// An authenticated session's per-request content decisions.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct FrameContent {
     pub collection: String,
     pub grant_snapshot: String,
@@ -524,6 +524,38 @@ fn procedure_continuation(procedure: &FrameProcedure) -> String {
     .to_string()
 }
 
+/// What a release re-verification needs after assembly returned: the admitted
+/// content, the rules the frame loaded and the watermark it recorded.
+///
+/// A caller that delays the release behind a provider call runs
+/// [`FrameRelease::revalidate`] again immediately before releasing, so a grant
+/// revoked, expired or narrowed during that call refuses the release instead of
+/// releasing the admitted content.
+pub(crate) struct FrameRelease {
+    content: FrameContent,
+    rules: RuleSet,
+    watermark: Watermark,
+}
+
+impl FrameRelease {
+    /// Re-ask live authority for this frame's admitted content, exactly as the
+    /// assembly does before its own release.
+    pub(crate) async fn revalidate(
+        &self,
+        session: &dyn FrameSession,
+        request: &FrameRequest<'_>,
+    ) -> Result<(), SpiError> {
+        revalidate(
+            session,
+            request,
+            &self.content,
+            &self.rules,
+            &self.watermark,
+        )
+        .await
+    }
+}
+
 /// Assemble using only capabilities obtained from the authenticated session.
 pub(crate) async fn assemble_session(
     session: &dyn FrameSession,
@@ -531,6 +563,18 @@ pub(crate) async fn assemble_session(
     now: DateTime<Utc>,
     retrieval_mod: Option<&dyn RetrievalMod>,
 ) -> Result<MindFrame, SpiError> {
+    assemble_session_releasing(session, request, now, retrieval_mod)
+        .await
+        .map(|(frame, _release)| frame)
+}
+
+/// Assemble and keep what a later release re-verification needs.
+pub(crate) async fn assemble_session_releasing(
+    session: &dyn FrameSession,
+    request: &FrameRequest<'_>,
+    now: DateTime<Utc>,
+    retrieval_mod: Option<&dyn RetrievalMod>,
+) -> Result<(MindFrame, FrameRelease), SpiError> {
     for key in request.host_ext.keys() {
         if key != "correlation_id" && key != "timestamp" {
             return Err(SpiError::InvalidInput(format!(
@@ -682,7 +726,7 @@ pub(crate) async fn assemble_session(
     let overflow = hard_tokens > hard_budget;
     if overflow {
         revalidate(session, request, content, &original_rules, &watermark).await?;
-        return Ok(MindFrame {
+        let frame = MindFrame {
             m0: request.mind_id.to_owned(),
             m1,
             m1_proc: Vec::new(),
@@ -707,9 +751,17 @@ pub(crate) async fn assemble_session(
                     "unavailable:memory-anchor-enumeration".into(),
                 ],
             },
-            watermark,
+            watermark: watermark.clone(),
             host_ext_keys: request.host_ext.keys().cloned().collect(),
-        });
+        };
+        return Ok((
+            frame,
+            FrameRelease {
+                content: content.clone(),
+                rules: original_rules,
+                watermark,
+            },
+        ));
     }
     meter.m_delta = (request.tokenizer)(request.scene_ctx);
     if meter
@@ -911,7 +963,7 @@ pub(crate) async fn assemble_session(
         }
     }
     revalidate(session, request, content, &original_rules, &watermark).await?;
-    Ok(MindFrame {
+    let frame = MindFrame {
         m0: request.mind_id.to_owned(),
         m1,
         m1_proc,
@@ -927,9 +979,17 @@ pub(crate) async fn assemble_session(
             token_meter: meter,
             ..CompletenessFlags::default()
         },
-        watermark,
+        watermark: watermark.clone(),
         host_ext_keys: request.host_ext.keys().cloned().collect(),
-    })
+    };
+    Ok((
+        frame,
+        FrameRelease {
+            content: content.clone(),
+            rules: original_rules,
+            watermark,
+        },
+    ))
 }
 
 #[cfg(test)]

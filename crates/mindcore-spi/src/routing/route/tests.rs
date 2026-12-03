@@ -1,12 +1,14 @@
-//! The operation's tests: the substrate's parity and halt, the five named
-//! degrades, trimming and the released route.
+//! The operation's tests: the substrate's parity and halt, the release
+//! re-verification after the provider call, the five named degrades, trimming,
+//! the deliverable selection set and the released route.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::Utc;
 use serde_json::json;
+use spoke_operations::{SpokeReject, SpokeRejectCode};
 use spoke_schemas::{MemoryRecallRequest, Principal};
 
 use super::*;
@@ -31,6 +33,14 @@ fn content() -> FrameContent {
     }
 }
 
+fn release_refused() -> SpiError {
+    SpiError::Settlement(SpokeReject {
+        code: SpokeRejectCode::NotAuthorized,
+        message: "knowledge scope not authorized".into(),
+        details: None,
+    })
+}
+
 fn empty_rules() -> RuleSet {
     RuleSet {
         rules: Vec::new(),
@@ -45,6 +55,7 @@ struct Snapshot {
     content: FrameContent,
     rules: RuleSet,
     candidates: Vec<RetrievalCandidate>,
+    revoke: Arc<AtomicBool>,
 }
 
 #[async_trait]
@@ -80,7 +91,12 @@ impl FrameSnapshot for Snapshot {
         Ok(Vec::new())
     }
 
+    /// The release checkpoint: a revocation recorded during the provider call
+    /// refuses the release, with no caller, capability or content named.
     async fn revalidate_release(&self) -> Result<(), SpiError> {
+        if self.revoke.load(Ordering::SeqCst) {
+            return Err(release_refused());
+        }
         Ok(())
     }
 }
@@ -89,6 +105,7 @@ struct Session {
     principal: Principal,
     rules: RuleSet,
     candidates: Vec<RetrievalCandidate>,
+    revoke: Arc<AtomicBool>,
 }
 
 #[async_trait]
@@ -102,6 +119,7 @@ impl FrameSession for Session {
             content: content(),
             rules: self.rules.clone(),
             candidates: self.candidates.clone(),
+            revoke: self.revoke.clone(),
         }))
     }
 }
@@ -109,6 +127,8 @@ impl FrameSession for Session {
 struct CountingRouter {
     identity: RouterIdentity,
     max_input_tokens: usize,
+    grammar_constrained: bool,
+    revoke: Option<Arc<AtomicBool>>,
     answer: Mutex<Option<Result<String, SpiError>>>,
     calls: AtomicUsize,
     seen: Mutex<Option<String>>,
@@ -124,6 +144,8 @@ impl CountingRouter {
                 contract_digest: CONTRACT_DIGEST.to_string(),
             },
             max_input_tokens: usize::MAX,
+            grammar_constrained: true,
+            revoke: None,
             answer: Mutex::new(Some(answer)),
             calls: AtomicUsize::new(0),
             seen: Mutex::new(None),
@@ -143,8 +165,19 @@ impl CountingRouter {
         self
     }
 
+    fn without_grammar(mut self) -> Self {
+        self.grammar_constrained = false;
+        self
+    }
+
     fn with_digest(mut self, contract_digest: String) -> Self {
         self.identity.contract_digest = contract_digest;
+        self
+    }
+
+    /// Revoke the session's release grant from inside the provider call.
+    fn revoking_on_call(mut self, revoke: Arc<AtomicBool>) -> Self {
+        self.revoke = Some(revoke);
         self
     }
 
@@ -166,13 +199,16 @@ impl ActiveRecallRouter for CountingRouter {
     fn capabilities(&self) -> RouterCapabilities {
         RouterCapabilities {
             max_input_tokens: self.max_input_tokens,
-            supports_grammar_constrained_json: true,
+            supports_grammar_constrained_json: self.grammar_constrained,
         }
     }
 
     async fn route(&self, prompt: RoutingPrompt<'_>) -> Result<String, SpiError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         *self.seen.lock().expect("seen envelope") = Some(prompt.envelope.to_string());
+        if let Some(revoke) = &self.revoke {
+            revoke.store(true, Ordering::SeqCst);
+        }
         self.answer
             .lock()
             .expect("answer")
@@ -197,6 +233,7 @@ fn session(candidates: usize) -> Session {
                 score: 1.0,
             })
             .collect(),
+        revoke: Arc::new(AtomicBool::new(false)),
     }
 }
 
@@ -263,6 +300,20 @@ fn decision(epistemic: &str, directives: Value, selections: Value) -> String {
     .to_string()
 }
 
+fn host_group() -> RecallGroup<'static> {
+    RecallGroup {
+        prefix: "H",
+        kind: RouteGroupKind::Structured,
+        records: vec![RecallRecord {
+            record_id: "mem_1".into(),
+            revision: 1,
+            anchor: json!({ "kind": "memory_record", "id": "mem_1" }),
+            summary: "an open promise".into(),
+            subitems: Some(2),
+        }],
+    }
+}
+
 async fn unpack(
     router: &dyn ActiveRecallRouter,
     session: &Session,
@@ -277,6 +328,14 @@ async fn frame_of(session: &Session, request: &RouteRecallRequest<'_>) -> MindFr
     assemble_session(session, &request.frame, request.now, None)
         .await
         .expect("the frame assembles")
+}
+
+fn prompt_tokens() -> usize {
+    (str::len)(&task_prompt(
+        PROMPT_SKELETON,
+        CognitiveTaskKind::Route,
+        None,
+    ))
 }
 
 #[tokio::test]
@@ -380,16 +439,17 @@ async fn a_hard_rule_overflow_halts_with_zero_router_calls() {
 #[tokio::test]
 async fn trimming_drops_the_lowest_ranked_candidates_first() {
     let session = session(3);
-    let full = CountingRouter::answering(decision("grounded", json!([]), json!([{ "id": "R0" }])));
+    let full = CountingRouter::answering(decision("grounded", json!([]), json!([{ "id": "R0" }])))
+        .without_grammar();
     let request = route_request(frame_request(100_000), Duration::from_secs(1));
     let pack = unpack(&full, &session, &request).await;
     assert!(pack.route.is_some());
-    let system_prompt = task_prompt(PROMPT_SKELETON, CognitiveTaskKind::Route, None);
-    let full_tokens = (str::len)(&system_prompt) + (str::len)(&full.seen().expect("envelope"));
+    let full_tokens = prompt_tokens() + (str::len)(&full.seen().expect("envelope"));
 
-    // One unit under the full envelope: exactly the lowest-ranked candidate goes.
+    // One unit under the full input: exactly the lowest-ranked candidate goes.
     let router =
         CountingRouter::answering(decision("grounded", json!([]), json!([{ "id": "R1" }])))
+            .without_grammar()
             .with_budget(full_tokens - 1);
     let pack = unpack(&router, &session, &request).await;
     assert!(pack.route_degrade.is_none());
@@ -404,19 +464,47 @@ async fn trimming_drops_the_lowest_ranked_candidates_first() {
 }
 
 #[tokio::test]
+async fn the_input_limit_counts_the_instantiated_schema() {
+    let session = session(3);
+    let request = route_request(frame_request(100_000), Duration::from_secs(1));
+    let answer = || decision("grounded", json!([]), json!([{ "id": "R0" }]));
+
+    // A router that takes no schema is sent the prompt and the envelope only.
+    let plain = CountingRouter::answering(answer()).without_grammar();
+    let pack = unpack(&plain, &session, &request).await;
+    assert!(pack.route.is_some());
+    let budget = prompt_tokens() + (str::len)(&plain.seen().expect("envelope"));
+
+    // At exactly that budget the unconstrained router still takes the whole
+    // envelope: the limit is inclusive.
+    let exact = CountingRouter::answering(answer())
+        .without_grammar()
+        .with_budget(budget);
+    let pack = unpack(&exact, &session, &request).await;
+    assert!(pack.route.is_some());
+    assert!(
+        exact.seen().expect("envelope").contains("doc.2: note"),
+        "the boundary itself is accepted"
+    );
+
+    // The same budget with a schema sent: its bytes are part of the provider
+    // input, so this envelope cannot be served at all. A schema-blind check
+    // would have accepted the whole envelope at this limit.
+    let constrained = CountingRouter::answering(answer()).with_budget(budget);
+    let pack = unpack(&constrained, &session, &request).await;
+    assert_eq!(pack.route_degrade, Some(RouteDegrade::EnvelopeOverBudget));
+    assert_eq!(
+        constrained.calls(),
+        0,
+        "the route is dropped before the call"
+    );
+    assert_eq!(pack.frame.m2.len(), 3, "the un-routed pack is whole");
+}
+
+#[tokio::test]
 async fn an_envelope_that_cannot_be_trimmed_drops_the_route_before_the_call() {
     let mut request = route_request(frame_request(100_000), Duration::from_secs(1));
-    request.routing.groups.push(RecallGroup {
-        prefix: "H",
-        kind: RouteGroupKind::Text,
-        records: vec![RecallRecord {
-            record_id: "mem_1".into(),
-            revision: 1,
-            anchor: json!({ "kind": "memory_record", "id": "mem_1" }),
-            summary: "a host-named group the trim never touches".into(),
-            subitems: None,
-        }],
-    });
+    request.routing.groups.push(host_group());
     let router =
         CountingRouter::answering(decision("grounded", json!([]), json!([{ "id": "R0" }])))
             .with_budget(1);
@@ -431,6 +519,83 @@ async fn an_envelope_that_cannot_be_trimmed_drops_the_route_before_the_call() {
         3,
         "the un-routed pack keeps every item"
     );
+}
+
+#[tokio::test]
+async fn a_revocation_during_the_router_call_refuses_the_release() {
+    let revoke = Arc::new(AtomicBool::new(false));
+    let mut session = session(2);
+    session.revoke = revoke.clone();
+    let router =
+        CountingRouter::answering(decision("grounded", json!([]), json!([{ "id": "R0" }])))
+            .revoking_on_call(revoke);
+    let error = route_session(
+        &session,
+        &route_request(frame_request(100_000), Duration::from_secs(1)),
+        None,
+        &router,
+    )
+    .await
+    .expect_err("the revoked release refuses");
+
+    assert_eq!(router.calls(), 1);
+    let SpiError::Settlement(reject) = error else {
+        panic!("a settlement refusal, not {error:?}");
+    };
+    assert_eq!(reject.code, SpokeRejectCode::NotAuthorized);
+    assert_eq!(reject.message, "knowledge scope not authorized");
+    assert!(reject.details.is_none());
+}
+
+#[tokio::test]
+async fn a_revocation_during_a_failed_router_call_refuses_the_release() {
+    let revoke = Arc::new(AtomicBool::new(false));
+    let mut session = session(2);
+    session.revoke = revoke.clone();
+    let router =
+        CountingRouter::failing(SpiError::ReasonerFailed("down".into())).revoking_on_call(revoke);
+    let error = route_session(
+        &session,
+        &route_request(frame_request(100_000), Duration::from_secs(1)),
+        None,
+        &router,
+    )
+    .await
+    .expect_err("a degraded route is still a release, and it was revoked");
+
+    let SpiError::Settlement(reject) = error else {
+        panic!("a settlement refusal, not {error:?}");
+    };
+    assert_eq!(reject.code, SpokeRejectCode::NotAuthorized);
+}
+
+#[tokio::test]
+async fn a_host_group_selection_is_refused_rather_than_released_partially() {
+    let mut request = route_request(frame_request(100_000), Duration::from_secs(1));
+    request.routing.groups.push(host_group());
+    let router =
+        CountingRouter::answering(decision("grounded", json!([]), json!([{ "id": "H0" }])));
+    let pack = unpack(&router, &session(3), &request).await;
+
+    assert_eq!(pack.route_degrade, Some(RouteDegrade::DecisionRefused));
+    assert!(pack.route.is_none());
+    assert_eq!(pack.frame.m2.len(), 3, "the un-routed pack is whole");
+}
+
+#[tokio::test]
+async fn a_mixed_selection_is_refused_whole() {
+    let mut request = route_request(frame_request(100_000), Duration::from_secs(1));
+    request.routing.groups.push(host_group());
+    let router = CountingRouter::answering(decision(
+        "grounded",
+        json!([]),
+        json!([{ "id": "R0" }, { "id": "H0", "items": [0] }]),
+    ));
+    let pack = unpack(&router, &session(3), &request).await;
+
+    assert_eq!(pack.route_degrade, Some(RouteDegrade::DecisionRefused));
+    assert!(pack.route.is_none(), "no partial selection is released");
+    assert_eq!(pack.frame.m2.len(), 3);
 }
 
 #[tokio::test]
