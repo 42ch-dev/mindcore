@@ -1888,7 +1888,11 @@ mod documents {
         assert_eq!(receipt.incomplete.len(), 1);
         assert_eq!(receipt.incomplete[0].position, 1);
         assert_eq!(receipt.incomplete[0].reason, "DOCUMENT_ITEM_INVALID");
-        assert_eq!(receipt.incomplete[0].retry, Retry::Alone);
+        assert_eq!(
+            receipt.incomplete[0].retry,
+            Retry::Never,
+            "a non-document label is terminal, not retryable alone"
+        );
         let legacy: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM knowledge_entries WHERE entry_id = 'fact_legacy'",
         )
@@ -2008,9 +2012,12 @@ mod documents {
             )
             .await
         });
+        let guard_key = expect_ok(
+            mindcore_spoke::entry::batch::execution_guard_key(&a.split, &scope(), &batch).await,
+            "the guard key",
+        );
         let started = std::time::Instant::now();
-        while !mindcore_spoke::entry::batch::execution_guard_held(&a.split, &scope(), &batch).await
-        {
+        while !mindcore_spoke::entry::batch::execution_guard_held(&guard_key) {
             assert!(
                 started.elapsed() < std::time::Duration::from_secs(3),
                 "the sequence never acquired the execution guard"
@@ -2804,6 +2811,15 @@ mod documents {
         // gate call's bound: a swallowed guard answers at the probe, never at the gate timeout)
         // and the task's join state is checked on every iteration, surfacing an early failure
         // here.
+        let guard_key = expect_ok(
+            mindcore_spoke::entry::batch::execution_guard_key(
+                &probe_split,
+                &scope_probe,
+                &probe_batch,
+            )
+            .await,
+            "the guard key",
+        );
         let mut sequence = Some(sequence);
         let started = std::time::Instant::now();
         loop {
@@ -2815,13 +2831,7 @@ mod documents {
                     .expect("the sequence task");
                 panic!("the sequence failed before acquiring the execution guard: {answer:?}");
             }
-            if mindcore_spoke::entry::batch::execution_guard_held(
-                &probe_split,
-                &scope_probe,
-                &probe_batch,
-            )
-            .await
-            {
+            if mindcore_spoke::entry::batch::execution_guard_held(&guard_key) {
                 break;
             }
             assert!(

@@ -47,7 +47,7 @@ pub const BATCH_SHAPE: &str = "BATCH_SHAPE";
 pub const PROVENANCE_INVALID: &str = "PROVENANCE_INVALID";
 
 /// `details.reason` of a batch identity answered with other bytes.
-pub const REQUEST_DIGEST_MISMATCH: &str = "REQUEST_DIGEST_MISMATCH";
+pub const REQUEST_DIGEST_MISMATCH: &str = mindcore_sqlite::entry::REQUEST_DIGEST_MISMATCH;
 
 /// The longest `batch_id` and `item_id`, in bytes.
 const MAX_ID_BYTES: usize = 128;
@@ -405,18 +405,24 @@ impl Drop for Submission {
 /// own state and mutates nothing; it is compiled only under the dev/test feature and is absent
 /// from ordinary production builds.
 #[cfg(feature = "test-util")]
-pub async fn execution_guard_held(
+pub fn execution_guard_held(key: &str) -> bool {
+    IN_FLIGHT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(key)
+}
+
+/// Test-only key resolution: the key [`execution_guard_held`] observes.
+///
+/// Resolving the key reads the admitted authority (which may open a tenant), so this seam is
+/// separate from the pure probe and is not part of its read-only contract.
+#[cfg(feature = "test-util")]
+pub async fn execution_guard_key(
     split: &crate::entry::split::SplitKnowledgePort,
     scope: &Scope,
     identity: &BatchIdentity,
-) -> bool {
-    match document_guard_key(split, scope, identity).await {
-        SpokeResult::Ok(key) => IN_FLIGHT
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .contains(&key),
-        SpokeResult::Reject(_) => false,
-    }
+) -> SpokeResult<String> {
+    document_guard_key(split, scope, identity).await
 }
 
 fn submit(key: String) -> SpokeResult<Submission> {
@@ -1656,7 +1662,7 @@ pub async fn documents_fallback(
                 item_id: item.item_id.clone(),
                 code: Some(SpokeRejectCode::InvalidInput.as_str().to_owned()),
                 reason: DOCUMENT_ITEM_INVALID.to_owned(),
-                retry: Retry::Alone,
+                retry: Retry::Never,
             });
             continue;
         }
@@ -1668,7 +1674,7 @@ pub async fn documents_fallback(
                 item_id: item.item_id.clone(),
                 code: Some(SpokeRejectCode::InvalidInput.as_str().to_owned()),
                 reason: EMPTY_DOCUMENT.to_owned(),
-                retry: Retry::Alone,
+                retry: Retry::Never,
             });
             continue;
         }
