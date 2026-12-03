@@ -425,7 +425,7 @@ awk 'BEGIN { z = sprintf("%064d", 0) }
   the validator those checks describe and the accepted set and the sealed identity agree again;
   every router arm is *not yet ablated* again on every surface. This document-only change then
   re-sealed this amendment text and the Document digest (`9f8aab95…` → `4c05502b…` → the value
-  sealed below); the four frozen artefacts and `contract_digest` are unchanged by it. Earlier
+  sealed above); the four frozen artefacts and `contract_digest` are unchanged by it. Earlier
   rounds: the hardware class is a validity gate and `A_ds` reports the trigger rate and the
   fast-path share without being scored on the realized-gold rows; the baselines `A0`/`A1` are named
   apart from the Step 0 router arms `A2`/`A3`; before those, `realized` requires delivery; router
