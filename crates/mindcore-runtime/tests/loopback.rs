@@ -8852,7 +8852,9 @@ async fn recall_context_wire_matches_cdb5990() {
     )
     .await;
     let session = connect(&surface, &[RECALL_CONTEXT]).await;
-    let value = expect_ok(
+    session.wire.drain();
+    session.wire.drain_sent();
+    expect_ok(
         session
             .adapter
             .invoke_tool(RECALL_CONTEXT, query_recall_arguments())
@@ -8860,8 +8862,28 @@ async fn recall_context_wire_matches_cdb5990() {
         "recall",
     );
     assert!(embedder.embedded().iter().any(|text| text == "north gate"));
+    let frames = session.wire.drain();
+    assert_eq!(frames.len(), 1, "unexpected response frames: {frames:?}");
+    let requests = session.wire.drain_sent();
+    assert_eq!(requests.len(), 1, "unexpected request frames: {requests:?}");
+    let request: Value = serde_json::from_str(&requests[0]).unwrap();
+    assert_eq!(request["op"], RECALL_CONTEXT);
+
+    #[derive(serde::Deserialize)]
+    struct Envelope<'a> {
+        request_id: &'a str,
+        #[serde(borrow)]
+        payload: Payload<'a>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Payload<'a> {
+        #[serde(borrow)]
+        result: &'a serde_json::value::RawValue,
+    }
+    let envelope: Envelope<'_> = serde_json::from_str(&frames[0]).unwrap();
+    assert_eq!(request["request_id"], envelope.request_id);
     assert_eq!(
-        serde_json::to_vec(&value).unwrap(),
+        envelope.payload.result.get().as_bytes(),
         include_bytes!("recall_context_base_cdb5990.json")
     );
 }
