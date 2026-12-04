@@ -758,6 +758,23 @@ pub async fn expired_intents_after(
 /// request's own reservation is a no-op, another request's reads `CLAIM_RESERVED`, and an
 /// occupied row names the document that already exists. Only an absent id becomes `reserved`, so
 /// no two requests can both believe they may create one document.
+/// Every `published` claim of this tenant, ordered so a pass walks the same ids twice.
+///
+/// The claim is the authoritative list of documents the gate owns; the metadata row is their
+/// disclosure record, and a pass reconciles the two.
+pub async fn published_claims(pool: &sqlx::SqlitePool) -> SpokeResult<Vec<(String, String)>> {
+    let rows: Result<Vec<(String, String)>, sqlx::Error> = sqlx::query_as(
+        "SELECT collection, entry_id FROM knowledge_claims WHERE state = 'published' \
+         ORDER BY collection, entry_id",
+    )
+    .fetch_all(pool)
+    .await;
+    match rows {
+        Ok(rows) => SpokeResult::Ok(rows),
+        Err(error) => storage("the published claims could not be read", &error),
+    }
+}
+
 pub async fn reserve_claim_row(
     conn: &mut SqliteConnection,
     principal_id: &str,

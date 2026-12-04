@@ -345,7 +345,7 @@ async fn steps(
                 // A replay is the repair path: a call that committed its receipt and then lost the
                 // process — or whose metadata row write failed — answers the same receipt and
                 // re-runs step 8 here.
-                ensure_metadata_for(pool, store, request, &answer).await;
+                ensure_metadata_for(pool, store, &answer).await;
                 return SpokeResult::Ok(answer);
             }
         }
@@ -598,23 +598,70 @@ async fn steps(
     // ensures one. It runs after I2 — the claim is `published` only then — and outside the
     // publication fence: the row write takes the tenant's write lock, which the fence held for the
     // Git move.
-    ensure_metadata_rows(pool, store, request, &outcomes).await;
+    ensure_metadata_rows(pool, store, &outcomes).await;
     SpokeResult::Ok(outcome_receipt(state, outcomes))
 }
 
 /// Step 8 for a receipt that already carries outcomes: the publish is the first write, every replay
 /// after it is the repair.
-async fn ensure_metadata_for(
-    pool: &SqlitePool,
-    store: &GitDocumentStore,
-    request: &GateRequest<'_>,
-    receipt: &Receipt,
-) {
+async fn ensure_metadata_for(pool: &SqlitePool, store: &GitDocumentStore, receipt: &Receipt) {
     match receipt {
         Receipt::Committed(outcomes) | Receipt::Incomplete(outcomes) => {
-            ensure_metadata_rows(pool, store, request, outcomes).await;
+            ensure_metadata_rows(pool, store, outcomes).await;
         }
         Receipt::InFlight | Receipt::Unknown => {}
+    }
+}
+
+/// One document's metadata row, serialized with every publish.
+///
+/// The fence holds the head read and the row write together, so a background pass and a publish
+/// cannot interleave: a stale reader cannot recreate a deleted document's row, and a pass cannot
+/// remove the row a republish just earned. The fence's transaction is the row write's own — a second
+/// acquire would wait on the connection the fence holds. Idempotent by construction: a live head
+/// writes the row (an existing one answers `KNOWLEDGE_ENTRY_ALREADY_EXISTS`), a tombstoned or absent
+/// one removes it.
+pub(crate) async fn reconcile_document_metadata(
+    pool: &SqlitePool,
+    store: &GitDocumentStore,
+    collection: &str,
+    entry_id: &str,
+) {
+    let document = DocumentRef {
+        collection: collection.to_string(),
+        entry_id: entry_id.to_string(),
+    };
+    let mut fence = match publish_fence(pool).await {
+        SpokeResult::Ok(fence) => fence,
+        SpokeResult::Reject(_) => return,
+    };
+    let head = match store.head(&document).await {
+        Ok(head) => head,
+        Err(_) => return,
+    };
+    #[cfg(test)]
+    faults::park_metadata().await;
+    let deleted = head.as_ref().is_none_or(|head| head.deleted);
+    let refused = if deleted {
+        matches!(
+            super::review::remove_document_metadata_in(&mut fence, collection, entry_id).await,
+            SpokeResult::Reject(_)
+        )
+    } else {
+        matches!(
+            super::review::write_document_metadata_in(
+                &mut fence,
+                collection,
+                document_metadata_entry(entry_id),
+            )
+            .await,
+            SpokeResult::Reject(_)
+        )
+    };
+    // A row that could not be written leaves the fence to roll back and the next pass or replay to
+    // repair; the publish this call made is already the answer it owes.
+    if !refused {
+        let _ = fence.commit().await;
     }
 }
 
@@ -626,67 +673,9 @@ async fn ensure_metadata_for(
 /// one that creates; a row that still cannot be written is the next write's to ensure, because this
 /// call's receipt is committed and is the answer it owes. A tombstone keeps none: the document is
 /// deleted, and its disclosure record would outlive it.
-async fn ensure_metadata_rows(
-    pool: &SqlitePool,
-    store: &GitDocumentStore,
-    request: &GateRequest<'_>,
-    outcomes: &[Outcome],
-) {
+async fn ensure_metadata_rows(pool: &SqlitePool, store: &GitDocumentStore, outcomes: &[Outcome]) {
     for outcome in outcomes.iter().filter(|outcome| outcome.published) {
-        if !request.targets.iter().any(|target| {
-            target.collection == outcome.collection && target.entry_id == outcome.entry_id
-        }) {
-            continue;
-        }
-        // The head now is what decides, never the request's own bytes: a replay of an older non-delete
-        // publication runs against a document that has since been deleted, and the row must not come
-        // back. A tombstoned head removes the record rather than leaving it behind as a live row.
-        let document = DocumentRef {
-            collection: outcome.collection.clone(),
-            entry_id: outcome.entry_id.clone(),
-        };
-        // One fence around the observation **and** the mutation. A publish takes this same lock for
-        // its Git move, so the head read here cannot be overtaken before the row is written or
-        // removed: a stale replay cannot recreate a deleted document's row, and a delete cannot
-        // remove a row a republish just earned. The fence's transaction is this write's transaction —
-        // a second acquire would wait on the connection the fence holds.
-        let mut fence = match publish_fence(pool).await {
-            SpokeResult::Ok(fence) => fence,
-            SpokeResult::Reject(_) => continue,
-        };
-        let head = match store.head(&document).await {
-            Ok(head) => head,
-            Err(_) => continue,
-        };
-        #[cfg(test)]
-        faults::park_metadata().await;
-        let deleted = head.as_ref().is_none_or(|head| head.deleted);
-        let refused = if deleted {
-            matches!(
-                super::review::remove_document_metadata_in(
-                    &mut fence,
-                    &document.collection,
-                    &document.entry_id,
-                )
-                .await,
-                SpokeResult::Reject(_)
-            )
-        } else {
-            matches!(
-                super::review::write_document_metadata_in(
-                    &mut fence,
-                    &document.collection,
-                    document_metadata_entry(&outcome.entry_id),
-                )
-                .await,
-                SpokeResult::Reject(_)
-            )
-        };
-        // A row that could not be written leaves the fence to roll back and the next replay to
-        // repair; the publish this call made is already the answer it owes.
-        if !refused {
-            let _ = fence.commit().await;
-        }
+        reconcile_document_metadata(pool, store, &outcome.collection, &outcome.entry_id).await;
     }
 }
 
@@ -1030,7 +1019,7 @@ async fn settle_receipt(
     let answer = receipt::receipt(pool, store, request.principal_id, request.request_id).await;
     // The receipt a decided batch answers owes the same rows a fresh publish does.
     if let SpokeResult::Ok(receipt) = &answer {
-        ensure_metadata_for(pool, store, request, receipt).await;
+        ensure_metadata_for(pool, store, receipt).await;
     }
     answer
 }
@@ -2362,6 +2351,107 @@ mod tests {
             row(&fixture, "req-fenced-refusal").await.state,
             IntentState::Released
         );
+    }
+
+    // A document published before the metadata row existed — or whose row a crash between I2 and
+    // step 8 lost — is backfilled by the tenant's pass, and a tombstone's leftover row is removed by
+    // it. The pass reuses step 8's fenced pair, so the row it writes is the row a publish would.
+    #[tokio::test]
+    async fn a_sweep_backfills_a_published_documents_metadata_row() {
+        let fixture = fixture().await;
+        let request = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-backfill",
+            request_digest: &digest(51),
+            tool: "knowledge-port",
+            targets: vec![target("spec.a", None, &document(PATH_A, "part", "A."))],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        expect_ok(gate(&fixture, &request).await, "the create");
+        let row = |entry_id: &str| {
+            let pool = fixture.db.pool.clone();
+            let entry_id = entry_id.to_string();
+            async move {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT COUNT(*) FROM knowledge_entries \
+                     WHERE collection = ? AND entry_id = ?",
+                )
+                .bind(COLLECTION)
+                .bind(&entry_id)
+                .fetch_one(&pool)
+                .await
+                .expect("the row count")
+            }
+        };
+        assert_eq!(row("spec.a").await, 1, "the publish seats the row");
+
+        // The document the write path never reached: published, its record lost.
+        sqlx::query("DELETE FROM knowledge_entries WHERE collection = ? AND entry_id = 'spec.a'")
+            .bind(COLLECTION)
+            .execute(&fixture.db.pool)
+            .await
+            .expect("the removed row");
+        assert_eq!(row("spec.a").await, 0);
+
+        let sweeper = crate::entry::sweep::Sweeper::new(
+            Arc::clone(&fixture.authorities),
+            Arc::clone(&fixture.repos),
+            std::time::Duration::from_secs(600),
+            64,
+        );
+        let report = sweeper
+            .run_pass(&|| false)
+            .await
+            .expect("the backfilling pass");
+        assert_eq!(report.failures, 0, "{report:?}");
+        assert_eq!(row("spec.a").await, 1, "the pass backfilled the row");
+        let entry_type: String = sqlx::query_scalar(
+            "SELECT json_extract(payload, '$.entry_type') FROM knowledge_entries \
+             WHERE collection = ? AND entry_id = 'spec.a'",
+        )
+        .bind(COLLECTION)
+        .fetch_one(&fixture.db.pool)
+        .await
+        .expect("the metadata row's type");
+        assert_eq!(entry_type, "spec");
+        assert_eq!(
+            head(&fixture, "spec.a").await.expect("the head").version,
+            1,
+            "the backfill moved no head"
+        );
+
+        // A tombstone's leftover row: the document is deleted, and the pass removes the row a stray
+        // writer could have restored over it.
+        let delete = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-backfill-delete",
+            request_digest: &digest(52),
+            tool: "knowledge-port",
+            targets: vec![target("spec.a", Some(1), &[])],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        expect_ok(gate(&fixture, &delete).await, "the delete");
+        assert_eq!(row("spec.a").await, 0, "the delete removed the row");
+        expect_ok(
+            super::super::review::write_document_metadata(
+                &fixture.db.pool,
+                COLLECTION,
+                super::document_metadata_entry("spec.a"),
+            )
+            .await,
+            "a stray metadata row over the tombstone",
+        );
+        assert_eq!(row("spec.a").await, 1);
+        let report = sweeper
+            .run_pass(&|| false)
+            .await
+            .expect("the cleaning pass");
+        assert_eq!(report.failures, 0, "{report:?}");
+        assert_eq!(row("spec.a").await, 0, "the pass removed the leftover row");
     }
 
     // I-000257: the head-at-commit regression across the production gate and the production

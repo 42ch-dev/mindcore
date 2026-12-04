@@ -329,6 +329,23 @@ impl Sweeper {
                 }
             }
         }
+
+        // Step 8 for every document the write path published: a document published before its
+        // metadata row existed, or one whose row a crash between I2 and step 8 lost, is backfilled
+        // here, and a tombstone's leftover row is removed. The reconcile takes the same fence, so a
+        // concurrent publish and this pass cannot interleave; it is idempotent against a row that is
+        // already right.
+        let claims = match mindcore_sqlite::entry::published_claims(&db.pool).await {
+            SpokeResult::Ok(claims) => claims,
+            SpokeResult::Reject(reject) => return Err(reject),
+        };
+        for (collection, entry_id) in claims {
+            if stop() {
+                return Ok(());
+            }
+            super::gate::reconcile_document_metadata(&db.pool, &store, &collection, &entry_id)
+                .await;
+        }
         Ok(())
     }
 }
