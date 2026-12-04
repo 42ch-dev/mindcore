@@ -363,9 +363,10 @@ binding does not depend on a ref that publication cleans up.
   the core plan's `0005` (compass D17).
 - Statements: `crates/mindcore-sqlite/src/derived_views.rs` (a new module; `lib.rs:3-11` declares
   none today). The scoped put's body is `knowledge.rs::write_served_entry`, run by
-  `RoutedKnowledgeStore::served_put_guarded` inside the transaction it opens; the port reaches it
-  through the store's `ScopedKnowledgePortInTx` implementation for the re-anchor's guard, and the
-  ordinary put reaches it through the same guarded method with `NoGuard`.
+  `RoutedKnowledgeStore::served_put_guarded` inside the transaction it opens; the review face reaches
+  it through the store's `ScopedKnowledgePortInTx` implementation and supplies `ReanchorGuard`, and
+  the ordinary put reaches the same method with `NoGuard`. A `HEAD_MOVED` refusal is a pre-commit
+  rollback of that one transaction, not a later write that undoes an earlier one.
 - Container derivation and cache identity: `crates/mindcore-spoke/src/entry/container.rs` (new;
   `entry/mod.rs:4-13` declares none).
 - Evidence computation and successor refresh: `crates/mindcore-spoke/src/entry/evidence.rs` (new).

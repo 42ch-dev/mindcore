@@ -644,7 +644,8 @@ async fn head_of(
 ///
 /// The two call sites name different refusals: a head that is already another version before the
 /// write is a target that never named the current text (`TARGET_NOT_HEAD`), while a head that moved
-/// under the write is a publication the write was compensated for (`HEAD_MOVED`).
+/// under the write is a publication that refuses `HEAD_MOVED`: the boundary rolls the write back
+/// before the commit, so the head the reviewer saw is still the head.
 async fn require_head(
     store: &GitDocumentStore,
     document: &DocumentRef,

@@ -25,7 +25,7 @@
 //!
 //! Three facts hold the operation together. The owner must be a row the scope may write (the Mind's
 //! registered collection); the document head is checked before the write and again after it, so a
-//! concurrent publication is either seen first or compensated, never cited as the head; and the
+//! concurrent publication is either seen first or refused (`HEAD_MOVED`), never cited as the head; and the
 //! operation is recorded in `finding_reanchor_operations` with the write, so a replay is answered
 //! from that record rather than from an anchor that happens to already name the target: `pending`
 //! while the boundary's transaction is open, `written` with the revision and the decision.
@@ -104,8 +104,8 @@ pub const REANCHOR_RECORDED: &str = "REANCHOR_RECORDED";
 /// proves: the anchor was moved by another path, so recording `reanchored` would claim that write.
 pub const ALREADY_AT_TARGET: &str = "ALREADY_AT_TARGET";
 
-/// `details.reason` of a re-anchor whose document advanced while its owner was written: the write
-/// is compensated and the anchor is left where the reviewer found it.
+/// `details.reason` of a re-anchor whose document advanced while its owner was written: the boundary
+/// rolls that write back before the commit, and the anchor is left where the reviewer found it.
 pub const HEAD_MOVED: &str = "HEAD_MOVED";
 
 /// `details.reason` of an operation that is written but whose owner no longer names its target.

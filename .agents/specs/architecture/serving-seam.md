@@ -93,15 +93,17 @@ live grant, the wrapped store's put body and its receipt — and gives the calle
 inside it: `ScopedPutGuard::before` runs before the row is written (it may change the entry or refuse),
 `after` runs once the row is written and before the commit. Any guard rejection — from `before`, from
 `after`, or from the body — rolls the whole transaction back: the owner row, the claim and the records
-commit together or not at all, and nothing is compensated afterwards, because nothing landed. The
-stored entry is the receipt.
+commit together or not at all. A re-anchor whose head moved under the write refuses `HEAD_MOVED` in
+`after` and takes the same rollback path — the owner write never lands, so there is nothing to undo
+afterwards. The stored entry is the receipt.
 
-**The ordinary row put delegates to that method.** `ScopedKnowledgePort::put_scoped_knowledge_entry` —
-for every non-document entry — calls the guarded method with `NoGuard`, which changes nothing. There is
-one method and one implementation per store or wrapper: its policy, audit or refusal covers the
-ordinary row write and a face that writes records beside it (the review flow's re-anchor), with no
-ordinary-only implementation and no second in-transaction writer. A refusal inside the boundary rolls
-the whole transaction back, so no path leaves a row needing repair and no compensating write exists.
+**The ordinary row put delegates to that method; the guarded entry supplies the guard.**
+`ScopedKnowledgePort::put_scoped_knowledge_entry` — for every non-document entry — calls the guarded
+method with `NoGuard`, which inspects nothing. A transaction-capable caller enters the same method with
+its own guard: the review flow's re-anchor passes `ReanchorGuard`, and its policy, audit or refusal
+runs inside the boundary's transaction beside the ordinary order. There is one method and one
+implementation per store or wrapper, so no ordinary-only implementation and no second in-transaction
+writer exists.
 
 **Documents take the gate path; guarded transactions are for rows.** A document is not a row: the write
 gate is its only writer, it stamps its own intent and receipt, and it cannot join a caller's
@@ -540,8 +542,9 @@ The runtime serves a **protocol-shaped** store: the memory tables the workflows 
 ## Change obligations
 
 A new scoped-put entry point is not a new boundary: there is exactly one required row-put method
-(`put_scoped_knowledge_entry_guarded`), and every ordinary row entry or transaction-carrying entry is a
-delegation to it with `NoGuard` — never a second implementation, never an exported writer. Documents
+(`put_scoped_knowledge_entry_guarded`), and every ordinary row entry delegates to it with `NoGuard`
+while a transaction-carrying entry passes the caller's own guard — never a second implementation,
+never an exported writer. Documents
 are the recorded exception: their ordinary path is the gate's document branch, and the guarded method
 refuses them rather than writing a row or joining a transaction the gate cannot use. The guard seam
 stays object-safe (no generic parameter on the boundary method), and neither `before` nor `after` may
