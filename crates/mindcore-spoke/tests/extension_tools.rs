@@ -324,6 +324,20 @@ async fn the_receipt_lookup_resolves_update_and_delete_replays_for_the_writer() 
         "the receipt under another Mind",
     );
     assert_eq!(refused.code, SpokeRejectCode::NotAuthorized);
+    // The recorded target is authorized before the digest is judged: a caller admitted elsewhere
+    // must not distinguish this Mind's request even by a mismatched digest.
+    let refused = reject(
+        harness
+            .port
+            .write_receipt(&elsewhere, "update-1", Some(&"0".repeat(64)))
+            .await,
+        "a mismatched digest under another Mind",
+    );
+    assert_eq!(
+        refused.code,
+        SpokeRejectCode::NotAuthorized,
+        "the target Mind is authorized before the digest"
+    );
 
     // A reader holds no write grant, so it holds no receipt.
     let reader = bound(OTHER, MIND);
@@ -446,6 +460,35 @@ async fn the_delete_tool_and_a_put_delete_leave_one_tombstone_and_the_same_histo
     assert_eq!(
         chains[0], chains[1],
         "the put delete and the tool delete leave the same history"
+    );
+
+    // A concurrent identical retry answers the first call's receipt: whichever call observes the
+    // tombstone reconciles the intent, and neither appends a second tombstone.
+    harness
+        .put(
+            &scope,
+            "spec.race",
+            "race-create",
+            Some(body("spec.race", "one")),
+            None,
+        )
+        .await;
+    let racing = document(&collection, "spec.race");
+    let (first, second) = tokio::join!(
+        harness.port.delete_document(&scope, &racing, "race-delete"),
+        harness.port.delete_document(&scope, &racing, "race-delete"),
+    );
+    let first = ok(first, "the first concurrent delete");
+    let second = ok(second, "the concurrent duplicate delete");
+    assert_eq!(first.revision, 2);
+    assert_eq!(
+        second.revision, 2,
+        "the retry answers the first call's receipt, not a fresh delete"
+    );
+    assert_eq!(harness.head(&collection, "spec.race").await, Some(2));
+    assert!(
+        harness.deleted(&collection, "spec.race").await,
+        "one tombstone, at the first call's revision"
     );
 
     // A repeated tool delete resolves the original tombstone; another request id on the already

@@ -23,6 +23,8 @@ use mindcore_spi::{
     AbsorbCandidateOutcome, ContextPack, DeliberateOutcome, DeliberateRequest, DomainLens,
     Embedder, Evidence, MindCapabilities, MindWorkflows, PolicyHook, Reasoner, SpiError,
 };
+use mindcore_spoke::entry::batch::{self, BatchIdentity, DocumentItem, Family};
+use mindcore_spoke::entry::split::SplitKnowledgePort;
 use mindcore_spoke::entry::TenantRepos;
 use mindcore_spoke::{
     carrier, ContainerCursor, MemoryAdapter, MindHistoryReads, MindKnowledgePort,
@@ -32,7 +34,7 @@ use spoke_connect::remote::{ConnectResponder, MemoryAdmission, ToolHandler};
 use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
 use spoke_schemas::data::cognition::{CognitionReference, CognitionTarget};
 use spoke_schemas::host_capability_manifest::ToolDescriptor;
-use spoke_schemas::{MemoryCaptureRequest, MemoryRecallRequest, Principal};
+use spoke_schemas::{KnowledgeEntry, MemoryCaptureRequest, MemoryRecallRequest, Principal};
 use sqlx::SqlitePool;
 
 use crate::ToolRegistration;
@@ -55,6 +57,8 @@ pub const KNOWLEDGE_WRITE_RECEIPT: &str = "tools.mindcore.knowledge_write_receip
 pub const DELETE_KNOWLEDGE_DOCUMENT: &str = "tools.mindcore.delete_knowledge_document";
 /// The stable capability id of the qualified history read.
 pub const KNOWLEDGE_HISTORY_GET: &str = "tools.mindcore.knowledge_history_get";
+/// The stable capability id of the peer batch carrier.
+pub const KNOWLEDGE_PUBLISH_BATCH: &str = "tools.mindcore.knowledge_publish_batch";
 /// The stable capability id of the frame carrier.
 pub const ASSEMBLE_MIND_FRAME: &str = crate::frame_tool::ASSEMBLE_MIND_FRAME;
 
@@ -460,6 +464,7 @@ fn read_container_view_output() -> Value {
 /// that serves no knowledge never claims them.
 pub(crate) struct ExtensionTools {
     port: Arc<MindKnowledgePort>,
+    split: Arc<SplitKnowledgePort>,
     history: Arc<MindHistoryReads>,
     repos: Arc<TenantRepos>,
     pool: SqlitePool,
@@ -472,6 +477,7 @@ impl ExtensionTools {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         port: Arc<MindKnowledgePort>,
+        split: Arc<SplitKnowledgePort>,
         history: Arc<MindHistoryReads>,
         repos: Arc<TenantRepos>,
         pool: SqlitePool,
@@ -481,6 +487,7 @@ impl ExtensionTools {
     ) -> Self {
         Self {
             port,
+            split,
             history,
             repos,
             pool,
@@ -490,9 +497,9 @@ impl ExtensionTools {
         }
     }
 
-    /// The four extension tools, advertised and installable.
+    /// The five extension tools, advertised and installable.
     pub(crate) fn registrations(&self) -> Vec<ToolRegistration> {
-        let advertised: [(&'static str, &'static str, Value, Value); 4] = [
+        let advertised: [(&'static str, &'static str, Value, Value); 5] = [
             (
                 KNOWLEDGE_WRITE_RECEIPT,
                 "Resolve one of the caller's own document writes from its recorded receipt.",
@@ -504,6 +511,12 @@ impl ExtensionTools {
                 "Delete one document through the write gate and answer its tombstone.",
                 delete_knowledge_document_input(),
                 delete_knowledge_document_output(),
+            ),
+            (
+                KNOWLEDGE_PUBLISH_BATCH,
+                "Submit one declared document batch and answer its BatchReceipt.",
+                knowledge_publish_batch_input(),
+                knowledge_publish_batch_output(),
             ),
             (
                 KNOWLEDGE_HISTORY_GET,
@@ -531,6 +544,7 @@ impl ExtensionTools {
 
     fn install(&self, capability_id: &'static str, descriptor: ToolDescriptor) -> ToolRegistration {
         let port = Arc::clone(&self.port);
+        let split = Arc::clone(&self.split);
         let history = Arc::clone(&self.history);
         let repos = Arc::clone(&self.repos);
         let pool = self.pool.clone();
@@ -540,6 +554,7 @@ impl ExtensionTools {
         ToolRegistration::new(descriptor, move |responder| {
             let session: Weak<ConnectResponder> = Arc::downgrade(responder);
             let port = Arc::clone(&port);
+            let split = Arc::clone(&split);
             let history = Arc::clone(&history);
             let repos = Arc::clone(&repos);
             let pool = pool.clone();
@@ -548,6 +563,7 @@ impl ExtensionTools {
             let handler: ToolHandler = Arc::new(move |arguments: Value| {
                 let session = session.clone();
                 let port = Arc::clone(&port);
+                let split = Arc::clone(&split);
                 let history = Arc::clone(&history);
                 let repos = Arc::clone(&repos);
                 let pool = pool.clone();
@@ -587,6 +603,7 @@ impl ExtensionTools {
                     serve_extension(
                         capability_id,
                         &port,
+                        &split,
                         &history,
                         &principal,
                         &tenant,
@@ -602,9 +619,11 @@ impl ExtensionTools {
 }
 
 /// Serve one extension tool call for an already authenticated principal.
+#[allow(clippy::too_many_arguments)]
 async fn serve_extension(
     capability_id: &str,
     port: &MindKnowledgePort,
+    split: &SplitKnowledgePort,
     history: &MindHistoryReads,
     principal: &Principal,
     tenant: &str,
@@ -640,12 +659,17 @@ async fn serve_extension(
                 mindcore_spoke::entry::receipt::Receipt::InFlight => ("in_flight", Vec::new()),
                 mindcore_spoke::entry::receipt::Receipt::Unknown => ("unknown", Vec::new()),
             };
-            SpokeResult::Ok(json!({
+            let mut result = json!({
                 "request_id": arguments.request_id,
-                "digest": arguments.digest,
                 "state": state,
                 "outcomes": outcomes,
-            }))
+            });
+            // The digest is the caller's own request identity, not a decider result: an omitted
+            // one is absent from the answer, never a null that the schema cannot admit.
+            if let Some(digest) = arguments.digest {
+                result["digest"] = json!(digest);
+            }
+            SpokeResult::Ok(result)
         }
         DELETE_KNOWLEDGE_DOCUMENT => {
             let arguments: DeleteArguments = match decode(arguments) {
@@ -662,6 +686,94 @@ async fn serve_extension(
                 .await
             {
                 SpokeResult::Ok(deleted) => SpokeResult::Ok(deleted.to_value()),
+                SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+            }
+        }
+        KNOWLEDGE_PUBLISH_BATCH => {
+            let arguments: BatchArguments = match decode(arguments) {
+                Ok(arguments) => arguments,
+                Err(reject) => return SpokeResult::Reject(reject),
+            };
+            let scope = scope(&arguments.scope_id);
+            // The batch write's grant is the document put's, checked before the split runs.
+            if let SpokeResult::Reject(reject) = port.batch_context(&scope).await {
+                return SpokeResult::Reject(reject);
+            }
+            let identity = BatchIdentity {
+                batch_id: arguments.batch_id,
+                family: arguments.family,
+                correction_round: arguments.correction_round,
+            };
+            let mut items = Vec::with_capacity(arguments.items.len());
+            for item in &arguments.items {
+                let request_id =
+                    match identity.request_id(&arguments.scope_id, item.item_id.as_str()) {
+                        SpokeResult::Ok(request_id) => request_id,
+                        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                    };
+                if request_id != item.request_id {
+                    return SpokeResult::Reject(SpokeReject {
+                        code: SpokeRejectCode::InvalidInput,
+                        message: format!(
+                            "the declared request id for {} is not this identity's",
+                            item.item_id
+                        ),
+                        details: Some(reason_details(batch::BATCH_IDENTITY_INVALID)),
+                    });
+                }
+                let entry: KnowledgeEntry = match serde_json::from_value(item.entry.clone()) {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        return SpokeResult::Reject(SpokeReject {
+                            code: SpokeRejectCode::InvalidInput,
+                            message: format!("the item's entry does not decode: {error}"),
+                            details: None,
+                        })
+                    }
+                };
+                items.push(DocumentItem {
+                    item_id: item.item_id.clone(),
+                    entry,
+                    collection: item.collection.as_deref(),
+                    base: item.base,
+                    bytes: item
+                        .document
+                        .as_ref()
+                        .map(|document| document.clone().into_bytes()),
+                });
+            }
+            // The carrier's declared list must be the list this tool would run: the digest names
+            // the same bytes, so a peer cannot submit one list under another's digest.
+            let declared = match batch::documents_declared_digest(&identity, &items) {
+                SpokeResult::Ok(declared) => declared,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            };
+            if declared != arguments.item_list_digest {
+                return SpokeResult::Reject(SpokeReject {
+                    code: SpokeRejectCode::IdempotencyConflict,
+                    message: "the declared item list digest names another list".into(),
+                    details: Some(reason_details(
+                        mindcore_spoke::entry::intent::REQUEST_DIGEST_MISMATCH,
+                    )),
+                });
+            }
+            match batch::documents(
+                split,
+                &scope,
+                &identity,
+                &items,
+                arguments.dependencies.as_ref(),
+            )
+            .await
+            {
+                SpokeResult::Ok(receipt) => match serde_json::to_value(&receipt) {
+                    Ok(value) => SpokeResult::Ok(value),
+                    Err(error) => SpokeResult::Reject(SpokeReject {
+                        code: SpokeRejectCode::InternalError,
+                        message: format!("the batch receipt could not encode: {error}"),
+                        details: None,
+                    }),
+                },
                 SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
             }
         }
@@ -748,6 +860,35 @@ impl DocumentRefArgument {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BatchArguments {
+    scope_id: String,
+    batch_id: String,
+    family: Family,
+    #[serde(default)]
+    correction_round: u32,
+    items: Vec<BatchItemArguments>,
+    item_list_digest: String,
+    #[serde(default)]
+    dependencies: Option<Value>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BatchItemArguments {
+    item_id: String,
+    request_id: String,
+    entry: Value,
+    #[serde(default)]
+    collection: Option<String>,
+    #[serde(default)]
+    base: Option<u64>,
+    /// The document bytes; omission is a delete, as on the single-item face.
+    #[serde(default)]
+    document: Option<String>,
+}
+
 fn knowledge_write_receipt_input() -> Value {
     json!({
         "$id": "https://mindcore.invalid/schemas/tools/knowledge-write-receipt.input.schema.json",
@@ -781,10 +922,14 @@ fn knowledge_write_receipt_output() -> Value {
     json!({
         "type": "object",
         "additionalProperties": false,
-        "required": ["request_id", "digest", "state", "outcomes"],
+        "required": ["request_id", "state", "outcomes"],
         "properties": {
             "request_id": { "type": "string" },
-            "digest": { "type": "string" },
+            "digest": {
+                "type": "string",
+                "description": "The caller's request digest, present only when the request \
+                                supplied one."
+            },
             "state": {
                 "type": "string",
                 "enum": ["committed", "incomplete", "in_flight", "unknown"],
@@ -845,6 +990,112 @@ fn delete_knowledge_document_output() -> Value {
             "status": { "type": "string", "enum": ["deleted"] },
             "canonical_name": { "type": "string" },
             "sections": { "type": "array", "maxItems": 0 }
+        }
+    })
+}
+
+fn knowledge_publish_batch_input() -> Value {
+    json!({
+        "$id": "https://mindcore.invalid/schemas/tools/knowledge-publish-batch.input.schema.json",
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+            "scope_id", "batch_id", "family", "items", "item_list_digest"
+        ],
+        "properties": {
+            "scope_id": {
+                "type": "string",
+                "minLength": 1,
+                "description": "The admitted Mind the batch writes."
+            },
+            "batch_id": {
+                "type": "string",
+                "minLength": 1,
+                "description": "The caller's batch token, 1 to 128 bytes."
+            },
+            "family": {
+                "type": "string",
+                "enum": ["documents"],
+                "description": "The peer batch carrier carries the document batch; the other \
+                                families take the single-item face."
+            },
+            "correction_round": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "0 for the first production of a set; part of the identity."
+            },
+            "items": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["item_id", "request_id", "entry"],
+                    "properties": {
+                        "item_id": { "type": "string", "minLength": 1 },
+                        "request_id": {
+                            "type": "string",
+                            "description": "The item's derived request id \
+                                            (b.<digest>); it must be this identity's."
+                        },
+                        "entry": {
+                            "type": "object",
+                            "additionalProperties": true,
+                            "description": "A SPOKE KnowledgeEntry of type spec."
+                        },
+                        "collection": { "type": "string" },
+                        "base": { "type": "integer", "minimum": 1 },
+                        "document": {
+                            "type": "string",
+                            "description": "The document bytes; omit to delete the item."
+                        }
+                    }
+                }
+            },
+            "item_list_digest": {
+                "type": "string",
+                "description": "The declared list digest; another digest on the same list is \
+                                IDEMPOTENCY_CONFLICT."
+            },
+            "dependencies": {
+                "type": ["object", "null"],
+                "description": "The declared version fence, as on the single-item put."
+            }
+        }
+    })
+}
+
+fn knowledge_publish_batch_output() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+            "batch_id", "family", "mode", "n", "item_list_digest", "correction_round",
+            "committed", "incomplete", "skipped", "state"
+        ],
+        "properties": {
+            "batch_id": { "type": "string" },
+            "family": { "type": "string", "enum": ["documents"] },
+            "mode": { "type": "string", "enum": ["gate", "sequential"] },
+            "n": { "type": "integer", "minimum": 1 },
+            "item_list_digest": { "type": "string" },
+            "correction_round": { "type": "integer", "minimum": 0 },
+            "committed": {
+                "type": "array",
+                "items": { "type": "object" }
+            },
+            "incomplete": {
+                "type": "array",
+                "items": { "type": "object" }
+            },
+            "skipped": {
+                "type": "array",
+                "items": { "type": "object" }
+            },
+            "state": {
+                "type": "string",
+                "enum": ["committed", "in_flight", "incomplete", "unknown"]
+            }
         }
     })
 }
@@ -1200,6 +1451,10 @@ fn workflow_retryable(kind: &str) -> SpokeReject {
         details.insert("retry_class".to_string(), Value::String("retryable".into()));
     }
     reject
+}
+
+fn reason_details(reason: &str) -> Map<String, Value> {
+    Map::from_iter([("reason".to_string(), Value::String(reason.to_string()))])
 }
 
 fn kind_details(kind: &str) -> Map<String, Value> {

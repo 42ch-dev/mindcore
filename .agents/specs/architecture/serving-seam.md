@@ -164,16 +164,27 @@ with several Minds has no default — and the call runs the knowledge face's own
 `knowledge.assemble_mind_frame` and the M22 peer batch carrier `batch`. A peer that requires a
 carrier therefore never has to tell an omission from a refusal.
 
-**The receipt, delete, history and frame tools add no writer and no read semantics.**
+**The receipt, delete, history, frame and batch tools add no writer and no read semantics.**
 `tools.mindcore.knowledge_write_receipt {scope_id, request_id, digest?}` runs the internal decider
 (`entry::receipt`) behind the same `knowledge_write`+`knowledge_read` grant a put needs; it answers
 `committed`, `incomplete`, `in_flight` or `unknown` only under the Mind the recorded request
-targeted, and an optional digest turns a mismatched id into `IDEMPOTENCY_CONFLICT`.
+targeted — checked before the digest, so a caller admitted elsewhere cannot distinguish the id — and
+an optional digest turns a mismatched id into `IDEMPOTENCY_CONFLICT`. An omitted digest is absent
+from the answer, never a null.
 `tools.mindcore.delete_knowledge_document {scope_id, document_ref, request_id}` calls the same gate
 a document put calls and appends the same tombstone; it answers one uniform
 `KnowledgeEntryNotFound` for an absent or already tombstoned id, the tombstone projection
 (`status: deleted`, canonical name, no sections) at its new revision for a live target, and the
-original answer for a repeated request id. `tools.mindcore.knowledge_history_get {scope_id,
+original answer for a repeated request id. A retry that observes the tombstone reconciles the
+recorded intent before answering, so concurrent identical retries all resolve the first call's
+receipt; a different id is a distinct delete and stays absent.
+`tools.mindcore.knowledge_publish_batch {scope_id, batch_id, family: documents, correction_round,
+items[{item_id, request_id, entry, collection?, base?, document?}], item_list_digest,
+dependencies?}` is the M22 peer batch carrier: every item's request id must be the identity's derived
+id, the declared list digest must equal `documents_declared_digest` over the submitted list (another
+digest conflicts), and the answer is the `BatchReceipt` `batch::documents` derives. The other
+families keep the single-item face.
+`tools.mindcore.knowledge_history_get {scope_id,
 document_ref, revision}` is `MindHistoryReads::history` — the M23 qualified read under the same
 admitted read set and disclosure rule — and answers
 `{entity_id, entity_kind: knowledge_entry, collection, revision, deleted, bytes}`; a version the

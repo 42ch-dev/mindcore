@@ -96,6 +96,7 @@ fn reserved_tools() -> Vec<&'static str> {
     reserved.push(tools::KNOWLEDGE_WRITE_RECEIPT);
     reserved.push(tools::DELETE_KNOWLEDGE_DOCUMENT);
     reserved.push(tools::KNOWLEDGE_HISTORY_GET);
+    reserved.push(tools::KNOWLEDGE_PUBLISH_BATCH);
     reserved.push(tools::ASSEMBLE_MIND_FRAME);
     reserved.push(RETIRED_ADOPT_TOOL);
     reserved
@@ -244,6 +245,11 @@ impl MindcoreServe {
             tools.extend(
                 ExtensionTools::new(
                     Arc::clone(port),
+                    Arc::new(SplitKnowledgePort::new(
+                        Arc::clone(&self.tenants),
+                        Arc::new(RoutedKnowledgeStore::new(Arc::clone(&self.tenants))),
+                        Arc::clone(&self.repos),
+                    )),
                     Arc::new(MindHistoryReads::new(
                         Arc::clone(&self.tenants),
                         Arc::clone(&self.repos),

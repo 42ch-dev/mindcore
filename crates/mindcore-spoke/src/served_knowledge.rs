@@ -2161,15 +2161,18 @@ impl MindKnowledgePort {
                 }
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             };
-        if digest.is_some_and(|digest| intent.request_digest != digest) {
-            return SpokeResult::Reject(request_digest_mismatch());
-        }
+        // The recorded request's Mind is authorized before the digest is judged: a caller admitted
+        // to another Mind must learn neither that this id exists there nor whether a digest
+        // matches it.
         if intent
             .targets
             .iter()
             .any(|target| target.collection != registered)
         {
             return refuse();
+        }
+        if digest.is_some_and(|digest| intent.request_digest != digest) {
+            return SpokeResult::Reject(request_digest_mismatch());
         }
         let store = match self.tenant_store(&admitted).await {
             SpokeResult::Ok(store) => store,
@@ -2226,33 +2229,48 @@ impl MindKnowledgePort {
             SpokeResult::Ok(store) => store,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        // The replay answers before any pre-read: a lost response resolves from the original
-        // delete, and the same id aimed at another target is the conflict the gate raises.
-        match read_intent(&admitted.authority.pool, &admitted.principal, request_id).await {
-            SpokeResult::Ok(Some(intent)) => {
-                if intent.request_digest != digest {
-                    return SpokeResult::Reject(request_digest_mismatch());
-                }
-                let (receipt, _) = match crate::entry::receipt::receipt_of(
-                    &admitted.authority.pool,
-                    &store,
-                    &intent,
-                )
-                .await
-                {
-                    SpokeResult::Ok(answer) => answer,
-                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-                };
-                return deleted_from(receipt, document);
-            }
-            SpokeResult::Ok(None) => {}
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-        }
         let head = match store.head(document).await {
             Ok(head) => head,
             Err(_) => return storage_unavailable(),
         };
-        let Some(head) = head.filter(|head| !head.deleted) else {
+        // A retry that observes the tombstone (or no head at all) reconciles the request's intent
+        // instead of answering the uniform absence: the first call recorded the intent before it
+        // moved the head, so the same id and target replays its receipt, another id is a distinct
+        // delete and stays absent, and a different digest is a conflict — after the recorded
+        // request's Mind is authorized.
+        if head.as_ref().is_none_or(|head| head.deleted) {
+            return match self
+                .delete_replay(
+                    &admitted,
+                    &store,
+                    document,
+                    &registered,
+                    request_id,
+                    &digest,
+                )
+                .await
+            {
+                SpokeResult::Ok(Some(deleted)) => SpokeResult::Ok(deleted),
+                SpokeResult::Ok(None) => document_not_found(document),
+                SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+            };
+        }
+        match self
+            .delete_replay(
+                &admitted,
+                &store,
+                document,
+                &registered,
+                request_id,
+                &digest,
+            )
+            .await
+        {
+            SpokeResult::Ok(Some(deleted)) => return SpokeResult::Ok(deleted),
+            SpokeResult::Ok(None) => {}
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        }
+        let Some(head) = head else {
             return document_not_found(document);
         };
         let session = match bound_session(scope) {
@@ -2278,6 +2296,48 @@ impl MindKnowledgePort {
         };
         match crate::entry::gate::write(&admitted.authority.pool, &store, &request).await {
             SpokeResult::Ok(receipt) => deleted_from(receipt, document),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
+    }
+
+    /// The recorded delete one request id already holds, when it names this Mind and this target.
+    ///
+    /// `None` is a distinct request (a different id): its caller gets the uniform absence or a new
+    /// delete, never the first call's success. The recorded request's Mind and target are checked
+    /// before the digest, so a caller admitted elsewhere cannot distinguish an id there by digest.
+    async fn delete_replay(
+        &self,
+        admitted: &Admitted,
+        store: &mindcore_knowledge::store::GitDocumentStore,
+        document: &DocumentRef,
+        registered: &str,
+        request_id: &str,
+        digest: &str,
+    ) -> SpokeResult<Option<DeletedDocument>> {
+        let intent =
+            match read_intent(&admitted.authority.pool, &admitted.principal, request_id).await {
+                SpokeResult::Ok(Some(intent)) => intent,
+                SpokeResult::Ok(None) => return SpokeResult::Ok(None),
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            };
+        if intent
+            .targets
+            .iter()
+            .any(|target| target.collection != registered)
+        {
+            return refuse();
+        }
+        if intent.request_digest != digest {
+            return SpokeResult::Reject(request_digest_mismatch());
+        }
+        let (receipt, _) =
+            match crate::entry::receipt::receipt_of(&admitted.authority.pool, store, &intent).await
+            {
+                SpokeResult::Ok(answer) => answer,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            };
+        match deleted_from(receipt, document) {
+            SpokeResult::Ok(deleted) => SpokeResult::Ok(Some(deleted)),
             SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
         }
     }
