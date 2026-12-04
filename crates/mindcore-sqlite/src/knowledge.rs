@@ -1394,12 +1394,13 @@ impl RoutedKnowledgeStore {
         // The page steps one revision at a time and each step is covered by the first saved
         // checkpoint at or above it. A checkpoint the disclosure predicate hides conceals the
         // revisions it covers, so the scan continues until the page fills or passes the live
-        // revision. Checkpoints arrive in page-sized batches, keyed by revision.
+        // revision. Checkpoints arrive in page-sized batches, keyed by revision, and a batch's
+        // payload is decoded only when its coverage reaches the scan.
         let mut revisions = Vec::new();
         let mut revision = start;
         let mut fetched_through = i64::try_from(start).unwrap_or(i64::MAX);
         let mut exhausted = false;
-        let mut covering: VecDeque<(i64, Option<String>, bool)> = VecDeque::new();
+        let mut covering: VecDeque<(i64, String, Option<(Option<String>, bool)>)> = VecDeque::new();
         while revision <= live && (revisions.len() as u64) < limit {
             while covering
                 .front()
@@ -1431,16 +1432,12 @@ impl RoutedKnowledgeStore {
                 if let Some((last, _)) = batch.last() {
                     fetched_through = last.saturating_add(1);
                 }
-                for (at, payload) in &batch {
-                    let (created_at, shown) = match checkpoint_metadata(payload, scope) {
-                        SpokeResult::Ok(metadata) => metadata,
-                        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-                    };
-                    covering.push_back((*at, created_at, shown));
+                for (at, payload) in batch {
+                    covering.push_back((at, payload, None));
                 }
                 continue;
             }
-            let Some((_, created_at, shown)) = covering.front() else {
+            let Some((_, payload, metadata)) = covering.front_mut() else {
                 // No saved checkpoint at or above this revision: the live row covers it, and
                 // admission already kept that row visible to this caller.
                 revisions.push(HistoryRevisionEntry {
@@ -1450,6 +1447,16 @@ impl RoutedKnowledgeStore {
                 revision += 1;
                 continue;
             };
+            if metadata.is_none() {
+                let decoded = match checkpoint_metadata(payload, scope) {
+                    SpokeResult::Ok(decoded) => decoded,
+                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                };
+                *metadata = Some(decoded);
+            }
+            let (created_at, shown) = metadata
+                .as_ref()
+                .expect("the covering checkpoint was just decoded");
             if *shown {
                 revisions.push(HistoryRevisionEntry {
                     revision,
