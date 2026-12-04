@@ -323,8 +323,9 @@ does not stage: the answer is the receipt (`tenant-authority.md` §3, the put re
 `in_flight` answer that came from row 4 of `## 2.2` — a decided batch without a settled record — is
 settled first: the replay branch runs `entry::sweep::settle_tenant` once — the same fenced entry a
 sweeper pass uses (`## 2.6`) — and re-runs the decider, so a caller's own replay completes its batch
-instead of waiting for a sweeper pass. A fence another writer holds leaves that decision for the
-next pass; it is never settled without the fence. The decider itself never mutates; the settlement
+instead of waiting for a sweeper pass. The foreground replay waits for the fence; a background pass
+that cannot take it skips and leaves the decision for the next pass. It is never settled without the
+fence. The decider itself never mutates; the settlement
 is the store's, and the receipt write it enables is I2.
 
 #### 2.5 Operation ids

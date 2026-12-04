@@ -884,8 +884,8 @@ async fn settle_receipt(
 /// without one gets no pass at all, and its in-flight answer stands.
 ///
 /// The pass moves heads, so it takes the fence: a guarded write's head check and commit see one
-/// head whether a publish, a retry or a sweep settles. A held fence leaves the decision to the next
-/// pass — the answer stays in-flight, never a write that silently advanced.
+/// head whether a publish, a retry or a sweep settles. The foreground replay waits for the fence;
+/// a background pass that cannot take it skips and leaves the decision to the next pass.
 ///
 /// shortcut: the pass itself still covers every decision, because §2.4 calls for one
 /// `settle_pending()` once the replayed request owns a pending decision; upgrade when a
@@ -2295,6 +2295,7 @@ mod tests {
         // The pass takes the fence now; if the release came after its short patience it skipped
         // the settlement instead, so a later pass is the one that settles.
         let mut report = pass.await.expect("the pass");
+        assert_eq!(report.failures, 0, "{report:?}");
         if report.settled.is_empty() {
             report = sweeper.run_pass(&stop).await.expect("the settling pass");
         }
