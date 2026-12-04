@@ -517,10 +517,11 @@ async fn dropping_the_derived_set_leaves_authoritative_rows_untouched() {
             .expect("seed an authoritative row");
     }
     sqlx::query(
-        "INSERT INTO write_intents (principal_id, request_id, session_id, request_digest, tool, \
-         compiler, targets, dependencies, state, lease_expires_at, created_at, updated_at) \
-         VALUES ('p1', 'r1', 's1', ?1, 'knowledge-port', ?2, ?3, '[]', 'staging', 'now', 'now', \
-         'now')",
+        "INSERT INTO write_intents (collection, principal_id, request_id, session_id, \
+         request_digest, tool, compiler, targets, dependencies, state, lease_expires_at, \
+         created_at, updated_at) \
+         VALUES ('c1', 'p1', 'r1', 's1', ?1, 'knowledge-port', ?2, ?3, '[]', 'staging', 'now', \
+         'now', 'now')",
     )
     .bind(DIGEST)
     .bind(COMPILER)

@@ -61,6 +61,13 @@ pub const SPAN_HANDLE_MISMATCH: &str = "SPAN_HANDLE_MISMATCH";
 pub const SPAN_TARGET_NOT_DOCUMENT: &str = "SPAN_TARGET_NOT_DOCUMENT";
 /// `details.reason` of a namespace member this carrier does not write.
 pub const MEMBER_UNSUPPORTED: &str = "MEMBER_UNSUPPORTED";
+/// `details.reason` of an outline cursor sent without the `l1` layer it continues.
+pub const OUTLINE_CURSOR_REQUIRES_L1: &str = "OUTLINE_CURSOR_REQUIRES_L1";
+/// `details.reason` of an `l0`+`l1` request carrying a cursor: the card is the head and the
+/// outline a pinned version, so one answer cannot carry both.
+pub const OUTLINE_CURSOR_MIXED_SELECTION: &str = "OUTLINE_CURSOR_MIXED_SELECTION";
+/// `details.reason` of a cursor naming a document this list does not serve.
+pub const OUTLINE_CURSOR_TARGET_ABSENT: &str = "OUTLINE_CURSOR_TARGET_ABSENT";
 
 /// One requested view layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

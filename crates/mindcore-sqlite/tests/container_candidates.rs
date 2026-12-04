@@ -3,13 +3,16 @@
 //! children, in keyset order, and only the requested window.
 
 use std::num::NonZeroU64;
+use std::str::FromStr;
 
 use tempfile::TempDir;
 
 use mindcore_sqlite::candidate_versions_in_container;
 use mindcore_sqlite::{write_entry, MindStore};
 use spoke_operations::SpokeResult;
-use spoke_schemas::knowledge_entry::{KnowledgeEntryBody, KnowledgeEntryCanonicalName};
+use spoke_schemas::knowledge_entry::{
+    KnowledgeEntryBody, KnowledgeEntryCanonicalName, KnowledgeEntryDisclosure, KnowledgeEntryOwner,
+};
 use spoke_schemas::KnowledgeEntry;
 
 const COLLECTION: &str = "mind:wren";
@@ -34,6 +37,45 @@ fn entry(entry_id: &str) -> KnowledgeEntry {
         status: "confirmed".to_owned(),
         updated_at: None,
     }
+}
+
+async fn insert(pool: &sqlx::SqlitePool, entry_id: &str, path: &str, hidden: bool) {
+    let mut entry = entry(entry_id);
+    if hidden {
+        entry.disclosure =
+            Some(KnowledgeEntryDisclosure::from_str("owner-private").expect("a disclosure"));
+        entry.owner = Some(KnowledgeEntryOwner::try_from("someone-else").expect("an owner"));
+    }
+    let mut tx = pool.begin().await.expect("begin");
+    ok(
+        write_entry(&mut tx, COLLECTION, entry, None).await,
+        "the disclosure row",
+    );
+    tx.commit().await.expect("commit the entry");
+    sqlx::query(
+        "INSERT INTO documents \
+         (collection, entry_id, path, version, commit_sha, compiler, section_count, span_digest) \
+         VALUES (?, ?, ?, 1, ?, 'canonical-knowledge/2', 0, ?)",
+    )
+    .bind(COLLECTION)
+    .bind(entry_id)
+    .bind(path)
+    .bind("a".repeat(40))
+    .bind("b".repeat(32))
+    .execute(pool)
+    .await
+    .expect("the projected document");
+    sqlx::query(
+        "INSERT INTO document_index \
+         (collection, entry_id, title, summary, tokens, kind, tags, byte_size) \
+         VALUES (?, ?, ?, '', '{}', NULL, '[]', 0)",
+    )
+    .bind(COLLECTION)
+    .bind(entry_id)
+    .bind(entry_id)
+    .execute(pool)
+    .await
+    .expect("the document index row");
 }
 
 fn ok<T>(result: SpokeResult<T>, context: &str) -> T {
@@ -146,4 +188,105 @@ async fn the_candidate_query_loads_only_the_target_container_and_window() {
         vec!["spec.other"],
     );
     tx.commit().await.expect("commit the read");
+}
+
+/// QC1-09: disclosure is decided after the raw page. Hidden children cannot fill the requested
+/// window, and a raw page that ends inside hidden rows cannot stop the scan while visible direct
+/// children remain.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hidden_children_neither_fill_nor_stop_the_admitted_window() {
+    let dir = TempDir::new().expect("temporary root");
+    let store = MindStore::open(&dir.path().join("authority.sqlite3"))
+        .await
+        .expect("a migrated store");
+    let pool = store.pool();
+
+    // 32 hidden direct children sort ahead of every visible one: the raw page is all hidden.
+    for index in 0..32 {
+        insert(
+            &pool,
+            &format!("spec.hidden{index:02}"),
+            &format!("docs/a-hidden{index:02}"),
+            true,
+        )
+        .await;
+    }
+    for index in 0..3 {
+        insert(
+            &pool,
+            &format!("spec.visible{index}"),
+            &format!("docs/z-visible{index}"),
+            false,
+        )
+        .await;
+    }
+
+    let mut tx = pool.begin().await.expect("the read transaction");
+    let first = ok(
+        candidate_versions_in_container(&mut tx, COLLECTION, PRINCIPAL, "docs", None, Some(1))
+            .await,
+        "a window after a full raw page of hidden children",
+    );
+    assert_eq!(
+        first
+            .iter()
+            .map(|candidate| candidate.document.entry_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["spec.visible0"],
+        "the scan crosses the hidden raw page to the first admitted child"
+    );
+    let all = ok(
+        candidate_versions_in_container(&mut tx, COLLECTION, PRINCIPAL, "docs", None, None).await,
+        "the whole container",
+    );
+    assert_eq!(
+        all.iter()
+            .map(|candidate| candidate.document.entry_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["spec.visible0", "spec.visible1", "spec.visible2"],
+        "no hidden child is admitted, with or without a limit"
+    );
+    tx.commit().await.expect("commit the read");
+
+    // A partial-hidden window: 16 hidden then 17 visible. `Some(17)` needs a second raw page.
+    for index in 0..16 {
+        insert(
+            &pool,
+            &format!("spec.ph{index:02}"),
+            &format!("docs/partial/a-hidden{index:02}"),
+            true,
+        )
+        .await;
+    }
+    for index in 0..17 {
+        insert(
+            &pool,
+            &format!("spec.pv{index:02}"),
+            &format!("docs/partial/z-visible{index:02}"),
+            false,
+        )
+        .await;
+    }
+    let mut tx = pool.begin().await.expect("the second read transaction");
+    let page = ok(
+        candidate_versions_in_container(
+            &mut tx,
+            COLLECTION,
+            PRINCIPAL,
+            "docs/partial",
+            None,
+            Some(17),
+        )
+        .await,
+        "a window that spans a hidden prefix and a second raw page",
+    );
+    assert_eq!(
+        page.len(),
+        17,
+        "every visible child is found across the raw pages"
+    );
+    assert!(page
+        .iter()
+        .all(|candidate| candidate.document.entry_id.starts_with("spec.pv")));
+    tx.commit().await.expect("commit the second read");
 }

@@ -201,9 +201,10 @@ async fn seed_authoritative(pool: &SqlitePool) {
             .expect("an authoritative row");
     }
     sqlx::query(
-        "INSERT INTO write_intents (principal_id, request_id, session_id, request_digest, tool, \
-         compiler, targets, dependencies, state, lease_expires_at, created_at, updated_at) \
-         VALUES ('p1', 'r1', 's1', ?1, 'knowledge-port', 'canonical-knowledge/2', \
+        "INSERT INTO write_intents (collection, principal_id, request_id, session_id, \
+         request_digest, tool, compiler, targets, dependencies, state, lease_expires_at, \
+         created_at, updated_at) \
+         VALUES ('mind_wren', 'p1', 'r1', 's1', ?1, 'knowledge-port', 'canonical-knowledge/2', \
          '[{\"collection\":\"mind_wren\",\"entry_id\":\"spec.a\"}]', '[]', 'staging', 'later', \
          'now', 'now')",
     )

@@ -2945,45 +2945,76 @@ pub async fn candidate_versions_in_container(
     use mindcore_spi::knowledge::{DocumentRef, DocumentVersion};
     use sqlx::Row;
 
-    let rows = match after {
-        Some((cursor_path, cursor_entry)) => {
-            sqlx::query(DISCLOSED_CONTAINER_HEADS_AFTER)
-                .bind(collection)
-                .bind(path)
-                .bind(cursor_path)
-                .bind(cursor_entry)
-                .bind(limit.unwrap_or(-1))
-                .fetch_all(&mut **transaction)
-                .await
+    // Disclosure is decided in Rust, after the raw page: scan bounded raw windows by their last
+    // raw key until the admitted window is full or the container's rows are exhausted. Hidden
+    // children can therefore neither fill a window nor stop the scan early.
+    let want = limit.map(|limit| limit.max(0) as usize);
+    if want == Some(0) {
+        return SpokeResult::Ok(Vec::new());
+    }
+    let raw_window = want.map(|want| want.max(32) as i64).unwrap_or(-1);
+    let mut cursor: Option<(String, String)> =
+        after.map(|(cursor_path, cursor_entry)| (cursor_path.to_owned(), cursor_entry.to_owned()));
+    let mut candidates = Vec::new();
+    loop {
+        let rows = match &cursor {
+            Some((cursor_path, cursor_entry)) => {
+                sqlx::query(DISCLOSED_CONTAINER_HEADS_AFTER)
+                    .bind(collection)
+                    .bind(path)
+                    .bind(cursor_path)
+                    .bind(cursor_entry)
+                    .bind(raw_window)
+                    .fetch_all(&mut **transaction)
+                    .await
+            }
+            None => {
+                sqlx::query(DISCLOSED_CONTAINER_HEADS)
+                    .bind(collection)
+                    .bind(path)
+                    .bind(raw_window)
+                    .fetch_all(&mut **transaction)
+                    .await
+            }
+        };
+        let rows = match rows {
+            Ok(rows) => rows,
+            Err(error) => {
+                return internal(format!("container candidates could not be read: {error}"));
+            }
+        };
+        if rows.is_empty() {
+            break;
         }
-        None => {
-            sqlx::query(DISCLOSED_CONTAINER_HEADS)
-                .bind(collection)
-                .bind(path)
-                .bind(limit.unwrap_or(-1))
-                .fetch_all(&mut **transaction)
-                .await
+        let raw_len = rows.len();
+        let last = rows.last().expect("a fetched window");
+        let next_cursor = (
+            last.get::<String, _>("path"),
+            last.get::<String, _>("entry_id"),
+        );
+        for row in &rows {
+            let payload: Option<String> = row.get("payload");
+            if !disclosed_to(payload.as_deref(), false, principal) {
+                continue;
+            }
+            candidates.push(DocumentVersion {
+                document: DocumentRef {
+                    collection: collection.to_owned(),
+                    entry_id: row.get("entry_id"),
+                },
+                version: row.get::<i64, _>("version").max(0) as u64,
+            });
+            if want == Some(candidates.len()) {
+                break;
+            }
         }
-    };
-    let rows = match rows {
-        Ok(rows) => rows,
-        Err(error) => {
-            return internal(format!("container candidates could not be read: {error}"));
+        if want == Some(candidates.len()) || want.is_none() {
+            break;
         }
-    };
-    let mut candidates = Vec::with_capacity(rows.len());
-    for row in rows {
-        let payload: Option<String> = row.get("payload");
-        if !disclosed_to(payload.as_deref(), false, principal) {
-            continue;
+        if raw_len < raw_window.max(1) as usize {
+            break;
         }
-        candidates.push(DocumentVersion {
-            document: DocumentRef {
-                collection: collection.to_owned(),
-                entry_id: row.get("entry_id"),
-            },
-            version: row.get::<i64, _>("version").max(0) as u64,
-        });
+        cursor = Some(next_cursor);
     }
     SpokeResult::Ok(candidates)
 }
@@ -3005,7 +3036,7 @@ ORDER BY d.entry_id";
 /// One container's live, projected direct children: the same disclosure filter, bounded to
 /// `path`'s immediate children and one ordered page.
 const DISCLOSED_CONTAINER_HEADS: &str = "\
-SELECT d.entry_id, d.version, e.payload \
+SELECT d.entry_id, d.path, d.version, e.payload \
 FROM documents d \
 JOIN knowledge_entries e \
   ON e.collection = d.collection AND e.entry_id = d.entry_id \
@@ -3021,7 +3052,7 @@ LIMIT ?3";
 
 /// The same container candidates after a `(path, entry_id)` keyset.
 const DISCLOSED_CONTAINER_HEADS_AFTER: &str = "\
-SELECT d.entry_id, d.version, e.payload \
+SELECT d.entry_id, d.path, d.version, e.payload \
 FROM documents d \
 JOIN knowledge_entries e \
   ON e.collection = d.collection AND e.entry_id = d.entry_id \

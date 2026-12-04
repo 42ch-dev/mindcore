@@ -133,6 +133,17 @@ and outline are filtered by the same SPOKE scope predicate as the rows — `entr
 synthesized card, outline or appended entry; an unsupported `span_handles`/`document_ref` selection
 is `MEMBER_UNSUPPORTED`.
 
+**An outline cursor is a pinned continuation.** `extensions.mindcore.outline_cursor` is
+`{document_ref: {collection, entry_id}, version, after}` — list-only, `l1`-only. It resumes that
+document's outline at exactly `version`, starting after section `after`, even when the head has
+advanced; the item's `revision` is that same pinned version, so the enclosing item and every handle
+describe one immutable version and the next page takes `outline.continuation` as its new `after`. A
+cursor without `l1` is `OUTLINE_CURSOR_REQUIRES_L1`; `l0` together with a cursor is
+`OUTLINE_CURSOR_MIXED_SELECTION`, because the card is the head while the cursor is a pin and one
+answer cannot carry both; a cursor naming a document the filtered list does not serve is
+`OUTLINE_CURSOR_TARGET_ABSENT`; and a pin no longer admitted by the layered read is refused rather
+than silently replaced by the head's first page.
+
 **Spans are pinned.** `port.knowledge.get` reads `span_handles` and answers `extensions.mindcore.spans`
 — text, section id, document version, byte range and digest per handle — hydrated at exactly the
 version the handle names, so a commit after the outline leaves the bytes at the pinned version and
@@ -155,7 +166,13 @@ takes `{scope_id, path, layers}` with `l0` and `l1` only: the derived L0 card an
 direct-child navigation (id, canonical path, kind, version, continuation), never a child body, never a
 fabricated container version and never the authorization fingerprint. The scope is required — a caller
 with several Minds has no default — and the call runs the knowledge face's own admission and
-`knowledge_read` grant. `l2` on a container is `VIEW_LAYER_UNSUPPORTED`.
+`knowledge_read` grant. `l2` on a container is `VIEW_LAYER_UNSUPPORTED`. The candidate scan is
+bounded to the requested container: direct children only, keyset by `(path, entry_id)`, and rows
+paged in bounded raw windows whose disclosure is applied after the page, so hidden children neither
+fill a requested window nor stop the scan before a later admitted child. The card's exact child
+count and kind aggregate over the container's **direct admitted children** — O(direct children) work
+per page, never a whole-collection scan; a container with very many children pays that aggregate
+until maintained per-container metadata replaces it.
 
 **The peer learns the features at hello.** A composed knowledge face writes
 `extensions.mindcore.features` into the manifest it signs: `knowledge.view_levels`,

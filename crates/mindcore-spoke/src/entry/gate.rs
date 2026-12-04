@@ -606,7 +606,7 @@ async fn steps(
             // the **authoritative** outcome: settlement can publish a target this call's pass
             // reported busy, and carrying the stale candidate outcome into I2 would record
             // `incomplete` for a document that has a head — and delete its claim.
-            settle_own_batch(pool, store, &operation).await;
+            ok!(settle_own_batch(pool, store, &operation).await);
             match store.has_batch(&operation) {
                 Ok(false) => {}
                 Ok(true) => return SpokeResult::Ok(Receipt::InFlight),
@@ -1176,7 +1176,7 @@ async fn settle_receipt(
             },
             Err(_) => operation,
         };
-        settle_own_batch(pool, store, &operation).await;
+        ok!(settle_own_batch(pool, store, &operation).await);
     }
     let answer = receipt::receipt(
         pool,
@@ -1208,11 +1208,21 @@ async fn settle_receipt(
 /// shortcut: the pass itself still covers every decision, because §2.4 calls for one
 /// `settle_pending()` once the replayed request owns a pending decision; upgrade when a
 /// per-operation settlement entry point exists on the store.
-async fn settle_own_batch(pool: &SqlitePool, store: &GitDocumentStore, operation: &OperationId) {
+async fn settle_own_batch(
+    pool: &SqlitePool,
+    store: &GitDocumentStore,
+    operation: &OperationId,
+) -> SpokeResult<()> {
     if !matches!(store.has_batch(operation), Ok(true)) {
-        return;
+        return SpokeResult::Ok(());
     }
-    let _ = super::sweep::settle_tenant(pool, store, super::sweep::FenceWait::Wait).await;
+    // A settlement failure is this call's answer: the decision's I2 row did not stand, so a
+    // success receipt here would hide a failed durable write from the caller. The settled Git
+    // record is not an answer either — the next read repairs the row.
+    match super::sweep::settle_tenant(pool, store, super::sweep::FenceWait::Wait).await {
+        Ok(_) => SpokeResult::Ok(()),
+        Err(reject) => SpokeResult::Reject(reject),
+    }
 }
 
 /// The settled record's outcomes, in the intent's target order (§2.3).
@@ -3398,6 +3408,39 @@ mod tests {
             );
         }
         let _ = request;
+    }
+
+    // QC3-05: a batch's decision settlement failure is the call's answer, never a success the
+    // caller cannot tell from a clean write. The publication stands; the I2 row does not.
+    #[tokio::test]
+    async fn a_batch_whose_settlement_fails_refuses_instead_of_succeeding() {
+        let fixture = fixture().await;
+        faults::arm("gate-i2:peer.acme/req-batch-settle");
+        let request = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-batch-settle",
+            request_digest: &digest(77),
+            tool: "knowledge-port",
+            targets: vec![
+                target("spec.a", None, &document(PATH_A, "part", "A.")),
+                target("spec.b", None, &document("docs/spec.b", "part", "B.")),
+            ],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        let reject = expect_reject(
+            gate(&fixture, &request).await,
+            "the failed batch settlement",
+        );
+        assert_eq!(
+            reject.code,
+            SpokeRejectCode::InternalError,
+            "the settlement's I2 failure answers INTERNAL_ERROR: {reject:?}"
+        );
+        // The publication itself is durable: the refusal is about the settlement, not the heads.
+        assert_eq!(head(&fixture, "spec.a").await.expect("head a").version, 1);
+        assert_eq!(head(&fixture, "spec.b").await.expect("head b").version, 1);
     }
 
     // F6 (I2 half): the gate's step-7 write fails. §2.3 requires the write itself to answer

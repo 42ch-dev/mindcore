@@ -3285,6 +3285,22 @@ impl ScopedKnowledgePort for MindKnowledgePort {
                 Some(details),
             );
         }
+        if carrier.outline_cursor.is_some() {
+            if !carrier.wants(ViewLayer::L1) {
+                return named_refusal(
+                    carrier::OUTLINE_CURSOR_REQUIRES_L1,
+                    "an outline cursor continues an l1 outline",
+                );
+            }
+            // The card is derived from the head and the outline from the cursor's pinned version:
+            // one answer cannot carry both coherently.
+            if carrier.wants(ViewLayer::L0) {
+                return named_refusal(
+                    carrier::OUTLINE_CURSOR_MIXED_SELECTION,
+                    "a cursor request serves l1 only; l0 would describe another version",
+                );
+            }
+        }
         let admitted = match self.authorize(scope, &[KNOWLEDGE_READ]).await {
             SpokeResult::Ok(admitted) => admitted,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -3316,6 +3332,7 @@ impl ScopedKnowledgePort for MindKnowledgePort {
             .enumerate()
             .map(|(index, entry)| (entry.entry_id.clone(), index))
             .collect();
+        let mut cursor_consumed = false;
         for card in cards {
             // The layered read admits by grant, read set and disclosure; the scope predicate
             // (`entry_ids`, `entry_types`, `source_id`, `viewpoint`) is applied here, on the
@@ -3341,20 +3358,24 @@ impl ScopedKnowledgePort for MindKnowledgePort {
                 payload.layers.push(ViewLayer::L0.as_str());
                 payload.card = Some(card.clone());
             }
+            let pinned_version = carrier.outline_cursor.as_ref().and_then(|cursor| {
+                (cursor.document_ref.collection == collection
+                    && cursor.document_ref.entry_id == card.entry_id)
+                    .then_some(cursor.version)
+            });
+            if pinned_version.is_some() {
+                cursor_consumed = true;
+            }
             if carrier.wants(ViewLayer::L1) {
                 // A list-only cursor resumes one document's outline at the exact version it names,
                 // even when the head advanced: a stale cursor never silently returns the new
                 // head's first page. The pinned version is re-admitted by `outline`, so a pin no
                 // longer admitted is an explicit refusal.
-                let (outline_version, after) = match carrier.outline_cursor.as_ref() {
-                    Some(cursor)
-                        if cursor.document_ref.collection == collection
-                            && cursor.document_ref.entry_id == card.entry_id =>
-                    {
-                        (cursor.version, Some(cursor.after))
-                    }
-                    _ => (card.version, None),
-                };
+                let (outline_version, after) =
+                    match (pinned_version, carrier.outline_cursor.as_ref()) {
+                        (Some(version), Some(cursor)) => (version, Some(cursor.after)),
+                        _ => (card.version, None),
+                    };
                 let outline = match layered
                     .outline(&collection, &card.entry_id, outline_version, after, B_L1)
                     .await
@@ -3367,7 +3388,7 @@ impl ScopedKnowledgePort for MindKnowledgePort {
             }
             match rows.get(&card.entry_id).copied() {
                 Some(index) => {
-                    entries[index].revision = Some(card.version);
+                    entries[index].revision = Some(pinned_version.unwrap_or(card.version));
                     if let SpokeResult::Reject(reject) =
                         carrier::attach(&mut entries[index], payload)
                     {
@@ -3375,6 +3396,9 @@ impl ScopedKnowledgePort for MindKnowledgePort {
                     }
                 }
                 None => {
+                    if let Some(version) = pinned_version {
+                        document.revision = Some(version);
+                    }
                     if let SpokeResult::Reject(reject) = carrier::attach(&mut document, payload) {
                         return SpokeResult::Reject(reject);
                     }
@@ -3382,6 +3406,12 @@ impl ScopedKnowledgePort for MindKnowledgePort {
                     entries.push(document);
                 }
             }
+        }
+        if carrier.outline_cursor.is_some() && !cursor_consumed {
+            return named_refusal(
+                carrier::OUTLINE_CURSOR_TARGET_ABSENT,
+                "the cursor names a document this list does not serve",
+            );
         }
         SpokeResult::Ok(entries)
     }

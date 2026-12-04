@@ -324,9 +324,10 @@ to re-fence:
   attempt (transaction I1′ sets `attempt`, `attempt_seq + 1`, `lease_expires_at`, `state='staging'`);
 - the intent's `attempt` is already revoked: staging proceeds under a new attempt directly.
 
-I1′ is one `UPDATE` guarded by `WHERE state <> 'settled' AND attempt_seq = ?` (the value the retry
-read), so a concurrent retry, the sweeper and this retry cannot both advance the same request. The
-loser re-reads and re-decides from row 2 of `## 2.2`.
+I1′ is one `UPDATE` guarded by the full intent identity and the observed sequence:
+`WHERE collection = ? AND principal_id = ? AND request_id = ? AND state <> 'settled' AND attempt_seq = ?`
+(the value the retry read), so a concurrent retry, the sweeper and this retry cannot both advance the
+same request. The loser re-reads and re-decides from row 2 of `## 2.2`.
 
 A write whose `(collection, principal_id, request_id)` resolves to `in_flight`, `committed` or
 `incomplete`
@@ -628,7 +629,7 @@ Release is the ADR's order and is the same code the retry path calls:
 |---|--------|-----------------------|
 | R1 | `store.discard(attempt)`: rewrite `attempts/<a>` live→revoked (`MustExistAndMatch(live)`), or create it revoked when the attempt never reached `begin_attempt` | attempt revoked, staging refs still present, intent `staging`, claim reserved. A retry proceeds — the marker already reads revoked. |
 | R2 | staging refs deleted: `discard` does it on the live→revoked path, and `store.discard_staging(attempt)` does it on every later pass (idempotent, an empty set is success) | as R1; a later sweep pass re-runs R2 alone and then R3 |
-| R3 | transaction I3: `UPDATE write_intents SET state='released'` guarded by `collection=? AND principal_id=? AND request_id=? AND state='staging' AND attempt_seq=?`; `DELETE FROM knowledge_claims WHERE state='reserved' AND collection=? AND entry_id IN (targets of that collection)` | intent released, claim gone; nothing else to do |
+| R3 | transaction I3: `UPDATE write_intents SET state='released'` guarded by `collection=? AND principal_id=? AND request_id=? AND state='staging' AND attempt_seq=?`; per target `DELETE FROM knowledge_claims WHERE state='reserved' AND principal_id=? AND request_id=? AND collection=? AND entry_id=?` (the reservation owner's principal and request, plus the target) | intent released, claim gone; nothing else to do |
 
 R3 deletes a claim only after checking that the target has **no head** — not merely that the claim
 reads `reserved`. A reservation left behind by a crash between a published compare-and-swap and its

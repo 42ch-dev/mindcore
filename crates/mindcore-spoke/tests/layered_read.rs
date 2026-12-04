@@ -2976,6 +2976,67 @@ async fn a_truncated_outline_resumes_at_the_pinned_version() {
         String::from_utf8_lossy(&hydrated.bytes).contains("keep"),
         "the resumed handle hydrates the pinned section's text"
     );
+
+    // A second continuation keeps the same pinned version and advances again.
+    if let Some(next) = outline["continuation"].as_u64() {
+        let third = expect_ok(
+            port.list_scoped_knowledge_entries(&carrier_scope(
+                READER,
+                MIND,
+                json!({
+                    "view_levels": ["l1"],
+                    "outline_cursor": {
+                        "document_ref": { "collection": collection, "entry_id": "spec.big" },
+                        "version": 1,
+                        "after": next,
+                    }
+                }),
+            ))
+            .await,
+            "the successive continuation",
+        );
+        let outline = outline_of(&third, "spec.big");
+        let sections = outline["sections"].as_array().expect("successive sections");
+        assert_eq!(
+            sections[0]["position"].as_u64(),
+            Some(next),
+            "the successive resume starts where the previous page ended"
+        );
+        assert!(
+            sections
+                .iter()
+                .all(|section| section["handle"]["version"] == json!(1)),
+            "the successive page stays on the pinned version"
+        );
+        assert_eq!(listed(&third, "spec.big").revision, Some(1));
+    }
+
+    // The card describes the head and the outline the pin: one answer cannot carry both.
+    let mixed = port
+        .list_scoped_knowledge_entries(&carrier_scope(
+            READER,
+            MIND,
+            json!({
+                "view_levels": ["l0", "l1"],
+                "outline_cursor": {
+                    "document_ref": { "collection": collection, "entry_id": "spec.big" },
+                    "version": 1,
+                    "after": after,
+                }
+            }),
+        ))
+        .await;
+    match mixed {
+        SpokeResult::Reject(reject) => assert_eq!(
+            reject
+                .details
+                .as_ref()
+                .and_then(|details| details.get("reason"))
+                .and_then(Value::as_str),
+            Some("OUTLINE_CURSOR_MIXED_SELECTION")
+        ),
+        SpokeResult::Ok(_) => panic!("a cursor with l0 must refuse the mixed selection"),
+    }
 }
 
 /// QC1-08: a reprojection between the container's reads never mixes one page's snapshot: every
