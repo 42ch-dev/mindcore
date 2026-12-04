@@ -681,7 +681,7 @@ pub async fn run_story(label: &str) {
     assert_eq!(record_ids(&doubt_view.records), vec!["cog_hearsay"]);
     let doubt_value =
         mind_state_value(&doubt_view, "ms_wren_story").expect("render the doubt mind state");
-    expect_ok(validate_mind_state(&doubt_value), "doubt mind state");
+    expect_ok(validate_mind_state(&doubt_value, None), "doubt mind state");
     assert_eq!(doubt_value["holder_entry_id"], json!(carrier.entry_id));
     assert_holder_consistency(&doubt_value);
     let doubt_record = &doubt_view.records[0];
@@ -757,7 +757,7 @@ pub async fn run_story(label: &str) {
     );
     let revised_value =
         mind_state_value(&revised_view, "ms_wren_story").expect("render the revised mind state");
-    expect_ok(validate_mind_state(&revised_value), "revised mind state");
+    expect_ok(validate_mind_state(&revised_value, None), "revised mind state");
 
     let items = revised_value["cognition"]["items"]
         .as_array()

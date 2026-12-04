@@ -10,10 +10,10 @@ use spoke_operations::{
     validate_mind_state, CurrentViewPolicy, SpokeReject, SpokeResult,
 };
 use spoke_schemas::data::cognition::{
-    CognitionFilter, CognitionSelection, SelectionPolicyIdentity,
+    CognitionFilter, CognitionSelection, LineageCognitionRecord, SelectionPolicyIdentity,
 };
 use spoke_schemas::knowledge_entry::{KnowledgeEntryModulesKey, KnowledgeEntryModulesValue};
-use spoke_schemas::{CognitionRecord, KnowledgeEntry};
+use spoke_schemas::KnowledgeEntry;
 
 /// Module namespace of the current-view cognition carrier.
 const COGNITION_MODULE: &str = "cognition";
@@ -197,7 +197,7 @@ pub fn derive_mind_state(carrier: &KnowledgeEntry) -> Result<MindStateView, Mind
 
 /// Renders the SPOKE `MindState` wire value for a derived view; must pass `validate_mind_state`.
 pub fn mind_state_value(view: &MindStateView, mind_state_id: &str) -> Result<Value, MindError> {
-    let records: Vec<CognitionRecord> = view
+    let records: Vec<LineageCognitionRecord> = view
         .records
         .iter()
         .map(|record| serde_json::from_value(record.clone()))
@@ -227,7 +227,7 @@ pub fn mind_state_value(view: &MindStateView, mind_state_id: &str) -> Result<Val
         "cognition": projection,
         "extensions": {},
     });
-    if let SpokeResult::Reject(reject) = validate_mind_state(&envelope) {
+    if let SpokeResult::Reject(reject) = validate_mind_state(&envelope, None) {
         return Err(MindError::CarrierInvalid(format!(
             "mind_state rejected: {}",
             reject_text(&reject)
@@ -240,18 +240,20 @@ pub fn mind_state_value(view: &MindStateView, mind_state_id: &str) -> Result<Val
 struct LastCommitted;
 
 impl CurrentViewPolicy for LastCommitted {
-    fn select(&self, assessments: &[&CognitionRecord]) -> Option<String> {
+    fn select(&self, assessments: &[&LineageCognitionRecord]) -> Option<String> {
         assessments
             .last()
             .map(|record| record_id(record).to_string())
     }
 }
 
-fn record_id(record: &CognitionRecord) -> &str {
+fn record_id(record: &LineageCognitionRecord) -> &str {
     match record {
-        CognitionRecord::BeliefRecord(record) => record.record_id.as_str(),
-        CognitionRecord::EpistemicAssessment(record) => record.record_id.as_str(),
-        CognitionRecord::PerceptionRecord(record) => record.record_id.as_str(),
+        LineageCognitionRecord::BeliefRecordWithLineage(record) => record.record_id.as_str(),
+        LineageCognitionRecord::EpistemicAssessmentWithLineage(record) => {
+            record.record_id.as_str()
+        }
+        LineageCognitionRecord::PerceptionRecordWithLineage(record) => record.record_id.as_str(),
     }
 }
 
