@@ -10,9 +10,11 @@
 //! **One direct-child rule, two carriers.** The served container page is queried by SQL, not here:
 //! the direct-child predicate in `crates/mindcore-sqlite/src/knowledge.rs`
 //! (`DISCLOSED_CONTAINER_HEADS` and its `_AFTER` continuation twin) is the authoritative page-query
-//! rule, applied inside the indexed `(collection, path, entry_id)` range. The composing side here —
-//! [`Derivation::of`] and the `under` predicate it filters with — remains the rule a view's card and
-//! summary come from, and the served page's rows are that same one-level set.
+//! rule, applied inside the indexed `(collection, path, entry_id)` range.
+//! `served_knowledge.rs::ServedLayeredRead::container` composes the served card, its summary and
+//! its rows from that query. [`Derivation::of`] and the `under` predicate it filters with are the
+//! composing rule on the test side: no production caller reaches them, and neither the served card
+//! nor its summary comes from here.
 //!
 //! **Order** (§2.2): the visible child set, then the path-derived metadata and the constraints the
 //! children declare, then the deterministic summary — a function of the two before it, with no model
