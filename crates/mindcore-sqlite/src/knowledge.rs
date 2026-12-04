@@ -3044,7 +3044,8 @@ WHERE d.collection = ?1 \
   AND e.payload IS NOT NULL \
   AND e.revoked_at IS NULL \
   AND e.superseded_by IS NULL \
-  AND substr(d.path, 1, length(?2) + 1) = ?2 || '/' \
+  AND d.path > ?2 || '/' \
+  AND d.path < ?2 || '0' \
   AND length(d.path) > length(?2) + 1 \
   AND instr(substr(d.path, length(?2) + 2), '/') = 0 \
 ORDER BY d.path, d.entry_id \
@@ -3060,7 +3061,8 @@ WHERE d.collection = ?1 \
   AND e.payload IS NOT NULL \
   AND e.revoked_at IS NULL \
   AND e.superseded_by IS NULL \
-  AND substr(d.path, 1, length(?2) + 1) = ?2 || '/' \
+  AND d.path > ?2 || '/' \
+  AND d.path < ?2 || '0' \
   AND length(d.path) > length(?2) + 1 \
   AND instr(substr(d.path, length(?2) + 2), '/') = 0 \
   AND (d.path > ?3 OR (d.path = ?3 AND d.entry_id > ?4)) \

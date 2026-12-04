@@ -275,18 +275,30 @@ impl Harness {
     /// Publish one update at an explicit base: the head advances without touching the disclosure
     /// row, which is what a resumable pinned outline must survive.
     async fn publish_update(&self, collection: &str, entry_id: &str, base: u64, marker: &str) {
+        let bytes = bytes(entry_id, marker);
+        self.publish_update_bytes(collection, entry_id, base, &bytes)
+            .await;
+    }
+
+    /// Publish explicit bytes at an explicit base, so a test can change the next head's metadata.
+    async fn publish_update_bytes(
+        &self,
+        collection: &str,
+        entry_id: &str,
+        base: u64,
+        bytes: &[u8],
+    ) {
         let document = DocumentRef {
             collection: collection.to_owned(),
             entry_id: entry_id.to_owned(),
         };
         let attempt = self.store.begin_attempt().await.expect("an attempt");
-        let bytes = bytes(entry_id, marker);
         let staged = self
             .store
             .stage(StageRequest {
                 document: &document,
                 path: &format!("docs/{entry_id}.md"),
-                bytes: &bytes,
+                bytes,
                 expected_base: Some(base),
                 attempt: &attempt,
             })
@@ -1076,6 +1088,7 @@ async fn a_document_outline_is_budgeted_resumable_and_hydratable() {
             oversized: true,
             handle: first.sections[0].handle.clone(),
         }),
+        document: None,
         truncated: true,
         omitted: 39,
         continuation: Some(1),
@@ -2906,6 +2919,11 @@ async fn a_truncated_outline_resumes_at_the_pinned_version() {
     );
     let outline = outline_of(&first, "spec.big");
     assert_eq!(outline["truncated"], json!(true));
+    // The version the server advertises is the one a client continues; the test uses that value,
+    // not a hardcoded version.
+    let advertised = listed(&first, "spec.big")
+        .revision
+        .expect("the served item advertises its version");
     let after = outline["continuation"]
         .as_u64()
         .expect("a truncated outline carries a continuation");
@@ -2919,8 +2937,12 @@ async fn a_truncated_outline_resumes_at_the_pinned_version() {
 
     // The head advances between the page and the resume: the cursor must continue the pinned
     // version, never silently answer the new head's first page.
+    // The new head renames the document and changes its summary and tags. A resume of the
+    // advertised version must describe that version, never the head it no longer is.
+    let next_body = "---\ncanonical_path: docs/spec.big.new.md\nsummary: the new head\n\
+                     tags: [new]\n---\n\n# Big\n\n## fresh {#fresh kind=policy}\n\nkeep 0 days.\n";
     harness
-        .publish_update(&collection, "spec.big", 1, "two")
+        .publish_update_bytes(&collection, "spec.big", advertised, next_body.as_bytes())
         .await;
     harness.project(&collection).await;
 
@@ -2932,7 +2954,7 @@ async fn a_truncated_outline_resumes_at_the_pinned_version() {
                 "view_levels": ["l1"],
                 "outline_cursor": {
                     "document_ref": { "collection": collection, "entry_id": "spec.big" },
-                    "version": 1,
+                    "version": advertised,
                     "after": after,
                 }
             }),
@@ -2954,7 +2976,7 @@ async fn a_truncated_outline_resumes_at_the_pinned_version() {
     assert!(
         sections
             .iter()
-            .all(|section| section["handle"]["version"] == json!(1)),
+            .all(|section| section["handle"]["version"] == json!(advertised)),
         "every resumed handle stays on the pinned version"
     );
 
@@ -2971,7 +2993,7 @@ async fn a_truncated_outline_resumes_at_the_pinned_version() {
             .await,
         "the resumed hydration",
     );
-    assert_eq!(hydrated.handle.version, 1);
+    assert_eq!(hydrated.handle.version, advertised);
     assert!(
         String::from_utf8_lossy(&hydrated.bytes).contains("keep"),
         "the resumed handle hydrates the pinned section's text"
@@ -2987,7 +3009,7 @@ async fn a_truncated_outline_resumes_at_the_pinned_version() {
                     "view_levels": ["l1"],
                     "outline_cursor": {
                         "document_ref": { "collection": collection, "entry_id": "spec.big" },
-                        "version": 1,
+                        "version": advertised,
                         "after": next,
                     }
                 }),
@@ -3005,10 +3027,10 @@ async fn a_truncated_outline_resumes_at_the_pinned_version() {
         assert!(
             sections
                 .iter()
-                .all(|section| section["handle"]["version"] == json!(1)),
+                .all(|section| section["handle"]["version"] == json!(advertised)),
             "the successive page stays on the pinned version"
         );
-        assert_eq!(listed(&third, "spec.big").revision, Some(1));
+        assert_eq!(listed(&third, "spec.big").revision, Some(advertised));
     }
 
     // The card describes the head and the outline the pin: one answer cannot carry both.
@@ -3020,7 +3042,7 @@ async fn a_truncated_outline_resumes_at_the_pinned_version() {
                 "view_levels": ["l0", "l1"],
                 "outline_cursor": {
                     "document_ref": { "collection": collection, "entry_id": "spec.big" },
-                    "version": 1,
+                    "version": advertised,
                     "after": after,
                 }
             }),

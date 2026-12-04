@@ -356,7 +356,7 @@ async fn a_database_that_applied_0006_takes_0007_and_0008() {
             .expect("read the applied versions after the open");
     assert_eq!(
         applied,
-        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18],
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19],
         "everything appended after the base applied"
     );
     // The table 0007 adds exists and starts empty.
@@ -444,7 +444,7 @@ async fn a_database_that_applied_0007_takes_0008() {
             .expect("read the applied versions after the open");
     assert_eq!(
         applied,
-        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18],
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19],
         "everything appended after the base applied"
     );
 

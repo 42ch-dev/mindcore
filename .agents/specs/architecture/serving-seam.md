@@ -117,7 +117,7 @@ exception to the single-boundary rule, and it is a routing exception, not a seco
 **One namespace, one shape.** The read carriers ride `scope.extensions.mindcore`, the same product
 namespace the write path carries its intent in. `validate_admission_scope` admits exactly two
 namespaces on a scope: the caller binding `mindcore_caller` and `mindcore` with its closed member set
-`view_levels`, `span_handles`, `document_ref`. Every other namespace, and every other member inside
+`view_levels`, `span_handles`, `document_ref`, `outline_cursor`. Every other namespace, and every other member inside
 either one, is `INVALID_INPUT` before a statement runs; `mindcore` values are checked as a shape only
 and the protocol adapter refuses a layer, handle or reference it cannot serve by name. A no-hint scope
 is admitted and answered exactly as before, so the carriers are additive.
@@ -166,13 +166,15 @@ takes `{scope_id, path, layers}` with `l0` and `l1` only: the derived L0 card an
 direct-child navigation (id, canonical path, kind, version, continuation), never a child body, never a
 fabricated container version and never the authorization fingerprint. The scope is required — a caller
 with several Minds has no default — and the call runs the knowledge face's own admission and
-`knowledge_read` grant. `l2` on a container is `VIEW_LAYER_UNSUPPORTED`. The candidate scan is
-bounded to the requested container: direct children only, keyset by `(path, entry_id)`, and rows
-paged in bounded raw windows whose disclosure is applied after the page, so hidden children neither
-fill a requested window nor stop the scan before a later admitted child. The card's exact child
-count and kind aggregate over the container's **direct admitted children** — O(direct children) work
-per page, never a whole-collection scan; a container with very many children pays that aggregate
-until maintained per-container metadata replaces it.
+`knowledge_read` grant. `l2` on a container is `VIEW_LAYER_UNSUPPORTED`. The candidate scan is one
+indexed `(collection, path, entry_id)` range over the requested container's subtree (migration
+0019), never the whole collection; the direct-child predicate excludes descendants inside that
+range, the keyset is `(path, entry_id)`, and rows are paged in bounded raw windows whose disclosure
+is applied after the page, so hidden children neither fill a requested window nor stop the scan
+before a later admitted child. The card's exact child count and kind aggregate over the container's
+**direct admitted children** once per container call — O(direct children), not the page or the
+collection; a container with very many children pays that aggregate until maintained per-container
+metadata replaces it.
 
 **The peer learns the features at hello.** A composed knowledge face writes
 `extensions.mindcore.features` into the manifest it signs: `knowledge.view_levels`,

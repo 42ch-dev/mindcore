@@ -1573,6 +1573,19 @@ pub struct OutlineView {
     pub omitted: usize,
     /// The position the next call starts at, after the last emitted or skipped entry.
     pub continuation: Option<usize>,
+    /// The pinned version's own metadata when the projection no longer holds it: the section rows
+    /// are then compiled from the pin's bytes, and the enclosing item must describe that version,
+    /// not the head card. Internal to a served answer; the item carries the fields.
+    #[serde(skip)]
+    pub document: Option<OutlineDocument>,
+}
+
+/// The version metadata compiled from a pinned document's bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutlineDocument {
+    pub canonical_name: String,
+    pub summary: String,
+    pub tags: Vec<String>,
 }
 
 /// L0 cards for one collection, bound to the caller's admitted `(entry, version)` pairs.
@@ -2166,12 +2179,12 @@ impl ServedLayeredRead {
             Vec::new()
         };
         tx.commit().await.map_err(|_| read_unavailable())?;
-        let sections: Vec<PinnedSection> = if rows.is_empty() {
+        let (sections, document): (Vec<PinnedSection>, Option<OutlineDocument>) = if rows.is_empty()
+        {
             // The projection does not hold the pinned version (an older pin, or a reprojection
             // that moved the head): compile the pinned bytes, so the answer is always the pin's
-            // own outline and never a newer version's rows under the old handles.
-            // The pin is not the projected head: compile the pinned bytes, so an admitted older
-            // version still answers its own outline instead of an empty one.
+            // own outline and never a newer version's rows under the old handles. The same
+            // compilation names the pin's metadata, so a resumed item never wears the head's.
             let bytes = self
                 .documents
                 .blob(&DocumentVersion {
@@ -2182,8 +2195,13 @@ impl ServedLayeredRead {
                     version,
                 })
                 .await?;
-            mindcore_knowledge::CanonicalCompiler
-                .compile(&bytes)?
+            let compiled = mindcore_knowledge::CanonicalCompiler.compile(&bytes)?;
+            let document = compiled.metadata.as_ref().map(|metadata| OutlineDocument {
+                canonical_name: metadata.canonical_path.clone(),
+                summary: metadata.summary.clone(),
+                tags: metadata.tags.clone(),
+            });
+            let sections = compiled
                 .sections
                 .iter()
                 .map(|section| PinnedSection {
@@ -2194,18 +2212,22 @@ impl ServedLayeredRead {
                     byte_end: section.span.end as u64,
                     span_digest: section.span_digest.clone(),
                 })
-                .collect()
+                .collect();
+            (sections, document)
         } else {
-            rows.into_iter()
-                .map(|row| PinnedSection {
-                    section_id: row.get("section_id"),
-                    kind: row.get("kind"),
-                    title: row.get("title"),
-                    byte_start: row.get::<i64, _>("byte_start").max(0) as u64,
-                    byte_end: row.get::<i64, _>("byte_end").max(0) as u64,
-                    span_digest: row.get("span_digest"),
-                })
-                .collect()
+            (
+                rows.into_iter()
+                    .map(|row| PinnedSection {
+                        section_id: row.get("section_id"),
+                        kind: row.get("kind"),
+                        title: row.get("title"),
+                        byte_start: row.get::<i64, _>("byte_start").max(0) as u64,
+                        byte_end: row.get::<i64, _>("byte_end").max(0) as u64,
+                        span_digest: row.get("span_digest"),
+                    })
+                    .collect(),
+                None,
+            )
         };
         let total = sections.len();
         let start = after.unwrap_or(0).min(total);
@@ -2241,6 +2263,7 @@ impl ServedLayeredRead {
             truncated: take < remaining,
             omitted: remaining - take,
             continuation: (take < remaining).then_some(start + take),
+            document: document.clone(),
         };
         let take = fit_prefix(remaining, budget, envelope, |index| {
             encoded_len(&entries[index])
@@ -2267,6 +2290,7 @@ impl ServedLayeredRead {
             truncated: true,
             omitted: remaining - 1,
             continuation: Some(start + 1),
+            document: document.clone(),
         };
         let size = serde_json::to_vec(&view)
             .map_err(|_| KnowledgeError::ProviderFailed("a layer page".into()))?
@@ -2477,10 +2501,12 @@ impl MindKnowledgePort {
         };
         match crate::entry::gate::write(&admitted.authority.pool, &store, &request).await {
             SpokeResult::Ok(receipt) => deleted_from(&store, receipt, document).await,
-            SpokeResult::Reject(reject) => {
+            SpokeResult::Reject(reject) if delete_target_race(&reject) => {
                 // Another request may have deleted the target between the pre-read and the gate.
                 // That is the target gone, not an unsettled write: reconcile the intent once more,
-                // and answer the uniform absence when the head is now a tombstone.
+                // and answer the uniform absence when the head is now a tombstone. Every other
+                // refusal — INTERNAL_ERROR included — is this call's answer: repairing it into a
+                // success would hide a failed durable write.
                 match self
                     .delete_replay(
                         &admitted,
@@ -2501,6 +2527,7 @@ impl MindKnowledgePort {
                     SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
                 }
             }
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
         }
     }
 
@@ -2681,6 +2708,26 @@ fn document_not_found<T>(document: &DocumentRef) -> SpokeResult<T> {
 
 /// The delete request's canonical identity: the Mind and the target, never the request id, so the
 /// same id aimed at another document conflicts and one aimed at the same document replays.
+/// Whether a gate refusal is the named target-moved/unsettled race a delete may reconcile.
+///
+/// The target moved between the pre-read and the gate's fence (the version details, or a tombstone
+/// named by `DOCUMENT_DELETED`), or this request published nothing and holds no receipt
+/// (`WRITE_UNSETTLED`). A settlement failure, a revoked attempt or a malformed write is not this
+/// race and is returned unchanged.
+fn delete_target_race(reject: &SpokeReject) -> bool {
+    let reason = reject
+        .details
+        .as_ref()
+        .and_then(|details| details.get("reason"))
+        .and_then(serde_json::Value::as_str);
+    reason == Some(crate::entry::gate::DOCUMENT_DELETED)
+        || reason == Some(crate::entry::gate::WRITE_UNSETTLED)
+        || reject
+            .details
+            .as_ref()
+            .is_some_and(|details| details.contains_key("declared_version"))
+}
+
 fn delete_digest(scope_id: &str, document: &DocumentRef) -> SpokeResult<String> {
     match crate::policy::digest(&serde_json::json!({
         "operation": "delete",
@@ -3038,6 +3085,21 @@ fn document_entry(card: &L0Card) -> SpokeResult<KnowledgeEntry> {
     })
 }
 
+/// Replace one served item's metadata with the pinned version's compiled metadata.
+fn apply_outline_metadata(
+    entry: &mut KnowledgeEntry,
+    metadata: &OutlineDocument,
+) -> SpokeResult<()> {
+    let Ok(canonical_name) = KnowledgeEntryCanonicalName::try_from(metadata.canonical_name.clone())
+    else {
+        return storage_unavailable();
+    };
+    entry.canonical_name = canonical_name;
+    entry.body.summary = Some(metadata.summary.clone());
+    entry.body.tags = metadata.tags.clone();
+    SpokeResult::Ok(())
+}
+
 /// The named refusal of a layer this surface does not serve on the op it was asked on.
 fn carrier_layer_unsupported<T>(message: &str) -> SpokeResult<T> {
     let mut details = serde_json::Map::new();
@@ -3333,6 +3395,7 @@ impl ScopedKnowledgePort for MindKnowledgePort {
             .map(|(index, entry)| (entry.entry_id.clone(), index))
             .collect();
         let mut cursor_consumed = false;
+        let mut pinned_document: Option<OutlineDocument> = None;
         for card in cards {
             // The layered read admits by grant, read set and disclosure; the scope predicate
             // (`entry_ids`, `entry_types`, `source_id`, `viewpoint`) is applied here, on the
@@ -3383,12 +3446,20 @@ impl ScopedKnowledgePort for MindKnowledgePort {
                     Ok(outline) => outline,
                     Err(error) => return entry_refusal(error, &card.entry_id),
                 };
+                pinned_document = outline.document.clone();
                 payload.layers.push(ViewLayer::L1.as_str());
                 payload.outline = Some(outline);
             }
             match rows.get(&card.entry_id).copied() {
                 Some(index) => {
                     entries[index].revision = Some(pinned_version.unwrap_or(card.version));
+                    if let Some(metadata) = pinned_document.as_ref() {
+                        if let SpokeResult::Reject(reject) =
+                            apply_outline_metadata(&mut entries[index], metadata)
+                        {
+                            return SpokeResult::Reject(reject);
+                        }
+                    }
                     if let SpokeResult::Reject(reject) =
                         carrier::attach(&mut entries[index], payload)
                     {
@@ -3398,6 +3469,13 @@ impl ScopedKnowledgePort for MindKnowledgePort {
                 None => {
                     if let Some(version) = pinned_version {
                         document.revision = Some(version);
+                    }
+                    if let Some(metadata) = pinned_document.as_ref() {
+                        if let SpokeResult::Reject(reject) =
+                            apply_outline_metadata(&mut document, metadata)
+                        {
+                            return SpokeResult::Reject(reject);
+                        }
                     }
                     if let SpokeResult::Reject(reject) = carrier::attach(&mut document, payload) {
                         return SpokeResult::Reject(reject);
@@ -4373,5 +4451,154 @@ mod tests {
              # spec.rules\n\n## rule {{#rule kind=policy}}\n\nkeep {marker} days.\n"
         )
         .into_bytes()
+    }
+    /// QC3-05: a delete whose I2 settlement fails answers the failure, never the tombstone it
+    /// published. The one-shot fault is consumed by that call; an explicit receipt request then
+    /// repairs the row, and the replay returns the delete.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_delete_i2_failure_is_returned_and_a_later_receipt_repairs_it() {
+        use mindcore_base::boundary::CallerId;
+        use mindcore_base::ids::MindId;
+        use mindcore_sqlite::minds::{knowledge_collection_of, CreateMind};
+        use mindcore_sqlite::{bind_caller, MindStore, RoutedKnowledgeStore};
+        use spoke_operations::ScopedKnowledgePort;
+        use spoke_schemas::Scope;
+
+        let dir = tempfile::TempDir::new().expect("temporary root");
+        let authorities = match TenantAuthorities::open(dir.path().join("root")).await {
+            SpokeResult::Ok(authorities) => Arc::new(authorities),
+            SpokeResult::Reject(reject) => panic!("authority root: {reject:?}"),
+        };
+        let authority = match authorities.for_tenant("acme").await {
+            SpokeResult::Ok(authority) => authority,
+            SpokeResult::Reject(reject) => panic!("acme: {reject:?}"),
+        };
+        let mind_store = MindStore::open(&authority.directory.join("authority.sqlite3"))
+            .await
+            .expect("a migrated store");
+        let pool = mind_store.pool();
+        let mut tx = pool.begin().await.expect("begin the Mind");
+        match mindcore_sqlite::minds::create(
+            &mut tx,
+            &CreateMind {
+                mind_id: Some(MindId::new("spc_i2")),
+                display_name: None,
+                owner: CallerId::new("p_i2"),
+            },
+        )
+        .await
+        {
+            SpokeResult::Ok(_) => {}
+            SpokeResult::Reject(reject) => panic!("the Mind: {reject:?}"),
+        }
+        tx.commit().await.expect("commit the Mind");
+        match crate::entry::activation::activate(&pool).await {
+            SpokeResult::Ok(_) => {}
+            SpokeResult::Reject(reject) => panic!("activation: {reject:?}"),
+        }
+        sqlx::query(
+            "INSERT INTO memory_grants \
+             (grant_id, space_id, subject_id, principal_id, capabilities_json, \
+              context_ids_json, shared_access, expires_at, revoked_at, revision, created_at) \
+             VALUES (?, ?, NULL, ?, ?, '[]', 0, NULL, NULL, 1, ?)",
+        )
+        .bind("grt_spc_i2_p_i2")
+        .bind("spc_i2")
+        .bind("p_i2")
+        .bind(
+            serde_json::to_string(&serde_json::json!(["knowledge_read", "knowledge_write"]))
+                .expect("capabilities"),
+        )
+        .bind("2026-12-03T00:00:00.000Z")
+        .execute(&pool)
+        .await
+        .expect("the grant");
+        let routed = Arc::new(RoutedKnowledgeStore::new(Arc::clone(&authorities)));
+        let repos = Arc::new(crate::entry::TenantRepos::new(Arc::clone(&authorities)));
+        let split = Arc::new(crate::entry::split::SplitKnowledgePort::new(
+            Arc::clone(&authorities),
+            routed.clone(),
+            Arc::clone(&repos),
+        ));
+        let port =
+            MindKnowledgePort::new(Arc::clone(&authorities), Arc::clone(&repos), split, routed);
+        let store = match repos.for_tenant("acme").await {
+            SpokeResult::Ok(store) => store,
+            SpokeResult::Reject(reject) => panic!("the tenant store: {reject:?}"),
+        };
+        let collection = knowledge_collection_of(&MindId::new("spc_i2"));
+        let mut scope: Scope =
+            serde_json::from_value(serde_json::json!({ "scope_id": "spc_i2" })).expect("scope");
+        bind_caller(&mut scope, "p_i2", "acme", "1733020800000000000-1");
+        let body = "---\ncanonical_path: docs/spec.i2\nsummary: the i2 revision\n---\n\n\
+                    # spec.i2\n\n## rule {#rule kind=policy}\n\nkeep i2 days.\n";
+        let entry: KnowledgeEntry = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "entry_id": "spec.i2",
+            "entry_type": "spec",
+            "canonical_name": "spec.i2",
+            "status": "confirmed",
+            "body": {},
+            "extensions": {
+                "mindcore": { "request_id": "create-i2", "document": body }
+            }
+        }))
+        .expect("the document entry");
+        match port.put_scoped_knowledge_entry(&scope, entry, None).await {
+            SpokeResult::Ok(_) => {}
+            SpokeResult::Reject(reject) => panic!("the create: {reject:?}"),
+        }
+        let document = DocumentRef {
+            collection: collection.clone(),
+            entry_id: "spec.i2".to_owned(),
+        };
+
+        crate::entry::gate::faults::arm("gate-i2:p_i2/delete-i2");
+        let reject = match port.delete_document(&scope, &document, "delete-i2").await {
+            SpokeResult::Reject(reject) => reject,
+            SpokeResult::Ok(deleted) => {
+                panic!("an I2 failure must not answer a delete: {deleted:?}")
+            }
+        };
+        assert_eq!(
+            reject.code,
+            SpokeRejectCode::InternalError,
+            "the failed settlement is this call's answer: {reject:?}"
+        );
+        let head = store
+            .head(&document)
+            .await
+            .expect("the head")
+            .expect("the tombstone");
+        assert!(
+            head.deleted,
+            "the failed settlement still published the tombstone"
+        );
+        assert_eq!(head.version, 2);
+
+        let repaired = match port.write_receipt(&scope, "delete-i2", None).await {
+            SpokeResult::Ok(answer) => answer,
+            SpokeResult::Reject(reject) => panic!("the receipt request: {reject:?}"),
+        };
+        assert!(
+            repaired.written,
+            "the receipt read repairs the failed I2 row"
+        );
+        match repaired.receipt {
+            Receipt::Committed(outcomes) => {
+                assert_eq!(outcomes.len(), 1);
+                assert_eq!(outcomes[0].version, Some(2));
+                assert!(outcomes[0].published);
+            }
+            other => panic!("the repaired receipt is committed: {other:?}"),
+        }
+        let replayed = match port.delete_document(&scope, &document, "delete-i2").await {
+            SpokeResult::Ok(deleted) => deleted,
+            SpokeResult::Reject(reject) => panic!("the replay: {reject:?}"),
+        };
+        assert_eq!(
+            replayed.revision, 2,
+            "the repaired delete replays its tombstone"
+        );
     }
 }
