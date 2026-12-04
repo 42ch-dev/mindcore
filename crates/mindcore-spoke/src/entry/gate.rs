@@ -1257,6 +1257,8 @@ mod tests {
 
     struct Fixture {
         _temp: TempDir,
+        authorities: Arc<TenantAuthorities>,
+        repos: Arc<crate::entry::TenantRepos>,
         db: Arc<TenantDb>,
         store: Arc<GitDocumentStore>,
     }
@@ -1268,11 +1270,13 @@ mod tests {
             "the authority root",
         ));
         let db = expect_ok(authorities.for_tenant("acme").await, "acme");
-        let repos = crate::entry::TenantRepos::new(Arc::clone(&authorities));
+        let repos = Arc::new(crate::entry::TenantRepos::new(Arc::clone(&authorities)));
         let store = expect_ok(repos.for_tenant("acme").await, "acme's store");
         expect_ok(activation::activate(&db.pool).await, "activation");
         Fixture {
             _temp: temp,
+            authorities,
+            repos,
             db,
             store,
         }
@@ -2198,6 +2202,124 @@ mod tests {
             row(&fixture, "req-fenced-refusal").await.state,
             IntentState::Released
         );
+    }
+
+    // I-000257: the head-at-commit regression across the production gate and the production
+    // sweeper. The gate decides a two-target batch and leaves its second head staged; the fixture
+    // holds the gate's publication fence, drives the sweeper's pass to the settlement's fence
+    // attempt on this thread, asserts no head moved, then releases and reads the settlement back
+    // against both heads. No test-local fence and no worker thread: fence and pass are production.
+    #[tokio::test]
+    async fn a_sweep_settlement_waits_for_the_gate_fence_and_moves_both_heads() {
+        let fixture = fixture().await;
+        let head_lock = lock_head(&fixture, "spec.b");
+        let request = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-fenced-heads",
+            request_digest: &digest(42),
+            tool: "knowledge-port",
+            targets: vec![
+                target("spec.a", None, &document(PATH_A, "part", "A.")),
+                target("spec.b", None, &document("docs/spec.b", "part", "B.")),
+            ],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        match expect_ok(gate(&fixture, &request).await, "the decided batch") {
+            Receipt::InFlight => {}
+            other => panic!("a held head leaves the batch decided: {other:?}"),
+        }
+        let operation = match operation_id(PRINCIPAL, "req-fenced-heads") {
+            Ok(operation) => operation,
+            Err(error) => panic!("operation id: {error}"),
+        };
+        assert!(
+            fixture.store.has_batch(&operation).expect("the decision"),
+            "the batch decided"
+        );
+        // The batch published the target it could and left the held one for settlement.
+        assert_eq!(head(&fixture, "spec.a").await.expect("alpha").version, 1);
+        assert!(head(&fixture, "spec.b").await.is_none(), "beta never moved");
+        let alpha_before = head_commit(&fixture, "spec.a").await;
+
+        let sweeper = crate::entry::sweep::Sweeper::new(
+            Arc::clone(&fixture.authorities),
+            Arc::clone(&fixture.repos),
+            std::time::Duration::from_secs(600),
+            64,
+        );
+        // The guard a row-writing face holds while it reads a head and commits against it.
+        let fence = expect_ok(
+            super::publish_fence(&fixture.db.pool).await,
+            "the publication fence",
+        );
+        // The head lock was the only other reason the roll-forward stayed busy.
+        std::fs::remove_file(&head_lock).expect("the released head lock");
+
+        let key = format!("sweep-settle:{}", fixture.db.repo_path.display());
+        let stop = || false;
+        let mut pass = std::pin::pin!(sweeper.run_pass(&stop));
+        // Poll until the pass reports the fence attempt; nothing between that record and
+        // `publish_fence` awaits, so this poll entered the fence the test holds. An unfenced
+        // settlement would have rolled the head forward inside it.
+        let mut at_fence = false;
+        for _ in 0..1024 {
+            let polled = std::future::poll_fn(|cx| {
+                std::task::Poll::Ready(std::future::Future::poll(pass.as_mut(), cx))
+            })
+            .await;
+            if crate::entry::sweep::gate::fence_attempted_at(&key) {
+                assert!(
+                    polled.is_pending(),
+                    "the pass waits at the fence: {polled:?}"
+                );
+                at_fence = true;
+                break;
+            }
+            assert!(polled.is_pending(), "the pass completed early: {polled:?}");
+            tokio::task::yield_now().await;
+        }
+        assert!(at_fence, "the pass never reached its settlement's fence");
+        assert!(
+            head(&fixture, "spec.b").await.is_none(),
+            "no head moved while the fence was held"
+        );
+        assert_eq!(
+            head_commit(&fixture, "spec.a").await,
+            alpha_before,
+            "the settled target did not move either"
+        );
+        drop(fence);
+
+        // The pass takes the fence now; if the release came after its short patience it skipped
+        // the settlement instead, so a later pass is the one that settles.
+        let mut report = pass.await.expect("the pass");
+        if report.settled.is_empty() {
+            report = sweeper.run_pass(&stop).await.expect("the settling pass");
+        }
+        assert!(report.settled.contains(&operation.key()), "{report:?}");
+        assert_eq!(report.failures, 0, "{report:?}");
+        let record = fixture
+            .store
+            .settled_outcome(&operation)
+            .expect("the settled read")
+            .expect("a settled record");
+        for entry_id in ["spec.a", "spec.b"] {
+            let recorded = record
+                .outcomes
+                .iter()
+                .find(|outcome| outcome.entry_id == entry_id)
+                .expect("every target of the decision");
+            assert!(recorded.published, "{entry_id}: {recorded:?}");
+            let settled_head = head(&fixture, entry_id).await.expect("the settled head");
+            assert_eq!(settled_head.version, recorded.version, "{entry_id}");
+            assert_eq!(
+                head_commit(&fixture, entry_id).await.as_deref(),
+                recorded.commit.as_deref(),
+                "{entry_id}: the record names the head it committed"
+            );
+        }
     }
 
     // §2.3 step 4b: a revoked attempt refuses the stage and releases the reservation.

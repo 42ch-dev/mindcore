@@ -183,6 +183,10 @@ impl Sweeper {
             SpokeResult::Ok(store) => store,
             SpokeResult::Reject(reject) => return Err(reject),
         };
+        // Every cache and lock this pass takes is behind us, and the settlement's first await is
+        // the fence: a test can watch this point and know the next pending await is the fence.
+        #[cfg(test)]
+        gate::fence_attempted(&format!("sweep-settle:{}", db.repo_path.display()));
         let settled = match settle_tenant(&db.pool, &store, FenceWait::Skip).await {
             Ok(Settlement::Done(settled)) => settled,
             // A held fence is ordinary contention, and the release scan would need the same
@@ -600,6 +604,8 @@ pub(crate) mod gate {
         armed: BTreeSet<String>,
         parked: BTreeSet<String>,
         released: BTreeSet<String>,
+        /// Store roots whose pass reached the settlement's fence attempt.
+        fence_attempted: BTreeSet<String>,
     }
 
     static STATE: LazyLock<(Mutex<State>, Condvar)> =
@@ -630,6 +636,27 @@ pub(crate) mod gate {
         while !state.released.contains(key) {
             state = wake.wait(state).expect("sweep gate");
         }
+    }
+
+    /// Record that one pass reached the settlement's fence attempt for `key`.
+    ///
+    /// There is no await between this record and `publish_fence`, so a pass that reports it here is
+    /// at the fence itself on its next await — not at a cache or lock acquisition.
+    pub(crate) fn fence_attempted(key: &str) {
+        let (lock, _) = state();
+        lock.lock()
+            .expect("sweep gate")
+            .fence_attempted
+            .insert(key.to_string());
+    }
+
+    /// Whether a pass reported that it reached the settlement's fence attempt.
+    pub(crate) fn fence_attempted_at(key: &str) -> bool {
+        let (lock, _) = state();
+        lock.lock()
+            .expect("sweep gate")
+            .fence_attempted
+            .contains(key)
     }
 
     /// Block until a thread is parked at this key, failing after `timeout`.
