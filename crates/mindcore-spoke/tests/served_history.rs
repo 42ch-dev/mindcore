@@ -17,7 +17,8 @@ use mindcore_spoke::MindHistoryPort;
 use mindcore_sqlite::minds::CreateMind;
 use mindcore_sqlite::{MindStore, TenantAuthorities};
 use spoke_operations::{
-    spoke_reject, HistoryPort, HistoryPruneResult, SpokeReject, SpokeRejectCode, SpokeResult,
+    spoke_reject, HistoryPort, HistoryPruneResult, HistoryRevisionDiff, HistoryRevisionList,
+    SpokeReject, SpokeRejectCode, SpokeResult,
 };
 use spoke_schemas::{Principal, RevisionSnapshot, Scope};
 
@@ -154,6 +155,32 @@ impl Harness {
             )
             .await
     }
+
+    async fn list(&self, principal: &str) -> SpokeResult<HistoryRevisionList> {
+        self.port
+            .list_history_revisions(
+                &principal_of(principal),
+                &scope(),
+                "knowledge_entry",
+                "entry-1",
+                2,
+                None,
+            )
+            .await
+    }
+
+    async fn diff(&self, principal: &str) -> SpokeResult<HistoryRevisionDiff> {
+        self.port
+            .diff_history_revisions(
+                &principal_of(principal),
+                &scope(),
+                "knowledge_entry",
+                "entry-1",
+                1,
+                2,
+            )
+            .await
+    }
 }
 
 /// The double the wrapper wraps: it records that it ran and answers its own text.
@@ -184,6 +211,32 @@ impl HistoryPort for RecordingPort {
         _keep: u64,
     ) -> SpokeResult<HistoryPruneResult> {
         self.calls.lock().expect("recording").push("prune");
+        reached()
+    }
+
+    async fn list_history_revisions(
+        &self,
+        _principal: &Principal,
+        _scope: &Scope,
+        _entity_kind: &str,
+        _entity_id: &str,
+        _limit: u64,
+        _cursor: Option<&str>,
+    ) -> SpokeResult<HistoryRevisionList> {
+        self.calls.lock().expect("recording").push("list");
+        reached()
+    }
+
+    async fn diff_history_revisions(
+        &self,
+        _principal: &Principal,
+        _scope: &Scope,
+        _entity_kind: &str,
+        _entity_id: &str,
+        _from_revision: u64,
+        _to_revision: u64,
+    ) -> SpokeResult<HistoryRevisionDiff> {
+        self.calls.lock().expect("recording").push("diff");
         reached()
     }
 }
@@ -250,6 +303,14 @@ async fn a_principal_holding_only_recall_is_refused_before_the_port_runs() {
         &expect_refused(harness.prune(RECALL_ONLY).await, "prune"),
         "prune",
     );
+    assert_fixed_refusal(
+        &expect_refused(harness.list(RECALL_ONLY).await, "list"),
+        "list",
+    );
+    assert_fixed_refusal(
+        &expect_refused(harness.diff(RECALL_ONLY).await, "diff"),
+        "diff",
+    );
     assert!(
         harness.calls().is_empty(),
         "the wrapped port was not reached"
@@ -266,6 +327,21 @@ async fn replay_needs_knowledge_read() {
     assert_eq!(harness.calls(), vec!["replay"], "the wrapped port ran once");
 }
 
+/// A list and a diff are reads too: `knowledge_read` alone admits both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn list_and_diff_need_only_knowledge_read() {
+    let harness = Harness::open().await;
+    harness.seed_grant(READER, &["knowledge_read"]).await;
+
+    assert_reached(harness.list(READER).await, "list under knowledge_read");
+    assert_reached(harness.diff(READER).await, "diff under knowledge_read");
+    assert_eq!(
+        harness.calls(),
+        vec!["list", "diff"],
+        "both delegated to the wrapped port"
+    );
+}
+
 /// A replay is not a write: `knowledge_write` without `knowledge_read` is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn replay_is_refused_for_knowledge_write_without_knowledge_read() {
@@ -276,6 +352,8 @@ async fn replay_is_refused_for_knowledge_write_without_knowledge_read() {
         &expect_refused(harness.replay(WRITER).await, "replay"),
         "replay",
     );
+    assert_fixed_refusal(&expect_refused(harness.list(WRITER).await, "list"), "list");
+    assert_fixed_refusal(&expect_refused(harness.diff(WRITER).await, "diff"), "diff");
     assert!(
         harness.calls().is_empty(),
         "the wrapped port was not reached"
@@ -337,16 +415,18 @@ async fn prune_is_refused_when_one_caller_holds_read_and_write_on_separate_grant
     assert_eq!(harness.calls(), vec!["replay"], "only the replay ran");
 }
 
-/// The creator's default grant covers both operations, so both reach the wrapped port.
+/// The creator's default grant covers every operation, so all four reach the wrapped port.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_creators_default_grant_reaches_the_port_for_both_operations() {
     let harness = Harness::open().await;
 
     assert_reached(harness.replay(OWNER).await, "owner replay");
     assert_reached(harness.prune(OWNER).await, "owner prune");
+    assert_reached(harness.list(OWNER).await, "owner list");
+    assert_reached(harness.diff(OWNER).await, "owner diff");
     assert_eq!(
         harness.calls(),
-        vec!["replay", "prune"],
-        "both reached the port"
+        vec!["replay", "prune", "list", "diff"],
+        "every operation reached the port"
     );
 }

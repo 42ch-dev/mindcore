@@ -20,8 +20,8 @@ use mindcore_sqlite::{
 };
 use serde_json::{json, Map, Value};
 use spoke_operations::{
-    revision_snapshots_equal_canonical, HistoryPort, KnowledgeEntryPort, SpokeReject,
-    SpokeRejectCode, SpokeResult,
+    revision_snapshots_equal_canonical, HistoryPort, HistoryRevisionList, KnowledgeEntryPort,
+    SpokeReject, SpokeRejectCode, SpokeResult,
 };
 use spoke_schemas::data::revision_snapshot::RevisionSnapshotSnapshot;
 use spoke_schemas::knowledge_entry::{
@@ -1786,4 +1786,472 @@ async fn a_served_revocation_conceals_every_target_it_cannot_withdraw() {
     );
     assert_eq!(revision, 2, "the visible revocation advances its revision");
     store.close().await;
+}
+
+/// One page of listed revisions, in the order the caller reads them.
+fn revisions_of(list: &HistoryRevisionList) -> Vec<u64> {
+    list.revisions.iter().map(|entry| entry.revision).collect()
+}
+
+#[tokio::test]
+async fn the_served_history_list_pages_from_the_floor_with_bound_cursors() {
+    let path = database_path("history-list");
+    remove_database(&path);
+    let root = path.with_extension("authority");
+    let store = MindStore::open(&tenant_database(&root))
+        .await
+        .expect("open the tenant's authority");
+    let shared = store.knowledge(KnowledgeScope::new("shared"));
+    let (_authorities, port, admitted) = served(&root).await;
+    let peer = principal("peer-a");
+
+    for (expected, summary) in [
+        (None, REVISION_ONE),
+        (Some(1), REVISION_TWO),
+        (Some(2), REVISION_THREE),
+        (Some(3), "the north gate stands open at dawn"),
+    ] {
+        expect_ok(
+            shared
+                .put_knowledge_entry(entry_with("entry-n", summary), expected)
+                .await,
+            "seed entry-n",
+        );
+    }
+    expect_ok(
+        shared
+            .put_knowledge_entry(entry_with("entry-m", REVISION_ONE), None)
+            .await,
+        "seed entry-m",
+    );
+    register_mind(&store.pool(), "spc_shared", "shared", "entry-n").await;
+
+    let first = expect_ok(
+        port.list_history_revisions(&peer, &admitted, "knowledge_entry", "entry-n", 2, None)
+            .await,
+        "the first page",
+    );
+    assert_eq!(first.floor_revision, 1);
+    assert_eq!(revisions_of(&first), vec![1, 2]);
+    assert_eq!(
+        first.revisions[0].created_at, None,
+        "the first stored payload carries no created_at of its own"
+    );
+    assert!(
+        first.revisions[1].created_at.is_some(),
+        "an updated payload repeats the stored created_at"
+    );
+    let cursor = first.next_cursor.clone().expect("a second page remains");
+
+    let second = expect_ok(
+        port.list_history_revisions(
+            &peer,
+            &admitted,
+            "knowledge_entry",
+            "entry-n",
+            2,
+            Some(&cursor),
+        )
+        .await,
+        "the second page",
+    );
+    assert_eq!(second.floor_revision, 1);
+    assert_eq!(revisions_of(&second), vec![3, 4]);
+    assert!(
+        second
+            .revisions
+            .iter()
+            .all(|entry| entry.created_at.is_some()),
+        "every later revision carries the stored created_at"
+    );
+    assert!(
+        second.next_cursor.is_none(),
+        "the last page names no cursor"
+    );
+
+    for (limit, entity_id, context) in [
+        (3, "entry-n", "a cursor under another limit"),
+        (2, "entry-m", "a cursor under another entity"),
+    ] {
+        expect_history_reject(
+            port.list_history_revisions(
+                &peer,
+                &admitted,
+                "knowledge_entry",
+                entity_id,
+                limit,
+                Some(&cursor),
+            )
+            .await,
+            SpokeRejectCode::InvalidInput,
+            context,
+        );
+    }
+    let tampered = cursor.replacen("h1.", "h2.", 1);
+    expect_history_reject(
+        port.list_history_revisions(
+            &peer,
+            &admitted,
+            "knowledge_entry",
+            "entry-n",
+            2,
+            Some(&tampered),
+        )
+        .await,
+        SpokeRejectCode::InvalidInput,
+        "a cursor under another cursor version",
+    );
+
+    let pruned = expect_ok(
+        port.prune_history(&peer, &admitted, "knowledge_entry", "entry-n", 2)
+            .await,
+        "prune entry-n to its two newest checkpoints",
+    );
+    assert_eq!(pruned.floor_revision, Some(2));
+    let after = expect_ok(
+        port.list_history_revisions(&peer, &admitted, "knowledge_entry", "entry-n", 10, None)
+            .await,
+        "the list after a prune",
+    );
+    assert_eq!(after.floor_revision, 2);
+    assert_eq!(
+        revisions_of(&after),
+        vec![2, 3, 4],
+        "a pruned revision is never listed"
+    );
+    assert!(
+        after.next_cursor.is_none(),
+        "the whole retained range fits one page"
+    );
+
+    store.close().await;
+    remove_database(&path);
+}
+
+#[tokio::test]
+async fn the_served_history_list_reconstructs_revisions_across_append_gaps() {
+    let path = database_path("history-list-gap");
+    remove_database(&path);
+    let root = path.with_extension("authority");
+    let store = MindStore::open(&tenant_database(&root))
+        .await
+        .expect("open the tenant's authority");
+    let shared = store.knowledge(KnowledgeScope::new("shared"));
+    let (_authorities, port, admitted) = served(&root).await;
+    let peer = principal("peer-a");
+
+    expect_ok(
+        shared
+            .put_knowledge_entry(entry_with("entry-gap", REVISION_ONE), None)
+            .await,
+        "create entry-gap",
+    );
+    expect_ok(
+        shared
+            .put_knowledge_entry(
+                cognition_entry(
+                    "entry-gap",
+                    REVISION_TWO,
+                    vec![belief("entry-gap", "cog_one")],
+                ),
+                Some(1),
+            )
+            .await,
+        "second revision",
+    );
+    let mut appended = store
+        .pool()
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .expect("begin the dedicated append");
+    match append_cognition(
+        &mut appended,
+        "shared",
+        "entry-gap",
+        2,
+        &belief("entry-gap", "cog_two"),
+    )
+    .await
+    {
+        SpokeResult::Ok(assigned) => assert_eq!(assigned, 3),
+        SpokeResult::Reject(reject) => panic!("the dedicated append was rejected: {reject:?}"),
+    }
+    appended
+        .commit()
+        .await
+        .expect("commit the dedicated append");
+    expect_ok(
+        shared
+            .put_knowledge_entry(
+                cognition_entry(
+                    "entry-gap",
+                    REVISION_THREE,
+                    vec![
+                        belief("entry-gap", "cog_one"),
+                        belief("entry-gap", "cog_two"),
+                    ],
+                ),
+                Some(3),
+            )
+            .await,
+        "fourth revision",
+    );
+    register_mind(&store.pool(), "spc_shared", "shared", "entry-gap").await;
+    assert_eq!(
+        checkpoint_revisions(&store.pool(), "shared", "entry-gap").await,
+        [1, 3],
+        "the append advanced the revision without a checkpoint"
+    );
+
+    let listed = expect_ok(
+        port.list_history_revisions(&peer, &admitted, "knowledge_entry", "entry-gap", 10, None)
+            .await,
+        "list across the append gap",
+    );
+    assert_eq!(
+        revisions_of(&listed),
+        vec![1, 2, 3, 4],
+        "every revision from the floor through the live one is listed"
+    );
+    assert_eq!(
+        listed.revisions[0].created_at, None,
+        "the first stored payload carries no created_at of its own"
+    );
+    assert!(
+        listed.revisions[1..]
+            .iter()
+            .all(|entry| entry.created_at.is_some()),
+        "a revision derived across the gap still carries the stored created_at"
+    );
+
+    let patch = expect_ok(
+        port.diff_history_revisions(&peer, &admitted, "knowledge_entry", "entry-gap", 2, 4)
+            .await,
+        "diff from a derived revision to the live one",
+    );
+    let summary = patch
+        .operations
+        .iter()
+        .find(|operation| operation.path == "/body/summary")
+        .expect("the changed summary is one operation");
+    assert_eq!(summary.value, Some(json!(REVISION_THREE)));
+
+    store.close().await;
+    remove_database(&path);
+}
+
+#[tokio::test]
+async fn the_served_history_diff_is_deterministic_and_empty_at_equal_endpoints() {
+    let path = database_path("history-diff");
+    remove_database(&path);
+    let root = path.with_extension("authority");
+    let store = MindStore::open(&tenant_database(&root))
+        .await
+        .expect("open the tenant's authority");
+    let shared = store.knowledge(KnowledgeScope::new("shared"));
+    let (_authorities, port, admitted) = served(&root).await;
+    let peer = principal("peer-a");
+
+    for (expected, summary) in [
+        (None, REVISION_ONE),
+        (Some(1), REVISION_TWO),
+        (Some(2), REVISION_THREE),
+        (Some(3), "the north gate stands open at dawn"),
+    ] {
+        expect_ok(
+            shared
+                .put_knowledge_entry(entry_with("entry-d", summary), expected)
+                .await,
+            "seed entry-d",
+        );
+    }
+    register_mind(&store.pool(), "spc_shared", "shared", "entry-d").await;
+
+    let patch = expect_ok(
+        port.diff_history_revisions(&peer, &admitted, "knowledge_entry", "entry-d", 1, 3)
+            .await,
+        "diff revision 1 to 3",
+    );
+    assert_eq!((patch.from_revision, patch.to_revision), (1, 3));
+    let summary = patch
+        .operations
+        .iter()
+        .find(|operation| operation.path == "/body/summary")
+        .expect("the changed summary is one operation");
+    assert_eq!(summary.value, Some(json!(REVISION_THREE)));
+    let created_at = patch
+        .operations
+        .iter()
+        .find(|operation| operation.path == "/created_at")
+        .expect("the first payload has no created_at, so the patch adds it");
+    assert!(
+        created_at.value.as_ref().and_then(Value::as_str).is_some(),
+        "the patch carries the stored created_at string verbatim"
+    );
+    assert!(
+        !patch.operations.is_empty(),
+        "two different revisions differ in at least the summary"
+    );
+
+    let repeated = expect_ok(
+        port.diff_history_revisions(&peer, &admitted, "knowledge_entry", "entry-d", 1, 3)
+            .await,
+        "the same diff again",
+    );
+    assert_eq!(patch, repeated, "the patch is deterministic");
+
+    let equal = expect_ok(
+        port.diff_history_revisions(&peer, &admitted, "knowledge_entry", "entry-d", 2, 2)
+            .await,
+        "diff one revision against itself",
+    );
+    assert!(
+        equal.operations.is_empty(),
+        "equal endpoints apply the admission checks and answer an empty patch"
+    );
+
+    expect_history_reject(
+        port.diff_history_revisions(&peer, &admitted, "knowledge_entry", "entry-d", 3, 1)
+            .await,
+        SpokeRejectCode::InvalidInput,
+        "a diff whose endpoints run backwards",
+    );
+    for (from, to, context) in [
+        (0, 3, "revision zero"),
+        (1, 9, "a revision above the live one"),
+    ] {
+        expect_history_reject(
+            port.diff_history_revisions(&peer, &admitted, "knowledge_entry", "entry-d", from, to)
+                .await,
+            SpokeRejectCode::NotFound,
+            context,
+        );
+    }
+
+    expect_ok(
+        port.prune_history(&peer, &admitted, "knowledge_entry", "entry-d", 2)
+            .await,
+        "prune entry-d",
+    );
+    expect_history_truncated(
+        port.diff_history_revisions(&peer, &admitted, "knowledge_entry", "entry-d", 1, 2)
+            .await,
+        2,
+        "a diff from a pruned revision",
+    );
+
+    store.close().await;
+    remove_database(&path);
+}
+
+#[tokio::test]
+async fn the_served_history_list_and_diff_conceal_every_target_they_cannot_read() {
+    let path = database_path("history-concealment");
+    remove_database(&path);
+    let root = path.with_extension("authority");
+    let store = MindStore::open(&tenant_database(&root))
+        .await
+        .expect("open the tenant's authority");
+    let shared = store.knowledge(KnowledgeScope::new("shared"));
+    let (_authorities, port, admitted) = served(&root).await;
+    let peer = principal("peer-a");
+
+    expect_ok(
+        shared
+            .put_knowledge_entry(entry_with("entry-live", REVISION_ONE), None)
+            .await,
+        "seed entry-live",
+    );
+    register_mind(&store.pool(), "spc_shared", "shared", "entry-live").await;
+    expect_ok(
+        shared
+            .put_knowledge_entry(entry_with("entry-retired", REVISION_TWO), None)
+            .await,
+        "seed entry-retired",
+    );
+    expect_ok(
+        shared
+            .put_knowledge_entry(entry_with("entry-next", REVISION_THREE), None)
+            .await,
+        "seed the successor",
+    );
+    expect_ok(
+        shared
+            .supersede_entry("entry-retired", 1, "entry-next")
+            .await,
+        "retire entry-retired",
+    );
+    expect_ok(
+        shared
+            .put_knowledge_entry(private_entry("entry-private", "mira's private notes"), None)
+            .await,
+        "seed an owner-private entry",
+    );
+
+    for (entity_id, context) in [
+        ("entry-never-seeded", "a missing entry"),
+        ("entry-retired", "a superseded entry"),
+        ("entry-private", "an owner-private entry"),
+    ] {
+        let details = expect_history_reject(
+            port.list_history_revisions(&peer, &admitted, "knowledge_entry", entity_id, 2, None)
+                .await,
+            SpokeRejectCode::NotFound,
+            context,
+        );
+        assert!(details.is_empty(), "{context}: the list carries no details");
+        let details = expect_history_reject(
+            port.diff_history_revisions(&peer, &admitted, "knowledge_entry", entity_id, 1, 2)
+                .await,
+            SpokeRejectCode::NotFound,
+            context,
+        );
+        assert!(details.is_empty(), "{context}: the diff carries no details");
+    }
+
+    let details = expect_history_reject(
+        port.list_history_revisions(&peer, &admitted, "relation", "rel-1", 2, None)
+            .await,
+        SpokeRejectCode::HistoryEntityUnsupported,
+        "an unserved entity kind on list",
+    );
+    assert_eq!(details.get("entity_kind"), Some(&json!("relation")));
+    let details = expect_history_reject(
+        port.diff_history_revisions(&peer, &admitted, "relation", "rel-1", 1, 2)
+            .await,
+        SpokeRejectCode::HistoryEntityUnsupported,
+        "an unserved entity kind on diff",
+    );
+    assert_eq!(details.get("entity_kind"), Some(&json!("relation")));
+
+    for (context, result) in [(
+        "a list on an unconfigured route",
+        port.list_history_revisions(
+            &peer,
+            &scope_of("spc_other"),
+            "knowledge_entry",
+            "entry-live",
+            2,
+            None,
+        )
+        .await,
+    )] {
+        expect_history_reject(result, SpokeRejectCode::NotAuthorized, context);
+    }
+    expect_history_reject(
+        port.diff_history_revisions(
+            &peer,
+            &scope_of("spc_other"),
+            "knowledge_entry",
+            "entry-live",
+            1,
+            2,
+        )
+        .await,
+        SpokeRejectCode::NotAuthorized,
+        "a diff on an unconfigured route",
+    );
+
+    store.close().await;
+    remove_database(&path);
 }
