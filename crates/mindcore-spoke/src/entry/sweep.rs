@@ -183,12 +183,15 @@ impl Sweeper {
             SpokeResult::Ok(store) => store,
             SpokeResult::Reject(reject) => return Err(reject),
         };
-        // Every cache and lock this pass takes is behind us, and `settle_tenant`'s first await is
-        // `publish_fence`: a test can watch this point and know the next pending await is the fence.
-        #[cfg(test)]
-        gate::fence_reached(&format!("sweep-fence:{}", db.repo_path.display()));
-        let settled = match settle_tenant(&db.pool, &store).await {
-            Ok(settled) => settled,
+        let settled = match settle_tenant(&db.pool, &store, FenceWait::Skip).await {
+            Ok(Settlement::Done(settled)) => settled,
+            // A held fence is ordinary contention: this pass leaves the decisions for the next one
+            // and still runs its release work below. It is not a tenant failure.
+            Ok(Settlement::Busy) => {
+                #[cfg(test)]
+                gate::settlement_skipped(&format!("sweep-skip:{}", db.repo_path.display()));
+                Vec::new()
+            }
             Err(reject) => return Err(reject),
         };
         // One tenant's pass owns its settlement list: the same principal and request id can be
@@ -329,24 +332,59 @@ impl Sweeper {
     }
 }
 
-/// Roll every decided batch in one tenant forward, under the publication fence (§2.5).
+/// How long a background settlement waits for the fence before it leaves the decisions to the next
+/// pass: long enough to absorb a returning connection or a short guarded write, far shorter than a
+/// sweeper tick.
+const SETTLEMENT_FENCE_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Who is asking for the settlement, and so how a held fence is answered.
+pub(crate) enum FenceWait {
+    /// A caller that owes an answer: wait for the fence.
+    Wait,
+    /// A background pass: wait briefly, then leave the decisions for the next pass.
+    Skip,
+}
+
+/// What one fenced settlement pass found.
+pub(crate) enum Settlement {
+    /// These decisions rolled forward in this pass.
+    Done(Vec<OperationId>),
+    /// The fence was held past this settlement's patience: nothing moved, and the decisions wait
+    /// for the next pass. Ordinary contention, never a tenant failure.
+    Busy,
+}
+
+/// Roll every decided batch in one tenant forward, under the publication fence (§2.6).
 ///
 /// The fence is the tenant's one `BEGIN IMMEDIATE`: it is taken before the pass and dropped once the
 /// heads have moved, so a settlement cannot advance a head between a guarded write's head check and
 /// its commit. This is the single settlement entry — the sweeper's pass and the gate's replay both
-/// call it — and it awaits that fence, so a holder of the tenant's connection sees this future stay
-/// pending until the connection is released.
+/// call it — and the two differ only in patience: a caller that owes an answer waits, a background
+/// pass waits [`SETTLEMENT_FENCE_WAIT`] and then answers [`Settlement::Busy`] instead of queueing
+/// behind a writer or counting a failure. Only a fence that cannot be opened at all is an error.
 pub(crate) async fn settle_tenant(
     pool: &SqlitePool,
     store: &GitDocumentStore,
-) -> Result<Vec<OperationId>, SpokeReject> {
-    let fence = match super::gate::publish_fence(pool).await {
-        SpokeResult::Ok(fence) => fence,
-        SpokeResult::Reject(reject) => return Err(reject),
+    wait: FenceWait,
+) -> Result<Settlement, SpokeReject> {
+    let fence = match wait {
+        FenceWait::Wait => match super::gate::publish_fence(pool).await {
+            SpokeResult::Ok(fence) => fence,
+            SpokeResult::Reject(reject) => return Err(reject),
+        },
+        FenceWait::Skip => {
+            match tokio::time::timeout(SETTLEMENT_FENCE_WAIT, super::gate::publish_fence(pool))
+                .await
+            {
+                Ok(SpokeResult::Ok(fence)) => fence,
+                Ok(SpokeResult::Reject(reject)) => return Err(reject),
+                Err(_) => return Ok(Settlement::Busy),
+            }
+        }
     };
     let settled = store.settle_pending();
     drop(fence);
-    settled.map_err(|error| {
+    settled.map(Settlement::Done).map_err(|error| {
         internal(format!(
             "the document store could not settle its decided batches: {error}"
         ))
@@ -565,8 +603,8 @@ pub(crate) mod gate {
         armed: BTreeSet<String>,
         parked: BTreeSet<String>,
         released: BTreeSet<String>,
-        /// Store roots whose pass reached the point immediately before its publication fence.
-        at_fence: BTreeSet<String>,
+        /// Store roots whose pass found the publication fence held and skipped its settlement.
+        skipped: BTreeSet<String>,
     }
 
     static STATE: LazyLock<(Mutex<State>, Condvar)> =
@@ -599,22 +637,19 @@ pub(crate) mod gate {
         }
     }
 
-    /// Record that one pass reached the point immediately before its publication fence.
-    ///
-    /// There is no await between this call and `publish_fence`, so a pass that reports it here is
-    /// parked at the fence itself on its next await — not at a cache or lock acquisition.
-    pub(crate) fn fence_reached(key: &str) {
+    /// Record that one pass found the publication fence held and skipped its settlement.
+    pub(crate) fn settlement_skipped(key: &str) {
         let (lock, _) = state();
         lock.lock()
             .expect("sweep gate")
-            .at_fence
+            .skipped
             .insert(key.to_string());
     }
 
-    /// Whether a pass reported the point immediately before its publication fence.
-    pub(crate) fn fence_reached_at(key: &str) -> bool {
+    /// Whether a pass reported that it skipped its settlement for a held fence.
+    pub(crate) fn settlement_skipped_at(key: &str) -> bool {
         let (lock, _) = state();
-        lock.lock().expect("sweep gate").at_fence.contains(key)
+        lock.lock().expect("sweep gate").skipped.contains(key)
     }
 
     /// Block until a thread is parked at this key, failing after `timeout`.
@@ -745,6 +780,20 @@ mod tests {
     /// one process cannot satisfy or block each other's gate.
     fn row_gate(db: &TenantDb, principal: &str, request: &str) -> String {
         format!("sweep:{}:{principal}:{request}", db.repo_path.display())
+    }
+
+    /// A pool that cannot open a transaction is the fence being broken, not held: that is the one
+    /// fence answer a pass counts as a tenant failure.
+    #[tokio::test]
+    async fn a_broken_fence_is_a_tenant_failure_not_a_skip() {
+        let world = world(&["acme"]).await;
+        world.tenants["acme"].db.pool.close().await;
+        let report = sweeper(&world, 64)
+            .run_pass(&|| false)
+            .await
+            .expect("the pass survives one tenant");
+        assert_eq!(report.failures, 1, "{report:?}");
+        assert!(report.settled.is_empty(), "{report:?}");
     }
 
     async fn sweep(sweeper: &Arc<Sweeper>) -> SweepReport {

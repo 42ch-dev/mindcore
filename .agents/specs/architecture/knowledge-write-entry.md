@@ -6,7 +6,9 @@ The orchestration half of the knowledge write entry: the intent lifecycle, the p
 
 ## Current state
 
-Implemented in `mindcore-spoke/src/entry/{gate,intent,receipt,deps,sweep,activation}.rs` and `mindcore-sqlite/migrations/{0003_write_entry,0004_publication_witness}.sql`. The receipt answers from a persisted receipt column, the append-only witness, the settled record and the decision ref, with the attribution walk as positive evidence only; a retry cannot erase an earlier attempt's candidate. Every head move goes through the gate, under the publication fence (`## 2.5`).
+Implemented in `mindcore-spoke/src/entry/{gate,intent,receipt,deps,sweep,activation}.rs` and `mindcore-sqlite/migrations/{0003_write_entry,0004_publication_witness}.sql`. The receipt answers from a persisted receipt column, the append-only witness, the settled record and the decision ref, with the attribution walk as positive evidence only; a retry cannot erase an earlier attempt's candidate. A write's head moves go through the gate under the publication fence (`## 2.6`); the two other
+places a head can move are the settlement entry (`entry::sweep::settle_tenant`, which takes the same
+fence) and the boot warm-before-accept, which opens each tenant's store before the socket is bound.
 
 ## Invariants
 
@@ -319,9 +321,13 @@ loser re-reads and re-decides from row 2 of `## 2.2`.
 A write whose `(principal_id, request_id)` resolves to `in_flight`, `committed` or `incomplete`
 does not stage: the answer is the receipt (`tenant-authority.md` §3, the put replay branch). An
 `in_flight` answer that came from row 4 of `## 2.2` — a decided batch without a settled record — is
-settled first: the replay branch runs `store.settle_pending()` once and re-runs the decider, so a
-caller's own replay completes its batch instead of waiting for a sweeper pass. The decider itself
-never mutates; the settlement is the store's, and the receipt write it enables is I2.
+settled first: the replay branch runs `entry::sweep::settle_tenant` once — the same fenced entry a
+sweeper pass uses (`## 2.6`) — and re-runs the decider, so a caller's own replay completes its batch
+instead of waiting for a sweeper pass. A fence another writer holds leaves that decision for the
+next pass; it is never settled without the fence. The decider itself never mutates; the settlement
+is the store's, and the receipt write it enables is I2.
+
+#### 2.5 Operation ids
 
 **Strings are bare; only typed values are qualified.** The frozen seam's operation argument is a
 string and is therefore read as a bare id in every namespace — that is the 018 contract and it never
@@ -332,11 +338,13 @@ arguments and different call shapes. A consequence worth stating: `write_lineage
 decision always agree on which ref a caller means, because both are told the shape rather than
 guessing it.
 
-#### 2.5 The publication fence
+#### 2.6 The publication fence
 
 Every Git head move — one `publish`, one `publish_batch`, one settlement roll-forward — runs inside
-`entry::gate::publish_fence`: one `BEGIN IMMEDIATE` on the tenant's authority. The tenant has a
-single connection, so the transaction that holds it is the process's one writer.
+the gate's publication fence, one `BEGIN IMMEDIATE` on the tenant's authority
+(`entry::gate::publish_fence`). The tenant has a single connection, so the transaction that holds it
+is the process's one writer. A write waits for it; a background settlement waits briefly and then
+leaves its decisions to the next pass rather than queueing behind a writer (below).
 
 Three rules follow, and each one was a defect before it was a rule:
 
@@ -351,15 +359,18 @@ Three rules follow, and each one was a defect before it was a rule:
   fence is the only thing that orders it against a guarded row write: a served write holds one
   `BEGIN IMMEDIATE` across its guard, reads a head inside it, and commits against that head. The
   retry's own settlement (`## 2.4`) and the sweeper's (`## 5.2` step 1) are one entry,
-  `entry::sweep::settle_tenant`, which takes that fence and awaits it before the roll-forward — so
-  no publish, retry or sweep can advance a head between that read and that commit, and a caller
-  holding the fence sees the settlement future stay pending until the connection is released. The
-  sweeper's async half is `Sweeper::run_pass`, what `run_once_until` awaits and the daemon's
-  blocking task drives; a caller may poll it directly.
+  `entry::sweep::settle_tenant`, which takes that fence before the roll-forward — so no publish,
+  retry or sweep can advance a head between that read and that commit. A held fence is ordinary
+  contention, not a fault: the settlement waits `SETTLEMENT_FENCE_WAIT` for it, then answers
+  `Settlement::Busy`, the pass skips it and leaves the decisions for the next pass, and its release
+  work still runs. The sweeper's async half is
+  `Sweeper::run_pass`, what `run_once_until` awaits and the daemon's blocking task drives; a caller
+  may poll it directly.
 
-The fence carries no state: dropping it rolls back, so taking it for a settlement that turns out to
-be busy costs one lock and no write. A fence that cannot be taken leaves the decision to the next
-pass — the answer stays `in_flight`, never a write that silently advanced.
+The fence carries no state: dropping it rolls back, so a settlement that skipped a held fence costs
+no write. A fence that cannot be opened at all — as opposed to being held — is the only failure the
+fence reports, and the decision still stays `in_flight` for the next pass, never a write that
+silently advanced.
 
 Opening a tenant's store runs recovery, which also moves refs. That is the boot path, not a request
 path: `serve::run` calls `activate_tenants` (`crates/mindcore-daemon/src/serve.rs`) before the
@@ -568,7 +579,7 @@ an expired attempt without a sweeper.
 
 For each opened tenant, in path order:
 
-1. `GitDocumentStore::settle_pending()` under the publication fence (`## 2.5`) — every decided batch
+1. `GitDocumentStore::settle_pending()` under the publication fence (`## 2.6`) — every decided batch
    without a settled record rolls forward under the store's own exactly-once settlement
    (`store/recovery.rs`); the returned operation ids are the pass's `settled`.
 2. Select at most `pass_budget` rows:
@@ -774,7 +785,7 @@ on, so no store or entry symbol can become a compile input.
 
 ## Change obligations
 
-- Any new path that moves a document head must take `publish_fence` (`## 2.5`), and nothing inside
+- Any new path that moves a document head must take the publication fence (`## 2.6`), and nothing inside
   that fence may await the pool: the tenant owns one connection and the fence transaction is its
   holder.
 - Any change to the decider's read order or to a transaction must keep `unknown` unreachable for a landed write (D39, D43), keep the witness append-only (D40), and carry a fixture that fails when the rule is reverted. Test counts must not decrease.

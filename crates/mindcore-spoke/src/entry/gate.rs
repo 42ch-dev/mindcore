@@ -884,8 +884,8 @@ async fn settle_receipt(
 /// without one gets no pass at all, and its in-flight answer stands.
 ///
 /// The pass moves heads, so it takes the fence: a guarded write's head check and commit see one
-/// head whether a publish, a retry or a sweep settles. A fence that cannot be taken leaves the
-/// decision to the next pass — the answer stays in-flight, never a write that silently advanced.
+/// head whether a publish, a retry or a sweep settles. A held fence leaves the decision to the next
+/// pass — the answer stays in-flight, never a write that silently advanced.
 ///
 /// shortcut: the pass itself still covers every decision, because §2.4 calls for one
 /// `settle_pending()` once the replayed request owns a pending decision; upgrade when a
@@ -894,7 +894,7 @@ async fn settle_own_batch(pool: &SqlitePool, store: &GitDocumentStore, operation
     if !matches!(store.has_batch(operation), Ok(true)) {
         return;
     }
-    let _ = super::sweep::settle_tenant(pool, store).await;
+    let _ = super::sweep::settle_tenant(pool, store, super::sweep::FenceWait::Wait).await;
 }
 
 /// The settled record's outcomes, in the intent's target order (§2.3).
@@ -2205,11 +2205,13 @@ mod tests {
     }
 
     // I-000257: a settlement moves document heads, so it takes the fence a guarded write holds for
-    // its head check and commit. The production pass — the async entry `Sweeper::run_once_until`
-    // awaits — is pinned and polled once here, on this test's own current-thread runtime: no worker,
-    // no sleep between the poll and the assertion.
+    // its head check and commit — and a held fence is ordinary contention: the pass skips the
+    // settlement instead of failing the tenant or queueing behind the writer, and a later pass
+    // settles. The fixture drives the production pass on its own current-thread runtime, so the
+    // skip is observed at the pass itself — no worker, and the only wait is the settlement's own
+    // bounded fence wait.
     #[tokio::test]
-    async fn a_sweep_pass_stays_pending_while_the_fence_is_held() {
+    async fn a_held_fence_skips_the_settlement_and_a_later_pass_settles_it() {
         let fixture = fixture().await;
         let head_lock = lock_head(&fixture, "spec.b");
         let request = GateRequest {
@@ -2256,40 +2258,63 @@ mod tests {
         // The head lock was the only other reason the roll-forward stayed busy.
         std::fs::remove_file(&head_lock).expect("the released head lock");
 
-        let key = format!("sweep-fence:{}", fixture.db.repo_path.display());
+        let key = format!("sweep-skip:{}", fixture.db.repo_path.display());
         let stop = || false;
+        // One pass while the fence is held. It must reach its settlement, skip it, and stay pending
+        // on the release loop's connection — never complete, never count a failure.
         let mut pass = std::pin::pin!(sweeper.run_pass(&stop));
-        // Poll until the pass reports the point immediately before its fence; nothing between that
-        // hook and `publish_fence` awaits, so the pending poll that observes it is pending on the
-        // fence this test holds, not on a cache or lock acquisition.
-        let mut at_fence = false;
-        for _ in 0..1024 {
+        let mut skipped = false;
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline {
             let polled = std::future::poll_fn(|cx| {
                 std::task::Poll::Ready(std::future::Future::poll(pass.as_mut(), cx))
             })
             .await;
             assert!(
                 polled.is_pending(),
-                "the pass completed before it reached the fence: {polled:?}"
+                "the pass completed while the fence was held: {polled:?}"
             );
-            if crate::entry::sweep::gate::fence_reached_at(&key) {
-                at_fence = true;
+            if crate::entry::sweep::gate::settlement_skipped_at(&key) {
+                skipped = true;
                 break;
             }
-            tokio::task::yield_now().await;
+            // The settlement waits briefly for a held fence before it gives up; poll again after
+            // that wait rather than spinning on the same pending timeout.
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        assert!(at_fence, "the pass never reached its publication fence");
-        // Hook set and the future pending is the proof. A settlement that skipped the fence is
-        // pending too — the release loop behind it needs the same connection — so the head is what
-        // separates them: an unfenced roll-forward ran inside one of these polls.
+        assert!(skipped, "the pass never reached its settlement");
         assert!(
             head(&fixture, "spec.b").await.is_none(),
-            "the settlement moved a head inside the fence"
+            "a settlement moved a head without the fence"
         );
         drop(fence);
 
         let report = pass.await.expect("the pass");
+        assert!(
+            report.settled.is_empty(),
+            "a held fence leaves the decisions for the next pass: {report:?}"
+        );
+        assert_eq!(
+            report.failures, 0,
+            "contention is not a tenant failure: {report:?}"
+        );
+        assert!(
+            head(&fixture, "spec.b").await.is_none(),
+            "the skipped settlement moved no head"
+        );
+
+        // A returned connection reaches the pool's idle set on the runtime, not on the caller's
+        // stack, so wait for it before the next pass rather than racing the return.
+        for _ in 0..1024 {
+            if fixture.db.pool.num_idle() > 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        // The next pass, with the fence free, settles both heads.
+        let report = sweeper.run_pass(&stop).await.expect("the next pass");
         assert!(report.settled.contains(&operation.key()), "{report:?}");
+        assert_eq!(report.failures, 0, "{report:?}");
         let record = fixture
             .store
             .settled_outcome(&operation)
