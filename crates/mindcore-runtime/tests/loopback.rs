@@ -24,7 +24,9 @@ use tempfile::TempDir;
 use mindcore_base::ids::SpaceId;
 use mindcore_base::ir::MemorySpaceRow;
 use mindcore_base::knowledge::{KnowledgeScope, ADOPTION_FAULT, SERVED_REVISION_BOUND};
-use mindcore_runtime::tools::{ABSORB, DELIBERATE, READ_COGNITION, RECALL_CONTEXT};
+use mindcore_runtime::tools::{
+    ABSORB, DELIBERATE, READ_COGNITION, READ_CONTAINER_VIEW, RECALL_CONTEXT,
+};
 use mindcore_runtime::{
     AdoptionRoute, MindProviders, MindcoreServe, MindcoreSurface, ServeFaces, ToolRegistration,
 };
@@ -83,6 +85,18 @@ const HOST_TOOL: &str = "tools.mindcore.host_tool";
 /// absent — the face advertises no such flag, because the admitted scope never carries a
 /// `viewpoint`, so a request naming one is refused rather than served.
 const KNOWLEDGE_CAPABILITIES: [&str; 2] = ["spoke-knowledge", "spoke-knowledge-scoped"];
+
+/// The knowledge families plus the wp2 tools: a dialer negotiates the tools it invokes.
+const KNOWLEDGE_TOOL_CAPABILITIES: [&str; 8] = [
+    "spoke-knowledge",
+    "spoke-knowledge-scoped",
+    "tools.mindcore.assemble_mind_frame",
+    "tools.mindcore.delete_knowledge_document",
+    "tools.mindcore.knowledge_batch_identity",
+    "tools.mindcore.knowledge_history_get",
+    "tools.mindcore.knowledge_publish_batch",
+    "tools.mindcore.knowledge_write_receipt",
+];
 
 const DIALER_SEED: [u8; 32] = [0x42u8; 32];
 const RESPONDER_SEED: [u8; 32] = [0xA7u8; 32];
@@ -4394,6 +4408,85 @@ mod tenant_boundary {
         faces.knowledge = true;
     }
 
+    /// AC: `read_container_view` is advertised on the composed knowledge face and served through
+    /// the manifest's tool path: the peer's principal, its tenant and the Mind registry row admit
+    /// the call, and the answer is the bounded container view rather than `op_unsupported`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_container_view_tool_is_advertised_and_served() {
+        let root = root_with(&["acme"]).await;
+        let store = seed_tenant(root.path(), "acme", "p_wren", Some("p_wren"), None).await;
+        let database = root
+            .path()
+            .join("tenants")
+            .join("acme")
+            .join("authority.sqlite3");
+        store.close().await;
+
+        let dialer = dialer_peer_id();
+        let (surface, _host) = surface_over(
+            root.path(),
+            &database,
+            &[(&dialer, "p_wren", "acme")],
+            knowledge_only,
+        )
+        .await;
+        assert!(
+            capabilities(&surface).contains(&READ_CONTAINER_VIEW),
+            "the composed knowledge face advertises the container read"
+        );
+        assert_eq!(
+            surface
+                .manifest
+                .tools
+                .iter()
+                .filter(|tool| tool.capability_id.as_str() == READ_CONTAINER_VIEW)
+                .count(),
+            1,
+            "the tool has exactly one descriptor"
+        );
+        let namespace = spoke_schemas::host_capability_manifest::ExtensionKey::try_from("mindcore")
+            .expect("the carrier namespace matches the extension pattern");
+        let features = surface
+            .manifest
+            .extensions
+            .get(&namespace)
+            .and_then(|extensions| extensions.get("features"))
+            .expect("the manifest declares the carrier features");
+        assert!(
+            features
+                .as_array()
+                .expect("features is an array")
+                .contains(&json!("knowledge.read_container_view")),
+            "the container read is a declared feature"
+        );
+
+        let session = connect(
+            &surface,
+            &[
+                "spoke-knowledge",
+                "spoke-knowledge-scoped",
+                READ_CONTAINER_VIEW,
+            ],
+        )
+        .await;
+        match session
+            .adapter
+            .invoke_tool(
+                READ_CONTAINER_VIEW,
+                json!({ "scope_id": SPACE, "path": "docs", "layers": ["l0"] }),
+            )
+            .await
+        {
+            SpokeResult::Ok(view) => {
+                assert_eq!(view["layers"], json!(["l0"]));
+                assert_eq!(view["card"]["canonical_path"], json!("docs"));
+            }
+            SpokeResult::Reject(reject) => {
+                panic!("the advertised tool must be served, not denied: {reject:?}")
+            }
+        }
+    }
+
     /// A forged tenant changes no tenant. A peer that declares its own `mindcore_caller` is served
     /// under the host's binding — the admitted namespace wins by name — so its put lands on the
     /// host's tenant with the host's principal; a namespace the shape rule does not serve is refused
@@ -4792,7 +4885,7 @@ mod tenant_boundary {
             knowledge_only,
         )
         .await;
-        let session = connect(&surface, &KNOWLEDGE_CAPABILITIES).await;
+        let session = connect(&surface, &KNOWLEDGE_TOOL_CAPABILITIES).await;
         let dialer = &*session.adapter;
         let scope = request_scope(SPACE, None);
 
@@ -5168,6 +5261,242 @@ mod tenant_boundary {
                 SpokeResult::Ok(true)
             ),
             "the tenant is the one every refusal judged"
+        );
+
+        // The wp2 tools reach the same delivered entries over the wire: the receipt lookup
+        // resolves the update, the qualified history replays a live version, and the delete tool
+        // tombstones through the same gate the puts used.
+        let primary = mindcore_sqlite::minds::knowledge_collection_of(
+            &mindcore_base::ids::MindId::new(SPACE),
+        );
+        let receipt = expect_ok(
+            dialer
+                .invoke_tool(
+                    mindcore_runtime::tools::KNOWLEDGE_WRITE_RECEIPT,
+                    json!({ "scope_id": SPACE, "request_id": "req-w2" }),
+                )
+                .await,
+            "the wire receipt lookup",
+        );
+        assert_eq!(receipt["state"], "committed");
+        assert_eq!(
+            receipt["outcomes"][0]["version"], 2,
+            "the update's receipt names version two"
+        );
+        assert!(
+            receipt.get("digest").is_none(),
+            "an omitted digest is absent from the answer, never a null: {receipt}"
+        );
+        // The same request carrying the recorded digest echoes it as a string; both shapes are
+        // admitted by the advertised output.
+        let recorded =
+            match mindcore_sqlite::entry::read_intent(&tenant.pool(), "p_writer", "req-w2").await {
+                SpokeResult::Ok(Some(intent)) => intent.request_digest,
+                other => panic!("the update's intent row: {other:?}"),
+            };
+        let with_digest = expect_ok(
+            dialer
+                .invoke_tool(
+                    mindcore_runtime::tools::KNOWLEDGE_WRITE_RECEIPT,
+                    json!({ "scope_id": SPACE, "request_id": "req-w2", "digest": recorded }),
+                )
+                .await,
+            "the receipt lookup with its recorded digest",
+        );
+        assert_eq!(with_digest["digest"].as_str(), Some(recorded.as_str()));
+        assert_eq!(with_digest["state"], "committed");
+        let conflict = expect_reject(
+            dialer
+                .invoke_tool(
+                    mindcore_runtime::tools::KNOWLEDGE_WRITE_RECEIPT,
+                    json!({
+                        "scope_id": SPACE,
+                        "request_id": "req-w2",
+                        "digest": "0".repeat(64),
+                    }),
+                )
+                .await,
+            "another digest on the same request id",
+        );
+        assert_eq!(conflict.code, SpokeRejectCode::IdempotencyConflict);
+
+        let live = expect_ok(
+            dialer
+                .invoke_tool(
+                    mindcore_runtime::tools::KNOWLEDGE_HISTORY_GET,
+                    json!({
+                        "scope_id": SPACE,
+                        "document_ref": { "collection": primary, "entry_id": "spec.policy" },
+                        "revision": 2,
+                    }),
+                )
+                .await,
+            "the wire qualified history",
+        );
+        assert_eq!(live["entity_kind"], "knowledge_entry");
+        assert_eq!(live["revision"], 2);
+        assert_eq!(live["deleted"], false);
+        assert!(
+            live["bytes"]
+                .as_str()
+                .expect("the replayed text")
+                .contains("sixty"),
+            "the history replays the version the caller named"
+        );
+
+        let deleted = expect_ok(
+            dialer
+                .invoke_tool(
+                    mindcore_runtime::tools::DELETE_KNOWLEDGE_DOCUMENT,
+                    json!({
+                        "scope_id": SPACE,
+                        "document_ref": { "collection": primary, "entry_id": "spec.policy" },
+                        "request_id": "req-w-del",
+                    }),
+                )
+                .await,
+            "the wire delete",
+        );
+        assert_eq!(deleted["status"], "deleted");
+        assert_eq!(deleted["revision"], 3);
+        let replay = expect_ok(
+            dialer
+                .invoke_tool(
+                    mindcore_runtime::tools::DELETE_KNOWLEDGE_DOCUMENT,
+                    json!({
+                        "scope_id": SPACE,
+                        "document_ref": { "collection": primary, "entry_id": "spec.policy" },
+                        "request_id": "req-w-del",
+                    }),
+                )
+                .await,
+            "the wire delete replay",
+        );
+        assert_eq!(
+            replay["revision"], 3,
+            "the replay appends no second tombstone"
+        );
+        let absent = expect_reject(
+            dialer
+                .invoke_tool(
+                    mindcore_runtime::tools::DELETE_KNOWLEDGE_DOCUMENT,
+                    json!({
+                        "scope_id": SPACE,
+                        "document_ref": { "collection": primary, "entry_id": "spec.policy" },
+                        "request_id": "req-w-del-2",
+                    }),
+                )
+                .await,
+            "a second delete of the tombstoned document",
+        );
+        assert_eq!(absent.code, SpokeRejectCode::KnowledgeEntryNotFound);
+
+        // The peer batch carrier: a non-Rust peer derives the request ids and the declared list
+        // digest through the derivation tool, then submits them with the BatchReceipt answer.
+        let mut identity_items = Vec::new();
+        for (entry_id, marker) in [("spec.batch_a", "alpha"), ("spec.batch_b", "beta")] {
+            let bytes = format!(
+                "---\ncanonical_path: docs/{entry_id}\nsummary: Batch {marker}\n---\n\n\
+                 # {marker}\n\n## rule {{#rule kind=policy}}\n\nKeep {marker}.\n"
+            );
+            // The entry's own request_id extension is not the carrier's identity; the derivation
+            // answers the derived id the peer must declare.
+            let entry = document(entry_id, "unused-by-the-carrier", Some(DOCUMENT));
+            identity_items.push(json!({
+                "item_id": entry_id,
+                "entry": wire(entry),
+                "document": bytes,
+            }));
+        }
+        let derivation = expect_ok(
+            dialer
+                .invoke_tool(
+                    mindcore_runtime::tools::KNOWLEDGE_BATCH_IDENTITY,
+                    json!({
+                        "scope_id": SPACE,
+                        "batch_id": "wire-batch",
+                        "family": "documents",
+                        "items": identity_items.clone(),
+                    }),
+                )
+                .await,
+            "the batch derivation",
+        );
+        assert_eq!(derivation["batch_id"], "wire-batch");
+        assert_eq!(derivation["family"], "documents");
+        let derived = derivation["items"]
+            .as_array()
+            .expect("the derived request ids");
+        let mut wire_items = Vec::new();
+        for (position, item) in identity_items.iter().enumerate() {
+            let request_id = derived[position]["request_id"]
+                .as_str()
+                .expect("a derived request id");
+            assert!(request_id.starts_with("b."), "the carrier id spelling");
+            wire_items.push(json!({
+                "item_id": item["item_id"],
+                "request_id": request_id,
+                "entry": item["entry"],
+                "document": item["document"],
+            }));
+        }
+        let list_digest = derivation["item_list_digest"].clone();
+        let batch_arguments = json!({
+            "scope_id": SPACE,
+            "batch_id": "wire-batch",
+            "family": "documents",
+            "items": wire_items,
+            "item_list_digest": list_digest,
+        });
+        let batch = expect_ok(
+            dialer
+                .invoke_tool(
+                    mindcore_runtime::tools::KNOWLEDGE_PUBLISH_BATCH,
+                    batch_arguments.clone(),
+                )
+                .await,
+            "the peer batch",
+        );
+        assert_eq!(batch["state"], "committed");
+        assert_eq!(batch["n"], 2);
+        assert_eq!(batch["mode"], "gate");
+        assert_eq!(batch["item_list_digest"], list_digest);
+        assert_eq!(
+            batch["committed"]
+                .as_array()
+                .expect("the committed list")
+                .len(),
+            2,
+            "both items committed in the one decision point"
+        );
+        let replayed = expect_ok(
+            dialer
+                .invoke_tool(
+                    mindcore_runtime::tools::KNOWLEDGE_PUBLISH_BATCH,
+                    batch_arguments.clone(),
+                )
+                .await,
+            "the batch replay",
+        );
+        assert_eq!(replayed["state"], "committed");
+        assert_eq!(replayed["n"], 2);
+        let mut wrong_digest = batch_arguments;
+        wrong_digest["item_list_digest"] = json!("0".repeat(64));
+        let conflict = expect_reject(
+            dialer
+                .invoke_tool(
+                    mindcore_runtime::tools::KNOWLEDGE_PUBLISH_BATCH,
+                    wrong_digest,
+                )
+                .await,
+            "a declared list digest naming another list",
+        );
+        assert_eq!(conflict.code, SpokeRejectCode::IdempotencyConflict);
+
+        assert_eq!(
+            claimed_state(&tenant.pool(), "spec.policy").await,
+            "Published",
+            "the deleted document's claim is still the one publication left"
         );
     }
 

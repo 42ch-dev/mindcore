@@ -149,6 +149,7 @@ async fn admit_as(
         })
         .collect();
     let intent = NewIntent {
+        collection: COLLECTION,
         principal_id,
         request_id,
         session_id: "session-7",
@@ -183,6 +184,7 @@ async fn admit_declaring(
         })
         .collect();
     let intent = NewIntent {
+        collection: COLLECTION,
         principal_id,
         request_id,
         session_id: "session-7",
@@ -536,7 +538,14 @@ async fn row(
 
 async fn decide(tenant: &Tenant, principal_id: &str, request_id: &str) -> Receipt {
     expect_ok(
-        receipt(&tenant.db.pool, &tenant.store, principal_id, request_id).await,
+        receipt(
+            &tenant.db.pool,
+            &tenant.store,
+            COLLECTION,
+            principal_id,
+            request_id,
+        )
+        .await,
         "the receipt",
     )
 }
@@ -1163,7 +1172,14 @@ async fn a_persisted_receipt_answers_the_same_state_after_a_restart() {
 
     let reopened = open(&tenant.root).await;
     let restarted = expect_ok(
-        receipt(&reopened.db.pool, &reopened.store, PRINCIPAL, REQUEST).await,
+        receipt(
+            &reopened.db.pool,
+            &reopened.store,
+            COLLECTION,
+            PRINCIPAL,
+            REQUEST,
+        )
+        .await,
         "the receipt after a restart",
     );
     assert_eq!(
@@ -1191,6 +1207,7 @@ async fn the_receipt_is_written_once_and_a_later_settle_changes_nothing() {
         settle_intent(
             &tenant.db.pool,
             &Settlement {
+                collection: COLLECTION,
                 principal_id: PRINCIPAL,
                 request_id: "req-once",
                 receipt: ReceiptState::Committed,
@@ -1212,6 +1229,7 @@ async fn the_receipt_is_written_once_and_a_later_settle_changes_nothing() {
         settle_intent(
             &tenant.db.pool,
             &Settlement {
+                collection: COLLECTION,
                 principal_id: PRINCIPAL,
                 request_id: "req-once",
                 receipt: ReceiptState::Committed,
@@ -1263,6 +1281,7 @@ async fn a_losing_repair_writes_no_finding() {
         settle_intent(
             &tenant.db.pool,
             &Settlement {
+                collection: COLLECTION,
                 principal_id: PRINCIPAL,
                 request_id: "req-loser",
                 receipt: ReceiptState::Committed,
@@ -1284,6 +1303,7 @@ async fn a_losing_repair_writes_no_finding() {
         settle_intent(
             &tenant.db.pool,
             &Settlement {
+                collection: COLLECTION,
                 principal_id: PRINCIPAL,
                 request_id: "req-loser",
                 receipt: ReceiptState::Committed,
@@ -1331,6 +1351,7 @@ async fn an_incomplete_repair_releases_the_unpublished_targets_reservation() {
         settle_intent(
             &tenant.db.pool,
             &Settlement {
+                collection: COLLECTION,
                 principal_id: PRINCIPAL,
                 request_id: "req-half",
                 receipt: ReceiptState::Incomplete,

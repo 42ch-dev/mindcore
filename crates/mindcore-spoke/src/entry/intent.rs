@@ -23,14 +23,23 @@
 //! `settled` is terminal, so [`retry`] answers `None` and the caller decides from the row again.
 
 use mindcore_sqlite::entry::{
-    advance_intent, insert_intent, read_intent, release_claims, AdmittedTarget, ClaimTarget,
+    advance_intent, insert_intent, read_intent_in, release_claims, AdmittedTarget, ClaimTarget,
     NewIntent, WriteIntent,
 };
 use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
 use sqlx::SqlitePool;
 
+#[cfg(test)]
+use mindcore_sqlite::entry::read_intent;
+
 /// The `details.reason` of a refusal naming a request id already used with different bytes.
 pub const REQUEST_DIGEST_MISMATCH: &str = mindcore_sqlite::entry::REQUEST_DIGEST_MISMATCH;
+
+/// The store's operation key for one write: the request id scoped by its target Mind, so two Minds
+/// reusing one caller id are two operations in the document store as well as two intents.
+pub(crate) fn operation_request_id(collection: &str, request_id: &str) -> String {
+    format!("{collection}\u{0}{request_id}")
+}
 
 /// What I1 did with the request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,7 +63,14 @@ pub async fn admit(pool: &SqlitePool, intent: &NewIntent<'_>) -> SpokeResult<Adm
         SpokeResult::Ok(()) => SpokeResult::Ok(Admission::Fresh),
         SpokeResult::Reject(reject) if reject.code == SpokeRejectCode::IdempotencyConflict => {
             // The only conflict I1 answers is the intent key: the bytes decide what it meant.
-            match read_intent(pool, intent.principal_id, intent.request_id).await {
+            match read_intent_in(
+                pool,
+                intent.collection,
+                intent.principal_id,
+                intent.request_id,
+            )
+            .await
+            {
                 SpokeResult::Ok(Some(existing)) => same_request(&existing, intent.request_digest),
                 SpokeResult::Ok(None) => SpokeResult::Reject(reject),
                 SpokeResult::Reject(read) => SpokeResult::Reject(read),
@@ -191,6 +207,7 @@ mod tests {
 
         fn intent<'a>(&'a self, targets: &'a [AdmittedTarget<'a>]) -> NewIntent<'a> {
             NewIntent {
+                collection: COLLECTION,
                 principal_id: &self.principal_id,
                 request_id: &self.request_id,
                 session_id: "session-7",

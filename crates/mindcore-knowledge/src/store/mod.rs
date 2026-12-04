@@ -568,6 +568,30 @@ impl GitDocumentStore {
         Ok(pending)
     }
 
+    /// The collections a decided operation's record targets, or `None` when it holds no decision.
+    ///
+    /// A pre-upgrade batch keeps its decision under a principal-wide id; another Mind may reuse
+    /// that id, so the legacy alias is followed only when the decision's own record names the
+    /// asking Mind's collection.
+    pub fn batch_collections(
+        &self,
+        operation: &OperationId,
+    ) -> Result<Option<Vec<String>>, KnowledgeError> {
+        let name = refs::batch_of(operation)?;
+        let Some(commit) = self.repo().read_ref(&name)? else {
+            return Ok(None);
+        };
+        let record = batch::read_record(self.repo(), commit)?;
+        let mut collections: Vec<String> = record
+            .targets
+            .into_iter()
+            .map(|target| target.collection)
+            .collect();
+        collections.sort();
+        collections.dedup();
+        Ok(Some(collections))
+    }
+
     /// Whether `operation_id` holds a decision ref.
     ///
     /// The raw ref read, beside [`pending_batches`](Self::pending_batches)'s decided-and-unsettled

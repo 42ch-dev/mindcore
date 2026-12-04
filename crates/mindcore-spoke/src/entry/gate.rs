@@ -59,7 +59,7 @@ use mindcore_spi::knowledge::{
     KnowledgeError, PublishOutcome, StageRequest, UnpublishedReason, Violation,
 };
 use mindcore_sqlite::entry::{
-    read_claim, read_intent, record_staged_commits, settle_intent, AdmittedTarget, ClaimState,
+    read_claim, read_intent_in, record_staged_commits, settle_intent, AdmittedTarget, ClaimState,
     ClaimTarget, Dependency, DependencyMove, FindingRow, IntentState, IntentTarget, NewIntent,
     ReceiptState, Settlement, StagedCommit, TargetOperation, WriteIntent, CLAIM_RESERVED,
     LEGACY_OCCUPIED, REQUEST_ID_REQUIRED,
@@ -238,6 +238,31 @@ async fn steps(
     ok!(attribution_grammar(request));
     ok!(activation::require_activated(pool).await);
 
+    // One write is one Mind's operation: the intent key is scoped by the collection the targets
+    // name, so another Mind reusing this caller's request id is a different write, not a conflict.
+    let Some(collection) = request
+        .targets
+        .first()
+        .map(|target| target.collection.as_str())
+    else {
+        return SpokeResult::Reject(refusal(
+            SpokeRejectCode::InvalidInput,
+            "a write names no target",
+            None,
+        ));
+    };
+    if request
+        .targets
+        .iter()
+        .any(|target| target.collection != collection)
+    {
+        return SpokeResult::Reject(refusal(
+            SpokeRejectCode::InvalidInput,
+            "a write names more than one Mind's collection",
+            None,
+        ));
+    }
+
     let named: Vec<IntentTarget> = request.targets.iter().map(intent_target).collect();
     let declared = ok!(deps::declare(request.dependencies, &named));
 
@@ -245,7 +270,9 @@ async fn steps(
     // with different bytes is a reused id whatever its targets' claims now say, so the digest is
     // judged here and never masked by a claim conflict below. The transactional collision check
     // stays in I1, which is what decides a request racing a *new* id.
-    if let Some(existing) = ok!(read_intent(pool, request.principal_id, request.request_id).await) {
+    if let Some(existing) =
+        ok!(read_intent_in(pool, collection, request.principal_id, request.request_id).await)
+    {
         if existing.request_digest != request.request_digest {
             return SpokeResult::Reject(refusal(
                 SpokeRejectCode::IdempotencyConflict,
@@ -307,6 +334,7 @@ async fn steps(
     let admitted_fresh = match ok!(intent::admit(
         pool,
         &NewIntent {
+            collection,
             principal_id: request.principal_id,
             request_id: request.request_id,
             session_id: request.session_id,
@@ -325,7 +353,7 @@ async fn steps(
     };
 
     let Some(mut observed) =
-        (ok!(read_intent(pool, request.principal_id, request.request_id).await))
+        (ok!(read_intent_in(pool, collection, request.principal_id, request.request_id).await))
     else {
         return internal("the admitted write intent vanished inside its own transaction");
     };
@@ -512,6 +540,24 @@ async fn steps(
             return SpokeResult::Reject(reject);
         }
     };
+    // A batch decided before the Mind-scoped operation id migration carries its durable decision
+    // under the legacy id. Reads follow the existing decision, so the batch is recognized and
+    // never decided twice; new batches keep the scoped id.
+    let legacy_operation = match operation_id(request.principal_id, request.request_id) {
+        Ok(operation) => operation,
+        Err(error) => {
+            ok!(unwind(pool, store, &observed).await);
+            return SpokeResult::Reject(store_refusal(error, "the legacy operation id"));
+        }
+    };
+    let operation = match receipt::decided_operation(store, operation, legacy_operation, collection)
+    {
+        SpokeResult::Ok(operation) => operation,
+        SpokeResult::Reject(reject) => {
+            ok!(unwind(pool, store, &observed).await);
+            return SpokeResult::Reject(reject);
+        }
+    };
     // The fence covers the Git head move only: every refusal below needs the pool (its release,
     // its receipt), and the tenant owns one connection — this transaction is using it — so the
     // fence is dropped before any of them runs.
@@ -560,7 +606,7 @@ async fn steps(
             // the **authoritative** outcome: settlement can publish a target this call's pass
             // reported busy, and carrying the stale candidate outcome into I2 would record
             // `incomplete` for a document that has a head — and delete its claim.
-            settle_own_batch(pool, store, &operation).await;
+            ok!(settle_own_batch(pool, store, &operation).await);
             match store.has_batch(&operation) {
                 Ok(false) => {}
                 Ok(true) => return SpokeResult::Ok(Receipt::InFlight),
@@ -1031,9 +1077,15 @@ async fn terminal(
     )) {
         return internal("the receipt transaction failed");
     }
+    let settlement_collection = request
+        .targets
+        .first()
+        .map(|target| target.collection.as_str())
+        .unwrap_or("");
     ok!(settle_intent(
         pool,
         &Settlement {
+            collection: settlement_collection,
             principal_id: request.principal_id,
             request_id: request.request_id,
             receipt: state,
@@ -1077,7 +1129,19 @@ async fn decide(
     store: &GitDocumentStore,
     request: &GateRequest<'_>,
 ) -> SpokeResult<Receipt> {
-    let answer = ok!(receipt::receipt(pool, store, request.principal_id, request.request_id).await);
+    let collection = request
+        .targets
+        .first()
+        .map(|target| target.collection.as_str())
+        .unwrap_or("");
+    let answer = ok!(receipt::receipt(
+        pool,
+        store,
+        collection,
+        request.principal_id,
+        request.request_id,
+    )
+    .await);
     match answer {
         Receipt::InFlight => settle_receipt(pool, store, request).await,
         settled => SpokeResult::Ok(settled),
@@ -1090,10 +1154,38 @@ async fn settle_receipt(
     store: &GitDocumentStore,
     request: &GateRequest<'_>,
 ) -> SpokeResult<Receipt> {
+    let collection = request
+        .targets
+        .first()
+        .map(|target| target.collection.as_str())
+        .unwrap_or("");
     if let SpokeResult::Ok(operation) = operation_id_of(request) {
-        settle_own_batch(pool, store, &operation).await;
+        // A batch decided before the operation id moved keeps its decision under the legacy id;
+        // this replay owns it only when its record names this Mind, and it must be the operation
+        // this pass settles so the replay answers terminal instead of waiting for a sweep.
+        let operation = match operation_id(request.principal_id, request.request_id) {
+            Ok(legacy) => match receipt::decided_operation(store, operation, legacy, collection) {
+                SpokeResult::Ok(operation) => operation,
+                SpokeResult::Reject(_) => {
+                    return SpokeResult::Reject(SpokeReject {
+                        code: SpokeRejectCode::InternalError,
+                        message: "the replay's operation id could not be resolved".into(),
+                        details: None,
+                    })
+                }
+            },
+            Err(_) => operation,
+        };
+        ok!(settle_own_batch(pool, store, &operation).await);
     }
-    let answer = receipt::receipt(pool, store, request.principal_id, request.request_id).await;
+    let answer = receipt::receipt(
+        pool,
+        store,
+        collection,
+        request.principal_id,
+        request.request_id,
+    )
+    .await;
     // The receipt a decided batch answers owes the same rows a fresh publish does.
     if let SpokeResult::Ok(receipt) = &answer {
         ensure_metadata_for(pool, store, request.request_id, receipt).await;
@@ -1116,11 +1208,21 @@ async fn settle_receipt(
 /// shortcut: the pass itself still covers every decision, because §2.4 calls for one
 /// `settle_pending()` once the replayed request owns a pending decision; upgrade when a
 /// per-operation settlement entry point exists on the store.
-async fn settle_own_batch(pool: &SqlitePool, store: &GitDocumentStore, operation: &OperationId) {
+async fn settle_own_batch(
+    pool: &SqlitePool,
+    store: &GitDocumentStore,
+    operation: &OperationId,
+) -> SpokeResult<()> {
     if !matches!(store.has_batch(operation), Ok(true)) {
-        return;
+        return SpokeResult::Ok(());
     }
-    let _ = super::sweep::settle_tenant(pool, store, super::sweep::FenceWait::Wait).await;
+    // A settlement failure is this call's answer: the decision's I2 row did not stand, so a
+    // success receipt here would hide a failed durable write from the caller. The settled Git
+    // record is not an answer either — the next read repairs the row.
+    match super::sweep::settle_tenant(pool, store, super::sweep::FenceWait::Wait).await {
+        Ok(_) => SpokeResult::Ok(()),
+        Err(reject) => SpokeResult::Reject(reject),
+    }
 }
 
 /// The settled record's outcomes, in the intent's target order (§2.3).
@@ -1302,7 +1404,15 @@ fn intent_target(target: &Target) -> IntentTarget {
 fn operation_id_of(
     request: &GateRequest<'_>,
 ) -> SpokeResult<mindcore_knowledge::store::OperationId> {
-    match operation_id(request.principal_id, request.request_id) {
+    let collection = request
+        .targets
+        .first()
+        .map(|target| target.collection.as_str())
+        .unwrap_or("");
+    match operation_id(
+        request.principal_id,
+        &intent::operation_request_id(collection, request.request_id),
+    ) {
         Ok(operation) => SpokeResult::Ok(operation),
         Err(error) => internal(format!(
             "the write operation id could not be formed: {error}"
@@ -1910,7 +2020,10 @@ mod tests {
         }
         assert_eq!(head(&fixture, "spec.a").await.expect("a").version, 1);
         assert_eq!(head(&fixture, "spec.b").await.expect("b").version, 1);
-        let operation = match operation_id(PRINCIPAL, "req-batch") {
+        let operation = match operation_id(
+            PRINCIPAL,
+            &intent::operation_request_id(COLLECTION, "req-batch"),
+        ) {
             Ok(operation) => operation,
             Err(error) => panic!("operation id: {error}"),
         };
@@ -2831,7 +2944,10 @@ mod tests {
             Receipt::InFlight => {}
             other => panic!("a held head leaves the batch decided: {other:?}"),
         }
-        let operation = match operation_id(PRINCIPAL, "req-fenced-heads") {
+        let operation = match operation_id(
+            PRINCIPAL,
+            &intent::operation_request_id(COLLECTION, "req-fenced-heads"),
+        ) {
             Ok(operation) => operation,
             Err(error) => panic!("operation id: {error}"),
         };
@@ -3124,6 +3240,7 @@ mod tests {
             mindcore_sqlite::entry::insert_intent(
                 &fixture.db.pool,
                 &NewIntent {
+                    collection: COLLECTION,
                     principal_id: PRINCIPAL,
                     request_id: "req-mismatch",
                     session_id: SESSION,
@@ -3227,7 +3344,11 @@ mod tests {
         receipt::gate::wait_until_parked(key);
 
         // The window is real: the decision exists, A published, and B is still busy with no head.
-        let operation = operation_id(PRINCIPAL, "req-settle").expect("the operation id");
+        let operation = operation_id(
+            PRINCIPAL,
+            &intent::operation_request_id(COLLECTION, "req-settle"),
+        )
+        .expect("the operation id");
         assert!(
             fixture.store.has_batch(&operation).expect("decision"),
             "the decision landed before step 6b"
@@ -3287,6 +3408,39 @@ mod tests {
             );
         }
         let _ = request;
+    }
+
+    // QC3-05: a batch's decision settlement failure is the call's answer, never a success the
+    // caller cannot tell from a clean write. The publication stands; the I2 row does not.
+    #[tokio::test]
+    async fn a_batch_whose_settlement_fails_refuses_instead_of_succeeding() {
+        let fixture = fixture().await;
+        faults::arm("gate-i2:peer.acme/req-batch-settle");
+        let request = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-batch-settle",
+            request_digest: &digest(77),
+            tool: "knowledge-port",
+            targets: vec![
+                target("spec.a", None, &document(PATH_A, "part", "A.")),
+                target("spec.b", None, &document("docs/spec.b", "part", "B.")),
+            ],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        let reject = expect_reject(
+            gate(&fixture, &request).await,
+            "the failed batch settlement",
+        );
+        assert_eq!(
+            reject.code,
+            SpokeRejectCode::InternalError,
+            "the settlement's I2 failure answers INTERNAL_ERROR: {reject:?}"
+        );
+        // The publication itself is durable: the refusal is about the settlement, not the heads.
+        assert_eq!(head(&fixture, "spec.a").await.expect("head a").version, 1);
+        assert_eq!(head(&fixture, "spec.b").await.expect("head b").version, 1);
     }
 
     // F6 (I2 half): the gate's step-7 write fails. §2.3 requires the write itself to answer
@@ -3370,6 +3524,122 @@ mod tests {
         assert_eq!(head(&fixture, "spec.a").await.expect("head").version, 1);
     }
 
+    /// r6: a foreground replay owns a batch decided under the pre-upgrade principal-wide id when
+    /// its record names this Mind. The replay settles that decision itself — the caller never waits
+    /// for a sweeper pass — and answers terminal once the blocked target is released.
+    #[tokio::test]
+    async fn a_gate_replay_settles_its_own_legacy_decided_batch() {
+        use mindcore_sqlite::entry::{insert_intent, AdmittedTarget, NewIntent, TargetOperation};
+
+        let fixture = fixture().await;
+        let request_id = "req-legacy-replay";
+        let request_digest = digest(77);
+        let request = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id,
+            request_digest: &request_digest,
+            tool: "knowledge-port",
+            targets: vec![
+                target("spec.a", None, &document("docs/spec.a", "part", "A.")),
+                target("spec.b", None, &document("docs/spec.b", "part", "B.")),
+            ],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        let admitted = [
+            AdmittedTarget {
+                collection: COLLECTION,
+                entry_id: "spec.a",
+                operation: TargetOperation::Create,
+            },
+            AdmittedTarget {
+                collection: COLLECTION,
+                entry_id: "spec.b",
+                operation: TargetOperation::Create,
+            },
+        ];
+        expect_ok(
+            insert_intent(
+                &fixture.db.pool,
+                &NewIntent {
+                    collection: COLLECTION,
+                    principal_id: PRINCIPAL,
+                    request_id,
+                    session_id: SESSION,
+                    request_digest: &request_digest,
+                    tool: "knowledge-port",
+                    compiler: "canonical-knowledge/2",
+                    targets: &admitted,
+                    dependencies: &[],
+                    lease_expires_at: LEASE,
+                },
+            )
+            .await,
+            "the staging intent the replay will retry",
+        );
+        // The decision predates the operation-id move: it lives under the legacy id, and its
+        // second target is blocked so the decision is unsettled.
+        let legacy = operation_id(PRINCIPAL, request_id).expect("the legacy id");
+        let attempt = fixture.store.begin_attempt().await.expect("the attempt");
+        let guard = lock_head(&fixture, "spec.b");
+        let mut candidates = Vec::new();
+        for (entry_id, path) in [("spec.a", "docs/spec.a"), ("spec.b", "docs/spec.b")] {
+            let candidate_document = DocumentRef {
+                collection: COLLECTION.to_string(),
+                entry_id: entry_id.to_string(),
+            };
+            let bytes = document(path, "part", entry_id);
+            candidates.push(
+                fixture
+                    .store
+                    .stage(StageRequest {
+                        document: &candidate_document,
+                        path,
+                        bytes: &bytes,
+                        expected_base: None,
+                        attempt: &attempt,
+                    })
+                    .await
+                    .expect("the candidate"),
+            );
+        }
+        fixture
+            .store
+            .publish_batch_typed(&legacy, &attempt, &candidates, None, false)
+            .await
+            .expect("the legacy decision");
+        assert!(
+            !fixture
+                .store
+                .has_batch(
+                    &operation_id(
+                        PRINCIPAL,
+                        &intent::operation_request_id(COLLECTION, request_id)
+                    )
+                    .expect("the scoped id")
+                )
+                .expect("no scoped decision"),
+            "the decision is only under the legacy id"
+        );
+        assert!(
+            head(&fixture, "spec.b").await.is_none(),
+            "the blocked target is unpublished"
+        );
+        std::fs::remove_file(&guard).expect("release the blocked head");
+
+        // The replay settles the legacy decision in the same call: no manual settle_pending.
+        let answer = expect_ok(gate(&fixture, &request).await, "the legacy replay");
+        assert!(
+            matches!(answer, Receipt::Committed(_)),
+            "the replay answers terminal, got {answer:?}"
+        );
+        assert!(
+            head(&fixture, "spec.b").await.is_some(),
+            "the replay's settlement published the released target"
+        );
+    }
+
     // F7: a replay of a live single write leaves an unrelated settleable decision untouched.
     //
     // `settle_pending` walks every decision in the tenant, so a request that owns none must not
@@ -3392,7 +3662,11 @@ mod tests {
             dependencies: None,
             lease_expires_at: LEASE,
         };
-        let other_operation = operation_id(PRINCIPAL, "req-other").expect("the operation id");
+        let other_operation = operation_id(
+            PRINCIPAL,
+            &intent::operation_request_id(COLLECTION, "req-other"),
+        )
+        .expect("the operation id");
         // The second target's head is held, so the batch is decided and no head moves. Releasing
         // the lock is what any settlement pass would act on, which is the observable this test
         // needs: if the replay runs a tenant-wide pass, these heads appear.
@@ -3446,6 +3720,7 @@ mod tests {
             mindcore_sqlite::entry::insert_intent(
                 &fixture.db.pool,
                 &NewIntent {
+                    collection: COLLECTION,
                     principal_id: PRINCIPAL,
                     request_id: "req-mine",
                     session_id: SESSION,
@@ -3737,7 +4012,10 @@ mod tests {
         let answer = expect_ok(gate(&fixture, &request).await, "the busy batch");
         assert_eq!(answer, Receipt::InFlight, "a decided batch has not settled");
 
-        let operation = match operation_id(PRINCIPAL, "req-busy") {
+        let operation = match operation_id(
+            PRINCIPAL,
+            &intent::operation_request_id(COLLECTION, "req-busy"),
+        ) {
             Ok(operation) => operation,
             Err(error) => panic!("operation id: {error}"),
         };

@@ -92,6 +92,10 @@ impl FrameComposition {
         self.documents.as_ref()
     }
 
+    pub(crate) fn retrieval(&self) -> &SqliteRetrieval {
+        &self.retrieval
+    }
+
     pub(crate) fn rule_version_fence(&self) -> StoreRuleVersionFence<'_> {
         StoreRuleVersionFence {
             documents: self.documents(),

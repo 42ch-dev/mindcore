@@ -1166,6 +1166,45 @@ async fn workflow_failures_map_to_stable_reject_kinds() {
     assert_eq!(reject.message, "max_tokens is unsupported");
 }
 
+/// The receipt output admits both the omitted-digest and supplied-digest answers: an omitted digest
+/// is absent, never a null, and both shapes pass the advertised schema a peer validates against.
+#[test]
+fn the_receipt_output_admits_omitted_and_supplied_digests() {
+    let schema = knowledge_write_receipt_output();
+    for value in [
+        json!({ "request_id": "req", "state": "unknown", "outcomes": [] }),
+        json!({ "request_id": "req", "digest": "d", "state": "committed", "outcomes": [] }),
+        json!({ "request_id": "req", "digest": "d", "state": "in_flight", "outcomes": [] }),
+    ] {
+        assert!(
+            accepts(&schema, &schema, &value),
+            "the advertised output admits {value}"
+        );
+    }
+    assert!(
+        !accepts(
+            &schema,
+            &schema,
+            &json!({ "request_id": "req", "digest": null, "state": "unknown", "outcomes": [] })
+        ),
+        "a null digest is not a string and is never an answer"
+    );
+
+    let batch = knowledge_publish_batch_output();
+    assert!(
+        accepts(
+            &batch,
+            &batch,
+            &json!({
+                "batch_id": "b", "family": "documents", "mode": "gate", "n": 1,
+                "item_list_digest": "d", "correction_round": 0,
+                "committed": [], "incomplete": [], "skipped": [], "state": "committed",
+            })
+        ),
+        "the advertised batch receipt output admits a committed receipt"
+    );
+}
+
 /// The advertised ABI is the served ABI: an argument built only from the manifest decodes, and every
 /// member the manifest requires is a member the handler requires.
 #[tokio::test]

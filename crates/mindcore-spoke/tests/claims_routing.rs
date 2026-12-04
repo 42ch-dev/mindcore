@@ -165,6 +165,7 @@ impl Harness {
         let admitted = intent::admit(
             &self.pool,
             &NewIntent {
+                collection: &self.collection(),
                 principal_id: principal,
                 request_id: request,
                 session_id: SESSION,
@@ -316,6 +317,7 @@ impl Harness {
         let admitted = intent::admit(
             &self.pool,
             &NewIntent {
+                collection: &self.collection(),
                 principal_id: WRITER,
                 request_id: request,
                 session_id: SESSION,
@@ -374,6 +376,7 @@ impl Harness {
         let admitted = intent::admit(
             &self.pool,
             &NewIntent {
+                collection: &self.collection(),
                 principal_id: WRITER,
                 request_id: "req-routing-target",
                 session_id: SESSION,

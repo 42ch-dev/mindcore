@@ -64,7 +64,9 @@ pub enum KnowledgeError {
 ///
 /// The identity is the two fields, never a joined spelling: `("a/b", "c")` and
 /// `("a", "b/c")` are distinct documents that both print as `a/b/c`.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize)]
+#[derive(
+    Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct DocumentRef {
     pub collection: String,
     pub entry_id: String,
@@ -349,7 +351,7 @@ pub struct Violation {
 }
 
 /// A pinned handle to a section span: names bytes, not a live view.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SectionHandle {
     pub document: DocumentRef,
     pub version: u64,

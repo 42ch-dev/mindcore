@@ -5,8 +5,16 @@
 //! There is no folder descriptor, no folder commit, no mandatory parent version and no
 //! collection-wide sequence, and the derivation itself stores nothing: a rebuild from document heads
 //! reproduces the same path, the same children and the same constraints. [`Derivation::of`] is the
-//! whole rule and performs no I/O; [`derive`] is the read half, which compiles each named version
-//! and hands the declared metadata to the rule. Only the cache identity below is stored.
+//! whole rule and performs no I/O. Only the cache identity below is stored.
+//!
+//! **One direct-child rule, two carriers.** The served container page is queried by SQL, not here:
+//! the direct-child predicate in `crates/mindcore-sqlite/src/knowledge.rs`
+//! (`DISCLOSED_CONTAINER_HEADS` and its `_AFTER` continuation twin) is the authoritative page-query
+//! rule, applied inside the indexed `(collection, path, entry_id)` range.
+//! `served_knowledge.rs::ServedLayeredRead::container` composes the served card, its summary and
+//! its rows from that query. [`Derivation::of`] and the `under` predicate it filters with are the
+//! composing rule on the test side: no production caller reaches them, and neither the served card
+//! nor its summary comes from here.
 //!
 //! **Order** (§2.2): the visible child set, then the path-derived metadata and the constraints the
 //! children declare, then the deterministic summary — a function of the two before it, with no model
@@ -38,11 +46,10 @@ use sqlx::SqlitePool;
 
 use mindcore_base::ir::MemoryGrantRow;
 use mindcore_knowledge::compiler;
-use mindcore_knowledge::store::GitDocumentStore;
-use mindcore_spi::knowledge::{DocumentRef, DocumentStore, DocumentVersion, KnowledgeError};
+use mindcore_spi::knowledge::DocumentRef;
 use mindcore_sqlite::derived_views::{read_cache_identity, write_cache_identity, CacheIdentity};
 use serde_json::{json, Value};
-use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
+use spoke_operations::SpokeResult;
 
 use crate::admission::live_grant;
 
@@ -270,51 +277,9 @@ fn digest(bytes: &str) -> String {
     blake3::hash(bytes.as_bytes()).to_hex()[..32].to_string()
 }
 
-/// Reads the named versions and derives the container their declared paths place under `path`.
-///
-/// The caller names only the documents its admitted scope may see — admission is the protocol
-/// adapter's (D15), so visibility is already applied and nothing here re-admits. One blob read per
-/// named version and no store write. A version the store does not hold refuses the derivation rather
-/// than quietly deriving a set the caller did not name; a version whose bytes declare no usable
-/// metadata block is simply under no path.
-pub async fn derive(
-    store: &GitDocumentStore,
-    path: &str,
-    visible: &[DocumentVersion],
-) -> SpokeResult<Derivation> {
-    let mut children = Vec::with_capacity(visible.len());
-    for version in visible {
-        let bytes = match store.blob(version).await {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                return store_refusal(
-                    &format!(
-                        "version {} of {}:{} could not be read",
-                        version.version, version.document.collection, version.document.entry_id
-                    ),
-                    &error,
-                );
-            }
-        };
-        // The card, or none: a document whose block is absent or violates a rule declares no path
-        // and so is reachable under no container.
-        let Some(card) = compiler::compile(&bytes).metadata else {
-            continue;
-        };
-        children.push(Child {
-            document: version.document.clone(),
-            version: version.version,
-            path: card.canonical_path,
-            kind: card.kind,
-            tags: card.tags,
-        });
-    }
-    SpokeResult::Ok(Derivation::of(path, &children))
-}
-
 impl Metadata {
     /// The metadata the path itself gives, with no child read.
-    fn of(path: &str) -> Self {
+    pub(crate) fn of(path: &str) -> Self {
         let (parent, name) = match path.rsplit_once('/') {
             Some((parent, name)) => (Some(parent.to_string()), name.to_string()),
             None => (None, path.to_string()),
@@ -429,14 +394,6 @@ fn joined(items: Vec<String>) -> String {
     } else {
         items.join(" ")
     }
-}
-
-fn store_refusal<T>(context: &str, error: &KnowledgeError) -> SpokeResult<T> {
-    spoke_reject(
-        SpokeRejectCode::InternalError,
-        format!("{context}: {error}"),
-        None,
-    )
 }
 
 #[cfg(test)]

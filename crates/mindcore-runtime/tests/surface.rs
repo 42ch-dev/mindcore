@@ -12,7 +12,9 @@ use tempfile::TempDir;
 use mindcore_base::boundary::CallerId;
 use mindcore_base::knowledge::KnowledgeScope;
 use mindcore_runtime::minds::{self, CreateMind};
-use mindcore_runtime::tools::{ABSORB, DELIBERATE, READ_COGNITION, RECALL_CONTEXT};
+use mindcore_runtime::tools::{
+    ABSORB, DELIBERATE, READ_COGNITION, READ_CONTAINER_VIEW, RECALL_CONTEXT,
+};
 use mindcore_runtime::{AdoptionRoute, MindProviders, MindcoreServe, ServeFaces, ToolRegistration};
 use mindcore_spoke::entry::TenantRepos;
 use mindcore_spoke::{ServedMemory, TRANSFER_OPERATIONS};
@@ -567,6 +569,40 @@ async fn the_knowledge_face_is_advertised_exactly_when_it_is_composed() {
             .is_none(),
         "the request-scoped face is the one composed, never the peer-only fallback beside it"
     );
+    let namespace = spoke_schemas::host_capability_manifest::ExtensionKey::try_from("mindcore")
+        .expect("the carrier namespace matches the extension pattern");
+    let features = composed
+        .manifest
+        .extensions
+        .get(&namespace)
+        .and_then(|extensions| extensions.get("features"))
+        .expect("the composed face declares its carrier features");
+    assert_eq!(
+        features,
+        &json!([
+            "batch",
+            "knowledge.assemble_mind_frame",
+            "knowledge.document_ref",
+            "knowledge.history",
+            "knowledge.read_container_view",
+            "knowledge.source_anchor",
+            "knowledge.spec_delete",
+            "knowledge.span_handles",
+            "knowledge.view_levels",
+            "knowledge.write_receipt"
+        ]),
+        "the feature list names exactly what the extension phase serves"
+    );
+    let tools: Vec<&str> = composed
+        .manifest
+        .tools
+        .iter()
+        .map(|tool| tool.capability_id.as_str())
+        .collect();
+    assert!(
+        tools.contains(&READ_CONTAINER_VIEW),
+        "the composed face advertises the container read: {tools:?}"
+    );
     expect_ok(
         validate_manifest_tools(&composed.manifest),
         "the derived manifest is self-consistent",
@@ -590,6 +626,18 @@ async fn the_knowledge_face_is_advertised_exactly_when_it_is_composed() {
             .as_scoped_knowledge()
             .is_none(),
         "the absent face answers no scoped probe"
+    );
+    assert!(
+        !absent
+            .manifest
+            .tools
+            .iter()
+            .any(|tool| tool.capability_id.as_str() == READ_CONTAINER_VIEW),
+        "the absent face advertises no carrier tool"
+    );
+    assert!(
+        !absent.manifest.extensions.contains_key(&namespace),
+        "the absent face declares no carrier features"
     );
 }
 

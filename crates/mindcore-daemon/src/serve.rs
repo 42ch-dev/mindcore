@@ -1615,15 +1615,22 @@ mod tests {
     }
 
     /// The always-composed families: the two knowledge flags, `spoke-judgment` (the `deliberate`
-    /// tool carries it) and the four tools the runtime registers itself.
+    /// tool carries it) and the five tools the runtime registers itself.
     fn default_capabilities() -> Vec<String> {
         let mut expected = vec![
             "spoke-judgment".to_string(),
             "spoke-knowledge".to_string(),
             "spoke-knowledge-scoped".to_string(),
             "tools.mindcore.absorb".to_string(),
+            "tools.mindcore.assemble_mind_frame".to_string(),
             "tools.mindcore.deliberate".to_string(),
+            "tools.mindcore.delete_knowledge_document".to_string(),
+            "tools.mindcore.knowledge_history_get".to_string(),
+            "tools.mindcore.knowledge_batch_identity".to_string(),
+            "tools.mindcore.knowledge_publish_batch".to_string(),
+            "tools.mindcore.knowledge_write_receipt".to_string(),
             "tools.mindcore.read_cognition".to_string(),
+            "tools.mindcore.read_container_view".to_string(),
             "tools.mindcore.recall_context".to_string(),
         ];
         expected.sort();
@@ -3120,6 +3127,7 @@ mod tests {
             mindcore_sqlite::entry::insert_intent(
                 &db.pool,
                 &mindcore_sqlite::entry::NewIntent {
+                    collection: "mind_wren",
                     principal_id: "prn_a",
                     request_id: "req-swept",
                     session_id: "session-1",

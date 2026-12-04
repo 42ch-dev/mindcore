@@ -370,6 +370,7 @@ mod tests {
             operation: TargetOperation::Create,
         }];
         let intent = NewIntent {
+            collection: COLLECTION,
             principal_id: PRINCIPAL,
             request_id: REQUEST,
             session_id: "session-7",
@@ -652,6 +653,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let settlement = Settlement {
+            collection: COLLECTION,
             principal_id,
             request_id,
             receipt: ReceiptState::Committed,

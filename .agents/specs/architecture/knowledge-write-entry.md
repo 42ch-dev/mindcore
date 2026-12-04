@@ -36,22 +36,31 @@ orchestrator records the authoritative write intent in the tenant SQLite authori
 
 #### 1.1 Request id domain
 
-`(principal_id, request_id)` is the intent key: one principal reuses an id only for the retries of
-one logical write, and two principals use the same id independently. This is the key ordering the
-receipt namespace uses (`memory_receipts` is unique on
-`(space_id, requester_principal_id, op, idempotency_key)`, `migrations/0001_init.sql:159-162`), so a
-caller never collides with another caller's id and never learns one.
+`(collection, principal_id, request_id)` is the intent key: one logical write belongs to the Mind
+whose collection it names, so one principal reuses an id only for the retries of one logical write
+**in that Mind**; the same id in two Minds is two independent writes, and two principals use the
+same id independently. `collection` is the write's target Mind (`mind:<mind>`), not a tenant column:
+the authority database is the tenant. The receipt lookup uses the same key, so a request id recorded
+under another Mind is invisible (it answers `unknown`, not a conflict), and another Mind's intent
+can never be reclaimed by this Mind's declaration or transfer.
+
+The pre-0017 key was `(principal_id, request_id)`; `migrations/0017_write_intent_mind.sql` promoted
+the target collection into the key and backfilled it from each row's first target. A batch decided
+under that old key keeps its durable decision (and later its settled record) under the legacy
+principal-wide operation id; recovery follows it only when its own record names the asking Mind.
 
 `request_id` is a caller-chosen token of 1 to 128 bytes. The store's batch operation id is the
-principal-qualified id of `## 2.5` (`enc(principal_id)` + `/` + a fixed 32-character request
-digest), so the operation id needs no second column and the store's own `AlreadyExists(operation_id)`
-guard applies to it unchanged; the request id itself is never a bare ref component.
+Mind-scoped id of `## 2.5` (`enc(principal_id)` + `/` + a fixed 32-character digest over
+`collection\0request_id`), so the operation id needs no second column and the store's own
+`AlreadyExists(operation_id)` guard applies to it unchanged; the request id itself is never a bare
+ref component, and two Minds reusing one id compose two different operation ids.
 
 #### 1.2 Table
 
 ```sql
--- crates/mindcore-sqlite/migrations/0003_write_entry.sql
+-- crates/mindcore-sqlite/migrations/0017_write_intent_mind.sql (superseding 0003's key)
 CREATE TABLE write_intents (
+    collection       TEXT NOT NULL CHECK (length(collection) > 0),
     principal_id     TEXT NOT NULL CHECK (length(principal_id) > 0),
     request_id       TEXT NOT NULL CHECK (length(request_id) BETWEEN 1 AND 128),
     session_id       TEXT NOT NULL CHECK (length(session_id) > 0),
@@ -84,7 +93,7 @@ CREATE TABLE write_intents (
                             OR (json_valid(outcomes) AND json_type(outcomes) = 'array')),
     created_at       TEXT NOT NULL,
     updated_at       TEXT NOT NULL,
-    PRIMARY KEY (principal_id, request_id),
+    PRIMARY KEY (collection, principal_id, request_id),
     CHECK ((attempt IS NULL) = (attempt_seq = 0)),
     CHECK ((state = 'settled') = (receipt IS NOT NULL)),
     CHECK ((receipt IS NULL) = (outcomes IS NULL))
@@ -138,7 +147,8 @@ is detectable at step 1b without comparing payloads.
 | `settled` | the receipt is written; terminal | transaction I2 |
 
 The intent never returns to `staging` from `settled`. `released` returns to `staging` only through a
-retry of the same `(principal_id, request_id)` (`## 2.4`), which is exactly the `unknown` resend the
+retry of the same `(collection, principal_id, request_id)` (`## 2.4`), which is exactly the `unknown`
+resend the
 ADR permits.
 
 #### 2. Receipt state machine
@@ -165,15 +175,15 @@ whose receipt is set therefore answers the same state after every restart, which
 
 #### 2.2 The decider
 
-`receipt(authority, store, principal_id, request_id)` reads durable records only, in this order, and
-stops at the first answer:
+`receipt(authority, store, collection, principal_id, request_id)` reads durable records only, in
+this order, and stops at the first answer:
 
 | # | Read | Condition | Answer |
 |---|------|-----------|--------|
-| 1 | `write_intents` row for `(principal_id, request_id)` | absent | `unknown` |
+| 1 | `write_intents` row for `(collection, principal_id, request_id)` | absent | `unknown` |
 | 2 | `receipt` column | not NULL | that state, with `outcomes` |
-| 3 | store `settled/<op>`, where `op` is the **principal-qualified** operation id (`## 2.5`) | present | its `state` and outcomes, written into the row (I2-repair), then returned |
-| 4 | store `batch/<op>` ref | present, no settled record | `in_flight` (decided, unsettled) |
+| 3 | store `settled/<op>`, where `op` is the **Mind-scoped** operation id (`## 2.5`); a legacy principal-wide id is followed only when its record or outcomes name this Mind | present | its `state` and outcomes, written into the row (I2-repair), then returned |
+| 4 | store `batch/<op>` ref (the same scoped-then-owned-legacy resolution) | present, no settled record | `in_flight` (decided, unsettled) |
 | 5 | each target's head, then every candidate commit the intent recorded in `staged_commits`: a candidate that the head equals or descends from is this request's publication | every target resolves this way | `committed` at that commit's version, written into the row (I2-repair), then returned |
 | 6 | `write_intents.attempt` plus the store's attempt marker (`stage::state`) | the marker is the live sentinel | `in_flight` |
 | 7 | — | otherwise (no marker, or the revoked sentinel) | `unknown` |
@@ -305,8 +315,8 @@ prose. `in_flight` carries no outcomes; `unknown` carries none.
 
 #### 2.4 Retry
 
-A write whose `(principal_id, request_id)` resolves to `unknown` re-enters the gate under the same
-request id. The retry's first step is to make the previous attempt unable to publish, and only then
+A write whose `(collection, principal_id, request_id)` resolves to `unknown` re-enters the gate under
+the same request id. The retry's first step is to make the previous attempt unable to publish, and only then
 to re-fence:
 
 - the intent's `attempt` is NULL: no attempt exists, so the retry stages directly (transaction I1′);
@@ -314,11 +324,13 @@ to re-fence:
   attempt (transaction I1′ sets `attempt`, `attempt_seq + 1`, `lease_expires_at`, `state='staging'`);
 - the intent's `attempt` is already revoked: staging proceeds under a new attempt directly.
 
-I1′ is one `UPDATE` guarded by `WHERE state <> 'settled' AND attempt_seq = ?` (the value the retry
-read), so a concurrent retry, the sweeper and this retry cannot both advance the same request. The
-loser re-reads and re-decides from row 2 of `## 2.2`.
+I1′ is one `UPDATE` guarded by the full intent identity and the observed sequence:
+`WHERE collection = ? AND principal_id = ? AND request_id = ? AND state <> 'settled' AND attempt_seq = ?`
+(the value the retry read), so a concurrent retry, the sweeper and this retry cannot both advance the
+same request. The loser re-reads and re-decides from row 2 of `## 2.2`.
 
-A write whose `(principal_id, request_id)` resolves to `in_flight`, `committed` or `incomplete`
+A write whose `(collection, principal_id, request_id)` resolves to `in_flight`, `committed` or
+`incomplete`
 does not stage: the answer is the receipt (`tenant-authority.md` §3, the put replay branch). An
 `in_flight` answer that came from row 4 of `## 2.2` — a decided batch without a settled record — is
 settled first: the replay branch runs `entry::sweep::settle_tenant` once — the same fenced entry a
@@ -332,12 +344,18 @@ is the store's, and the receipt write it enables is I2.
 
 **Strings are bare; only typed values are qualified.** The frozen seam's operation argument is a
 string and is therefore read as a bare id in every namespace — that is the 018 contract and it never
-changes. A principal-qualified operation reaches the store only through the provider's own typed
-method (`OperationId`), which the gate composes from admission state. One string can therefore never
-address two different refs: `batch/<bare>` and `batch/<principal>/<digest>` are reached by different
-arguments and different call shapes. A consequence worth stating: `write_lineage` and the batch
-decision always agree on which ref a caller means, because both are told the shape rather than
+changes. A Mind-scoped operation reaches the store only through the provider's own typed method
+(`OperationId`), which the gate composes from admission state: the digest covers
+`collection\0request_id`, so one caller id in two Minds addresses two refs. One string can therefore
+never address two different refs: `batch/<bare>` and `batch/<principal>/<digest>` are reached by
+different arguments and different call shapes. A consequence worth stating: `write_lineage` and the
+batch decision always agree on which ref a caller means, because both are told the shape rather than
 guessing it.
+
+The pre-0017 operation id (the digest over the bare request id) is a read-side alias only: the gate,
+the receipt decider and the sweeper follow a decision or settled record under it when its targets or
+outcomes name the asking Mind's collection, and a foreground replay settles that owned decision. New
+decisions write the scoped id.
 
 #### 2.6 The publication fence
 
@@ -585,7 +603,7 @@ For each opened tenant, in path order:
    without a settled record rolls forward under the store's own exactly-once settlement
    (`store/recovery.rs`); the returned operation ids are the pass's `settled`.
 2. Select at most `pass_budget` rows:
-   `SELECT principal_id, request_id, attempt FROM write_intents WHERE state='staging' AND lease_expires_at <= ?1 ORDER BY lease_expires_at, principal_id, request_id LIMIT ?2`.
+   `SELECT collection, principal_id, request_id, attempt FROM write_intents WHERE state='staging' AND lease_expires_at <= ?1 ORDER BY lease_expires_at, collection, principal_id, request_id LIMIT ?2`.
 3. For each row: release it (`## 5.3`) unless its attempt is the attempt a decided batch owns, in
    which case `discard` answers `InvalidDocument("attempt decided a batch")`, the row is skipped
    (step 1 settles it on a later pass) and its request id lands in `skipped`.
@@ -611,7 +629,7 @@ Release is the ADR's order and is the same code the retry path calls:
 |---|--------|-----------------------|
 | R1 | `store.discard(attempt)`: rewrite `attempts/<a>` live→revoked (`MustExistAndMatch(live)`), or create it revoked when the attempt never reached `begin_attempt` | attempt revoked, staging refs still present, intent `staging`, claim reserved. A retry proceeds — the marker already reads revoked. |
 | R2 | staging refs deleted: `discard` does it on the live→revoked path, and `store.discard_staging(attempt)` does it on every later pass (idempotent, an empty set is success) | as R1; a later sweep pass re-runs R2 alone and then R3 |
-| R3 | transaction I3: `UPDATE write_intents SET state='released'` guarded by `state='staging' AND attempt_seq=?`; `DELETE FROM knowledge_claims WHERE state='reserved' AND principal_id=? AND request_id=? AND (collection, entry_id) IN targets` | intent released, claim gone; nothing else to do |
+| R3 | transaction I3: `UPDATE write_intents SET state='released'` guarded by `collection=? AND principal_id=? AND request_id=? AND state='staging' AND attempt_seq=?`; per target `DELETE FROM knowledge_claims WHERE state='reserved' AND principal_id=? AND request_id=? AND collection=? AND entry_id=?` (the reservation owner's principal and request, plus the target) | intent released, claim gone; nothing else to do |
 
 R3 deletes a claim only after checking that the target has **no head** — not merely that the claim
 reads `reserved`. A reservation left behind by a crash between a published compare-and-swap and its

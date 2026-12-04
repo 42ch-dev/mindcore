@@ -43,7 +43,7 @@ runs on. Memory space and workflow knowledge grants remain separate and go throu
 for a list with an explicit `viewpoint`; it neither chooses the collection nor grants the peer
 entry access, and this face does not advertise the flag (above).
 
-**The caller the scope carries.** `ScopedKnowledgePort` carries no principal, so the callback binds the caller it admitted into the `Scope` it returns, under this workspace's own extensions namespace: `mindcore_caller` / `principal` (`mindcore_sqlite::bind_caller`, read back by `bound_caller`). `validate_admission_scope` admits that one namespace and refuses every other extension selection, and the callback runs both before it returns, so no scope leaves the face unbound. Binding on every successful return is an obligation, not a precaution: Connect's `effective_scope` merges admitted extension namespaces over the request's on conflict **and passes a request's extensions through unchanged when the admitted scope carries none**, so an admission that answered an unbound scope would let a peer-supplied `mindcore_caller` decide the caller. A Mind the callback cannot resolve to a live admitted grant is therefore refused, never answered with an unbound scope (`.agents/adr/implemented/architecture/2026-11-26-knowledge-caller-in-scope-extensions.md`).
+**The caller the scope carries.** `ScopedKnowledgePort` carries no principal, so the callback binds the caller it admitted into the `Scope` it returns, under this workspace's own extensions namespace: `mindcore_caller` / `principal` (`mindcore_sqlite::bind_caller`, read back by `bound_caller`). `validate_admission_scope` admits that binding and the one product namespace the read carriers ride in (`mindcore`, see *Extension carriers*), and refuses every other extension selection, and the callback runs both before it returns, so no scope leaves the face unbound. Binding on every successful return is an obligation, not a precaution: Connect's `effective_scope` merges admitted extension namespaces over the request's on conflict **and passes a request's extensions through unchanged when the admitted scope carries none**, so an admission that answered an unbound scope would let a peer-supplied `mindcore_caller` decide the caller. A Mind the callback cannot resolve to a live admitted grant is therefore refused, never answered with an unbound scope (`.agents/adr/implemented/architecture/2026-11-26-knowledge-caller-in-scope-extensions.md`).
 
 That binding stays off the wire: neither the `mindcore_caller` namespace nor the principal id bound into the scope appears in any answer, at any depth and as a key as well as a value. One explicit exception: a protocol receipt's own `requester_principal_id` member, at the receipt's own path, holding the expected scalar caller id. That member is the caller's attribution of its own request, required by the receipt polling contract, and is not the admission binding; any other position, object key, nesting or value is a leak.
 
@@ -111,6 +111,152 @@ transaction. The ordinary put therefore routes a document to `SplitKnowledgePort
 exactly as before, and the guarded method refuses a document-typed entry
 (`DOCUMENT_IN_TRANSACTION`) — the re-anchor's owner is always a row. This is the one inherent
 exception to the single-boundary rule, and it is a routing exception, not a second row writer.
+
+### Extension carriers
+
+**One namespace, one shape.** The read carriers ride `scope.extensions.mindcore`, the same product
+namespace the write path carries its intent in. `validate_admission_scope` admits exactly two
+namespaces on a scope: the caller binding `mindcore_caller` and `mindcore` with its closed member set
+`view_levels`, `span_handles`, `document_ref`, `outline_cursor`. Every other namespace, and every other member inside
+either one, is `INVALID_INPUT` before a statement runs; `mindcore` values are checked as a shape only
+and the protocol adapter refuses a layer, handle or reference it cannot serve by name. A no-hint scope
+is admitted and answered exactly as before, so the carriers are additive.
+
+**The layer set is explicit.** `port.scope.list_knowledge_entries` reads `view_levels` — a set drawn
+from `l0` and `l1` — and writes the requested layer on each document-backed item's
+`extensions.mindcore`: a `card` (the L0 view), an `outline` (the L1 view, with a complete pinned
+`SectionHandle` per section) or both, always with `layers` naming what the item carries and the
+document's immutable version as its `revision`. A list never recurses into a container, and `l2` on a
+list is refused `INVALID_INPUT {reason: "VIEW_LAYER_UNSUPPORTED"}` rather than downgraded. The card
+and outline are filtered by the same SPOKE scope predicate as the rows — `entry_ids`, `entry_types`,
+`source_id` and `viewpoint` — so a document the rows were filtered out of never receives a
+synthesized card, outline or appended entry; an unsupported `span_handles`/`document_ref` selection
+is `MEMBER_UNSUPPORTED`.
+
+**An outline cursor is a pinned continuation.** `extensions.mindcore.outline_cursor` is
+`{document_ref: {collection, entry_id}, version, after}` — list-only, `l1`-only. It resumes that
+document's outline at exactly `version`, starting after section `after`, even when the head has
+advanced; the item's `revision` is that same pinned version, so the enclosing item and every handle
+describe one immutable version and the next page takes `outline.continuation` as its new `after`. A
+cursor without `l1` is `OUTLINE_CURSOR_REQUIRES_L1`; `l0` alongside `l1` and a cursor is
+`OUTLINE_CURSOR_MIXED_SELECTION`, because the card is the head while the cursor is a pin and one
+answer cannot carry both; a cursor naming a document the filtered list does not serve is
+`OUTLINE_CURSOR_TARGET_ABSENT`; and a pin no longer admitted by the layered read is refused rather
+than silently replaced by the head's first page.
+
+**Spans are pinned.** `port.knowledge.get` reads `span_handles` and answers `extensions.mindcore.spans`
+— text, section id, document version, byte range and digest per handle — hydrated at exactly the
+version the handle names, so a commit after the outline leaves the bytes at the pinned version and
+never answers `ViewStale`. Every handle must name the document the get reads: its `(collection,
+entry_id)` is the `document_ref` when one is named and the primary Mind collection plus the requested
+id otherwise, so a handle for any other admitted document — a sibling or a shared one — is
+`INVALID_INPUT {reason: "SPAN_HANDLE_MISMATCH"}` and its text never travels under the allowed entry;
+a span read on a non-document entry is `SPAN_TARGET_NOT_DOCUMENT`. An `l2` get without handles is
+`SPAN_SELECTION_REQUIRED`; an `l0`/`l1` get is `VIEW_LAYER_UNSUPPORTED`.
+
+**A qualified read names its collection.** `extensions.mindcore.document_ref {collection, entry_id}`
+addresses a document in any collection of the caller's admitted read set. The primary Mind collection
+keeps the claim route; any other collection is admitted through the same candidate derivation the
+layered read uses (grant, admitted set, disclosure), and a collection outside that set answers
+absent-like. Search results and pinned handles already carry the same `document_ref` shape, so one
+spelling addresses a result everywhere. An unqualified get still resolves only the primary collection.
+
+**`read_container_view` is the reachable container receiver.** `tools.mindcore.read_container_view`
+takes `{scope_id, path, layers, collection?, after?}` with `l0` and `l1` only: the derived L0 card
+and the bounded L1 direct-child navigation (id, canonical path, kind, version, continuation), never a
+child body, never a fabricated container version and never the authorization fingerprint.
+`collection?` selects an admitted shared collection — the primary Mind collection is the default —
+and `after?` resumes the L1 continuation where a previous answer stopped. The scope is required — a
+caller with several Minds has no default — and the call runs the knowledge face's own admission and
+`knowledge_read` grant. `l2` on a container is `VIEW_LAYER_UNSUPPORTED`. The candidate scan is one
+indexed `(collection, path, entry_id)` range over the requested container's subtree (migration
+0019), never the whole collection; the direct-child predicate excludes descendants inside that
+range, the keyset is `(path, entry_id)`, and rows are paged in bounded raw windows whose disclosure
+is applied after the page, so hidden children neither fill a requested window nor stop the scan
+before a later admitted child. The card's exact child count and kind aggregate over the container's
+**direct admitted children**, but deriving that set scans the container's indexed subtree and filters
+deep paths, so one container call costs O(subtree entries) — the page rows themselves remain
+bounded windows, and no whole-collection scan occurs. A container with a very large subtree pays
+that scan until maintained per-container metadata replaces it.
+
+**The peer learns the features at hello.** A composed knowledge face writes
+`extensions.mindcore.features` into the manifest it signs: `knowledge.view_levels`,
+`knowledge.span_handles`, `knowledge.document_ref`, `knowledge.read_container_view`,
+`knowledge.source_anchor`, `knowledge.write_receipt`, `knowledge.spec_delete`, `knowledge.history`,
+`knowledge.assemble_mind_frame` and the M22 peer batch carrier `batch`. A peer that requires a
+carrier therefore never has to tell an omission from a refusal.
+
+The write/recovery contract behind these tools — the released intent key, receipt lookup, retry and
+Git operation identity — is [`knowledge-write-entry.md`](knowledge-write-entry.md); this chapter
+only states what the peer-visible tools add.
+
+**The receipt, delete, history, frame and batch tools add no writer and no read semantics.**
+`tools.mindcore.knowledge_write_receipt {scope_id, request_id, digest?}` runs the internal decider
+(`entry::receipt`) behind the same `knowledge_write`+`knowledge_read` grant a put needs; it answers
+`committed`, `incomplete`, `in_flight` or `unknown`. A request recorded under another Mind answers
+exactly what a never-seen id answers — `unknown`, unchanged, before any digest is judged — so the
+lookup is no oracle for another Mind's operations; a request recorded under the queried Mind with a
+mismatched digest is `IDEMPOTENCY_CONFLICT`. An omitted digest is absent from the answer, never a
+null.
+`tools.mindcore.delete_knowledge_document {scope_id, document_ref, request_id}` calls the same gate
+a document put calls and appends the same tombstone; it answers one uniform
+`KnowledgeEntryNotFound` for an absent or already tombstoned id, the tombstone projection
+(`status: deleted`, canonical name, no sections) at its new revision for a live target, and the
+original answer for a repeated request id. A retry that observes the tombstone reconciles the
+recorded intent and answers the first call's receipt; a concurrent retry may instead observe the
+write still in flight and is answered as retryable, never as a second success, so a client retries
+once the pair has settled. A target another request has already deleted answers the uniform absence
+— never an unsettled resend — and a same-id resend on a live target re-enters the retry. The intent key is `(collection, principal_id, request_id)` — the write's
+own Mind, not the principal alone — so a request id recorded under another Mind is invisible to
+this Mind's gate and receipt lookup: a foreign id takes the same authorized path as a never-used
+one, only a same-Mind intent can conflict, and the receipt under the caller id finds this Mind's
+committed delete. A different id on this Mind is a distinct delete and stays absent.
+`tools.mindcore.knowledge_publish_batch {scope_id, batch_id, family: documents, correction_round,
+items[{item_id, request_id, entry, collection?, base?, document?}], item_list_digest,
+dependencies?}` is the M22 peer batch carrier: every item's request id must be the identity's derived
+id, the declared list digest must equal `documents_declared_digest` over the submitted list (another
+digest conflicts), and the answer is the `BatchReceipt` `batch::documents` derives. The carrier's
+canonical form — `request_id = "b." + lowercase hex sha256 over the JCS object
+{"batch_id","scope_id","family","correction_round","item_id"}`; the item-list digest from
+`item_list_digest` over each item's `{position,item_id,digest,skip}`, where the item digest is the
+document-write request digest — is reachable without reimplementing it:
+`tools.mindcore.knowledge_batch_identity` takes the same identity and item list (without the derived
+fields) and answers each item's `request_id` and the `item_list_digest`, so any peer constructs the
+submit request from the endpoint. The other families keep the single-item face. A declaration is
+one Mind's: uniqueness and every ownership/intent lookup and reclamation are scoped by
+`(principal, scope)` / the target Mind, so another Mind's intent under the same request id neither
+binds this declaration nor is reclaimed by its transfer.
+
+**Pre-upgrade decisions survive the key move.** A batch decided before the operation id became
+Mind-scoped keeps its durable decision (and later its settled record) under the legacy
+principal-wide id. The gate, the receipt decider and the sweeper follow that existing decision when
+the scoped ref holds none — but only when the legacy record's own targets name the asking Mind's
+collection, since the legacy id is principal-wide and another Mind may have decided under the same
+caller id. A foreground replay resolves its owned legacy decision and settles it in the same call
+(`settle_receipt`), so it answers terminal instead of staying in flight for a sweeper pass; new
+batches write the scoped id.
+`tools.mindcore.knowledge_history_get {scope_id,
+document_ref, revision}` is `MindHistoryReads::history` — the M23 qualified read under the same
+admitted read set and disclosure rule — and answers
+`{entity_id, entity_kind: knowledge_entry, collection, revision, deleted, bytes}`; a version the
+admitted scope cannot see is absent-like. `tools.mindcore.assemble_mind_frame` takes the complete
+replay request (mind, memory request, counterparty, scene, collection, query text and optional
+vector, `k`/`per_document_cap`, budget, explicit `now`, optional watermark and `host_ext`) and calls
+the pinned `assemble_mind_frame`; the tokenizer is the canonical byte-length function and no
+`RetrievalMod` is injected, and the `host_ext` audit, admission, snapshot and release checks are the
+kernel's. The qualified history answers absent after the gate removes a deleted document's
+disclosure row (M23a), so a tombstone's replay is its delete receipt and version chain, not a
+row-admitted history read.
+
+**An anchor names its bytes.** `source_anchor.extensions.mindcore` carries
+`{document_ref, version, section_id, byte_start, byte_end, span_digest}`. The Fact put already requires
+that namespace (`fact_put_needs_anchor`); `mindcore_spoke::carrier::SourceAnchorCarrier` is its reader,
+and its `handle()` is the pinned handle whose hydration must hash to `span_digest`.
+
+**The frame carrier keeps the split.** The frame's carrier is its serialization
+(`mindcore_spi::frame_binding`): the hard part travels in `m1` and the soft-procedure part in
+`m1_proc`, with `completeness_flags.token_meter` reporting `m1_hard` and `m1_proc` separately. A
+Phase 1A frame carries no `m1_proc` and decodes as an empty procedure part, never as a hard one.
 
 ### History
 
