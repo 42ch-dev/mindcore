@@ -26,6 +26,8 @@
 //!
 //! 7. I2 — the claims, the receipt and the dependency findings, by [`settle_intent`].
 //!
+//! 8. the published documents' metadata rows ([`super::review`]), after I2 and outside the fence.
+//!
 //! Every refusal after I1 leaves through the ADR's release (R1/R2/R3), which is
 //! [`sweep::release`] — the same code the sweeper runs, so the two cannot drift. Nothing else in
 //! this module deletes a reservation.
@@ -38,7 +40,11 @@
 //! a replayed request answers the receipt its durable records name, and a decided-but-unsettled
 //! batch answers `InFlight` with its claims still reserved (§2.3 step 6b).
 
+use std::num::NonZeroU64;
+
 use serde_json::{Map, Value};
+use spoke_schemas::knowledge_entry::{KnowledgeEntryBody, KnowledgeEntryCanonicalName};
+use spoke_schemas::KnowledgeEntry;
 use sqlx::SqlitePool;
 
 use mindcore_knowledge::compiler;
@@ -555,7 +561,63 @@ async fn steps(
     if candidates.len() == 1 {
         let _ = store.discard(&attempt).await;
     }
+    // Step 8: the published documents' metadata rows. The review face admits a document by its
+    // disclosure record, and this publish is what gave the document its identity, so the publish
+    // ensures one. It runs after I2 — the claim is `published` only then — and outside the
+    // publication fence: the row write takes the tenant's write lock, which the fence held for the
+    // Git move.
+    ensure_metadata_rows(pool, request, &outcomes).await;
     SpokeResult::Ok(outcome_receipt(state, outcomes))
+}
+
+/// Step 8: ensure each published document has its metadata row.
+///
+/// The row says nothing the gate decides: the claim stays `published`, the head stays where the
+/// publish put it, and the receipt is already written. A document that already has one answers
+/// `KnowledgeEntryAlreadyExists` on every publish after the first, so the first write is the only
+/// one that creates; a row that still cannot be written is the next write's to ensure, because this
+/// call's receipt is committed and is the answer it owes. A tombstone keeps none: the document is
+/// deleted, and its disclosure record would outlive it.
+async fn ensure_metadata_rows(pool: &SqlitePool, request: &GateRequest<'_>, outcomes: &[Outcome]) {
+    for outcome in outcomes.iter().filter(|outcome| outcome.published) {
+        let Some(target) = request.targets.iter().find(|target| {
+            target.collection == outcome.collection && target.entry_id == outcome.entry_id
+        }) else {
+            continue;
+        };
+        if target.bytes.is_empty() {
+            continue;
+        }
+        let _ = super::review::write_document_metadata(
+            pool,
+            &outcome.collection,
+            document_metadata_entry(&outcome.entry_id),
+        )
+        .await;
+    }
+}
+
+/// The row a published document carries: the reserved document type under its own id, with no
+/// disclosure narrowing, so review admission reads the document's own record rather than a copy.
+fn document_metadata_entry(entry_id: &str) -> KnowledgeEntry {
+    KnowledgeEntry {
+        adoption_anchor: None,
+        body: KnowledgeEntryBody::default(),
+        canonical_name: KnowledgeEntryCanonicalName::try_from(entry_id.to_owned())
+            .expect("a document id is a non-empty canonical name"),
+        created_at: None,
+        disclosure: None,
+        entry_id: entry_id.to_owned(),
+        entry_type: super::split::DOCUMENT_TYPE.to_owned(),
+        extensions: Default::default(),
+        modules: Default::default(),
+        owner: None,
+        revision: None,
+        schema_version: NonZeroU64::new(1).expect("a non-zero schema version"),
+        source_anchor: None,
+        status: "confirmed".to_owned(),
+        updated_at: None,
+    }
 }
 
 /// The publication fence: the tenant's one connection, held `IMMEDIATE` across a Git head move.

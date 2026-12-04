@@ -184,7 +184,8 @@ activation.
 #### 2.1 Steps, space and durable effect
 
 Seven ADR steps, with the intent write that the ADR places before the first staging credential
-(`write-entry-orchestration.md` §1) as step 1b:
+(`write-entry-orchestration.md` §1) as step 1b, and the metadata row a publish ensures after I2 as
+step 8:
 
 | # | Step | Space | Durable effect |
 |---|------|-------|----------------|
@@ -198,8 +199,10 @@ Seven ADR steps, with the intent write that the ADR places before the first stag
 | 6 | publish: one `publish` or one `publish_batch` (its `batch/<op>` decision ref, then per-target compare-and-swap) | Git write | the head compare-and-swaps, and for a related set the decision ref |
 | 6b | settle: `settle_pending` for the related set (usually the sweeper's, reachable here after a crash) | Git write | `settled/<op>`, attempt revoked, batch and staging refs deleted |
 | 7 | project and answer: claim update, intent `settled`, receipt, outcomes, dependency findings | SQLite write, **I2** | `knowledge_claims` rows, `write_intents`, `knowledge_write_findings` |
+| 8 | ensure each published document's metadata row: `entry::review::write_document_metadata` for every published target that still has content | SQLite write, its own `BEGIN IMMEDIATE`, outside the publication fence | one `knowledge_entries` row per document (the disclosure record review admission reads); no claim, head or receipt change, and an existing row answers `KNOWLEDGE_ENTRY_ALREADY_EXISTS` |
 
-The four SQLite transactions are the only SQLite writes on the path:
+The four SQLite transactions below, plus the metadata row's own, are the only SQLite writes on the
+path:
 
 | tx | contents | guard |
 |----|----------|-------|
@@ -386,8 +389,9 @@ total. Two clause notes:
   is the disclosure record the qualified review face admits a document by. It is not a citation: the
   row writes no claim and moves no head, and the same id under `absent`, `reserved` or any other
   entry type is refused `DOCUMENT_NAMESPACE_RESERVED` exactly as before. Its one production writer
-  is `entry::review::write_document_metadata`, never a labelled put: §3.2 routes every `spec`-typed
-  write to the gate, so no wire request can create it.
+  is `entry::review::write_document_metadata`, which step 8 calls for every published document and
+  which is never reachable from a labelled put: §3.2 routes every `spec`-typed write to the gate, so
+  no wire request can create the row.
 
 **A tenant's `knowledge.git` is a directory, never a link.** Every boundary refuses a link at that
 leaf — the serving read, the export, and the startup warm — so a host that materialises the repository
