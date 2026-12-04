@@ -757,7 +757,10 @@ pub async fn run_story(label: &str) {
     );
     let revised_value =
         mind_state_value(&revised_view, "ms_wren_story").expect("render the revised mind state");
-    expect_ok(validate_mind_state(&revised_value, None), "revised mind state");
+    expect_ok(
+        validate_mind_state(&revised_value, None),
+        "revised mind state",
+    );
 
     let items = revised_value["cognition"]["items"]
         .as_array()

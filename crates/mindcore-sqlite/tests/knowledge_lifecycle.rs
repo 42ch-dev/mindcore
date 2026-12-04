@@ -2133,7 +2133,10 @@ async fn a_stale_history_cursor_resumes_at_the_current_floor() {
         (Some(1), REVISION_TWO),
         (Some(2), REVISION_THREE),
         (Some(3), "the north gate stands open at dawn"),
-        (Some(4), "the north gate stands open at dawn; the keeper sleeps"),
+        (
+            Some(4),
+            "the north gate stands open at dawn; the keeper sleeps",
+        ),
     ] {
         expect_ok(
             shared
@@ -2493,8 +2496,7 @@ async fn the_served_history_list_and_diff_conceal_every_target_they_cannot_read(
     );
     assert_eq!(details.get("entity_kind"), Some(&json!("relation")));
 
-    for (context, result) in [(
-        "a list on an unconfigured route",
+    expect_history_reject(
         port.list_history_revisions(
             &peer,
             &scope_of("spc_other"),
@@ -2504,9 +2506,9 @@ async fn the_served_history_list_and_diff_conceal_every_target_they_cannot_read(
             None,
         )
         .await,
-    )] {
-        expect_history_reject(result, SpokeRejectCode::NotAuthorized, context);
-    }
+        SpokeRejectCode::NotAuthorized,
+        "a list on an unconfigured route",
+    );
     expect_history_reject(
         port.diff_history_revisions(
             &peer,

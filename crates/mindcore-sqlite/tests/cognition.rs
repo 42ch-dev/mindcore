@@ -771,7 +771,10 @@ async fn float_order_record_is_rejected_on_direct_put() {
     assert_eq!(stored.revision, Some(1));
     let view = derive_mind_state(&stored).expect("derive integer carrier");
     let value = mind_state_value(&view, "ms_wren_dusk").expect("render mind state");
-    expect_ok(validate_mind_state(&value, None), "integer-order mind state");
+    expect_ok(
+        validate_mind_state(&value, None),
+        "integer-order mind state",
+    );
     store.close().await;
 }
 

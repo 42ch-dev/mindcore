@@ -251,9 +251,7 @@ impl CurrentViewPolicy for LastCommitted {
 fn record_id(record: &LineageCognitionRecord) -> &str {
     match record {
         LineageCognitionRecord::BeliefRecordWithLineage(record) => record.record_id.as_str(),
-        LineageCognitionRecord::EpistemicAssessmentWithLineage(record) => {
-            record.record_id.as_str()
-        }
+        LineageCognitionRecord::EpistemicAssessmentWithLineage(record) => record.record_id.as_str(),
         LineageCognitionRecord::PerceptionRecordWithLineage(record) => record.record_id.as_str(),
     }
 }
