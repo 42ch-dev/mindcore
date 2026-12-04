@@ -346,6 +346,7 @@ impl MindReviewDecisions {
         };
         let collections = match admitted_on(
             &mut transaction,
+            admitted.store.as_ref(),
             principal,
             scope,
             &[KNOWLEDGE_WRITE, KNOWLEDGE_READ],
@@ -480,6 +481,7 @@ impl MindReviewDecisions {
         // answer: a grant withdrawn, a read set narrowed or a disclosure retired in between refuses.
         let collections = match admitted_on(
             &mut probe,
+            admitted.store.as_ref(),
             principal,
             scope,
             &[KNOWLEDGE_WRITE, KNOWLEDGE_READ],
@@ -695,11 +697,23 @@ impl MindReviewDecisions {
             SpokeResult::Ok(db) => db,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
+        let store = match repos.for_tenant(tenant).await {
+            SpokeResult::Ok(store) => store,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
         let mut tx = match db.pool.begin().await {
             Ok(tx) => tx,
             Err(_) => return storage_unavailable(),
         };
-        let collections = match admitted_on(&mut tx, principal, scope, capabilities, document).await
+        let collections = match admitted_on(
+            &mut tx,
+            store.as_ref(),
+            principal,
+            scope,
+            capabilities,
+            document,
+        )
+        .await
         {
             SpokeResult::Ok(collections) => collections,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -713,45 +727,6 @@ impl MindReviewDecisions {
             };
         if tx.commit().await.is_err() {
             return storage_unavailable();
-        }
-        let store = match repos.for_tenant(tenant).await {
-            SpokeResult::Ok(store) => store,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-        };
-        // A document is admitted by its current head and its claim, never by a row alone: a stale
-        // metadata row must not admit a deleted document, and a row under an id no publish has
-        // claimed names no document at all.
-        match store.head(document).await {
-            Ok(Some(head)) if !head.deleted => {}
-            Ok(_) => return review_absent(document),
-            Err(error) => {
-                return spoke_reject(
-                    SpokeRejectCode::InternalError,
-                    format!("the document's head could not be read: {error}"),
-                    None,
-                )
-            }
-        }
-        let claimed = {
-            let mut connection = match db.pool.acquire().await {
-                Ok(connection) => connection,
-                Err(_) => return storage_unavailable(),
-            };
-            match mindcore_sqlite::entry::read_claim_row(
-                &mut connection,
-                &document.collection,
-                &document.entry_id,
-            )
-            .await
-            {
-                SpokeResult::Ok(claim) => claim.is_some_and(|claim| {
-                    claim.state == mindcore_sqlite::entry::ClaimState::Published
-                }),
-                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-            }
-        };
-        if !claimed {
-            return review_absent(document);
         }
         SpokeResult::Ok(Admitted {
             db,
@@ -769,6 +744,7 @@ impl MindReviewDecisions {
 /// write without a put, and the transaction that records a decision.
 async fn admitted_on(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    store: &GitDocumentStore,
     principal: &Principal,
     scope: &Scope,
     capabilities: &[&str],
@@ -799,6 +775,32 @@ async fn admitted_on(
     {
         SpokeResult::Ok(true) => {}
         SpokeResult::Ok(false) => return review_absent(document),
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    }
+    // The disclosure row is not enough on its own: the document must still have a live head and the
+    // gate must own its id. A tombstone published after the caller was admitted makes every path —
+    // the receipt a replay answers included — refuse on this transaction.
+    match store.head(document).await {
+        Ok(Some(head)) if !head.deleted => {}
+        Ok(_) => return review_absent(document),
+        Err(error) => {
+            return spoke_reject(
+                SpokeRejectCode::InternalError,
+                format!("the document's head could not be read: {error}"),
+                None,
+            )
+        }
+    }
+    match mindcore_sqlite::entry::read_claim_row(
+        transaction,
+        &document.collection,
+        &document.entry_id,
+    )
+    .await
+    {
+        SpokeResult::Ok(Some(claim))
+            if claim.state == mindcore_sqlite::entry::ClaimState::Published => {}
+        SpokeResult::Ok(_) => return review_absent(document),
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     }
     SpokeResult::Ok(collections)
@@ -892,6 +894,15 @@ impl ScopedPutGuard for ReanchorGuard<'_> {
                 operation.generation
             }
             SpokeResult::Ok(None) => {
+                // The evidence is recomputed in the transaction that opens the operation: a caller
+                // that probed before it existed — or a lineage successor that acquired the missing
+                // section in between — must not record a decision on evidence the document no longer
+                // carries. A recorded operation is its own evidence; only a new one needs this.
+                if let SpokeResult::Reject(reject) =
+                    require_finding_on(transaction, self.store, self.document, self.key).await
+                {
+                    return SpokeResult::Reject(reject);
+                }
                 let generation = mint("rgn");
                 let opened = ReanchorOperation {
                     key: self.key.clone(),
@@ -917,23 +928,6 @@ impl ScopedPutGuard for ReanchorGuard<'_> {
                         )
                     }
                     SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-                }
-                // The finding must still be evidence of the document in the transaction that records
-                // the decision.
-                let items = match read_review_items_on(
-                    transaction,
-                    &self.document.collection,
-                    &self.document.entry_id,
-                )
-                .await
-                {
-                    SpokeResult::Ok(items) => items,
-                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-                };
-                if !items.iter().any(|item| item.evidence.key == *self.key) {
-                    return not_found(
-                        "no finding of this document carries the key the re-anchor names",
-                    );
                 }
                 generation
             }
@@ -2720,6 +2714,121 @@ mod tests {
             0,
             "the replay did not recreate the row"
         );
+    }
+
+    /// A finding that stops being evidence between the probe and the guard refuses there: the guard
+    /// recomputes the owner's findings inside its own transaction instead of trusting the probe.
+    #[tokio::test]
+    async fn a_finding_repaired_between_probe_and_guard_refuses_at_the_guard() {
+        let _guard = fault_guard().await;
+        let fixture = Fixture::open().await;
+        let (key, target) = key_and_target(&fixture).await;
+
+        let (arrived, mut reached) = unbounded_channel();
+        let (release, parked) = unbounded_channel();
+        faults::arm_before_guard(arrived, parked);
+        let reanchor = {
+            let review = fixture.review();
+            let port = fixture.port();
+            let document = fixture.document();
+            let key = key.clone();
+            let target = target.clone();
+            tokio::spawn(async move {
+                review
+                    .reanchor(&port, &principal(), &scope(), &document, &key, &target)
+                    .await
+            })
+        };
+        let _ = reached.recv().await;
+        // Between the probe and the guard, the owner repairs its own anchor: the drift the key names
+        // is gone, so the guard's recompute — a lineage successor acquiring its section would leave
+        // the same trace — must refuse instead of recording the decision.
+        fixture.repair_owner(anchor(2)).await;
+        let repaired = fixture.owner_row("ke_fact").await;
+        let _ = release.send(());
+
+        let refused = expect_refused(
+            reanchor.await.expect("the re-anchor's task"),
+            "a re-anchor whose evidence left between probe and guard",
+        );
+        assert_eq!(refused.code, SpokeRejectCode::NotFound, "{refused:?}");
+        assert_eq!(reason_of(&refused), FINDING_NOT_FOUND);
+        assert_eq!(
+            fixture.owner_row("ke_fact").await,
+            repaired,
+            "the repaired owner is untouched"
+        );
+        assert_eq!(fixture.count("finding_review_decisions").await, 0);
+        assert_eq!(fixture.count("finding_reanchor_operations").await, 0);
+    }
+
+    /// A tombstone published between admission and the written-receipt probe refuses there: the probe
+    /// re-admits on its own transaction, so the disclosure row that is still standing admits nothing.
+    #[tokio::test]
+    async fn a_tombstone_between_admission_and_the_written_probe_refuses() {
+        let _guard = fault_guard().await;
+        let fixture = Fixture::open().await;
+        let (key, target) = key_and_target(&fixture).await;
+        expect_ok(
+            fixture
+                .review()
+                .reanchor(
+                    &fixture.port(),
+                    &principal(),
+                    &scope(),
+                    &fixture.document(),
+                    &key,
+                    &target,
+                )
+                .await,
+            "the recorded re-anchor",
+        );
+        let owner = fixture.owner_row("ke_fact").await;
+
+        let (arrived, mut reached) = unbounded_channel();
+        let (release, parked) = unbounded_channel();
+        faults::arm_after_admission(arrived, parked);
+        let replay = {
+            let review = fixture.review();
+            let port = fixture.port();
+            let document = fixture.document();
+            let key = key.clone();
+            let target = target.clone();
+            tokio::spawn(async move {
+                review
+                    .reanchor(&port, &principal(), &scope(), &document, &key, &target)
+                    .await
+            })
+        };
+        let _ = reached.recv().await;
+        // The document is deleted between admission and the probe, and its disclosure row is put
+        // back by the metadata entry itself: only the probe's own head check can refuse this.
+        expect_ok(
+            fixture
+                .gate_publish(vec![("spec.source", Some(2), Vec::new())])
+                .await,
+            "the delete",
+        );
+        expect_ok(
+            fixture.try_seed_document("spec.source").await,
+            "the disclosure row restored over a tombstone",
+        );
+        assert_eq!(fixture.rows_of("spec.source").await, 1);
+        let _ = release.send(());
+
+        let refused = expect_refused(
+            replay.await.expect("the replay's task"),
+            "the written receipt of a deleted document",
+        );
+        assert_eq!(refused.code, SpokeRejectCode::NotFound, "{refused:?}");
+        assert!(refused.details.is_none(), "the absence carries no details");
+        assert_eq!(
+            fixture.owner_row("ke_fact").await,
+            owner,
+            "the replay wrote nothing"
+        );
+        assert_eq!(fixture.count("finding_review_decisions").await, 1);
+        assert_eq!(fixture.count("finding_reanchor_operations").await, 1);
     }
 
     /// A cognition record's finding is decided through the record, not through its carrier's own
