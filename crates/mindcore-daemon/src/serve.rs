@@ -727,14 +727,28 @@ fn arm_pass_park(root: &Path) -> PassArm {
 }
 
 /// One line per pass with the report's counts, and one per failure (§5.4).
+///
+/// The metadata counts are the backfill's only signal: a row it could not write is a document review
+/// admission cannot read until a later pass repairs it, and a skipped one says the pass met a busy
+/// writer. Both are named here so an operator sees them without reading the store.
 fn log_pass(report: &SweepReport) {
     eprintln!(
-        "mindcore sweeper: settled {} released {} skipped {} failures {}",
+        "mindcore sweeper: settled {} released {} skipped {} failures {} metadata {} reconciled {}          skipped {} failed {}",
         report.settled.len(),
         report.released.len(),
         report.skipped.len(),
-        report.failures
+        report.failures,
+        report.metadata_reconciled + report.metadata_skipped + report.metadata_failures,
+        report.metadata_reconciled,
+        report.metadata_skipped,
+        report.metadata_failures
     );
+    if report.metadata_failures > 0 {
+        eprintln!(
+            "mindcore sweeper: {} metadata row(s) could not be reconciled this pass",
+            report.metadata_failures
+        );
+    }
 }
 
 /// One connection's session id: `<unix nanos>-<connection ordinal>`.
