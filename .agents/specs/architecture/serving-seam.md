@@ -548,8 +548,8 @@ never an exported writer. Documents
 are the recorded exception: their ordinary path is the gate's document branch, and the guarded method
 refuses them rather than writing a row or joining a transaction the gate cannot use. The guard seam
 stays object-safe (no generic parameter on the boundary method), and neither `before` nor `after` may
-run outside the boundary's transaction. A wrapper that implements only the guarded method must observe
-both the ordinary row put and a guarded one; a test installs one and proves it, and the document path
-keeps its own create/update tests.
+run outside the boundary's transaction. A wrapper that implements the guarded method and forwards the ordinary
+row put to it must observe both the ordinary row put and a guarded one; a test installs one and proves
+it, and the document path keeps its own create/update tests.
 
 Changing an advertised face, tool id, argument/result shape, or scope admission rule updates this spec and the signed loopback assertions in the same change. This page is the served history contract's only home: a change to the refusal set, its `details` members, the `RevisionSnapshot` projection, the dedup store, its claiming rule, its namespace, its bound, its retention or its lifetime updates this page; a change to the local replay or retention semantics those answers carry updates `.agents/specs/data/knowledge-lifecycle.md` as well. This page is also the served adoption contract's only home: a change to the scope mapping, the terminal-anchor rule, the refusal vocabulary, the copy's inherited governance or the idempotency envelope updates this page, `serving-principal-routing.md` and the signed loopback assertions in the same change.
