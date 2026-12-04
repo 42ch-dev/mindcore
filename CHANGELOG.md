@@ -23,7 +23,8 @@
   as raw JSON, so replaying a revision earlier than the append reproduces what was stored. The new
   append-only migration `0020_cognition_append_prior_shape.sql` widens
   `cognition_records.append_prior_shape` to `(0,1,2,3)`; shape `3` records that `modules` was
-  present and empty before the append, where shape `1` records that it was absent. A database that
+  present without a cognition module before the append (it may be empty or contain other
+  namespace members), where shape `1` records that it was absent. A database that
   applied `0020` is refused by 0.1.0, so keep a pre-upgrade copy to roll back.
 
 - **`mindcore-base`:** `SourceAnchor` admits the optional 0.20 members `source_snapshot`
