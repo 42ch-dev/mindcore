@@ -213,8 +213,9 @@ same transaction. Neither can be overtaken: a stale non-delete replay cannot rec
 document's row, and a delete cannot remove the row a republish just earned. The fence's transaction is
 the row write's own — a second acquire would wait on the connection the fence holds — so the step is
 also free of the self-deadlock the wider shape had. Review admission then verifies the **current head
-and the claim** beside row presence: a row that outlived its document, or one under an id no publish
-has claimed, admits nothing.
+and the claim** beside row presence — in the one shared admission every path calls, the written-receipt
+probe included: a row that outlived its document, or one under an id no publish has claimed, admits
+nothing, and a tombstone published after the caller was admitted refuses at the probe.
 
 The four SQLite transactions below, plus the metadata row's own, are the only SQLite writes on the
 path:

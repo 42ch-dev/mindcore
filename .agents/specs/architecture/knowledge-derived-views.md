@@ -229,8 +229,16 @@ review decision plus one ordinary write, and the whole call is one guarded trans
 
 **A replay is bound to its document.** The key names the document as well as the owner, so a call
 admitted for one document can never answer another's recorded operation, and the probe re-makes the
-admission decisions — the live grant, the read set and the document's disclosure — on the transaction
-that answers a receipt or finishes a proven write.
+whole admission — the live grant, the read set, the document's disclosure, its **current head** and
+its claim — on the transaction that answers a receipt or finishes a proven write. One rule serves
+every path, so a tombstone published after the caller was admitted refuses there, and a standing
+disclosure row admits nothing on its own.
+
+**The guard recomputes too.** The transaction that opens an operation and writes the owner re-reads
+the owner's findings as the rebuild does, so evidence that leaves between the probe and the guard — an
+owner repairing its anchor, or a lineage successor acquiring the section a `lineage_target_unpublished`
+finding named — refuses instead of recording a decision on it. A recorded operation is its own
+evidence; only a new one needs the recompute.
 
 **Ownership and identity.** The operation carries a generation (stamped on the anchor, so only an
 anchor that names the target *and* carries it is this operation's write) and a per-claim fencing token
