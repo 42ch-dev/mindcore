@@ -113,6 +113,32 @@ pub(crate) mod faults {
         ARMED.lock().expect("gate faults").push(key.to_string());
     }
 
+    /// A park between step 8's head observation and its metadata mutation: the fence is held there,
+    /// so a test can prove that a publish cannot land inside it.
+    type Park = (
+        tokio::sync::mpsc::UnboundedSender<()>,
+        tokio::sync::mpsc::UnboundedReceiver<()>,
+    );
+    static PARK: LazyLock<Mutex<Option<Park>>> = LazyLock::new(|| Mutex::new(None));
+
+    /// Arm the next step 8: `arrived` fires after the head read, `release` lets it go.
+    pub(crate) fn arm_metadata_park(
+        arrived: tokio::sync::mpsc::UnboundedSender<()>,
+        release: tokio::sync::mpsc::UnboundedReceiver<()>,
+    ) {
+        *PARK.lock().expect("the metadata park") = Some((arrived, release));
+    }
+
+    /// Park the calling step 8 when armed, once.
+    pub(crate) async fn park_metadata() {
+        let taken = PARK.lock().expect("the metadata park").take();
+        let Some((arrived, mut release)) = taken else {
+            return;
+        };
+        let _ = arrived.send(());
+        let _ = release.recv().await;
+    }
+
     /// Whether `key` is armed, consuming the arm.
     pub(crate) fn fires(key: &str) -> bool {
         let mut armed = ARMED.lock().expect("gate faults");
@@ -619,25 +645,47 @@ async fn ensure_metadata_rows(
             collection: outcome.collection.clone(),
             entry_id: outcome.entry_id.clone(),
         };
+        // One fence around the observation **and** the mutation. A publish takes this same lock for
+        // its Git move, so the head read here cannot be overtaken before the row is written or
+        // removed: a stale replay cannot recreate a deleted document's row, and a delete cannot
+        // remove a row a republish just earned. The fence's transaction is this write's transaction —
+        // a second acquire would wait on the connection the fence holds.
+        let mut fence = match publish_fence(pool).await {
+            SpokeResult::Ok(fence) => fence,
+            SpokeResult::Reject(_) => continue,
+        };
         let head = match store.head(&document).await {
             Ok(head) => head,
             Err(_) => continue,
         };
+        #[cfg(test)]
+        faults::park_metadata().await;
         let deleted = head.as_ref().is_none_or(|head| head.deleted);
-        if deleted {
-            let _ = super::review::remove_document_metadata(
-                pool,
-                &document.collection,
-                &document.entry_id,
+        let refused = if deleted {
+            matches!(
+                super::review::remove_document_metadata_in(
+                    &mut fence,
+                    &document.collection,
+                    &document.entry_id,
+                )
+                .await,
+                SpokeResult::Reject(_)
             )
-            .await;
         } else {
-            let _ = super::review::write_document_metadata(
-                pool,
-                &document.collection,
-                document_metadata_entry(&outcome.entry_id),
+            matches!(
+                super::review::write_document_metadata_in(
+                    &mut fence,
+                    &document.collection,
+                    document_metadata_entry(&outcome.entry_id),
+                )
+                .await,
+                SpokeResult::Reject(_)
             )
-            .await;
+        };
+        // A row that could not be written leaves the fence to roll back and the next replay to
+        // repair; the publish this call made is already the answer it owes.
+        if !refused {
+            let _ = fence.commit().await;
         }
     }
 }

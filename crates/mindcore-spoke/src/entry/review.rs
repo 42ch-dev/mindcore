@@ -49,7 +49,7 @@ pub async fn write_document_metadata(
             )
         }
     };
-    let written = match write_entry(&mut transaction, collection, entry, None).await {
+    let written = match write_document_metadata_in(&mut transaction, collection, entry).await {
         SpokeResult::Ok(written) => written,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
@@ -61,6 +61,31 @@ pub async fn write_document_metadata(
             None,
         ),
     }
+}
+
+/// The same row on a transaction the caller owns.
+///
+/// Step 8 runs it inside the publication fence's transaction: the head it was classified against and
+/// the row it writes must be one serialized step with the publish that moves that head, and a second
+/// transaction would wait on the connection the fence holds.
+pub(crate) async fn write_document_metadata_in(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    collection: &str,
+    entry: KnowledgeEntry,
+) -> SpokeResult<KnowledgeEntry> {
+    if entry.entry_type != DOCUMENT_TYPE || !entry.entry_id.starts_with(DOCUMENT_PREFIX) {
+        let mut details = Map::new();
+        details.insert(
+            "reason".to_string(),
+            Value::String(DOCUMENT_LABEL_INVALID.to_string()),
+        );
+        return spoke_operations::spoke_reject(
+            SpokeRejectCode::InvalidInput,
+            "a document metadata row is the reserved type under a reserved-prefix id".to_string(),
+            Some(details),
+        );
+    }
+    write_entry(transaction, collection, entry, None).await
 }
 
 /// Remove one document's metadata row, with the revisions it owns.
@@ -83,6 +108,27 @@ pub async fn remove_document_metadata(
             )
         }
     };
+    if let SpokeResult::Reject(reject) =
+        remove_document_metadata_in(&mut transaction, collection, entry_id).await
+    {
+        return SpokeResult::Reject(reject);
+    }
+    match transaction.commit().await {
+        Ok(()) => SpokeResult::Ok(()),
+        Err(error) => spoke_operations::spoke_reject(
+            SpokeRejectCode::InternalError,
+            format!("the metadata removal could not commit: {error}"),
+            None,
+        ),
+    }
+}
+
+/// The same removal on a transaction the caller owns, for step 8's fenced pair.
+pub(crate) async fn remove_document_metadata_in(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    collection: &str,
+    entry_id: &str,
+) -> SpokeResult<()> {
     let deleted = sqlx::query(
         "DELETE FROM knowledge_entries \
          WHERE collection = ? AND entry_id = ? \
@@ -91,7 +137,7 @@ pub async fn remove_document_metadata(
     .bind(collection)
     .bind(entry_id)
     .bind(DOCUMENT_TYPE)
-    .execute(&mut *transaction)
+    .execute(&mut **transaction)
     .await;
     match deleted {
         Ok(_) => {}
@@ -114,7 +160,7 @@ pub async fn remove_document_metadata(
     .bind(entry_id)
     .bind(collection)
     .bind(entry_id)
-    .execute(&mut *transaction)
+    .execute(&mut **transaction)
     .await;
     match revisions {
         Ok(_) => {}
@@ -126,12 +172,5 @@ pub async fn remove_document_metadata(
             )
         }
     }
-    match transaction.commit().await {
-        Ok(()) => SpokeResult::Ok(()),
-        Err(error) => spoke_operations::spoke_reject(
-            SpokeRejectCode::InternalError,
-            format!("the metadata removal could not commit: {error}"),
-            None,
-        ),
-    }
+    SpokeResult::Ok(())
 }
