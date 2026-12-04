@@ -319,7 +319,7 @@ async fn steps(
                 // A replay is the repair path: a call that committed its receipt and then lost the
                 // process — or whose metadata row write failed — answers the same receipt and
                 // re-runs step 8 here.
-                ensure_metadata_for(pool, request, &answer).await;
+                ensure_metadata_for(pool, store, request, &answer).await;
                 return SpokeResult::Ok(answer);
             }
         }
@@ -572,16 +572,21 @@ async fn steps(
     // ensures one. It runs after I2 — the claim is `published` only then — and outside the
     // publication fence: the row write takes the tenant's write lock, which the fence held for the
     // Git move.
-    ensure_metadata_rows(pool, request, &outcomes).await;
+    ensure_metadata_rows(pool, store, request, &outcomes).await;
     SpokeResult::Ok(outcome_receipt(state, outcomes))
 }
 
 /// Step 8 for a receipt that already carries outcomes: the publish is the first write, every replay
 /// after it is the repair.
-async fn ensure_metadata_for(pool: &SqlitePool, request: &GateRequest<'_>, receipt: &Receipt) {
+async fn ensure_metadata_for(
+    pool: &SqlitePool,
+    store: &GitDocumentStore,
+    request: &GateRequest<'_>,
+    receipt: &Receipt,
+) {
     match receipt {
         Receipt::Committed(outcomes) | Receipt::Incomplete(outcomes) => {
-            ensure_metadata_rows(pool, request, outcomes).await;
+            ensure_metadata_rows(pool, store, request, outcomes).await;
         }
         Receipt::InFlight | Receipt::Unknown => {}
     }
@@ -595,22 +600,45 @@ async fn ensure_metadata_for(pool: &SqlitePool, request: &GateRequest<'_>, recei
 /// one that creates; a row that still cannot be written is the next write's to ensure, because this
 /// call's receipt is committed and is the answer it owes. A tombstone keeps none: the document is
 /// deleted, and its disclosure record would outlive it.
-async fn ensure_metadata_rows(pool: &SqlitePool, request: &GateRequest<'_>, outcomes: &[Outcome]) {
+async fn ensure_metadata_rows(
+    pool: &SqlitePool,
+    store: &GitDocumentStore,
+    request: &GateRequest<'_>,
+    outcomes: &[Outcome],
+) {
     for outcome in outcomes.iter().filter(|outcome| outcome.published) {
-        let Some(target) = request.targets.iter().find(|target| {
+        if !request.targets.iter().any(|target| {
             target.collection == outcome.collection && target.entry_id == outcome.entry_id
-        }) else {
-            continue;
-        };
-        if target.bytes.is_empty() {
+        }) {
             continue;
         }
-        let _ = super::review::write_document_metadata(
-            pool,
-            &outcome.collection,
-            document_metadata_entry(&outcome.entry_id),
-        )
-        .await;
+        // The head now is what decides, never the request's own bytes: a replay of an older non-delete
+        // publication runs against a document that has since been deleted, and the row must not come
+        // back. A tombstoned head removes the record rather than leaving it behind as a live row.
+        let document = DocumentRef {
+            collection: outcome.collection.clone(),
+            entry_id: outcome.entry_id.clone(),
+        };
+        let head = match store.head(&document).await {
+            Ok(head) => head,
+            Err(_) => continue,
+        };
+        let deleted = head.as_ref().is_none_or(|head| head.deleted);
+        if deleted {
+            let _ = super::review::remove_document_metadata(
+                pool,
+                &document.collection,
+                &document.entry_id,
+            )
+            .await;
+        } else {
+            let _ = super::review::write_document_metadata(
+                pool,
+                &document.collection,
+                document_metadata_entry(&outcome.entry_id),
+            )
+            .await;
+        }
     }
 }
 
@@ -954,7 +982,7 @@ async fn settle_receipt(
     let answer = receipt::receipt(pool, store, request.principal_id, request.request_id).await;
     // The receipt a decided batch answers owes the same rows a fresh publish does.
     if let SpokeResult::Ok(receipt) = &answer {
-        ensure_metadata_for(pool, request, receipt).await;
+        ensure_metadata_for(pool, store, request, receipt).await;
     }
     answer
 }

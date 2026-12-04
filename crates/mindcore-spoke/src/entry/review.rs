@@ -62,3 +62,76 @@ pub async fn write_document_metadata(
         ),
     }
 }
+
+/// Remove one document's metadata row, with the revisions it owns.
+///
+/// A document that is deleted stops being a document: its disclosure record goes with it rather than
+/// outliving it as a row the ordinary list would still count. Only the reserved `spec` row is
+/// touched — a seeded `legacy_occupied` row under the same id is a citation and stays.
+pub async fn remove_document_metadata(
+    pool: &SqlitePool,
+    collection: &str,
+    entry_id: &str,
+) -> SpokeResult<()> {
+    let mut transaction = match pool.begin_with("BEGIN IMMEDIATE").await {
+        Ok(transaction) => transaction,
+        Err(error) => {
+            return spoke_operations::spoke_reject(
+                SpokeRejectCode::InternalError,
+                format!("the metadata row's transaction could not open: {error}"),
+                None,
+            )
+        }
+    };
+    let deleted = sqlx::query(
+        "DELETE FROM knowledge_entries \
+         WHERE collection = ? AND entry_id = ? \
+           AND COALESCE(json_extract(payload, '$.entry_type'), '') = ?",
+    )
+    .bind(collection)
+    .bind(entry_id)
+    .bind(DOCUMENT_TYPE)
+    .execute(&mut *transaction)
+    .await;
+    match deleted {
+        Ok(_) => {}
+        Err(error) => {
+            return spoke_operations::spoke_reject(
+                SpokeRejectCode::InternalError,
+                format!("the metadata row could not be removed: {error}"),
+                None,
+            )
+        }
+    }
+    // The row's own revision history goes with it: a row no read can reach keeps no history.
+    let revisions = sqlx::query(
+        "DELETE FROM knowledge_entry_revisions \
+         WHERE collection = ? AND entry_id = ? \
+           AND NOT EXISTS (SELECT 1 FROM knowledge_entries e \
+                           WHERE e.collection = ? AND e.entry_id = ?)",
+    )
+    .bind(collection)
+    .bind(entry_id)
+    .bind(collection)
+    .bind(entry_id)
+    .execute(&mut *transaction)
+    .await;
+    match revisions {
+        Ok(_) => {}
+        Err(error) => {
+            return spoke_operations::spoke_reject(
+                SpokeRejectCode::InternalError,
+                format!("the metadata row's history could not be removed: {error}"),
+                None,
+            )
+        }
+    }
+    match transaction.commit().await {
+        Ok(()) => SpokeResult::Ok(()),
+        Err(error) => spoke_operations::spoke_reject(
+            SpokeRejectCode::InternalError,
+            format!("the metadata removal could not commit: {error}"),
+            None,
+        ),
+    }
+}
