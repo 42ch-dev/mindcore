@@ -85,6 +85,33 @@ The admitted Mind's grants read/write knowledge access within its scope, not unc
 - `a_peer_supplied_caller_namespace_does_not_override_the_admitted_caller`. A peer whose grant covers `knowledge_read` only sends list, get and put carrying `"extensions": {"mindcore_caller": {"principal": <another principal>}}` in its own request scope. List and get succeed on its own grant; put answers the fixed `NOT_AUTHORIZED` and writes nothing, while the named principal's own peer then creates the same entry. The no-scope put it also sends proves the admission boundary, not the binding rule: a missing selector reaches the callback as the empty id, so `admitted_mind` refuses before any scope is constructed or bound. It is a control for "no request scope still refuses", and the merge behaviour is tripped only by the forged-scope calls above.
 - `no_wire_response_carries_the_caller`. Every answer to both peers — list, get, put, the refusals above, an absent entry, a widening scope and an unadmitted or unknown Mind — is serialized whole and asserted to name neither principal id nor the `mindcore_caller` namespace.
 
+**One guarded scoped put.** The scoped put has exactly one boundary: the guarded method,
+`put_scoped_knowledge_entry_guarded(scope, entry, expected_base_revision, guard)`, on the configured
+port and on its wrapped store (`ScopedKnowledgeTx` / `ScopedKnowledgePortInTx`). The guarded boundary
+owns the transaction (`BEGIN IMMEDIATE`), runs the ordinary order — the scope's shape, the caller's own
+live grant, the wrapped store's put body and its receipt — and gives the caller one object-safe seam
+inside it: `ScopedPutGuard::before` runs before the row is written (it may change the entry or refuse),
+`after` runs once the row is written and before the commit. Any guard rejection — from `before`, from
+`after`, or from the body — rolls the whole transaction back: the owner row, the claim and the records
+commit together or not at all. A re-anchor whose head moved under the write refuses `HEAD_MOVED` in
+`after` and takes the same rollback path — the owner write never lands, so there is nothing to undo
+afterwards. The stored entry is the receipt.
+
+**The ordinary row put delegates to that method; the guarded entry supplies the guard.**
+`ScopedKnowledgePort::put_scoped_knowledge_entry` — for every non-document entry — calls the guarded
+method with `NoGuard`, which inspects nothing. A transaction-capable caller enters the same method with
+its own guard: the review flow's re-anchor passes `ReanchorGuard`, and its policy, audit or refusal
+runs inside the boundary's transaction beside the ordinary order. A wrapper implements the guarded
+method and must forward the ordinary entry to it; there is no ordinary-only implementation and no
+second in-transaction writer.
+
+**Documents take the gate path; guarded transactions are for rows.** A document is not a row: the write
+gate is its only writer, it stamps its own intent and receipt, and it cannot join a caller's
+transaction. The ordinary put therefore routes a document to `SplitKnowledgePort`'s document branch
+exactly as before, and the guarded method refuses a document-typed entry
+(`DOCUMENT_IN_TRANSACTION`) — the re-anchor's owner is always a row. This is the one inherent
+exception to the single-boundary rule, and it is a routing exception, not a second row writer.
+
 ### History
 
 The `spoke-history` family publishes two operations over the same signed session: `history.revisions.get` returns a `RevisionSnapshot`, `history.revisions.prune` returns `HistoryPruneResult { deleted, floor_revision }` where `floor_revision` is the local report's floor.
@@ -513,5 +540,16 @@ The runtime serves a **protocol-shaped** store: the memory tables the workflows 
 - `crates/mindcore-runtime/src/lib.rs` owns `ServeFaces` (manifest metadata, the memory service, the knowledge, history and adoption switches, the peer-to-principal admission, providers and host tools), the runtime's `MindPorts`, `MindcoreServe::scoped_knowledge`, `MindcoreServe::served_history` and `MindcoreServe::served_adoption` (the three faces, the shared `admit_peer` admission and `adoption_assembly`'s five refusals), the retired-id filter and `face_capabilities`; the composed faces are `ServeFaces.knowledge`, `ServeFaces.history` and `ServeFaces.adoption`, and `crates/mindcore-runtime/src/adoption.rs` owns the adoption transaction (`AdoptionService`, `AdoptionRoute`) while `crates/mindcore-runtime/src/history_dedup.rs` owns `SqliteHistoryDedupStore`. `spoke-connect`'s `AdoptionPortService` supplies the wire decode, effective-scope check and dedup seam around that port; `crates/mindcore-runtime/src/tools.rs` owns the served workflow tool registrations and their advertised ABI. `crates/mindcore-runtime/tests/loopback.rs` asserts each advertisement against a signed session — the knowledge face's served ops and its two adversarial loopbacks, the history face's per-Mind replay and prune with its grant and admission cases, and the adoption face's adopt-and-read-back, grant, target-free and `NOT_FOUND` cases over the composed surface; `crates/mindcore-runtime/tests/surface.rs` asserts the three knowledge capabilities exactly when `ServeFaces.knowledge` is true, `spoke-history` exactly when `ServeFaces.history` is, `spoke-knowledge-adoption` exactly when `ServeFaces.adoption` is `Some`, and the assembly refusals of `history` or `adoption` without `knowledge`.
 
 ## Change obligations
+
+A new scoped-put entry point is not a new boundary: there is exactly one required row-put method
+(`put_scoped_knowledge_entry_guarded`), and every ordinary row entry delegates to it with `NoGuard`
+while a transaction-carrying entry passes the caller's own guard — never a second implementation,
+never an exported writer. Documents
+are the recorded exception: their ordinary path is the gate's document branch, and the guarded method
+refuses them rather than writing a row or joining a transaction the gate cannot use. The guard seam
+stays object-safe (no generic parameter on the boundary method), and neither `before` nor `after` may
+run outside the boundary's transaction. A wrapper that implements the guarded method and forwards the ordinary
+row put to it must observe both the ordinary row put and a guarded one; a test installs one and proves
+it, and the document path keeps its own create/update tests.
 
 Changing an advertised face, tool id, argument/result shape, or scope admission rule updates this spec and the signed loopback assertions in the same change. This page is the served history contract's only home: a change to the refusal set, its `details` members, the `RevisionSnapshot` projection, the dedup store, its claiming rule, its namespace, its bound, its retention or its lifetime updates this page; a change to the local replay or retention semantics those answers carry updates `.agents/specs/data/knowledge-lifecycle.md` as well. This page is also the served adoption contract's only home: a change to the scope mapping, the terminal-anchor rule, the refusal vocabulary, the copy's inherited governance or the idempotency envelope updates this page, `serving-principal-routing.md` and the signed loopback assertions in the same change.

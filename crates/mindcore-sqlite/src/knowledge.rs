@@ -191,6 +191,29 @@ const BINDING_MEMBERS: [&str; 3] = [CALLER_MEMBER, TENANT_MEMBER, SESSION_MEMBER
 /// The id prefix the document claim inventory reserves (`tenant-authority.md` §3.3).
 pub const DOCUMENT_PREFIX: &str = "spec.";
 
+/// The document entry label: a document is not a row, so the row writer refuses it.
+pub const DOCUMENT_ENTRY_TYPE: &str = "spec";
+
+/// `details.reason` of a document put asked to run inside a caller's transaction.
+pub const DOCUMENT_IN_TRANSACTION: &str = "DOCUMENT_IN_TRANSACTION";
+
+/// The refusal a document put answers when a caller's transaction owns it: the write gate is the
+/// only document writer and it cannot join somebody else's transaction.
+pub fn document_in_transaction<T>(entry_id: &str) -> SpokeResult<T> {
+    let mut details = Map::new();
+    details.insert(
+        "reason".to_owned(),
+        Value::String(DOCUMENT_IN_TRANSACTION.to_owned()),
+    );
+    spoke_reject(
+        SpokeRejectCode::InvalidInput,
+        format!(
+            "document {entry_id} is written through the gate, not inside a caller's transaction"
+        ),
+        Some(details),
+    )
+}
+
 /// `details.reason` of an unlabelled create under the reserved prefix on an activated tenant.
 pub const DOCUMENT_NAMESPACE_RESERVED: &str = "DOCUMENT_NAMESPACE_RESERVED";
 
@@ -643,8 +666,11 @@ async fn entries(
 ) -> SpokeResult<Vec<KnowledgeEntry>> {
     let limit = SERVED_KNOWLEDGE_LIST_LIMIT as i64;
     let rows: Result<Vec<String>, sqlx::Error> = sqlx::query_scalar(
+        // A document's metadata row is the reserved `spec` entry type: it is the disclosure record
+        // review admission reads, not a knowledge row, so it neither lists nor consumes the bound.
         "SELECT payload FROM knowledge_entries \
          WHERE collection = ? AND superseded_by IS NULL AND revoked_at IS NULL \
+           AND COALESCE(json_extract(payload, '$.entry_type'), '') <> 'spec' \
          ORDER BY entry_id ASC LIMIT ?",
     )
     .bind(collection)
@@ -798,13 +824,17 @@ impl RoutedKnowledgeStore {
         }
     }
 
-    /// One served write: the registered route is resolved inside the write transaction, and the
-    /// submitted entry and the existing row are judged before the store can reveal a revision.
-    async fn served_put(
+    /// One served write, with the caller's guard inside its transaction: the registered route is
+    /// resolved inside the write, and the submitted entry and the existing row are judged before the
+    /// store can reveal a revision. The guard's `before` runs before the row is written and its
+    /// `after` before the commit; a refusal from either rolls the whole write back. This is the one
+    /// scoped-put body: the ordinary put is it with [`NoGuard`].
+    async fn served_put_guarded(
         &self,
         scope: &Scope,
         entry: KnowledgeEntry,
         expected_base_revision: Option<u64>,
+        guard: &mut dyn ScopedPutGuard,
     ) -> SpokeResult<KnowledgeEntry> {
         let selected = match self.selected(scope).await {
             SpokeResult::Ok(selected) => selected,
@@ -814,57 +844,28 @@ impl RoutedKnowledgeStore {
             Ok(transaction) => transaction,
             Err(_) => return storage_unavailable(),
         };
-        let collection = match self.admit(&mut transaction, scope).await {
-            SpokeResult::Ok(collection) => collection,
+        let mut entry = entry;
+        if let SpokeResult::Reject(reject) = guard.before(&mut transaction, &mut entry).await {
+            return SpokeResult::Reject(reject);
+        }
+        let stored = match write_served_entry(
+            &mut transaction,
+            scope,
+            entry,
+            expected_base_revision,
+        )
+        .await
+        {
+            SpokeResult::Ok(stored) => stored,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        match visible(&entry, scope) {
-            SpokeResult::Ok(true) => {}
-            SpokeResult::Ok(false) => return not_authorized(),
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        if let SpokeResult::Reject(reject) = guard.after(&mut transaction, &stored).await {
+            return SpokeResult::Reject(reject);
         }
-        let existing = read_stored_row(&mut transaction, &collection, &entry.entry_id, false).await;
-        let existing = match existing {
-            SpokeResult::Ok(existing) => Some(existing),
-            SpokeResult::Reject(reject)
-                if reject.code == SpokeRejectCode::KnowledgeEntryNotFound =>
-            {
-                None
-            }
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-        };
-        let mut stored_entry = None;
-        if let Some(existing) = existing {
-            if existing.superseded_by.is_some() || existing.revoked_at.is_some() {
-                return not_authorized();
-            }
-            let existing = match decode(&existing.payload) {
-                SpokeResult::Ok(existing) => existing,
-                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-            };
-            match visible(&existing, scope) {
-                SpokeResult::Ok(true) => {}
-                SpokeResult::Ok(false) => return not_authorized(),
-                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-            }
-            stored_entry = Some(existing);
-        }
-        if adoption_anchor_introduced(&entry, stored_entry.as_ref()) {
-            return adoption_anchor_reserved(&entry.entry_id);
-        }
-        if fact_put_needs_anchor(&entry, stored_entry.as_ref()) {
-            return source_anchor_required(&entry.entry_id);
-        }
-        let written =
-            write_entry(&mut transaction, &collection, entry, expected_base_revision).await;
-        let entry = match written {
-            SpokeResult::Ok(entry) => entry,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-        };
         if transaction.commit().await.is_err() {
             return storage_unavailable();
         }
-        SpokeResult::Ok(entry)
+        SpokeResult::Ok(stored)
     }
 
     /// The served list: the registered collection's live rows, bounded by
@@ -967,7 +968,17 @@ impl ScopedKnowledgePort for RoutedKnowledgeStore {
         entry: KnowledgeEntry,
         expected_base_revision: Option<u64>,
     ) -> SpokeResult<KnowledgeEntry> {
-        served(self.served_put(scope, entry, expected_base_revision).await)
+        // The same fixed refusal as this adapter's get and list: a direct routed caller must not
+        // receive the local store's table and column names from a failed statement.
+        served(
+            self.put_scoped_knowledge_entry_guarded(
+                scope,
+                entry,
+                expected_base_revision,
+                &mut NoGuard,
+            )
+            .await,
+        )
     }
 
     async fn list_scoped_knowledge_entries(
@@ -1348,7 +1359,7 @@ fn storage_unavailable<T>() -> SpokeResult<T> {
 /// the ones the shared store helpers build for the local port. The over-bound list refusal is the
 /// exception: it is about the peer's own collection, names no local schema and carries its
 /// capacity class, so it is forwarded unchanged.
-fn served<T>(result: SpokeResult<T>) -> SpokeResult<T> {
+pub fn served<T>(result: SpokeResult<T>) -> SpokeResult<T> {
     match result {
         SpokeResult::Reject(reject)
             if reject.code == SpokeRejectCode::InternalError && !over_capacity(&reject) =>
@@ -1449,6 +1460,141 @@ fn stale<T>(entry_id: &str, expected: Option<u64>, stored: Option<u64>) -> Spoke
         format!("knowledge entry {entry_id} does not hold the expected revision"),
         Some(details),
     )
+}
+
+/// The caller's own work inside one guarded scoped put.
+///
+/// `before` runs on the boundary's transaction before the row is written (and may change the entry or
+/// refuse); `after` runs once the row is written and before the commit. What either writes commits
+/// with the put, and a refusal from either rolls the whole put back. Object-safe: the boundary takes
+/// one `&mut dyn ScopedPutGuard`, never a generic parameter.
+#[async_trait]
+pub trait ScopedPutGuard: Send {
+    async fn before(
+        &mut self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        entry: &mut KnowledgeEntry,
+    ) -> SpokeResult<()>;
+
+    async fn after(
+        &mut self,
+        transaction: &mut Transaction<'_, Sqlite>,
+        stored: &KnowledgeEntry,
+    ) -> SpokeResult<()>;
+}
+
+/// The guard an ordinary put runs: it changes nothing and writes nothing.
+pub struct NoGuard;
+
+#[async_trait]
+impl ScopedPutGuard for NoGuard {
+    async fn before(
+        &mut self,
+        _transaction: &mut Transaction<'_, Sqlite>,
+        _entry: &mut KnowledgeEntry,
+    ) -> SpokeResult<()> {
+        SpokeResult::Ok(())
+    }
+
+    async fn after(
+        &mut self,
+        _transaction: &mut Transaction<'_, Sqlite>,
+        _stored: &KnowledgeEntry,
+    ) -> SpokeResult<()> {
+        SpokeResult::Ok(())
+    }
+}
+
+/// The scoped put's one boundary, beside the three-method [`ScopedKnowledgePort`]: the configured
+/// store owns the transaction, runs the row write and its rules, and hands the caller the one guard
+/// seam inside it.
+///
+/// The ordinary put is this method with [`NoGuard`], so a store that wraps another (or audits itself)
+/// implements one method and both the ordinary write and a guarded one reach it.
+#[async_trait]
+pub trait ScopedKnowledgePortInTx: Send + Sync {
+    async fn put_scoped_knowledge_entry_guarded(
+        &self,
+        scope: &Scope,
+        entry: KnowledgeEntry,
+        expected_base_revision: Option<u64>,
+        guard: &mut dyn ScopedPutGuard,
+    ) -> SpokeResult<KnowledgeEntry>;
+}
+
+#[async_trait]
+impl ScopedKnowledgePortInTx for RoutedKnowledgeStore {
+    async fn put_scoped_knowledge_entry_guarded(
+        &self,
+        scope: &Scope,
+        entry: KnowledgeEntry,
+        expected_base_revision: Option<u64>,
+        guard: &mut dyn ScopedPutGuard,
+    ) -> SpokeResult<KnowledgeEntry> {
+        // The in-transaction boundary every configured port reaches: sanitized here, so an adapter
+        // that composes this store cannot forward the driver's text to its own caller.
+        served(
+            self.served_put_guarded(scope, entry, expected_base_revision, guard)
+                .await,
+        )
+    }
+}
+
+/// One served row write inside the boundary's transaction: the registered route, the disclosure
+/// predicate and the anchor rules are judged before the store can reveal a revision.
+async fn write_served_entry(
+    transaction: &mut Transaction<'_, Sqlite>,
+    scope: &Scope,
+    entry: KnowledgeEntry,
+    expected_base_revision: Option<u64>,
+) -> SpokeResult<KnowledgeEntry> {
+    // The document exception is enforced at the row write itself, after any guard transformation: a
+    // guarded transaction never writes a document, whatever the store's adapter checked earlier.
+    if entry.entry_type == DOCUMENT_ENTRY_TYPE {
+        return document_in_transaction(&entry.entry_id);
+    }
+    let collection =
+        match crate::minds::registered_collection(&mut **transaction, &scope.scope_id).await {
+            SpokeResult::Ok(Some(collection)) => collection,
+            SpokeResult::Ok(None) => return not_authorized(),
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+    match visible(&entry, scope) {
+        SpokeResult::Ok(true) => {}
+        SpokeResult::Ok(false) => return not_authorized(),
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    }
+    let existing = read_stored_row(transaction, &collection, &entry.entry_id, false).await;
+    let existing = match existing {
+        SpokeResult::Ok(existing) => Some(existing),
+        SpokeResult::Reject(reject) if reject.code == SpokeRejectCode::KnowledgeEntryNotFound => {
+            None
+        }
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    let mut stored_entry = None;
+    if let Some(existing) = existing {
+        if existing.superseded_by.is_some() || existing.revoked_at.is_some() {
+            return not_authorized();
+        }
+        let existing = match decode(&existing.payload) {
+            SpokeResult::Ok(existing) => existing,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        match visible(&existing, scope) {
+            SpokeResult::Ok(true) => {}
+            SpokeResult::Ok(false) => return not_authorized(),
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        }
+        stored_entry = Some(existing);
+    }
+    if adoption_anchor_introduced(&entry, stored_entry.as_ref()) {
+        return adoption_anchor_reserved(&entry.entry_id);
+    }
+    if fact_put_needs_anchor(&entry, stored_entry.as_ref()) {
+        return source_anchor_required(&entry.entry_id);
+    }
+    write_entry(transaction, &collection, entry, expected_base_revision).await
 }
 
 /// One live entry of `collection`, read through the caller's transaction: the scoped
@@ -2031,8 +2177,11 @@ pub async fn write_entry(
     // The reserved prefix is the claim inventory's, so an activated tenant admits no new dynamic
     // row under it — from this writer, which every row creator shares (the served put, the local
     // port, the Mind carrier and the adoption destination): a create there would put an id outside
-    // the inventory, and a later document could shadow it. A row that already owns its id keeps
-    // being written: its own `legacy_occupied` claim is what says so (`tenant-authority.md` §3.3).
+    // the inventory, and a later document could shadow it. Two rows are the exception, and neither
+    // writes a claim or a head: the row whose own `legacy_occupied` claim says the id is a seeded
+    // citation, and the document's own metadata row — the reserved `spec` type under an id the gate
+    // has published — which is what carries the disclosure record review admission reads
+    // (`tenant-authority.md` §3.3).
     if entry.entry_id.starts_with(DOCUMENT_PREFIX) {
         let activated = match activation_marker(&mut **tx).await {
             SpokeResult::Ok(activated) => activated,
@@ -2040,11 +2189,23 @@ pub async fn write_entry(
         };
         if activated {
             let claim = crate::entry::read_claim_row(tx, collection, &entry.entry_id).await;
-            match claim {
+            let admissible = match claim {
                 SpokeResult::Ok(Some(claim))
-                    if claim.state == crate::entry::ClaimState::LegacyOccupied => {}
-                SpokeResult::Ok(_) => return reserved(&entry.entry_id),
+                    if claim.state == crate::entry::ClaimState::LegacyOccupied =>
+                {
+                    true
+                }
+                SpokeResult::Ok(Some(claim))
+                    if claim.state == crate::entry::ClaimState::Published
+                        && entry.entry_type == DOCUMENT_ENTRY_TYPE =>
+                {
+                    true
+                }
+                SpokeResult::Ok(_) => false,
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            };
+            if !admissible {
+                return reserved(&entry.entry_id);
             }
         }
     }

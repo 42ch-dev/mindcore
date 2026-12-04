@@ -69,7 +69,16 @@ fn unexpected_write_declarations(root: &Path) -> Vec<String> {
         ("mindcore-sqlite/src/derived_views.rs", "write_cache_identity write_cited_shapes write_decision"),
         ("mindcore-sqlite/src/batch.rs", "admit_batch settle_item"),
         ("mindcore-sqlite/src/entry.rs", "admit_claim_row insert_intent insert_intent_row publish_claim publish_claim_row settle_intent settle_intent_row"),
-        ("mindcore-sqlite/src/knowledge.rs", "append_cognition write_carrier_entry write_entry"),
+        // The scoped put's one boundary, with the caller's guard inside its transaction: the ordinary
+        // put is this method with a no-op guard.
+        (
+            "mindcore-sqlite/src/knowledge.rs",
+            "append_cognition document_in_transaction put_scoped_knowledge_entry_guarded served write_carrier_entry write_entry write_served_entry",
+        ),
+        (
+            "mindcore-spoke/src/served_knowledge.rs",
+            "put_scoped_knowledge_entry_guarded",
+        ),
         ("mindcore-sqlite/src/repository.rs", "delete_import_chunks insert_export insert_export_chunk insert_import insert_import_chunk insert_space"),
         ("mindcore-sqlite/src/store.rs", "pool"),
         ("mindcore-sqlite/src/tenants.rs", "commit pool regular_file_leaf"),
@@ -84,6 +93,9 @@ fn unexpected_write_declarations(root: &Path) -> Vec<String> {
         ("mindcore-spoke/src/content.rs", "delete_record settle_journal update_profile update_record"),
         ("mindcore-spoke/src/entry/gate.rs", "write"),
         ("mindcore-spoke/src/entry/intent.rs", "admit"),
+        // The document's metadata row: the one row a published document may gain, written through
+        // the shared row writer and touching neither the claim nor the head.
+        ("mindcore-spoke/src/entry/review.rs", "write_document_metadata"),
         ("mindcore-binding/src/lib.rs", "mind_knowledge_put mind_knowledge_put_carrier"),
     ];
     let verbs = [
@@ -419,6 +431,10 @@ fn four_write_boundaries_are_present() {
                 "read_entry_at_revision",
                 "read_carrier_header",
                 "write_entry",
+                "write_served_entry",
+                "put_scoped_knowledge_entry_guarded",
+                "document_in_transaction",
+                "served",
                 "append_cognition",
                 // The S6 admitted read set: the served read's candidate boundary and the frame
                 // release checkpoint derive these on one transaction.

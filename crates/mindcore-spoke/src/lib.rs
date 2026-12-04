@@ -19,6 +19,7 @@ mod reject;
 mod serve;
 mod served_history;
 mod served_knowledge;
+mod served_review;
 mod transfer;
 mod wire;
 mod workflows;
@@ -26,14 +27,17 @@ mod workflows;
 pub mod entry;
 pub mod frame_reader;
 
+pub use mindcore_sqlite::{NoGuard, ScopedPutGuard};
 pub use reject::is_mind_admission_refusal;
 pub use serve::{ServedMemory, TransferService};
 pub use served_history::{MindHistoryPort, MindHistoryReads, ServedRevision};
 pub use served_knowledge::{
     authorize_knowledge, authorize_knowledge_at, ContainerCard, ContainerChild, ContainerCursor,
     ContainerView, L0Card, MindKnowledgePort, NodeKind, OutlineEntry, OutlineView, OversizedEntry,
-    ProjectionReadBinding, ServedLayeredRead, SqliteReadAdmission, B_L1,
+    ProjectionReadBinding, ScopedKnowledgeBoundary, ScopedKnowledgeTx, ServedLayeredRead,
+    SqliteReadAdmission, B_L1,
 };
+pub use served_review::{AnchorTarget, Findings, MindReviewDecisions, Reanchored};
 pub use transfer::OPERATIONS as TRANSFER_OPERATIONS;
 pub use workflows::{
     admitted_carrier_entry, admitted_mind, admitted_mind_at, AdmittedMind, MemoryWorkflowBinding,

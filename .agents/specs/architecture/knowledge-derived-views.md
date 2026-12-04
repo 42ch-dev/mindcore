@@ -184,7 +184,84 @@ rule is a desync of the record, not a cue to guess.
 ### 4.1 Authoritative row
 
 A decision row carries status, reviewer, timestamp and note. It is written only by the review path —
-in this iteration by the internal write used to prove survival; the tool-facing flow is S8's.
+`crates/mindcore-spoke/src/served_review/` — `mod.rs` (the face and its read), `admission.rs`,
+`decision.rs`, `reanchor.rs` and `faults.rs` — the served face that reads the findings, records a
+decision and performs the one repair that writes. The reviewer is the admitted caller, never a
+caller-supplied string, and the timestamp is the call's; a decision names a finding the document's
+evidence still carries, and a repeated decision on one key replaces it. The stored finding rows are
+an index, never the proof: the transaction that records a decision re-reads that owner's anchor — its
+Cognition record where the owner is one — and reclassifies it against the head exactly as the rebuild
+does, so an owner that repaired its anchor, re-cited another version whose section matches, or lost
+its record, refuses the stale key instead of recording a decision on evidence the document no longer
+carries.
+
+The status set is `dismissed`, `accepted`, `acknowledged` and `reanchored`. The first three are the
+reviewer's judgement about the evidence and are written by a decision alone; `reanchored` is
+written only by the re-anchor below, because it asserts a write as well.
+
+**Every review call is admitted against the document it names.** The caller's own live grant, the
+Mind's admitted read set and the document's own disclosure record decide whether the review state is
+reachable at all — the same three decisions the cold history path makes, through
+`history_document_admitted_in`. A document outside the read set, without a disclosure record, retired
+or disclosed to another viewpoint answers one absence for the listing, a decision and a re-anchor.
+The listing is then filtered to the owners whose collection the Mind may read: evidence is
+tenant-wide, the review state a caller sees is not, so a foreign owner is neither listed nor
+decidable.
+
+### 4.1.1 Re-anchor
+
+A re-anchor moves one finding's owner anchor to the document's current text. It is one explicit
+review decision plus one ordinary write, and the whole call is one guarded transaction.
+
+**The call is two steps, and only one of them writes an owner row.**
+
+1. **A probe transaction** (`BEGIN IMMEDIATE`) answers the calls that write no owner row: a replay of
+   an operation already `written` answers its recorded receipt, and an operation whose anchor carries
+   its own generation finished its write and is finished here. The probe rolls back otherwise; it
+   records nothing.
+2. **The guarded put** (`ScopedKnowledgeTx::put_scoped_knowledge_entry_guarded`, `serving-seam.md`):
+   the boundary owns the transaction and calls the re-anchor's guard inside it. `before` re-reads the
+   operation and re-validates its reviewer, owner and target against the call; re-checks the caller's
+   grant, the Mind's read set, the document's disclosure and (on a fresh operation) the finding's
+   evidence in that transaction; requires the target to be the head and to carry the section it names;
+   and stamps the owner's anchor with the operation's generation. `after` reads the head again, marks
+   the operation `written` and records the decision in the same transaction. A refusal anywhere rolls
+   the owner write and the decision back together.
+
+**A replay is bound to its document.** The key names the document as well as the owner, so a call
+admitted for one document can never answer another's recorded operation, and the probe re-makes the
+whole admission — the live grant, the read set, the document's disclosure, its **current head** and
+its claim — on the transaction that answers a receipt or finishes a proven write. One rule serves
+every path, so a tombstone published after the caller was admitted refuses there, and a standing
+disclosure row admits nothing on its own.
+
+**The guard recomputes too.** The transaction that opens an operation and writes the owner re-reads
+the owner's findings as the rebuild does, so evidence that leaves between the probe and the guard — an
+owner repairing its anchor, or a lineage successor acquiring the section a `lineage_target_unpublished`
+finding named — refuses instead of recording a decision on it. A recorded operation is its own
+evidence; only a new one needs the recompute.
+
+**Ownership and identity.** The operation carries a generation, stamped on the anchor, so only an
+anchor that names the target *and* carries it is this operation's write; a written operation also
+records the revision its boundary write settled at. There are two states, `pending` and `written`,
+and one transaction: `before` opens the operation (or re-reads the one it already has), `after` marks
+it written and records the decision, and a crash or a refusal leaves neither. The operation is opened
+only while the finding is still evidence of the document, so a forged key cannot open one; a caller
+whose probe saw no operation cannot consume the one another caller opened
+(`REANCHOR_OWNED_ELSEWHERE`, `REANCHOR_RECORDED`); an anchor that names the target with no operation
+behind it refuses (`ALREADY_AT_TARGET`); and a completed replay answers its receipt without rewriting
+an existing decision, a manual one included.
+
+**The Git head and the SQLite row share one lock.** The re-anchor's guarded transaction holds the
+tenant's `BEGIN IMMEDIATE`, and the document publish gate takes the same transaction across its Git
+publish (`knowledge-write-entry.md`). A publish can therefore neither advance the head between the
+guard's after-hook and its commit nor land while a guarded write runs: the target the re-anchor records
+is the head at commit. The one window that remains is a publication strictly after the commit, which
+is an ordinary later advance — the anchor keeps naming the version it was written against.
+
+**One exception.** A document is not a row: the ordinary put routes a document-typed entry to the
+write gate (`serving-seam.md`), and the guarded entry refuses one (`DOCUMENT_IN_TRANSACTION`) at the
+row boundary, after any guard transformation.
 
 ### 4.2 Survival
 
@@ -193,8 +270,13 @@ reopened, no duplicate review item, and no decision lost because its evidence wa
 
 ### 4.3 Orphans
 
-A decision whose owner no longer exists is retained and reported as orphaned. It is never deleted, so a
-later re-anchor cannot silently reopen a decision a human already made.
+A decision whose owner no longer exists is retained and reported as orphaned — the case the record
+exists for, so a gone owner row is not the live-owner predicate's business. A decision whose owner row
+is still there — hidden, revoked or superseded — stays indistinguishable from no decision: those are
+withheld owners, not gone ones. It is never deleted, so a later re-anchor cannot silently reopen a
+decision a human already made. A re-anchored decision is the
+ordinary case of this: the write makes the finding disappear, so the decision is reported orphaned on
+the key it was decided on and no later version reopens it.
 
 ### 5. Inbound lineage index and refresh
 
@@ -280,7 +362,11 @@ binding does not depend on a ref that publication cleans up.
 - Migrations: `crates/mindcore-sqlite/migrations/0006_derived_views.sql`, a separate migration from
   the core plan's `0005` (compass D17).
 - Statements: `crates/mindcore-sqlite/src/derived_views.rs` (a new module; `lib.rs:3-11` declares
-  none today).
+  none today). The scoped put's body is `knowledge.rs::write_served_entry`, run by
+  `RoutedKnowledgeStore::served_put_guarded` inside the transaction it opens; the review face reaches
+  it through the store's `ScopedKnowledgePortInTx` implementation and supplies `ReanchorGuard`, and
+  the ordinary put reaches the same method with `NoGuard`. A `HEAD_MOVED` refusal is a pre-commit
+  rollback of that one transaction, not a later write that undoes an earlier one.
 - Container derivation and cache identity: `crates/mindcore-spoke/src/entry/container.rs` (new;
   `entry/mod.rs:4-13` declares none).
 - Evidence computation and successor refresh: `crates/mindcore-spoke/src/entry/evidence.rs` (new).
@@ -288,6 +374,28 @@ binding does not depend on a ref that publication cleans up.
   core plan has landed it.
 - The rebuild drop list: three names appended to `DERIVED_SET` in
   `crates/mindcore-sqlite/src/projection.rs`, which the core plan creates.
+- The review flow: `crates/mindcore-spoke/src/served_review/` (the served face — findings, decisions,
+  re-anchor — with its admission, decision, re-anchor and transaction modules and their tests beside
+  them). `crates/mindcore-sqlite/migrations/0015_review_reanchored.sql` widens the
+  decision status set to admit `reanchored`; it moves the authoritative rows verbatim and touches no
+  derived table. `crates/mindcore-sqlite/migrations/0016_reanchor_operations.sql` adds
+  `finding_reanchor_operations`, the re-anchor's own write record, authoritative beside the
+  decisions and absent from the drop list. It ships as its final shape — `pending` and `written`
+  only, the operation's `generation`, and the owner-shape `CHECK`s per kind — because no release
+  carries the earlier intermediate columns; `0017` and `0018` never ship.
+  **Pre-release API decision (owner, M23 wp2).** The statement API's `Writing` state, its
+  `claim_token`, `attempted_at`, `claim_reanchor`, the token argument of `finish_reanchor`, and the
+  review face's lease/takeover refusals were removed outright. They were unreachable — the boundary
+  owns the transaction, so a write and its decision commit together — and no release carries them, so
+  there is no compatibility guarantee and no migration to preserve them.
+
+  **The pass repairs the gap on its own.** The 30 s sweeper pass walks the tenant's `published`
+  claims (keyset, bounded by `pass_budget`, resuming from the last key) and runs the same fenced
+  ensure/remove for each, so a document published before this row existed — or one whose row a crash
+  between I2 and step 8 lost — gets its disclosure record without waiting for another write. The
+  report counts what it did (`metadata_reconciled`, `metadata_skipped` for a busy fence,
+  `metadata_failures` for a row it could not write); ordinary contention is a skip, never a tenant
+  failure.
 
 The two migrations stay separable. `0006` references no projection row by foreign key and names a
 document only by `(collection, entry_id, version)`; the tenant pool opens with `foreign_keys(true)`
@@ -315,6 +423,9 @@ in files the core plan creates — a file-order dependency, not a schema one.
   identity shape varies by row breaks the join.
 - `0006` must keep referencing no projection table by foreign key; a foreign key added to it makes
   the migration depend on `0005` having run and the two plans stop landing independently.
+- A new decision status lands in three places at once: the migration's `CHECK`, `DecisionStatus`,
+  and the review path that may write it. A status a plain decision can claim must not assert a
+  write; `reanchored` does, so only the re-anchor writes it.
 - The lineage refresh must keep reading the core seam's outcome list rather than the cursor table
   directly; a second reader of "advanced" is a contract fork.
 - A review decision that writes a document — a re-anchor is the first — reads the target head and

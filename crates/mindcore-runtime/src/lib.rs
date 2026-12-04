@@ -40,7 +40,7 @@ use mindcore_spi::{EmbeddingIdentity, MindWorkflows, SpiError, SpiMindWorkflows}
 use mindcore_spoke::{
     admitted_mind, authorize_knowledge, entry::split::SplitKnowledgePort, entry::TenantRepos,
     is_mind_admission_refusal, MemoryWorkflowBinding, MindHistoryPort, MindKnowledgePort,
-    ServedMemory, TRANSFER_OPERATIONS,
+    ScopedKnowledgeBoundary, ServedMemory, TRANSFER_OPERATIONS,
 };
 use mindcore_sqlite::{
     bind_caller, principal_tenant, validate_admission_scope, vectors, MindStore,
@@ -330,7 +330,7 @@ fn scoped_knowledge(
     routed: &Arc<RoutedKnowledgeStore>,
     session: &str,
 ) -> Arc<RemoteScopedKnowledgeFace> {
-    let routed_store: Arc<dyn ScopedKnowledgePort + Send + Sync> = routed.clone();
+    let routed_store: Arc<dyn ScopedKnowledgeBoundary> = routed.clone();
     let store: Arc<dyn ScopedKnowledgePort + Send + Sync> = Arc::new(MindKnowledgePort::new(
         Arc::clone(tenants),
         Arc::clone(repos),

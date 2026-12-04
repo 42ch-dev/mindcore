@@ -33,10 +33,12 @@ use async_trait::async_trait;
 use chrono::{Duration, SecondsFormat, Utc};
 use serde_json::{Map, Value};
 
+use crate::served_knowledge::ScopedKnowledgeBoundary;
 use mindcore_sqlite::entry::{DOCUMENT_REF_MISMATCH, REQUEST_ID_REQUIRED};
 use mindcore_sqlite::minds::registered_collection;
 use mindcore_sqlite::{
-    TenantAuthorities, TenantDb, CALLER_NAMESPACE, SESSION_MEMBER, TENANT_MEMBER,
+    ScopedKnowledgePortInTx, ScopedPutGuard, TenantAuthorities, TenantDb, CALLER_NAMESPACE,
+    SESSION_MEMBER, TENANT_MEMBER,
 };
 use spoke_operations::{
     spoke_reject, ScopedKnowledgePort, SpokeReject, SpokeRejectCode, SpokeResult,
@@ -51,7 +53,7 @@ use super::receipt::{Outcome, Receipt};
 use super::TenantRepos;
 
 /// The wire label that makes a write a document write (§3.2).
-pub const DOCUMENT_TYPE: &str = "spec";
+pub const DOCUMENT_TYPE: &str = mindcore_sqlite::DOCUMENT_ENTRY_TYPE;
 
 /// The id prefix the reserved type travels with (§3.2).
 pub const DOCUMENT_PREFIX: &str = "spec.";
@@ -79,6 +81,8 @@ pub(crate) const RECEIPT_MEMBER: &str = "write_receipt";
 
 /// The calling surface's own name; not caller-supplied (§2.1 step 1).
 const TOOL: &str = "knowledge-port";
+
+pub use mindcore_sqlite::{document_in_transaction, DOCUMENT_IN_TRANSACTION};
 
 /// The attempt lease a served write reserves: the sweeper's TTL, so a served write and a swept one
 /// expire on the same clock.
@@ -115,7 +119,7 @@ fn caller_key() -> ExtensionKey {
 /// repository under a bound socket.
 pub struct SplitKnowledgePort {
     authorities: Arc<TenantAuthorities>,
-    legacy: Arc<dyn ScopedKnowledgePort + Send + Sync>,
+    legacy: Arc<dyn ScopedKnowledgeBoundary>,
     /// The process's one document-store cache, or `None` when it was built over another authority
     /// set — a port whose two halves name different roots refuses every document write (QC1-R2-01).
     repos: Option<Arc<TenantRepos>>,
@@ -307,7 +311,7 @@ impl SplitKnowledgePort {
 impl SplitKnowledgePort {
     pub fn new(
         authorities: Arc<TenantAuthorities>,
-        legacy: Arc<dyn ScopedKnowledgePort + Send + Sync>,
+        legacy: Arc<dyn ScopedKnowledgeBoundary>,
         repos: Arc<TenantRepos>,
     ) -> Self {
         // One root selects both halves of a write: the cache carries its own authority set, so a
@@ -506,8 +510,12 @@ impl ScopedKnowledgePort for SplitKnowledgePort {
     ) -> SpokeResult<KnowledgeEntry> {
         if entry.entry_type != DOCUMENT_TYPE {
             return self
-                .legacy
-                .put_scoped_knowledge_entry(scope, entry, expected_base_revision)
+                .put_scoped_knowledge_entry_guarded(
+                    scope,
+                    entry,
+                    expected_base_revision,
+                    &mut mindcore_sqlite::NoGuard,
+                )
                 .await;
         }
         // §3.2: the reserved type and the reserved prefix travel together. A half-labelled write is
@@ -530,6 +538,26 @@ impl ScopedKnowledgePort for SplitKnowledgePort {
         scope: &Scope,
     ) -> SpokeResult<Vec<KnowledgeEntry>> {
         self.legacy.list_scoped_knowledge_entries(scope).await
+    }
+}
+
+#[async_trait]
+impl ScopedKnowledgePortInTx for SplitKnowledgePort {
+    /// The split's guarded put: the document label still decides, and everything else reaches the same
+    /// legacy store — with the caller's guard — that the ordinary put reaches.
+    async fn put_scoped_knowledge_entry_guarded(
+        &self,
+        scope: &Scope,
+        entry: KnowledgeEntry,
+        expected_base_revision: Option<u64>,
+        guard: &mut dyn ScopedPutGuard,
+    ) -> SpokeResult<KnowledgeEntry> {
+        if entry.entry_type == DOCUMENT_TYPE {
+            return document_in_transaction(&entry.entry_id);
+        }
+        self.legacy
+            .put_scoped_knowledge_entry_guarded(scope, entry, expected_base_revision, guard)
+            .await
     }
 }
 
@@ -830,6 +858,18 @@ mod tests {
                 &self,
                 _scope: &spoke_schemas::Scope,
             ) -> SpokeResult<Vec<KnowledgeEntry>> {
+                not_authorized()
+            }
+        }
+        #[async_trait]
+        impl ScopedKnowledgePortInTx for Unused {
+            async fn put_scoped_knowledge_entry_guarded(
+                &self,
+                _scope: &spoke_schemas::Scope,
+                _entry: KnowledgeEntry,
+                _expected_base: Option<u64>,
+                _guard: &mut dyn ScopedPutGuard,
+            ) -> SpokeResult<KnowledgeEntry> {
                 not_authorized()
             }
         }

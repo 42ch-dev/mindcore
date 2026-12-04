@@ -184,7 +184,8 @@ activation.
 #### 2.1 Steps, space and durable effect
 
 Seven ADR steps, with the intent write that the ADR places before the first staging credential
-(`write-entry-orchestration.md` §1) as step 1b:
+(`write-entry-orchestration.md` §1) as step 1b, and the metadata row a publish ensures after I2 as
+step 8:
 
 | # | Step | Space | Durable effect |
 |---|------|-------|----------------|
@@ -198,8 +199,35 @@ Seven ADR steps, with the intent write that the ADR places before the first stag
 | 6 | publish: one `publish` or one `publish_batch` (its `batch/<op>` decision ref, then per-target compare-and-swap) | Git write | the head compare-and-swaps, and for a related set the decision ref |
 | 6b | settle: `settle_pending` for the related set (usually the sweeper's, reachable here after a crash) | Git write | `settled/<op>`, attempt revoked, batch and staging refs deleted |
 | 7 | project and answer: claim update, intent `settled`, receipt, outcomes, dependency findings | SQLite write, **I2** | `knowledge_claims` rows, `write_intents`, `knowledge_write_findings` |
+| 8 | ensure each published document's metadata row: `entry::review::write_document_metadata` for a live head, `remove_document_metadata` for a tombstoned or absent one | the tenant's publication fence, taken after I2 and held across the head read and the row write (its transaction is the row write's) | one `knowledge_entries` row per live document (the disclosure record review admission reads), removed with the document; no claim, head or receipt change, and an existing row answers `KNOWLEDGE_ENTRY_ALREADY_EXISTS` |
 
-The four SQLite transactions are the only SQLite writes on the path:
+Step 8 is the one step a replay repeats: every path that answers a receipt carrying published
+outcomes — the settled branch of a replay, and the decider behind a decided batch — re-runs it, so a
+crash between I2 and step 8, or a row write that failed, is repaired by the next replay instead of
+leaving the document unreadable to review. The re-run is idempotent (an existing row answers
+`KNOWLEDGE_ENTRY_ALREADY_EXISTS`) and touches no claim, head or receipt.
+
+**The pass repairs what no write will reach.** A document published before this row existed has no
+replay to repeat its step 8, so the 30 s sweeper pass walks the tenant's `published` claims — keyset
+order, bounded by `pass_budget`, resuming from the last key a pass reconciled — and runs the same
+fenced ensure/remove for each. It is the same pair of helpers, not a second writer: the fence holds
+the head read and the row write, so a concurrent publish and the pass cannot interleave. The pass
+reports `metadata_reconciled`, `metadata_skipped` (the fence was busy past its patience — ordinary
+contention, never a tenant failure) and `metadata_failures` (a row it could not write or remove), so
+the backfill is visible instead of silently deferred.
+
+**The head and the row are one serialized step.** A publish takes the publication fence for its Git
+move; step 8 takes the same fence and reads the head inside it, then writes or removes the row on that
+same transaction. Neither can be overtaken: a stale non-delete replay cannot recreate a deleted
+document's row, and a delete cannot remove the row a republish just earned. The fence's transaction is
+the row write's own — a second acquire would wait on the connection the fence holds — so the step is
+also free of the self-deadlock the wider shape had. Review admission then verifies the **current head
+and the claim** beside row presence — in the one shared admission every path calls, the written-receipt
+probe included: a row that outlived its document, or one under an id no publish has claimed, admits
+nothing, and a tombstone published after the caller was admitted refuses at the probe.
+
+The four SQLite transactions below, plus the metadata row's own, are the only SQLite writes on the
+path:
 
 | tx | contents | guard |
 |----|----------|-------|
@@ -367,7 +395,9 @@ grant statement beyond the Mind route:
 | `spec` | present | `reserved` by this `(principal, request_id)` | gate (replay branch: the receipt decides, §3.4) |
 | `spec` | present | `published` | gate (update or delete of the document) |
 | `spec` | present | absent | gate (create) |
-| other | present | `spec.`-prefixed id | existing row → the SQLite path unchanged; no row → refuse `INVALID_INPUT {reason: "DOCUMENT_NAMESPACE_RESERVED"}` |
+| other | present | `spec.`-prefixed id, claim `legacy_occupied` | the SQLite path unchanged (a seeded citation keeps writing, whatever the incoming type) |
+| other | present | `spec.`-prefixed id, claim `published`, incoming entry type `spec` | the SQLite path unchanged (the document's metadata row) |
+| other | present | `spec.`-prefixed id, any other claim, or an incoming entry type other than `spec` | refuse `INVALID_INPUT {reason: "DOCUMENT_NAMESPACE_RESERVED"}` — an existing row does not widen the rule |
 | other | absent | any | the SQLite path unchanged |
 | other | present | any other id | the SQLite path unchanged |
 
@@ -380,7 +410,17 @@ total. Two clause notes:
 - After activation an unlabelled *create* under the reserved prefix is refused, so no new dynamic row
   can appear outside the claim inventory and no document can later shadow a citation. Updates and
   replays of existing rows are untouched, which is the dual-store acceptance ("a seeded `spec.` Fact
-  is read, written and replayed from SQLite before and after activation").
+  is read, written and replayed from SQLite before and after activation"). One create is admitted:
+  the document's own metadata row — entry type `spec` under an id whose claim is `published` — which
+  is the disclosure record the qualified review face admits a document by. It is not a citation: the
+  row writes no claim and moves no head, and the same id under `absent`, `reserved` or any other
+  entry type is refused `DOCUMENT_NAMESPACE_RESERVED` exactly as before. Its one production writer
+  is `entry::review::write_document_metadata`, which step 8 calls for every published document and
+  which the sweeper's tenant pass calls for every published claim, and which is never reachable from a
+  labelled put: §3.2 routes every `spec`-typed write to the gate, so no wire request can create the
+  row. It is not a knowledge row: the ordinary list and its bound
+  count it out, and a document that is deleted loses it — a tombstone publish's step 8 removes the
+  row, and a replay of an older non-delete request finds a tombstoned head and leaves it removed.
 
 **A tenant's `knowledge.git` is a directory, never a link.** Every boundary refuses a link at that
 leaf — the serving read, the export, and the startup warm — so a host that materialises the repository

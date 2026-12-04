@@ -40,7 +40,7 @@ use mindcore_sqlite::derived_views::{
 use mindcore_sqlite::projection::{self, clear_refreshes, read_pending_refreshes};
 use serde_json::{json, Value};
 use spoke_operations::{spoke_reject, SpokeReject, SpokeRejectCode, SpokeResult};
-use sqlx::{Row, SqlitePool};
+use sqlx::{Row, SqliteConnection, SqlitePool};
 
 macro_rules! ok {
     ($result:expr) => {
@@ -192,13 +192,28 @@ pub async fn evidence_for(
     if head.deleted {
         return SpokeResult::Ok(Computed::default());
     }
-    let anchors = ok!(anchors(pool, document).await);
-    // The full recompute is the one path allowed to compile its own document: it is the projection.
+    let anchors = {
+        let mut connection = ok!(acquire(pool).await);
+        ok!(anchors_on(&mut connection, document).await)
+    };
+    computed_of(store, document, head.version, &anchors, lineage).await
+}
+
+/// One document's findings at `version`, from the anchors given.
+///
+/// The full recompute is the one path allowed to compile its own document: it is the projection.
+async fn computed_of(
+    store: &GitDocumentStore,
+    document: &DocumentRef,
+    version: u64,
+    anchors: &[Anchor],
+    lineage: &[Retained],
+) -> SpokeResult<Computed> {
     let mut shapes = Shapes::projection(store, document);
-    let at_head = ok!(shapes.at(document, head.version).await);
+    let at_head = ok!(shapes.at(document, version).await);
     let mut unclassifiable = Vec::new();
     let mut classifiable = Vec::new();
-    for anchor in &anchors {
+    for anchor in anchors {
         match shapes.at(document, anchor.version).await {
             SpokeResult::Ok(_) => classifiable.push(anchor),
             // The cited version is not in the chain: that anchor is reported — owner, section,
@@ -222,7 +237,7 @@ pub async fn evidence_for(
     let declared = ok!(declarations(&settled, document, &mut shapes, &at_head).await);
     let (rows, mut anchor_unclassifiable, cited) = findings_of(
         document,
-        head.version,
+        version,
         &classifiable,
         &shapes,
         &at_head,
@@ -234,6 +249,42 @@ pub async fn evidence_for(
         unclassifiable,
         cited,
     })
+}
+
+/// The findings one owner's anchor produces **now**, recomputed as the projection recomputes them.
+///
+/// A decision is recorded against evidence the document still carries, and the stored rows are only
+/// the projection's last pass: an owner that changed its citation to another version, and a Cognition
+/// record whose storage row was removed, are visible here and nowhere else. The owner's kind and its
+/// complete identity decide which anchor is read — a record names its record id, not only its carrier.
+///
+/// Empty when the owner holds no anchor to this document, or its cited shape is not in the chain.
+pub(crate) async fn findings_of_owner(
+    connection: &mut SqliteConnection,
+    store: &GitDocumentStore,
+    document: &DocumentRef,
+    owner_kind: &str,
+    owner_identity: &serde_json::Value,
+) -> SpokeResult<Vec<Evidence>> {
+    let Some(head) = ok!(head_of(store, document).await) else {
+        return SpokeResult::Ok(Vec::new());
+    };
+    if head.deleted {
+        return SpokeResult::Ok(Vec::new());
+    }
+    let anchors: Vec<Anchor> = ok!(anchors_on(connection, document).await)
+        .into_iter()
+        .filter(|anchor| {
+            let owner = anchor.owner();
+            owner.kind() == owner_kind && owner.identity() == *owner_identity
+        })
+        .collect();
+    if anchors.is_empty() {
+        return SpokeResult::Ok(Vec::new());
+    }
+    let lineage = ok!(retained(store));
+    let computed = ok!(computed_of(store, document, head.version, &anchors, &lineage).await);
+    SpokeResult::Ok(computed.rows)
 }
 
 /// What one full recompute produced, and what it could not classify.
@@ -678,7 +729,10 @@ where
     for (version, shape) in cited {
         shapes.cited(version, shape);
     }
-    let anchors = ok!(anchors(pool, source).await);
+    let anchors = {
+        let mut connection = ok!(acquire(pool).await);
+        ok!(anchors_on(&mut connection, source).await)
+    };
     let at_head = shapes
         .source_shape(head.version)
         .expect("the projection supplied the head's shape above");
@@ -1497,7 +1551,10 @@ fn deleted(
 /// retired by its `superseded_by` marker, and a cognition record retires with its carrier, which is
 /// that same marker. A retired or revoked owner therefore yields no anchor even though its row and
 /// payload stay.
-async fn anchors(pool: &SqlitePool, document: &DocumentRef) -> SpokeResult<Vec<Anchor>> {
+async fn anchors_on(
+    connection: &mut SqliteConnection,
+    document: &DocumentRef,
+) -> SpokeResult<Vec<Anchor>> {
     let mut found = Vec::new();
 
     let entries = sqlx::query(
@@ -1508,7 +1565,7 @@ async fn anchors(pool: &SqlitePool, document: &DocumentRef) -> SpokeResult<Vec<A
     )
     .bind(&document.collection)
     .bind(&document.entry_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *connection)
     .await;
     let entries = match entries {
         Ok(rows) => rows,
@@ -1550,7 +1607,7 @@ async fn anchors(pool: &SqlitePool, document: &DocumentRef) -> SpokeResult<Vec<A
     )
     .bind(&document.collection)
     .bind(&document.entry_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *connection)
     .await;
     let records = match records {
         Ok(rows) => rows,
@@ -1658,6 +1715,14 @@ fn is_missing_version(reject: &spoke_operations::SpokeReject) -> bool {
         .and_then(|details| details.get("reason"))
         .and_then(|reason| reason.as_str())
         == Some("cited_version_missing")
+}
+
+/// One pooled connection for a read the recompute issues beside its caller's transaction.
+async fn acquire(pool: &SqlitePool) -> SpokeResult<sqlx::pool::PoolConnection<sqlx::Sqlite>> {
+    match pool.acquire().await {
+        Ok(connection) => SpokeResult::Ok(connection),
+        Err(error) => storage("a connection could not be taken", &error),
+    }
 }
 
 fn storage<T>(context: &str, error: &sqlx::Error) -> SpokeResult<T> {

@@ -55,6 +55,18 @@ pub struct SweepReport {
     /// Refusals this pass: a tenant's whole pass, or one intent the pass could not release.
     /// Each is logged with its tenant, and a per-intent one names the request id and cause.
     pub failures: usize,
+    /// Documents whose metadata row this pass reconciled (created, confirmed or removed).
+    pub metadata_reconciled: usize,
+    /// Documents this pass left for the next one because the publication fence was busy. Ordinary
+    /// contention, never a tenant failure.
+    pub metadata_skipped: usize,
+    /// Tenant scans this pass left for the next one because the claim page itself could not be read
+    /// within the settlement's patience — a writer held the connection. Ordinary contention, and the
+    /// one signal that a pass did not even reach the documents it would otherwise have visited.
+    pub metadata_deferred: usize,
+    /// Documents whose metadata row this pass could not write or remove. One document's refusal is
+    /// counted here and the pass goes on to the next; the next pass retries it.
+    pub metadata_failures: usize,
 }
 
 /// What one [`release`] did with one intent.
@@ -95,6 +107,10 @@ pub struct Sweeper {
     repos: Arc<TenantRepos>,
     ttl: Duration,
     pass_budget: usize,
+    /// Where the metadata scan resumes, per tenant: the last `(collection, entry_id)` a pass
+    /// reconciled. A pass that reaches the end clears it, so the next one starts over.
+    metadata_cursor:
+        std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, (String, String)>>>,
 }
 
 impl Sweeper {
@@ -109,6 +125,9 @@ impl Sweeper {
             repos,
             ttl,
             pass_budget,
+            metadata_cursor: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::BTreeMap::new(),
+            )),
         }
     }
 
@@ -329,6 +348,94 @@ impl Sweeper {
                 }
             }
         }
+
+        // Step 8 for every document the write path published: a document published before its
+        // metadata row existed, or one whose row a crash between I2 and step 8 lost, is backfilled
+        // here, and a tombstone's leftover row is removed. The reconcile takes the same fence, so a
+        // concurrent publish and this pass cannot interleave; it is idempotent against a row that is
+        // already right.
+        let root = db.repo_path.display().to_string();
+        let mut handled = 0usize;
+        while handled < self.pass_budget {
+            let cursor = self
+                .metadata_cursor
+                .lock()
+                .expect("the metadata cursor")
+                .get(tenant)
+                .cloned();
+            let remaining = i64::try_from(self.pass_budget - handled).unwrap_or(i64::MAX);
+            #[cfg(test)]
+            crate::entry::gate::faults::park_metadata(&format!("page:{root}")).await;
+            // A writer holding the tenant's connection is ordinary contention for this page too: wait
+            // the settlement's patience and leave the whole scan for the next pass instead of queueing
+            // behind it — another tenant's pass and the daemon's shutdown must not wait on this read.
+            let claims = match tokio::time::timeout(
+                SETTLEMENT_FENCE_WAIT,
+                mindcore_sqlite::entry::published_claims_after(
+                    &db.pool,
+                    cursor
+                        .as_ref()
+                        .map(|(collection, entry_id)| (collection.as_str(), entry_id.as_str())),
+                    remaining,
+                ),
+            )
+            .await
+            {
+                Ok(SpokeResult::Ok(claims)) => claims,
+                Ok(SpokeResult::Reject(reject)) => return Err(reject),
+                Err(_) => {
+                    report.metadata_deferred += 1;
+                    break;
+                }
+            };
+            if claims.is_empty() {
+                // The scan reached the end: the next pass starts from the first document again.
+                self.metadata_cursor
+                    .lock()
+                    .expect("the metadata cursor")
+                    .remove(tenant);
+                break;
+            }
+            let page = claims.len();
+            for (collection, entry_id) in claims {
+                if stop() {
+                    return Ok(());
+                }
+                // Every fetched claim advances the scan, whatever it is: a claim the wire would never
+                // mint (a non-reserved id) owes no row, but it still counts as visited — otherwise a
+                // page of them would be fetched again by the same pass, forever.
+                let reconciled = if entry_id.starts_with(super::split::DOCUMENT_PREFIX) {
+                    super::gate::reconcile_document_metadata(
+                        &db.pool,
+                        &store,
+                        &collection,
+                        &entry_id,
+                        FenceWait::Skip,
+                        &root,
+                    )
+                    .await
+                } else {
+                    super::gate::Reconciled::Skipped
+                };
+                match reconciled {
+                    super::gate::Reconciled::Done => report.metadata_reconciled += 1,
+                    super::gate::Reconciled::Skipped => report.metadata_skipped += 1,
+                    super::gate::Reconciled::Failed => report.metadata_failures += 1,
+                }
+                self.metadata_cursor
+                    .lock()
+                    .expect("the metadata cursor")
+                    .insert(tenant.to_string(), (collection, entry_id));
+                handled += 1;
+            }
+            if page < remaining as usize {
+                self.metadata_cursor
+                    .lock()
+                    .expect("the metadata cursor")
+                    .remove(tenant);
+                break;
+            }
+        }
         Ok(())
     }
 }
@@ -336,7 +443,7 @@ impl Sweeper {
 /// How long a background settlement waits for the fence before it leaves the decisions to the next
 /// pass: long enough to absorb a returning connection or a short guarded write, far shorter than a
 /// sweeper tick.
-const SETTLEMENT_FENCE_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+pub(crate) const SETTLEMENT_FENCE_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Who is asking for the settlement, and so how a held fence is answered.
 pub(crate) enum FenceWait {
@@ -912,6 +1019,18 @@ mod tests {
         assert!(report.settled.is_empty(), "{report:?}");
     }
 
+    /// The report without the metadata scan's counts: these cases pin settlement and release, and
+    /// the scan has its own cases.
+    fn without_metadata(report: &SweepReport) -> SweepReport {
+        SweepReport {
+            metadata_reconciled: 0,
+            metadata_skipped: 0,
+            metadata_failures: 0,
+            metadata_deferred: 0,
+            ..report.clone()
+        }
+    }
+
     async fn sweep(sweeper: &Arc<Sweeper>) -> SweepReport {
         let sweeper = Arc::clone(sweeper);
         tokio::task::spawn_blocking(move || match sweeper.run_once() {
@@ -1118,12 +1237,13 @@ mod tests {
 
         let report = sweep(&sweeper(&world, 64)).await;
         assert_eq!(
-            report,
+            without_metadata(&report),
             SweepReport {
                 settled: Vec::new(),
                 released: vec!["req-one".to_string()],
                 skipped: Vec::new(),
                 failures: 0,
+                ..SweepReport::default()
             }
         );
         let released = read_row(&tenant.db, PRINCIPAL, "req-one").await;
@@ -1156,7 +1276,10 @@ mod tests {
 
         // Two passes on one store are idempotent: the second selects nothing and moves nothing.
         let once = read_row(&tenant.db, PRINCIPAL, "req-one").await;
-        assert_eq!(sweep(&sweeper(&world, 64)).await, SweepReport::default());
+        assert_eq!(
+            without_metadata(&sweep(&sweeper(&world, 64)).await),
+            SweepReport::default()
+        );
         assert_eq!(read_row(&tenant.db, PRINCIPAL, "req-one").await, once);
     }
 
@@ -1219,7 +1342,7 @@ mod tests {
             "the next pass collected the interrupted R2"
         );
         assert_eq!(
-            sweep(&sweeper(&world, 64)).await,
+            without_metadata(&sweep(&sweeper(&world, 64)).await),
             SweepReport::default(),
             "a pass after the release is a no-op"
         );
@@ -1261,12 +1384,13 @@ mod tests {
 
         let report = sweep(&sweeper(&world, 64)).await;
         assert_eq!(
-            report,
+            without_metadata(&report),
             SweepReport {
                 settled: Vec::new(),
                 released: vec!["req-two".to_string()],
                 skipped: vec!["req-one".to_string()],
                 failures: 0,
+                ..SweepReport::default()
             },
             "the busy row is skipped and the later row releases in the same pass"
         );
@@ -1398,7 +1522,10 @@ mod tests {
 
         // Nothing is left: no expired row, no decision, and a read answers from the receipt this
         // pass wrote rather than doing the repair itself.
-        assert_eq!(sweep(&sweeper(&world, 64)).await, SweepReport::default());
+        assert_eq!(
+            without_metadata(&sweep(&sweeper(&world, 64)).await),
+            SweepReport::default()
+        );
         assert!(matches!(
             expect_ok(
                 receipt(&tenant.db.pool, &tenant.store, PRINCIPAL, "req-batch").await,
@@ -1677,7 +1804,7 @@ mod tests {
         );
         assert_eq!(settled_row.receipt, Some(ReceiptState::Committed));
         assert_eq!(
-            sweep(&sweeper(&world, 64)).await,
+            without_metadata(&sweep(&sweeper(&world, 64)).await),
             SweepReport::default(),
             "nothing is left: the row left the expiry queue"
         );
@@ -1931,7 +2058,7 @@ mod tests {
             "the receipt names the publication the window held"
         );
         assert_eq!(
-            sweep(&sweeper(&world, 64)).await,
+            without_metadata(&sweep(&sweeper(&world, 64)).await),
             SweepReport::default(),
             "the settled row has left the expiry queue"
         );
@@ -2177,7 +2304,10 @@ mod tests {
             other => panic!("the receipt answers committed, not {other:?}"),
         };
         assert!(outcomes.iter().all(|outcome| outcome.published));
-        assert_eq!(sweep(&sweeper(&world, 64)).await, SweepReport::default());
+        assert_eq!(
+            without_metadata(&sweep(&sweeper(&world, 64)).await),
+            SweepReport::default()
+        );
         let settled = read_row(&tenant.db, PRINCIPAL, "req-orphan").await;
         assert_eq!(settled.state, IntentState::Settled);
         assert_eq!(settled.receipt, Some(ReceiptState::Committed));
@@ -2316,7 +2446,7 @@ mod tests {
             "the successor's head stands, untouched by the repair"
         );
         assert_eq!(
-            sweep(&sweeper(&world, 64)).await,
+            without_metadata(&sweep(&sweeper(&world, 64)).await),
             SweepReport::default(),
             "the settled row has left the expiry queue"
         );
@@ -2406,7 +2536,7 @@ mod tests {
         assert_eq!(claim.state, ClaimState::Published);
         assert!(claim.principal_id.is_none() && claim.request_id.is_none());
         assert_eq!(
-            sweep(&sweeper(&world, 64)).await,
+            without_metadata(&sweep(&sweeper(&world, 64)).await),
             SweepReport::default(),
             "the settled row has left the expiry queue"
         );
@@ -2502,7 +2632,10 @@ mod tests {
         let settled_row = read_row(&tenant.db, PRINCIPAL, "req-late2").await;
         assert_eq!(settled_row.state, IntentState::Settled);
         assert_eq!(settled_row.receipt, Some(ReceiptState::Committed));
-        assert_eq!(sweep(&sweeper(&world, 64)).await, SweepReport::default());
+        assert_eq!(
+            without_metadata(&sweep(&sweeper(&world, 64)).await),
+            SweepReport::default()
+        );
     }
 
     /// The settled report is scoped to the tenant whose pass did the settling: the same principal

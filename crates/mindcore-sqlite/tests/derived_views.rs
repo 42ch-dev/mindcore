@@ -12,10 +12,11 @@ use sqlx::{AssertSqlSafe, SqlitePool};
 use tempfile::TempDir;
 
 use mindcore_sqlite::derived_views::{
-    read_cache_identity, read_decisions, read_inbound, read_inbound_by_source, read_review_items,
-    replace_evidence, replace_inbound, replace_supersedes, write_cache_identity,
-    write_cited_shapes, write_decision, CacheIdentity, Cited, CitedShape, Decision, DecisionStatus,
-    Evidence, FindingKey, Inbound, Owner, Supersedes,
+    begin_reanchor, finish_reanchor, read_cache_identity, read_decisions, read_inbound,
+    read_inbound_by_source, read_reanchor, read_review_items, replace_evidence, replace_inbound,
+    replace_supersedes, write_cache_identity, write_cited_shapes, write_decision, CacheIdentity,
+    Cited, CitedShape, Decision, DecisionStatus, Evidence, FindingKey, Inbound, Owner,
+    ReanchorOperation, ReanchorState, Supersedes,
 };
 use mindcore_sqlite::projection::{drop_derived, record_refresh, DERIVED_SET};
 use mindcore_sqlite::MindStore;
@@ -526,6 +527,221 @@ async fn migration_0006_applies_to_a_database_at_0001_to_0004_only() {
             "{table} names a foreign key: {references:?}"
         );
     }
+    pool.close().await;
+}
+
+/// The stored form of one decision row this upgrade test compares across the migration.
+type DecisionRow = (String, String, String, i64, String, String, String, String);
+
+/// `0015` widens the decision status set on a database that already holds decisions: every row is
+/// carried forward byte-identical, `reanchored` becomes writable, and an unknown status still
+/// refuses.
+#[tokio::test]
+async fn migration_0015_carries_decisions_forward_and_admits_the_reanchor_status() {
+    let temp = tempfile::TempDir::new().expect("a private temporary root");
+    let path = temp.path().join("authority.sqlite3");
+    let pool = raw_pool(&path).await;
+    subset_migrator(&|version| version <= 14, false)
+        .run(&pool)
+        .await
+        .expect("apply 0001–0014");
+    let insert = |section: &'static str, status: &'static str| {
+        sqlx::query(
+            "INSERT INTO finding_review_decisions (\
+                 collection, owner_kind, owner_identity, document_collection, document_entry_id, \
+                 section_id, finding_kind, document_version, status, reviewer, decided_at, note\
+             ) VALUES ('mind_wren', 'fact', '[\"mind_wren\",\"ke_one\"]', 'mind_wren', 'spec.source', \
+                       ?, 'section_modified', 2, ?, 'p_reviewer', '2026-12-04T09:00:00Z', \
+                       'a note')",
+        )
+        .bind(section)
+        .bind(status)
+    };
+    insert("alpha", "dismissed")
+        .execute(&pool)
+        .await
+        .expect("a decision before the upgrade");
+    let before: Vec<DecisionRow> = sqlx::query_as(
+        "SELECT collection, owner_identity, status, document_version, finding_kind, section_id, \
+                reviewer, decided_at \
+         FROM finding_review_decisions",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("the decision before the upgrade");
+
+    subset_migrator(&|version| version == 15, true)
+        .run(&pool)
+        .await
+        .expect("0015 applies on a database at 0014");
+
+    let after: Vec<DecisionRow> = sqlx::query_as(
+        "SELECT collection, owner_identity, status, document_version, finding_kind, section_id, \
+                reviewer, decided_at \
+         FROM finding_review_decisions",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("the decision after the upgrade");
+    assert_eq!(after, before, "the upgrade moves every decision verbatim");
+
+    insert("beta", "reanchored")
+        .execute(&pool)
+        .await
+        .expect("the widened status set admits a re-anchor");
+    let refused = insert("gamma", "reopened").execute(&pool).await;
+    assert!(
+        refused.is_err(),
+        "a status the review path never writes is still refused by the schema"
+    );
+    pool.close().await;
+}
+
+/// `0016` adds the re-anchor's own write record without disturbing the decisions already there, and
+/// the derived-set drop never names it.
+#[tokio::test]
+async fn migration_0016_adds_the_operation_record_beside_the_decisions() {
+    let temp = tempfile::TempDir::new().expect("a private temporary root");
+    let path = temp.path().join("authority.sqlite3");
+    let pool = raw_pool(&path).await;
+    subset_migrator(&|version| version <= 15, false)
+        .run(&pool)
+        .await
+        .expect("apply 0001–0015");
+    sqlx::query(
+        "INSERT INTO finding_review_decisions (             collection, owner_kind, owner_identity, document_collection, document_entry_id,              section_id, finding_kind, document_version, status, reviewer, decided_at, note         ) VALUES ('mind_wren', 'fact', '[\"mind_wren\",\"ke_one\"]', 'mind_wren', 'spec.source',                    'alpha', 'section_modified', 2, 'dismissed', 'p_reviewer',                    '2026-12-04T09:00:00Z', NULL)",
+    )
+    .execute(&pool)
+    .await
+    .expect("a decision before the upgrade");
+
+    subset_migrator(&|version| version == 16, true)
+        .run(&pool)
+        .await
+        .expect("0016 applies on a database at 0015");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM finding_review_decisions")
+            .fetch_one(&pool)
+            .await
+            .expect("the decisions"),
+        1,
+        "the operation record lands beside the decisions, not over them"
+    );
+    sqlx::query(
+        "INSERT INTO finding_reanchor_operations (             collection, owner_kind, owner_identity, document_collection, document_entry_id,              section_id, finding_kind, document_version, reviewer, owner_collection,              owner_entry_id, target_version, target_section, generation, state, revision,              started_at, finished_at         ) VALUES ('mind_wren', 'fact', '[\"mind_wren\",\"ke_one\"]', 'mind_wren',                    'spec.source', 'alpha', 'section_modified', 2, 'p_reviewer', 'mind_wren',                    'ke_one', 2, 'alpha', 'rgn_one', 'pending', NULL,                    '2026-12-04T09:00:00Z', NULL)",
+    )
+    .execute(&pool)
+    .await
+    .expect("a pending operation is storable");
+    let written = sqlx::query(
+        "UPDATE finding_reanchor_operations SET state = 'written', revision = 2,                 finished_at = '2026-12-04T09:00:01Z' WHERE owner_entry_id = 'ke_one'",
+    )
+    .execute(&pool)
+    .await;
+    assert!(written.is_ok(), "a written operation names its revision");
+    assert!(
+        !DERIVED_SET.contains(&"finding_reanchor_operations"),
+        "an authoritative operation record is not dropped by a rebuild"
+    );
+    pool.close().await;
+}
+
+/// An operation is opened once inside the caller's transaction and finished with its decision: a
+/// second opening write is a no-op, the finish lands the revision and the decision together, and a
+/// second finish writes nothing.
+#[tokio::test]
+async fn a_reanchor_operation_is_opened_once_and_finished_with_its_decision() {
+    let (_temp, pool) = store().await;
+    let key = FindingKey::new(
+        &Owner::Fact {
+            collection: "c1",
+            entry_id: "ke_one",
+        },
+        "c1",
+        "spec.source",
+        "alpha",
+        "section_modified",
+        2,
+    );
+    let operation = ReanchorOperation {
+        key: key.clone(),
+        reviewer: "caller_wren".to_string(),
+        owner_collection: "c1".to_string(),
+        owner_entry_id: "ke_one".to_string(),
+        target_version: 2,
+        target_section: "alpha".to_string(),
+        generation: "rgn_one".to_string(),
+        state: ReanchorState::Pending,
+        revision: None,
+        started_at: "2026-12-01T10:00:00.000000000Z".to_string(),
+        finished_at: None,
+    };
+
+    {
+        let mut tx = pool.begin().await.expect("begin");
+        assert!(
+            begin_reanchor(&mut tx, &operation)
+                .await
+                .expect_result("the opening write"),
+            "the key was open"
+        );
+        assert!(
+            !begin_reanchor(&mut tx, &operation)
+                .await
+                .expect_result("the repeated opening write"),
+            "a second caller never reopens the key"
+        );
+        let pending = read_reanchor(&mut tx, &key)
+            .await
+            .expect_result("the opened operation")
+            .expect("the operation row");
+        assert_eq!(pending.state, ReanchorState::Pending);
+        assert_eq!(pending.revision, None);
+        assert!(
+            finish_reanchor(
+                &mut tx,
+                &key,
+                3,
+                &decision(key.clone(), DecisionStatus::Reanchored),
+            )
+            .await
+            .expect_result("the finish"),
+            "a pending operation finishes with its decision"
+        );
+        assert!(
+            !finish_reanchor(
+                &mut tx,
+                &key,
+                4,
+                &decision(key.clone(), DecisionStatus::Reanchored),
+            )
+            .await
+            .expect_result("a second finish"),
+            "a written operation finishes nothing twice"
+        );
+        tx.commit().await.expect("commit the write and its record");
+    }
+
+    let mut conn = pool.acquire().await.expect("a connection");
+    let written = read_reanchor(&mut conn, &key)
+        .await
+        .expect_result("the written operation")
+        .expect("the operation row");
+    assert_eq!(written.state, ReanchorState::Written);
+    assert_eq!(written.revision, Some(3));
+    assert!(
+        written.finished_at.is_some(),
+        "a written operation names its instant"
+    );
+    drop(conn);
+    assert_eq!(
+        read_decisions(&pool, "c1", "spec.source")
+            .await
+            .expect_result("the decisions")
+            .len(),
+        1,
+        "the finish recorded one decision"
+    );
     pool.close().await;
 }
 

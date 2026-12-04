@@ -17,9 +17,11 @@ use mindcore_base::ids::MindId;
 use mindcore_knowledge::store::{Attribution, GitDocumentStore};
 use mindcore_spi::knowledge::{AttemptCredential, DocumentRef, DocumentStore, StageRequest};
 use mindcore_spoke::entry::split::{
-    request_digest, SplitKnowledgePort, DOCUMENT_LABEL_INVALID, DOCUMENT_TYPE,
+    request_digest, SplitKnowledgePort, DOCUMENT_IN_TRANSACTION, DOCUMENT_LABEL_INVALID,
+    DOCUMENT_TYPE,
 };
 use mindcore_spoke::entry::{intent, TenantRepos};
+use mindcore_spoke::{MindKnowledgePort, ScopedKnowledgeBoundary};
 use mindcore_sqlite::entry::{
     read_claim, read_intent, AdmittedTarget, ClaimState, IntentState, NewIntent, TargetOperation,
     LEGACY_OCCUPIED,
@@ -102,7 +104,7 @@ impl Fixture {
                 "activate the tenant",
             );
         }
-        let legacy: Arc<dyn ScopedKnowledgePort + Send + Sync> =
+        let legacy: Arc<dyn ScopedKnowledgeBoundary> =
             Arc::new(RoutedKnowledgeStore::new(Arc::clone(&authorities)));
         let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
         Self {
@@ -116,6 +118,23 @@ impl Fixture {
 
     fn collection(&self) -> String {
         knowledge_collection_of(&MindId::new(MIND))
+    }
+
+    /// The served face's own boundary over this fixture's production split.
+    fn port(&self) -> MindKnowledgePort {
+        let authorities = Arc::clone(self.repos.authorities());
+        let routed = Arc::new(RoutedKnowledgeStore::new(Arc::clone(&authorities)));
+        let split = SplitKnowledgePort::new(
+            Arc::clone(&authorities),
+            routed.clone(),
+            Arc::clone(&self.repos),
+        );
+        MindKnowledgePort::new(
+            authorities,
+            Arc::clone(&self.repos),
+            Arc::new(split),
+            routed,
+        )
     }
 
     /// One put as `principal`, through the production split.
@@ -157,7 +176,8 @@ impl Fixture {
         self.store().await.head(&document).await.expect("the head")
     }
 
-    /// The number of dynamic rows under `entry_id` — a refusal must leave this at zero.
+    /// The rows under `entry_id`: a published document's own metadata row is the one a publish
+    /// leaves, and a refused write must add none.
     async fn rows(&self, entry_id: &str) -> i64 {
         sqlx::query_scalar(
             "SELECT COUNT(*) FROM knowledge_entries WHERE collection = ? AND entry_id = ?",
@@ -167,6 +187,19 @@ impl Fixture {
         .fetch_one(&self.pool)
         .await
         .expect("count the rows")
+    }
+
+    /// The entry types of the rows under `entry_id`.
+    async fn row_types(&self, entry_id: &str) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT json_extract(payload, '$.entry_type') FROM knowledge_entries \
+             WHERE collection = ? AND entry_id = ?",
+        )
+        .bind(self.collection())
+        .bind(entry_id)
+        .fetch_all(&self.pool)
+        .await
+        .expect("the row types")
     }
 
     /// The number of loose refs under `namespace`, which is how a staging or attempt ref shows up.
@@ -487,6 +520,91 @@ async fn a_published_id_takes_the_gate_update_path() {
     assert_eq!(receipt_state(&update), Some("committed"));
 }
 
+// ── the port's document path: create and update still reach the gate ────────
+
+/// A document put through `MindKnowledgePort` stays on the gate path — create and update alike — while
+/// the guarded boundary refuses a document, because the gate cannot join a caller's transaction.
+#[tokio::test]
+async fn a_document_put_through_the_port_reaches_the_gate_and_the_guarded_put_refuses_it() {
+    use mindcore_spoke::{NoGuard, ScopedKnowledgeTx};
+
+    let fixture = Fixture::open(true).await;
+    let port = fixture.port();
+    let scope = bound_scope(WRITER);
+
+    let created = expect_ok(
+        port.put_scoped_knowledge_entry(
+            &scope,
+            entry(
+                "spec.policy",
+                DOCUMENT_TYPE,
+                intent_bag("req-port-1", Some(BYTES)),
+                true,
+            ),
+            None,
+        )
+        .await,
+        "the create through the port",
+    );
+    assert_eq!(created.revision, Some(1));
+    assert_eq!(
+        fixture.head("spec.policy").await.map(|head| head.version),
+        Some(1),
+        "the gate published version 1"
+    );
+
+    let update = expect_ok(
+        port.put_scoped_knowledge_entry(
+            &scope,
+            entry(
+                "spec.policy",
+                DOCUMENT_TYPE,
+                intent_bag("req-port-2", Some(BYTES)),
+                true,
+            ),
+            Some(1),
+        )
+        .await,
+        "the update through the port",
+    );
+    assert_eq!(update.revision, Some(2), "the gate published version 2");
+
+    let refused = expect_refused(
+        port.put_scoped_knowledge_entry_guarded(
+            &scope,
+            entry(
+                "spec.policy",
+                DOCUMENT_TYPE,
+                intent_bag("req-port-3", Some(BYTES)),
+                true,
+            ),
+            Some(2),
+            &mut NoGuard,
+        )
+        .await,
+        "a guarded document put",
+    );
+    assert_eq!(
+        reason(&refused),
+        Some(DOCUMENT_IN_TRANSACTION),
+        "{refused:?}"
+    );
+    assert_eq!(
+        fixture.head("spec.policy").await.map(|head| head.version),
+        Some(2),
+        "the refusal published nothing"
+    );
+
+    // A row keeps the guarded boundary through the same port, with the gate untouched.
+    let row = expect_ok(
+        port.put_scoped_knowledge_entry(&scope, plain_entry("note.port", "a row"), None)
+            .await,
+        "a row through the port",
+    );
+    assert_eq!(row.revision, Some(1));
+    assert_eq!(fixture.rows("note.port").await, 1);
+}
+
 // ── §3.3 row 6: an absent claim is a create ─────────────────────────────────
 
 #[tokio::test]
@@ -505,9 +623,9 @@ async fn an_absent_claim_takes_the_gate_create_path() {
         "the head moved exactly once"
     );
     assert_eq!(
-        fixture.rows("spec.policy").await,
-        0,
-        "a document is not a row"
+        fixture.row_types("spec.policy").await,
+        vec!["spec".to_owned()],
+        "the create writes the document's own metadata row and no dynamic row"
     );
 }
 
@@ -588,7 +706,11 @@ async fn an_unlabelled_create_cannot_take_a_published_documents_id() {
         "an unlabelled create over a published document",
     );
     assert_eq!(reason(&refused), Some(DOCUMENT_NAMESPACE_RESERVED));
-    assert_eq!(fixture.rows("spec.policy").await, 0, "no row shadowed it");
+    assert_eq!(
+        fixture.row_types("spec.policy").await,
+        vec!["spec".to_owned()],
+        "the refused dynamic row did not land; only the document's own metadata row exists"
+    );
     assert_eq!(
         fixture.head("spec.policy").await.map(|head| head.version),
         Some(1),
