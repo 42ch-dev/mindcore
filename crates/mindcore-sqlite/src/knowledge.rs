@@ -1400,7 +1400,7 @@ impl RoutedKnowledgeStore {
         let mut revision = start;
         let mut fetched_through = i64::try_from(start).unwrap_or(i64::MAX);
         let mut exhausted = false;
-        let mut covering: VecDeque<(i64, String, Option<(Option<String>, bool)>)> = VecDeque::new();
+        let mut covering: VecDeque<CheckpointCoverage> = VecDeque::new();
         while revision <= live && (revisions.len() as u64) < limit {
             while covering
                 .front()
@@ -1657,9 +1657,17 @@ fn entity_created_at(stored: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
+/// One checkpoint's disclosure metadata: its stored `created_at` and whether the existing
+/// predicate keeps the entry it carries.
+type CheckpointMetadata = (Option<String>, bool);
+
+/// One batched checkpoint on the list's scan queue: its revision, stored payload and the
+/// metadata decoded once its coverage reaches the scan.
+type CheckpointCoverage = (i64, String, Option<CheckpointMetadata>);
+
 /// One checkpoint as the list reads it: the payload's own `created_at` and whether the existing
 /// disclosure predicate keeps the entry the payload carries.
-fn checkpoint_metadata(payload: &str, scope: &Scope) -> SpokeResult<(Option<String>, bool)> {
+fn checkpoint_metadata(payload: &str, scope: &Scope) -> SpokeResult<CheckpointMetadata> {
     let stored: Value = match serde_json::from_str(payload) {
         Ok(stored) => stored,
         Err(error) => {
