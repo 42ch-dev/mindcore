@@ -48,6 +48,10 @@ pub const DOCUMENT_REF: &str = "document_ref";
 pub const VIEW_LAYER_UNSUPPORTED: &str = "VIEW_LAYER_UNSUPPORTED";
 /// `details.reason` of an `l2` selection that names no handle to serve.
 pub const SPAN_SELECTION_REQUIRED: &str = "SPAN_SELECTION_REQUIRED";
+/// `details.reason` of a handle that names another document than the get reads.
+pub const SPAN_HANDLE_MISMATCH: &str = "SPAN_HANDLE_MISMATCH";
+/// `details.reason` of a span selection whose target entry is not a document.
+pub const SPAN_TARGET_NOT_DOCUMENT: &str = "SPAN_TARGET_NOT_DOCUMENT";
 /// `details.reason` of a namespace member this carrier does not write.
 pub const MEMBER_UNSUPPORTED: &str = "MEMBER_UNSUPPORTED";
 

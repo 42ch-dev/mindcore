@@ -524,6 +524,16 @@ impl MindKnowledgePort {
         }
     }
 
+    /// The Mind's registered collection, the one an unqualified read resolves. Callers that have
+    /// already authorized the operation use it to name the collection without a second grant read.
+    async fn primary_collection(&self, scope: &Scope) -> SpokeResult<String> {
+        let admitted = match self.admit(scope).await {
+            SpokeResult::Ok(admitted) => admitted,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        registered_collection(&admitted.authority, &scope.scope_id).await
+    }
+
     /// The head a claimed id's read needs, without creating or recovering a repository.
     ///
     /// A reservation exists before its attempt and its repository do (§2.2, I1 → fence), so this
@@ -2431,6 +2441,16 @@ fn carrier_layer_unsupported<T>(message: &str) -> SpokeResult<T> {
     spoke_reject(SpokeRejectCode::InvalidInput, message, Some(details))
 }
 
+/// A named refusal with a `details.reason` the caller can branch on.
+fn named_refusal<T>(reason: &str, message: &str) -> SpokeResult<T> {
+    let mut details = serde_json::Map::new();
+    details.insert(
+        "reason".to_owned(),
+        serde_json::Value::String(reason.to_owned()),
+    );
+    spoke_reject(SpokeRejectCode::InvalidInput, message, Some(details))
+}
+
 /// A layer read's failure as the served face states it: an uncovered caller keeps the fixed
 /// no-detail refusal, a vanished document answers absent-like, a named budget rule keeps its
 /// reason, and a moved projection is the protocol's stale fence.
@@ -2522,12 +2542,45 @@ impl ScopedKnowledgePort for MindKnowledgePort {
         if carrier.span_handles.is_empty() {
             return SpokeResult::Ok(entry);
         }
+        // A handle is served only for the document this get reads. Its target is that document's
+        // `(collection, entry_id)`; a handle naming any other document — including one the caller
+        // may read on its own — is refused rather than answered beside the allowed entry.
+        if entry.entry_type != DOCUMENT_TYPE {
+            return named_refusal(
+                carrier::SPAN_TARGET_NOT_DOCUMENT,
+                "a span read needs a document; this entry carries no sections",
+            );
+        }
+        let collection = match &carrier.document_ref {
+            Some(reference) => reference.collection.clone(),
+            None => match self.primary_collection(scope).await {
+                SpokeResult::Ok(collection) => collection,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            },
+        };
+        let document = DocumentRef {
+            collection,
+            entry_id: entry_id.to_owned(),
+        };
+        // The read that produced `entry` already applied the scope predicate; re-assert it here so
+        // the span answer is gated by the same rule as the entry it travels on.
+        match filter_knowledge_entries_by_scope(std::slice::from_ref(&entry), scope) {
+            SpokeResult::Ok(visible) if visible.is_empty() => return absent(entry_id),
+            SpokeResult::Ok(_) => {}
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        }
         let layered = match self.layered_read(scope).await {
             SpokeResult::Ok(layered) => layered,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         let mut spans = Vec::with_capacity(carrier.span_handles.len());
         for handle in &carrier.span_handles {
+            if handle.document != document {
+                return named_refusal(
+                    carrier::SPAN_HANDLE_MISMATCH,
+                    "a span handle names another document than the one this get reads",
+                );
+            }
             let routing = layered.scope(&handle.document.collection);
             let hydrated = match layered.reader().hydrate(Some(&routing), handle).await {
                 Ok(hydrated) => hydrated,
@@ -2654,6 +2707,19 @@ impl ScopedKnowledgePort for MindKnowledgePort {
             .map(|(index, entry)| (entry.entry_id.clone(), index))
             .collect();
         for card in cards {
+            // The layered read admits by grant, read set and disclosure; the scope predicate
+            // (`entry_ids`, `entry_types`, `source_id`, `viewpoint`) is applied here, on the
+            // document view, so a hinted list never hands out a card or outline for a document the
+            // rows were filtered out of.
+            let mut document = match document_entry(&card) {
+                SpokeResult::Ok(document) => document,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            };
+            match filter_knowledge_entries_by_scope(std::slice::from_ref(&document), scope) {
+                SpokeResult::Ok(visible) if visible.is_empty() => continue,
+                SpokeResult::Ok(_) => {}
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            }
             let mut payload = EntryPayload {
                 document_ref: Some(DocumentRef {
                     collection: collection.clone(),
@@ -2686,15 +2752,11 @@ impl ScopedKnowledgePort for MindKnowledgePort {
                     }
                 }
                 None => {
-                    let mut entry = match document_entry(&card) {
-                        SpokeResult::Ok(entry) => entry,
-                        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-                    };
-                    if let SpokeResult::Reject(reject) = carrier::attach(&mut entry, payload) {
+                    if let SpokeResult::Reject(reject) = carrier::attach(&mut document, payload) {
                         return SpokeResult::Reject(reject);
                     }
                     rows.insert(card.entry_id.clone(), entries.len());
-                    entries.push(entry);
+                    entries.push(document);
                 }
             }
         }

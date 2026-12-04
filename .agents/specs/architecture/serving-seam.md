@@ -127,13 +127,21 @@ from `l0` and `l1` — and writes the requested layer on each document-backed it
 `extensions.mindcore`: a `card` (the L0 view), an `outline` (the L1 view, with a complete pinned
 `SectionHandle` per section) or both, always with `layers` naming what the item carries and the
 document's immutable version as its `revision`. A list never recurses into a container, and `l2` on a
-list is refused `INVALID_INPUT {reason: "VIEW_LAYER_UNSUPPORTED"}` rather than downgraded.
+list is refused `INVALID_INPUT {reason: "VIEW_LAYER_UNSUPPORTED"}` rather than downgraded. The card
+and outline are filtered by the same SPOKE scope predicate as the rows — `entry_ids`, `entry_types`,
+`source_id` and `viewpoint` — so a document the rows were filtered out of never receives a
+synthesized card, outline or appended entry; an unsupported `span_handles`/`document_ref` selection
+is `MEMBER_UNSUPPORTED`.
 
 **Spans are pinned.** `port.knowledge.get` reads `span_handles` and answers `extensions.mindcore.spans`
 — text, section id, document version, byte range and digest per handle — hydrated at exactly the
 version the handle names, so a commit after the outline leaves the bytes at the pinned version and
-never answers `ViewStale`. An `l2` get without handles is `SPAN_SELECTION_REQUIRED`; an `l0`/`l1` get
-is `VIEW_LAYER_UNSUPPORTED`.
+never answers `ViewStale`. Every handle must name the document the get reads: its `(collection,
+entry_id)` is the `document_ref` when one is named and the primary Mind collection plus the requested
+id otherwise, so a handle for any other admitted document — a sibling or a shared one — is
+`INVALID_INPUT {reason: "SPAN_HANDLE_MISMATCH"}` and its text never travels under the allowed entry;
+a span read on a non-document entry is `SPAN_TARGET_NOT_DOCUMENT`. An `l2` get without handles is
+`SPAN_SELECTION_REQUIRED`; an `l0`/`l1` get is `VIEW_LAYER_UNSUPPORTED`.
 
 **A qualified read names its collection.** `extensions.mindcore.document_ref {collection, entry_id}`
 addresses a document in any collection of the caller's admitted read set. The primary Mind collection

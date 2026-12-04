@@ -2545,3 +2545,127 @@ async fn a_source_anchor_carrier_hydrates_to_its_digest() {
         "the anchored bytes hash to the digest the anchor names"
     );
 }
+
+/// AC: a hinted list applies the same SPOKE scope predicate to the card and outline it synthesizes
+/// as the rows it returns — a document the scope excludes by id or type never gets a card, an
+/// outline or an appended document entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hinted_list_never_hands_out_a_scope_excluded_document() {
+    let harness = Harness::open(&[MIND]).await;
+    let collection = collection_of(MIND);
+    harness.publish(&collection, "spec.brief", &["alpha"]).await;
+    harness.publish(&collection, "spec.other", &["alpha"]).await;
+    harness.project(&collection).await;
+    harness.grant(MIND, READER, &["knowledge_read"]).await;
+    let port = harness.port();
+    let hint = json!({ "view_levels": ["l0", "l1"] });
+
+    let mut by_id = carrier_scope(READER, MIND, hint.clone());
+    by_id.entry_ids = Some(vec!["spec.brief".to_owned()]);
+    let listed = expect_ok(
+        port.list_scoped_knowledge_entries(&by_id).await,
+        "the entry-id-scoped hinted list",
+    );
+    assert_eq!(
+        listed
+            .iter()
+            .map(|entry| entry.entry_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["spec.brief"],
+        "the excluded document is neither a row nor a synthesized card"
+    );
+    let payload = carrier_of(&listed[0]);
+    assert_eq!(payload["layers"], json!(["l0", "l1"]));
+    assert!(
+        payload.get("outline").is_some(),
+        "the included document keeps its requested outline"
+    );
+
+    // The document type is the whole set here: a scope that excludes `spec` excludes every card.
+    let mut by_type = carrier_scope(READER, MIND, hint);
+    by_type.entry_types = Some(vec!["note".to_owned()]);
+    let listed = expect_ok(
+        port.list_scoped_knowledge_entries(&by_type).await,
+        "the entry-type-scoped hinted list",
+    );
+    assert!(
+        listed
+            .iter()
+            .all(|entry| entry.entry_id != "spec.brief" && entry.entry_id != "spec.other"),
+        "no card or outline survives the type the scope excludes: {:?}",
+        listed
+            .iter()
+            .map(|entry| entry.entry_id.as_str())
+            .collect::<Vec<_>>()
+    );
+}
+
+/// AC: every span handle must name the document the get reads. A handle for another admitted
+/// document — same collection or a shared one — is refused, and its text never travels under the
+/// allowed entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_span_handle_must_name_the_get_document() {
+    let harness = Harness::open(&[MIND]).await;
+    let collection = collection_of(MIND);
+    harness.share(SHARED, MIND).await;
+    harness
+        .publish(&collection, "spec.allowed", &["alpha"])
+        .await;
+    harness.publish(&collection, "spec.other", &["beta"]).await;
+    harness.publish(SHARED, "spec.shared", &["gamma"]).await;
+    harness.project(&collection).await;
+    harness.project(SHARED).await;
+    harness.grant(MIND, READER, &["knowledge_read"]).await;
+    let port = harness.port();
+
+    for (label, handle) in [
+        (
+            "a sibling document in the same collection",
+            handle_of(&collection, "spec.other", 1, "beta"),
+        ),
+        (
+            "a document in another admitted collection",
+            handle_of(SHARED, "spec.shared", 1, "gamma"),
+        ),
+    ] {
+        let scope = carrier_scope(READER, MIND, json!({ "span_handles": [handle.clone()] }));
+        match port
+            .get_scoped_knowledge_entry(&scope, "spec.allowed")
+            .await
+        {
+            SpokeResult::Reject(reject) => {
+                assert_eq!(reject.code, SpokeRejectCode::InvalidInput, "{label}");
+                assert_eq!(
+                    reject
+                        .details
+                        .as_ref()
+                        .and_then(|details| details.get("reason")),
+                    Some(&json!("SPAN_HANDLE_MISMATCH")),
+                    "{label} names the reason"
+                );
+            }
+            SpokeResult::Ok(entry) => panic!(
+                "{label} must refuse, not answer another document's text: {:?}",
+                entry.extensions
+            ),
+        }
+    }
+
+    // The same document's own handle still serves: the guard is exact, not a blanket refusal.
+    let own = handle_of(&collection, "spec.allowed", 1, "alpha");
+    let scope = carrier_scope(READER, MIND, json!({ "span_handles": [own] }));
+    let entry = expect_ok(
+        port.get_scoped_knowledge_entry(&scope, "spec.allowed")
+            .await,
+        "the document's own pinned span",
+    );
+    let payload = carrier_of(&entry);
+    assert_eq!(
+        payload["spans"][0]["document_ref"]["entry_id"],
+        json!("spec.allowed")
+    );
+    assert!(payload["spans"][0]["text"]
+        .as_str()
+        .expect("span text")
+        .contains("alpha"));
+}
