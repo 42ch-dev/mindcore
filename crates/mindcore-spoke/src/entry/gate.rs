@@ -2674,6 +2674,132 @@ mod tests {
         assert_eq!(rows().await, 3, "a restart rewrites nothing");
     }
 
+    // A writer can hold the tenant's connection before the pass reads its claim page, not only before
+    // the settlement: that read waits the settlement's patience and the pass leaves the metadata scan
+    // for the next tick, so another tenant and the daemon's shutdown are not queued behind it.
+    #[tokio::test]
+    async fn a_busy_writer_before_the_claim_page_skips_the_backfill_without_failing() {
+        let fixture = fixture().await;
+        let request = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-page-fence",
+            request_digest: &digest(63),
+            tool: "knowledge-port",
+            targets: vec![target("spec.a", None, &document(PATH_A, "part", "A."))],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        expect_ok(gate(&fixture, &request).await, "the create");
+        sqlx::query("DELETE FROM knowledge_entries WHERE collection = ? AND entry_id = 'spec.a'")
+            .bind(COLLECTION)
+            .execute(&fixture.db.pool)
+            .await
+            .expect("the removed row");
+        let row = || {
+            let pool = fixture.db.pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT COUNT(*) FROM knowledge_entries WHERE collection = ? AND entry_id = 'spec.a'",
+                )
+                .bind(COLLECTION)
+                .fetch_one(&pool)
+                .await
+                .expect("the row count")
+            }
+        };
+        assert_eq!(row().await, 0);
+
+        let root = fixture.db.repo_path.display().to_string();
+        let sweeper = crate::entry::sweep::Sweeper::new(
+            Arc::clone(&fixture.authorities),
+            Arc::clone(&fixture.repos),
+            std::time::Duration::from_secs(600),
+            8,
+        );
+        let second = sweeper.clone();
+        let (arrived, mut reached) = tokio::sync::mpsc::unbounded_channel();
+        let (release, parked) = tokio::sync::mpsc::unbounded_channel();
+        crate::entry::gate::faults::arm_metadata_park(&format!("page:{root}"), arrived, parked);
+        // One task, two futures: the pass parks before its page read, and the other future takes the
+        // fence there and holds it until the pass has answered.
+        let pass = std::pin::pin!(async {
+            let stop = || false;
+            sweeper.run_pass(&stop).await
+        });
+        let take_fence = async {
+            let _ = reached.recv().await;
+            let fence = expect_ok(
+                super::publish_fence(&fixture.db.pool).await,
+                "the publication fence",
+            );
+            let _ = release.send(());
+            fence
+        };
+        let (report, fence) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(pass, take_fence)
+        })
+        .await
+        .expect("the pass leaves the page for the next pass instead of queueing");
+        let report = report.expect("the pass");
+        assert_eq!(report.failures, 0, "{report:?}");
+        assert_eq!(
+            report.metadata_reconciled + report.metadata_skipped + report.metadata_failures,
+            0,
+            "nothing was attempted: the page could not be read"
+        );
+        drop(fence);
+        assert_eq!(row().await, 0, "the row waits for the next pass");
+
+        let report = second.run_pass(&|| false).await.expect("the next pass");
+        assert_eq!(report.failures, 0, "{report:?}");
+        assert_eq!(report.metadata_reconciled, 1, "{report:?}");
+        assert_eq!(row().await, 1, "the next pass backfills it");
+    }
+
+    // A page of claims that owe no metadata row still advances the scan: each one counts as visited,
+    // so the pass completes and the next page is reached instead of the same page repeating.
+    #[tokio::test]
+    async fn a_page_of_non_document_claims_still_advances_the_backfill() {
+        let fixture = fixture().await;
+        // The wire refuses a non-`spec.` document id, so such a claim can only come from a settle the
+        // store wrote earlier; the scan must still walk past it.
+        for entry_id in ["doc.a", "doc.b", "doc.c"] {
+            sqlx::query(
+                "INSERT INTO knowledge_claims \
+                 (collection, entry_id, state, principal_id, request_id, created_at, updated_at) \
+                 VALUES (?, ?, 'published', NULL, NULL, '2026-12-01T00:00:00Z', \
+                         '2026-12-01T00:00:00Z')",
+            )
+            .bind(COLLECTION)
+            .bind(entry_id)
+            .execute(&fixture.db.pool)
+            .await
+            .expect("the published claim");
+        }
+        let sweeper = crate::entry::sweep::Sweeper::new(
+            Arc::clone(&fixture.authorities),
+            Arc::clone(&fixture.repos),
+            std::time::Duration::from_secs(600),
+            1,
+        );
+        for expected in [1, 1, 1, 0] {
+            let report = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                sweeper.run_pass(&|| false),
+            )
+            .await
+            .expect("a page of non-document claims terminates the pass")
+            .expect("the pass");
+            assert_eq!(report.failures, 0, "{report:?}");
+            assert_eq!(report.metadata_reconciled, 0, "{report:?}");
+            assert_eq!(
+                report.metadata_skipped, expected,
+                "each pass visits exactly its budget and moves on: {report:?}"
+            );
+        }
+    }
+
     // I-000257: the head-at-commit regression across the production gate and the production
     // sweeper. The gate decides a two-target batch and leaves its second head staged; the fixture
     // holds the gate's publication fence, drives the sweeper's pass to the settlement's fence

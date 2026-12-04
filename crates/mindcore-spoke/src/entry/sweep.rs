@@ -360,17 +360,26 @@ impl Sweeper {
                 .get(tenant)
                 .cloned();
             let remaining = i64::try_from(self.pass_budget - handled).unwrap_or(i64::MAX);
-            let claims = match mindcore_sqlite::entry::published_claims_after(
-                &db.pool,
-                cursor
-                    .as_ref()
-                    .map(|(collection, entry_id)| (collection.as_str(), entry_id.as_str())),
-                remaining,
+            #[cfg(test)]
+            crate::entry::gate::faults::park_metadata(&format!("page:{root}")).await;
+            // A writer holding the tenant's connection is ordinary contention for this page too: wait
+            // the settlement's patience and leave the whole scan for the next pass instead of queueing
+            // behind it — another tenant's pass and the daemon's shutdown must not wait on this read.
+            let claims = match tokio::time::timeout(
+                SETTLEMENT_FENCE_WAIT,
+                mindcore_sqlite::entry::published_claims_after(
+                    &db.pool,
+                    cursor
+                        .as_ref()
+                        .map(|(collection, entry_id)| (collection.as_str(), entry_id.as_str())),
+                    remaining,
+                ),
             )
             .await
             {
-                SpokeResult::Ok(claims) => claims,
-                SpokeResult::Reject(reject) => return Err(reject),
+                Ok(SpokeResult::Ok(claims)) => claims,
+                Ok(SpokeResult::Reject(reject)) => return Err(reject),
+                Err(_) => break,
             };
             if claims.is_empty() {
                 // The scan reached the end: the next pass starts from the first document again.
@@ -385,20 +394,23 @@ impl Sweeper {
                 if stop() {
                     return Ok(());
                 }
-                if !entry_id.starts_with(super::split::DOCUMENT_PREFIX) {
-                    // A claim the wire would never mint: no reserved-prefix document, no row to owe.
-                    continue;
-                }
-                match super::gate::reconcile_document_metadata(
-                    &db.pool,
-                    &store,
-                    &collection,
-                    &entry_id,
-                    FenceWait::Skip,
-                    &root,
-                )
-                .await
-                {
+                // Every fetched claim advances the scan, whatever it is: a claim the wire would never
+                // mint (a non-reserved id) owes no row, but it still counts as visited — otherwise a
+                // page of them would be fetched again by the same pass, forever.
+                let reconciled = if entry_id.starts_with(super::split::DOCUMENT_PREFIX) {
+                    super::gate::reconcile_document_metadata(
+                        &db.pool,
+                        &store,
+                        &collection,
+                        &entry_id,
+                        FenceWait::Skip,
+                        &root,
+                    )
+                    .await
+                } else {
+                    super::gate::Reconciled::Skipped
+                };
+                match reconciled {
                     super::gate::Reconciled::Done => report.metadata_reconciled += 1,
                     super::gate::Reconciled::Skipped => report.metadata_skipped += 1,
                     super::gate::Reconciled::Failed => report.metadata_failures += 1,
@@ -1322,7 +1334,7 @@ mod tests {
             "the next pass collected the interrupted R2"
         );
         assert_eq!(
-            sweep(&sweeper(&world, 64)).await,
+            without_metadata(&sweep(&sweeper(&world, 64)).await),
             SweepReport::default(),
             "a pass after the release is a no-op"
         );
@@ -1784,7 +1796,7 @@ mod tests {
         );
         assert_eq!(settled_row.receipt, Some(ReceiptState::Committed));
         assert_eq!(
-            sweep(&sweeper(&world, 64)).await,
+            without_metadata(&sweep(&sweeper(&world, 64)).await),
             SweepReport::default(),
             "nothing is left: the row left the expiry queue"
         );
@@ -2038,7 +2050,7 @@ mod tests {
             "the receipt names the publication the window held"
         );
         assert_eq!(
-            sweep(&sweeper(&world, 64)).await,
+            without_metadata(&sweep(&sweeper(&world, 64)).await),
             SweepReport::default(),
             "the settled row has left the expiry queue"
         );
@@ -2426,7 +2438,7 @@ mod tests {
             "the successor's head stands, untouched by the repair"
         );
         assert_eq!(
-            sweep(&sweeper(&world, 64)).await,
+            without_metadata(&sweep(&sweeper(&world, 64)).await),
             SweepReport::default(),
             "the settled row has left the expiry queue"
         );
@@ -2516,7 +2528,7 @@ mod tests {
         assert_eq!(claim.state, ClaimState::Published);
         assert!(claim.principal_id.is_none() && claim.request_id.is_none());
         assert_eq!(
-            sweep(&sweeper(&world, 64)).await,
+            without_metadata(&sweep(&sweeper(&world, 64)).await),
             SweepReport::default(),
             "the settled row has left the expiry queue"
         );
