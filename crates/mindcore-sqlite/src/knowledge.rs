@@ -3,6 +3,7 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, Utc};
+use serde::Deserialize;
 use serde_json::{Map, Value};
 use sqlx::{Executor, Sqlite, SqliteConnection, SqlitePool, Transaction};
 use std::collections::{HashMap, HashSet};
@@ -1220,8 +1221,9 @@ impl RoutedKnowledgeStore {
             SpokeResult::Ok(false) => return history_not_found(entity_id),
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         }
-        let entry = match read_entry_at_revision(&mut tx, &collection, entity_id, revision).await {
-            SpokeResult::Ok(entry) => entry,
+        let entity = match read_entity_at_revision(&mut tx, &collection, entity_id, revision).await
+        {
+            SpokeResult::Ok(entity) => entity,
             SpokeResult::Reject(reject) if reject.code == SpokeRejectCode::HistoryTruncated => {
                 return SpokeResult::Reject(reject)
             }
@@ -1232,12 +1234,16 @@ impl RoutedKnowledgeStore {
             }
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
+        let entry = match decode_entity(&entity) {
+            SpokeResult::Ok(entry) => entry,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
         match visible(&entry, scope) {
             SpokeResult::Ok(true) => {}
             SpokeResult::Ok(false) => return history_not_found(entity_id),
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         }
-        let snapshot = match history_snapshot(entry, entity_id, revision) {
+        let snapshot = match history_snapshot(entity, entity_id, revision) {
             SpokeResult::Ok(snapshot) => snapshot,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
@@ -1602,21 +1608,13 @@ fn payload_created_at(payload: &str) -> SpokeResult<Option<String>> {
     )
 }
 
-/// Project one replayed entry onto the released [`RevisionSnapshot`]: the entry travels as entity
-/// data, so its stored timestamps and cognition envelope keep their spelling.
+/// Project one replayed entity onto the released [`RevisionSnapshot`]: the entity travels as its
+/// own JSON, so its stored timestamps and member presence keep their spelling.
 fn history_snapshot(
-    entry: KnowledgeEntry,
+    entity: Value,
     entity_id: &str,
     revision: u64,
 ) -> SpokeResult<RevisionSnapshot> {
-    let entity = match serde_json::to_value(&entry) {
-        Ok(entity) => entity,
-        Err(error) => {
-            return internal(format!(
-                "knowledge entry snapshot could not project: {error}"
-            ))
-        }
-    };
     let snapshot = match serde_json::from_value::<RevisionSnapshotSnapshot>(entity) {
         Ok(snapshot) => snapshot,
         Err(error) => {
@@ -1801,6 +1799,15 @@ fn entry_not_found<T>(collection: &str, entry_id: &str) -> SpokeResult<T> {
 
 fn decode(payload: &str) -> SpokeResult<KnowledgeEntry> {
     match serde_json::from_str(payload) {
+        Ok(entry) => SpokeResult::Ok(entry),
+        Err(error) => internal(format!("stored knowledge payload is not an entry: {error}")),
+    }
+}
+
+/// The typed entry of a stored entity, decoded for the admission and disclosure predicates
+/// alone: the replay itself projects the entity's own JSON.
+fn decode_entity(entity: &Value) -> SpokeResult<KnowledgeEntry> {
+    match KnowledgeEntry::deserialize(entity) {
         Ok(entry) => SpokeResult::Ok(entry),
         Err(error) => internal(format!("stored knowledge payload is not an entry: {error}")),
     }
@@ -2283,6 +2290,20 @@ pub async fn prune_entry_history(
 
 /// One entry of `collection` as it was stored at `revision`, read through the caller's
 /// transaction so checkpoint selection and record hydration project one snapshot.
+pub async fn read_entry_at_revision(
+    tx: &mut Transaction<'_, Sqlite>,
+    collection: &str,
+    entry_id: &str,
+    revision: u64,
+) -> SpokeResult<KnowledgeEntry> {
+    match read_entity_at_revision(tx, collection, entry_id, revision).await {
+        SpokeResult::Ok(entity) => decode_entity(&entity),
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
+}
+
+/// The stored entity as JSON at `revision`, read through the caller's transaction so checkpoint
+/// selection and record hydration project one snapshot.
 ///
 /// The entry row leads the read: it carries the live revision and the floor below which preimages
 /// were pruned, and the first saved checkpoint at or above the request joins it. A request below
@@ -2291,12 +2312,15 @@ pub async fn prune_entry_history(
 /// the live row stands in when no saved revision is that recent. The gap between them is advanced
 /// by dedicated appends alone, so it subtracts from the checkpoint head and the records are read
 /// only through that derived head — a later record never reaches an earlier replay.
-pub async fn read_entry_at_revision(
+///
+/// The payload travels as its own JSON: only `revision` and the hydrated `records` are written,
+/// so replay hands the stored member spelling and presence through untouched.
+async fn read_entity_at_revision(
     tx: &mut Transaction<'_, Sqlite>,
     collection: &str,
     entry_id: &str,
     revision: u64,
-) -> SpokeResult<KnowledgeEntry> {
+) -> SpokeResult<Value> {
     let Ok(assigned) = i64::try_from(revision) else {
         return revision_not_found();
     };
@@ -2339,11 +2363,12 @@ pub async fn read_entry_at_revision(
         return revision_not_found();
     }
     let gap = checkpoint_revision - assigned;
-    let mut entry = match decode(&payload) {
-        SpokeResult::Ok(entry) => entry,
-        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    let mut stored: Value = match serde_json::from_str(&payload) {
+        Ok(stored) => stored,
+        Err(error) => {
+            return internal(format!("stored knowledge payload is not an entry: {error}"))
+        }
     };
-    entry.revision = Some(revision);
     let checkpoint_head = head;
     let head = match checkpoint_head {
         Some(head) => head - gap,
@@ -2359,6 +2384,10 @@ pub async fn read_entry_at_revision(
             "knowledge entry {entry_id} revision {revision} has an impossible cognition head"
         ));
     }
+    let Some(entity) = stored.as_object_mut() else {
+        return internal("stored knowledge payload is not an entry");
+    };
+    entity.insert("revision".to_string(), Value::from(revision));
     if gap > 0 {
         let dedicated =
             match gap_is_dedicated_appends(&mut **tx, collection, entry_id, head, gap).await {
@@ -2376,9 +2405,7 @@ pub async fn read_entry_at_revision(
             SpokeResult::Ok(records) => records,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        if let Some(KnowledgeEntryModulesValue::Object(module)) =
-            entry.modules.get_mut(&module_key())
-        {
+        if let Some(module) = cognition_object(entity) {
             module.insert("records".to_string(), Value::Array(records));
         }
     } else if gap > 0 {
@@ -2388,12 +2415,19 @@ pub async fn read_entry_at_revision(
         };
         match shape {
             Some(1) => {
-                entry.modules.remove(&module_key());
+                let emptied = match entity.get_mut("modules").and_then(Value::as_object_mut) {
+                    Some(modules) => {
+                        modules.remove(COGNITION_MODULE);
+                        modules.is_empty()
+                    }
+                    None => false,
+                };
+                if emptied {
+                    entity.remove("modules");
+                }
             }
             Some(2) => {
-                if let Some(KnowledgeEntryModulesValue::Object(module)) =
-                    entry.modules.get_mut(&module_key())
-                {
+                if let Some(module) = cognition_object(entity) {
                     module.remove("records");
                 }
             }
@@ -2410,8 +2444,20 @@ pub async fn read_entry_at_revision(
             }
         }
     }
-    SpokeResult::Ok(entry)
+    SpokeResult::Ok(stored)
 }
+
+/// The stored entity's `modules.cognition` object, the one shape the store hydrates.
+fn cognition_object(entity: &mut Map<String, Value>) -> Option<&mut Map<String, Value>> {
+    entity
+        .get_mut("modules")?
+        .as_object_mut()?
+        .get_mut(COGNITION_MODULE)?
+        .as_object_mut()
+}
+
+/// The stored entity's cognition module namespace inside `modules`.
+const COGNITION_MODULE: &str = "cognition";
 
 /// Projects `modules.cognition.records` of every `entries` member from the holder's record
 /// rows: one statement for the whole list, keyed by the page's entries, and the rows grouped in

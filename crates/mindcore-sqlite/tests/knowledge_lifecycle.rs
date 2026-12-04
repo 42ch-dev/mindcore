@@ -23,12 +23,12 @@ use spoke_operations::{
     revision_snapshots_equal_canonical, HistoryPort, HistoryRevisionList, KnowledgeEntryPort,
     SpokeReject, SpokeRejectCode, SpokeResult,
 };
-use spoke_schemas::data::revision_snapshot::RevisionSnapshotSnapshot;
+use spoke_schemas::data::revision_snapshot::{RevisionSnapshotSnapshot, Shared2};
 use spoke_schemas::knowledge_entry::{
     KnowledgeEntryBody, KnowledgeEntryCanonicalName, KnowledgeEntryDisclosure,
     KnowledgeEntryModulesKey, KnowledgeEntryModulesValue, KnowledgeEntryOwner,
 };
-use spoke_schemas::{KnowledgeEntry, Principal, Scope};
+use spoke_schemas::{KnowledgeEntry, Principal, RevisionSnapshot, Scope};
 use sqlx::SqlitePool;
 
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -1585,6 +1585,100 @@ async fn the_history_port_maps_store_refusals_to_contract_codes() {
         port.get_history_snapshot(&peer, &admitted, "knowledge_entry", "entry-l", 2)
             .await,
         "a revision at the floor still replays",
+    );
+
+    store.close().await;
+    remove_database(&path);
+}
+
+/// One entry as a store before SPOKE 0.20 wrote it: the timestamps keep spellings the typed
+/// `KnowledgeEntry` normalizes, and an empty `modules` member is present rather than absent.
+const STORED_PRE_020_PAYLOAD: &str = r#"{
+    "schema_version": 1,
+    "entry_id": "entry-019",
+    "canonical_name": "entry-019 name",
+    "entry_type": "location",
+    "status": "confirmed",
+    "created_at": "2019-09-09T09:09:09.000000000Z",
+    "updated_at": "2019-09-09T09:09:09+00:00",
+    "body": { "summary": "stored before SPOKE 0.20" },
+    "extensions": { "mindcore": {} },
+    "modules": {}
+}"#;
+
+/// A replay is the stored entity byte for byte under RFC 8785, never the typed entry re-encoded:
+/// a payload written before SPOKE 0.20 keeps its timestamp spellings and its member presence.
+#[tokio::test]
+async fn a_stored_pre_020_payload_replays_byte_identically() {
+    let path = database_path("history-stored-spelling");
+    remove_database(&path);
+    let root = path.with_extension("authority");
+    let store = MindStore::open(&tenant_database(&root))
+        .await
+        .expect("open the tenant's authority");
+    let shared = store.knowledge(KnowledgeScope::new("shared"));
+    let (_authorities, port, admitted) = served(&root).await;
+    let peer = principal("peer-a");
+
+    expect_ok(
+        shared
+            .put_knowledge_entry(entry_with("entry-019", REVISION_ONE), None)
+            .await,
+        "seed entry-019",
+    );
+    register_mind(&store.pool(), "spc_shared", "shared", "entry-019").await;
+    sqlx::query("UPDATE knowledge_entries SET payload = ? WHERE collection = ? AND entry_id = ?")
+        .bind(STORED_PRE_020_PAYLOAD)
+        .bind("shared")
+        .bind("entry-019")
+        .execute(&store.pool())
+        .await
+        .expect("write the pre-0.20 payload");
+
+    let replayed = expect_ok(
+        port.get_history_snapshot(&peer, &admitted, "knowledge_entry", "entry-019", 1)
+            .await,
+        "replay the stored payload",
+    );
+    let entity = serde_json::to_value(&replayed.snapshot).expect("the snapshot serializes");
+    assert_eq!(
+        entity.get("created_at"),
+        Some(&json!("2019-09-09T09:09:09.000000000Z")),
+        "the stored created_at spelling survives the replay"
+    );
+    assert_eq!(
+        entity.get("updated_at"),
+        Some(&json!("2019-09-09T09:09:09+00:00")),
+        "the stored updated_at spelling survives the replay"
+    );
+    assert_eq!(
+        entity.get("modules"),
+        Some(&json!({})),
+        "the stored empty modules member stays present"
+    );
+
+    let mut expected_entity: Value =
+        serde_json::from_str(STORED_PRE_020_PAYLOAD).expect("the stored payload is JSON");
+    expected_entity["revision"] = json!(1);
+    let expected = RevisionSnapshot::try_from(
+        RevisionSnapshot::builder()
+            .entity_id("entry-019")
+            .entity_kind("knowledge_entry")
+            .extensions(Shared2::from(HashMap::new()))
+            .revision(1u64)
+            .schema_version(1u64)
+            .snapshot(
+                serde_json::from_value::<RevisionSnapshotSnapshot>(expected_entity)
+                    .expect("the stored payload is a snapshot entity"),
+            ),
+    )
+    .expect("the expected envelope builds");
+    assert!(
+        expect_ok(
+            revision_snapshots_equal_canonical(&replayed, &expected),
+            "canonicalize both snapshots"
+        ),
+        "the replay is byte-identical to the stored payload under RFC 8785"
     );
 
     store.close().await;
