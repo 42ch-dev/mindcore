@@ -1546,9 +1546,9 @@ mod tests {
             }
         }
 
-        /// The same row, answering the writer's refusal instead of panicking on it.
-        async fn try_seed_document(&self, entry_id: &str) -> SpokeResult<KnowledgeEntry> {
-            let entry = KnowledgeEntry {
+        /// One candidate metadata row, in the shape the production entry takes.
+        fn metadata_entry(&self, entry_id: &str, entry_type: &str) -> KnowledgeEntry {
+            KnowledgeEntry {
                 adoption_anchor: None,
                 body: KnowledgeEntryBody::default(),
                 canonical_name: KnowledgeEntryCanonicalName::try_from(entry_id.to_owned())
@@ -1556,7 +1556,7 @@ mod tests {
                 created_at: None,
                 disclosure: None,
                 entry_id: entry_id.to_owned(),
-                entry_type: "spec".to_owned(),
+                entry_type: entry_type.to_owned(),
                 extensions: Default::default(),
                 modules: Default::default(),
                 owner: None,
@@ -1565,15 +1565,29 @@ mod tests {
                 source_anchor: None,
                 status: "confirmed".to_owned(),
                 updated_at: None,
-            };
-            let mut tx = self.pool.begin().await.expect("begin the disclosure row");
-            let written =
-                match mindcore_sqlite::write_entry(&mut tx, &self.collection, entry, None).await {
-                    SpokeResult::Ok(entry) => entry,
-                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-                };
-            tx.commit().await.expect("commit the disclosure row");
-            SpokeResult::Ok(written)
+            }
+        }
+
+        /// The same row, through the production entry, answering its refusal instead of panicking.
+        async fn try_seed_document(&self, entry_id: &str) -> SpokeResult<KnowledgeEntry> {
+            crate::entry::review::write_document_metadata(
+                &self.pool,
+                &self.collection,
+                self.metadata_entry(entry_id, "spec"),
+            )
+            .await
+        }
+
+        /// How many `knowledge_entries` rows one id owns.
+        async fn rows_of(&self, entry_id: &str) -> i64 {
+            sqlx::query_scalar(
+                "SELECT COUNT(*) FROM knowledge_entries WHERE collection = ? AND entry_id = ?",
+            )
+            .bind(&self.collection)
+            .bind(entry_id)
+            .fetch_one(&self.pool)
+            .await
+            .expect("the row count")
         }
 
         /// One head written straight to the repository, taking no publication fence: the
@@ -2829,9 +2843,10 @@ mod tests {
         assert_eq!(rows, 0, "no row was written");
     }
 
-    /// The disclosure record's one exception, in all four claim states: a `published` claim admits
-    /// the document's own `spec` metadata row and leaves the claim and the head untouched; `absent`
-    /// and `reserved` stay `DOCUMENT_NAMESPACE_RESERVED`; `legacy_occupied` keeps the gate refusal.
+    /// The metadata entry's whole surface: a `published` claim admits the document's own `spec` row
+    /// and the row leaves the claim and the head untouched; a non-document row under that same id is
+    /// refused before the write; `absent` and `reserved` stay `DOCUMENT_NAMESPACE_RESERVED`; and
+    /// `legacy_occupied` keeps the gate's own refusal.
     #[tokio::test]
     async fn a_published_claim_admits_the_documents_metadata_row_and_no_other_claim_does() {
         use mindcore_sqlite::entry::{reserve_claim_row, ClaimTarget, LEGACY_OCCUPIED};
@@ -2874,6 +2889,30 @@ mod tests {
             "the metadata row never moves the head"
         );
 
+        // A non-document row under the same published id is not a metadata row: the entry refuses it
+        // before anything is written, and neither the row, the claim nor the head moves.
+        let refused = expect_refused(
+            crate::entry::review::write_document_metadata(
+                &published.pool,
+                &published.collection,
+                published.metadata_entry("spec.source", "claim"),
+            )
+            .await,
+            "a dynamic row under a published document's id",
+        );
+        assert_eq!(refused.code, SpokeRejectCode::InvalidInput, "{refused:?}");
+        assert_eq!(reason_of(&refused), "DOCUMENT_LABEL_INVALID");
+        assert_eq!(
+            published.rows_of("spec.source").await,
+            1,
+            "only the metadata row exists"
+        );
+        assert_eq!(
+            published.claim_state("spec.source").await.as_deref(),
+            Some("published")
+        );
+        assert_eq!(published.head("spec.source").await, Some(1));
+
         // `absent`: an activated tenant with no claim and no row refuses exactly as before.
         let absent = Fixture::open_tenant().await;
         expect_ok(
@@ -2886,6 +2925,8 @@ mod tests {
         );
         assert_eq!(refused.code, SpokeRejectCode::InvalidInput, "{refused:?}");
         assert_eq!(reason_of(&refused), DOCUMENT_NAMESPACE_RESERVED);
+        assert_eq!(absent.rows_of("spec.absent").await, 0, "no row was written");
+        assert_eq!(absent.claim_state("spec.absent").await, None);
 
         // `reserved`: an attempt holds the id, and the row is still refused.
         let reserved = Fixture::open_tenant().await;
@@ -2914,6 +2955,16 @@ mod tests {
         );
         assert_eq!(refused.code, SpokeRejectCode::InvalidInput, "{refused:?}");
         assert_eq!(reason_of(&refused), DOCUMENT_NAMESPACE_RESERVED);
+        assert_eq!(
+            reserved.rows_of("spec.reserved").await,
+            0,
+            "no row was written"
+        );
+        assert_eq!(
+            reserved.claim_state("spec.reserved").await.as_deref(),
+            Some("reserved"),
+            "the claim the entry refused against is untouched"
+        );
 
         // `legacy_occupied`: the seeded row keeps its id, and the gate refuses its head move.
         let legacy = Fixture::open_tenant().await;
