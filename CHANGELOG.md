@@ -1,5 +1,44 @@
 # Changelog
 
+## [0.2.0] - 2026-12-05
+
+- **Breaking — dependencies:** the SPOKE cohort moves from 0.19.1 to the `0.20` line (`>=0.20.0,
+  <0.21.0`, locked at 0.20.0): `spoke-schemas` and `spoke-operations` in `[workspace.dependencies]`
+  and `spoke-connect` for the SQLite tests. Under the pre-1.0 rule the SPOKE minor bump makes this a
+  Mindcore minor. Decision: `ADR 2026-12-05 SPOKE 0.20 serving cohort`.
+
+- **`mindcore-spoke` / `mindcore-sqlite`:** `HistoryPort` implements the 0.20-required
+  `list_history_revisions` and `diff_history_revisions` behind the existing `KNOWLEDGE_READ` grant.
+  The list pages an entry's retained revisions ascending from `history_floor_revision` to the live
+  revision with a cursor bound to the scope, entity and limit; the diff is a JSON patch (RFC 6902
+  `add`/`remove`/`replace` with RFC 8785 key order) between two retained revisions, and equal
+  endpoints answer an empty patch. A revision below the floor answers `HISTORY_TRUNCATED`, a
+  missing or hidden entry answers the same `NOT_FOUND` as replay, and a backwards range answers
+  `INVALID_INPUT`. No new table: both read the existing revision chain. A `HistoryPort`
+  implementor outside this workspace must add the two methods.
+
+- **`mindcore-sqlite`: history replay preserves stored bytes.** A replayed snapshot is the stored
+  JSON with the requested revision substituted: `created_at` / `updated_at` spellings and the
+  presence of `modules` are no longer normalised. A dedicated cognition append advances the payload
+  as raw JSON, so replaying a revision earlier than the append reproduces what was stored. The new
+  append-only migration `0020_cognition_append_prior_shape.sql` widens
+  `cognition_records.append_prior_shape` to `(0,1,2,3)`; shape `3` records that `modules` was
+  present and empty before the append, where shape `1` records that it was absent. A database that
+  applied `0020` is refused by 0.1.0, so keep a pre-upgrade copy to roll back.
+
+- **`mindcore-base`:** `SourceAnchor` admits the optional 0.20 members `source_snapshot`
+  (`revision` required, `system` optional) and `span_digest` (`algorithm: "sha256"`, 64 lowercase
+  hex). Malformed shapes and unknown keys are still refused, and anchors stored without the
+  members read and re-encode unchanged. Cognition projection and `validate_mind_state` take the
+  0.20 lineage record and slot-inventory signatures; stored cognition records without lineage
+  members are unchanged on the wire.
+
+- **`mindcore-runtime` / `mindcore-daemon`:** the 0.20 Connect responder requires an
+  `assemble_view_policy`. The daemon passes the product policy (`LastCommitted`, the one
+  `read_cognition` already uses) through the new `mindcore_runtime::assemble_view_policy()`. The
+  host still composes no baseline face, so served `assemble` is refused before the policy is
+  consulted; no new capability is advertised.
+
 ## [0.1.0] - 2026-11-24
 
 - Dependencies: the SPOKE cohort is pinned to `=0.18.1` — `spoke-schemas` and `spoke-operations` in

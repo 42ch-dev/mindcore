@@ -8,7 +8,7 @@ repository.workspace = true
 description = "Optional host-side reference rendering and probe"
 
 [dependencies]
-mindcore-spi = { path = "../mindcore-spi", version = "0.1.0" }
+mindcore-spi = { path = "../mindcore-spi", version = "0.2.0" }
 serde_json.workspace = true
 
 [dev-dependencies]
