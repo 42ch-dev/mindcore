@@ -550,7 +550,8 @@ async fn steps(
             return SpokeResult::Reject(store_refusal(error, "the legacy operation id"));
         }
     };
-    let operation = match receipt::decided_operation(store, operation, legacy_operation) {
+    let operation = match receipt::decided_operation(store, operation, legacy_operation, collection)
+    {
         SpokeResult::Ok(operation) => operation,
         SpokeResult::Reject(reject) => {
             ok!(unwind(pool, store, &observed).await);
@@ -1153,14 +1154,30 @@ async fn settle_receipt(
     store: &GitDocumentStore,
     request: &GateRequest<'_>,
 ) -> SpokeResult<Receipt> {
-    if let SpokeResult::Ok(operation) = operation_id_of(request) {
-        settle_own_batch(pool, store, &operation).await;
-    }
     let collection = request
         .targets
         .first()
         .map(|target| target.collection.as_str())
         .unwrap_or("");
+    if let SpokeResult::Ok(operation) = operation_id_of(request) {
+        // A batch decided before the operation id moved keeps its decision under the legacy id;
+        // this replay owns it only when its record names this Mind, and it must be the operation
+        // this pass settles so the replay answers terminal instead of waiting for a sweep.
+        let operation = match operation_id(request.principal_id, request.request_id) {
+            Ok(legacy) => match receipt::decided_operation(store, operation, legacy, collection) {
+                SpokeResult::Ok(operation) => operation,
+                SpokeResult::Reject(_) => {
+                    return SpokeResult::Reject(SpokeReject {
+                        code: SpokeRejectCode::InternalError,
+                        message: "the replay's operation id could not be resolved".into(),
+                        details: None,
+                    })
+                }
+            },
+            Err(_) => operation,
+        };
+        settle_own_batch(pool, store, &operation).await;
+    }
     let answer = receipt::receipt(
         pool,
         store,
@@ -3462,6 +3479,122 @@ mod tests {
             "the persisted answer is stable"
         );
         assert_eq!(head(&fixture, "spec.a").await.expect("head").version, 1);
+    }
+
+    /// r6: a foreground replay owns a batch decided under the pre-upgrade principal-wide id when
+    /// its record names this Mind. The replay settles that decision itself — the caller never waits
+    /// for a sweeper pass — and answers terminal once the blocked target is released.
+    #[tokio::test]
+    async fn a_gate_replay_settles_its_own_legacy_decided_batch() {
+        use mindcore_sqlite::entry::{insert_intent, AdmittedTarget, NewIntent, TargetOperation};
+
+        let fixture = fixture().await;
+        let request_id = "req-legacy-replay";
+        let request_digest = digest(77);
+        let request = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id,
+            request_digest: &request_digest,
+            tool: "knowledge-port",
+            targets: vec![
+                target("spec.a", None, &document("docs/spec.a", "part", "A.")),
+                target("spec.b", None, &document("docs/spec.b", "part", "B.")),
+            ],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        let admitted = [
+            AdmittedTarget {
+                collection: COLLECTION,
+                entry_id: "spec.a",
+                operation: TargetOperation::Create,
+            },
+            AdmittedTarget {
+                collection: COLLECTION,
+                entry_id: "spec.b",
+                operation: TargetOperation::Create,
+            },
+        ];
+        expect_ok(
+            insert_intent(
+                &fixture.db.pool,
+                &NewIntent {
+                    collection: COLLECTION,
+                    principal_id: PRINCIPAL,
+                    request_id,
+                    session_id: SESSION,
+                    request_digest: &request_digest,
+                    tool: "knowledge-port",
+                    compiler: "canonical-knowledge/2",
+                    targets: &admitted,
+                    dependencies: &[],
+                    lease_expires_at: LEASE,
+                },
+            )
+            .await,
+            "the staging intent the replay will retry",
+        );
+        // The decision predates the operation-id move: it lives under the legacy id, and its
+        // second target is blocked so the decision is unsettled.
+        let legacy = operation_id(PRINCIPAL, request_id).expect("the legacy id");
+        let attempt = fixture.store.begin_attempt().await.expect("the attempt");
+        let guard = lock_head(&fixture, "spec.b");
+        let mut candidates = Vec::new();
+        for (entry_id, path) in [("spec.a", "docs/spec.a"), ("spec.b", "docs/spec.b")] {
+            let candidate_document = DocumentRef {
+                collection: COLLECTION.to_string(),
+                entry_id: entry_id.to_string(),
+            };
+            let bytes = document(path, "part", entry_id);
+            candidates.push(
+                fixture
+                    .store
+                    .stage(StageRequest {
+                        document: &candidate_document,
+                        path,
+                        bytes: &bytes,
+                        expected_base: None,
+                        attempt: &attempt,
+                    })
+                    .await
+                    .expect("the candidate"),
+            );
+        }
+        fixture
+            .store
+            .publish_batch_typed(&legacy, &attempt, &candidates, None, false)
+            .await
+            .expect("the legacy decision");
+        assert!(
+            !fixture
+                .store
+                .has_batch(
+                    &operation_id(
+                        PRINCIPAL,
+                        &intent::operation_request_id(COLLECTION, request_id)
+                    )
+                    .expect("the scoped id")
+                )
+                .expect("no scoped decision"),
+            "the decision is only under the legacy id"
+        );
+        assert!(
+            head(&fixture, "spec.b").await.is_none(),
+            "the blocked target is unpublished"
+        );
+        std::fs::remove_file(&guard).expect("release the blocked head");
+
+        // The replay settles the legacy decision in the same call: no manual settle_pending.
+        let answer = expect_ok(gate(&fixture, &request).await, "the legacy replay");
+        assert!(
+            matches!(answer, Receipt::Committed(_)),
+            "the replay answers terminal, got {answer:?}"
+        );
+        assert!(
+            head(&fixture, "spec.b").await.is_some(),
+            "the replay's settlement published the released target"
+        );
     }
 
     // F7: a replay of a live single write leaves an unrelated settleable decision untouched.

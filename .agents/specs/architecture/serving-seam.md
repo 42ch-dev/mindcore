@@ -203,8 +203,11 @@ binds this declaration nor is reclaimed by its transfer.
 **Pre-upgrade decisions survive the key move.** A batch decided before the operation id became
 Mind-scoped keeps its durable decision (and later its settled record) under the legacy
 principal-wide id. The gate, the receipt decider and the sweeper follow that existing decision when
-the scoped ref holds none, so an upgraded decided-but-unsettled batch is recognized, settled and
-never decided a second time; new batches write the scoped id.
+the scoped ref holds none — but only when the legacy record's own targets name the asking Mind's
+collection, since the legacy id is principal-wide and another Mind may have decided under the same
+caller id. A foreground replay resolves its owned legacy decision and settles it in the same call
+(`settle_receipt`), so it answers terminal instead of staying in flight for a sweeper pass; new
+batches write the scoped id.
 `tools.mindcore.knowledge_history_get {scope_id,
 document_ref, revision}` is `MindHistoryReads::history` — the M23 qualified read under the same
 admitted read set and disclosure rule — and answers

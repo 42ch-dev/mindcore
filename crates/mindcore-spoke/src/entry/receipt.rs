@@ -160,7 +160,7 @@ pub(crate) async fn receipt_of(
     //    closing `attempt_seq` comparison.
     #[cfg(test)]
     gate::park_armed(&format!("receipt-batch:{}", scoped.key()));
-    let operation = ok!(decided_operation(store, scoped, legacy));
+    let operation = ok!(decided_operation(store, scoped, legacy, &intent.collection));
     let decided = ok!(document(store.has_batch(&operation)));
 
     let live = match intent.attempt.as_deref() {
@@ -477,20 +477,40 @@ pub(crate) fn decided_operation(
     store: &GitDocumentStore,
     scoped: OperationId,
     legacy: OperationId,
+    collection: &str,
 ) -> SpokeResult<OperationId> {
     match document(store.has_batch(&scoped)) {
         SpokeResult::Ok(true) => SpokeResult::Ok(scoped),
-        SpokeResult::Ok(false) => match document(store.has_batch(&legacy)) {
-            SpokeResult::Ok(true) => SpokeResult::Ok(legacy),
-            // Settlement moves the decision into its durable record and deletes the decision ref;
-            // the legacy record is still this operation's proof.
-            SpokeResult::Ok(false) => match document(store.settled_outcome(&legacy)) {
-                SpokeResult::Ok(Some(_)) => SpokeResult::Ok(legacy),
-                SpokeResult::Ok(None) => SpokeResult::Ok(scoped),
+        SpokeResult::Ok(false) => {
+            // The legacy id is principal-wide: another Mind may have decided a batch under the
+            // same caller id before the key moved. Follow it only when its own record names this
+            // Mind's collection.
+            match document(store.batch_collections(&legacy)) {
+                SpokeResult::Ok(Some(collections)) if collections == [collection] => {
+                    SpokeResult::Ok(legacy)
+                }
+                SpokeResult::Ok(Some(_)) => SpokeResult::Ok(scoped),
+                SpokeResult::Ok(None) => {
+                    // Settlement moves the decision into its durable record and deletes the
+                    // decision ref; the legacy record is still this operation's proof when it
+                    // names this Mind.
+                    match document(store.settled_outcome(&legacy)) {
+                        SpokeResult::Ok(Some(record))
+                            if record
+                                .outcomes
+                                .iter()
+                                .all(|outcome| outcome.collection == collection) =>
+                        {
+                            SpokeResult::Ok(legacy)
+                        }
+                        SpokeResult::Ok(Some(_)) => SpokeResult::Ok(scoped),
+                        SpokeResult::Ok(None) => SpokeResult::Ok(scoped),
+                        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+                    }
+                }
                 SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
-            },
-            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
-        },
+            }
+        }
         SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
     }
 }
@@ -952,6 +972,95 @@ mod tests {
             outcome.outcomes
         );
         (fixture, a, b, operation, guard)
+    }
+
+    /// r6: the legacy id is principal-wide, so the fallback follows it only when its own record
+    /// names this Mind. A legacy batch in one collection is never selected by another Mind's
+    /// request under the same principal and id.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_legacy_decision_is_aliased_only_for_its_own_collection() {
+        let fixture = fixture().await;
+        let legacy = operation_id(PRINCIPAL, "req-shared").expect("the legacy id");
+        let attempt = fixture.store.begin_attempt().await.expect("attempt");
+        let candidate = stage(&fixture.store, &attempt, "spec.a", "req-shared", "a").await;
+        fixture
+            .store
+            .publish_batch_typed(&legacy, &attempt, &[candidate], None, false)
+            .await
+            .expect("the legacy decision");
+        let scoped_own = operation_id(
+            PRINCIPAL,
+            &crate::entry::intent::operation_request_id(COLLECTION, "req-shared"),
+        )
+        .expect("the own scoped id");
+        let scoped_other = operation_id(
+            PRINCIPAL,
+            &crate::entry::intent::operation_request_id("mind:other", "req-shared"),
+        )
+        .expect("the other scoped id");
+        assert_eq!(
+            expect_ok(
+                decided_operation(&fixture.store, scoped_own, legacy.clone(), COLLECTION),
+                "the owning Mind",
+            ),
+            legacy,
+            "the owning Mind follows its legacy decision"
+        );
+        assert_eq!(
+            expect_ok(
+                decided_operation(&fixture.store, scoped_other, legacy, "mind:other"),
+                "another Mind",
+            ),
+            operation_id(
+                PRINCIPAL,
+                &crate::entry::intent::operation_request_id("mind:other", "req-shared")
+            )
+            .expect("the other scoped id"),
+            "another Mind never follows a foreign legacy decision"
+        );
+        // A new batch in the other Mind under the same principal and request id answers from its
+        // own (empty) evidence, never from the foreign legacy decision.
+        use mindcore_sqlite::entry::{insert_intent, AdmittedTarget, NewIntent, TargetOperation};
+        let other_digest = "9".repeat(64);
+        let other_targets = [AdmittedTarget {
+            collection: "mind:other",
+            entry_id: "spec.a",
+            operation: TargetOperation::Create,
+        }];
+        expect_ok(
+            insert_intent(
+                &fixture.db.pool,
+                &NewIntent {
+                    collection: "mind:other",
+                    principal_id: PRINCIPAL,
+                    request_id: "req-shared",
+                    session_id: "s1",
+                    request_digest: &other_digest,
+                    tool: "knowledge-port",
+                    compiler: "canonical-knowledge/2",
+                    targets: &other_targets,
+                    dependencies: &[],
+                    lease_expires_at: "2026-12-03T00:00:00.000Z",
+                },
+            )
+            .await,
+            "the other Mind's intent",
+        );
+        assert_eq!(
+            expect_ok(
+                receipt(
+                    &fixture.db.pool,
+                    &fixture.store,
+                    "mind:other",
+                    PRINCIPAL,
+                    "req-shared",
+                )
+                .await,
+                "the other Mind's receipt",
+            ),
+            Receipt::Unknown,
+            "a new batch never inherits a foreign legacy decision"
+        );
     }
 
     /// r5: a batch decided under the pre-upgrade principal-wide operation id is still recognized

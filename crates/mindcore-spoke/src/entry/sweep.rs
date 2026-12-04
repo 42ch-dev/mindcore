@@ -302,11 +302,15 @@ impl Sweeper {
                         )))
                     }
                 };
-                let operation =
-                    match crate::entry::receipt::decided_operation(&store, scoped, legacy) {
-                        SpokeResult::Ok(operation) => operation,
-                        SpokeResult::Reject(reject) => return Err(reject),
-                    };
+                let operation = match crate::entry::receipt::decided_operation(
+                    &store,
+                    scoped,
+                    legacy,
+                    &collection,
+                ) {
+                    SpokeResult::Ok(operation) => operation,
+                    SpokeResult::Reject(reject) => return Err(reject),
+                };
                 match store.has_batch(&operation) {
                     Ok(true) => {
                         report.skipped.push(request_id);
