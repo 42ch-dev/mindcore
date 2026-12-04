@@ -495,7 +495,7 @@ Two records, and only one of them is question-level gate evidence.
 | Validator and its tests | `tooling/eval/validate-questions.mjs`, `tooling/eval/validate-questions.test.mjs` |
 | Pilot question set | `tooling/eval/fixtures/pilot-40.jsonl` |
 | Buckets and manifests (not tracked) | `--out`; default inside the git-ignored harness directory |
-| Roadmap and metric source | `.agents/adr/proposed/process/2026-11-27-full-lifecycle-delivery-and-evaluation.md` |
+| Roadmap and metric source | `.agents/adr/proposed/process/2026-12-02-gated-knowledge-lifecycle-after-s5.md`; historical metric table in `.agents/adr/rejected/process/2026-11-27-full-lifecycle-delivery-and-evaluation.md` |
 | Baseline code anchors | `crates/mindcore-sqlite/src/knowledge.rs`, `crates/mindcore-sqlite/src/minds.rs`, `crates/mindcore-runtime/src/mind.rs`, `crates/mindcore-spi/src/knowledge/mod.rs`, `crates/mindcore-spi/src/knowledge/memory.rs`, `.agents/specs/architecture/facade.md` |
 
 ## Change obligations
