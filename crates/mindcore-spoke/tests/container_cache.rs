@@ -15,11 +15,10 @@ use tempfile::TempDir;
 use mindcore_base::boundary::CallerId;
 use mindcore_base::ids::SpaceId;
 use mindcore_base::ir::MemoryGrantRow;
+use mindcore_knowledge::compiler;
 use mindcore_knowledge::store::GitDocumentStore;
 use mindcore_spi::knowledge::{DocumentRef, DocumentStore, DocumentVersion, StageRequest};
-use mindcore_spoke::entry::container::{
-    cached, derive, remember, Binding, Child, Constraint, Derivation,
-};
+use mindcore_spoke::entry::container::{cached, remember, Binding, Child, Constraint, Derivation};
 use mindcore_spoke::entry::TenantRepos;
 use mindcore_sqlite::{MindStore, TenantAuthorities};
 use spoke_operations::SpokeResult;
@@ -110,17 +109,29 @@ async fn publish(fixture: &Fixture, entry_id: &str, path: &str, body: &str) -> u
 }
 
 async fn derive_over(fixture: &Fixture, named: &[(&str, u64)]) -> Derivation {
-    let visible = named
-        .iter()
-        .map(|(entry_id, version)| DocumentVersion {
+    let mut children = Vec::with_capacity(named.len());
+    for (entry_id, version) in named {
+        let version = DocumentVersion {
             document: document(entry_id),
             version: *version,
-        })
-        .collect::<Vec<_>>();
-    expect_ok(
-        derive(&fixture.store, CONTAINER, &visible).await,
-        "the container derivation",
-    )
+        };
+        let bytes = fixture
+            .store
+            .blob(&version)
+            .await
+            .expect("the named version");
+        let card = compiler::compile(&bytes)
+            .metadata
+            .expect("a declared canonical path");
+        children.push(Child {
+            document: version.document,
+            version: version.version,
+            path: card.canonical_path,
+            kind: card.kind,
+            tags: card.tags,
+        });
+    }
+    Derivation::of(CONTAINER, &children)
 }
 
 fn grant(grant_id: &str, capabilities: &[&str]) -> MemoryGrantRow {

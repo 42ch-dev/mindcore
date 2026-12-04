@@ -138,7 +138,7 @@ is `MEMBER_UNSUPPORTED`.
 document's outline at exactly `version`, starting after section `after`, even when the head has
 advanced; the item's `revision` is that same pinned version, so the enclosing item and every handle
 describe one immutable version and the next page takes `outline.continuation` as its new `after`. A
-cursor without `l1` is `OUTLINE_CURSOR_REQUIRES_L1`; `l0` together with a cursor is
+cursor without `l1` is `OUTLINE_CURSOR_REQUIRES_L1`; `l0` alongside `l1` and a cursor is
 `OUTLINE_CURSOR_MIXED_SELECTION`, because the card is the head while the cursor is a pin and one
 answer cannot carry both; a cursor naming a document the filtered list does not serve is
 `OUTLINE_CURSOR_TARGET_ABSENT`; and a pin no longer admitted by the layered read is refused rather
@@ -162,10 +162,12 @@ absent-like. Search results and pinned handles already carry the same `document_
 spelling addresses a result everywhere. An unqualified get still resolves only the primary collection.
 
 **`read_container_view` is the reachable container receiver.** `tools.mindcore.read_container_view`
-takes `{scope_id, path, layers}` with `l0` and `l1` only: the derived L0 card and the bounded L1
-direct-child navigation (id, canonical path, kind, version, continuation), never a child body, never a
-fabricated container version and never the authorization fingerprint. The scope is required — a caller
-with several Minds has no default — and the call runs the knowledge face's own admission and
+takes `{scope_id, path, layers, collection?, after?}` with `l0` and `l1` only: the derived L0 card
+and the bounded L1 direct-child navigation (id, canonical path, kind, version, continuation), never a
+child body, never a fabricated container version and never the authorization fingerprint.
+`collection?` selects an admitted shared collection — the primary Mind collection is the default —
+and `after?` resumes the L1 continuation where a previous answer stopped. The scope is required — a
+caller with several Minds has no default — and the call runs the knowledge face's own admission and
 `knowledge_read` grant. `l2` on a container is `VIEW_LAYER_UNSUPPORTED`. The candidate scan is one
 indexed `(collection, path, entry_id)` range over the requested container's subtree (migration
 0019), never the whole collection; the direct-child predicate excludes descendants inside that

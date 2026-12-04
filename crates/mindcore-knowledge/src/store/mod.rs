@@ -568,8 +568,6 @@ impl GitDocumentStore {
         Ok(pending)
     }
 
-    /// Whether `operation_id` holds a decision ref.
-    ///
     /// The collections a decided operation's record targets, or `None` when it holds no decision.
     ///
     /// A pre-upgrade batch keeps its decision under a principal-wide id; another Mind may reuse
@@ -594,6 +592,8 @@ impl GitDocumentStore {
         Ok(Some(collections))
     }
 
+    /// Whether `operation_id` holds a decision ref.
+    ///
     /// The raw ref read, beside [`pending_batches`](Self::pending_batches)'s decided-and-unsettled
     /// answer: the receipt decider reads this first and the settled record second, the opposite of
     /// settlement's write order, so a batch settling between the two reads is never missed.
