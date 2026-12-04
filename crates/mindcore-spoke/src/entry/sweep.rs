@@ -60,6 +60,10 @@ pub struct SweepReport {
     /// Documents this pass left for the next one because the publication fence was busy. Ordinary
     /// contention, never a tenant failure.
     pub metadata_skipped: usize,
+    /// Tenant scans this pass left for the next one because the claim page itself could not be read
+    /// within the settlement's patience — a writer held the connection. Ordinary contention, and the
+    /// one signal that a pass did not even reach the documents it would otherwise have visited.
+    pub metadata_deferred: usize,
     /// Documents whose metadata row this pass could not write or remove. One document's refusal is
     /// counted here and the pass goes on to the next; the next pass retries it.
     pub metadata_failures: usize,
@@ -379,7 +383,10 @@ impl Sweeper {
             {
                 Ok(SpokeResult::Ok(claims)) => claims,
                 Ok(SpokeResult::Reject(reject)) => return Err(reject),
-                Err(_) => break,
+                Err(_) => {
+                    report.metadata_deferred += 1;
+                    break;
+                }
             };
             if claims.is_empty() {
                 // The scan reached the end: the next pass starts from the first document again.
@@ -1019,6 +1026,7 @@ mod tests {
             metadata_reconciled: 0,
             metadata_skipped: 0,
             metadata_failures: 0,
+            metadata_deferred: 0,
             ..report.clone()
         }
     }

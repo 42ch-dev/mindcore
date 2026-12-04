@@ -2746,7 +2746,11 @@ mod tests {
         assert_eq!(
             report.metadata_reconciled + report.metadata_skipped + report.metadata_failures,
             0,
-            "nothing was attempted: the page could not be read"
+            "no document was attempted: the page could not be read"
+        );
+        assert_eq!(
+            report.metadata_deferred, 1,
+            "the deferred scan is visible, not indistinguishable from an empty tenant: {report:?}"
         );
         drop(fence);
         assert_eq!(row().await, 0, "the row waits for the next pass");
@@ -2754,6 +2758,7 @@ mod tests {
         let report = second.run_pass(&|| false).await.expect("the next pass");
         assert_eq!(report.failures, 0, "{report:?}");
         assert_eq!(report.metadata_reconciled, 1, "{report:?}");
+        assert_eq!(report.metadata_deferred, 0, "the retry reached its page");
         assert_eq!(row().await, 1, "the next pass backfills it");
     }
 
