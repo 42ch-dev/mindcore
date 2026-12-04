@@ -2,5 +2,81 @@
   {
     "file": "0001_init.sql",
     "sha256": "36bc7ad879ae150d7a0a27d2790a395b199aefad3e5917e99c864efc1b1ad1b9"
+  },
+  {
+    "file": "0002_minds.sql",
+    "sha256": "21ab1aecb2955548b5a915ea0417f45cbe053b17f02ec2355914134ef41ad28f"
+  },
+  {
+    "file": "0003_write_entry.sql",
+    "sha256": "0aa8b9240288ee04393263b664058429997dc816a055a1e053a3dd84191bfb4f"
+  },
+  {
+    "file": "0004_publication_witness.sql",
+    "sha256": "2d591a9d7d241fc247cc2d525b709e597463c6aef4d903141972a42ca112761e"
+  },
+  {
+    "file": "0005_projection.sql",
+    "sha256": "6be06c0391f568854ed66af072280bdbec14444fb2cd55d29c1706a4550e181a"
+  },
+  {
+    "file": "0006_derived_views.sql",
+    "sha256": "26287231d830e3a0adb83a03aeedefd12330e413820ea101500246c60496c320"
+  },
+  {
+    "file": "0007_refresh_pending.sql",
+    "sha256": "2951441dde18913bcf71f22f819fc9a4e370610d2008a9fa72b981a7bcb61e38"
+  },
+  {
+    "file": "0008_revocation_and_supersedes.sql",
+    "sha256": "b973e7ba10778320f54b18692b537a2217f675776b7a0831e3b999237c3a088c"
+  },
+  {
+    "file": "0009_batch_items.sql",
+    "sha256": "fb3532d3922a41f75dfc5ee86b469494316cc6ca3dba97ca5951aaa7a6d72024"
+  },
+  {
+    "file": "0010_batch_declarations.sql",
+    "sha256": "1aba566c933122de7b407de395fb02ecd21b60e61c60d007a29fc01c36df4243"
+  },
+  {
+    "file": "0011_shared_collection_access.sql",
+    "sha256": "1aa6881ed582f22d8d923306ce0a1db0f835987f291d47e17dedd4a516891c1a"
+  },
+  {
+    "file": "0012_projection_rebuild_seq.sql",
+    "sha256": "751922e25d6a6c954862c1d2714f9558432967ab21b646835aa6bef143f619ff"
+  },
+  {
+    "file": "0013_projection_rebuild_water.sql",
+    "sha256": "63cf14563e77b2e5550d31459241dded4b0ab0949aeace12314e64131b8d5e6e"
+  },
+  {
+    "file": "0014_document_metadata.sql",
+    "sha256": "1ad113ba5e90cf01ed0281d1775a3bf461e6a80c3a10705a5d577b7deff2bf8d"
+  },
+  {
+    "file": "0015_review_reanchored.sql",
+    "sha256": "4f5f003282859945c363cefaa0c6cc2b9d6e1a86cae5837bfdc612378ab3f9a2"
+  },
+  {
+    "file": "0016_reanchor_operations.sql",
+    "sha256": "7421240416b23be20da8b9f0a85ee476a48ed17ad16d817190009fd3b3b2a1a9"
+  },
+  {
+    "file": "0017_write_intent_mind.sql",
+    "sha256": "73f343e06a55e6e826c8038d6ca0185acd62302eacff9dfe980cef348efb5c05"
+  },
+  {
+    "file": "0018_batch_declaration_scope.sql",
+    "sha256": "42df6fef0470187f3eba5cf121cae52bc4126d4bb6a5be6be3f7da192ffc358b"
+  },
+  {
+    "file": "0019_documents_container_path.sql",
+    "sha256": "2b76bec39ed96cf5bcd1d15b52afc43caa4e851344a888ede531d71e429b4904"
+  },
+  {
+    "file": "0020_cognition_append_prior_shape.sql",
+    "sha256": "06efd532efc5a68cbbbe5f46090e6af5055941516ea98ec5758f5f7cb6bef3c5"
   }
 ]

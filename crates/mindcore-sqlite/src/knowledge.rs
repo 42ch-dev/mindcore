@@ -1835,12 +1835,48 @@ fn cognition_module(entry: &KnowledgeEntry) -> Option<Value> {
     }
 }
 
-fn append_prior_shape(entry: &KnowledgeEntry) -> i64 {
-    match entry.modules.get(&module_key()) {
-        None => 1,
-        Some(KnowledgeEntryModulesValue::Object(module)) if module.contains_key("records") => 0,
+/// What the append finds in the stored envelope, as a replay of the revision before it must
+/// reconstruct it: `0` when the cognition module already carries `records`, `2` when it is
+/// present without one (or as an array), `1` when there is no cognition module and no `modules`
+/// member, and `3` when there is no cognition module but `modules` is present.
+///
+/// The shape is read from the stored JSON rather than the typed entry: the typed `modules` map
+/// cannot tell an absent member from a present empty one, and only that difference decides
+/// whether the replay keeps an emptied `modules` member.
+fn append_prior_shape(entity: &Value) -> i64 {
+    let Some(modules) = entity.get("modules").and_then(Value::as_object) else {
+        return 1;
+    };
+    match modules.get(COGNITION_MODULE) {
+        None => 3,
+        Some(Value::Object(module)) if module.contains_key("records") => 0,
         Some(_) => 2,
     }
+}
+
+/// Give the stored envelope the cognition module an append requires, adding a member only where
+/// it is missing: an existing module keeps its other members, and an array module stays one.
+fn prepare_cognition_append(entity: &mut Map<String, Value>) -> SpokeResult<()> {
+    let Some(modules) = entity
+        .entry("modules".to_string())
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+    else {
+        return internal("stored knowledge payload modules is not an object");
+    };
+    let module = modules
+        .entry(COGNITION_MODULE.to_string())
+        .or_insert_with(|| {
+            Value::Object(Map::from_iter([
+                ("records".to_string(), Value::Array(Vec::new())),
+                ("world_facts".to_string(), Value::Array(Vec::new())),
+                ("extensions".to_string(), Value::Object(Map::new())),
+            ]))
+        });
+    if let Value::Object(module) = module {
+        module.insert("records".to_string(), Value::Array(Vec::new()));
+    }
+    SpokeResult::Ok(())
 }
 
 fn stale<T>(entry_id: &str, expected: Option<u64>, stored: Option<u64>) -> SpokeResult<T> {
@@ -2424,6 +2460,11 @@ async fn read_entity_at_revision(
                 };
                 if emptied {
                     entity.remove("modules");
+                }
+            }
+            Some(3) => {
+                if let Some(modules) = entity.get_mut("modules").and_then(Value::as_object_mut) {
+                    modules.remove(COGNITION_MODULE);
                 }
             }
             Some(2) => {
@@ -3032,37 +3073,41 @@ pub async fn append_cognition(
     let Ok(next_revision) = i64::try_from(next) else {
         return internal(format!("knowledge entry {entry_id} revision is exhausted"));
     };
-    let mut entry = match decode(&payload) {
-        SpokeResult::Ok(entry) => entry,
-        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    // The live payload is advanced as its own JSON: the append only writes `revision` and the
+    // cognition module it owns, so every other stored member keeps its spelling and presence and
+    // a replay of the previous revision can hand them back untouched.
+    let mut stored: Value = match serde_json::from_str(&payload) {
+        Ok(stored) => stored,
+        Err(error) => {
+            return internal(format!("stored knowledge payload is not an entry: {error}"))
+        }
     };
+    if let SpokeResult::Reject(reject) = decode_entity(&stored) {
+        return SpokeResult::Reject(reject);
+    }
+    let prior_shape = append_prior_shape(&stored);
+    let Some(entity) = stored.as_object_mut() else {
+        return internal("stored knowledge payload is not an entry");
+    };
+    entity.insert("revision".to_string(), Value::from(next));
+    if let SpokeResult::Reject(reject) = prepare_cognition_append(entity) {
+        return SpokeResult::Reject(reject);
+    }
     if let SpokeResult::Reject(reject) = insert_record(
         tx,
         collection,
         entry_id,
         append_seq,
         record,
-        Some(append_prior_shape(&entry)),
+        Some(prior_shape),
     )
     .await
     {
         return SpokeResult::Reject(reject);
     }
-
-    entry.revision = Some(next);
-    let module = entry.modules.entry(module_key()).or_insert_with(|| {
-        KnowledgeEntryModulesValue::Object(Map::from_iter([
-            ("records".to_string(), Value::Array(Vec::new())),
-            ("world_facts".to_string(), Value::Array(Vec::new())),
-            ("extensions".to_string(), Value::Object(Map::new())),
-        ]))
-    });
-    if let KnowledgeEntryModulesValue::Object(module) = module {
-        module.insert("records".to_string(), Value::Array(Vec::new()));
-    }
-    let payload = match encode(&entry) {
-        SpokeResult::Ok(payload) => payload,
-        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    let payload = match serde_json::to_string(&stored) {
+        Ok(payload) => payload,
+        Err(error) => return internal(format!("knowledge entry could not be serialized: {error}")),
     };
     let written = sqlx::query(
         "UPDATE knowledge_entries \

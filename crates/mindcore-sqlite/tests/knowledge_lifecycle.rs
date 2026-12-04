@@ -23,12 +23,12 @@ use spoke_operations::{
     revision_snapshots_equal_canonical, HistoryPort, HistoryRevisionList, KnowledgeEntryPort,
     SpokeReject, SpokeRejectCode, SpokeResult,
 };
-use spoke_schemas::data::revision_snapshot::{RevisionSnapshotSnapshot, Shared2};
+use spoke_schemas::data::revision_snapshot::RevisionSnapshotSnapshot;
 use spoke_schemas::knowledge_entry::{
     KnowledgeEntryBody, KnowledgeEntryCanonicalName, KnowledgeEntryDisclosure,
     KnowledgeEntryModulesKey, KnowledgeEntryModulesValue, KnowledgeEntryOwner,
 };
-use spoke_schemas::{KnowledgeEntry, Principal, RevisionSnapshot, Scope};
+use spoke_schemas::{KnowledgeEntry, Principal, Scope};
 use sqlx::SqlitePool;
 
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -1657,32 +1657,126 @@ async fn a_stored_pre_020_payload_replays_byte_identically() {
         "the stored empty modules member stays present"
     );
 
+    // The expectation stays the stored payload itself: projecting it through
+    // `RevisionSnapshotSnapshot` first would hide exactly the projection loss this test guards.
     let mut expected_entity: Value =
         serde_json::from_str(STORED_PRE_020_PAYLOAD).expect("the stored payload is JSON");
     expected_entity["revision"] = json!(1);
-    let expected = RevisionSnapshot::try_from(
-        RevisionSnapshot::builder()
-            .entity_id("entry-019")
-            .entity_kind("knowledge_entry")
-            .extensions(Shared2::from(HashMap::new()))
-            .revision(1u64)
-            .schema_version(1u64)
-            .snapshot(
-                serde_json::from_value::<RevisionSnapshotSnapshot>(expected_entity)
-                    .expect("the stored payload is a snapshot entity"),
-            ),
-    )
-    .expect("the expected envelope builds");
-    assert!(
-        expect_ok(
-            revision_snapshots_equal_canonical(&replayed, &expected),
-            "canonicalize both snapshots"
-        ),
-        "the replay is byte-identical to the stored payload under RFC 8785"
+    assert_eq!(
+        serde_json::to_vec(
+            &serde_json::to_value(&replayed.snapshot).expect("the snapshot entity serializes")
+        )
+        .expect("the snapshot entity serializes"),
+        serde_json::to_vec(&expected_entity).expect("the stored payload serializes"),
+        "the replay is the stored payload plus its revision, byte for byte"
     );
 
     store.close().await;
     remove_database(&path);
+}
+
+/// The same pre-0.20 payload for `entry_id`, with a present empty `modules` member or none.
+fn legacy_payload(entry_id: &str, modules: Option<Value>) -> String {
+    let mut payload = json!({
+        "schema_version": 1,
+        "entry_id": entry_id,
+        "canonical_name": format!("{entry_id} name"),
+        "entry_type": "location",
+        "status": "confirmed",
+        "created_at": "2019-09-09T09:09:09.000000000Z",
+        "updated_at": "2019-09-09T09:09:09+00:00",
+        "body": { "summary": "stored before SPOKE 0.20" },
+        "extensions": { "mindcore": {} },
+    });
+    if let Some(modules) = modules {
+        payload["modules"] = modules;
+    }
+    payload.to_string()
+}
+
+/// A dedicated append advances the live payload without a checkpoint; the revision it replaced
+/// must still replay as the stored payload, timestamp spellings and `modules` presence included.
+#[tokio::test]
+async fn a_dedicated_append_keeps_the_pre_append_snapshot_faithful() {
+    for (label, entry_id, modules) in [
+        ("present-modules", "entry-legacy-present", Some(json!({}))),
+        ("absent-modules", "entry-legacy-absent", None),
+    ] {
+        let path = database_path(&format!("history-append-fidelity-{label}"));
+        remove_database(&path);
+        let root = path.with_extension("authority");
+        let store = MindStore::open(&tenant_database(&root))
+            .await
+            .expect("open the tenant's authority");
+        let shared = store.knowledge(KnowledgeScope::new("shared"));
+        let (_authorities, port, admitted) = served(&root).await;
+        let peer = principal("peer-a");
+
+        let payload = legacy_payload(entry_id, modules);
+        expect_ok(
+            shared
+                .put_knowledge_entry(entry_with(entry_id, REVISION_ONE), None)
+                .await,
+            "seed the legacy entry",
+        );
+        register_mind(&store.pool(), SHARED_SCOPE, "shared", entry_id).await;
+        sqlx::query(
+            "UPDATE knowledge_entries SET payload = ? WHERE collection = ? AND entry_id = ?",
+        )
+        .bind(&payload)
+        .bind("shared")
+        .bind(entry_id)
+        .execute(&store.pool())
+        .await
+        .expect("write the pre-0.20 payload");
+
+        let mut appended = store
+            .pool()
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .expect("begin the dedicated append");
+        match append_cognition(
+            &mut appended,
+            "shared",
+            entry_id,
+            1,
+            &belief(entry_id, "cog_one"),
+        )
+        .await
+        {
+            SpokeResult::Ok(assigned) => {
+                assert_eq!(assigned, 2, "{label}: the append advances one revision")
+            }
+            SpokeResult::Reject(reject) => {
+                panic!("{label}: the dedicated append was rejected: {reject:?}")
+            }
+        }
+        appended
+            .commit()
+            .await
+            .expect("commit the dedicated append");
+
+        let replayed = expect_ok(
+            port.get_history_snapshot(&peer, &admitted, "knowledge_entry", entry_id, 1)
+                .await,
+            "replay the pre-append revision",
+        );
+        let actual = serde_json::to_vec(
+            &serde_json::to_value(&replayed.snapshot).expect("the snapshot entity serializes"),
+        )
+        .expect("the snapshot entity serializes");
+        let mut expected: Value =
+            serde_json::from_str(&payload).expect("the stored payload is JSON");
+        expected["revision"] = json!(1);
+        assert_eq!(
+            actual,
+            serde_json::to_vec(&expected).expect("the stored payload serializes"),
+            "{label}: the pre-append revision replays as the stored payload"
+        );
+
+        store.close().await;
+        remove_database(&path);
+    }
 }
 
 #[tokio::test]
