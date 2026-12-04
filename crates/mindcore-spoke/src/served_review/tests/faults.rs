@@ -16,7 +16,8 @@ async fn a_publication_before_the_write_refuses_and_records_nothing() {
 
     let (arrived, mut reached) = unbounded_channel();
     let (release, parked) = unbounded_channel();
-    faults::arm(arrived, parked);
+    let root = fixture.park_root().await;
+    faults::arm(faults::WRITE, &root, arrived, parked);
     let reanchor = review.reanchor(&port, &caller, &request_scope, &document, &key, &target);
     let publish = async {
         let _ = reached.recv().await;
@@ -57,7 +58,8 @@ async fn a_publication_after_the_write_rolls_the_write_back() {
 
     let (arrived, mut reached) = unbounded_channel();
     let (release, parked) = unbounded_channel();
-    faults::arm_post_write(arrived, parked);
+    let root = fixture.park_root().await;
+    faults::arm(faults::POST_WRITE, &root, arrived, parked);
     let reanchor = review.reanchor(&port, &caller, &request_scope, &document, &key, &target);
     let publish = async {
         let _ = reached.recv().await;
@@ -98,7 +100,8 @@ async fn a_crash_rolls_back_the_claim_and_the_owner_write() {
 
     let (arrived, mut reached) = unbounded_channel();
     let (_release, parked) = unbounded_channel();
-    faults::arm_post_write(arrived, parked);
+    let root = fixture.park_root().await;
+    faults::arm(faults::POST_WRITE, &root, arrived, parked);
     let crash = tokio::time::timeout(
         std::time::Duration::from_millis(50),
         review.reanchor(&port, &caller, &request_scope, &document, &key, &target),
@@ -145,7 +148,8 @@ async fn a_finding_repaired_between_probe_and_guard_refuses_at_the_guard() {
 
     let (arrived, mut reached) = unbounded_channel();
     let (release, parked) = unbounded_channel();
-    faults::arm_before_guard(arrived, parked);
+    let root = fixture.park_root().await;
+    faults::arm(faults::BEFORE_GUARD, &root, arrived, parked);
     let reanchor = {
         let review = fixture.review();
         let port = fixture.port();
@@ -206,7 +210,8 @@ async fn a_tombstone_between_admission_and_the_written_probe_refuses() {
 
     let (arrived, mut reached) = unbounded_channel();
     let (release, parked) = unbounded_channel();
-    faults::arm_after_admission(arrived, parked);
+    let root = fixture.park_root().await;
+    faults::arm(faults::AFTER_ADMISSION, &root, arrived, parked);
     let replay = {
         let review = fixture.review();
         let port = fixture.port();
@@ -273,7 +278,7 @@ async fn a_stale_replays_metadata_row_cannot_outlive_the_delete_that_removed_it(
 
     let (arrived, mut reached) = unbounded_channel();
     let (release, parked) = unbounded_channel();
-    crate::entry::gate::faults::arm_metadata_park(arrived, parked);
+    crate::entry::gate::faults::arm_metadata_park(&replayed, arrived, parked);
     // The replay parks inside step 8, holding the fence, after reading the non-deleted head.
     let replay = {
         let fixture = Arc::clone(&fixture);
@@ -355,7 +360,8 @@ async fn a_gate_publication_waits_for_the_reanchors_transaction_and_lands_after_
 
     let (arrived, mut reached) = unbounded_channel();
     let (release, parked) = unbounded_channel();
-    faults::arm_after_finish(arrived, parked);
+    let root = fixture.park_root().await;
+    faults::arm(faults::AFTER_FINISH, &root, arrived, parked);
     let reanchor = {
         let review = fixture.review();
         let port = fixture.port();

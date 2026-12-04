@@ -758,15 +758,26 @@ pub async fn expired_intents_after(
 /// request's own reservation is a no-op, another request's reads `CLAIM_RESERVED`, and an
 /// occupied row names the document that already exists. Only an absent id becomes `reserved`, so
 /// no two requests can both believe they may create one document.
-/// Every `published` claim of this tenant, ordered so a pass walks the same ids twice.
+/// One page of this tenant's `published` claims, after `cursor` in `(collection, entry_id)` order.
 ///
 /// The claim is the authoritative list of documents the gate owns; the metadata row is their
-/// disclosure record, and a pass reconciles the two.
-pub async fn published_claims(pool: &sqlx::SqlitePool) -> SpokeResult<Vec<(String, String)>> {
+/// disclosure record, and a pass reconciles the two. The page is keyset-bounded like the release
+/// scan, so a pass reconciles at most `limit` documents and resumes from the last key it saw.
+pub async fn published_claims_after(
+    pool: &sqlx::SqlitePool,
+    cursor: Option<(&str, &str)>,
+    limit: i64,
+) -> SpokeResult<Vec<(String, String)>> {
+    let (collection, entry_id) = cursor.unwrap_or(("", ""));
     let rows: Result<Vec<(String, String)>, sqlx::Error> = sqlx::query_as(
-        "SELECT collection, entry_id FROM knowledge_claims WHERE state = 'published' \
-         ORDER BY collection, entry_id",
+        "SELECT collection, entry_id FROM knowledge_claims \
+         WHERE state = 'published' \
+           AND (collection > ?1 OR (collection = ?1 AND entry_id > ?2)) \
+         ORDER BY collection, entry_id LIMIT ?3",
     )
+    .bind(collection)
+    .bind(entry_id)
+    .bind(limit)
     .fetch_all(pool)
     .await;
     match rows {

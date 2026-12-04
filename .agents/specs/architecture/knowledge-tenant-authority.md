@@ -207,6 +207,15 @@ crash between I2 and step 8, or a row write that failed, is repaired by the next
 leaving the document unreadable to review. The re-run is idempotent (an existing row answers
 `KNOWLEDGE_ENTRY_ALREADY_EXISTS`) and touches no claim, head or receipt.
 
+**The pass repairs what no write will reach.** A document published before this row existed has no
+replay to repeat its step 8, so the 30 s sweeper pass walks the tenant's `published` claims — keyset
+order, bounded by `pass_budget`, resuming from the last key a pass reconciled — and runs the same
+fenced ensure/remove for each. It is the same pair of helpers, not a second writer: the fence holds
+the head read and the row write, so a concurrent publish and the pass cannot interleave. The pass
+reports `metadata_reconciled`, `metadata_skipped` (the fence was busy past its patience — ordinary
+contention, never a tenant failure) and `metadata_failures` (a row it could not write or remove), so
+the backfill is visible instead of silently deferred.
+
 **The head and the row are one serialized step.** A publish takes the publication fence for its Git
 move; step 8 takes the same fence and reads the head inside it, then writes or removes the row on that
 same transaction. Neither can be overtaken: a stale non-delete replay cannot recreate a deleted
@@ -386,9 +395,9 @@ grant statement beyond the Mind route:
 | `spec` | present | `reserved` by this `(principal, request_id)` | gate (replay branch: the receipt decides, §3.4) |
 | `spec` | present | `published` | gate (update or delete of the document) |
 | `spec` | present | absent | gate (create) |
-| other | present | `spec.`-prefixed id with an existing row, whatever its claim | the SQLite path unchanged (a seeded citation keeps writing) |
-| other | present | `spec.`-prefixed id, no row, entry type `spec`, claim `published` | the SQLite path unchanged (the document's metadata row) |
-| other | present | `spec.`-prefixed id, no row, any other claim or entry type | refuse `INVALID_INPUT {reason: "DOCUMENT_NAMESPACE_RESERVED"}` |
+| other | present | `spec.`-prefixed id, claim `legacy_occupied` | the SQLite path unchanged (a seeded citation keeps writing, whatever the incoming type) |
+| other | present | `spec.`-prefixed id, claim `published`, incoming entry type `spec` | the SQLite path unchanged (the document's metadata row) |
+| other | present | `spec.`-prefixed id, any other claim, or an incoming entry type other than `spec` | refuse `INVALID_INPUT {reason: "DOCUMENT_NAMESPACE_RESERVED"}` — an existing row does not widen the rule |
 | other | absent | any | the SQLite path unchanged |
 | other | present | any other id | the SQLite path unchanged |
 
@@ -407,8 +416,9 @@ total. Two clause notes:
   row writes no claim and moves no head, and the same id under `absent`, `reserved` or any other
   entry type is refused `DOCUMENT_NAMESPACE_RESERVED` exactly as before. Its one production writer
   is `entry::review::write_document_metadata`, which step 8 calls for every published document and
-  which is never reachable from a labelled put: §3.2 routes every `spec`-typed write to the gate, so
-  no wire request can create the row. It is not a knowledge row: the ordinary list and its bound
+  which the sweeper's tenant pass calls for every published claim, and which is never reachable from a
+  labelled put: §3.2 routes every `spec`-typed write to the gate, so no wire request can create the
+  row. It is not a knowledge row: the ordinary list and its bound
   count it out, and a document that is deleted loses it — a tombstone publish's step 8 removes the
   row, and a replay of an older non-delete request finds a tombstoned head and leaves it removed.
 

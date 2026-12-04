@@ -250,6 +250,14 @@ impl Fixture {
         crate::entry::gate::write(&self.pool, &self.store, &request).await
     }
 
+    /// The tenant's root, the identity every park in this fixture is keyed by.
+    pub(crate) async fn park_root(&self) -> String {
+        match self.authorities.for_tenant(TENANT).await {
+            SpokeResult::Ok(db) => db.repo_path.display().to_string(),
+            SpokeResult::Reject(reject) => panic!("the tenant's root: {reject:?}"),
+        }
+    }
+
     /// The id's claim state, as the tenant authority holds it.
     pub(crate) async fn claim_state(&self, entry_id: &str) -> Option<String> {
         sqlx::query_scalar(

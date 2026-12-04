@@ -1,99 +1,60 @@
-/// A one-shot park between the head check and the boundary write.
-///
-/// The test that proves the fence publishes a version while the call is parked, so it exercises a
-/// real publication inside the window rather than the refusal the pre-write check already covers.
-use std::sync::Mutex;
+//! One-shot parks for the re-anchor interleavings, scoped to the fixture that drives them.
+//!
+//! A park is keyed by its kind **and** the tenant's own repository root, so two tests running in
+//! parallel can never trigger each other's hook: the identity comes from the store the call is
+//! already using, never from a process-wide "current test".
+//!
+//! Release is on drop: the park consumes its entry and waits on the release channel, so a test that
+//! panics while a call is parked drops the sender end and the call continues instead of holding the
+//! process. Arming a key that already holds one replaces it, which drops the old receiver the same
+//! way.
+
+use std::collections::BTreeMap;
+use std::sync::{LazyLock, Mutex};
 
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 
-static PARK: Mutex<Option<(UnboundedSender<()>, UnboundedReceiver<()>)>> = Mutex::new(None);
-static PARK_POST_WRITE: Mutex<Option<(UnboundedSender<()>, UnboundedReceiver<()>)>> =
-    Mutex::new(None);
-static PARK_BEFORE_GUARD: Mutex<Option<(UnboundedSender<()>, UnboundedReceiver<()>)>> =
-    Mutex::new(None);
-static PARK_AFTER_ADMISSION: Mutex<Option<(UnboundedSender<()>, UnboundedReceiver<()>)>> =
-    Mutex::new(None);
-static PARK_AFTER_FINISH: Mutex<Option<(UnboundedSender<()>, UnboundedReceiver<()>)>> =
-    Mutex::new(None);
+/// What one armed park holds: the test's "arrived" sender and its release receiver.
+type Park = (UnboundedSender<()>, UnboundedReceiver<()>);
 
-/// Arm the next re-anchor's write: `arrived` fires when it is parked, `release` lets it go.
-pub(crate) fn arm(arrived: UnboundedSender<()>, release: UnboundedReceiver<()>) {
-    *PARK.lock().expect("the re-anchor park") = Some((arrived, release));
+/// Every armed park, keyed by `kind:root`.
+static PARKS: LazyLock<Mutex<BTreeMap<String, Park>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+/// The write itself: between the head check and the boundary write.
+pub(crate) const WRITE: &str = "write";
+/// Between the admission transaction and the probe.
+pub(crate) const AFTER_ADMISSION: &str = "after-admission";
+/// The guard's entry: after the probe and before the boundary's transaction opens.
+pub(crate) const BEFORE_GUARD: &str = "before-guard";
+/// The finish: after the record is written and before the boundary commits.
+pub(crate) const AFTER_FINISH: &str = "after-finish";
+/// The post-write head check.
+pub(crate) const POST_WRITE: &str = "post-write";
+
+fn entry(kind: &str, root: &str) -> String {
+    format!("{kind}:{root}")
 }
 
-/// Park the calling write when armed, once.
-pub(crate) async fn park() {
-    let taken = PARK.lock().expect("the re-anchor park").take();
-    let Some((arrived, mut release)) = taken else {
-        return;
-    };
-    let _ = arrived.send(());
-    let _ = release.recv().await;
-}
-
-/// Arm the next re-anchor between its admission transaction and its probe: `arrived` fires
-/// there, `release` lets it go.
-pub(crate) fn arm_after_admission(arrived: UnboundedSender<()>, release: UnboundedReceiver<()>) {
-    *PARK_AFTER_ADMISSION.lock().expect("the admission park") = Some((arrived, release));
-}
-
-/// Park the calling re-anchor after admission when armed, once.
-pub(crate) async fn park_after_admission() {
-    let taken = PARK_AFTER_ADMISSION
+/// Arm one park for `kind` at `root`; `arrived` fires when it is parked, `release` lets it go.
+pub(crate) fn arm(
+    kind: &str,
+    root: &str,
+    arrived: UnboundedSender<()>,
+    release: UnboundedReceiver<()>,
+) {
+    PARKS
         .lock()
-        .expect("the admission park")
-        .take();
-    let Some((arrived, mut release)) = taken else {
-        return;
-    };
-    let _ = arrived.send(());
-    let _ = release.recv().await;
+        .expect("the re-anchor parks")
+        .insert(entry(kind, root), (arrived, release));
 }
 
-/// Arm the next re-anchor's guard entry: `arrived` fires after its probe and before the
-/// transaction opens, `release` lets it go.
-pub(crate) fn arm_before_guard(arrived: UnboundedSender<()>, release: UnboundedReceiver<()>) {
-    *PARK_BEFORE_GUARD.lock().expect("the guard park") = Some((arrived, release));
-}
-
-/// Park the calling guard entry when armed, once.
-pub(crate) async fn park_before_guard() {
-    let taken = PARK_BEFORE_GUARD.lock().expect("the guard park").take();
-    let Some((arrived, mut release)) = taken else {
-        return;
-    };
-    let _ = arrived.send(());
-    let _ = release.recv().await;
-}
-
-/// Arm the next re-anchor's finish: `arrived` fires after its record is written and before the
-/// boundary commits, `release` lets it go.
-pub(crate) fn arm_after_finish(arrived: UnboundedSender<()>, release: UnboundedReceiver<()>) {
-    *PARK_AFTER_FINISH.lock().expect("the after-finish park") = Some((arrived, release));
-}
-
-/// Park the calling finish when armed, once.
-pub(crate) async fn park_after_finish() {
-    let taken = PARK_AFTER_FINISH
+/// Park the calling call at `kind` for `root` when armed, once.
+pub(crate) async fn park(kind: &str, root: &str) {
+    let taken = PARKS
         .lock()
-        .expect("the after-finish park")
-        .take();
-    let Some((arrived, mut release)) = taken else {
-        return;
-    };
-    let _ = arrived.send(());
-    let _ = release.recv().await;
-}
-
-/// Arm the next re-anchor's post-write head check: `arrived` fires after its put, `release` lets
-/// it go.
-pub(crate) fn arm_post_write(arrived: UnboundedSender<()>, release: UnboundedReceiver<()>) {
-    *PARK_POST_WRITE.lock().expect("the post-write park") = Some((arrived, release));
-}
-
-/// Park the calling post-write check when armed, once.
-pub(crate) async fn park_post_write() {
-    let taken = PARK_POST_WRITE.lock().expect("the post-write park").take();
+        .expect("the re-anchor parks")
+        .remove(&entry(kind, root));
     let Some((arrived, mut release)) = taken else {
         return;
     };

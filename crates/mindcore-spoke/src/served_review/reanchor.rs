@@ -85,9 +85,11 @@ impl MindReviewDecisions {
             None => return review_absent(document),
         }
         let reviewer = crate::principal_id(principal).to_owned();
+        #[cfg(test)]
+        let park_root = admitted.db.repo_path.display().to_string();
 
         #[cfg(test)]
-        faults::park_after_admission().await;
+        faults::park(faults::AFTER_ADMISSION, &park_root).await;
 
         // The probe: one immediate transaction answers the calls that write no owner row — a replay of
         // a written operation, and the finish of this operation's proven write — and rolls back for the
@@ -234,9 +236,11 @@ impl MindReviewDecisions {
         drop(probe);
 
         #[cfg(test)]
-        faults::park_before_guard().await;
+        faults::park(faults::BEFORE_GUARD, &park_root).await;
         let mut guard = ReanchorGuard {
             store: &admitted.store,
+            #[cfg(test)]
+            park_root,
             scope,
             document,
             key,
@@ -277,11 +281,14 @@ impl MindReviewDecisions {
     }
 }
 
-/// One re-anchor's own work inside the boundary's transaction: re-validate the operation, claim it,
-/// stamp the owner's anchor with the operation's generation, and record the written operation and its
-/// decision before the boundary commits.
+/// One re-anchor's own work inside the boundary's transaction: re-validate the operation (opening it
+/// when there is none), stamp the owner's anchor with the operation's generation, and mark it written
+/// with its decision before the boundary commits.
 struct ReanchorGuard<'a> {
     store: &'a GitDocumentStore,
+    /// The tenant's root, so this guard's parks are its own test's and no other's.
+    #[cfg(test)]
+    park_root: String,
     scope: &'a Scope,
     document: &'a DocumentRef,
     key: &'a FindingKey,
@@ -414,7 +421,7 @@ impl ScopedPutGuard for ReanchorGuard<'_> {
         }
         self.generation = Some(generation);
         #[cfg(test)]
-        faults::park().await;
+        faults::park(faults::WRITE, &self.park_root).await;
         SpokeResult::Ok(())
     }
 
@@ -424,7 +431,7 @@ impl ScopedPutGuard for ReanchorGuard<'_> {
         stored: &KnowledgeEntry,
     ) -> SpokeResult<()> {
         #[cfg(test)]
-        faults::park_post_write().await;
+        faults::park(faults::POST_WRITE, &self.park_root).await;
         // The two stores cannot share a transaction, so the head is read again after the write: a
         // publication that landed in between is answered by rolling the whole re-anchor back.
         if let SpokeResult::Reject(reject) =
@@ -460,7 +467,7 @@ impl ScopedPutGuard for ReanchorGuard<'_> {
         self.revision = Some(revision);
         self.decision = Some(decision);
         #[cfg(test)]
-        faults::park_after_finish().await;
+        faults::park(faults::AFTER_FINISH, &self.park_root).await;
         SpokeResult::Ok(())
     }
 }

@@ -119,19 +119,26 @@ pub(crate) mod faults {
         tokio::sync::mpsc::UnboundedSender<()>,
         tokio::sync::mpsc::UnboundedReceiver<()>,
     );
-    static PARK: LazyLock<Mutex<Option<Park>>> = LazyLock::new(|| Mutex::new(None));
+    static PARKS: LazyLock<Mutex<std::collections::BTreeMap<String, Park>>> =
+        LazyLock::new(|| Mutex::new(std::collections::BTreeMap::new()));
 
-    /// Arm the next step 8: `arrived` fires after the head read, `release` lets it go.
+    /// Arm the next step 8 of `root`'s tenant: `arrived` fires after the head read, `release` lets it
+    /// go. The key is the store's own root, so two tests in one process cannot trigger each other.
     pub(crate) fn arm_metadata_park(
+        root: &str,
         arrived: tokio::sync::mpsc::UnboundedSender<()>,
         release: tokio::sync::mpsc::UnboundedReceiver<()>,
     ) {
-        *PARK.lock().expect("the metadata park") = Some((arrived, release));
+        PARKS
+            .lock()
+            .expect("the metadata park")
+            .insert(root.to_string(), (arrived, release));
     }
 
-    /// Park the calling step 8 when armed, once.
-    pub(crate) async fn park_metadata() {
-        let taken = PARK.lock().expect("the metadata park").take();
+    /// Park the calling step 8 of `root` when armed, once. A test that panics while a call is parked
+    /// drops its sender, so the park returns instead of holding the process.
+    pub(crate) async fn park_metadata(root: &str) {
+        let taken = PARKS.lock().expect("the metadata park").remove(root);
         let Some((arrived, mut release)) = taken else {
             return;
         };
@@ -345,7 +352,7 @@ async fn steps(
                 // A replay is the repair path: a call that committed its receipt and then lost the
                 // process — or whose metadata row write failed — answers the same receipt and
                 // re-runs step 8 here.
-                ensure_metadata_for(pool, store, &answer).await;
+                ensure_metadata_for(pool, store, request.request_id, &answer).await;
                 return SpokeResult::Ok(answer);
             }
         }
@@ -598,16 +605,21 @@ async fn steps(
     // ensures one. It runs after I2 — the claim is `published` only then — and outside the
     // publication fence: the row write takes the tenant's write lock, which the fence held for the
     // Git move.
-    ensure_metadata_rows(pool, store, &outcomes).await;
+    ensure_metadata_rows(pool, store, &outcomes, request.request_id).await;
     SpokeResult::Ok(outcome_receipt(state, outcomes))
 }
 
 /// Step 8 for a receipt that already carries outcomes: the publish is the first write, every replay
 /// after it is the repair.
-async fn ensure_metadata_for(pool: &SqlitePool, store: &GitDocumentStore, receipt: &Receipt) {
+async fn ensure_metadata_for(
+    pool: &SqlitePool,
+    store: &GitDocumentStore,
+    request_id: &str,
+    receipt: &Receipt,
+) {
     match receipt {
         Receipt::Committed(outcomes) | Receipt::Incomplete(outcomes) => {
-            ensure_metadata_rows(pool, store, outcomes).await;
+            ensure_metadata_rows(pool, store, outcomes, request_id).await;
         }
         Receipt::InFlight | Receipt::Unknown => {}
     }
@@ -621,26 +633,66 @@ async fn ensure_metadata_for(pool: &SqlitePool, store: &GitDocumentStore, receip
 /// acquire would wait on the connection the fence holds. Idempotent by construction: a live head
 /// writes the row (an existing one answers `KNOWLEDGE_ENTRY_ALREADY_EXISTS`), a tombstoned or absent
 /// one removes it.
+/// What one document's metadata reconciliation did, so a background pass can report it instead of
+/// deferring silently.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reconciled {
+    /// The row was created, confirmed or removed.
+    Done,
+    /// The fence was busy past the caller's patience: the document waits for the next pass.
+    Skipped,
+    /// The head or the row could not be read or written: one document's refusal, retried next pass.
+    Failed,
+}
+
 pub(crate) async fn reconcile_document_metadata(
     pool: &SqlitePool,
     store: &GitDocumentStore,
     collection: &str,
     entry_id: &str,
-) {
+    wait: super::sweep::FenceWait,
+    key: &str,
+) -> Reconciled {
     let document = DocumentRef {
         collection: collection.to_string(),
         entry_id: entry_id.to_string(),
     };
-    let mut fence = match publish_fence(pool).await {
-        SpokeResult::Ok(fence) => fence,
-        SpokeResult::Reject(_) => return,
+    // A caller that owes an answer waits; the background pass waits the same patience its
+    // settlement does and leaves this document to the next pass, so a held fence never stalls the
+    // pass or the daemon's shutdown.
+    let mut fence = match wait {
+        super::sweep::FenceWait::Wait => match publish_fence(pool).await {
+            SpokeResult::Ok(fence) => fence,
+            SpokeResult::Reject(_) => return Reconciled::Failed,
+        },
+        super::sweep::FenceWait::Skip => {
+            // The pass waits the same patience its settlement does and then leaves the document for
+            // the next pass: a held fence never stalls the daemon, and the single connection is
+            // never queued behind indefinitely.
+            match tokio::time::timeout(super::sweep::SETTLEMENT_FENCE_WAIT, publish_fence(pool))
+                .await
+            {
+                Ok(SpokeResult::Ok(fence)) => fence,
+                Ok(SpokeResult::Reject(_)) => return Reconciled::Failed,
+                Err(_) => return Reconciled::Skipped,
+            }
+        }
     };
     let head = match store.head(&document).await {
         Ok(head) => head,
-        Err(_) => return,
+        Err(_) => return Reconciled::Failed,
     };
+    // The key is the caller's own synchronization identity — a write's request id, the pass's
+    // tenant root — so a test's park is never met by another test's call.
     #[cfg(test)]
-    faults::park_metadata().await;
+    faults::park_metadata(key).await;
+    #[cfg(not(test))]
+    let _ = key;
+    if !entry_id.starts_with(super::split::DOCUMENT_PREFIX) {
+        // Only a reserved-prefix document carries a metadata row: a claim on any other id owes none,
+        // and there is nothing here to create or remove.
+        return Reconciled::Done;
+    }
     let deleted = head.as_ref().is_none_or(|head| head.deleted);
     let refused = if deleted {
         matches!(
@@ -648,20 +700,32 @@ pub(crate) async fn reconcile_document_metadata(
             SpokeResult::Reject(_)
         )
     } else {
-        matches!(
-            super::review::write_document_metadata_in(
-                &mut fence,
-                collection,
-                document_metadata_entry(entry_id),
-            )
-            .await,
-            SpokeResult::Reject(_)
+        // A row that is already there is this document's earlier record — the idempotent answer every
+        // pass after the first meets — never a failure.
+        match super::review::write_document_metadata_in(
+            &mut fence,
+            collection,
+            document_metadata_entry(entry_id),
         )
+        .await
+        {
+            SpokeResult::Ok(_) => false,
+            SpokeResult::Reject(reject)
+                if reject.code == SpokeRejectCode::KnowledgeEntryAlreadyExists =>
+            {
+                false
+            }
+            SpokeResult::Reject(_) => true,
+        }
     };
     // A row that could not be written leaves the fence to roll back and the next pass or replay to
     // repair; the publish this call made is already the answer it owes.
-    if !refused {
-        let _ = fence.commit().await;
+    if refused {
+        return Reconciled::Failed;
+    }
+    match fence.commit().await {
+        Ok(()) => Reconciled::Done,
+        Err(_) => Reconciled::Failed,
     }
 }
 
@@ -673,9 +737,22 @@ pub(crate) async fn reconcile_document_metadata(
 /// one that creates; a row that still cannot be written is the next write's to ensure, because this
 /// call's receipt is committed and is the answer it owes. A tombstone keeps none: the document is
 /// deleted, and its disclosure record would outlive it.
-async fn ensure_metadata_rows(pool: &SqlitePool, store: &GitDocumentStore, outcomes: &[Outcome]) {
+async fn ensure_metadata_rows(
+    pool: &SqlitePool,
+    store: &GitDocumentStore,
+    outcomes: &[Outcome],
+    request_id: &str,
+) {
     for outcome in outcomes.iter().filter(|outcome| outcome.published) {
-        reconcile_document_metadata(pool, store, &outcome.collection, &outcome.entry_id).await;
+        let _ = reconcile_document_metadata(
+            pool,
+            store,
+            &outcome.collection,
+            &outcome.entry_id,
+            super::sweep::FenceWait::Wait,
+            request_id,
+        )
+        .await;
     }
 }
 
@@ -1019,7 +1096,7 @@ async fn settle_receipt(
     let answer = receipt::receipt(pool, store, request.principal_id, request.request_id).await;
     // The receipt a decided batch answers owes the same rows a fresh publish does.
     if let SpokeResult::Ok(receipt) = &answer {
-        ensure_metadata_for(pool, store, receipt).await;
+        ensure_metadata_for(pool, store, request.request_id, receipt).await;
     }
     answer
 }
@@ -2452,6 +2529,149 @@ mod tests {
             .expect("the cleaning pass");
         assert_eq!(report.failures, 0, "{report:?}");
         assert_eq!(row("spec.a").await, 0, "the pass removed the leftover row");
+    }
+
+    // A held fence is ordinary contention for the background pass: the backfill waits the same
+    // patience the settlement does, leaves the document for the next pass, and returns — it never
+    // queues behind a writer or a shutdown.
+    #[tokio::test]
+    async fn a_held_fence_leaves_the_backfill_to_the_next_sweep_pass() {
+        let fixture = fixture().await;
+        let request = GateRequest {
+            principal_id: PRINCIPAL,
+            session_id: SESSION,
+            request_id: "req-held-fence",
+            request_digest: &digest(61),
+            tool: "knowledge-port",
+            targets: vec![target("spec.a", None, &document(PATH_A, "part", "A."))],
+            dependencies: None,
+            lease_expires_at: LEASE,
+        };
+        expect_ok(gate(&fixture, &request).await, "the create");
+        sqlx::query("DELETE FROM knowledge_entries WHERE collection = ? AND entry_id = 'spec.a'")
+            .bind(COLLECTION)
+            .execute(&fixture.db.pool)
+            .await
+            .expect("the removed row");
+        let row = || {
+            let pool = fixture.db.pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT COUNT(*) FROM knowledge_entries WHERE collection = ? AND entry_id = 'spec.a'",
+                )
+                .bind(COLLECTION)
+                .fetch_one(&pool)
+                .await
+                .expect("the row count")
+            }
+        };
+        assert_eq!(row().await, 0);
+
+        let sweeper = crate::entry::sweep::Sweeper::new(
+            Arc::clone(&fixture.authorities),
+            Arc::clone(&fixture.repos),
+            std::time::Duration::from_secs(600),
+            64,
+        );
+        // The guard a row-writing face holds while it reads a head and commits against it.
+        let fence = expect_ok(
+            super::publish_fence(&fixture.db.pool).await,
+            "the publication fence",
+        );
+        let report = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            sweeper.run_pass(&|| false),
+        )
+        .await
+        .expect("the pass answers its stop watch instead of queueing on the fence")
+        .expect("the pass");
+        assert_eq!(report.failures, 0, "{report:?}");
+        drop(fence);
+        assert_eq!(row().await, 0, "the held document waits for the next pass");
+
+        let report = sweeper.run_pass(&|| false).await.expect("the next pass");
+        assert_eq!(report.failures, 0, "{report:?}");
+        assert_eq!(row().await, 1, "the next pass backfills it");
+    }
+
+    // The backfill walks published claims by key, one budget at a time: a pass never scans the whole
+    // tenant and never restarts from the first document, so the single connection is not held for an
+    // unbounded time and later documents still get their turn.
+    #[tokio::test]
+    async fn the_sweep_backfills_one_budget_of_documents_per_pass() {
+        let fixture = fixture().await;
+        for (index, (entry_id, path)) in [
+            ("spec.a", "docs/spec.a"),
+            ("spec.b", "docs/spec.b"),
+            ("spec.c", "docs/spec.c"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let request = GateRequest {
+                principal_id: PRINCIPAL,
+                session_id: SESSION,
+                request_id: ["req-budget-a", "req-budget-b", "req-budget-c"][index],
+                request_digest: &digest(70 + index as u8),
+                tool: "knowledge-port",
+                targets: vec![target(entry_id, None, &document(path, "part", "A."))],
+                dependencies: None,
+                lease_expires_at: LEASE,
+            };
+            expect_ok(gate(&fixture, &request).await, "the create");
+        }
+        let rows = || {
+            let pool = fixture.db.pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT COUNT(*) FROM knowledge_entries \
+                     WHERE collection = ? AND json_extract(payload, '$.entry_type') = 'spec'",
+                )
+                .bind(COLLECTION)
+                .fetch_one(&pool)
+                .await
+                .expect("the row count")
+            }
+        };
+        sqlx::query("DELETE FROM knowledge_entries WHERE collection = ?")
+            .bind(COLLECTION)
+            .execute(&fixture.db.pool)
+            .await
+            .expect("the removed rows");
+        assert_eq!(rows().await, 0);
+
+        let sweeper = crate::entry::sweep::Sweeper::new(
+            Arc::clone(&fixture.authorities),
+            Arc::clone(&fixture.repos),
+            std::time::Duration::from_secs(600),
+            1,
+        );
+        for expected in 1..=3 {
+            let report = sweeper.run_pass(&|| false).await.expect("the pass");
+            assert_eq!(report.failures, 0, "{report:?}");
+            assert_eq!(
+                report.metadata_reconciled, 1,
+                "one budget per pass, and the pass resumes from the last key: {report:?}"
+            );
+            assert_eq!(
+                rows().await,
+                expected,
+                "each pass backfills the next document"
+            );
+        }
+        // The pass after the last document finds the keys exhausted and clears its cursor; the pass
+        // after that starts over, and every row it meets is already right.
+        let report = sweeper
+            .run_pass(&|| false)
+            .await
+            .expect("the finishing pass");
+        assert_eq!(report.metadata_reconciled, 0, "the scan reached the end");
+        let report = sweeper
+            .run_pass(&|| false)
+            .await
+            .expect("the restarting pass");
+        assert_eq!(report.metadata_reconciled, 1, "the scan starts over");
+        assert_eq!(rows().await, 3, "a restart rewrites nothing");
     }
 
     // I-000257: the head-at-commit regression across the production gate and the production

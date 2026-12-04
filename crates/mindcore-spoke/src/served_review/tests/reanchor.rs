@@ -14,7 +14,8 @@ async fn a_second_call_waits_for_the_holder_and_then_answers_its_receipt() {
 
     let (arrived, mut reached) = unbounded_channel();
     let (release, parked) = unbounded_channel();
-    faults::arm(arrived, parked);
+    let root = fixture.park_root().await;
+    faults::arm(faults::WRITE, &root, arrived, parked);
     let first = {
         let review = fixture.review();
         let port = fixture.port();
@@ -321,7 +322,8 @@ async fn a_withdrawal_before_the_boundary_leaves_no_mutation() {
 
     let (arrived, mut reached) = unbounded_channel();
     let (release, parked) = unbounded_channel();
-    faults::arm_before_guard(arrived, parked);
+    let root = fixture.park_root().await;
+    faults::arm(faults::BEFORE_GUARD, &root, arrived, parked);
     let reanchor = review.reanchor(&port, &caller, &request_scope, &document, &key, &target);
     let withdraw = async {
         let _ = reached.recv().await;
@@ -358,7 +360,8 @@ async fn two_reviewers_probing_before_the_operation_exists_leave_one_operation()
 
     let (arrived, mut reached) = unbounded_channel();
     let (release, parked) = unbounded_channel();
-    faults::arm_before_guard(arrived, parked);
+    let root = fixture.park_root().await;
+    faults::arm(faults::BEFORE_GUARD, &root, arrived, parked);
     let caller = principal();
     let request_scope = scope();
     let first = review.reanchor(&port, &caller, &request_scope, &document, &key, &target);

@@ -223,9 +223,9 @@ review decision plus one ordinary write, and the whole call is one guarded trans
    operation and re-validates its reviewer, owner and target against the call; re-checks the caller's
    grant, the Mind's read set, the document's disclosure and (on a fresh operation) the finding's
    evidence in that transaction; requires the target to be the head and to carry the section it names;
-   claims the operation; and stamps the owner's anchor with the operation's generation. `after` reads
-   the head again, marks the operation `written` and records the decision. A refusal anywhere rolls
-   the claim, the owner write and the decision back together.
+   and stamps the owner's anchor with the operation's generation. `after` reads the head again, marks
+   the operation `written` and records the decision in the same transaction. A refusal anywhere rolls
+   the owner write and the decision back together.
 
 **A replay is bound to its document.** The key names the document as well as the owner, so a call
 admitted for one document can never answer another's recorded operation, and the probe re-makes the
@@ -240,13 +240,16 @@ owner repairing its anchor, or a lineage successor acquiring the section a `line
 finding named — refuses instead of recording a decision on it. A recorded operation is its own
 evidence; only a new one needs the recompute.
 
-**Ownership and identity.** The operation carries a generation (stamped on the anchor, so only an
-anchor that names the target *and* carries it is this operation's write) and a per-claim fencing token
-(`finish` compares it). The operation is opened only while the finding is still evidence of the
-document, so a forged key cannot open one; a caller whose probe saw no operation cannot consume the one
-another caller opened (`REANCHOR_OWNED_ELSEWHERE`, `REANCHOR_RECORDED`); an anchor that names the
-target with no operation behind it refuses (`ALREADY_AT_TARGET`); and a completed replay answers its
-receipt without rewriting an existing decision, a manual one included.
+**Ownership and identity.** The operation carries a generation, stamped on the anchor, so only an
+anchor that names the target *and* carries it is this operation's write; a written operation also
+records the revision its boundary write settled at. There are two states, `pending` and `written`,
+and one transaction: `before` opens the operation (or re-reads the one it already has), `after` marks
+it written and records the decision, and a crash or a refusal leaves neither. The operation is opened
+only while the finding is still evidence of the document, so a forged key cannot open one; a caller
+whose probe saw no operation cannot consume the one another caller opened
+(`REANCHOR_OWNED_ELSEWHERE`, `REANCHOR_RECORDED`); an anchor that names the target with no operation
+behind it refuses (`ALREADY_AT_TARGET`); and a completed replay answers its receipt without rewriting
+an existing decision, a manual one included.
 
 **The Git head and the SQLite row share one lock.** The re-anchor's guarded transaction holds the
 tenant's `BEGIN IMMEDIATE`, and the document publish gate takes the same transaction across its Git
@@ -378,6 +381,19 @@ binding does not depend on a ref that publication cleans up.
   decisions and absent from the drop list. It ships as its final shape — `pending` and `written`
   only, the operation's `generation`, and the owner-shape `CHECK`s per kind — because no release
   carries the earlier intermediate columns; `0017` and `0018` never ship.
+  **Pre-release API decision (owner, M23 wp2).** The statement API's `Writing` state, its
+  `claim_token`, `attempted_at`, `claim_reanchor`, the token argument of `finish_reanchor`, and the
+  review face's lease/takeover refusals were removed outright. They were unreachable — the boundary
+  owns the transaction, so a write and its decision commit together — and no release carries them, so
+  there is no compatibility guarantee and no migration to preserve them.
+
+  **The pass repairs the gap on its own.** The 30 s sweeper pass walks the tenant's `published`
+  claims (keyset, bounded by `pass_budget`, resuming from the last key) and runs the same fenced
+  ensure/remove for each, so a document published before this row existed — or one whose row a crash
+  between I2 and step 8 lost — gets its disclosure record without waiting for another write. The
+  report counts what it did (`metadata_reconciled`, `metadata_skipped` for a busy fence,
+  `metadata_failures` for a row it could not write); ordinary contention is a skip, never a tenant
+  failure.
 
 The two migrations stay separable. `0006` references no projection row by foreign key and names a
 document only by `(collection, entry_id, version)`; the tenant pool opens with `foreign_keys(true)`

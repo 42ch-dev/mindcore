@@ -19,15 +19,16 @@
 //! (`ScopedKnowledgeTx::put_scoped_knowledge_entry_guarded`: the caller's grant, the route, the
 //! disclosure predicate and the revision fence, the same body the served put runs), and records the
 //! `reanchored` decision on the finding's own key, all inside one `BEGIN IMMEDIATE` transaction that
-//! also holds the operation's claim. A second re-anchor cannot enter until that transaction commits,
-//! and a crash or a refusal rolls the claim, the owner write and the decision back together. The
-//! write's own answer (the row and the revision it settled at) is its receipt.
+//! also holds the operation row. A second re-anchor cannot enter until that transaction commits, and
+//! a crash or a refusal rolls the owner write and the decision back together. The write's own answer
+//! (the row and the revision it settled at) is its receipt.
 //!
 //! Three facts hold the operation together. The owner must be a row the scope may write (the Mind's
 //! registered collection); the document head is checked before the write and again after it, so a
 //! concurrent publication is either seen first or compensated, never cited as the head; and the
-//! operation is recorded in `finding_reanchor_operations` before the write, so a replay is answered
-//! from that record rather than from an anchor that happens to already name the target.
+//! operation is recorded in `finding_reanchor_operations` with the write, so a replay is answered
+//! from that record rather than from an anchor that happens to already name the target: `pending`
+//! while the boundary's transaction is open, `written` with the revision and the decision.
 //!
 //! An owner whose anchor cannot be rewritten through an ordinary boundary refuses by name: a
 //! Cognition record is append-only, so its anchor is fixed once committed, and the honest answers

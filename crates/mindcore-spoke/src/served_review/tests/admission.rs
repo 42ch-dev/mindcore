@@ -109,7 +109,8 @@ async fn a_grant_withdrawn_after_admission_refuses_before_the_probe_writes() {
 
     let (arrived, mut reached) = unbounded_channel();
     let (release, parked) = unbounded_channel();
-    faults::arm_after_admission(arrived, parked);
+    let root = fixture.park_root().await;
+    faults::arm(faults::AFTER_ADMISSION, &root, arrived, parked);
     let reanchor = {
         let review = fixture.review();
         let port = fixture.port();
@@ -595,6 +596,38 @@ async fn a_replay_restores_a_metadata_row_the_publish_committed() {
     );
     transaction.rollback().await.expect("end the read");
     assert!(admitted, "review admission sees the document again");
+}
+
+/// An existing row does not widen the writer: under a published document's id the shared writer admits
+/// only the reserved `spec` type, even though the metadata row is already there.
+#[tokio::test]
+async fn an_existing_published_row_does_not_let_another_type_through_the_shared_writer() {
+    use mindcore_sqlite::DOCUMENT_NAMESPACE_RESERVED;
+
+    let fixture = Fixture::open().await;
+    assert_eq!(
+        fixture.rows_of("spec.source").await,
+        1,
+        "the publish seated the row"
+    );
+    let entry = fixture.metadata_entry("spec.source", "claim");
+    let mut transaction = fixture.pool.begin().await.expect("begin the write");
+    let refused = expect_refused(
+        mindcore_sqlite::write_entry(&mut transaction, &fixture.collection, entry, None).await,
+        "a dynamic row under a published document's id",
+    );
+    assert_eq!(refused.code, SpokeRejectCode::InvalidInput, "{refused:?}");
+    assert_eq!(reason_of(&refused), DOCUMENT_NAMESPACE_RESERVED);
+    transaction.rollback().await.expect("roll the write back");
+    assert_eq!(
+        fixture.rows_of("spec.source").await,
+        1,
+        "the refused row did not land"
+    );
+    assert_eq!(
+        fixture.claim_state("spec.source").await.as_deref(),
+        Some("published")
+    );
 }
 
 /// The metadata entry's whole surface: a `published` claim admits the document's own `spec` row
