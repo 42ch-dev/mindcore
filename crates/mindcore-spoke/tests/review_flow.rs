@@ -90,53 +90,53 @@ impl Harness {
             store,
             collection,
         };
-        harness.publish(&bytes("alpha body", "beta body")).await;
+        // The production order: activate the empty tenant, publish v1 and v2 through the gate, and let
+        // the publish seat the disclosure record review admission reads.
+        expect_ok(
+            mindcore_spoke::entry::activation::activate(&harness.pool).await,
+            "the tenant's activation",
+        );
         harness
-            .publish(&bytes("alpha body, revised", "beta body"))
+            .gate_publish("req-v1", None, bytes("alpha body", "beta body"))
             .await;
         harness
-            .seed_document(&harness.collection, "spec.source", None, None)
+            .gate_publish("req-v2", Some(1), bytes("alpha body, revised", "beta body"))
             .await;
         harness
     }
 
-    /// One live disclosure row for a document: without one the document is not admitted at all, and
-    /// `owner-private` discloses it to its owner alone.
-    async fn seed_document(
-        &self,
-        collection: &str,
-        entry_id: &str,
-        disclosure: Option<&str>,
-        owner: Option<&str>,
-    ) {
-        use spoke_schemas::knowledge_entry::{KnowledgeEntryDisclosure, KnowledgeEntryOwner};
-        use std::str::FromStr;
-
-        let entry = KnowledgeEntry {
-            adoption_anchor: None,
-            body: KnowledgeEntryBody::default(),
-            canonical_name: KnowledgeEntryCanonicalName::try_from(entry_id.to_owned())
-                .expect("a canonical name"),
-            created_at: None,
-            disclosure: disclosure
-                .map(|value| KnowledgeEntryDisclosure::from_str(value).expect("a disclosure")),
-            entry_id: entry_id.to_owned(),
-            entry_type: "spec".to_owned(),
-            extensions: Default::default(),
-            modules: Default::default(),
-            owner: owner.map(|value| KnowledgeEntryOwner::try_from(value).expect("an owner")),
-            revision: None,
-            schema_version: std::num::NonZeroU64::new(1).expect("a non-zero schema"),
-            source_anchor: None,
-            status: "confirmed".to_owned(),
-            updated_at: None,
+    /// One document write through the production gate, the same entry the served writes use.
+    async fn gate_publish(&self, request_id: &str, base: Option<u64>, body: Vec<u8>) -> u64 {
+        let hex: String = request_id
+            .bytes()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let digest: String = format!("{hex:0<64}").chars().take(64).collect();
+        let request = mindcore_spoke::entry::gate::GateRequest {
+            principal_id: OWNER,
+            session_id: "1733020800000000000-1",
+            request_id,
+            request_digest: &digest,
+            tool: "knowledge-port",
+            targets: vec![mindcore_spoke::entry::gate::Target {
+                collection: self.collection.clone(),
+                entry_id: "spec.source".to_owned(),
+                base,
+                bytes: body,
+            }],
+            dependencies: None,
+            lease_expires_at: "2030-01-01T00:00:00.000000000Z",
         };
-        let mut tx = self.pool.begin().await.expect("begin the disclosure row");
-        expect_ok(
-            mindcore_sqlite::write_entry(&mut tx, collection, entry, None).await,
-            "the disclosure row",
+        let receipt = expect_ok(
+            mindcore_spoke::entry::gate::write(&self.pool, &self.store, &request).await,
+            "the gate publish",
         );
-        tx.commit().await.expect("commit the disclosure row");
+        match receipt {
+            mindcore_spoke::entry::receipt::Receipt::Committed(outcomes) => {
+                outcomes[0].version.expect("a published version")
+            }
+            other => panic!("the gate publish did not commit: {other:?}"),
+        }
     }
 
     /// The served review face over this harness's authority and document-store caches.
@@ -153,11 +153,6 @@ impl Harness {
             routed.clone(),
             routed,
         )
-    }
-
-    async fn publish(&self, body: &[u8]) -> u64 {
-        self.publish_in(&self.collection.clone(), "spec.source", body)
-            .await
     }
 
     /// Publishes one document's next head in an explicit collection.
@@ -1004,9 +999,8 @@ async fn a_document_outside_the_read_set_has_no_review_state() {
     harness
         .publish_in(elsewhere, "spec.source", &bytes("alpha body", "beta body"))
         .await;
-    harness
-        .seed_document(elsewhere, "spec.source", None, None)
-        .await;
+    // The refusal under test is the read set's, which precedes any admission: the foreign document
+    // needs no disclosure record of its own.
     harness
         .seed_owner_in(elsewhere, "ke_other", &anchor_of(elsewhere, 1))
         .await;
