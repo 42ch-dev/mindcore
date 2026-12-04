@@ -172,9 +172,10 @@ indexed `(collection, path, entry_id)` range over the requested container's subt
 range, the keyset is `(path, entry_id)`, and rows are paged in bounded raw windows whose disclosure
 is applied after the page, so hidden children neither fill a requested window nor stop the scan
 before a later admitted child. The card's exact child count and kind aggregate over the container's
-**direct admitted children** once per container call — O(direct children), not the page or the
-collection; a container with very many children pays that aggregate until maintained per-container
-metadata replaces it.
+**direct admitted children**, but deriving that set scans the container's indexed subtree and filters
+deep paths, so one container call costs O(subtree entries) — the page rows themselves remain
+bounded windows, and no whole-collection scan occurs. A container with a very large subtree pays
+that scan until maintained per-container metadata replaces it.
 
 **The peer learns the features at hello.** A composed knowledge face writes
 `extensions.mindcore.features` into the manifest it signs: `knowledge.view_levels`,

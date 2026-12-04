@@ -2979,6 +2979,26 @@ async fn a_truncated_outline_resumes_at_the_pinned_version() {
             .all(|section| section["handle"]["version"] == json!(advertised)),
         "every resumed handle stays on the pinned version"
     );
+    let resumed_item = listed(&resumed, "spec.big");
+    assert_eq!(
+        resumed_item.revision,
+        Some(advertised),
+        "the first continuation's item stays on the pinned version"
+    );
+    assert_eq!(
+        resumed_item.canonical_name.as_str(),
+        "docs/spec.big.md",
+        "the first continuation names the pinned version, not the head's renamed path"
+    );
+    assert_eq!(
+        resumed_item.body.summary.as_deref(),
+        Some("the big document"),
+        "the first continuation carries the pinned version's summary"
+    );
+    assert!(
+        resumed_item.body.tags.is_empty(),
+        "the first continuation carries the pinned version's tags, not the head's"
+    );
 
     let layered = expect_ok(
         port.layered_read(&bound_scope(READER, MIND)).await,
