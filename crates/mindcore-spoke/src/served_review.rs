@@ -1421,6 +1421,8 @@ mod tests {
     use sqlx::SqlitePool;
 
     use super::*;
+    use crate::entry::gate::{GateRequest, Target};
+    use crate::entry::receipt::Receipt;
     use crate::entry::TenantRepos;
     use crate::{NoGuard, ScopedKnowledgeBoundary};
     use async_trait::async_trait;
@@ -1430,10 +1432,21 @@ mod tests {
     const TENANT: &str = "acme";
     const MIND: &str = "spc_wren";
     const OWNER: &str = "p_reviewer";
+    /// The gate's attribution, and a lease far enough out that no test races it.
+    const SESSION: &str = "1733020800000000000-1";
+    const TOOL: &str = "knowledge-port";
+    const LEASE: &str = "2030-01-01T00:00:00.000000000Z";
 
-    fn bytes(alpha: &str) -> Vec<u8> {
+    /// A request identity no other write in this run holds.
+    fn request_identity() -> (String, String) {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let ordinal = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        (format!("req-{ordinal}"), format!("{ordinal:064x}"))
+    }
+
+    fn bytes(entry_id: &str, alpha: &str) -> Vec<u8> {
         format!(
-            "---\ncanonical_path: docs/spec.source\nsummary: Fence fixture\n---\n\n\
+            "---\ncanonical_path: docs/{entry_id}\nsummary: Fence fixture\n---\n\n\
              # Fence Fixture\n\n## Alpha {{#alpha kind=note}}\n\n{alpha}\n"
         )
         .into_bytes()
@@ -1492,9 +1505,19 @@ mod tests {
                 store,
                 collection: knowledge_collection_of(&MindId::new(MIND)),
             };
-            fixture.publish(&bytes("alpha body")).await;
-            fixture.publish(&bytes("alpha body, revised")).await;
+            fixture
+                .publish_unfenced(&bytes("spec.source", "alpha body"))
+                .await;
+            fixture
+                .publish_unfenced(&bytes("spec.source", "alpha body, revised"))
+                .await;
+            // The row exists before activation, so the seed claims `spec.source` `legacy_occupied`:
+            // a `spec.` id a SQLite row owns is never in the gate's inventory.
             fixture.seed_document().await;
+            match crate::entry::activation::activate(&fixture.pool).await {
+                SpokeResult::Ok(_) => {}
+                SpokeResult::Reject(reject) => panic!("the tenant's activation: {reject:?}"),
+            }
             fixture
         }
 
@@ -1527,7 +1550,9 @@ mod tests {
             tx.commit().await.expect("commit the disclosure row");
         }
 
-        async fn publish(&self, body: &[u8]) {
+        /// One head written straight to the repository, taking no publication fence: the
+        /// non-cooperating writer the re-anchor's own head checks defend against.
+        async fn publish_unfenced(&self, body: &[u8]) {
             let document = self.document();
             let attempt = self.store.begin_attempt().await.expect("an attempt");
             let head = self
@@ -1551,6 +1576,46 @@ mod tests {
                 .publish(&attempt, &staged)
                 .await
                 .expect("a published head");
+        }
+
+        /// One write through the production gate: the publication fence, the publish and the
+        /// settlement are the gate's own.
+        async fn gate_publish(
+            &self,
+            targets: Vec<(&str, Option<u64>, Vec<u8>)>,
+        ) -> SpokeResult<Receipt> {
+            let (request_id, request_digest) = request_identity();
+            let request = GateRequest {
+                principal_id: OWNER,
+                session_id: SESSION,
+                request_id: &request_id,
+                request_digest: &request_digest,
+                tool: TOOL,
+                targets: targets
+                    .into_iter()
+                    .map(|(entry_id, base, bytes)| Target {
+                        collection: self.collection.clone(),
+                        entry_id: entry_id.to_owned(),
+                        base,
+                        bytes,
+                    })
+                    .collect(),
+                dependencies: None,
+                lease_expires_at: LEASE,
+            };
+            crate::entry::gate::write(&self.pool, &self.store, &request).await
+        }
+
+        /// The document's head version, as the repository holds it.
+        async fn head(&self, entry_id: &str) -> Option<u64> {
+            self.store
+                .head(&DocumentRef {
+                    collection: self.collection.clone(),
+                    entry_id: entry_id.to_owned(),
+                })
+                .await
+                .expect("the document's head")
+                .map(|head| head.version)
         }
 
         fn document(&self) -> DocumentRef {
@@ -1869,7 +1934,9 @@ mod tests {
         let reanchor = review.reanchor(&port, &caller, &request_scope, &document, &key, &target);
         let publish = async {
             let _ = reached.recv().await;
-            fixture.publish(&bytes("alpha body, revised again")).await;
+            fixture
+                .publish_unfenced(&bytes("spec.source", "alpha body, revised again"))
+                .await;
             let _ = release.send(());
         };
         let (answer, ()) = tokio::join!(reanchor, publish);
@@ -1908,7 +1975,9 @@ mod tests {
         let reanchor = review.reanchor(&port, &caller, &request_scope, &document, &key, &target);
         let publish = async {
             let _ = reached.recv().await;
-            fixture.publish(&bytes("alpha body, revised again")).await;
+            fixture
+                .publish_unfenced(&bytes("spec.source", "alpha body, revised again"))
+                .await;
             let _ = release.send(());
         };
         let (answer, ()) = tokio::join!(reanchor, publish);
@@ -2722,55 +2791,30 @@ mod tests {
         assert_eq!(rows, 0, "no row was written");
     }
 
-    /// One document publication under the gate's fence: the same `BEGIN IMMEDIATE` a guarded row write
-    /// holds, taken across the Git publish.
-    async fn publish_under_fence(
-        pool: &SqlitePool,
-        store: &GitDocumentStore,
-        document: &DocumentRef,
-        body: &[u8],
-    ) -> u64 {
-        let fence = pool
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .expect("the publication fence");
-        let attempt = store.begin_attempt().await.expect("an attempt");
-        let head = store
-            .head(document)
-            .await
-            .expect("the head")
-            .map(|head| head.version);
-        let staged = store
-            .stage(StageRequest {
-                document,
-                path: "docs/spec.source",
-                bytes: body,
-                expected_base: head,
-                attempt: &attempt,
-            })
-            .await
-            .expect("a staged document");
-        let version = store
-            .publish(&attempt, &staged)
-            .await
-            .expect("a published head")
-            .version;
-        drop(fence);
-        version
-    }
-
-    /// A publication cannot advance the head inside a re-anchor's transaction: it takes the same
-    /// `BEGIN IMMEDIATE` the guarded write holds, so it waits for the commit and the re-anchor's target
-    /// is the head at commit.
+    /// The production gate cannot publish while a re-anchor holds the tenant's write lock: the
+    /// gate's own admission waits for the guarded write's commit, so the head the re-anchor records
+    /// is the head at commit. The gate's batch then settles after its fence, on the tenant's single
+    /// connection, so the post-publish work the fence must not cover is exercised too.
     #[tokio::test]
-    async fn a_publication_waits_for_a_held_reanchor_and_lands_after_its_commit() {
+    async fn a_gate_publication_waits_for_the_reanchors_transaction_and_lands_after_its_commit() {
         let _guard = fault_guard().await;
-        let fixture = Fixture::open().await;
+        let fixture = Arc::new(Fixture::open().await);
+        // A sibling document the gate owns, so the waiting write is a batch: a batch settles after
+        // its publish, and that settlement takes the fence a second time.
+        expect_ok(
+            fixture
+                .gate_publish(vec![(
+                    "spec.second",
+                    None,
+                    bytes("spec.second", "second body"),
+                )])
+                .await,
+            "the sibling document",
+        );
         let (key, target) = key_and_target(&fixture).await;
         let caller = principal();
         let request_scope = scope();
         let document = fixture.document();
-        let body = bytes("alpha body, revised again");
 
         let (arrived, mut reached) = unbounded_channel();
         let (release, parked) = unbounded_channel();
@@ -2778,11 +2822,6 @@ mod tests {
         let reanchor = {
             let review = fixture.review();
             let port = fixture.port();
-            let caller = caller.clone();
-            let request_scope = request_scope.clone();
-            let document = document.clone();
-            let key = key.clone();
-            let target = target.clone();
             tokio::spawn(async move {
                 review
                     .reanchor(&port, &caller, &request_scope, &document, &key, &target)
@@ -2790,36 +2829,64 @@ mod tests {
             })
         };
         let _ = reached.recv().await;
+        assert_eq!(
+            fixture.head("spec.source").await,
+            Some(2),
+            "the reviewed head while the guarded write is held"
+        );
+
         let mut publish = {
-            let pool = fixture.pool.clone();
-            let store = Arc::clone(&fixture.store);
-            let document = document.clone();
+            let fixture = Arc::clone(&fixture);
             tokio::spawn(async move {
-                publish_under_fence(&pool, store.as_ref(), &document, &body).await
+                fixture
+                    .gate_publish(vec![
+                        (
+                            "spec.second",
+                            Some(1),
+                            bytes("spec.second", "second body, revised"),
+                        ),
+                        ("spec.third", None, bytes("spec.third", "third body")),
+                    ])
+                    .await
             })
         };
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(150), &mut publish)
                 .await
                 .is_err(),
-            "the publication waits for the held transaction"
+            "the gate waits for the guarded write's transaction"
         );
+        assert_eq!(
+            fixture.head("spec.second").await,
+            Some(1),
+            "no head moved inside the transaction"
+        );
+
         let _ = release.send(());
         let reanchored = expect_ok(
             reanchor.await.expect("the re-anchor's task"),
             "the re-anchor under a waiting publication",
         );
         assert_eq!(reanchored.revision, 2, "the target was the head at commit");
-        let version = publish.await.expect("the publication's task");
-        assert_eq!(version, 3, "the publication landed after the commit");
+        let published = tokio::time::timeout(std::time::Duration::from_secs(30), publish)
+            .await
+            .expect("the gate must not deadlock on its own fence")
+            .expect("the publication's task");
+        let Receipt::Committed(outcomes) = expect_ok(published, "the gate's batch") else {
+            panic!("the batch committed every target");
+        };
+        let revised = outcomes
+            .iter()
+            .find(|outcome| outcome.entry_id == "spec.second")
+            .expect("the revised sibling");
+        assert!(revised.published, "{revised:?}");
+        assert_eq!(revised.version, Some(2), "{revised:?}");
+        assert_eq!(fixture.head("spec.second").await, Some(2));
+        assert_eq!(fixture.head("spec.third").await, Some(1));
         assert_eq!(
-            fixture
-                .store
-                .head(&document)
-                .await
-                .expect("the head")
-                .map(|head| head.version),
-            Some(3)
+            fixture.head("spec.source").await,
+            Some(2),
+            "the reviewed head never moved"
         );
         assert_eq!(fixture.count("finding_review_decisions").await, 1);
     }
@@ -2931,7 +2998,9 @@ mod tests {
         let fixture = Fixture::open().await;
         let (key, target) = key_and_target(&fixture).await;
         fixture.insert_writing_operation(&key, &target).await;
-        fixture.publish(&bytes("alpha body, revised again")).await;
+        fixture
+            .publish_unfenced(&bytes("spec.source", "alpha body, revised again"))
+            .await;
 
         let refused = expect_refused(
             fixture
