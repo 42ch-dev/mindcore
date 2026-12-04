@@ -177,9 +177,12 @@ a document put calls and appends the same tombstone; it answers one uniform
 `KnowledgeEntryNotFound` for an absent or already tombstoned id, the tombstone projection
 (`status: deleted`, canonical name, no sections) at its new revision for a live target, and the
 original answer for a repeated request id. A retry that observes the tombstone reconciles the
-recorded intent before answering, so concurrent identical retries all resolve the first call's
-receipt; a different id is a distinct delete and stays absent, and a request recorded under another
-Mind answers the same absence.
+recorded intent and answers the first call's receipt; a concurrent retry may instead observe the
+write still in flight and is answered as retryable, never as a second success, so a client retries
+once the pair has settled. A request id recorded under another Mind is not reused: the delete runs
+under a deterministic id scoped to the target Mind, so a foreign id takes the same authorized path
+as a never-used one and only a same-Mind intent can conflict; a different id on this Mind is a
+distinct delete and stays absent.
 `tools.mindcore.knowledge_publish_batch {scope_id, batch_id, family: documents, correction_round,
 items[{item_id, request_id, entry, collection?, base?, document?}], item_list_digest,
 dependencies?}` is the M22 peer batch carrier: every item's request id must be the identity's derived

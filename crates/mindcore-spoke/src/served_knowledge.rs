@@ -2231,6 +2231,17 @@ impl MindKnowledgePort {
             SpokeResult::Ok(store) => store,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
+        // The caller's id may already belong to another Mind's operation. The intent key is
+        // principal-wide, so reusing it would let the gate answer that Mind's conflict; instead
+        // this delete runs under an id scoped to this target Mind, and the same retry derives the
+        // same id. A same-Mind intent keeps the caller's id, so its conflict still answers.
+        let request_id = match self
+            .delete_intent_id(&admitted, request_id, &registered)
+            .await
+        {
+            SpokeResult::Ok(request_id) => request_id,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
         let head = match store.head(document).await {
             Ok(head) => head,
             Err(_) => return storage_unavailable(),
@@ -2247,7 +2258,7 @@ impl MindKnowledgePort {
                     &store,
                     document,
                     &registered,
-                    request_id,
+                    &request_id,
                     &digest,
                 )
                 .await
@@ -2263,7 +2274,7 @@ impl MindKnowledgePort {
                 &store,
                 document,
                 &registered,
-                request_id,
+                &request_id,
                 &digest,
             )
             .await
@@ -2284,7 +2295,7 @@ impl MindKnowledgePort {
         let request = crate::entry::gate::GateRequest {
             principal_id: &admitted.principal,
             session_id: &session,
-            request_id,
+            request_id: &request_id,
             request_digest: &digest,
             tool: "spec-delete",
             targets: vec![crate::entry::gate::Target {
@@ -2300,6 +2311,34 @@ impl MindKnowledgePort {
             SpokeResult::Ok(receipt) => deleted_from(receipt, document),
             SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
         }
+    }
+
+    /// The id this delete runs under: the caller's unless it is already recorded for another Mind.
+    ///
+    /// The intent key is `(principal_id, request_id)` with no Mind of its own, so reusing an id
+    /// recorded under another Mind would make the gate answer that Mind's conflict. A foreign
+    /// intent therefore moves this delete to a deterministic id scoped to the target Mind; a
+    /// same-Mind intent keeps the caller's id, so its digest conflict still answers.
+    async fn delete_intent_id(
+        &self,
+        admitted: &Admitted,
+        request_id: &str,
+        registered: &str,
+    ) -> SpokeResult<String> {
+        let intent =
+            match read_intent(&admitted.authority.pool, &admitted.principal, request_id).await {
+                SpokeResult::Ok(Some(intent)) => intent,
+                SpokeResult::Ok(None) => return SpokeResult::Ok(request_id.to_string()),
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            };
+        if intent
+            .targets
+            .iter()
+            .any(|target| target.collection != registered)
+        {
+            return scoped_delete_id(request_id, registered);
+        }
+        SpokeResult::Ok(request_id.to_string())
     }
 
     /// The recorded delete one request id already holds, when it names this Mind and this target.
@@ -2428,6 +2467,19 @@ fn document_not_found<T>(document: &DocumentRef) -> SpokeResult<T> {
         ),
         None,
     )
+}
+
+/// A deterministic gate id for a delete whose caller id is recorded under another Mind: derived
+/// from the caller id and the target collection, so every retry of the same delete derives it.
+fn scoped_delete_id(request_id: &str, collection: &str) -> SpokeResult<String> {
+    match crate::policy::digest(&serde_json::json!({
+        "operation": "delete-scope",
+        "request_id": request_id,
+        "collection": collection,
+    })) {
+        Ok(digest) => SpokeResult::Ok(format!("d.{digest}")),
+        Err(reject) => SpokeResult::Reject(reject.into_spoke()),
+    }
 }
 
 /// The delete request's canonical identity: the Mind and the target, never the request id, so the

@@ -497,25 +497,29 @@ async fn the_delete_tool_and_a_put_delete_leave_one_tombstone_and_the_same_histo
         harness.port.delete_document(&scope, &racing, "race-delete"),
         harness.port.delete_document(&scope, &racing, "race-delete"),
     );
-    let first = ok(first, "the first concurrent delete");
-    // The gate does not guarantee which of two identical calls publishes; the other may observe a
-    // still-in-flight receipt. That answer is a retry, not a failure: once both calls settle, the
-    // same id observes the tombstone and reconciles the first call's receipt.
-    let second = match second {
-        SpokeResult::Ok(deleted) => deleted,
-        SpokeResult::Reject(reject) if is_in_flight(&reject) => ok(
-            harness
-                .port
-                .delete_document(&scope, &racing, "race-delete")
-                .await,
-            "the settled retry",
-        ),
-        SpokeResult::Reject(reject) => panic!("the concurrent duplicate delete: {reject:?}"),
-    };
-    assert_eq!(first.revision, 2);
+    // Either call may observe the other's in-flight state; both are retried after the pair has
+    // settled, and both must resolve the one tombstone the first publication left.
+    let mut revisions = Vec::new();
+    for (label, result) in [("first", first), ("second", second)] {
+        let deleted = match result {
+            SpokeResult::Ok(deleted) => deleted,
+            SpokeResult::Reject(reject) if is_in_flight(&reject) => ok(
+                harness
+                    .port
+                    .delete_document(&scope, &racing, "race-delete")
+                    .await,
+                &format!("the {label} call's settled retry"),
+            ),
+            SpokeResult::Reject(reject) => {
+                panic!("the {label} concurrent duplicate delete: {reject:?}")
+            }
+        };
+        revisions.push(deleted.revision);
+    }
     assert_eq!(
-        second.revision, 2,
-        "the retry answers the first call's receipt, not a fresh delete"
+        revisions,
+        vec![2, 2],
+        "both calls answer the first call's receipt, not a fresh delete"
     );
     assert_eq!(harness.head(&collection, "spec.race").await, Some(2));
     assert!(
@@ -568,6 +572,155 @@ async fn the_delete_tool_and_a_put_delete_leave_one_tombstone_and_the_same_histo
         "a delete addressed at a shared collection",
     );
     assert_eq!(refused.code, SpokeRejectCode::NotAuthorized);
+}
+
+/// AC: a live document delete whose request id is already recorded under another Mind takes the
+/// same authorized path as an unknown id (no conflict), while a same-Mind intent still conflicts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_foreign_request_id_takes_the_authorized_delete_path() {
+    let harness = Harness::open().await;
+    let second = collection_of(SECOND_MIND);
+    let scope_first = bound(OWNER, MIND);
+    let scope_second = bound(OWNER, SECOND_MIND);
+
+    // Record "shared-id" against the first Mind; the second Mind's caller is not admitted there
+    // by the tool, so the id must not be usable as an oracle or a conflict there.
+    harness
+        .put(
+            &scope_first,
+            "spec.first",
+            "shared-id",
+            Some(body("spec.first", "one")),
+            None,
+        )
+        .await;
+    harness
+        .put(
+            &scope_second,
+            "spec.second",
+            "second-create",
+            Some(body("spec.second", "one")),
+            None,
+        )
+        .await;
+
+    let deleted = ok(
+        harness
+            .port
+            .delete_document(
+                &scope_second,
+                &document(&second, "spec.second"),
+                "shared-id",
+            )
+            .await,
+        "a foreign request id on a live delete",
+    );
+    assert_eq!(
+        deleted.revision, 2,
+        "the foreign id deletes like a never-used id"
+    );
+    assert!(harness.deleted(&second, "spec.second").await);
+    // The retry derives the same scoped id and replays the first tombstone.
+    let replay = ok(
+        harness
+            .port
+            .delete_document(
+                &scope_second,
+                &document(&second, "spec.second"),
+                "shared-id",
+            )
+            .await,
+        "the foreign-id retry",
+    );
+    assert_eq!(replay.revision, 2);
+    assert_eq!(harness.head(&second, "spec.second").await, Some(2));
+
+    // A same-Mind intent keeps the caller's id, so its conflict still answers and writes nothing.
+    harness
+        .put(
+            &scope_second,
+            "spec.same",
+            "same-id",
+            Some(body("spec.same", "one")),
+            None,
+        )
+        .await;
+    harness
+        .put(
+            &scope_second,
+            "spec.target",
+            "target-create",
+            Some(body("spec.target", "one")),
+            None,
+        )
+        .await;
+    let conflict = reject(
+        harness
+            .port
+            .delete_document(&scope_second, &document(&second, "spec.target"), "same-id")
+            .await,
+        "a same-Mind request id on another target",
+    );
+    assert_eq!(conflict.code, SpokeRejectCode::IdempotencyConflict);
+    assert!(!harness.deleted(&second, "spec.target").await);
+    assert_eq!(harness.head(&second, "spec.target").await, Some(1));
+}
+
+/// AC: a retry that observes the tombstone reconciles the recorded intent deterministically; a
+/// different request id stays the uniform absence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retry_that_observes_the_tombstone_reconciles_the_intent() {
+    let harness = Harness::open().await;
+    let collection = collection_of(MIND);
+    let scope = bound(OWNER, MIND);
+    harness
+        .put(
+            &scope,
+            "spec.settled",
+            "settled-create",
+            Some(body("spec.settled", "one")),
+            None,
+        )
+        .await;
+    let first = ok(
+        harness
+            .port
+            .delete_document(
+                &scope,
+                &document(&collection, "spec.settled"),
+                "settled-delete",
+            )
+            .await,
+        "the first delete",
+    );
+    assert_eq!(first.revision, 2);
+    // The retry is issued after the tombstone exists: the missing-head path reconciles the intent.
+    let retry = ok(
+        harness
+            .port
+            .delete_document(
+                &scope,
+                &document(&collection, "spec.settled"),
+                "settled-delete",
+            )
+            .await,
+        "the tombstone-observing retry",
+    );
+    assert_eq!(retry.revision, first.revision);
+    assert_eq!(harness.head(&collection, "spec.settled").await, Some(2));
+    let distinct = reject(
+        harness
+            .port
+            .delete_document(
+                &scope,
+                &document(&collection, "spec.settled"),
+                "settled-other",
+            )
+            .await,
+        "a distinct delete of the tombstoned document",
+    );
+    assert_eq!(distinct.code, SpokeRejectCode::KnowledgeEntryNotFound);
+    assert_eq!(harness.head(&collection, "spec.settled").await, Some(2));
 }
 
 fn principal(id: &str) -> spoke_schemas::Principal {
