@@ -59,6 +59,8 @@ pub const DELETE_KNOWLEDGE_DOCUMENT: &str = "tools.mindcore.delete_knowledge_doc
 pub const KNOWLEDGE_HISTORY_GET: &str = "tools.mindcore.knowledge_history_get";
 /// The stable capability id of the peer batch carrier.
 pub const KNOWLEDGE_PUBLISH_BATCH: &str = "tools.mindcore.knowledge_publish_batch";
+/// The stable capability id of the batch identity derivation.
+pub const KNOWLEDGE_BATCH_IDENTITY: &str = "tools.mindcore.knowledge_batch_identity";
 /// The stable capability id of the frame carrier.
 pub const ASSEMBLE_MIND_FRAME: &str = crate::frame_tool::ASSEMBLE_MIND_FRAME;
 
@@ -497,9 +499,9 @@ impl ExtensionTools {
         }
     }
 
-    /// The five extension tools, advertised and installable.
+    /// The six extension tools, advertised and installable.
     pub(crate) fn registrations(&self) -> Vec<ToolRegistration> {
-        let advertised: [(&'static str, &'static str, Value, Value); 5] = [
+        let advertised: [(&'static str, &'static str, Value, Value); 6] = [
             (
                 KNOWLEDGE_WRITE_RECEIPT,
                 "Resolve one of the caller's own document writes from its recorded receipt.",
@@ -517,6 +519,13 @@ impl ExtensionTools {
                 "Submit one declared document batch and answer its BatchReceipt.",
                 knowledge_publish_batch_input(),
                 knowledge_publish_batch_output(),
+            ),
+            (
+                KNOWLEDGE_BATCH_IDENTITY,
+                "Derive a document batch's item request ids and item_list_digest, so any peer can \
+                 construct the carrier request without reimplementing the canonical form.",
+                knowledge_batch_identity_input(),
+                knowledge_batch_identity_output(),
             ),
             (
                 KNOWLEDGE_HISTORY_GET,
@@ -587,6 +596,9 @@ impl ExtensionTools {
                             arguments,
                         )
                         .await;
+                    }
+                    if capability_id == KNOWLEDGE_BATCH_IDENTITY {
+                        return serve_batch_identity(arguments).await;
                     }
                     let Some(session_id) = session
                         .upgrade()
@@ -817,6 +829,88 @@ async fn serve_extension(
             details: None,
         }),
     }
+}
+
+/// Derive the carrier fields a peer would otherwise have to reimplement: each item's request id and
+/// the declared `item_list_digest` over the submitted document list. Pure: no tenant, grant or
+/// storage is read.
+async fn serve_batch_identity(arguments: Value) -> SpokeResult<Value> {
+    let arguments: BatchIdentityArguments = match decode(arguments) {
+        Ok(arguments) => arguments,
+        Err(reject) => return SpokeResult::Reject(reject),
+    };
+    let identity = BatchIdentity {
+        batch_id: arguments.batch_id,
+        family: arguments.family,
+        correction_round: arguments.correction_round,
+    };
+    let mut items = Vec::with_capacity(arguments.items.len());
+    let mut derived = Vec::with_capacity(arguments.items.len());
+    for item in &arguments.items {
+        let request_id = match identity.request_id(&arguments.scope_id, item.item_id.as_str()) {
+            SpokeResult::Ok(request_id) => request_id,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let entry: KnowledgeEntry = match serde_json::from_value(item.entry.clone()) {
+            Ok(entry) => entry,
+            Err(error) => {
+                return SpokeResult::Reject(SpokeReject {
+                    code: SpokeRejectCode::InvalidInput,
+                    message: format!("the item's entry does not decode: {error}"),
+                    details: None,
+                })
+            }
+        };
+        derived.push(json!({
+            "item_id": item.item_id,
+            "request_id": request_id,
+        }));
+        items.push(DocumentItem {
+            item_id: item.item_id.clone(),
+            entry,
+            collection: item.collection.as_deref(),
+            base: item.base,
+            bytes: item
+                .document
+                .as_ref()
+                .map(|document| document.clone().into_bytes()),
+        });
+    }
+    let item_list_digest = match batch::documents_declared_digest(&identity, &items) {
+        SpokeResult::Ok(digest) => digest,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    SpokeResult::Ok(json!({
+        "batch_id": identity.batch_id,
+        "family": identity.family.name(),
+        "correction_round": identity.correction_round,
+        "items": derived,
+        "item_list_digest": item_list_digest,
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BatchIdentityArguments {
+    scope_id: String,
+    batch_id: String,
+    family: Family,
+    #[serde(default)]
+    correction_round: u32,
+    items: Vec<BatchIdentityItemArguments>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BatchIdentityItemArguments {
+    item_id: String,
+    entry: Value,
+    #[serde(default)]
+    collection: Option<String>,
+    #[serde(default)]
+    base: Option<u64>,
+    #[serde(default)]
+    document: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1096,6 +1190,68 @@ fn knowledge_publish_batch_output() -> Value {
                 "type": "string",
                 "enum": ["committed", "in_flight", "incomplete", "unknown"]
             }
+        }
+    })
+}
+
+fn knowledge_batch_identity_input() -> Value {
+    json!({
+        "$id": "https://mindcore.invalid/schemas/tools/knowledge-batch-identity.input.schema.json",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["scope_id", "batch_id", "family", "items"],
+        "properties": {
+            "scope_id": { "type": "string", "minLength": 1 },
+            "batch_id": { "type": "string", "minLength": 1 },
+            "family": { "type": "string", "enum": ["documents"] },
+            "correction_round": { "type": "integer", "minimum": 0 },
+            "items": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["item_id", "entry"],
+                    "properties": {
+                        "item_id": { "type": "string", "minLength": 1 },
+                        "entry": { "type": "object", "additionalProperties": true },
+                        "collection": { "type": "string" },
+                        "base": { "type": "integer", "minimum": 1 },
+                        "document": { "type": "string" }
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn knowledge_batch_identity_output() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+            "batch_id", "family", "correction_round", "items", "item_list_digest"
+        ],
+        "properties": {
+            "batch_id": { "type": "string" },
+            "family": { "type": "string", "enum": ["documents"] },
+            "correction_round": { "type": "integer", "minimum": 0 },
+            "items": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["item_id", "request_id"],
+                    "properties": {
+                        "item_id": { "type": "string" },
+                        "request_id": {
+                            "type": "string",
+                            "description": "b. + 64 lowercase hex."
+                        }
+                    }
+                }
+            },
+            "item_list_digest": { "type": "string" }
         }
     })
 }

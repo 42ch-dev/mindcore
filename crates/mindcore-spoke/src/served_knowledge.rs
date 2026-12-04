@@ -2161,15 +2161,17 @@ impl MindKnowledgePort {
                 }
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             };
-        // The recorded request's Mind is authorized before the digest is judged: a caller admitted
-        // to another Mind must learn neither that this id exists there nor whether a digest
-        // matches it.
+        // A request recorded under another Mind is not this Mind's: answer exactly what a never-seen
+        // id answers, before any digest is judged, so the lookup cannot distinguish the two.
         if intent
             .targets
             .iter()
             .any(|target| target.collection != registered)
         {
-            return refuse();
+            return SpokeResult::Ok(ServedWriteReceipt {
+                receipt: Receipt::Unknown,
+                written: false,
+            });
         }
         if digest.is_some_and(|digest| intent.request_digest != digest) {
             return SpokeResult::Reject(request_digest_mismatch());
@@ -2320,12 +2322,14 @@ impl MindKnowledgePort {
                 SpokeResult::Ok(None) => return SpokeResult::Ok(None),
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             };
+        // A request recorded under another Mind is not this Mind's operation: it is the same as a
+        // distinct request here, so the caller gets the uniform absence and no digest oracle.
         if intent
             .targets
             .iter()
             .any(|target| target.collection != registered)
         {
-            return refuse();
+            return SpokeResult::Ok(None);
         }
         if intent.request_digest != digest {
             return SpokeResult::Reject(request_digest_mismatch());

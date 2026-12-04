@@ -71,6 +71,16 @@ fn reject<T: std::fmt::Debug>(result: SpokeResult<T>, context: &str) -> SpokeRej
     }
 }
 
+fn is_in_flight(reject: &SpokeReject) -> bool {
+    reject.code == SpokeRejectCode::RevisionConflict
+        && reject
+            .details
+            .as_ref()
+            .and_then(|details| details.get("reason"))
+            .and_then(Value::as_str)
+            == Some("WRITE_IN_FLIGHT")
+}
+
 fn bound(principal: &str, mind: &str) -> Scope {
     let mut scope: Scope =
         serde_json::from_value(json!({ "scope_id": mind })).expect("scope JSON matches the schema");
@@ -313,31 +323,40 @@ async fn the_receipt_lookup_resolves_update_and_delete_replays_for_the_writer() 
         other => panic!("a delete replay is committed: {other:?}"),
     }
 
-    // The same principal under another Mind is admitted there but the receipt targets this
-    // Mind's collection: it is not that Mind's operation, so no receipt is answered.
+    // A request whose recorded target is another Mind answers exactly what a never-seen id
+    // answers — for a matching digest, a mismatched digest and no digest — so the lookup is no
+    // oracle for another Mind's operations.
     let elsewhere = bound(OWNER, SECOND_MIND);
-    let refused = reject(
-        harness
-            .port
-            .write_receipt(&elsewhere, "update-1", None)
-            .await,
-        "the receipt under another Mind",
-    );
-    assert_eq!(refused.code, SpokeRejectCode::NotAuthorized);
-    // The recorded target is authorized before the digest is judged: a caller admitted elsewhere
-    // must not distinguish this Mind's request even by a mismatched digest.
-    let refused = reject(
-        harness
-            .port
-            .write_receipt(&elsewhere, "update-1", Some(&"0".repeat(64)))
-            .await,
-        "a mismatched digest under another Mind",
-    );
-    assert_eq!(
-        refused.code,
-        SpokeRejectCode::NotAuthorized,
-        "the target Mind is authorized before the digest"
-    );
+    let update_digest = recorded_digest(&update);
+    for (label, digest) in [
+        ("no digest", None),
+        ("the matching digest", Some(update_digest.as_str())),
+        ("a mismatched digest", Some(&"0".repeat(64))),
+    ] {
+        let unknown = ok(
+            harness
+                .port
+                .write_receipt(&elsewhere, "never-seen", digest)
+                .await,
+            "a never-seen request",
+        );
+        let foreign = ok(
+            harness
+                .port
+                .write_receipt(&elsewhere, "update-1", digest)
+                .await,
+            "the foreign Mind's request",
+        );
+        assert_eq!(
+            unknown, foreign,
+            "{label}: a foreign Mind's request is indistinguishable from an unseen one"
+        );
+        assert_eq!(
+            foreign.receipt,
+            mindcore_spoke::entry::receipt::Receipt::Unknown
+        );
+        assert!(!foreign.written);
+    }
 
     // A reader holds no write grant, so it holds no receipt.
     let reader = bound(OTHER, MIND);
@@ -479,7 +498,20 @@ async fn the_delete_tool_and_a_put_delete_leave_one_tombstone_and_the_same_histo
         harness.port.delete_document(&scope, &racing, "race-delete"),
     );
     let first = ok(first, "the first concurrent delete");
-    let second = ok(second, "the concurrent duplicate delete");
+    // The gate does not guarantee which of two identical calls publishes; the other may observe a
+    // still-in-flight receipt. That answer is a retry, not a failure: once both calls settle, the
+    // same id observes the tombstone and reconciles the first call's receipt.
+    let second = match second {
+        SpokeResult::Ok(deleted) => deleted,
+        SpokeResult::Reject(reject) if is_in_flight(&reject) => ok(
+            harness
+                .port
+                .delete_document(&scope, &racing, "race-delete")
+                .await,
+            "the settled retry",
+        ),
+        SpokeResult::Reject(reject) => panic!("the concurrent duplicate delete: {reject:?}"),
+    };
     assert_eq!(first.revision, 2);
     assert_eq!(
         second.revision, 2,

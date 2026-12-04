@@ -97,6 +97,7 @@ fn reserved_tools() -> Vec<&'static str> {
     reserved.push(tools::DELETE_KNOWLEDGE_DOCUMENT);
     reserved.push(tools::KNOWLEDGE_HISTORY_GET);
     reserved.push(tools::KNOWLEDGE_PUBLISH_BATCH);
+    reserved.push(tools::KNOWLEDGE_BATCH_IDENTITY);
     reserved.push(tools::ASSEMBLE_MIND_FRAME);
     reserved.push(RETIRED_ADOPT_TOOL);
     reserved

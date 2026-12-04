@@ -87,11 +87,12 @@ const HOST_TOOL: &str = "tools.mindcore.host_tool";
 const KNOWLEDGE_CAPABILITIES: [&str; 2] = ["spoke-knowledge", "spoke-knowledge-scoped"];
 
 /// The knowledge families plus the wp2 tools: a dialer negotiates the tools it invokes.
-const KNOWLEDGE_TOOL_CAPABILITIES: [&str; 7] = [
+const KNOWLEDGE_TOOL_CAPABILITIES: [&str; 8] = [
     "spoke-knowledge",
     "spoke-knowledge-scoped",
     "tools.mindcore.assemble_mind_frame",
     "tools.mindcore.delete_knowledge_document",
+    "tools.mindcore.knowledge_batch_identity",
     "tools.mindcore.knowledge_history_get",
     "tools.mindcore.knowledge_publish_batch",
     "tools.mindcore.knowledge_write_receipt",
@@ -5390,40 +5391,56 @@ mod tenant_boundary {
         );
         assert_eq!(absent.code, SpokeRejectCode::KnowledgeEntryNotFound);
 
-        // The peer batch carrier: one M22 identity, the declared item ids with their derived
-        // request ids, the declared list digest, and the BatchReceipt answer.
-        let identity = mindcore_spoke::entry::batch::BatchIdentity {
-            batch_id: "wire-batch".to_owned(),
-            family: mindcore_spoke::entry::batch::Family::Documents,
-            correction_round: 0,
-        };
-        let mut declared_items = Vec::new();
-        let mut wire_items = Vec::new();
+        // The peer batch carrier: a non-Rust peer derives the request ids and the declared list
+        // digest through the derivation tool, then submits them with the BatchReceipt answer.
+        let mut identity_items = Vec::new();
         for (entry_id, marker) in [("spec.batch_a", "alpha"), ("spec.batch_b", "beta")] {
-            let request_id = expect_ok(identity.request_id(SPACE, entry_id), "a batch request id");
-            let entry = document(entry_id, &request_id, Some(DOCUMENT));
             let bytes = format!(
                 "---\ncanonical_path: docs/{entry_id}\nsummary: Batch {marker}\n---\n\n\
                  # {marker}\n\n## rule {{#rule kind=policy}}\n\nKeep {marker}.\n"
             );
-            declared_items.push(mindcore_spoke::entry::batch::DocumentItem {
-                item_id: entry_id.to_owned(),
-                entry: entry.clone(),
-                collection: None,
-                base: None,
-                bytes: Some(bytes.clone().into_bytes()),
-            });
-            wire_items.push(json!({
+            // The entry's own request_id extension is not the carrier's identity; the derivation
+            // answers the derived id the peer must declare.
+            let entry = document(entry_id, "unused-by-the-carrier", Some(DOCUMENT));
+            identity_items.push(json!({
                 "item_id": entry_id,
-                "request_id": request_id,
                 "entry": wire(entry),
                 "document": bytes,
             }));
         }
-        let list_digest = expect_ok(
-            mindcore_spoke::entry::batch::documents_declared_digest(&identity, &declared_items),
-            "the declared list digest",
+        let derivation = expect_ok(
+            dialer
+                .invoke_tool(
+                    mindcore_runtime::tools::KNOWLEDGE_BATCH_IDENTITY,
+                    json!({
+                        "scope_id": SPACE,
+                        "batch_id": "wire-batch",
+                        "family": "documents",
+                        "items": identity_items.clone(),
+                    }),
+                )
+                .await,
+            "the batch derivation",
         );
+        assert_eq!(derivation["batch_id"], "wire-batch");
+        assert_eq!(derivation["family"], "documents");
+        let derived = derivation["items"]
+            .as_array()
+            .expect("the derived request ids");
+        let mut wire_items = Vec::new();
+        for (position, item) in identity_items.iter().enumerate() {
+            let request_id = derived[position]["request_id"]
+                .as_str()
+                .expect("a derived request id");
+            assert!(request_id.starts_with("b."), "the carrier id spelling");
+            wire_items.push(json!({
+                "item_id": item["item_id"],
+                "request_id": request_id,
+                "entry": item["entry"],
+                "document": item["document"],
+            }));
+        }
+        let list_digest = derivation["item_list_digest"].clone();
         let batch_arguments = json!({
             "scope_id": SPACE,
             "batch_id": "wire-batch",

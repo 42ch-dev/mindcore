@@ -1626,6 +1626,7 @@ mod tests {
             "tools.mindcore.deliberate".to_string(),
             "tools.mindcore.delete_knowledge_document".to_string(),
             "tools.mindcore.knowledge_history_get".to_string(),
+            "tools.mindcore.knowledge_batch_identity".to_string(),
             "tools.mindcore.knowledge_publish_batch".to_string(),
             "tools.mindcore.knowledge_write_receipt".to_string(),
             "tools.mindcore.read_cognition".to_string(),

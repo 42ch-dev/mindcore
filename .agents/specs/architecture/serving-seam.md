@@ -167,23 +167,31 @@ carrier therefore never has to tell an omission from a refusal.
 **The receipt, delete, history, frame and batch tools add no writer and no read semantics.**
 `tools.mindcore.knowledge_write_receipt {scope_id, request_id, digest?}` runs the internal decider
 (`entry::receipt`) behind the same `knowledge_write`+`knowledge_read` grant a put needs; it answers
-`committed`, `incomplete`, `in_flight` or `unknown` only under the Mind the recorded request
-targeted — checked before the digest, so a caller admitted elsewhere cannot distinguish the id — and
-an optional digest turns a mismatched id into `IDEMPOTENCY_CONFLICT`. An omitted digest is absent
-from the answer, never a null.
+`committed`, `incomplete`, `in_flight` or `unknown`. A request recorded under another Mind answers
+exactly what a never-seen id answers — `unknown`, unchanged, before any digest is judged — so the
+lookup is no oracle for another Mind's operations; a request recorded under the queried Mind with a
+mismatched digest is `IDEMPOTENCY_CONFLICT`. An omitted digest is absent from the answer, never a
+null.
 `tools.mindcore.delete_knowledge_document {scope_id, document_ref, request_id}` calls the same gate
 a document put calls and appends the same tombstone; it answers one uniform
 `KnowledgeEntryNotFound` for an absent or already tombstoned id, the tombstone projection
 (`status: deleted`, canonical name, no sections) at its new revision for a live target, and the
 original answer for a repeated request id. A retry that observes the tombstone reconciles the
 recorded intent before answering, so concurrent identical retries all resolve the first call's
-receipt; a different id is a distinct delete and stays absent.
+receipt; a different id is a distinct delete and stays absent, and a request recorded under another
+Mind answers the same absence.
 `tools.mindcore.knowledge_publish_batch {scope_id, batch_id, family: documents, correction_round,
 items[{item_id, request_id, entry, collection?, base?, document?}], item_list_digest,
 dependencies?}` is the M22 peer batch carrier: every item's request id must be the identity's derived
 id, the declared list digest must equal `documents_declared_digest` over the submitted list (another
-digest conflicts), and the answer is the `BatchReceipt` `batch::documents` derives. The other
-families keep the single-item face.
+digest conflicts), and the answer is the `BatchReceipt` `batch::documents` derives. The carrier's
+canonical form — `request_id = "b." + lowercase hex sha256 over the JCS object
+{"batch_id","scope_id","family","correction_round","item_id"}`; the item-list digest from
+`item_list_digest` over each item's `{position,item_id,digest,skip}`, where the item digest is the
+document-write request digest — is reachable without reimplementing it:
+`tools.mindcore.knowledge_batch_identity` takes the same identity and item list (without the derived
+fields) and answers each item's `request_id` and the `item_list_digest`, so any peer constructs the
+submit request from the endpoint. The other families keep the single-item face.
 `tools.mindcore.knowledge_history_get {scope_id,
 document_ref, revision}` is `MindHistoryReads::history` — the M23 qualified read under the same
 admitted read set and disclosure rule — and answers
