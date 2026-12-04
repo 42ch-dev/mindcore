@@ -199,13 +199,22 @@ step 8:
 | 6 | publish: one `publish` or one `publish_batch` (its `batch/<op>` decision ref, then per-target compare-and-swap) | Git write | the head compare-and-swaps, and for a related set the decision ref |
 | 6b | settle: `settle_pending` for the related set (usually the sweeper's, reachable here after a crash) | Git write | `settled/<op>`, attempt revoked, batch and staging refs deleted |
 | 7 | project and answer: claim update, intent `settled`, receipt, outcomes, dependency findings | SQLite write, **I2** | `knowledge_claims` rows, `write_intents`, `knowledge_write_findings` |
-| 8 | ensure each published document's metadata row: `entry::review::write_document_metadata` for every published target that still has content | SQLite write, its own `BEGIN IMMEDIATE`, outside the publication fence | one `knowledge_entries` row per document (the disclosure record review admission reads); no claim, head or receipt change, and an existing row answers `KNOWLEDGE_ENTRY_ALREADY_EXISTS` |
+| 8 | ensure each published document's metadata row: `entry::review::write_document_metadata` for a live head, `remove_document_metadata` for a tombstoned or absent one | the tenant's publication fence, taken after I2 and held across the head read and the row write (its transaction is the row write's) | one `knowledge_entries` row per live document (the disclosure record review admission reads), removed with the document; no claim, head or receipt change, and an existing row answers `KNOWLEDGE_ENTRY_ALREADY_EXISTS` |
 
 Step 8 is the one step a replay repeats: every path that answers a receipt carrying published
 outcomes — the settled branch of a replay, and the decider behind a decided batch — re-runs it, so a
 crash between I2 and step 8, or a row write that failed, is repaired by the next replay instead of
 leaving the document unreadable to review. The re-run is idempotent (an existing row answers
 `KNOWLEDGE_ENTRY_ALREADY_EXISTS`) and touches no claim, head or receipt.
+
+**The head and the row are one serialized step.** A publish takes the publication fence for its Git
+move; step 8 takes the same fence and reads the head inside it, then writes or removes the row on that
+same transaction. Neither can be overtaken: a stale non-delete replay cannot recreate a deleted
+document's row, and a delete cannot remove the row a republish just earned. The fence's transaction is
+the row write's own — a second acquire would wait on the connection the fence holds — so the step is
+also free of the self-deadlock the wider shape had. Review admission then verifies the **current head
+and the claim** beside row presence: a row that outlived its document, or one under an id no publish
+has claimed, admits nothing.
 
 The four SQLite transactions below, plus the metadata row's own, are the only SQLite writes on the
 path:

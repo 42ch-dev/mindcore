@@ -188,9 +188,11 @@ A decision row carries status, reviewer, timestamp and note. It is written only 
 decision and performs the one repair that writes. The reviewer is the admitted caller, never a
 caller-supplied string, and the timestamp is the call's; a decision names a finding the document's
 evidence still carries, and a repeated decision on one key replaces it. The stored finding rows are
-an index, never the proof: the transaction that records a decision re-reads the owner's row and the
-head the key was computed at, so an owner that repaired its own anchor with an ordinary write refuses
-the stale key instead of recording a decision on evidence the document no longer carries.
+an index, never the proof: the transaction that records a decision re-reads that owner's anchor — its
+Cognition record where the owner is one — and reclassifies it against the head exactly as the rebuild
+does, so an owner that repaired its anchor, re-cited another version whose section matches, or lost
+its record, refuses the stale key instead of recording a decision on evidence the document no longer
+carries.
 
 The status set is `dismissed`, `accepted`, `acknowledged` and `reanchored`. The first three are the
 reviewer's judgement about the evidence and are written by a decision alone; `reanchored` is
@@ -258,8 +260,9 @@ reopened, no duplicate review item, and no decision lost because its evidence wa
 
 A decision whose owner no longer exists is retained and reported as orphaned — the case the record
 exists for, so a gone owner row is not the live-owner predicate's business. A decision whose owner row
-is still there but hidden from the caller stays indistinguishable from no decision. It is never
-deleted, so a later re-anchor cannot silently reopen a decision a human already made. A re-anchored decision is the
+is still there — hidden, revoked or superseded — stays indistinguishable from no decision: those are
+withheld owners, not gone ones. It is never deleted, so a later re-anchor cannot silently reopen a
+decision a human already made. A re-anchored decision is the
 ordinary case of this: the write makes the finding disappear, so the decision is reported orphaned on
 the key it was decided on and no later version reopens it.
 
