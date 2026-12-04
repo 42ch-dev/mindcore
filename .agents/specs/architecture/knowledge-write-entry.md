@@ -713,6 +713,12 @@ pass completes and which the read routes as absent.
 `legacy_occupied` is written once and never leaves the table: un-reserving would let a document
 shadow a live citation, which the ADR forbids.
 
+A claim also decides the one row exception under the reserved prefix: while it is `published`,
+`write_entry` admits the document's own metadata row (entry type `spec`) — the disclosure record
+review admission reads — and `legacy_occupied` keeps admitting the seeded row
+(`tenant-authority.md` §3.3). The row writes no claim and no head: every transition above, and the
+gate's sole authorship of head moves, are unchanged.
+
 #### 6.3 Activation
 
 One transaction, idempotent, per tenant:

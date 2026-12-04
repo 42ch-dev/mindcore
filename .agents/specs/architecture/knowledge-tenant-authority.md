@@ -367,7 +367,8 @@ grant statement beyond the Mind route:
 | `spec` | present | `reserved` by this `(principal, request_id)` | gate (replay branch: the receipt decides, §3.4) |
 | `spec` | present | `published` | gate (update or delete of the document) |
 | `spec` | present | absent | gate (create) |
-| other | present | `spec.`-prefixed id | existing row → the SQLite path unchanged; no row → refuse `INVALID_INPUT {reason: "DOCUMENT_NAMESPACE_RESERVED"}` |
+| other | present | `spec.`-prefixed id, existing row, or claim `published` with entry type `spec` | the SQLite path unchanged |
+| other | present | `spec.`-prefixed id, no row, any other claim | refuse `INVALID_INPUT {reason: "DOCUMENT_NAMESPACE_RESERVED"}` |
 | other | absent | any | the SQLite path unchanged |
 | other | present | any other id | the SQLite path unchanged |
 
@@ -380,7 +381,13 @@ total. Two clause notes:
 - After activation an unlabelled *create* under the reserved prefix is refused, so no new dynamic row
   can appear outside the claim inventory and no document can later shadow a citation. Updates and
   replays of existing rows are untouched, which is the dual-store acceptance ("a seeded `spec.` Fact
-  is read, written and replayed from SQLite before and after activation").
+  is read, written and replayed from SQLite before and after activation"). One create is admitted:
+  the document's own metadata row — entry type `spec` under an id whose claim is `published` — which
+  is the disclosure record the qualified review face admits a document by. It is not a citation: the
+  row writes no claim and moves no head, and the same id under `absent`, `reserved` or any other
+  entry type is refused `DOCUMENT_NAMESPACE_RESERVED` exactly as before. It is reached by the row
+  writer, never by a labelled put: §3.2 routes every `spec`-typed write to the gate, so no wire
+  request can create it.
 
 **A tenant's `knowledge.git` is a directory, never a link.** Every boundary refuses a link at that
 leaf — the serving read, the export, and the startup warm — so a host that materialises the repository

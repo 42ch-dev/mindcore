@@ -2161,8 +2161,11 @@ pub async fn write_entry(
     // The reserved prefix is the claim inventory's, so an activated tenant admits no new dynamic
     // row under it — from this writer, which every row creator shares (the served put, the local
     // port, the Mind carrier and the adoption destination): a create there would put an id outside
-    // the inventory, and a later document could shadow it. A row that already owns its id keeps
-    // being written: its own `legacy_occupied` claim is what says so (`tenant-authority.md` §3.3).
+    // the inventory, and a later document could shadow it. Two rows are the exception, and neither
+    // writes a claim or a head: the row whose own `legacy_occupied` claim says the id is a seeded
+    // citation, and the document's own metadata row — the reserved `spec` type under an id the gate
+    // has published — which is what carries the disclosure record review admission reads
+    // (`tenant-authority.md` §3.3).
     if entry.entry_id.starts_with(DOCUMENT_PREFIX) {
         let activated = match activation_marker(&mut **tx).await {
             SpokeResult::Ok(activated) => activated,
@@ -2170,11 +2173,23 @@ pub async fn write_entry(
         };
         if activated {
             let claim = crate::entry::read_claim_row(tx, collection, &entry.entry_id).await;
-            match claim {
+            let admissible = match claim {
                 SpokeResult::Ok(Some(claim))
-                    if claim.state == crate::entry::ClaimState::LegacyOccupied => {}
-                SpokeResult::Ok(_) => return reserved(&entry.entry_id),
+                    if claim.state == crate::entry::ClaimState::LegacyOccupied =>
+                {
+                    true
+                }
+                SpokeResult::Ok(Some(claim))
+                    if claim.state == crate::entry::ClaimState::Published
+                        && entry.entry_type == DOCUMENT_ENTRY_TYPE =>
+                {
+                    true
+                }
+                SpokeResult::Ok(_) => false,
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            };
+            if !admissible {
+                return reserved(&entry.entry_id);
             }
         }
     }
