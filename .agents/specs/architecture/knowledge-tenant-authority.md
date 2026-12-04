@@ -397,7 +397,9 @@ total. Two clause notes:
   entry type is refused `DOCUMENT_NAMESPACE_RESERVED` exactly as before. Its one production writer
   is `entry::review::write_document_metadata`, which step 8 calls for every published document and
   which is never reachable from a labelled put: §3.2 routes every `spec`-typed write to the gate, so
-  no wire request can create the row.
+  no wire request can create the row. It is not a knowledge row: the ordinary list and its bound
+  count it out, and a document that is deleted loses it — a tombstone publish's step 8 removes the
+  row, and a replay of an older non-delete request finds a tombstoned head and leaves it removed.
 
 **A tenant's `knowledge.git` is a directory, never a link.** Every boundary refuses a link at that
 leaf — the serving read, the export, and the startup warm — so a host that materialises the repository

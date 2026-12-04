@@ -187,7 +187,10 @@ A decision row carries status, reviewer, timestamp and note. It is written only 
 `crates/mindcore-spoke/src/served_review.rs`, the served face that reads the findings, records a
 decision and performs the one repair that writes. The reviewer is the admitted caller, never a
 caller-supplied string, and the timestamp is the call's; a decision names a finding the document's
-evidence still carries, and a repeated decision on one key replaces it.
+evidence still carries, and a repeated decision on one key replaces it. The stored finding rows are
+an index, never the proof: the transaction that records a decision re-reads the owner's row and the
+head the key was computed at, so an owner that repaired its own anchor with an ordinary write refuses
+the stale key instead of recording a decision on evidence the document no longer carries.
 
 The status set is `dismissed`, `accepted`, `acknowledged` and `reanchored`. The first three are the
 reviewer's judgement about the evidence and are written by a decision alone; `reanchored` is
@@ -222,6 +225,11 @@ review decision plus one ordinary write, and the whole call is one guarded trans
    the head again, marks the operation `written` and records the decision. A refusal anywhere rolls
    the claim, the owner write and the decision back together.
 
+**A replay is bound to its document.** The key names the document as well as the owner, so a call
+admitted for one document can never answer another's recorded operation, and the probe re-makes the
+admission decisions — the live grant, the read set and the document's disclosure — on the transaction
+that answers a receipt or finishes a proven write.
+
 **Ownership and identity.** The operation carries a generation (stamped on the anchor, so only an
 anchor that names the target *and* carries it is this operation's write) and a per-claim fencing token
 (`finish` compares it). The operation is opened only while the finding is still evidence of the
@@ -248,8 +256,10 @@ reopened, no duplicate review item, and no decision lost because its evidence wa
 
 ### 4.3 Orphans
 
-A decision whose owner no longer exists is retained and reported as orphaned. It is never deleted, so a
-later re-anchor cannot silently reopen a decision a human already made. A re-anchored decision is the
+A decision whose owner no longer exists is retained and reported as orphaned — the case the record
+exists for, so a gone owner row is not the live-owner predicate's business. A decision whose owner row
+is still there but hidden from the caller stays indistinguishable from no decision. It is never
+deleted, so a later re-anchor cannot silently reopen a decision a human already made. A re-anchored decision is the
 ordinary case of this: the write makes the finding disappear, so the decision is reported orphaned on
 the key it was decided on and no later version reopens it.
 
