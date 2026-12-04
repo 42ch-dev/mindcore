@@ -315,7 +315,13 @@ async fn steps(
                     }
                 }
             }
-            answer => return SpokeResult::Ok(answer),
+            answer => {
+                // A replay is the repair path: a call that committed its receipt and then lost the
+                // process — or whose metadata row write failed — answers the same receipt and
+                // re-runs step 8 here.
+                ensure_metadata_for(pool, request, &answer).await;
+                return SpokeResult::Ok(answer);
+            }
         }
     }
 
@@ -568,6 +574,17 @@ async fn steps(
     // Git move.
     ensure_metadata_rows(pool, request, &outcomes).await;
     SpokeResult::Ok(outcome_receipt(state, outcomes))
+}
+
+/// Step 8 for a receipt that already carries outcomes: the publish is the first write, every replay
+/// after it is the repair.
+async fn ensure_metadata_for(pool: &SqlitePool, request: &GateRequest<'_>, receipt: &Receipt) {
+    match receipt {
+        Receipt::Committed(outcomes) | Receipt::Incomplete(outcomes) => {
+            ensure_metadata_rows(pool, request, outcomes).await;
+        }
+        Receipt::InFlight | Receipt::Unknown => {}
+    }
 }
 
 /// Step 8: ensure each published document has its metadata row.
@@ -934,7 +951,12 @@ async fn settle_receipt(
     if let SpokeResult::Ok(operation) = operation_id_of(request) {
         settle_own_batch(pool, store, &operation).await;
     }
-    receipt::receipt(pool, store, request.principal_id, request.request_id).await
+    let answer = receipt::receipt(pool, store, request.principal_id, request.request_id).await;
+    // The receipt a decided batch answers owes the same rows a fresh publish does.
+    if let SpokeResult::Ok(receipt) = &answer {
+        ensure_metadata_for(pool, request, receipt).await;
+    }
+    answer
 }
 
 /// Run the tenant's settlement pass under the publication fence, but only once this operation is

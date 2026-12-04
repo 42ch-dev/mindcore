@@ -201,6 +201,12 @@ step 8:
 | 7 | project and answer: claim update, intent `settled`, receipt, outcomes, dependency findings | SQLite write, **I2** | `knowledge_claims` rows, `write_intents`, `knowledge_write_findings` |
 | 8 | ensure each published document's metadata row: `entry::review::write_document_metadata` for every published target that still has content | SQLite write, its own `BEGIN IMMEDIATE`, outside the publication fence | one `knowledge_entries` row per document (the disclosure record review admission reads); no claim, head or receipt change, and an existing row answers `KNOWLEDGE_ENTRY_ALREADY_EXISTS` |
 
+Step 8 is the one step a replay repeats: every path that answers a receipt carrying published
+outcomes — the settled branch of a replay, and the decider behind a decided batch — re-runs it, so a
+crash between I2 and step 8, or a row write that failed, is repaired by the next replay instead of
+leaving the document unreadable to review. The re-run is idempotent (an existing row answers
+`KNOWLEDGE_ENTRY_ALREADY_EXISTS`) and touches no claim, head or receipt.
+
 The four SQLite transactions below, plus the metadata row's own, are the only SQLite writes on the
 path:
 

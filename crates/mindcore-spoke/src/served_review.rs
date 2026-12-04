@@ -1625,11 +1625,21 @@ mod tests {
             targets: Vec<(&str, Option<u64>, Vec<u8>)>,
         ) -> SpokeResult<Receipt> {
             let (request_id, request_digest) = request_identity();
+            self.gate_write(&request_id, &request_digest, targets).await
+        }
+
+        /// The same write under a caller-named request, so a test can replay it.
+        async fn gate_write(
+            &self,
+            request_id: &str,
+            request_digest: &str,
+            targets: Vec<(&str, Option<u64>, Vec<u8>)>,
+        ) -> SpokeResult<Receipt> {
             let request = GateRequest {
                 principal_id: OWNER,
                 session_id: SESSION,
-                request_id: &request_id,
-                request_digest: &request_digest,
+                request_id,
+                request_digest,
                 tool: TOOL,
                 targets: targets
                     .into_iter()
@@ -2895,6 +2905,92 @@ mod tests {
             "the review face over the published document",
         );
         assert_eq!(findings.items.len(), 1, "the drifted anchor is the finding");
+    }
+
+    /// A publish that committed its receipt can still lose the metadata row — a crash between I2 and
+    /// step 8, or a failed row write. The replay is what repairs it, without touching claim or head.
+    #[tokio::test]
+    async fn a_replay_restores_a_metadata_row_the_publish_committed() {
+        let fixture = Fixture::open_tenant().await;
+        expect_ok(
+            crate::entry::activation::activate(&fixture.pool).await,
+            "the empty tenant's activation",
+        );
+        let (request_id, request_digest) = request_identity();
+        let body = bytes("spec.source", "alpha body");
+        let targets = || vec![("spec.source", None, body.clone())];
+        expect_ok(
+            fixture
+                .gate_write(&request_id, &request_digest, targets())
+                .await,
+            "the gate's create",
+        );
+        assert_eq!(
+            fixture.rows_of("spec.source").await,
+            1,
+            "the publish seated the row"
+        );
+
+        // The row the publish committed is gone: what a crash between I2 and step 8 leaves behind.
+        sqlx::query(
+            "DELETE FROM knowledge_entries WHERE collection = ? AND entry_id = 'spec.source'",
+        )
+        .bind(&fixture.collection)
+        .execute(&fixture.pool)
+        .await
+        .expect("the removed row");
+        assert_eq!(fixture.rows_of("spec.source").await, 0);
+        assert_eq!(
+            fixture.claim_state("spec.source").await.as_deref(),
+            Some("published")
+        );
+        assert_eq!(fixture.head("spec.source").await, Some(1));
+
+        let replayed = expect_ok(
+            fixture
+                .gate_write(&request_id, &request_digest, targets())
+                .await,
+            "the replay of the committed request",
+        );
+        let Receipt::Committed(outcomes) = replayed else {
+            panic!("the replay answers the committed receipt: {replayed:?}");
+        };
+        assert_eq!(outcomes.len(), 1, "one target, one published outcome");
+        assert!(outcomes[0].published, "{:?}", outcomes[0]);
+        assert_eq!(
+            fixture.rows_of("spec.source").await,
+            1,
+            "the replay restored the row"
+        );
+        assert_eq!(
+            fixture.claim_state("spec.source").await.as_deref(),
+            Some("published"),
+            "the repair left the claim to the gate"
+        );
+        assert_eq!(
+            fixture.head("spec.source").await,
+            Some(1),
+            "the repair moved no head"
+        );
+
+        // Admission reads the restored row.
+        let mut transaction = fixture
+            .pool
+            .begin()
+            .await
+            .expect("begin the admission read");
+        let admitted = expect_ok(
+            mindcore_sqlite::history_document_admitted_in(
+                &mut transaction,
+                std::slice::from_ref(&fixture.collection),
+                &fixture.document(),
+                OWNER,
+            )
+            .await,
+            "the admission read",
+        );
+        transaction.rollback().await.expect("end the read");
+        assert!(admitted, "review admission sees the document again");
     }
 
     /// The metadata entry's whole surface: a `published` claim admits the document's own `spec` row
