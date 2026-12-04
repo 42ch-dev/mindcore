@@ -159,10 +159,32 @@ with several Minds has no default — and the call runs the knowledge face's own
 
 **The peer learns the features at hello.** A composed knowledge face writes
 `extensions.mindcore.features` into the manifest it signs: `knowledge.view_levels`,
-`knowledge.span_handles`, `knowledge.document_ref`, `knowledge.read_container_view` and
-`knowledge.source_anchor`. A peer that requires a carrier therefore never has to tell an omission from
-a refusal. The receipt, delete, history and frame tools are not declared: they are the next work
-package.
+`knowledge.span_handles`, `knowledge.document_ref`, `knowledge.read_container_view`,
+`knowledge.source_anchor`, `knowledge.write_receipt`, `knowledge.spec_delete`, `knowledge.history`,
+`knowledge.assemble_mind_frame` and the M22 peer batch carrier `batch`. A peer that requires a
+carrier therefore never has to tell an omission from a refusal.
+
+**The receipt, delete, history and frame tools add no writer and no read semantics.**
+`tools.mindcore.knowledge_write_receipt {scope_id, request_id, digest?}` runs the internal decider
+(`entry::receipt`) behind the same `knowledge_write`+`knowledge_read` grant a put needs; it answers
+`committed`, `incomplete`, `in_flight` or `unknown` only under the Mind the recorded request
+targeted, and an optional digest turns a mismatched id into `IDEMPOTENCY_CONFLICT`.
+`tools.mindcore.delete_knowledge_document {scope_id, document_ref, request_id}` calls the same gate
+a document put calls and appends the same tombstone; it answers one uniform
+`KnowledgeEntryNotFound` for an absent or already tombstoned id, the tombstone projection
+(`status: deleted`, canonical name, no sections) at its new revision for a live target, and the
+original answer for a repeated request id. `tools.mindcore.knowledge_history_get {scope_id,
+document_ref, revision}` is `MindHistoryReads::history` — the M23 qualified read under the same
+admitted read set and disclosure rule — and answers
+`{entity_id, entity_kind: knowledge_entry, collection, revision, deleted, bytes}`; a version the
+admitted scope cannot see is absent-like. `tools.mindcore.assemble_mind_frame` takes the complete
+replay request (mind, memory request, counterparty, scene, collection, query text and optional
+vector, `k`/`per_document_cap`, budget, explicit `now`, optional watermark and `host_ext`) and calls
+the pinned `assemble_mind_frame`; the tokenizer is the canonical byte-length function and no
+`RetrievalMod` is injected, and the `host_ext` audit, admission, snapshot and release checks are the
+kernel's. The qualified history answers absent after the gate removes a deleted document's
+disclosure row (M23a), so a tombstone's replay is its delete receipt and version chain, not a
+row-admitted history read.
 
 **An anchor names its bytes.** `source_anchor.extensions.mindcore` carries
 `{document_ref, version, section_id, byte_start, byte_end, span_digest}`. The Fact put already requires

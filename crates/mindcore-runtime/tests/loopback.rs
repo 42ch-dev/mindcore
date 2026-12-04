@@ -86,6 +86,16 @@ const HOST_TOOL: &str = "tools.mindcore.host_tool";
 /// `viewpoint`, so a request naming one is refused rather than served.
 const KNOWLEDGE_CAPABILITIES: [&str; 2] = ["spoke-knowledge", "spoke-knowledge-scoped"];
 
+/// The knowledge families plus the wp2 tools: a dialer negotiates the tools it invokes.
+const KNOWLEDGE_TOOL_CAPABILITIES: [&str; 6] = [
+    "spoke-knowledge",
+    "spoke-knowledge-scoped",
+    "tools.mindcore.assemble_mind_frame",
+    "tools.mindcore.delete_knowledge_document",
+    "tools.mindcore.knowledge_history_get",
+    "tools.mindcore.knowledge_write_receipt",
+];
+
 const DIALER_SEED: [u8; 32] = [0x42u8; 32];
 const RESPONDER_SEED: [u8; 32] = [0xA7u8; 32];
 /// A second peer the host admits to its own principal, never the carrier route's caller.
@@ -4873,7 +4883,7 @@ mod tenant_boundary {
             knowledge_only,
         )
         .await;
-        let session = connect(&surface, &KNOWLEDGE_CAPABILITIES).await;
+        let session = connect(&surface, &KNOWLEDGE_TOOL_CAPABILITIES).await;
         let dialer = &*session.adapter;
         let scope = request_scope(SPACE, None);
 
@@ -5249,6 +5259,117 @@ mod tenant_boundary {
                 SpokeResult::Ok(true)
             ),
             "the tenant is the one every refusal judged"
+        );
+
+        // The wp2 tools reach the same delivered entries over the wire: the receipt lookup
+        // resolves the update, the qualified history replays a live version, and the delete tool
+        // tombstones through the same gate the puts used.
+        let primary = mindcore_sqlite::minds::knowledge_collection_of(
+            &mindcore_base::ids::MindId::new(SPACE),
+        );
+        let receipt = expect_ok(
+            dialer
+                .invoke_tool(
+                    mindcore_runtime::tools::KNOWLEDGE_WRITE_RECEIPT,
+                    json!({ "scope_id": SPACE, "request_id": "req-w2" }),
+                )
+                .await,
+            "the wire receipt lookup",
+        );
+        assert_eq!(receipt["state"], "committed");
+        assert_eq!(
+            receipt["outcomes"][0]["version"], 2,
+            "the update's receipt names version two"
+        );
+        let conflict = expect_reject(
+            dialer
+                .invoke_tool(
+                    mindcore_runtime::tools::KNOWLEDGE_WRITE_RECEIPT,
+                    json!({
+                        "scope_id": SPACE,
+                        "request_id": "req-w2",
+                        "digest": "0".repeat(64),
+                    }),
+                )
+                .await,
+            "another digest on the same request id",
+        );
+        assert_eq!(conflict.code, SpokeRejectCode::IdempotencyConflict);
+
+        let live = expect_ok(
+            dialer
+                .invoke_tool(
+                    mindcore_runtime::tools::KNOWLEDGE_HISTORY_GET,
+                    json!({
+                        "scope_id": SPACE,
+                        "document_ref": { "collection": primary, "entry_id": "spec.policy" },
+                        "revision": 2,
+                    }),
+                )
+                .await,
+            "the wire qualified history",
+        );
+        assert_eq!(live["entity_kind"], "knowledge_entry");
+        assert_eq!(live["revision"], 2);
+        assert_eq!(live["deleted"], false);
+        assert!(
+            live["bytes"]
+                .as_str()
+                .expect("the replayed text")
+                .contains("sixty"),
+            "the history replays the version the caller named"
+        );
+
+        let deleted = expect_ok(
+            dialer
+                .invoke_tool(
+                    mindcore_runtime::tools::DELETE_KNOWLEDGE_DOCUMENT,
+                    json!({
+                        "scope_id": SPACE,
+                        "document_ref": { "collection": primary, "entry_id": "spec.policy" },
+                        "request_id": "req-w-del",
+                    }),
+                )
+                .await,
+            "the wire delete",
+        );
+        assert_eq!(deleted["status"], "deleted");
+        assert_eq!(deleted["revision"], 3);
+        let replay = expect_ok(
+            dialer
+                .invoke_tool(
+                    mindcore_runtime::tools::DELETE_KNOWLEDGE_DOCUMENT,
+                    json!({
+                        "scope_id": SPACE,
+                        "document_ref": { "collection": primary, "entry_id": "spec.policy" },
+                        "request_id": "req-w-del",
+                    }),
+                )
+                .await,
+            "the wire delete replay",
+        );
+        assert_eq!(
+            replay["revision"], 3,
+            "the replay appends no second tombstone"
+        );
+        let absent = expect_reject(
+            dialer
+                .invoke_tool(
+                    mindcore_runtime::tools::DELETE_KNOWLEDGE_DOCUMENT,
+                    json!({
+                        "scope_id": SPACE,
+                        "document_ref": { "collection": primary, "entry_id": "spec.policy" },
+                        "request_id": "req-w-del-2",
+                    }),
+                )
+                .await,
+            "a second delete of the tombstoned document",
+        );
+        assert_eq!(absent.code, SpokeRejectCode::KnowledgeEntryNotFound);
+        assert_eq!(
+            claimed_state(&tenant.pool(), "spec.policy").await,
+            "Published",
+            "the deleted document's claim is still the one publication left"
         );
     }
 

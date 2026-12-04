@@ -2669,3 +2669,106 @@ async fn a_span_handle_must_name_the_get_document() {
         .expect("span text")
         .contains("alpha"));
 }
+
+/// AC: one shared document version resolves through search, hydration, a qualified get and the
+/// qualified history read — every endpoint names the same collection, entry and version.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_same_shared_version_resolves_through_search_get_hydration_and_history() {
+    let harness = Harness::open(&[MIND]).await;
+    let primary = collection_of(MIND);
+    harness.share(SHARED, MIND).await;
+    harness.publish(&primary, "spec.primary", &["alpha"]).await;
+    harness.publish(SHARED, "spec.brief", &["beta"]).await;
+    harness.project(&primary).await;
+    harness.project(SHARED).await;
+    harness.grant(MIND, READER, &["knowledge_read"]).await;
+    let port = harness.port();
+    let scope = bound_scope(READER, MIND);
+
+    let layered = expect_ok(port.layered_read(&scope).await, "the layered read");
+    let reader = layered.reader();
+    let read_scope = layered.scope(SHARED);
+
+    let hits = expect_read_ok(
+        reader.search(Some(&read_scope), "beta", 10).await,
+        "the shared search",
+    );
+    let hit = hits
+        .iter()
+        .find(|hit| hit.handle.document.entry_id == "spec.brief")
+        .expect("the shared document ranks");
+    assert_eq!(hit.handle.document.collection, SHARED);
+    assert_eq!(hit.handle.version, 1, "the search names the pinned version");
+
+    let hydrated = expect_read_ok(
+        reader.hydrate(Some(&read_scope), &hit.handle).await,
+        "the hydration",
+    );
+    assert_eq!(hydrated.handle.version, 1);
+    assert_eq!(
+        digest_of(&hydrated.bytes),
+        hit.handle.span_digest,
+        "the hydrated bytes hash to the pinned handle"
+    );
+
+    let qualified = carrier_scope(
+        READER,
+        MIND,
+        json!({ "document_ref": { "collection": SHARED, "entry_id": "spec.brief" } }),
+    );
+    let entry = expect_ok(
+        port.get_scoped_knowledge_entry(&qualified, "spec.brief")
+            .await,
+        "the qualified get",
+    );
+    assert_eq!(entry.revision, Some(1));
+
+    let history = mindcore_spoke::MindHistoryReads::new(
+        Arc::clone(&harness.authorities),
+        Arc::clone(&harness.repos),
+    );
+    let principal: spoke_schemas::Principal = serde_json::from_value(json!({
+        "principal_id": READER,
+        "extensions": { "mindcore": { "tenant": TENANT } }
+    }))
+    .expect("principal JSON matches the schema");
+    let replayed = expect_ok(
+        history
+            .history(
+                &principal,
+                &scope,
+                &DocumentRef {
+                    collection: SHARED.to_owned(),
+                    entry_id: "spec.brief".to_owned(),
+                },
+                1,
+            )
+            .await,
+        "the qualified history",
+    );
+    assert_eq!(replayed.version.version, 1);
+    assert_eq!(
+        digest_of(&replayed.bytes),
+        digest_of(&bytes("spec.brief", "beta")),
+        "the history replays the same shared version the search and hydration named"
+    );
+
+    // The unqualified history stays the primary-Mind path: the shared id is absent there.
+    match history
+        .history(
+            &principal,
+            &scope,
+            &DocumentRef {
+                collection: primary.clone(),
+                entry_id: "spec.brief".to_owned(),
+            },
+            1,
+        )
+        .await
+    {
+        SpokeResult::Reject(reject) => assert_eq!(reject.code, SpokeRejectCode::NotFound),
+        SpokeResult::Ok(_) => {
+            panic!("the unqualified history resolves only the primary collection")
+        }
+    }
+}

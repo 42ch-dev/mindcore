@@ -116,23 +116,22 @@ fn the_feature_list_names_only_the_served_carriers() {
         .collect();
     assert_eq!(names, mindcore_spoke::carrier::FEATURES);
     for served in [
-        "knowledge.view_levels",
-        "knowledge.span_handles",
+        "batch",
+        "knowledge.assemble_mind_frame",
         "knowledge.document_ref",
+        "knowledge.history",
         "knowledge.read_container_view",
         "knowledge.source_anchor",
+        "knowledge.spec_delete",
+        "knowledge.span_handles",
+        "knowledge.view_levels",
+        "knowledge.write_receipt",
     ] {
         assert!(names.contains(&served), "{served} is declared");
     }
-    for deferred in [
-        "knowledge.write_receipt",
-        "knowledge.spec_delete",
-        "knowledge.history",
-        "knowledge.assemble_mind_frame",
-    ] {
-        assert!(
-            !names.contains(&deferred),
-            "{deferred} belongs to the next work package and is not declared"
-        );
-    }
+    assert_eq!(
+        names.len(),
+        mindcore_spoke::carrier::FEATURES.len(),
+        "the declared list is exactly the served carriers"
+    );
 }

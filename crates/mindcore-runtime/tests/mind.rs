@@ -3139,6 +3139,83 @@ mod frame_refusal {
             .contains(&frame.watermark.memory_snapshot[0].0));
         assert_eq!(frame.watermark.memory_snapshot.len(), 1);
 
+        // The SPOKE frame tool is the same assembly over the same inputs: one frame, and the same
+        // `host_ext` audit as the in-process call.
+        let mut tool_arguments = json!({
+            "mind_id": created.id.as_str(),
+            "memory": {
+                "space_id": created.id.as_str(), "subject_id": SUBJECT,
+                "selection": {"mode": "subject_all"}, "budget": {"max_items": 10}
+            },
+            "counterparty_id": "other",
+            "scene_ctx": "scene",
+            "collection": collection,
+            "retrieval": {
+                "text": "visible frame",
+                "k": 10,
+                "per_document_cap": 10
+            },
+            "budget": 1000,
+            "now": now.to_rfc3339(),
+        });
+        let tool_frame = ok(mindcore_runtime::frame_tool::assemble(
+            &owner,
+            &repos,
+            &store.pool(),
+            false,
+            tool_arguments.clone(),
+        )
+        .await);
+        assert_eq!(
+            serde_json::to_value(&frame).unwrap(),
+            tool_frame,
+            "the tool answers the in-process frame"
+        );
+
+        tool_arguments["host_ext"] = json!({ "correlation_id": "frame-parity" });
+        let with_ext = ok(mindcore_runtime::frame_tool::assemble(
+            &owner,
+            &repos,
+            &store.pool(),
+            false,
+            tool_arguments.clone(),
+        )
+        .await);
+        frame_request
+            .host_ext
+            .insert("correlation_id".to_owned(), json!("frame-parity"));
+        let in_process_with_ext = ok(handle
+            .assemble_mind_frame(&frame_request, &deps, now, None)
+            .await);
+        frame_request.host_ext.clear();
+        assert_eq!(
+            serde_json::to_value(&in_process_with_ext).unwrap(),
+            with_ext,
+            "a host extension key travels unchanged through both forms"
+        );
+        assert_eq!(with_ext["host_ext_keys"], json!(["correlation_id"]));
+
+        tool_arguments["host_ext"] = json!({ "decision_bearing": "x" });
+        match mindcore_runtime::frame_tool::assemble(
+            &owner,
+            &repos,
+            &store.pool(),
+            false,
+            tool_arguments,
+        )
+        .await
+        {
+            SpokeResult::Reject(reject) => {
+                assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
+                assert!(
+                    reject.message.contains("HOST_EXT_DECISION_BEARING"),
+                    "the in-process audit's named refusal: {}",
+                    reject.message
+                );
+            }
+            SpokeResult::Ok(_) => panic!("a decision-bearing host_ext key must refuse"),
+        }
+
         let binding = MemoryWorkflowBinding::new(store.pool(), false);
         let absent_binding = MemoryWorkflowBinding::new(store.pool(), false);
         let failing_binding = MemoryWorkflowBinding::new(store.pool(), false);

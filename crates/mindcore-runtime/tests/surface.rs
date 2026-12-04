@@ -580,11 +580,16 @@ async fn the_knowledge_face_is_advertised_exactly_when_it_is_composed() {
     assert_eq!(
         features,
         &json!([
+            "batch",
+            "knowledge.assemble_mind_frame",
             "knowledge.document_ref",
+            "knowledge.history",
             "knowledge.read_container_view",
             "knowledge.source_anchor",
+            "knowledge.spec_delete",
             "knowledge.span_handles",
-            "knowledge.view_levels"
+            "knowledge.view_levels",
+            "knowledge.write_receipt"
         ]),
         "the feature list names exactly what the extension phase serves"
     );

@@ -14,7 +14,7 @@
 //! Connect's own admission-deny words. No answer names the caller, the capability or the space.
 
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{Duration, SecondsFormat, Utc};
 use sqlx::{Sqlite, SqlitePool, Transaction};
 use std::collections::HashMap;
 use std::future::Future;
@@ -32,7 +32,7 @@ use mindcore_spi::knowledge::{
     ReadBinding, ReadCapabilities, ReadScope, ReadTarget, SearchHit, SectionHandle,
 };
 use mindcore_spi::{RetrievalChannel, RetrievalInput, RetrievalResponse, VisibleSet};
-use mindcore_sqlite::entry::{read_claim, Claim, ClaimTarget};
+use mindcore_sqlite::entry::{read_claim, read_intent, Claim, ClaimTarget};
 use mindcore_sqlite::retrieval::SqliteRetrieval;
 use mindcore_sqlite::{
     admitted_collections_in, bound_caller, bound_tenant, candidate_versions_in, disclosed_head_in,
@@ -43,13 +43,14 @@ use spoke_operations::{
     SpokeReject, SpokeRejectCode, SpokeResult,
 };
 use spoke_schemas::knowledge_entry::{KnowledgeEntryBody, KnowledgeEntryCanonicalName};
-use spoke_schemas::{KnowledgeEntry, Scope};
+use spoke_schemas::{ExtensionKey, KnowledgeEntry, Scope};
 
 use crate::admission;
 use crate::carrier::{self, EntryPayload, Span, ViewLayer};
 use crate::entry::catchup::{self, CatchUpOutcome};
 use crate::entry::container::{self, Constraint, Derivation};
 use crate::entry::evidence::{self, Gap, Unclassifiable};
+use crate::entry::receipt::Receipt;
 use crate::entry::routing::{self, Reading};
 use crate::entry::TenantRepos;
 use crate::{KNOWLEDGE_READ, KNOWLEDGE_WRITE};
@@ -2121,6 +2122,299 @@ impl MindKnowledgePort {
             documents: store as Arc<dyn DocumentStore>,
         })
     }
+
+    /// What one of the caller's own document writes resolved to.
+    ///
+    /// The decider is the internal one (`entry::receipt`), not a second copy: this entry adds the
+    /// caller's live `knowledge_write`+`knowledge_read` grant, the Mind the request scope names,
+    /// and the rule that a receipt is answered only under the Mind its request targeted. An
+    /// update or a delete replay therefore resolves a dropped response without repeating the put,
+    /// and another Mind's request id — even this caller's own — answers no receipt here.
+    pub async fn write_receipt(
+        &self,
+        scope: &Scope,
+        request_id: &str,
+        digest: Option<&str>,
+    ) -> SpokeResult<ServedWriteReceipt> {
+        if request_id.is_empty() || request_id.len() > 128 {
+            return invalid_input("the receipt lookup names no request id in 1 to 128 bytes");
+        }
+        let admitted = match self
+            .authorize(scope, &[KNOWLEDGE_WRITE, KNOWLEDGE_READ])
+            .await
+        {
+            SpokeResult::Ok(admitted) => admitted,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let registered = match registered_collection(&admitted.authority, &scope.scope_id).await {
+            SpokeResult::Ok(collection) => collection,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let intent =
+            match read_intent(&admitted.authority.pool, &admitted.principal, request_id).await {
+                SpokeResult::Ok(Some(intent)) => intent,
+                SpokeResult::Ok(None) => {
+                    return SpokeResult::Ok(ServedWriteReceipt {
+                        receipt: Receipt::Unknown,
+                        written: false,
+                    })
+                }
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            };
+        if digest.is_some_and(|digest| intent.request_digest != digest) {
+            return SpokeResult::Reject(request_digest_mismatch());
+        }
+        if intent
+            .targets
+            .iter()
+            .any(|target| target.collection != registered)
+        {
+            return refuse();
+        }
+        let store = match self.tenant_store(&admitted).await {
+            SpokeResult::Ok(store) => store,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        match crate::entry::receipt::receipt_of(&admitted.authority.pool, &store, &intent).await {
+            SpokeResult::Ok((receipt, written)) => {
+                SpokeResult::Ok(ServedWriteReceipt { receipt, written })
+            }
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
+    }
+
+    /// Delete one document through the write gate, answering its tombstone projection.
+    ///
+    /// This adds no writer: the gate's seven steps move the head, and the tombstone is the same
+    /// one a put with its `document` member absent appends. What the tool adds over a put is the
+    /// answer: an absent or already tombstoned id is one uniform absence, a live target answers
+    /// `status: deleted` at its new revision, and a repeated request id resolves the original
+    /// delete (or conflicts on another digest) without appending a second tombstone.
+    pub async fn delete_document(
+        &self,
+        scope: &Scope,
+        document: &DocumentRef,
+        request_id: &str,
+    ) -> SpokeResult<DeletedDocument> {
+        if document.entry_id.is_empty() {
+            return invalid_input("the delete names no document");
+        }
+        if request_id.is_empty() || request_id.len() > 128 {
+            return invalid_input("the delete names no request id in 1 to 128 bytes");
+        }
+        let admitted = match self
+            .authorize(scope, &[KNOWLEDGE_WRITE, KNOWLEDGE_READ])
+            .await
+        {
+            SpokeResult::Ok(admitted) => admitted,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let registered = match registered_collection(&admitted.authority, &scope.scope_id).await {
+            SpokeResult::Ok(collection) => collection,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        // The write path's addressing is the delete's too: only the Mind's registered collection
+        // is writable, so a shared or foreign collection is not authorized rather than absent.
+        if document.collection != registered {
+            return refuse();
+        }
+        let digest = match delete_digest(&scope.scope_id, document) {
+            SpokeResult::Ok(digest) => digest,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let store = match self.tenant_store(&admitted).await {
+            SpokeResult::Ok(store) => store,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        // The replay answers before any pre-read: a lost response resolves from the original
+        // delete, and the same id aimed at another target is the conflict the gate raises.
+        match read_intent(&admitted.authority.pool, &admitted.principal, request_id).await {
+            SpokeResult::Ok(Some(intent)) => {
+                if intent.request_digest != digest {
+                    return SpokeResult::Reject(request_digest_mismatch());
+                }
+                let (receipt, _) = match crate::entry::receipt::receipt_of(
+                    &admitted.authority.pool,
+                    &store,
+                    &intent,
+                )
+                .await
+                {
+                    SpokeResult::Ok(answer) => answer,
+                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                };
+                return deleted_from(receipt, document);
+            }
+            SpokeResult::Ok(None) => {}
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        }
+        let head = match store.head(document).await {
+            Ok(head) => head,
+            Err(_) => return storage_unavailable(),
+        };
+        let Some(head) = head.filter(|head| !head.deleted) else {
+            return document_not_found(document);
+        };
+        let session = match bound_session(scope) {
+            Some(session) => session.to_string(),
+            None => return refuse(),
+        };
+        let lease =
+            (Utc::now() + Duration::seconds(600)).to_rfc3339_opts(SecondsFormat::Nanos, true);
+        let request = crate::entry::gate::GateRequest {
+            principal_id: &admitted.principal,
+            session_id: &session,
+            request_id,
+            request_digest: &digest,
+            tool: "spec-delete",
+            targets: vec![crate::entry::gate::Target {
+                collection: document.collection.clone(),
+                entry_id: document.entry_id.clone(),
+                base: Some(head.version),
+                bytes: Vec::new(),
+            }],
+            dependencies: None,
+            lease_expires_at: &lease,
+        };
+        match crate::entry::gate::write(&admitted.authority.pool, &store, &request).await {
+            SpokeResult::Ok(receipt) => deleted_from(receipt, document),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
+    }
+}
+
+/// One write-receipt lookup's answer: the decider's state, and whether this call wrote it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServedWriteReceipt {
+    pub receipt: Receipt,
+    pub written: bool,
+}
+
+/// The tombstone projection a delete answers for a live target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeletedDocument {
+    pub collection: String,
+    pub entry_id: String,
+    pub revision: u64,
+    pub canonical_name: String,
+}
+
+impl DeletedDocument {
+    /// The wire spelling: deleted, named, at its new revision, with no sections.
+    pub fn to_value(&self) -> serde_json::Value {
+        serde_json::json!({
+            "collection": self.collection,
+            "entry_id": self.entry_id,
+            "revision": self.revision,
+            "status": "deleted",
+            "canonical_name": self.canonical_name,
+            "sections": [],
+        })
+    }
+}
+
+/// The receipt a replay answers, projected where a document is deleted.
+fn deleted_from(receipt: Receipt, document: &DocumentRef) -> SpokeResult<DeletedDocument> {
+    let outcomes = match receipt {
+        Receipt::Committed(outcomes) | Receipt::Incomplete(outcomes) => outcomes,
+        Receipt::InFlight => {
+            return spoke_reject(
+                SpokeRejectCode::RevisionConflict,
+                "the delete is still in flight; look the receipt up again",
+                Some(reason_details("WRITE_IN_FLIGHT")),
+            )
+        }
+        Receipt::Unknown => return crate::entry::gate::unsettled(),
+    };
+    let outcome = match outcomes
+        .iter()
+        .find(|outcome| outcome.entry_id == document.entry_id)
+    {
+        Some(outcome) if outcome.published => outcome,
+        _ => {
+            return spoke_reject(
+                SpokeRejectCode::RevisionConflict,
+                "the delete published no tombstone; look the receipt up again",
+                Some(reason_details("WRITE_INCOMPLETE")),
+            )
+        }
+    };
+    match outcome.version {
+        Some(revision) => SpokeResult::Ok(DeletedDocument {
+            collection: document.collection.clone(),
+            entry_id: document.entry_id.clone(),
+            revision,
+            canonical_name: document.entry_id.clone(),
+        }),
+        None => spoke_reject(
+            SpokeRejectCode::InternalError,
+            "the delete receipt names no published version",
+            None,
+        ),
+    }
+}
+
+/// The one absence a delete answers for a document with no live head.
+fn document_not_found<T>(document: &DocumentRef) -> SpokeResult<T> {
+    spoke_reject(
+        SpokeRejectCode::KnowledgeEntryNotFound,
+        format!(
+            "no live document {}/{} in the admitted scope",
+            document.collection, document.entry_id
+        ),
+        None,
+    )
+}
+
+/// The delete request's canonical identity: the Mind and the target, never the request id, so the
+/// same id aimed at another document conflicts and one aimed at the same document replays.
+fn delete_digest(scope_id: &str, document: &DocumentRef) -> SpokeResult<String> {
+    match crate::policy::digest(&serde_json::json!({
+        "operation": "delete",
+        "scope_id": scope_id,
+        "target": {
+            "collection": document.collection,
+            "entry_id": document.entry_id,
+        },
+    })) {
+        Ok(digest) => SpokeResult::Ok(digest),
+        Err(reject) => SpokeResult::Reject(reject.into_spoke()),
+    }
+}
+
+/// The gate's own request-digest conflict, restated where a lookup answers it.
+fn request_digest_mismatch() -> SpokeReject {
+    SpokeReject {
+        code: SpokeRejectCode::IdempotencyConflict,
+        message: "this request id already names a different request".into(),
+        details: Some(reason_details(
+            crate::entry::intent::REQUEST_DIGEST_MISMATCH,
+        )),
+    }
+}
+
+fn reason_details(reason: &str) -> serde_json::Map<String, serde_json::Value> {
+    serde_json::Map::from_iter([(
+        "reason".to_string(),
+        serde_json::Value::String(reason.to_string()),
+    )])
+}
+
+fn invalid_input<T>(message: impl Into<String>) -> SpokeResult<T> {
+    spoke_reject(SpokeRejectCode::InvalidInput, message, None)
+}
+
+/// The host session the admission bound into the scope, for the write's attribution.
+fn bound_session(scope: &Scope) -> Option<&str> {
+    let key = ExtensionKey::try_from(mindcore_sqlite::CALLER_NAMESPACE).ok()?;
+    scope
+        .extensions
+        .as_ref()?
+        .0
+        .get(&key)?
+        .get(mindcore_sqlite::SESSION_MEMBER)?
+        .as_str()
+        .filter(|value| !value.is_empty())
 }
 
 /// The thread the last synchronous probe body ran on, recorded for the offload proof alone.

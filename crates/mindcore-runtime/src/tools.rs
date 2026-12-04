@@ -23,7 +23,10 @@ use mindcore_spi::{
     AbsorbCandidateOutcome, ContextPack, DeliberateOutcome, DeliberateRequest, DomainLens,
     Embedder, Evidence, MindCapabilities, MindWorkflows, PolicyHook, Reasoner, SpiError,
 };
-use mindcore_spoke::{carrier, ContainerCursor, MemoryAdapter, MindKnowledgePort};
+use mindcore_spoke::entry::TenantRepos;
+use mindcore_spoke::{
+    carrier, ContainerCursor, MemoryAdapter, MindHistoryReads, MindKnowledgePort,
+};
 use mindcore_sqlite::bind_caller;
 use spoke_connect::remote::{ConnectResponder, MemoryAdmission, ToolHandler};
 use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
@@ -45,6 +48,15 @@ pub const READ_COGNITION: &str = "tools.mindcore.read_cognition";
 
 /// The stable capability id of the container view read.
 pub const READ_CONTAINER_VIEW: &str = "tools.mindcore.read_container_view";
+
+/// The stable capability id of the write-receipt lookup.
+pub const KNOWLEDGE_WRITE_RECEIPT: &str = "tools.mindcore.knowledge_write_receipt";
+/// The stable capability id of the document delete.
+pub const DELETE_KNOWLEDGE_DOCUMENT: &str = "tools.mindcore.delete_knowledge_document";
+/// The stable capability id of the qualified history read.
+pub const KNOWLEDGE_HISTORY_GET: &str = "tools.mindcore.knowledge_history_get";
+/// The stable capability id of the frame carrier.
+pub const ASSEMBLE_MIND_FRAME: &str = crate::frame_tool::ASSEMBLE_MIND_FRAME;
 
 /// The provider capabilities a tool call injects into its workflow.
 ///
@@ -434,6 +446,455 @@ fn read_container_view_output() -> Value {
             "continuation": {
                 "type": ["object", "null"],
                 "description": "Both ordering fields of the last emitted child, or null."
+            }
+        }
+    })
+}
+
+/// The wp2 tools over the write gate and the M23 qualified history.
+///
+/// Each one reuses the delivered entry rather than a second implementation: the receipt lookup is
+/// the internal decider behind the served port's grant, the delete is the write gate's own steps,
+/// the history read is `MindHistoryReads`, and the frame is `frame_tool`'s replay of
+/// `assemble_mind_frame`. The tools are advertised only on a composed knowledge face, so a host
+/// that serves no knowledge never claims them.
+pub(crate) struct ExtensionTools {
+    port: Arc<MindKnowledgePort>,
+    history: Arc<MindHistoryReads>,
+    repos: Arc<TenantRepos>,
+    pool: SqlitePool,
+    principals: MemoryAdmission,
+    principal_tenants: Arc<BTreeMap<String, String>>,
+    reflections: bool,
+}
+
+impl ExtensionTools {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        port: Arc<MindKnowledgePort>,
+        history: Arc<MindHistoryReads>,
+        repos: Arc<TenantRepos>,
+        pool: SqlitePool,
+        principals: MemoryAdmission,
+        principal_tenants: Arc<BTreeMap<String, String>>,
+        reflections: bool,
+    ) -> Self {
+        Self {
+            port,
+            history,
+            repos,
+            pool,
+            principals,
+            principal_tenants,
+            reflections,
+        }
+    }
+
+    /// The four extension tools, advertised and installable.
+    pub(crate) fn registrations(&self) -> Vec<ToolRegistration> {
+        let advertised: [(&'static str, &'static str, Value, Value); 4] = [
+            (
+                KNOWLEDGE_WRITE_RECEIPT,
+                "Resolve one of the caller's own document writes from its recorded receipt.",
+                knowledge_write_receipt_input(),
+                knowledge_write_receipt_output(),
+            ),
+            (
+                DELETE_KNOWLEDGE_DOCUMENT,
+                "Delete one document through the write gate and answer its tombstone.",
+                delete_knowledge_document_input(),
+                delete_knowledge_document_output(),
+            ),
+            (
+                KNOWLEDGE_HISTORY_GET,
+                "Replay one document version inside the admitted read set.",
+                knowledge_history_get_input(),
+                knowledge_history_get_output(),
+            ),
+            (
+                ASSEMBLE_MIND_FRAME,
+                "Assemble the deterministic Mind frame from its complete replay request.",
+                crate::frame_tool::input(),
+                crate::frame_tool::output(),
+            ),
+        ];
+        advertised
+            .into_iter()
+            .map(|(capability_id, description, input, output)| {
+                self.install(
+                    capability_id,
+                    descriptor(capability_id, description, input, output),
+                )
+            })
+            .collect()
+    }
+
+    fn install(&self, capability_id: &'static str, descriptor: ToolDescriptor) -> ToolRegistration {
+        let port = Arc::clone(&self.port);
+        let history = Arc::clone(&self.history);
+        let repos = Arc::clone(&self.repos);
+        let pool = self.pool.clone();
+        let principals = Arc::clone(&self.principals);
+        let principal_tenants = Arc::clone(&self.principal_tenants);
+        let reflections = self.reflections;
+        ToolRegistration::new(descriptor, move |responder| {
+            let session: Weak<ConnectResponder> = Arc::downgrade(responder);
+            let port = Arc::clone(&port);
+            let history = Arc::clone(&history);
+            let repos = Arc::clone(&repos);
+            let pool = pool.clone();
+            let principals = Arc::clone(&principals);
+            let principal_tenants = Arc::clone(&principal_tenants);
+            let handler: ToolHandler = Arc::new(move |arguments: Value| {
+                let session = session.clone();
+                let port = Arc::clone(&port);
+                let history = Arc::clone(&history);
+                let repos = Arc::clone(&repos);
+                let pool = pool.clone();
+                let principals = Arc::clone(&principals);
+                let principal_tenants = Arc::clone(&principal_tenants);
+                Box::pin(async move {
+                    let peer_id = match authenticated_peer(&session) {
+                        Ok(peer_id) => peer_id,
+                        Err(reject) => return SpokeResult::Reject(reject),
+                    };
+                    let principal = match principals(&peer_id) {
+                        SpokeResult::Ok(principal) => principal,
+                        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                    };
+                    if capability_id == ASSEMBLE_MIND_FRAME {
+                        return crate::frame_tool::assemble(
+                            &principal,
+                            &repos,
+                            &pool,
+                            reflections,
+                            arguments,
+                        )
+                        .await;
+                    }
+                    let Some(session_id) = session
+                        .upgrade()
+                        .and_then(|responder| responder.session_id())
+                    else {
+                        return SpokeResult::Reject(not_admitted());
+                    };
+                    let Some(tenant) = principal_tenants
+                        .get(principal.principal_id.as_str())
+                        .cloned()
+                    else {
+                        return SpokeResult::Reject(not_admitted());
+                    };
+                    serve_extension(
+                        capability_id,
+                        &port,
+                        &history,
+                        &principal,
+                        &tenant,
+                        &session_id,
+                        arguments,
+                    )
+                    .await
+                })
+            });
+            handler
+        })
+    }
+}
+
+/// Serve one extension tool call for an already authenticated principal.
+async fn serve_extension(
+    capability_id: &str,
+    port: &MindKnowledgePort,
+    history: &MindHistoryReads,
+    principal: &Principal,
+    tenant: &str,
+    session: &str,
+    arguments: Value,
+) -> SpokeResult<Value> {
+    let scope = |scope_id: &str| {
+        let mut scope = crate::base_scope(scope_id.to_string());
+        bind_caller(&mut scope, &principal.principal_id, tenant, session);
+        scope
+    };
+    match capability_id {
+        KNOWLEDGE_WRITE_RECEIPT => {
+            let arguments: ReceiptArguments = match decode(arguments) {
+                Ok(arguments) => arguments,
+                Err(reject) => return SpokeResult::Reject(reject),
+            };
+            let scope = scope(&arguments.scope_id);
+            let answer = match port
+                .write_receipt(&scope, &arguments.request_id, arguments.digest.as_deref())
+                .await
+            {
+                SpokeResult::Ok(answer) => answer,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            };
+            let (state, outcomes) = match answer.receipt {
+                mindcore_spoke::entry::receipt::Receipt::Committed(outcomes) => {
+                    ("committed", outcomes)
+                }
+                mindcore_spoke::entry::receipt::Receipt::Incomplete(outcomes) => {
+                    ("incomplete", outcomes)
+                }
+                mindcore_spoke::entry::receipt::Receipt::InFlight => ("in_flight", Vec::new()),
+                mindcore_spoke::entry::receipt::Receipt::Unknown => ("unknown", Vec::new()),
+            };
+            SpokeResult::Ok(json!({
+                "request_id": arguments.request_id,
+                "digest": arguments.digest,
+                "state": state,
+                "outcomes": outcomes,
+            }))
+        }
+        DELETE_KNOWLEDGE_DOCUMENT => {
+            let arguments: DeleteArguments = match decode(arguments) {
+                Ok(arguments) => arguments,
+                Err(reject) => return SpokeResult::Reject(reject),
+            };
+            let scope = scope(&arguments.scope_id);
+            match port
+                .delete_document(
+                    &scope,
+                    &arguments.document_ref.document(),
+                    &arguments.request_id,
+                )
+                .await
+            {
+                SpokeResult::Ok(deleted) => SpokeResult::Ok(deleted.to_value()),
+                SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+            }
+        }
+        KNOWLEDGE_HISTORY_GET => {
+            let arguments: HistoryArguments = match decode(arguments) {
+                Ok(arguments) => arguments,
+                Err(reject) => return SpokeResult::Reject(reject),
+            };
+            let scope = scope(&arguments.scope_id);
+            let document = arguments.document_ref.document();
+            match history
+                .history(principal, &scope, &document, arguments.revision)
+                .await
+            {
+                SpokeResult::Ok(revision) => {
+                    let bytes = match String::from_utf8(revision.bytes) {
+                        Ok(bytes) => bytes,
+                        Err(_) => {
+                            return SpokeResult::Reject(SpokeReject {
+                                code: SpokeRejectCode::InternalError,
+                                message: "the replayed document is not UTF-8".into(),
+                                details: None,
+                            })
+                        }
+                    };
+                    SpokeResult::Ok(json!({
+                        "entity_id": document.entry_id,
+                        "entity_kind": "knowledge_entry",
+                        "collection": document.collection,
+                        "revision": revision.version.version,
+                        "deleted": revision.deleted,
+                        "bytes": bytes,
+                    }))
+                }
+                SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+            }
+        }
+        other => SpokeResult::Reject(SpokeReject {
+            code: SpokeRejectCode::InvalidInput,
+            message: format!("unknown mindcore tool {other}"),
+            details: None,
+        }),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReceiptArguments {
+    scope_id: String,
+    request_id: String,
+    #[serde(default)]
+    digest: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeleteArguments {
+    scope_id: String,
+    document_ref: DocumentRefArgument,
+    request_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryArguments {
+    scope_id: String,
+    document_ref: DocumentRefArgument,
+    revision: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DocumentRefArgument {
+    collection: String,
+    entry_id: String,
+}
+
+impl DocumentRefArgument {
+    fn document(&self) -> mindcore_spi::knowledge::DocumentRef {
+        mindcore_spi::knowledge::DocumentRef {
+            collection: self.collection.clone(),
+            entry_id: self.entry_id.clone(),
+        }
+    }
+}
+
+fn knowledge_write_receipt_input() -> Value {
+    json!({
+        "$id": "https://mindcore.invalid/schemas/tools/knowledge-write-receipt.input.schema.json",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["scope_id", "request_id"],
+        "properties": {
+            "scope_id": {
+                "type": "string",
+                "minLength": 1,
+                "description": "The admitted Mind the write targeted. Required: a caller with \
+                                several Minds has no default."
+            },
+            "request_id": {
+                "type": "string",
+                "minLength": 1,
+                "description": "The request id the write carried."
+            },
+            "digest": {
+                "type": "string",
+                "minLength": 1,
+                "description": "Optional. The request digest the write carried; another digest \
+                                on the same id is IDEMPOTENCY_CONFLICT. Omit it to resolve a \
+                                dropped response, whose digest the peer may not have received."
+            }
+        }
+    })
+}
+
+fn knowledge_write_receipt_output() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["request_id", "digest", "state", "outcomes"],
+        "properties": {
+            "request_id": { "type": "string" },
+            "digest": { "type": "string" },
+            "state": {
+                "type": "string",
+                "enum": ["committed", "incomplete", "in_flight", "unknown"],
+                "description": "The decider's state; `unknown` is the only state in which a \
+                                resend is safe."
+            },
+            "outcomes": {
+                "type": "array",
+                "items": { "type": "object" },
+                "description": "Per-target publication results for the two terminal states."
+            }
+        }
+    })
+}
+
+fn delete_knowledge_document_input() -> Value {
+    json!({
+        "$id": "https://mindcore.invalid/schemas/tools/delete-knowledge-document.input.schema.json",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["scope_id", "document_ref", "request_id"],
+        "properties": {
+            "scope_id": {
+                "type": "string",
+                "minLength": 1,
+                "description": "The admitted Mind whose collection the document lives in."
+            },
+            "document_ref": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["collection", "entry_id"],
+                "properties": {
+                    "collection": { "type": "string", "minLength": 1 },
+                    "entry_id": { "type": "string", "minLength": 1 }
+                }
+            },
+            "request_id": {
+                "type": "string",
+                "minLength": 1,
+                "description": "The delete's intent key; a repeated id with another target is \
+                                IDEMPOTENCY_CONFLICT and a lost response replays from it."
+            }
+        }
+    })
+}
+
+fn delete_knowledge_document_output() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+            "collection", "entry_id", "revision", "status", "canonical_name", "sections"
+        ],
+        "properties": {
+            "collection": { "type": "string" },
+            "entry_id": { "type": "string" },
+            "revision": { "type": "integer", "minimum": 1 },
+            "status": { "type": "string", "enum": ["deleted"] },
+            "canonical_name": { "type": "string" },
+            "sections": { "type": "array", "maxItems": 0 }
+        }
+    })
+}
+
+fn knowledge_history_get_input() -> Value {
+    json!({
+        "$id": "https://mindcore.invalid/schemas/tools/knowledge-history-get.input.schema.json",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["scope_id", "document_ref", "revision"],
+        "properties": {
+            "scope_id": {
+                "type": "string",
+                "minLength": 1,
+                "description": "The validated Mind scope; a missing scope is refused, never \
+                                inferred from the collection or the path."
+            },
+            "document_ref": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["collection", "entry_id"],
+                "properties": {
+                    "collection": { "type": "string", "minLength": 1 },
+                    "entry_id": { "type": "string", "minLength": 1 }
+                }
+            },
+            "revision": { "type": "integer", "minimum": 1 }
+        }
+    })
+}
+
+fn knowledge_history_get_output() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+            "entity_id", "entity_kind", "collection", "revision", "deleted", "bytes"
+        ],
+        "properties": {
+            "entity_id": { "type": "string" },
+            "entity_kind": { "type": "string", "enum": ["knowledge_entry"] },
+            "collection": { "type": "string" },
+            "revision": { "type": "integer", "minimum": 1 },
+            "deleted": {
+                "type": "boolean",
+                "description": "True when the replayed version is a tombstone."
+            },
+            "bytes": {
+                "type": "string",
+                "description": "The replayed version's exact text; empty for a tombstone."
             }
         }
     })

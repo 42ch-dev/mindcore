@@ -23,6 +23,7 @@
 
 mod adoption;
 mod frame;
+pub mod frame_tool;
 mod history_dedup;
 
 pub mod journal;
@@ -39,8 +40,8 @@ use mindcore_base::ids::SpaceId;
 use mindcore_spi::{EmbeddingIdentity, MindWorkflows, SpiError, SpiMindWorkflows};
 use mindcore_spoke::{
     admitted_mind, authorize_knowledge, entry::split::SplitKnowledgePort, entry::TenantRepos,
-    is_mind_admission_refusal, MemoryWorkflowBinding, MindHistoryPort, MindKnowledgePort,
-    ScopedKnowledgeBoundary, ServedMemory, TRANSFER_OPERATIONS,
+    is_mind_admission_refusal, MemoryWorkflowBinding, MindHistoryPort, MindHistoryReads,
+    MindKnowledgePort, ScopedKnowledgeBoundary, ServedMemory, TRANSFER_OPERATIONS,
 };
 use mindcore_sqlite::{
     bind_caller, principal_tenant, validate_admission_scope, vectors, MindStore,
@@ -71,7 +72,7 @@ pub use journal::journal_dir;
 pub use mind::{Capture, Deliberation, Mind, Recall};
 pub use mindcore_spoke::Cognition;
 pub use tools::MindProviders;
-use tools::{KnowledgeTools, WorkflowTools};
+use tools::{ExtensionTools, KnowledgeTools, WorkflowTools};
 
 /// The `tools.*` namespace this runtime owns.
 const TOOLS_NAMESPACE: &str = "mindcore";
@@ -92,6 +93,10 @@ const RETIRED_ADOPT_TOOL: &str = "tools.mindcore.adopt";
 fn reserved_tools() -> Vec<&'static str> {
     let mut reserved: Vec<&str> = tools::WorkflowTools::advertised_ids();
     reserved.push(tools::READ_CONTAINER_VIEW);
+    reserved.push(tools::KNOWLEDGE_WRITE_RECEIPT);
+    reserved.push(tools::DELETE_KNOWLEDGE_DOCUMENT);
+    reserved.push(tools::KNOWLEDGE_HISTORY_GET);
+    reserved.push(tools::ASSEMBLE_MIND_FRAME);
     reserved.push(RETIRED_ADOPT_TOOL);
     reserved
 }
@@ -233,6 +238,21 @@ impl MindcoreServe {
                     Arc::clone(port),
                     Arc::clone(&principals),
                     Arc::clone(&faces.principal_tenants),
+                )
+                .registrations(),
+            );
+            tools.extend(
+                ExtensionTools::new(
+                    Arc::clone(port),
+                    Arc::new(MindHistoryReads::new(
+                        Arc::clone(&self.tenants),
+                        Arc::clone(&self.repos),
+                    )),
+                    Arc::clone(&self.repos),
+                    self.store.pool(),
+                    Arc::clone(&principals),
+                    Arc::clone(&faces.principal_tenants),
+                    self.reflections,
                 )
                 .registrations(),
             );

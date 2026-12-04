@@ -29,12 +29,17 @@ pub const NAMESPACE: &str = "mindcore";
 ///
 /// Only what the extension phase serves is declared: a peer that requires a feature never has to
 /// tell an omission from a refusal.
-pub const FEATURES: [&str; 5] = [
+pub const FEATURES: [&str; 10] = [
+    "batch",
+    "knowledge.assemble_mind_frame",
     "knowledge.document_ref",
+    "knowledge.history",
     "knowledge.read_container_view",
     "knowledge.source_anchor",
+    "knowledge.spec_delete",
     "knowledge.span_handles",
     "knowledge.view_levels",
+    "knowledge.write_receipt",
 ];
 
 /// The requested layer set: a single layer is a one-element array.

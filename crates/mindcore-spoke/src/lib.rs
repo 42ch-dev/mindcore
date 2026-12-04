@@ -34,9 +34,9 @@ pub use serve::{ServedMemory, TransferService};
 pub use served_history::{MindHistoryPort, MindHistoryReads, ServedRevision};
 pub use served_knowledge::{
     authorize_knowledge, authorize_knowledge_at, ContainerCard, ContainerChild, ContainerCursor,
-    ContainerView, L0Card, MindKnowledgePort, NodeKind, OutlineEntry, OutlineView, OversizedEntry,
-    ProjectionReadBinding, ScopedKnowledgeBoundary, ScopedKnowledgeTx, ServedLayeredRead,
-    SqliteReadAdmission, B_L1,
+    ContainerView, DeletedDocument, L0Card, MindKnowledgePort, NodeKind, OutlineEntry, OutlineView,
+    OversizedEntry, ProjectionReadBinding, ScopedKnowledgeBoundary, ScopedKnowledgeTx,
+    ServedLayeredRead, ServedWriteReceipt, SqliteReadAdmission, B_L1,
 };
 pub use served_review::{AnchorTarget, Findings, MindReviewDecisions, Reanchored};
 pub use transfer::OPERATIONS as TRANSFER_OPERATIONS;
