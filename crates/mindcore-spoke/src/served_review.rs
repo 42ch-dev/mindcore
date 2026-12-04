@@ -1462,22 +1462,35 @@ mod tests {
     }
 
     impl Fixture {
+        /// The production order: activate the empty tenant, publish the document's v1 and v2
+        /// through the gate, and only then seat the disclosure record review admission reads.
         async fn open() -> Self {
             let fixture = Self::open_tenant().await;
-            fixture
-                .publish_unfenced(&bytes("spec.source", "alpha body"))
-                .await;
-            fixture
-                .publish_unfenced(&bytes("spec.source", "alpha body, revised"))
-                .await;
-            // The row exists before activation, so the seed claims `spec.source` `legacy_occupied`:
-            // a `spec.` id a SQLite row owns is never in the gate's inventory, and the gate refuses
-            // to move its head (`a_spec_document_cannot_be_both_gate_published_and_review_admitted`).
-            fixture.seed_document().await;
             match crate::entry::activation::activate(&fixture.pool).await {
                 SpokeResult::Ok(_) => {}
                 SpokeResult::Reject(reject) => panic!("the tenant's activation: {reject:?}"),
             }
+            expect_ok(
+                fixture
+                    .gate_publish(vec![(
+                        "spec.source",
+                        None,
+                        bytes("spec.source", "alpha body"),
+                    )])
+                    .await,
+                "the document's create",
+            );
+            expect_ok(
+                fixture
+                    .gate_publish(vec![(
+                        "spec.source",
+                        Some(1),
+                        bytes("spec.source", "alpha body, revised"),
+                    )])
+                    .await,
+                "the document's update",
+            );
+            fixture.seed_document().await;
             fixture
         }
 
@@ -1528,21 +1541,21 @@ mod tests {
 
         /// The document's own disclosure record: without one the document is not admitted at all.
         async fn seed_document(&self) {
-            if let SpokeResult::Reject(reject) = self.try_seed_document().await {
+            if let SpokeResult::Reject(reject) = self.try_seed_document("spec.source").await {
                 panic!("the disclosure row: {reject:?}");
             }
         }
 
         /// The same row, answering the writer's refusal instead of panicking on it.
-        async fn try_seed_document(&self) -> SpokeResult<KnowledgeEntry> {
+        async fn try_seed_document(&self, entry_id: &str) -> SpokeResult<KnowledgeEntry> {
             let entry = KnowledgeEntry {
                 adoption_anchor: None,
                 body: KnowledgeEntryBody::default(),
-                canonical_name: KnowledgeEntryCanonicalName::try_from("spec.source".to_owned())
+                canonical_name: KnowledgeEntryCanonicalName::try_from(entry_id.to_owned())
                     .expect("a canonical name"),
                 created_at: None,
                 disclosure: None,
-                entry_id: "spec.source".to_owned(),
+                entry_id: entry_id.to_owned(),
                 entry_type: "spec".to_owned(),
                 extensions: Default::default(),
                 modules: Default::default(),
@@ -1617,6 +1630,18 @@ mod tests {
                 lease_expires_at: LEASE,
             };
             crate::entry::gate::write(&self.pool, &self.store, &request).await
+        }
+
+        /// The id's claim state, as the tenant authority holds it.
+        async fn claim_state(&self, entry_id: &str) -> Option<String> {
+            sqlx::query_scalar(
+                "SELECT state FROM knowledge_claims WHERE collection = ? AND entry_id = ?",
+            )
+            .bind(&self.collection)
+            .bind(entry_id)
+            .fetch_optional(&self.pool)
+            .await
+            .expect("the claim row")
         }
 
         /// The document's head version, as the repository holds it.
@@ -2804,24 +2829,22 @@ mod tests {
         assert_eq!(rows, 0, "no row was written");
     }
 
-    /// The same-document review proof is unreachable in this product, in both orderings: a `spec.`
-    /// document the gate owns cannot gain the disclosure row review admission reads, and one that
-    /// has the row is `legacy_occupied`, so the gate refuses to move its head. Either rule changing
-    /// unblocks the same-document ordering test; until then the ordering below is proved on a
-    /// sibling, which shares the one write lock both paths take.
+    /// The disclosure record's one exception, in all four claim states: a `published` claim admits
+    /// the document's own `spec` metadata row and leaves the claim and the head untouched; `absent`
+    /// and `reserved` stay `DOCUMENT_NAMESPACE_RESERVED`; `legacy_occupied` keeps the gate refusal.
     #[tokio::test]
-    async fn a_spec_document_cannot_be_both_gate_published_and_review_admitted() {
-        use mindcore_sqlite::entry::LEGACY_OCCUPIED;
+    async fn a_published_claim_admits_the_documents_metadata_row_and_no_other_claim_does() {
+        use mindcore_sqlite::entry::{reserve_claim_row, ClaimTarget, LEGACY_OCCUPIED};
         use mindcore_sqlite::DOCUMENT_NAMESPACE_RESERVED;
 
-        // The gate's own document: activated tenant, v1 and v2 through the gate, claim `published`.
-        let gate_owned = Fixture::open_tenant().await;
+        // `published`: the gate's document gains the row review admission reads.
+        let published = Fixture::open_tenant().await;
         expect_ok(
-            crate::entry::activation::activate(&gate_owned.pool).await,
+            crate::entry::activation::activate(&published.pool).await,
             "the empty tenant's activation",
         );
         expect_ok(
-            gate_owned
+            published
                 .gate_publish(vec![(
                     "spec.source",
                     None,
@@ -2830,43 +2853,81 @@ mod tests {
                 .await,
             "the gate's create",
         );
-        expect_ok(
-            gate_owned
-                .gate_publish(vec![(
-                    "spec.source",
-                    Some(1),
-                    bytes("spec.source", "alpha body, revised"),
-                )])
-                .await,
-            "the gate's update",
+        let written = expect_ok(
+            published.try_seed_document("spec.source").await,
+            "the metadata row beside a published document",
         );
-        assert_eq!(gate_owned.head("spec.source").await, Some(2));
+        assert_eq!(written.entry_id, "spec.source");
+        assert_eq!(
+            written.revision,
+            Some(1),
+            "the row landed at its first revision"
+        );
+        assert_eq!(
+            published.claim_state("spec.source").await.as_deref(),
+            Some("published"),
+            "the metadata row never changes the claim"
+        );
+        assert_eq!(
+            published.head("spec.source").await,
+            Some(1),
+            "the metadata row never moves the head"
+        );
+
+        // `absent`: an activated tenant with no claim and no row refuses exactly as before.
+        let absent = Fixture::open_tenant().await;
+        expect_ok(
+            crate::entry::activation::activate(&absent.pool).await,
+            "the second tenant's activation",
+        );
         let refused = expect_refused(
-            gate_owned.try_seed_document().await,
-            "the disclosure row beside a published document",
+            absent.try_seed_document("spec.absent").await,
+            "a metadata row with no claim behind it",
         );
         assert_eq!(refused.code, SpokeRejectCode::InvalidInput, "{refused:?}");
         assert_eq!(reason_of(&refused), DOCUMENT_NAMESPACE_RESERVED);
 
-        // The row's own document: the disclosure row, then activation, then the gate.
-        let row_owned = Fixture::open_tenant().await;
-        row_owned
-            .publish_unfenced(&bytes("spec.source", "alpha body"))
-            .await;
-        row_owned
-            .publish_unfenced(&bytes("spec.source", "alpha body, revised"))
-            .await;
-        row_owned.seed_document().await;
+        // `reserved`: an attempt holds the id, and the row is still refused.
+        let reserved = Fixture::open_tenant().await;
         expect_ok(
-            crate::entry::activation::activate(&row_owned.pool).await,
-            "the row's tenant activation",
+            crate::entry::activation::activate(&reserved.pool).await,
+            "the third tenant's activation",
+        );
+        let mut tx = reserved.pool.begin().await.expect("begin the claim");
+        expect_ok(
+            reserve_claim_row(
+                &mut tx,
+                "p_reviewer",
+                "req-reserved",
+                &ClaimTarget {
+                    collection: reserved.collection.as_str(),
+                    entry_id: "spec.reserved",
+                },
+            )
+            .await,
+            "the reserved claim",
+        );
+        tx.commit().await.expect("commit the claim");
+        let refused = expect_refused(
+            reserved.try_seed_document("spec.reserved").await,
+            "a metadata row under a reserved claim",
+        );
+        assert_eq!(refused.code, SpokeRejectCode::InvalidInput, "{refused:?}");
+        assert_eq!(reason_of(&refused), DOCUMENT_NAMESPACE_RESERVED);
+
+        // `legacy_occupied`: the seeded row keeps its id, and the gate refuses its head move.
+        let legacy = Fixture::open_tenant().await;
+        legacy.seed_document().await;
+        expect_ok(
+            crate::entry::activation::activate(&legacy.pool).await,
+            "the legacy tenant's activation",
         );
         let refused = expect_refused(
-            row_owned
+            legacy
                 .gate_publish(vec![(
                     "spec.source",
-                    Some(2),
-                    bytes("spec.source", "alpha body, revised again"),
+                    None,
+                    bytes("spec.source", "alpha body"),
                 )])
                 .await,
             "the gate's write to a row-owned document",
@@ -2879,20 +2940,17 @@ mod tests {
         assert_eq!(reason_of(&refused), LEGACY_OCCUPIED);
     }
 
-    /// The production gate cannot publish while a re-anchor holds the tenant's write lock: the
-    /// gate's own admission waits for the guarded write's commit, so the head the re-anchor records
-    /// is the head at commit. The gate's batch then settles after its fence, on the tenant's single
-    /// connection, so the post-publish work the fence must not cover is exercised too.
-    ///
-    /// The waiting write is a sibling, not the reviewed document:
-    /// `a_spec_document_cannot_be_both_gate_published_and_review_admitted` is why. The lock the
-    /// test exercises is the tenant's, which every head move and the guarded write share.
+    /// A gate publication of the reviewed document cannot land inside a re-anchor's transaction:
+    /// the gate's admission waits for the guarded write's commit, so the target the re-anchor
+    /// records is that document's head at commit, and the publication follows it. The batch also
+    /// settles after its fence on the tenant's single connection, so the post-publish work the
+    /// fence must not cover is exercised rather than assumed.
     #[tokio::test]
     async fn a_gate_publication_waits_for_the_reanchors_transaction_and_lands_after_its_commit() {
         let _guard = fault_guard().await;
         let fixture = Arc::new(Fixture::open().await);
-        // A sibling document the gate owns, so the waiting write is a batch: a batch settles after
-        // its publish, and that settlement takes the fence a second time.
+        // The batch's second target, so the gate settles after its publish (a settlement takes the
+        // fence again). The reviewed document is the batch's first target.
         expect_ok(
             fixture
                 .gate_publish(vec![(
@@ -2933,11 +2991,15 @@ mod tests {
                 fixture
                     .gate_publish(vec![
                         (
+                            "spec.source",
+                            Some(2),
+                            bytes("spec.source", "alpha body, published after the commit"),
+                        ),
+                        (
                             "spec.second",
                             Some(1),
                             bytes("spec.second", "second body, revised"),
                         ),
-                        ("spec.third", None, bytes("spec.third", "third body")),
                     ])
                     .await
             })
@@ -2949,9 +3011,9 @@ mod tests {
             "the gate waits for the guarded write's transaction"
         );
         assert_eq!(
-            fixture.head("spec.second").await,
-            Some(1),
-            "no head moved inside the transaction"
+            fixture.head("spec.source").await,
+            Some(2),
+            "the reviewed head did not move inside the transaction"
         );
 
         let _ = release.send(());
@@ -2959,7 +3021,17 @@ mod tests {
             reanchor.await.expect("the re-anchor's task"),
             "the re-anchor under a waiting publication",
         );
-        assert_eq!(reanchored.revision, 2, "the target was the head at commit");
+        assert_eq!(
+            reanchored.revision, 2,
+            "the target was the reviewed document's head at commit"
+        );
+        assert_eq!(
+            fixture.owner_payload().await["source_anchor"]["extensions"]["mindcore"]
+                ["document_anchor"]["version"],
+            json!(2),
+            "the anchor the re-anchor wrote names the commit-time head"
+        );
+
         let published = tokio::time::timeout(std::time::Duration::from_secs(30), publish)
             .await
             .expect("the gate must not deadlock on its own fence")
@@ -2967,19 +3039,18 @@ mod tests {
         let Receipt::Committed(outcomes) = expect_ok(published, "the gate's batch") else {
             panic!("the batch committed every target");
         };
-        let revised = outcomes
+        let moved = outcomes
             .iter()
-            .find(|outcome| outcome.entry_id == "spec.second")
-            .expect("the revised sibling");
-        assert!(revised.published, "{revised:?}");
-        assert_eq!(revised.version, Some(2), "{revised:?}");
-        assert_eq!(fixture.head("spec.second").await, Some(2));
-        assert_eq!(fixture.head("spec.third").await, Some(1));
+            .find(|outcome| outcome.entry_id == "spec.source")
+            .expect("the reviewed document's own target");
+        assert!(moved.published, "{moved:?}");
         assert_eq!(
-            fixture.head("spec.source").await,
-            Some(2),
-            "the reviewed head never moved"
+            moved.version,
+            Some(3),
+            "the publication landed after the commit: {moved:?}"
         );
+        assert_eq!(fixture.head("spec.source").await, Some(3));
+        assert_eq!(fixture.head("spec.second").await, Some(2));
         assert_eq!(fixture.count("finding_review_decisions").await, 1);
     }
 
