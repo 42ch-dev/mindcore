@@ -195,7 +195,16 @@ canonical form — `request_id = "b." + lowercase hex sha256 over the JCS object
 document-write request digest — is reachable without reimplementing it:
 `tools.mindcore.knowledge_batch_identity` takes the same identity and item list (without the derived
 fields) and answers each item's `request_id` and the `item_list_digest`, so any peer constructs the
-submit request from the endpoint. The other families keep the single-item face.
+submit request from the endpoint. The other families keep the single-item face. A declaration is
+one Mind's: uniqueness and every ownership/intent lookup and reclamation are scoped by
+`(principal, scope)` / the target Mind, so another Mind's intent under the same request id neither
+binds this declaration nor is reclaimed by its transfer.
+
+**Pre-upgrade decisions survive the key move.** A batch decided before the operation id became
+Mind-scoped keeps its durable decision (and later its settled record) under the legacy
+principal-wide id. The gate, the receipt decider and the sweeper follow that existing decision when
+the scoped ref holds none, so an upgraded decided-but-unsettled batch is recognized, settled and
+never decided a second time; new batches write the scoped id.
 `tools.mindcore.knowledge_history_get {scope_id,
 document_ref, revision}` is `MindHistoryReads::history` — the M23 qualified read under the same
 admitted read set and disclosure rule — and answers

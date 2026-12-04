@@ -38,14 +38,16 @@ pub const BATCH_MECHANISM_MISMATCH: &str = "BATCH_MECHANISM_MISMATCH";
 /// request id: the mechanism and the declared operation digest.
 pub async fn declaration_binding(
     conn: &mut SqliteConnection,
+    scope_id: &str,
     principal_id: &str,
     gate_request_id: &str,
 ) -> SpokeResult<Option<(String, String)>> {
     let binding: Result<Option<(String, String)>, sqlx::Error> = sqlx::query_as(
         "SELECT mechanism, request_digest FROM batch_declarations \
-         WHERE principal_id = ? AND gate_request_id = ?",
+         WHERE principal_id = ? AND scope_id = ? AND gate_request_id = ?",
     )
     .bind(principal_id)
+    .bind(scope_id)
     .bind(gate_request_id)
     .fetch_optional(conn)
     .await;
@@ -55,14 +57,21 @@ pub async fn declaration_binding(
     }
 }
 
+/// The Mind a knowledge collection belongs to: `mind:<id>` is the collection one writable Mind
+/// owns, so its declaration lookup is scoped by that id.
+pub(crate) fn scope_of_collection(collection: &str) -> &str {
+    collection.strip_prefix("mind:").unwrap_or(collection)
+}
+
 /// The mechanism half of [`declaration_binding`]: `Some(SEQUENCE_MECHANISM)` refuses a gate
 /// admission, `Some(GATE_MECHANISM)` or `None` allows it.
 pub async fn declaration_mechanism(
     conn: &mut SqliteConnection,
+    scope_id: &str,
     principal_id: &str,
     gate_request_id: &str,
 ) -> SpokeResult<Option<String>> {
-    match declaration_binding(conn, principal_id, gate_request_id).await {
+    match declaration_binding(conn, scope_id, principal_id, gate_request_id).await {
         SpokeResult::Ok(binding) => SpokeResult::Ok(binding.map(|(mechanism, _)| mechanism)),
         SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
     }
@@ -333,6 +342,9 @@ pub async fn declare_batch(
     if declaration.mechanism != GATE_MECHANISM && declaration.mechanism != SEQUENCE_MECHANISM {
         return invalid("unknown declaration mechanism");
     }
+    let collection = crate::minds::knowledge_collection_of(&mindcore_base::ids::MindId::new(
+        declaration.scope_id,
+    ));
     let mut transaction = match pool.begin_with("BEGIN IMMEDIATE").await {
         Ok(transaction) => transaction,
         Err(_) => return storage(),
@@ -355,8 +367,9 @@ pub async fn declare_batch(
     // including one that predates this table on an upgraded store.
     let gate: Result<Option<(String, String)>, sqlx::Error> = sqlx::query_as(
         "SELECT request_digest, state FROM write_intents \
-         WHERE principal_id = ? AND request_id = ?",
+         WHERE collection = ? AND principal_id = ? AND request_id = ?",
     )
+    .bind(&collection)
     .bind(declaration.principal_id)
     .bind(declaration.gate_request_id)
     .fetch_optional(&mut *transaction)
@@ -399,12 +412,15 @@ pub async fn declare_batch(
             // — its receipt answered unknown and its claims were freed at the release — so
             // removing it manufactures no receipt and changes nothing the gate could still
             // answer from.
-            let reclaimed =
-                sqlx::query("DELETE FROM write_intents WHERE principal_id = ? AND request_id = ?")
-                    .bind(declaration.principal_id)
-                    .bind(declaration.gate_request_id)
-                    .execute(&mut *transaction)
-                    .await;
+            let reclaimed = sqlx::query(
+                "DELETE FROM write_intents \
+                 WHERE collection = ? AND principal_id = ? AND request_id = ?",
+            )
+            .bind(&collection)
+            .bind(declaration.principal_id)
+            .bind(declaration.gate_request_id)
+            .execute(&mut *transaction)
+            .await;
             if let Err(error) = reclaimed {
                 return internal(format!("the gate intent could not be reclaimed: {error}"));
             }
@@ -453,12 +469,15 @@ pub async fn declare_batch(
         && recorded.is_none()
         && matches!(&gate, Some((_, state)) if state == "released")
     {
-        let reclaimed =
-            sqlx::query("DELETE FROM write_intents WHERE principal_id = ? AND request_id = ?")
-                .bind(declaration.principal_id)
-                .bind(declaration.gate_request_id)
-                .execute(&mut *transaction)
-                .await;
+        let reclaimed = sqlx::query(
+            "DELETE FROM write_intents \
+             WHERE collection = ? AND principal_id = ? AND request_id = ?",
+        )
+        .bind(&collection)
+        .bind(declaration.principal_id)
+        .bind(declaration.gate_request_id)
+        .execute(&mut *transaction)
+        .await;
         if let Err(error) = reclaimed {
             return internal(format!(
                 "the released gate intent could not be reclaimed: {error}"
@@ -765,13 +784,145 @@ mod tests {
     ) -> Declaration<'a> {
         Declaration {
             principal_id: "p",
-            scope_id: "mind_one",
+            scope_id: "m",
             batch_id: "batch",
             correction_round: round,
             request_digest: digest,
             mechanism,
             gate_request_id,
         }
+    }
+
+    /// r5: the declaration's gate-intent lookup is Mind-scoped. A foreign Mind's intent under the
+    /// same request id neither binds this declaration nor answers its conflict.
+    #[tokio::test]
+    async fn a_foreign_minds_intent_does_not_bind_this_declaration() {
+        use crate::entry::{insert_intent, AdmittedTarget, NewIntent, TargetOperation};
+
+        let dir = tempfile::tempdir().expect("dir");
+        let store = crate::MindStore::open(&dir.path().join("foreign-intent.db"))
+            .await
+            .expect("store");
+        let pool = store.pool();
+        let first: &'static str = Box::leak("a".repeat(64).into_boxed_str());
+        let second: &'static str = Box::leak("b".repeat(64).into_boxed_str());
+        let targets = [AdmittedTarget {
+            collection: "mind:m",
+            entry_id: "ke",
+            operation: TargetOperation::Create,
+        }];
+        ok(insert_intent(
+            &pool,
+            &NewIntent {
+                collection: "mind:m",
+                principal_id: "p",
+                request_id: "b.req",
+                session_id: "s",
+                request_digest: first,
+                tool: "knowledge-port",
+                compiler: "canonical-knowledge/2",
+                targets: &targets,
+                dependencies: &[],
+                lease_expires_at: "2026-12-03T00:00:00.000Z",
+            },
+        )
+        .await);
+
+        // Another Mind, the same principal and request id, other bytes: its own declaration is
+        // fresh — the first Mind's intent is not this batch's record.
+        let foreign = Declaration {
+            principal_id: "p",
+            scope_id: "n",
+            batch_id: "batch",
+            correction_round: 0,
+            request_digest: second,
+            mechanism: SEQUENCE_MECHANISM,
+            gate_request_id: "b.req",
+        };
+        assert_eq!(ok(declare_batch(&pool, &foreign).await), Declared::Fresh);
+        let mut conn = pool.acquire().await.expect("conn");
+        let other = ok(declaration_binding(&mut conn, "n", "p", "b.req").await);
+        assert_eq!(
+            other.as_ref().map(|(_, digest)| digest.as_str()),
+            Some(second)
+        );
+        let first_mind = ok(declaration_binding(&mut conn, "m", "p", "b.req").await);
+        assert_eq!(first_mind, None, "the first Mind has no declaration");
+        drop(conn);
+        let rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM write_intents WHERE collection = 'mind:m'")
+                .fetch_one(&pool)
+                .await
+                .expect("rows");
+        assert_eq!(rows, 1, "the foreign declaration reclaimed nothing");
+    }
+
+    /// r5: the released-intent reclamation on a transfer is Mind-scoped too. A transfer in one
+    /// Mind never deletes another Mind's released intent under the same request id.
+    #[tokio::test]
+    async fn a_foreign_minds_released_intent_is_not_reclaimed() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = crate::MindStore::open(&dir.path().join("foreign-reclaim.db"))
+            .await
+            .expect("store");
+        let pool = store.pool();
+        let digest: &'static str = Box::leak("c".repeat(64).into_boxed_str());
+        sqlx::query(
+            "INSERT INTO write_intents \
+             (collection, principal_id, request_id, session_id, request_digest, tool, compiler, \
+              targets, dependencies, state, attempt, attempt_seq, lease_expires_at, receipt, \
+              outcomes, created_at, updated_at) \
+             VALUES ('mind:m', 'p', 'b.req', 's', ?, 'docs.put', 'mindcore', \
+                     '[{\"collection\":\"mind:m\",\"entry_id\":\"spec.alpha\"}]', '[]', \
+                     'released', NULL, 0, '2026-12-03T00:00:00.000Z', NULL, NULL, \
+                     '2026-12-03T00:00:00.000Z', '2026-12-03T00:00:00.000Z')",
+        )
+        .bind(digest)
+        .execute(&pool)
+        .await
+        .expect("the foreign released intent");
+        let foreign = Declaration {
+            principal_id: "p",
+            scope_id: "n",
+            batch_id: "batch",
+            correction_round: 0,
+            request_digest: digest,
+            mechanism: SEQUENCE_MECHANISM,
+            gate_request_id: "b.req",
+        };
+        assert_eq!(ok(declare_batch(&pool, &foreign).await), Declared::Fresh);
+        let rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM write_intents WHERE collection = 'mind:m'")
+                .fetch_one(&pool)
+                .await
+                .expect("rows");
+        assert_eq!(
+            rows, 1,
+            "another Mind's released intent is not reclaimed by this transfer"
+        );
+        // The owning Mind still reclaims its own released intent under the same id.
+        assert_eq!(
+            ok(declare_batch(
+                &pool,
+                &Declaration {
+                    principal_id: "p",
+                    scope_id: "m",
+                    batch_id: "batch-own",
+                    correction_round: 0,
+                    request_digest: digest,
+                    mechanism: SEQUENCE_MECHANISM,
+                    gate_request_id: "b.req",
+                }
+            )
+            .await),
+            Declared::Fresh
+        );
+        let rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM write_intents WHERE collection = 'mind:m'")
+                .fetch_one(&pool)
+                .await
+                .expect("rows");
+        assert_eq!(rows, 0, "the owning Mind retires its own released intent");
     }
 
     #[tokio::test]
@@ -834,7 +985,7 @@ mod tests {
             Box::leak(format!("b.{}", "a".repeat(64)).into_boxed_str());
         let declaration = |principal_id: &'static str, mechanism: &'static str| Declaration {
             principal_id,
-            scope_id: "mind_one",
+            scope_id: "m",
             batch_id: "batch",
             correction_round: 0,
             request_digest: first,
@@ -859,6 +1010,7 @@ mod tests {
         );
         let consulted = ok(declaration_mechanism(
             &mut store.pool().acquire().await.expect("conn"),
+            "m",
             "p2",
             shared_gate_id,
         )
@@ -866,6 +1018,7 @@ mod tests {
         assert_eq!(consulted.as_deref(), Some(SEQUENCE_MECHANISM));
         let consulted = ok(declaration_mechanism(
             &mut store.pool().acquire().await.expect("conn"),
+            "m",
             "p1",
             shared_gate_id,
         )
@@ -1116,12 +1269,12 @@ mod tests {
             Declared::Fresh
         );
         let targets = [crate::entry::AdmittedTarget {
-            collection: "mind_one",
+            collection: "mind:m",
             entry_id: "spec.alpha",
             operation: crate::entry::TargetOperation::Create,
         }];
         let intent = |digest: &'static str| crate::entry::NewIntent {
-            collection: "mind_one",
+            collection: "mind:m",
             principal_id: "p",
             request_id: "b.req",
             session_id: "s",
@@ -1180,8 +1333,8 @@ mod tests {
              (collection, principal_id, request_id, session_id, request_digest, tool, compiler, \
               targets, dependencies, state, attempt, attempt_seq, lease_expires_at, receipt, \
               outcomes, created_at, updated_at) \
-             VALUES ('mind_one', 'p', 'b.req', 's', ?, 'docs.put', 'mindcore', \
-                     '[{\"collection\":\"mind_one\",\"entry_id\":\"spec.alpha\"}]', '[]', \
+             VALUES ('mind:m', 'p', 'b.req', 's', ?, 'docs.put', 'mindcore', \
+                     '[{\"collection\":\"mind:m\",\"entry_id\":\"spec.alpha\"}]', '[]', \
                      'released', NULL, 0, '2026-12-03T00:00:00.000Z', NULL, NULL, \
                      '2026-12-03T00:00:00.000Z', '2026-12-03T00:00:00.000Z')",
         )
@@ -1202,7 +1355,7 @@ mod tests {
         let mut conn = pool.acquire().await.expect("connection");
         let advanced = crate::entry::advance_intent_row(
             &mut conn,
-            "mind_one",
+            "mind:m",
             "p",
             "b.req",
             0,
@@ -1214,12 +1367,12 @@ mod tests {
         drop(conn);
         // And a fresh gate admission under the sequence-owned identity is refused by name.
         let targets = [crate::entry::AdmittedTarget {
-            collection: "mind_one",
+            collection: "mind:m",
             entry_id: "spec.alpha",
             operation: crate::entry::TargetOperation::Create,
         }];
         let intent = crate::entry::NewIntent {
-            collection: "mind_one",
+            collection: "mind:m",
             principal_id: "p",
             request_id: "b.req",
             session_id: "s",

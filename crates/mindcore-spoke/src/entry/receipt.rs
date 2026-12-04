@@ -146,11 +146,12 @@ pub(crate) async fn receipt_of(
         return SpokeResult::Ok((answer(stored, ok!(stored_outcomes(intent))), false));
     }
 
-    let operation = ok!(operation(
+    let scoped = ok!(operation(
         &intent.principal_id,
         &intent.collection,
         &intent.request_id,
     ));
+    let legacy = ok!(legacy_operation(&intent.principal_id, &intent.request_id));
 
     // 3. The transient facts are read first, then the monotone ones, then the row again (§2.2,
     //    "The monotone facts are read last, and after the marker"): a settlement that lands before
@@ -158,7 +159,8 @@ pub(crate) async fn receipt_of(
     //    call, and a retry that installed a newer attempt anywhere in this call is caught by the
     //    closing `attempt_seq` comparison.
     #[cfg(test)]
-    gate::park_armed(&format!("receipt-batch:{}", operation.key()));
+    gate::park_armed(&format!("receipt-batch:{}", scoped.key()));
+    let operation = ok!(decided_operation(store, scoped, legacy));
     let decided = ok!(document(store.has_batch(&operation)));
 
     let live = match intent.attempt.as_deref() {
@@ -465,6 +467,43 @@ fn created_at_seconds(intent: &WriteIntent) -> SpokeResult<i64> {
         Err(_) => SpokeResult::Reject(internal_reject(
             "the write intent's created_at is not a timestamp",
         )),
+    }
+}
+
+/// The durable decision ref a batch lives under: the Mind-scoped id for a batch decided since the
+/// upgrade, the legacy principal-wide id for one decided before it. Reads fall back to the legacy
+/// id, so an already-decided batch is still recognized (and never decided a second time).
+pub(crate) fn decided_operation(
+    store: &GitDocumentStore,
+    scoped: OperationId,
+    legacy: OperationId,
+) -> SpokeResult<OperationId> {
+    match document(store.has_batch(&scoped)) {
+        SpokeResult::Ok(true) => SpokeResult::Ok(scoped),
+        SpokeResult::Ok(false) => match document(store.has_batch(&legacy)) {
+            SpokeResult::Ok(true) => SpokeResult::Ok(legacy),
+            // Settlement moves the decision into its durable record and deletes the decision ref;
+            // the legacy record is still this operation's proof.
+            SpokeResult::Ok(false) => match document(store.settled_outcome(&legacy)) {
+                SpokeResult::Ok(Some(_)) => SpokeResult::Ok(legacy),
+                SpokeResult::Ok(None) => SpokeResult::Ok(scoped),
+                SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+            },
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        },
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
+}
+
+/// The pre-upgrade operation id: the principal and request id, without the target Mind.
+fn legacy_operation(principal_id: &str, request_id: &str) -> SpokeResult<OperationId> {
+    match operation_id(principal_id, request_id) {
+        Ok(operation) => SpokeResult::Ok(operation),
+        Err(error) => spoke_reject(
+            SpokeRejectCode::InternalError,
+            format!("the legacy operation id could not be formed: {error}"),
+            None,
+        ),
     }
 }
 
@@ -837,6 +876,22 @@ mod tests {
         OperationId,
         std::path::PathBuf,
     ) {
+        busy_batch_fixture_at(request_id, false).await
+    }
+
+    /// The same fixture with the decision written under the pre-upgrade principal-wide operation
+    /// id: the intent row is still Mind-scoped, as migration 0017 leaves it, but its durable
+    /// decision ref predates the scoped id.
+    async fn busy_batch_fixture_at(
+        request_id: &'static str,
+        legacy: bool,
+    ) -> (
+        Fixture,
+        StagedCandidate,
+        StagedCandidate,
+        OperationId,
+        std::path::PathBuf,
+    ) {
         let fixture = fixture().await;
         admit_request(&fixture.db.pool, request_id, &["spec.a", "spec.b"]).await;
         let attempt = fixture.store.begin_attempt().await.expect("attempt");
@@ -865,10 +920,14 @@ mod tests {
         assert_eq!(advanced, Some(1));
         let a = stage(&fixture.store, &attempt, "spec.a", request_id, "a").await;
         let b = stage(&fixture.store, &attempt, "spec.b", request_id, "b").await;
-        let operation = match operation_id(
-            PRINCIPAL,
-            &crate::entry::intent::operation_request_id(COLLECTION, request_id),
-        ) {
+        let operation = match if legacy {
+            operation_id(PRINCIPAL, request_id)
+        } else {
+            operation_id(
+                PRINCIPAL,
+                &crate::entry::intent::operation_request_id(COLLECTION, request_id),
+            )
+        } {
             Ok(operation) => operation,
             Err(error) => panic!("operation id: {error}"),
         };
@@ -893,6 +952,71 @@ mod tests {
             outcome.outcomes
         );
         (fixture, a, b, operation, guard)
+    }
+
+    /// r5: a batch decided under the pre-upgrade principal-wide operation id is still recognized
+    /// after the Mind-scoped key: the receipt answers from that decision, and the decided-batch
+    /// roll-forward settles it, exactly as for a scoped decision.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_legacy_decided_batch_is_recognized_and_settled() {
+        let request = "req-legacy-decision";
+        let (fixture, _a, _b, operation, guard) = busy_batch_fixture_at(request, true).await;
+        let scoped = operation_id(
+            PRINCIPAL,
+            &crate::entry::intent::operation_request_id(COLLECTION, request),
+        )
+        .expect("the scoped id");
+        assert!(
+            fixture
+                .store
+                .has_batch(&operation)
+                .expect("the legacy decision"),
+            "the fixture decided under the legacy id"
+        );
+        assert!(
+            !fixture
+                .store
+                .has_batch(&scoped)
+                .expect("the scoped decision"),
+            "no scoped decision was written"
+        );
+        let answer = expect_ok(
+            receipt(
+                &fixture.db.pool,
+                &fixture.store,
+                COLLECTION,
+                PRINCIPAL,
+                request,
+            )
+            .await,
+            "the legacy receipt",
+        );
+        assert_eq!(
+            answer,
+            Receipt::InFlight,
+            "the found decision with a busy target is in flight, never unknown"
+        );
+        std::fs::remove_file(&guard).expect("release the head lock");
+        assert_eq!(
+            fixture.store.settle_pending().expect("the roll-forward"),
+            vec![operation],
+            "the decided-batch roll-forward follows the legacy decision"
+        );
+        let settled = expect_ok(
+            receipt(
+                &fixture.db.pool,
+                &fixture.store,
+                COLLECTION,
+                PRINCIPAL,
+                request,
+            )
+            .await,
+            "the settled legacy receipt",
+        );
+        assert!(
+            matches!(&settled, Receipt::Committed(outcomes) if outcomes.iter().all(|outcome| outcome.published)),
+            "the legacy batch settles after the roll-forward: {settled:?}"
+        );
     }
 
     /// D38(a): a settlement that lands after the marker read but before the final `settled` read

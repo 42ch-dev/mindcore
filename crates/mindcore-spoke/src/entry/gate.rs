@@ -540,6 +540,23 @@ async fn steps(
             return SpokeResult::Reject(reject);
         }
     };
+    // A batch decided before the Mind-scoped operation id migration carries its durable decision
+    // under the legacy id. Reads follow the existing decision, so the batch is recognized and
+    // never decided twice; new batches keep the scoped id.
+    let legacy_operation = match operation_id(request.principal_id, request.request_id) {
+        Ok(operation) => operation,
+        Err(error) => {
+            ok!(unwind(pool, store, &observed).await);
+            return SpokeResult::Reject(store_refusal(error, "the legacy operation id"));
+        }
+    };
+    let operation = match receipt::decided_operation(store, operation, legacy_operation) {
+        SpokeResult::Ok(operation) => operation,
+        SpokeResult::Reject(reject) => {
+            ok!(unwind(pool, store, &observed).await);
+            return SpokeResult::Reject(reject);
+        }
+    };
     // The fence covers the Git head move only: every refusal below needs the pool (its release,
     // its receipt), and the tenant owns one connection — this transaction is using it — so the
     // fence is dropped before any of them runs.

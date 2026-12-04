@@ -1188,10 +1188,10 @@ async fn the_same_request_id_over_a_different_base_conflicts() {
     assert_eq!(row.state, IntentState::Settled, "the original write stands");
 }
 
-// ── F2: the digest binds the Mind, so one id cannot alias two Minds ────────
+// ── the intent key binds the Mind, so one id is two independent writes ─────
 
 #[tokio::test]
-async fn a_request_id_reused_across_minds_is_a_conflict_not_a_receipt() {
+async fn a_request_id_reused_across_minds_is_an_independent_write() {
     let fixture = Fixture::open(true).await;
     fixture.seed_mind("spc_second").await;
     let created = expect_ok(
@@ -1203,7 +1203,8 @@ async fn a_request_id_reused_across_minds_is_a_conflict_not_a_receipt() {
     assert_eq!(receipt_state(&created), Some("committed"));
 
     // The same principal, request id, entry id and bytes, submitted to a second Mind of the same
-    // tenant: only the scope differs, and the scope is what the digest must bind (F2).
+    // tenant: only the scope differs, and the intent key binds it. It is a second operation, not a
+    // replay of the first Mind's write.
     let mut scope: Scope = serde_json::from_value(json!({ "scope_id": "spc_second" }))
         .expect("scope JSON matches the schema");
     bind_caller(&mut scope, WRITER, TENANT, SESSION);
@@ -1213,23 +1214,22 @@ async fn a_request_id_reused_across_minds_is_a_conflict_not_a_receipt() {
         intent_bag("req-18", Some(BYTES)),
         true,
     );
-    let refused = expect_refused(
+    let second = expect_ok(
         fixture
             .split
             .put_scoped_knowledge_entry(&scope, second, None)
             .await,
         "the same request id aimed at another Mind",
     );
-    assert_eq!(refused.code, SpokeRejectCode::IdempotencyConflict);
-    assert_eq!(reason(&refused), Some("REQUEST_DIGEST_MISMATCH"));
+    assert_eq!(receipt_state(&second), Some("committed"));
     let second_collection =
         mindcore_sqlite::minds::knowledge_collection_of(&MindId::new("spc_second"));
     assert!(
         fixture
             .head_in(&second_collection, "spec.policy")
             .await
-            .is_none(),
-        "the second Mind holds no document"
+            .is_some(),
+        "the second Mind holds its own document"
     );
     let second_rows: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM knowledge_entries WHERE collection = ? AND entry_id = ?",
@@ -1239,7 +1239,7 @@ async fn a_request_id_reused_across_minds_is_a_conflict_not_a_receipt() {
     .fetch_one(&fixture.pool)
     .await
     .expect("count the second Mind's rows");
-    assert_eq!(second_rows, 0, "no row was written there");
+    assert_eq!(second_rows, 1, "the second Mind wrote its own row");
 }
 
 // ── the rule is total: every put is gate, legacy, or a named refusal ───────

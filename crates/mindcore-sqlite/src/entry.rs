@@ -343,8 +343,13 @@ pub async fn insert_intent_row(
     // declaration has taken (the batch gate's own request id, transferred to the sequential
     // fallback) cannot be admitted by the gate afterwards — the refusal names the ownership
     // state, and the sequence remains the identity's only writer.
-    if let Some((mechanism, declared_digest)) =
-        ok!(crate::batch::declaration_binding(conn, intent.principal_id, intent.request_id).await)
+    if let Some((mechanism, declared_digest)) = ok!(crate::batch::declaration_binding(
+        conn,
+        crate::batch::scope_of_collection(intent.collection),
+        intent.principal_id,
+        intent.request_id,
+    )
+    .await)
     {
         if mechanism != crate::batch::GATE_MECHANISM {
             return refusal(

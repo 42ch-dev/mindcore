@@ -280,7 +280,7 @@ impl Sweeper {
                 }
                 // The decided-batch skip is a ref read, not the store's refusal text: a decision
                 // this request owns is settled by a later pass and is never released (§5.2 step 3).
-                let operation = match operation_id(
+                let scoped = match operation_id(
                     &principal_id,
                     &super::intent::operation_request_id(&collection, &request_id),
                 ) {
@@ -291,6 +291,22 @@ impl Sweeper {
                         )))
                     }
                 };
+                // A batch decided before the operation id became Mind-scoped keeps its decision
+                // under the legacy id; follow the existing decision so a decided batch is never
+                // released as undecided.
+                let legacy = match operation_id(&principal_id, &request_id) {
+                    Ok(operation) => operation,
+                    Err(error) => {
+                        return Err(internal(format!(
+                            "the legacy operation id of {request_id} could not be formed: {error}"
+                        )))
+                    }
+                };
+                let operation =
+                    match crate::entry::receipt::decided_operation(&store, scoped, legacy) {
+                        SpokeResult::Ok(operation) => operation,
+                        SpokeResult::Reject(reject) => return Err(reject),
+                    };
                 match store.has_batch(&operation) {
                     Ok(true) => {
                         report.skipped.push(request_id);
@@ -1444,6 +1460,70 @@ mod tests {
             sweep(&sweeper(&world, 64)).await.released,
             vec!["req-one".to_string()],
             "the next pass releases the row the lock blocked"
+        );
+    }
+
+    /// r5: a batch decided before the Mind-scoped operation id keeps its durable decision under
+    /// the legacy principal-wide id; the sweeper follows that decision and never releases the
+    /// already-decided batch as undecided.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_batch_decided_under_the_legacy_operation_id_is_skipped_and_settled() {
+        let world = world(&["acme"]).await;
+        let tenant = &world.tenants["acme"];
+        let entries = ["alpha", "beta"];
+        admit(&tenant.db, PRINCIPAL, "req-legacy-sweep", &entries, EXPIRED).await;
+        let attempt = begin_attempt(
+            &tenant.db,
+            &tenant.store,
+            PRINCIPAL,
+            "req-legacy-sweep",
+            &entries,
+            EXPIRED,
+        )
+        .await;
+        let alpha = stage(
+            &tenant.store,
+            &attempt,
+            PRINCIPAL,
+            "req-legacy-sweep",
+            "alpha",
+        )
+        .await;
+        let beta = stage(
+            &tenant.store,
+            &attempt,
+            PRINCIPAL,
+            "req-legacy-sweep",
+            "beta",
+        )
+        .await;
+        let legacy = operation_id(PRINCIPAL, "req-legacy-sweep").expect("the legacy id");
+        let scoped = operation(PRINCIPAL, "req-legacy-sweep");
+        assert!(legacy != scoped, "the two spellings differ");
+        let guard = lock_head(tenant, "beta");
+        tenant
+            .store
+            .publish_batch_typed(&legacy, &attempt, &[alpha, beta], None, false)
+            .await
+            .expect("the legacy decision");
+        let report = sweep(&sweeper(&world, 64)).await;
+        assert_eq!(
+            report.skipped,
+            vec!["req-legacy-sweep".to_string()],
+            "the legacy decision is found by the skip read"
+        );
+        assert!(report.released.is_empty());
+        std::fs::remove_file(&guard).expect("release the head lock");
+        let report = sweep(&sweeper(&world, 64)).await;
+        assert_eq!(
+            report.settled,
+            vec![legacy.key()],
+            "the roll-forward settles the legacy decision"
+        );
+        let row = read_row(&tenant.db, PRINCIPAL, "req-legacy-sweep").await;
+        assert_eq!(
+            row.receipt,
+            Some(mindcore_sqlite::entry::ReceiptState::Committed)
         );
     }
 
