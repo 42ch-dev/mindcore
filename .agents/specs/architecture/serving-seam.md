@@ -101,9 +101,9 @@ afterwards. The stored entry is the receipt.
 `ScopedKnowledgePort::put_scoped_knowledge_entry` — for every non-document entry — calls the guarded
 method with `NoGuard`, which inspects nothing. A transaction-capable caller enters the same method with
 its own guard: the review flow's re-anchor passes `ReanchorGuard`, and its policy, audit or refusal
-runs inside the boundary's transaction beside the ordinary order. There is one method and one
-implementation per store or wrapper, so no ordinary-only implementation and no second in-transaction
-writer exists.
+runs inside the boundary's transaction beside the ordinary order. A wrapper implements the guarded
+method and must forward the ordinary entry to it; there is no ordinary-only implementation and no
+second in-transaction writer.
 
 **Documents take the gate path; guarded transactions are for rows.** A document is not a row: the write
 gate is its only writer, it stamps its own intent and receipt, and it cannot join a caller's
