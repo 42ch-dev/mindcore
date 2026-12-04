@@ -236,8 +236,9 @@ pub fn mind_state_value(view: &MindStateView, mind_state_id: &str) -> Result<Val
     Ok(envelope)
 }
 
-/// Selects the last record of one group in carrier order.
-struct LastCommitted;
+/// Selects the last record of one group in carrier order: the product's `mindcore_append_order`
+/// policy, which a host also serves as its current-view `assemble` selection.
+pub struct LastCommitted;
 
 impl CurrentViewPolicy for LastCommitted {
     fn select(&self, assessments: &[&LineageCognitionRecord]) -> Option<String> {

@@ -36,6 +36,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 
+use mindcore_base::cognition::LastCommitted;
 use mindcore_base::ids::SpaceId;
 use mindcore_spi::{EmbeddingIdentity, MindWorkflows, SpiError, SpiMindWorkflows};
 use mindcore_spoke::{
@@ -59,8 +60,8 @@ use spoke_connect::remote::{
     ScopedKnowledgeAdmission, ToolHandler,
 };
 use spoke_operations::{
-    validate_manifest_tools, AdoptionPort, ScopedKnowledgePort, SpokeReject, SpokeRejectCode,
-    SpokeResult,
+    validate_manifest_tools, AdoptionPort, CurrentViewPolicy, ScopedKnowledgePort, SpokeReject,
+    SpokeRejectCode, SpokeResult,
 };
 use spoke_schemas::host_capability_manifest::{ExtensionKey, ToolDescriptor};
 use spoke_schemas::{HostCapabilityManifest, Principal, Scope};
@@ -101,6 +102,13 @@ fn reserved_tools() -> Vec<&'static str> {
     reserved.push(tools::ASSEMBLE_MIND_FRAME);
     reserved.push(RETIRED_ADOPT_TOOL);
     reserved
+}
+
+/// The host's current-view policy for a served `assemble`: the same `mindcore_append_order`
+/// selection the derived `MindState` answers with, so one host never refuses a peer's current
+/// cognition view while its own cognition read renders it.
+pub fn assemble_view_policy() -> Arc<dyn CurrentViewPolicy + Send + Sync> {
+    Arc::new(LastCommitted)
 }
 
 /// The Mindcore serving side over one host store and the per-tenant authority cache.

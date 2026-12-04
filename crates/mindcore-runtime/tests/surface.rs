@@ -514,6 +514,7 @@ async fn tool_registrations_drive_advertisement_and_installation() {
         allowlist: Vec::new(),
         peer_keys: HashMap::new(),
         ports: Some(surface.ports_for_session("1733020800000000000-1").await),
+        assemble_view_policy: Some(mindcore_runtime::assemble_view_policy()),
         invoke_timeout_ms: Some(10_000),
     })
     .await;
