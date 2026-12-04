@@ -272,6 +272,32 @@ impl Harness {
         }
     }
 
+    /// Publish one update at an explicit base: the head advances without touching the disclosure
+    /// row, which is what a resumable pinned outline must survive.
+    async fn publish_update(&self, collection: &str, entry_id: &str, base: u64, marker: &str) {
+        let document = DocumentRef {
+            collection: collection.to_owned(),
+            entry_id: entry_id.to_owned(),
+        };
+        let attempt = self.store.begin_attempt().await.expect("an attempt");
+        let bytes = bytes(entry_id, marker);
+        let staged = self
+            .store
+            .stage(StageRequest {
+                document: &document,
+                path: &format!("docs/{entry_id}.md"),
+                bytes: &bytes,
+                expected_base: Some(base),
+                attempt: &attempt,
+            })
+            .await
+            .expect("a staged update");
+        self.store
+            .publish(&attempt, &staged)
+            .await
+            .expect("a published update");
+    }
+
     async fn project(&self, collection: &str) {
         expect_ok(
             catch_up_collection(&self.pool, self.store.as_ref(), collection).await,
@@ -2891,6 +2917,13 @@ async fn a_truncated_outline_resumes_at_the_pinned_version() {
         .collect();
     assert!(!first_positions.is_empty());
 
+    // The head advances between the page and the resume: the cursor must continue the pinned
+    // version, never silently answer the new head's first page.
+    harness
+        .publish_update(&collection, "spec.big", 1, "two")
+        .await;
+    harness.project(&collection).await;
+
     let resumed = expect_ok(
         port.list_scoped_knowledge_entries(&carrier_scope(
             READER,
@@ -2943,4 +2976,60 @@ async fn a_truncated_outline_resumes_at_the_pinned_version() {
         String::from_utf8_lossy(&hydrated.bytes).contains("keep"),
         "the resumed handle hydrates the pinned section's text"
     );
+}
+
+/// QC1-08: a reprojection between the container's reads never mixes one page's snapshot: every
+/// answer is internally consistent (or explicitly stale), never a card from one projection with
+/// rows from another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reprojection_never_mixes_one_container_page() {
+    let harness = Harness::open(&[MIND]).await;
+    let collection = collection_of(MIND);
+    for entry in ["spec.a", "spec.b"] {
+        harness.publish(&collection, entry, &["one"]).await;
+    }
+    harness.project(&collection).await;
+    harness.grant(MIND, READER, &["knowledge_read"]).await;
+    let port = harness.port();
+    let scope = bound_scope(READER, MIND);
+
+    let writer = async {
+        for round in 0..20 {
+            harness
+                .publish_update(&collection, "spec.a", round + 1, "x")
+                .await;
+            harness
+                .publish_update(&collection, "spec.b", round + 1, "y")
+                .await;
+            harness.project(&collection).await;
+        }
+    };
+    let reader = async {
+        for _ in 0..200 {
+            let served = expect_ok(port.layered_read(&scope).await, "the layered read");
+            match served.container(&collection, "docs", None, B_L1).await {
+                Ok(page) => {
+                    assert_eq!(
+                        page.children.len() + page.omitted,
+                        page.card.children as usize,
+                        "children and omitted describe the card's one snapshot"
+                    );
+                    assert_eq!(
+                        page.truncated,
+                        page.omitted > 0,
+                        "truncation and omission agree"
+                    );
+                    assert_eq!(
+                        page.continuation.is_some(),
+                        page.truncated && !page.children.is_empty(),
+                        "only a non-empty truncated page carries a cursor"
+                    );
+                }
+                // A projection that moves before the snapshot is explicitly stale, never mixed.
+                Err(mindcore_spi::knowledge::KnowledgeError::ViewStale) => {}
+                Err(error) => panic!("the container read: {error:?}"),
+            }
+        }
+    };
+    tokio::join!(writer, reader);
 }

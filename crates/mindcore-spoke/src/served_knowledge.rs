@@ -35,8 +35,9 @@ use mindcore_spi::{RetrievalChannel, RetrievalInput, RetrievalResponse, VisibleS
 use mindcore_sqlite::entry::{read_claim, read_intent_in, Claim, ClaimTarget};
 use mindcore_sqlite::retrieval::SqliteRetrieval;
 use mindcore_sqlite::{
-    admitted_collections_in, bound_caller, bound_tenant, candidate_versions_in, disclosed_head_in,
-    validate_admission_scope, ScopedKnowledgePortInTx, ScopedPutGuard, TenantAuthorities, TenantDb,
+    admitted_collections_in, bound_caller, bound_tenant, candidate_versions_in,
+    candidate_versions_in_container, disclosed_head_in, validate_admission_scope,
+    ScopedKnowledgePortInTx, ScopedPutGuard, TenantAuthorities, TenantDb,
 };
 use spoke_operations::{
     filter_knowledge_entries_by_scope, spoke_reject, GrantRequirement, ScopedKnowledgePort,
@@ -48,7 +49,6 @@ use spoke_schemas::{ExtensionKey, KnowledgeEntry, Scope};
 use crate::admission;
 use crate::carrier::{self, EntryPayload, Span, ViewLayer};
 use crate::entry::catchup::{self, CatchUpOutcome};
-use crate::entry::container;
 use crate::entry::evidence::{self, Gap, Unclassifiable};
 use crate::entry::receipt::Receipt;
 use crate::entry::routing::{self, Reading};
@@ -1012,6 +1012,55 @@ impl SqliteReadAdmission {
     }
 }
 
+impl SqliteReadAdmission {
+    /// The admitted direct children of one container, in one transaction with the projection reads
+    /// that follow: the target-container boundary and page keyset are in the candidate query, so a
+    /// page loads only rows under the requested container instead of the whole admitted set.
+    pub async fn candidates_under_in(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        scope: &ReadScope,
+        path: &str,
+        after: Option<(&str, &str)>,
+        limit: Option<i64>,
+    ) -> Result<Vec<DocumentVersion>, KnowledgeError> {
+        if let SpokeResult::Reject(reject) = authorize_knowledge_at(
+            tx,
+            &self.principal,
+            &SpaceId::new(scope.mind.as_str()),
+            &[KNOWLEDGE_READ],
+            Utc::now(),
+        )
+        .await
+        {
+            return Err(read_refusal(reject));
+        }
+        let collections = match admitted_collections_in(tx, &scope.mind).await {
+            SpokeResult::Ok(collections) => collections,
+            SpokeResult::Reject(reject) => return Err(read_refusal(reject)),
+        };
+        if !collections
+            .iter()
+            .any(|collection| collection == &scope.collection)
+        {
+            return Ok(Vec::new());
+        }
+        match candidate_versions_in_container(
+            tx,
+            &scope.collection,
+            &self.principal,
+            path,
+            after,
+            limit,
+        )
+        .await
+        {
+            SpokeResult::Ok(candidates) => Ok(candidates),
+            SpokeResult::Reject(reject) => Err(read_refusal(reject)),
+        }
+    }
+}
+
 #[async_trait]
 impl ReadAdmission for SqliteReadAdmission {
     async fn admit(&self, scope: &ReadScope, target: ReadTarget<'_>) -> Result<(), KnowledgeError> {
@@ -1537,11 +1586,9 @@ JOIN json_each(?2) AS pin \
  AND json_extract(pin.value, '$[1]') = d.version \
 WHERE d.collection = ?1";
 
-/// One bounded window of a container's direct admitted children in `(path, entry_id)` order,
-/// after the keyset cursor (`''` for the first page).
-///
-/// The direct-child boundary and the keyset are SQL predicates, so a page never materializes or
-/// sorts the whole admitted collection; the window is one bounded fetch.
+/// The page rows for one candidate window. The candidate query already selected the target
+/// container's admitted direct children after the keyset and limited the window, so this read only
+/// orders those pins for the answer.
 const CONTAINER_PAGE: &str = "\
 SELECT d.entry_id, d.path, d.version, i.kind \
 FROM documents d \
@@ -1550,41 +1597,10 @@ JOIN json_each(?2) AS pin \
   ON json_extract(pin.value, '$[0]') = d.entry_id \
  AND json_extract(pin.value, '$[1]') = d.version \
 WHERE d.collection = ?1 \
-  AND substr(d.path, 1, length(?3) + 1) = ?3 || '/' \
-  AND length(d.path) > length(?3) + 1 \
-  AND instr(substr(d.path, length(?3) + 2), '/') = 0 \
-  AND (d.path > ?4 OR (d.path = ?4 AND d.entry_id > ?5)) \
-ORDER BY d.path, d.entry_id \
-LIMIT ?6";
+ORDER BY d.path, d.entry_id";
 
-/// The direct admitted children of one container, the card's count.
-const CONTAINER_TOTAL: &str = "\
-SELECT COUNT(*) \
-FROM documents d \
-JOIN document_index i ON i.collection = d.collection AND i.entry_id = d.entry_id \
-JOIN json_each(?2) AS pin \
-  ON json_extract(pin.value, '$[0]') = d.entry_id \
- AND json_extract(pin.value, '$[1]') = d.version \
-WHERE d.collection = ?1 \
-  AND substr(d.path, 1, length(?3) + 1) = ?3 || '/' \
-  AND length(d.path) > length(?3) + 1 \
-  AND instr(substr(d.path, length(?3) + 2), '/') = 0";
-
-/// The direct admitted children after a keyset cursor, the page's remaining count.
-const CONTAINER_AFTER: &str = "\
-SELECT COUNT(*) \
-FROM documents d \
-JOIN document_index i ON i.collection = d.collection AND i.entry_id = d.entry_id \
-JOIN json_each(?2) AS pin \
-  ON json_extract(pin.value, '$[0]') = d.entry_id \
- AND json_extract(pin.value, '$[1]') = d.version \
-WHERE d.collection = ?1 \
-  AND substr(d.path, 1, length(?3) + 1) = ?3 || '/' \
-  AND length(d.path) > length(?3) + 1 \
-  AND instr(substr(d.path, length(?3) + 2), '/') = 0 \
-  AND (d.path > ?4 OR (d.path = ?4 AND d.entry_id > ?5))";
-
-/// The kind declarations of the direct admitted children, one row per distinct non-null kind.
+/// The kind declarations of the target container's admitted direct children: one row per distinct
+/// non-null kind.
 const CONTAINER_KINDS: &str = "\
 SELECT i.kind, COUNT(*) AS n \
 FROM documents d \
@@ -1592,11 +1608,7 @@ JOIN document_index i ON i.collection = d.collection AND i.entry_id = d.entry_id
 JOIN json_each(?2) AS pin \
   ON json_extract(pin.value, '$[0]') = d.entry_id \
  AND json_extract(pin.value, '$[1]') = d.version \
-WHERE d.collection = ?1 \
-  AND substr(d.path, 1, length(?3) + 1) = ?3 || '/' \
-  AND length(d.path) > length(?3) + 1 \
-  AND instr(substr(d.path, length(?3) + 2), '/') = 0 \
-  AND i.kind IS NOT NULL \
+WHERE d.collection = ?1 AND i.kind IS NOT NULL \
 GROUP BY i.kind";
 
 /// One page's fetch window: enough rows to let the byte budget choose a prefix, never the whole
@@ -1670,90 +1682,23 @@ fn fit_prefix<V: serde::Serialize>(
     Ok(take)
 }
 
-/// Fetch a container page in bounded windows: the byte budget decides the prefix, so each
-/// iteration reads at most one window and stops as soon as the budget is exhausted. `remaining` is
-/// the SQL count after the cursor; `fetch` runs one bounded window from a `(path, entry_id)` cursor.
-async fn bounded_container_page<F>(
-    card: ContainerCard,
+/// One window's decision: `Some(take)` when the byte budget or the data has decided the page,
+/// `None` when another bounded window must be fetched. The caller never loads more than one window
+/// past the decision.
+fn page_step<V: serde::Serialize>(
+    page_len: usize,
     remaining: usize,
+    window: usize,
     budget: usize,
-    start: (String, String),
-    mut fetch: F,
-) -> Result<ContainerView, KnowledgeError>
-where
-    F: FnMut(
-        String,
-        String,
-    ) -> std::pin::Pin<
-        Box<dyn std::future::Future<Output = Result<Vec<ContainerChild>, KnowledgeError>> + Send>,
-    >,
-{
-    let envelope = |page: &[ContainerChild], take: usize| ContainerView {
-        card: card.clone(),
-        children: Vec::new(),
-        truncated: take < remaining,
-        omitted: remaining - take,
-        continuation: (take < remaining && take > 0).then(|| {
-            let last = &page[take - 1];
-            ContainerCursor {
-                canonical_path: last.canonical_path.clone(),
-                entry_id: last.entry_id.clone(),
-            }
-        }),
-    };
-    let mut page: Vec<ContainerChild> = Vec::new();
-    let mut cursor = start;
-    let mut previous: Option<(String, String)> = None;
-    loop {
-        if previous.as_ref() == Some(&cursor) {
-            return Err(KnowledgeError::ProviderFailed(
-                "the container page did not advance its cursor".into(),
-            ));
-        }
-        let rows = fetch(cursor.0.clone(), cursor.1.clone()).await?;
-        let window = rows.len();
-        page.extend(rows);
-        if page.len() >= remaining {
-            break;
-        }
-        let fit = fit_prefix(
-            page.len(),
-            budget,
-            |take| envelope(&page, take),
-            |index| encoded_len(&page[index]),
-        )?;
-        if fit < page.len() {
-            // The budget chose its prefix inside this window: no further fetch can change it.
-            break;
-        }
-        if window < CONTAINER_WINDOW {
-            break;
-        }
-        let last = page.last().expect("a fetched window");
-        previous = Some(cursor);
-        cursor = (last.canonical_path.clone(), last.entry_id.clone());
+    envelope: impl Fn(usize) -> V,
+    entry_len: impl Fn(usize) -> Result<usize, KnowledgeError>,
+) -> Result<Option<usize>, KnowledgeError> {
+    let fit = fit_prefix(page_len, budget, envelope, entry_len)?;
+    if page_len >= remaining || fit < page_len || window < CONTAINER_WINDOW {
+        Ok(Some(fit))
+    } else {
+        Ok(None)
     }
-    if page.is_empty() {
-        return Err(KnowledgeError::ProviderFailed(
-            "the container page counted rows it could not read".into(),
-        ));
-    }
-    let take = fit_prefix(
-        page.len(),
-        budget,
-        |take| envelope(&page, take),
-        |index| encoded_len(&page[index]),
-    )?;
-    if take == 0 {
-        // The envelope fits but the first child does not. A child is navigation with no body to
-        // hydrate, so there is no descriptor to emit and a page truncated without a cursor could
-        // never make progress: the caller's budget is the answer.
-        return Err(budget_too_small());
-    }
-    Ok(ContainerView {
-        children: page[..take].to_vec(),
-        ..envelope(&page, take)
-    })
 }
 
 /// The refusal a caller's budget gives when even the smallest answer cannot fit it: the caller's
@@ -1887,6 +1832,29 @@ impl ServedLayeredRead {
         Ok(())
     }
 
+    /// The projection-readiness check inside a caller's transaction: the readiness rows and the
+    /// page's projection rows are one snapshot.
+    async fn require_ready_projection_in(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        collection: &str,
+        pairs: &[(String, u64)],
+    ) -> Result<(), KnowledgeError> {
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        let unready: i64 = sqlx::query_scalar(PROJECTION_READY)
+            .bind(collection)
+            .bind(pinned_json(pairs)?)
+            .fetch_one(&mut **tx)
+            .await
+            .map_err(|_| read_unavailable())?;
+        if unready > 0 {
+            return Err(KnowledgeError::ViewStale);
+        }
+        Ok(())
+    }
+
     /// L0: the document cards of one collection the caller is admitted to. Cards are ranked from
     /// the document-level index against `query` — canonical-path order when there is none — so a
     /// long document's sections never decide the card order.
@@ -1958,54 +1926,77 @@ impl ServedLayeredRead {
 
         let budget = budget.min(B_L1);
         let scope = self.scope(collection);
-        let pairs = self.admitted_pairs(&scope).await?;
-        self.require_ready_projection(collection, &pairs).await?;
-        let metadata = container::Metadata::of(path);
-        let (total, remaining, kind) = if pairs.is_empty() {
-            (0usize, 0usize, None)
+        // One transaction: the target-container candidates, the readiness check, the aggregates and
+        // every page window are one snapshot, so the card, rows, omitted count and cursor cannot
+        // describe two different projections.
+        let mut tx = self
+            .binding
+            .pool
+            .begin()
+            .await
+            .map_err(|_| read_unavailable())?;
+        let candidates = self
+            .admission
+            .candidates_under_in(&mut tx, &scope, path, None, None)
+            .await?;
+        let pairs: Vec<(String, u64)> = candidates
+            .iter()
+            .map(|candidate| (candidate.document.entry_id.clone(), candidate.version))
+            .collect();
+        self.require_ready_projection_in(&mut tx, collection, &pairs)
+            .await?;
+        let total = pairs.len();
+        let remaining = match after {
+            Some(after) => self
+                .admission
+                .candidates_under_in(
+                    &mut tx,
+                    &scope,
+                    path,
+                    Some((&after.canonical_path, &after.entry_id)),
+                    None,
+                )
+                .await?
+                .len(),
+            None => total,
+        };
+        let kind = if pairs.is_empty() {
+            None
         } else {
             let pins = pinned_json(&pairs)?;
-            let total: i64 = sqlx::query_scalar(CONTAINER_TOTAL)
-                .bind(collection)
-                .bind(&pins)
-                .bind(path)
-                .fetch_one(&self.binding.pool)
-                .await
-                .map_err(|_| read_unavailable())?;
-            let remaining: i64 = match after {
-                Some(after) => sqlx::query_scalar(CONTAINER_AFTER)
-                    .bind(collection)
-                    .bind(&pins)
-                    .bind(path)
-                    .bind(&after.canonical_path)
-                    .bind(&after.entry_id)
-                    .fetch_one(&self.binding.pool)
-                    .await
-                    .map_err(|_| read_unavailable())?,
-                None => total,
-            };
             let kinds = sqlx::query(CONTAINER_KINDS)
                 .bind(collection)
                 .bind(&pins)
-                .bind(path)
-                .fetch_all(&self.binding.pool)
+                .fetch_all(&mut *tx)
                 .await
                 .map_err(|_| read_unavailable())?;
-            let kind = match kinds.as_slice() {
+            match kinds.as_slice() {
                 [row] => Some(row.get::<String, _>("kind")),
                 _ => None,
-            };
-            (total as usize, remaining as usize, kind)
+            }
         };
         let card = ContainerCard {
             node_kind: NodeKind::Collection,
-            canonical_path: metadata.path,
-            parent: metadata.parent,
-            name: metadata.name,
-            depth: metadata.depth,
+            canonical_path: path.to_owned(),
+            parent: path.rsplit_once('/').map(|(parent, _)| parent.to_owned()),
+            name: path.rsplit('/').next().unwrap_or(path).to_owned(),
+            depth: path.split('/').count(),
             summary: format!("{path}: {total} document(s)"),
             kind,
             children: total as u64,
+        };
+        let envelope = |page: &[ContainerChild], take: usize| ContainerView {
+            card: card.clone(),
+            children: Vec::new(),
+            truncated: take < remaining,
+            omitted: remaining - take,
+            continuation: (take < remaining && take > 0).then(|| {
+                let last = &page[take - 1];
+                ContainerCursor {
+                    canonical_path: last.canonical_path.clone(),
+                    entry_id: last.entry_id.clone(),
+                }
+            }),
         };
         if remaining == 0 {
             let empty = ContainerView {
@@ -2018,52 +2009,98 @@ impl ServedLayeredRead {
             if encoded_len(&empty)? > budget {
                 return Err(budget_too_small());
             }
+            tx.commit().await.map_err(|_| read_unavailable())?;
             return Ok(empty);
         }
-        let pool = self.binding.pool.clone();
-        let collection = collection.to_owned();
-        let path = path.to_owned();
-        let pins = pinned_json(&pairs)?;
-        let fetch = move |cursor_path: String, cursor_entry: String| {
-            let pool = pool.clone();
-            let collection = collection.clone();
-            let path = path.clone();
-            let pins = pins.clone();
-            Box::pin(async move {
-                let rows = sqlx::query(CONTAINER_PAGE)
-                    .bind(&collection)
-                    .bind(&pins)
-                    .bind(&path)
-                    .bind(&cursor_path)
-                    .bind(&cursor_entry)
-                    .bind(CONTAINER_WINDOW as i64)
-                    .fetch_all(&pool)
-                    .await
-                    .map_err(|_| read_unavailable())?;
-                let mut children = Vec::with_capacity(rows.len());
-                for row in &rows {
-                    children.push(ContainerChild {
-                        node_kind: NodeKind::Document,
-                        entry_id: row.get("entry_id"),
-                        canonical_path: row.get("path"),
-                        kind: row.get("kind"),
-                        version: row.get::<i64, _>("version").max(0) as u64,
-                    });
-                }
-                Ok(children)
-            })
-                as std::pin::Pin<
-                    Box<
-                        dyn std::future::Future<
-                                Output = Result<Vec<ContainerChild>, KnowledgeError>,
-                            > + Send,
-                    >,
-                >
-        };
-        let start = after
+
+        let mut page: Vec<ContainerChild> = Vec::new();
+        let mut cursor = after
             .map(|after| (after.canonical_path.clone(), after.entry_id.clone()))
             .unwrap_or_default();
-        bounded_container_page(card, remaining, budget, start, fetch).await
+        let mut previous: Option<(String, String)> = None;
+        let mut decided: Option<usize> = None;
+        while decided.is_none() {
+            if previous.as_ref() == Some(&cursor) {
+                return Err(KnowledgeError::ProviderFailed(
+                    "the container page did not advance its cursor".into(),
+                ));
+            }
+            let window = self
+                .admission
+                .candidates_under_in(
+                    &mut tx,
+                    &scope,
+                    path,
+                    Some((&cursor.0, &cursor.1)),
+                    Some(CONTAINER_WINDOW as i64),
+                )
+                .await?;
+            if window.is_empty() {
+                break;
+            }
+            let window: Vec<(String, u64)> = window
+                .iter()
+                .map(|candidate| (candidate.document.entry_id.clone(), candidate.version))
+                .collect();
+            let pins = pinned_json(&window)?;
+            let rows = sqlx::query(CONTAINER_PAGE)
+                .bind(collection)
+                .bind(&pins)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|_| read_unavailable())?;
+            if rows.is_empty() {
+                // The candidate window named pins the projection no longer holds: the page would
+                // mix two snapshots, so it refuses as stale.
+                return Err(KnowledgeError::ViewStale);
+            }
+            let window_len = rows.len();
+            for row in &rows {
+                page.push(ContainerChild {
+                    node_kind: NodeKind::Document,
+                    entry_id: row.get("entry_id"),
+                    canonical_path: row.get("path"),
+                    kind: row.get("kind"),
+                    version: row.get::<i64, _>("version").max(0) as u64,
+                });
+            }
+            decided = page_step(
+                page.len(),
+                remaining,
+                window_len,
+                budget,
+                |take| envelope(&page, take),
+                |index| encoded_len(&page[index]),
+            )?;
+            if decided.is_some() {
+                break;
+            }
+            let last = page.last().expect("a fetched window");
+            previous = Some(cursor);
+            cursor = (last.canonical_path.clone(), last.entry_id.clone());
+        }
+        let take = match decided {
+            Some(take) => take,
+            None => {
+                if page.is_empty() {
+                    return Err(KnowledgeError::ViewStale);
+                }
+                fit_prefix(
+                    page.len(),
+                    budget,
+                    |take| envelope(&page, take),
+                    |index| encoded_len(&page[index]),
+                )?
+            }
+        };
+        if take == 0 {
+            return Err(budget_too_small());
+        }
+        tx.commit().await.map_err(|_| read_unavailable())?;
+        Ok(ContainerView {
+            children: page[..take].to_vec(),
+            ..envelope(&page, take)
+        })
     }
 
     /// Document L1: the section outline of one admitted, pinned version, in position order. Every
@@ -2440,7 +2477,30 @@ impl MindKnowledgePort {
         };
         match crate::entry::gate::write(&admitted.authority.pool, &store, &request).await {
             SpokeResult::Ok(receipt) => deleted_from(&store, receipt, document).await,
-            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+            SpokeResult::Reject(reject) => {
+                // Another request may have deleted the target between the pre-read and the gate.
+                // That is the target gone, not an unsettled write: reconcile the intent once more,
+                // and answer the uniform absence when the head is now a tombstone.
+                match self
+                    .delete_replay(
+                        &admitted,
+                        &store,
+                        document,
+                        &registered,
+                        request_id,
+                        &digest,
+                    )
+                    .await
+                {
+                    SpokeResult::Ok(Some(deleted)) => SpokeResult::Ok(deleted),
+                    SpokeResult::Ok(None) => match store.head(document).await {
+                        Ok(Some(head)) if !head.deleted => SpokeResult::Reject(reject),
+                        Ok(_) => document_not_found(document),
+                        Err(_) => SpokeResult::Reject(reject),
+                    },
+                    SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+                }
+            }
         }
     }
 
@@ -2531,9 +2591,10 @@ async fn predecessor_canonical_name(
     store: &mindcore_knowledge::store::GitDocumentStore,
     document: &DocumentRef,
     revision: u64,
-) -> String {
+) -> Result<String, KnowledgeError> {
     let Some(previous) = revision.checked_sub(1) else {
-        return document.entry_id.clone();
+        // No predecessor: nothing durable named the document, so the id is the only honest name.
+        return Ok(document.entry_id.clone());
     };
     let bytes = match store
         .blob(&mindcore_spi::knowledge::DocumentVersion {
@@ -2543,12 +2604,16 @@ async fn predecessor_canonical_name(
         .await
     {
         Ok(bytes) => bytes,
-        Err(_) => return document.entry_id.clone(),
+        // A missing predecessor is not a storage failure: the replayed version has no live bytes
+        // to name, and the id is the only honest fallback.
+        Err(KnowledgeError::NotFound(_)) => return Ok(document.entry_id.clone()),
+        // Every other read failure is the storage's and must not be reported as a success.
+        Err(error) => return Err(error),
     };
-    mindcore_knowledge::compiler::compile(&bytes)
+    Ok(mindcore_knowledge::compiler::compile(&bytes)
         .metadata
         .map(|metadata| metadata.canonical_path)
-        .unwrap_or_else(|| document.entry_id.clone())
+        .unwrap_or_else(|| document.entry_id.clone()))
 }
 
 /// The receipt a replay answers, projected where a document is deleted.
@@ -2582,12 +2647,18 @@ async fn deleted_from(
         }
     };
     match outcome.version {
-        Some(revision) => SpokeResult::Ok(DeletedDocument {
-            collection: document.collection.clone(),
-            entry_id: document.entry_id.clone(),
-            revision,
-            canonical_name: predecessor_canonical_name(store, document, revision).await,
-        }),
+        Some(revision) => {
+            let canonical_name = match predecessor_canonical_name(store, document, revision).await {
+                Ok(name) => name,
+                Err(error) => return entry_refusal(error, &document.entry_id),
+            };
+            SpokeResult::Ok(DeletedDocument {
+                collection: document.collection.clone(),
+                entry_id: document.entry_id.clone(),
+                revision,
+                canonical_name,
+            })
+        }
         None => spoke_reject(
             SpokeRejectCode::InternalError,
             "the delete receipt names no published version",
@@ -3271,17 +3342,21 @@ impl ScopedKnowledgePort for MindKnowledgePort {
                 payload.card = Some(card.clone());
             }
             if carrier.wants(ViewLayer::L1) {
-                // A list-only cursor resumes one document's outline at the version it names; a
-                // cursor naming another document or version is ignored, and that card answers its
-                // first page.
-                let after = carrier.outline_cursor.as_ref().and_then(|cursor| {
-                    (cursor.document_ref.collection == collection
-                        && cursor.document_ref.entry_id == card.entry_id
-                        && cursor.version == card.version)
-                        .then_some(cursor.after)
-                });
+                // A list-only cursor resumes one document's outline at the exact version it names,
+                // even when the head advanced: a stale cursor never silently returns the new
+                // head's first page. The pinned version is re-admitted by `outline`, so a pin no
+                // longer admitted is an explicit refusal.
+                let (outline_version, after) = match carrier.outline_cursor.as_ref() {
+                    Some(cursor)
+                        if cursor.document_ref.collection == collection
+                            && cursor.document_ref.entry_id == card.entry_id =>
+                    {
+                        (cursor.version, Some(cursor.after))
+                    }
+                    _ => (card.version, None),
+                };
                 let outline = match layered
-                    .outline(&collection, &card.entry_id, card.version, after, B_L1)
+                    .outline(&collection, &card.entry_id, outline_version, after, B_L1)
                     .await
                 {
                     Ok(outline) => outline,
@@ -3371,125 +3446,46 @@ mod tests {
         }
     }
 
-    /// QC3-02: a container page fetches at most one bounded window past the byte budget, never the
-    /// whole admitted collection. A second call for the remaining rows fetches only what it needs.
-    #[tokio::test]
-    async fn a_container_page_fetches_bounded_windows() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::Arc;
+    /// QC3-02: the page decision stops after one bounded window when the byte budget chooses its
+    /// prefix, and only a page that needs more rows fetches another window.
+    #[test]
+    fn a_container_page_decides_after_one_bounded_window() {
+        let envelope_len = |take: usize| take * 10 + 50;
+        let entry_len = |_index: usize| Ok::<usize, KnowledgeError>(120);
+        // A 1000-child page with a budget that fits five: the first window decides.
+        let mut page_len = 0usize;
+        let mut windows = 0usize;
+        loop {
+            windows += 1;
+            let window = CONTAINER_WINDOW.min(1000 - page_len);
+            page_len += window;
+            if let Some(take) = page_step(page_len, 1000, window, 800, envelope_len, entry_len)
+                .expect("the first decision")
+            {
+                assert!(take < CONTAINER_WINDOW, "the budget chose a prefix");
+                break;
+            }
+        }
+        assert_eq!(windows, 1, "one bounded window decides the page");
 
-        let card = || ContainerCard {
-            node_kind: NodeKind::Collection,
-            canonical_path: "docs".into(),
-            parent: None,
-            name: "docs".into(),
-            depth: 1,
-            summary: "docs: 1000 document(s)".into(),
-            kind: None,
-            children: 1000,
-        };
-        let counter = Arc::new(AtomicUsize::new(0));
-        let counted = Arc::clone(&counter);
-        let fetch = move |_path: String, entry: String| {
-            let counted = Arc::clone(&counted);
-            Box::pin(async move {
-                counted.fetch_add(1, Ordering::SeqCst);
-                let start = if entry.is_empty() {
-                    0
-                } else {
-                    entry
-                        .trim_start_matches('d')
-                        .parse::<usize>()
-                        .expect("entry")
-                        + 1
-                };
-                Ok((0..CONTAINER_WINDOW)
-                    .map(|offset| {
-                        let number = start + offset;
-                        ContainerChild {
-                            node_kind: NodeKind::Document,
-                            entry_id: format!("d{number:06}"),
-                            canonical_path: format!("docs/d{number:06}"),
-                            kind: None,
-                            version: 1,
-                        }
-                    })
-                    .collect())
-            })
-                as std::pin::Pin<
-                    Box<
-                        dyn std::future::Future<
-                                Output = Result<Vec<ContainerChild>, KnowledgeError>,
-                            > + Send,
-                    >,
-                >
-        };
-        let view = bounded_container_page(card(), 1000, 800, (String::new(), String::new()), fetch)
-            .await
-            .expect("a page");
-        assert_eq!(
-            counter.load(Ordering::SeqCst),
-            1,
-            "one bounded window, not one thousand rows"
-        );
-        assert!(view.children.len() < CONTAINER_WINDOW);
-        assert!(view.truncated);
-        assert_eq!(view.omitted, 1000 - view.children.len());
-        assert!(view.continuation.is_some());
-
-        let counter = Arc::new(AtomicUsize::new(0));
-        let counted = Arc::clone(&counter);
-        let fetch = move |_path: String, entry: String| {
-            let counted = Arc::clone(&counted);
-            Box::pin(async move {
-                counted.fetch_add(1, Ordering::SeqCst);
-                let start = if entry.is_empty() {
-                    0
-                } else {
-                    entry
-                        .trim_start_matches('d')
-                        .parse::<usize>()
-                        .expect("entry")
-                        + 1
-                };
-                Ok((0..CONTAINER_WINDOW)
-                    .filter(|offset| start + offset < 40)
-                    .map(|offset| {
-                        let number = start + offset;
-                        ContainerChild {
-                            node_kind: NodeKind::Document,
-                            entry_id: format!("d{number:06}"),
-                            canonical_path: format!("docs/d{number:06}"),
-                            kind: None,
-                            version: 1,
-                        }
-                    })
-                    .collect())
-            })
-                as std::pin::Pin<
-                    Box<
-                        dyn std::future::Future<
-                                Output = Result<Vec<ContainerChild>, KnowledgeError>,
-                            > + Send,
-                    >,
-                >
-        };
-        let view =
-            bounded_container_page(card(), 40, 1_000_000, (String::new(), String::new()), fetch)
-                .await
-                .expect("the remaining page");
-        assert_eq!(
-            counter.load(Ordering::SeqCst),
-            2,
-            "two windows cover forty children"
-        );
-        assert_eq!(view.children.len(), 40);
-        assert!(!view.truncated);
-        assert_eq!(view.omitted, 0);
-        assert!(view.continuation.is_none());
+        // Forty children with an unbounded budget need exactly two windows.
+        let mut page_len = 0usize;
+        let mut windows = 0usize;
+        loop {
+            windows += 1;
+            let window = CONTAINER_WINDOW.min(40 - page_len);
+            page_len += window;
+            if let Some(take) = page_step(page_len, 40, window, 1_000_000, envelope_len, entry_len)
+                .expect("the forty-child decision")
+            {
+                assert_eq!(take, 40);
+                break;
+            }
+        }
+        assert_eq!(windows, 2, "forty children take two bounded windows");
     }
 
-    /// QC3-P2-4: `served_head`'s synchronous filesystem and object work runs on the blocking pool,
+    /// QC3-P2-4: `served_head`'s synchronous filesystem and object work runs on the blocking pool,    /// QC3-P2-4: `served_head`'s synchronous filesystem and object work runs on the blocking pool,
     /// not on the responder's async worker.
     ///
     /// The observation is the thread `read_head` actually ran on: the probe records it, and the

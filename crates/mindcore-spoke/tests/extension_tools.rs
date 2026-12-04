@@ -582,6 +582,10 @@ async fn the_delete_tool_and_a_put_delete_leave_one_tombstone_and_the_same_histo
         "the delete replay",
     );
     assert_eq!(replay.revision, 2);
+    assert_eq!(
+        replay.canonical_name, "docs/spec.tool",
+        "the same-id replay names the live predecessor's canonical path"
+    );
     assert_eq!(harness.head(&collection, "spec.tool").await, Some(2));
 
     let absent = reject(
@@ -816,6 +820,50 @@ async fn a_released_delete_resends_the_same_id_and_leaves_one_tombstone() {
         1,
         "exactly one tombstone"
     );
+}
+
+/// QC3-01: when another request has already deleted the target, the original request id answers
+/// the uniform absence — never a resend refusal — while its own released intent is reconciled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_target_deleted_by_another_request_answers_the_uniform_absence() {
+    let harness = Harness::open().await;
+    let collection = collection_of(MIND);
+    let scope = bound(OWNER, MIND);
+    harness
+        .put(
+            &scope,
+            "spec.other",
+            "other-create",
+            Some(body("spec.other", "one")),
+            None,
+        )
+        .await;
+    let guard = harness.lock_head(&collection, "spec.other");
+    let refused = harness
+        .port
+        .delete_document(&scope, &document(&collection, "spec.other"), "original-req")
+        .await;
+    assert!(matches!(refused, SpokeResult::Reject(_)));
+    std::fs::remove_file(&guard).expect("release the head");
+    // Another request deletes first.
+    let deleted = ok(
+        harness
+            .port
+            .delete_document(&scope, &document(&collection, "spec.other"), "other-req")
+            .await,
+        "the other delete",
+    );
+    assert_eq!(deleted.revision, 2);
+    // The original id's released intent now sees the target gone: NotFound, not unsettled.
+    let absent = reject(
+        harness
+            .port
+            .delete_document(&scope, &document(&collection, "spec.other"), "original-req")
+            .await,
+        "the original request after another delete",
+    );
+    assert_eq!(absent.code, SpokeRejectCode::KnowledgeEntryNotFound);
+    assert_eq!(harness.head(&collection, "spec.other").await, Some(2));
 }
 
 /// AC: a retry that observes the tombstone reconciles the recorded intent deterministically; a

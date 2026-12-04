@@ -2931,6 +2931,63 @@ async fn candidate_versions_on(
     SpokeResult::Ok(candidates)
 }
 
+/// The admitted direct children of one container, after a `(path, entry_id)` keyset and at most
+/// `limit` rows: the target-container filter is SQL, so a page never loads the rest of the
+/// collection's candidates.
+pub async fn candidate_versions_in_container(
+    transaction: &mut Transaction<'_, Sqlite>,
+    collection: &str,
+    principal: &str,
+    path: &str,
+    after: Option<(&str, &str)>,
+    limit: Option<i64>,
+) -> SpokeResult<Vec<mindcore_spi::knowledge::DocumentVersion>> {
+    use mindcore_spi::knowledge::{DocumentRef, DocumentVersion};
+    use sqlx::Row;
+
+    let rows = match after {
+        Some((cursor_path, cursor_entry)) => {
+            sqlx::query(DISCLOSED_CONTAINER_HEADS_AFTER)
+                .bind(collection)
+                .bind(path)
+                .bind(cursor_path)
+                .bind(cursor_entry)
+                .bind(limit.unwrap_or(-1))
+                .fetch_all(&mut **transaction)
+                .await
+        }
+        None => {
+            sqlx::query(DISCLOSED_CONTAINER_HEADS)
+                .bind(collection)
+                .bind(path)
+                .bind(limit.unwrap_or(-1))
+                .fetch_all(&mut **transaction)
+                .await
+        }
+    };
+    let rows = match rows {
+        Ok(rows) => rows,
+        Err(error) => {
+            return internal(format!("container candidates could not be read: {error}"));
+        }
+    };
+    let mut candidates = Vec::with_capacity(rows.len());
+    for row in rows {
+        let payload: Option<String> = row.get("payload");
+        if !disclosed_to(payload.as_deref(), false, principal) {
+            continue;
+        }
+        candidates.push(DocumentVersion {
+            document: DocumentRef {
+                collection: collection.to_owned(),
+                entry_id: row.get("entry_id"),
+            },
+            version: row.get::<i64, _>("version").max(0) as u64,
+        });
+    }
+    SpokeResult::Ok(candidates)
+}
+
 /// One live, projected head and its own disclosure record, in collection order. A head whose
 /// record is missing, superseded or revoked is filtered by the statement, so a hidden document is
 /// never materialized as a candidate; `disclosed_to` still decides the caller's viewpoint.
@@ -2944,6 +3001,40 @@ WHERE d.collection = ?1 \
   AND e.revoked_at IS NULL \
   AND e.superseded_by IS NULL \
 ORDER BY d.entry_id";
+
+/// One container's live, projected direct children: the same disclosure filter, bounded to
+/// `path`'s immediate children and one ordered page.
+const DISCLOSED_CONTAINER_HEADS: &str = "\
+SELECT d.entry_id, d.version, e.payload \
+FROM documents d \
+JOIN knowledge_entries e \
+  ON e.collection = d.collection AND e.entry_id = d.entry_id \
+WHERE d.collection = ?1 \
+  AND e.payload IS NOT NULL \
+  AND e.revoked_at IS NULL \
+  AND e.superseded_by IS NULL \
+  AND substr(d.path, 1, length(?2) + 1) = ?2 || '/' \
+  AND length(d.path) > length(?2) + 1 \
+  AND instr(substr(d.path, length(?2) + 2), '/') = 0 \
+ORDER BY d.path, d.entry_id \
+LIMIT ?3";
+
+/// The same container candidates after a `(path, entry_id)` keyset.
+const DISCLOSED_CONTAINER_HEADS_AFTER: &str = "\
+SELECT d.entry_id, d.version, e.payload \
+FROM documents d \
+JOIN knowledge_entries e \
+  ON e.collection = d.collection AND e.entry_id = d.entry_id \
+WHERE d.collection = ?1 \
+  AND e.payload IS NOT NULL \
+  AND e.revoked_at IS NULL \
+  AND e.superseded_by IS NULL \
+  AND substr(d.path, 1, length(?2) + 1) = ?2 || '/' \
+  AND length(d.path) > length(?2) + 1 \
+  AND instr(substr(d.path, length(?2) + 2), '/') = 0 \
+  AND (d.path > ?3 OR (d.path = ?3 AND d.entry_id > ?4)) \
+ORDER BY d.path, d.entry_id \
+LIMIT ?5";
 
 /// The one document-level disclosure decision: a retired row hides the document, a live row
 /// delegates to the served knowledge predicate at the caller's own viewpoint, and a missing or

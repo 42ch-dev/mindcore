@@ -183,7 +183,8 @@ a document put calls and appends the same tombstone; it answers one uniform
 original answer for a repeated request id. A retry that observes the tombstone reconciles the
 recorded intent and answers the first call's receipt; a concurrent retry may instead observe the
 write still in flight and is answered as retryable, never as a second success, so a client retries
-once the pair has settled. The intent key is `(collection, principal_id, request_id)` — the write's
+once the pair has settled. A target another request has already deleted answers the uniform absence
+— never an unsettled resend — and a same-id resend on a live target re-enters the retry. The intent key is `(collection, principal_id, request_id)` — the write's
 own Mind, not the principal alone — so a request id recorded under another Mind is invisible to
 this Mind's gate and receipt lookup: a foreign id takes the same authorized path as a never-used
 one, only a same-Mind intent can conflict, and the receipt under the caller id finds this Mind's

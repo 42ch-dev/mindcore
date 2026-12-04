@@ -147,7 +147,8 @@ is detectable at step 1b without comparing payloads.
 | `settled` | the receipt is written; terminal | transaction I2 |
 
 The intent never returns to `staging` from `settled`. `released` returns to `staging` only through a
-retry of the same `(principal_id, request_id)` (`## 2.4`), which is exactly the `unknown` resend the
+retry of the same `(collection, principal_id, request_id)` (`## 2.4`), which is exactly the `unknown`
+resend the
 ADR permits.
 
 #### 2. Receipt state machine
@@ -314,8 +315,8 @@ prose. `in_flight` carries no outcomes; `unknown` carries none.
 
 #### 2.4 Retry
 
-A write whose `(principal_id, request_id)` resolves to `unknown` re-enters the gate under the same
-request id. The retry's first step is to make the previous attempt unable to publish, and only then
+A write whose `(collection, principal_id, request_id)` resolves to `unknown` re-enters the gate under
+the same request id. The retry's first step is to make the previous attempt unable to publish, and only then
 to re-fence:
 
 - the intent's `attempt` is NULL: no attempt exists, so the retry stages directly (transaction I1′);
@@ -327,7 +328,8 @@ I1′ is one `UPDATE` guarded by `WHERE state <> 'settled' AND attempt_seq = ?` 
 read), so a concurrent retry, the sweeper and this retry cannot both advance the same request. The
 loser re-reads and re-decides from row 2 of `## 2.2`.
 
-A write whose `(principal_id, request_id)` resolves to `in_flight`, `committed` or `incomplete`
+A write whose `(collection, principal_id, request_id)` resolves to `in_flight`, `committed` or
+`incomplete`
 does not stage: the answer is the receipt (`tenant-authority.md` §3, the put replay branch). An
 `in_flight` answer that came from row 4 of `## 2.2` — a decided batch without a settled record — is
 settled first: the replay branch runs `entry::sweep::settle_tenant` once — the same fenced entry a
@@ -600,7 +602,7 @@ For each opened tenant, in path order:
    without a settled record rolls forward under the store's own exactly-once settlement
    (`store/recovery.rs`); the returned operation ids are the pass's `settled`.
 2. Select at most `pass_budget` rows:
-   `SELECT principal_id, request_id, attempt FROM write_intents WHERE state='staging' AND lease_expires_at <= ?1 ORDER BY lease_expires_at, principal_id, request_id LIMIT ?2`.
+   `SELECT collection, principal_id, request_id, attempt FROM write_intents WHERE state='staging' AND lease_expires_at <= ?1 ORDER BY lease_expires_at, collection, principal_id, request_id LIMIT ?2`.
 3. For each row: release it (`## 5.3`) unless its attempt is the attempt a decided batch owns, in
    which case `discard` answers `InvalidDocument("attempt decided a batch")`, the row is skipped
    (step 1 settles it on a later pass) and its request id lands in `skipped`.
@@ -626,7 +628,7 @@ Release is the ADR's order and is the same code the retry path calls:
 |---|--------|-----------------------|
 | R1 | `store.discard(attempt)`: rewrite `attempts/<a>` live→revoked (`MustExistAndMatch(live)`), or create it revoked when the attempt never reached `begin_attempt` | attempt revoked, staging refs still present, intent `staging`, claim reserved. A retry proceeds — the marker already reads revoked. |
 | R2 | staging refs deleted: `discard` does it on the live→revoked path, and `store.discard_staging(attempt)` does it on every later pass (idempotent, an empty set is success) | as R1; a later sweep pass re-runs R2 alone and then R3 |
-| R3 | transaction I3: `UPDATE write_intents SET state='released'` guarded by `state='staging' AND attempt_seq=?`; `DELETE FROM knowledge_claims WHERE state='reserved' AND principal_id=? AND request_id=? AND (collection, entry_id) IN targets` | intent released, claim gone; nothing else to do |
+| R3 | transaction I3: `UPDATE write_intents SET state='released'` guarded by `collection=? AND principal_id=? AND request_id=? AND state='staging' AND attempt_seq=?`; `DELETE FROM knowledge_claims WHERE state='reserved' AND collection=? AND entry_id IN (targets of that collection)` | intent released, claim gone; nothing else to do |
 
 R3 deletes a claim only after checking that the target has **no head** — not merely that the claim
 reads `reserved`. A reservation left behind by a crash between a published compare-and-swap and its

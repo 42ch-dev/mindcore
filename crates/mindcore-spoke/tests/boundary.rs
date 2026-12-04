@@ -463,6 +463,7 @@ fn four_write_boundaries_are_present() {
                 // release checkpoint derive these on one transaction.
                 "admitted_collections_in",
                 "candidate_versions_in",
+                "candidate_versions_in_container",
                 "disclosed_head_in",
                 // M23 wp1 cold-path admission helper.
                 "history_document_admitted_in",

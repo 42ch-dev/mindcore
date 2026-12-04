@@ -21,9 +21,9 @@ pub use tenants::{
 
 pub use knowledge::{
     admitted_collections_in, append_cognition, bind_caller, bound_caller, bound_tenant,
-    candidate_versions_in, disclosed_head_in, document_in_transaction,
-    history_document_admitted_in, list_entries_in, load_retirement_entry, principal_tenant,
-    prune_entry_history, read_carrier_header, read_entry, read_entry_at_revision,
+    candidate_versions_in, candidate_versions_in_container, disclosed_head_in,
+    document_in_transaction, history_document_admitted_in, list_entries_in, load_retirement_entry,
+    principal_tenant, prune_entry_history, read_carrier_header, read_entry, read_entry_at_revision,
     retirement_successors_of, served, validate_admission_scope, write_entry, CarrierHeader,
     KnowledgeEntryLifecycle, NoGuard, PruneReport, RoutedKnowledgeStore, ScopedKnowledgePortInTx,
     ScopedKnowledgeStore, ScopedPutGuard, CALLER_MEMBER, CALLER_NAMESPACE, DOCUMENT_ENTRY_TYPE,
