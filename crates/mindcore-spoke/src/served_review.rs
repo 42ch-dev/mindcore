@@ -55,7 +55,6 @@ use spoke_operations::{
 };
 use spoke_schemas::knowledge_entry::ExtensionKey;
 use spoke_schemas::{KnowledgeEntry, Principal, Scope};
-use sqlx::SqliteConnection;
 
 use crate::entry::evidence::{rebuild, retained, Unclassifiable};
 use crate::entry::TenantRepos;
@@ -257,7 +256,7 @@ impl MindReviewDecisions {
             if !admitted.collections.contains(&key.collection) {
                 continue;
             }
-            match owner_visible(&mut transaction, scope, key).await {
+            match orphan_visible(&mut transaction, scope, key).await {
                 SpokeResult::Ok(true) => orphaned.push(decision),
                 SpokeResult::Ok(false) => {}
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -345,46 +344,25 @@ impl MindReviewDecisions {
             Ok(transaction) => transaction,
             Err(_) => return storage_unavailable(),
         };
-        let space = SpaceId::new(scope.scope_id.as_str());
-        if let SpokeResult::Reject(reject) = authorize_knowledge(
+        let collections = match admitted_on(
             &mut transaction,
-            crate::principal_id(principal),
-            &space,
+            principal,
+            scope,
             &[KNOWLEDGE_WRITE, KNOWLEDGE_READ],
+            document,
         )
         .await
         {
-            return SpokeResult::Reject(reject);
-        }
-        let collections =
-            match admitted_collections_in(&mut transaction, scope.scope_id.as_str()).await {
-                SpokeResult::Ok(collections) => collections,
-                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-            };
+            SpokeResult::Ok(collections) => collections,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
         if !collections.contains(&key.collection) {
             return not_found("no finding of this document carries the key the decision names");
         }
-        match history_document_admitted_in(
-            &mut transaction,
-            &collections,
-            document,
-            crate::principal_id(principal),
-        )
-        .await
+        if let SpokeResult::Reject(reject) =
+            require_finding_on(&mut transaction, &admitted.store, document, key).await
         {
-            SpokeResult::Ok(true) => {}
-            SpokeResult::Ok(false) => return review_absent(document),
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-        }
-        let items =
-            match read_review_items_on(&mut transaction, &document.collection, &document.entry_id)
-                .await
-            {
-                SpokeResult::Ok(items) => items,
-                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-            };
-        if !items.iter().any(|item| item.evidence.key == *key) {
-            return not_found("no finding of this document carries the key the decision names");
+            return SpokeResult::Reject(reject);
         }
         match owner_visible(&mut transaction, scope, key).await {
             SpokeResult::Ok(true) => {}
@@ -450,6 +428,15 @@ impl MindReviewDecisions {
         if let SpokeResult::Reject(reject) = attributed_to_reviewer(principal, scope) {
             return SpokeResult::Reject(reject);
         }
+        // The key names a document as well as an owner. A key computed for another document can never
+        // authorize a write here, and it is refused before any recorded operation is read: a written
+        // receipt belongs to the document its operation names, not to whichever document the caller
+        // was admitted for.
+        if key.document_collection != document.collection
+            || key.document_entry_id != document.entry_id
+        {
+            return not_found("no finding of this document carries the key the re-anchor names");
+        }
         if target.version < 1 {
             return invalid(TARGET_NOT_HEAD, "the target names no version");
         }
@@ -477,6 +464,9 @@ impl MindReviewDecisions {
         }
         let reviewer = crate::principal_id(principal).to_owned();
 
+        #[cfg(test)]
+        faults::park_after_admission().await;
+
         // The probe: one immediate transaction answers the calls that write no owner row — a replay of
         // a written operation, and the finish of this operation's proven write — and rolls back for the
         // one that must put. The put itself runs in the boundary's transaction (`ScopedKnowledgeTx`),
@@ -484,6 +474,21 @@ impl MindReviewDecisions {
         let mut probe = match admitted.db.pool.begin_with("BEGIN IMMEDIATE").await {
             Ok(probe) => probe,
             Err(_) => return storage_unavailable(),
+        };
+        // A replay answers a receipt and an interrupted call finishes its record; both write without a
+        // put, so the three decisions admission made are made again here, on the transaction that would
+        // answer: a grant withdrawn, a read set narrowed or a disclosure retired in between refuses.
+        let collections = match admitted_on(
+            &mut probe,
+            principal,
+            scope,
+            &[KNOWLEDGE_WRITE, KNOWLEDGE_READ],
+            document,
+        )
+        .await
+        {
+            SpokeResult::Ok(collections) => collections,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         let operation = match read_reanchor(&mut probe, key).await {
             SpokeResult::Ok(operation) => operation,
@@ -510,7 +515,7 @@ impl MindReviewDecisions {
             Some(operation) => {
                 // The read set is rechecked here too: a replay must not record a decision on a key the
                 // caller can no longer read.
-                if !admitted.collections.contains(&key.collection) {
+                if !collections.contains(&key.collection) {
                     return not_found(
                         "no finding of this document carries the key the re-anchor names",
                     );
@@ -593,21 +598,23 @@ impl MindReviewDecisions {
             None => {
                 // A first attempt needs the finding to still be evidence of the document; a forged key
                 // can never open an operation.
-                if !admitted.collections.contains(&key.collection) {
+                if !collections.contains(&key.collection) {
                     return not_found(
                         "no finding of this document carries the key the re-anchor names",
                     );
                 }
-                if let SpokeResult::Reject(reject) =
-                    require_finding_on(&mut probe, document, key).await
-                {
-                    return SpokeResult::Reject(reject);
-                }
+                // The owner already names the target and no operation recorded that write: there is
+                // nothing to re-anchor, and any drift the key describes is already repaired.
                 if stored.version == target.version && stored.section == target.section {
                     return invalid(
                         ALREADY_AT_TARGET,
                         "the owner already names the target and no re-anchor recorded that write",
                     );
+                }
+                if let SpokeResult::Reject(reject) =
+                    require_finding_on(&mut probe, &admitted.store, document, key).await
+                {
+                    return SpokeResult::Reject(reject);
                 }
             }
         }
@@ -692,33 +699,11 @@ impl MindReviewDecisions {
             Ok(tx) => tx,
             Err(_) => return storage_unavailable(),
         };
-        let space = SpaceId::new(scope.scope_id.as_str());
-        if let SpokeResult::Reject(reject) = authorize_knowledge(
-            &mut tx,
-            crate::principal_id(principal),
-            &space,
-            capabilities,
-        )
-        .await
+        let collections = match admitted_on(&mut tx, principal, scope, capabilities, document).await
         {
-            return SpokeResult::Reject(reject);
-        }
-        let collections = match admitted_collections_in(&mut tx, scope.scope_id.as_str()).await {
             SpokeResult::Ok(collections) => collections,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        match history_document_admitted_in(
-            &mut tx,
-            &collections,
-            document,
-            crate::principal_id(principal),
-        )
-        .await
-        {
-            SpokeResult::Ok(true) => {}
-            SpokeResult::Ok(false) => return review_absent(document),
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-        }
         let writable =
             match mindcore_sqlite::minds::registered_collection(&mut *tx, scope.scope_id.as_str())
                 .await
@@ -739,6 +724,48 @@ impl MindReviewDecisions {
             SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
         }
     }
+}
+
+/// The scope's shape, the caller's live grant, the Mind's read set and the named document's
+/// disclosure, on the caller's transaction.
+///
+/// One rule, three call sites: the admission that opens a review call, the transaction that answers a
+/// write without a put, and the transaction that records a decision.
+async fn admitted_on(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    principal: &Principal,
+    scope: &Scope,
+    capabilities: &[&str],
+    document: &DocumentRef,
+) -> SpokeResult<Vec<String>> {
+    let space = SpaceId::new(scope.scope_id.as_str());
+    if let SpokeResult::Reject(reject) = authorize_knowledge(
+        transaction,
+        crate::principal_id(principal),
+        &space,
+        capabilities,
+    )
+    .await
+    {
+        return SpokeResult::Reject(reject);
+    }
+    let collections = match admitted_collections_in(transaction, scope.scope_id.as_str()).await {
+        SpokeResult::Ok(collections) => collections,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    match history_document_admitted_in(
+        transaction,
+        &collections,
+        document,
+        crate::principal_id(principal),
+    )
+    .await
+    {
+        SpokeResult::Ok(true) => {}
+        SpokeResult::Ok(false) => return review_absent(document),
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    }
+    SpokeResult::Ok(collections)
 }
 
 /// One re-anchor's own work inside the boundary's transaction: re-validate the operation, claim it,
@@ -1038,6 +1065,41 @@ async fn owner_visible_in(
     }
 }
 
+/// The orphan rule: a decision whose owner row is **gone** is still this document's review state and
+/// is reported; one whose owner row exists but is hidden from this caller is not.
+///
+/// An orphan is a decision the document retains after the evidence left (`knowledge-derived-views.md`
+/// §4.3). Judging it by a live-owner predicate would drop exactly the case the record exists for; a
+/// hidden owner, by contrast, must stay indistinguishable from no decision.
+async fn orphan_visible(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    scope: &Scope,
+    key: &FindingKey,
+) -> SpokeResult<bool> {
+    // A document-level finding owns no row, so there is no disclosure to judge it by.
+    if !matches!(
+        key.owner_kind.as_str(),
+        "fact" | "adopted_copy" | "cognition_record"
+    ) {
+        return SpokeResult::Ok(true);
+    }
+    let Some(entry_id) = key.owner_identity.get(1).and_then(Value::as_str) else {
+        return SpokeResult::Ok(false);
+    };
+    match read_entry(transaction, &key.collection, entry_id).await {
+        SpokeResult::Ok(entry) => {
+            match filter_knowledge_entries_by_scope(std::slice::from_ref(&entry), scope) {
+                SpokeResult::Ok(visible) => SpokeResult::Ok(!visible.is_empty()),
+                SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+            }
+        }
+        SpokeResult::Reject(reject) if reject.code == SpokeRejectCode::KnowledgeEntryNotFound => {
+            SpokeResult::Ok(true)
+        }
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
+}
+
 /// Refuses an owner row this caller cannot see, as the ordinary put would.
 fn visible_to(entry: &KnowledgeEntry, scope: &Scope) -> SpokeResult<()> {
     match filter_knowledge_entries_by_scope(std::slice::from_ref(entry), scope) {
@@ -1258,21 +1320,65 @@ async fn require_target_section(
     )
 }
 
-/// Refuses a key the document's stored evidence does not carry, on the caller's connection.
+/// Refuses a key the document's evidence does not carry **now**, on the caller's transaction.
+///
+/// The stored `finding_evidence` rows are a projection: an ordinary owner put repairs an anchor
+/// without touching them, so a key listed a moment ago can already describe evidence the document no
+/// longer carries. The projection is the index, never the proof — after it names the key, the owner
+/// row and the head the key was computed at are re-read on the transaction that is about to write.
 async fn require_finding_on(
-    connection: &mut SqliteConnection,
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    store: &GitDocumentStore,
     document: &DocumentRef,
     key: &FindingKey,
 ) -> SpokeResult<()> {
     let items =
-        match read_review_items_on(connection, &document.collection, &document.entry_id).await {
+        match read_review_items_on(transaction, &document.collection, &document.entry_id).await {
             SpokeResult::Ok(items) => items,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-    if items.iter().any(|item| item.evidence.key == *key) {
-        return SpokeResult::Ok(());
+    if !items.iter().any(|item| item.evidence.key == *key) {
+        return not_found("no finding of this document carries the key the decision names");
     }
-    not_found("no finding of this document carries the key the decision names")
+    // The key's document version is the head it was computed at: a head that moved since means the
+    // listing is stale, and the next rebuild is what re-derives the key.
+    let head = match store.head(document).await {
+        Ok(head) => head,
+        Err(error) => {
+            return spoke_reject(
+                SpokeRejectCode::InternalError,
+                format!("the document's head could not be read: {error}"),
+                None,
+            )
+        }
+    };
+    let Some(head) = head else {
+        return not_found("the document carries no head the finding could name");
+    };
+    if head.deleted || head.version as i64 != key.document_version {
+        return not_found("the document has moved since the finding was listed");
+    }
+    // The owner's own anchor is the other half: repaired to the head (or to the section the key does
+    // not name) it is no longer the drifted evidence the key describes.
+    let Some(entry_id) = key.owner_identity.get(1).and_then(Value::as_str) else {
+        return not_found("the finding's owner identity names no entry");
+    };
+    let entry = match read_entry(transaction, &key.collection, entry_id).await {
+        SpokeResult::Ok(entry) => entry,
+        SpokeResult::Reject(reject) if reject.code == SpokeRejectCode::KnowledgeEntryNotFound => {
+            return not_found("the finding's owner row is gone")
+        }
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    let Some(anchor) = stored_anchor(&entry, document) else {
+        return not_found("the finding's owner no longer carries this document's anchor");
+    };
+    if anchor.version >= key.document_version as u64
+        || anchor.section.as_deref().unwrap_or_default() != key.section_id
+    {
+        return not_found("the owner no longer lags the version the finding names");
+    }
+    SpokeResult::Ok(())
 }
 
 /// The one absence: a document outside the admitted read set, without a disclosure record, retired,
@@ -1332,6 +1438,8 @@ pub(crate) mod faults {
         Mutex::new(None);
     static PARK_BEFORE_GUARD: Mutex<Option<(UnboundedSender<()>, UnboundedReceiver<()>)>> =
         Mutex::new(None);
+    static PARK_AFTER_ADMISSION: Mutex<Option<(UnboundedSender<()>, UnboundedReceiver<()>)>> =
+        Mutex::new(None);
     static PARK_AFTER_FINISH: Mutex<Option<(UnboundedSender<()>, UnboundedReceiver<()>)>> =
         Mutex::new(None);
 
@@ -1343,6 +1451,28 @@ pub(crate) mod faults {
     /// Park the calling write when armed, once.
     pub(crate) async fn park() {
         let taken = PARK.lock().expect("the re-anchor park").take();
+        let Some((arrived, mut release)) = taken else {
+            return;
+        };
+        let _ = arrived.send(());
+        let _ = release.recv().await;
+    }
+
+    /// Arm the next re-anchor between its admission transaction and its probe: `arrived` fires
+    /// there, `release` lets it go.
+    pub(crate) fn arm_after_admission(
+        arrived: UnboundedSender<()>,
+        release: UnboundedReceiver<()>,
+    ) {
+        *PARK_AFTER_ADMISSION.lock().expect("the admission park") = Some((arrived, release));
+    }
+
+    /// Park the calling re-anchor after admission when armed, once.
+    pub(crate) async fn park_after_admission() {
+        let taken = PARK_AFTER_ADMISSION
+            .lock()
+            .expect("the admission park")
+            .take();
         let Some((arrived, mut release)) = taken else {
             return;
         };
@@ -1810,6 +1940,47 @@ mod tests {
             .expect("the foreign anchor write");
         }
 
+        /// An ordinary owner repair through the shared row writer: the anchor is put to a new value
+        /// under the revision the row carries.
+        async fn repair_owner(&self, anchor: Value) {
+            let (mut payload, revision) = self.owner_row("ke_fact").await;
+            payload["source_anchor"]["extensions"]["mindcore"]["document_anchor"] = anchor;
+            let mut entry: KnowledgeEntry =
+                serde_json::from_value(payload).expect("the owner entry");
+            entry.revision = None;
+            let mut tx = self.pool.begin().await.expect("begin the owner repair");
+            if let SpokeResult::Reject(reject) = mindcore_sqlite::write_entry(
+                &mut tx,
+                &self.collection,
+                entry,
+                Some(revision as u64),
+            )
+            .await
+            {
+                panic!("the owner repair: {reject:?}");
+            }
+            tx.commit().await.expect("commit the owner repair");
+        }
+
+        /// The owner row removed, with its own history: what an orphan's decision outlives.
+        async fn remove_owner_row(&self) {
+            sqlx::query(
+                "DELETE FROM knowledge_entries WHERE collection = ? AND entry_id = 'ke_fact'",
+            )
+            .bind(&self.collection)
+            .execute(&self.pool)
+            .await
+            .expect("the removed owner row");
+            sqlx::query(
+                "DELETE FROM knowledge_entry_revisions \
+                 WHERE collection = ? AND entry_id = 'ke_fact'",
+            )
+            .bind(&self.collection)
+            .execute(&self.pool)
+            .await
+            .expect("the removed owner history");
+        }
+
         /// One operation row as an upgraded authority leaves it: a migrated generation, no fence.
         async fn insert_pending_operation(
             &self,
@@ -1894,6 +2065,14 @@ mod tests {
 
     fn principal() -> Principal {
         principal_named(OWNER)
+    }
+
+    /// The same scope with the caller's own tenant binding, which the routed adapter selects from.
+    fn bound_scope(principal: &str) -> Scope {
+        let mut scope: Scope =
+            serde_json::from_value(json!({ "scope_id": MIND })).expect("scope JSON matches");
+        mindcore_sqlite::bind_caller(&mut scope, principal, TENANT, SESSION);
+        scope
     }
 
     fn principal_named(principal: &str) -> Principal {
@@ -2183,6 +2362,366 @@ mod tests {
         assert_eq!(
             fixture.operation().await,
             Some(("written".to_owned(), Some(2), None))
+        );
+    }
+
+    /// The key names a document as well as an owner: a written operation for one document never
+    /// answers a call admitted for another, even when the owner's anchor now names the other at the
+    /// same version and section.
+    #[tokio::test]
+    async fn a_key_for_another_document_cannot_answer_this_documents_receipt() {
+        let _guard = fault_guard().await;
+        let fixture = Fixture::open().await;
+        // A second document with the same shape, so both heads and sections agree.
+        expect_ok(
+            fixture
+                .gate_publish(vec![(
+                    "spec.second",
+                    None,
+                    bytes("spec.second", "alpha body"),
+                )])
+                .await,
+            "the second document's create",
+        );
+        expect_ok(
+            fixture
+                .gate_publish(vec![(
+                    "spec.second",
+                    Some(1),
+                    bytes("spec.second", "alpha body, revised"),
+                )])
+                .await,
+            "the second document's update",
+        );
+        let (key, target) = key_and_target(&fixture).await;
+        expect_ok(
+            fixture
+                .review()
+                .reanchor(
+                    &fixture.port(),
+                    &principal(),
+                    &scope(),
+                    &fixture.document(),
+                    &key,
+                    &target,
+                )
+                .await,
+            "the first document's re-anchor",
+        );
+        // The owner has since moved to the second document, at the same version and section.
+        fixture
+            .move_anchor_by_another_writer(json!({
+                "collection": fixture.collection,
+                "entry_id": "spec.second",
+                "version": 2,
+                "section": "alpha",
+            }))
+            .await;
+        let before = fixture.owner_row("ke_fact").await;
+
+        let refused = expect_refused(
+            fixture
+                .review()
+                .reanchor(
+                    &fixture.port(),
+                    &principal(),
+                    &scope(),
+                    &DocumentRef {
+                        collection: fixture.collection.clone(),
+                        entry_id: "spec.second".to_owned(),
+                    },
+                    &key,
+                    &target,
+                )
+                .await,
+            "a key computed for another document",
+        );
+        assert_eq!(refused.code, SpokeRejectCode::NotFound, "{refused:?}");
+        assert_eq!(reason_of(&refused), FINDING_NOT_FOUND);
+        assert_eq!(
+            fixture.owner_row("ke_fact").await,
+            before,
+            "nothing was written"
+        );
+        assert_eq!(fixture.count("finding_review_decisions").await, 1);
+        assert_eq!(fixture.count("finding_reanchor_operations").await, 1);
+    }
+
+    /// A grant withdrawn between admission and the probe refuses there: the probe answers a receipt
+    /// and finishes a proven write without a put, so it makes the same three decisions again. The
+    /// call under test is a replay — the one path that answers without the guard's own check.
+    #[tokio::test]
+    async fn a_grant_withdrawn_after_admission_refuses_before_the_probe_writes() {
+        let _guard = fault_guard().await;
+        let fixture = Fixture::open().await;
+        let (key, target) = key_and_target(&fixture).await;
+        expect_ok(
+            fixture
+                .review()
+                .reanchor(
+                    &fixture.port(),
+                    &principal(),
+                    &scope(),
+                    &fixture.document(),
+                    &key,
+                    &target,
+                )
+                .await,
+            "the recorded re-anchor",
+        );
+        let owner = fixture.owner_row("ke_fact").await;
+
+        let (arrived, mut reached) = unbounded_channel();
+        let (release, parked) = unbounded_channel();
+        faults::arm_after_admission(arrived, parked);
+        let reanchor = {
+            let review = fixture.review();
+            let port = fixture.port();
+            let document = fixture.document();
+            let key = key.clone();
+            let target = target.clone();
+            tokio::spawn(async move {
+                review
+                    .reanchor(&port, &principal(), &scope(), &document, &key, &target)
+                    .await
+            })
+        };
+        let _ = reached.recv().await;
+        sqlx::query("UPDATE memory_grants SET revoked_at = '2026-12-04T10:00:00.000Z'")
+            .execute(&fixture.pool)
+            .await
+            .expect("the withdrawal");
+        let _ = release.send(());
+
+        let refused = expect_refused(
+            reanchor.await.expect("the re-anchor's task"),
+            "the replay after the grant was withdrawn",
+        );
+        assert_eq!(refused.code, SpokeRejectCode::NotAuthorized, "{refused:?}");
+        assert_eq!(
+            fixture.owner_row("ke_fact").await,
+            owner,
+            "the replay wrote nothing and the receipt was withheld"
+        );
+        assert_eq!(fixture.count("finding_review_decisions").await, 1);
+        assert_eq!(fixture.count("finding_reanchor_operations").await, 1);
+    }
+
+    /// The publish's metadata row is not a knowledge row: it never lists, never consumes the bound,
+    /// and a deleted document keeps none — an older non-delete replay cannot bring it back.
+    #[tokio::test]
+    async fn a_published_documents_metadata_row_is_not_a_listed_row_and_a_delete_keeps_it_gone() {
+        let fixture = Fixture::open_tenant().await;
+        expect_ok(
+            crate::entry::activation::activate(&fixture.pool).await,
+            "the empty tenant's activation",
+        );
+        let (first, first_digest) = request_identity();
+        expect_ok(
+            fixture
+                .gate_write(
+                    &first,
+                    &first_digest,
+                    vec![("spec.source", None, bytes("spec.source", "alpha body"))],
+                )
+                .await,
+            "the create",
+        );
+        let (second, second_digest) = request_identity();
+        let revised = bytes("spec.source", "alpha body, revised");
+        expect_ok(
+            fixture
+                .gate_write(
+                    &second,
+                    &second_digest,
+                    vec![("spec.source", Some(1), revised.clone())],
+                )
+                .await,
+            "the update",
+        );
+        assert_eq!(fixture.rows_of("spec.source").await, 1);
+
+        // The ordinary row list is unchanged by the publish.
+        let mut transaction = fixture.pool.begin().await.expect("begin the list");
+        let listed = expect_ok(
+            mindcore_sqlite::list_entries_in(&mut transaction, &fixture.collection).await,
+            "the ordinary list",
+        );
+        transaction.commit().await.expect("end the list");
+        assert!(
+            listed.iter().all(|entry| entry.entry_id != "spec.source"),
+            "the metadata row is not a knowledge row"
+        );
+
+        // The document is deleted: its record goes with it.
+        expect_ok(
+            fixture
+                .gate_publish(vec![("spec.source", Some(2), Vec::new())])
+                .await,
+            "the delete",
+        );
+        assert_eq!(
+            fixture.rows_of("spec.source").await,
+            0,
+            "the delete removed it"
+        );
+        let mut transaction = fixture.pool.begin().await.expect("begin the list");
+        let admitted = expect_ok(
+            mindcore_sqlite::history_document_admitted_in(
+                &mut transaction,
+                std::slice::from_ref(&fixture.collection),
+                &fixture.document(),
+                OWNER,
+            )
+            .await,
+            "the admission read",
+        );
+        transaction.commit().await.expect("end the read");
+        assert!(!admitted, "a deleted document is not admitted");
+
+        // An older non-delete replay cannot recreate it: step 8 reads the host's own head.
+        expect_ok(
+            fixture
+                .gate_write(
+                    &second,
+                    &second_digest,
+                    vec![("spec.source", Some(1), revised)],
+                )
+                .await,
+            "the replay of the update",
+        );
+        assert_eq!(
+            fixture.rows_of("spec.source").await,
+            0,
+            "the replay did not recreate the row"
+        );
+    }
+
+    /// A decision whose owner row is gone is still this document's review state; one whose owner is
+    /// present but hidden stays invisible, so the orphan rules cannot leak a peer's decision.
+    #[tokio::test]
+    async fn a_decision_whose_owner_is_gone_is_still_reported_and_a_hidden_one_is_not() {
+        let _guard = fault_guard().await;
+        let fixture = Fixture::open().await;
+        let (key, _target) = key_and_target(&fixture).await;
+        expect_ok(
+            fixture
+                .review()
+                .decide(
+                    &principal(),
+                    &scope(),
+                    &fixture.document(),
+                    &key,
+                    DecisionStatus::Dismissed,
+                    None,
+                )
+                .await,
+            "the decision",
+        );
+
+        // The owner row is gone; the decision survives and is reported.
+        fixture.remove_owner_row().await;
+        let findings = expect_ok(
+            fixture
+                .review()
+                .findings(&principal(), &scope(), &fixture.document())
+                .await,
+            "the orphaned listing",
+        );
+        let orphan = findings
+            .orphaned
+            .iter()
+            .find(|decision| decision.key == key)
+            .expect("the decision outlives its owner");
+        assert_eq!(orphan.status, DecisionStatus::Dismissed);
+
+        // A present but hidden owner keeps its decision out of the listing.
+        let hidden = Fixture::open().await;
+        let (hidden_key, _) = key_and_target(&hidden).await;
+        expect_ok(
+            hidden
+                .review()
+                .decide(
+                    &principal(),
+                    &scope(),
+                    &hidden.document(),
+                    &hidden_key,
+                    DecisionStatus::Accepted,
+                    None,
+                )
+                .await,
+            "the hidden owner's decision",
+        );
+        let (mut payload, _) = hidden.owner_row("ke_fact").await;
+        if let Some(object) = payload.as_object_mut() {
+            object.remove("owner");
+            object.insert("disclosure".to_owned(), json!("owner-private"));
+        }
+        sqlx::query(
+            "UPDATE knowledge_entries SET payload = ? \
+             WHERE collection = ? AND entry_id = 'ke_fact'",
+        )
+        .bind(payload.to_string())
+        .bind(&hidden.collection)
+        .execute(&hidden.pool)
+        .await
+        .expect("the owner made hidden");
+        let findings = expect_ok(
+            hidden
+                .review()
+                .findings(&principal(), &scope(), &hidden.document())
+                .await,
+            "the hidden listing",
+        );
+        assert!(
+            findings
+                .orphaned
+                .iter()
+                .all(|decision| decision.key != hidden_key),
+            "a hidden owner's decision is not listed"
+        );
+    }
+
+    /// A key listed before an ordinary owner repair describes evidence the document no longer
+    /// carries: the decision refuses without writing, even though the projection still names it.
+    #[tokio::test]
+    async fn a_decision_on_a_repaired_owner_refuses_without_mutation() {
+        let _guard = fault_guard().await;
+        let fixture = Fixture::open().await;
+        let (key, _target) = key_and_target(&fixture).await;
+        let findings = expect_ok(
+            fixture
+                .review()
+                .findings(&principal(), &scope(), &fixture.document())
+                .await,
+            "the listing",
+        );
+        assert_eq!(findings.items.len(), 1, "the drifted anchor is listed");
+
+        // The owner repairs itself to the head through the ordinary row writer: no rebuild runs.
+        fixture.repair_owner(anchor(2)).await;
+        let before = fixture.count("finding_review_decisions").await;
+
+        let refused = expect_refused(
+            fixture
+                .review()
+                .decide(
+                    &principal(),
+                    &scope(),
+                    &fixture.document(),
+                    &key,
+                    DecisionStatus::Accepted,
+                    None,
+                )
+                .await,
+            "a decision on a repaired owner",
+        );
+        assert_eq!(refused.code, SpokeRejectCode::NotFound, "{refused:?}");
+        assert_eq!(reason_of(&refused), FINDING_NOT_FOUND);
+        assert_eq!(
+            fixture.count("finding_review_decisions").await,
+            before,
+            "no decision was recorded"
         );
     }
 
@@ -2795,6 +3334,32 @@ mod tests {
         );
         assert_eq!(fixture.count("finding_review_decisions").await, 0);
         assert_eq!(fixture.count("finding_reanchor_operations").await, 0);
+    }
+
+    /// The routed put adapter answers a failed statement with the fixed refusal: a direct caller of
+    /// `RoutedKnowledgeStore` never receives the local store's table names, and the outer port's
+    /// sanitization is not what stands between them.
+    #[tokio::test]
+    async fn a_routed_put_fault_is_the_fixed_storage_refusal() {
+        let fixture = Fixture::open().await;
+        let routed = RoutedKnowledgeStore::new(Arc::clone(&fixture.authorities));
+        sqlx::query("ALTER TABLE knowledge_entries RENAME TO knowledge_entries_hidden")
+            .execute(&fixture.pool)
+            .await
+            .expect("the fault");
+        let refused = expect_refused(
+            routed
+                .put_scoped_knowledge_entry(
+                    &bound_scope(OWNER),
+                    fixture.metadata_entry("ke_fact", "claim"),
+                    None,
+                )
+                .await,
+            "a routed put over a failed statement",
+        );
+        assert_eq!(refused.code, SpokeRejectCode::InternalError);
+        assert_eq!(refused.message, "knowledge storage is unavailable");
+        assert!(refused.details.is_none(), "{refused:?}");
     }
 
     /// A guard cannot turn a row write into a document write: the final row boundary refuses it.
