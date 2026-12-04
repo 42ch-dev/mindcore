@@ -1490,7 +1490,7 @@ mod tests {
                     .await,
                 "the document's update",
             );
-            fixture.seed_document().await;
+            // The publish itself seats the disclosure record review admission reads.
             fixture
         }
 
@@ -2843,6 +2843,60 @@ mod tests {
         assert_eq!(rows, 0, "no row was written");
     }
 
+    /// A publish is what gives a document its metadata row: the gate ensures it after the receipt,
+    /// the row moves neither claim nor head, a later publish meets the row it already has, and the
+    /// review face admits the document through it.
+    #[tokio::test]
+    async fn a_gate_publish_creates_the_metadata_row_review_admission_reads() {
+        let fixture = Fixture::open().await;
+        assert_eq!(
+            fixture.rows_of("spec.source").await,
+            1,
+            "the publish created the row"
+        );
+        let (payload, revision) = fixture.owner_row("spec.source").await;
+        assert_eq!(revision, 1, "the row is at its first revision");
+        assert_eq!(payload["entry_type"], json!("spec"));
+        assert_eq!(
+            fixture.claim_state("spec.source").await.as_deref(),
+            Some("published"),
+            "the row write left the claim to the gate"
+        );
+        assert_eq!(fixture.head("spec.source").await, Some(2));
+
+        // A later publish meets the row it already has: nothing is duplicated and nothing is
+        // rewritten.
+        expect_ok(
+            fixture
+                .gate_publish(vec![(
+                    "spec.source",
+                    Some(2),
+                    bytes("spec.source", "alpha body, third"),
+                )])
+                .await,
+            "the third version",
+        );
+        assert_eq!(fixture.rows_of("spec.source").await, 1, "no second row");
+        assert_eq!(
+            fixture.owner_row("spec.source").await.1,
+            1,
+            "the existing row is not rewritten"
+        );
+        assert_eq!(fixture.head("spec.source").await, Some(3));
+
+        // The row is the disclosure record admission reads: the drift finding is reachable.
+        fixture.seed_owner(anchor(1)).await;
+        fixture.grant().await;
+        let findings = expect_ok(
+            fixture
+                .review()
+                .findings(&principal(), &scope(), &fixture.document())
+                .await,
+            "the review face over the published document",
+        );
+        assert_eq!(findings.items.len(), 1, "the drifted anchor is the finding");
+    }
+
     /// The metadata entry's whole surface: a `published` claim admits the document's own `spec` row
     /// and the row leaves the claim and the head untouched; a non-document row under that same id is
     /// refused before the write; `absent` and `reserved` stay `DOCUMENT_NAMESPACE_RESERVED`; and
@@ -2852,7 +2906,8 @@ mod tests {
         use mindcore_sqlite::entry::{reserve_claim_row, ClaimTarget, LEGACY_OCCUPIED};
         use mindcore_sqlite::DOCUMENT_NAMESPACE_RESERVED;
 
-        // `published`: the gate's document gains the row review admission reads.
+        // `published`: the gate's own publish wrote the row through this entry, so the entry's next
+        // call meets its own write — the idempotency every later publish relies on.
         let published = Fixture::open_tenant().await;
         expect_ok(
             crate::entry::activation::activate(&published.pool).await,
@@ -2868,15 +2923,24 @@ mod tests {
                 .await,
             "the gate's create",
         );
-        let written = expect_ok(
-            published.try_seed_document("spec.source").await,
-            "the metadata row beside a published document",
-        );
-        assert_eq!(written.entry_id, "spec.source");
         assert_eq!(
-            written.revision,
-            Some(1),
-            "the row landed at its first revision"
+            published.rows_of("spec.source").await,
+            1,
+            "the publish wrote the metadata row"
+        );
+        let refused = expect_refused(
+            published.try_seed_document("spec.source").await,
+            "the same metadata row a second time",
+        );
+        assert_eq!(
+            refused.code,
+            SpokeRejectCode::KnowledgeEntryAlreadyExists,
+            "{refused:?}"
+        );
+        assert_eq!(
+            published.owner_row("spec.source").await.1,
+            1,
+            "the existing row is not rewritten"
         );
         assert_eq!(
             published.claim_state("spec.source").await.as_deref(),

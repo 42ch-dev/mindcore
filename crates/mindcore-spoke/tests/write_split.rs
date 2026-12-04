@@ -176,7 +176,8 @@ impl Fixture {
         self.store().await.head(&document).await.expect("the head")
     }
 
-    /// The number of dynamic rows under `entry_id` — a refusal must leave this at zero.
+    /// The rows under `entry_id`: a published document's own metadata row is the one a publish
+    /// leaves, and a refused write must add none.
     async fn rows(&self, entry_id: &str) -> i64 {
         sqlx::query_scalar(
             "SELECT COUNT(*) FROM knowledge_entries WHERE collection = ? AND entry_id = ?",
@@ -186,6 +187,19 @@ impl Fixture {
         .fetch_one(&self.pool)
         .await
         .expect("count the rows")
+    }
+
+    /// The entry types of the rows under `entry_id`.
+    async fn row_types(&self, entry_id: &str) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT json_extract(payload, '$.entry_type') FROM knowledge_entries \
+             WHERE collection = ? AND entry_id = ?",
+        )
+        .bind(self.collection())
+        .bind(entry_id)
+        .fetch_all(&self.pool)
+        .await
+        .expect("the row types")
     }
 
     /// The number of loose refs under `namespace`, which is how a staging or attempt ref shows up.
@@ -609,9 +623,9 @@ async fn an_absent_claim_takes_the_gate_create_path() {
         "the head moved exactly once"
     );
     assert_eq!(
-        fixture.rows("spec.policy").await,
-        0,
-        "a document is not a row"
+        fixture.row_types("spec.policy").await,
+        vec!["spec".to_owned()],
+        "the create writes the document's own metadata row and no dynamic row"
     );
 }
 
@@ -692,7 +706,11 @@ async fn an_unlabelled_create_cannot_take_a_published_documents_id() {
         "an unlabelled create over a published document",
     );
     assert_eq!(reason(&refused), Some(DOCUMENT_NAMESPACE_RESERVED));
-    assert_eq!(fixture.rows("spec.policy").await, 0, "no row shadowed it");
+    assert_eq!(
+        fixture.row_types("spec.policy").await,
+        vec!["spec".to_owned()],
+        "the refused dynamic row did not land; only the document's own metadata row exists"
+    );
     assert_eq!(
         fixture.head("spec.policy").await.map(|head| head.version),
         Some(1),
