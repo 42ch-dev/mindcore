@@ -20,8 +20,8 @@ use mindcore_sqlite::{
 };
 use serde_json::{json, Map, Value};
 use spoke_operations::{
-    revision_snapshots_equal_canonical, HistoryPort, HistoryRevisionList, KnowledgeEntryPort,
-    SpokeReject, SpokeRejectCode, SpokeResult,
+    revision_snapshots_equal_canonical, HistoryPort, HistoryRevisionList, JsonPatchOp,
+    JsonPatchOperation, KnowledgeEntryPort, SpokeReject, SpokeRejectCode, SpokeResult,
 };
 use spoke_schemas::data::revision_snapshot::RevisionSnapshotSnapshot;
 use spoke_schemas::knowledge_entry::{
@@ -1779,6 +1779,138 @@ async fn a_dedicated_append_keeps_the_pre_append_snapshot_faithful() {
     }
 }
 
+/// One JSON Patch applied in order, over the object members and array positions
+/// `diff_json_values` emits.
+fn apply_patch(mut entity: Value, operations: &[JsonPatchOperation]) -> Value {
+    for operation in operations {
+        let (parent, token) = operation
+            .path
+            .rsplit_once('/')
+            .expect("a patch path names a member below the root");
+        let token = token.replace("~1", "/").replace("~0", "~");
+        let supplied = || {
+            operation
+                .value
+                .clone()
+                .expect("a non-remove operation carries a value")
+        };
+        match entity.pointer_mut(parent).expect("the patch path resolves") {
+            Value::Object(members) => match operation.op {
+                JsonPatchOp::Remove => {
+                    members.remove(&token).expect("a removed member exists");
+                }
+                JsonPatchOp::Add => {
+                    members.insert(token, supplied());
+                }
+                JsonPatchOp::Replace => {
+                    *members.get_mut(&token).expect("a replaced member exists") = supplied();
+                }
+            },
+            Value::Array(items) => {
+                let index = if token == "-" {
+                    assert_eq!(operation.op, JsonPatchOp::Add, "only an add appends");
+                    items.len()
+                } else {
+                    token.parse().expect("an array position is a number")
+                };
+                match operation.op {
+                    JsonPatchOp::Remove => {
+                        items.remove(index);
+                    }
+                    JsonPatchOp::Add => items.insert(index, supplied()),
+                    JsonPatchOp::Replace => items[index] = supplied(),
+                }
+            }
+            _ => panic!("a patch path names a container: {}", operation.path),
+        }
+    }
+    entity
+}
+
+/// The patch closes on the served snapshots: applying `diff(1, 2)` to the entity of `get(1)`
+/// yields the entity of `get(2)`, stored spellings and member presence included, for a legacy
+/// payload a full put displaced.
+#[tokio::test]
+async fn a_history_diff_transforms_the_served_snapshot_across_a_full_put() {
+    let path = database_path("history-diff-stored-wire");
+    remove_database(&path);
+    let root = path.with_extension("authority");
+    let store = MindStore::open(&tenant_database(&root))
+        .await
+        .expect("open the tenant's authority");
+    let shared = store.knowledge(KnowledgeScope::new("shared"));
+    let (_authorities, port, admitted) = served(&root).await;
+    let peer = principal("peer-a");
+
+    expect_ok(
+        shared
+            .put_knowledge_entry(entry_with("entry-wire", REVISION_ONE), None)
+            .await,
+        "seed entry-wire",
+    );
+    sqlx::query("UPDATE knowledge_entries SET payload = ? WHERE collection = ? AND entry_id = ?")
+        .bind(legacy_payload("entry-wire", Some(json!({}))))
+        .bind("shared")
+        .bind("entry-wire")
+        .execute(&store.pool())
+        .await
+        .expect("write the pre-0.20 payload");
+    expect_ok(
+        shared
+            .put_knowledge_entry(entry_with("entry-wire", REVISION_TWO), Some(1))
+            .await,
+        "displace the legacy payload with a full put",
+    );
+    register_mind(&store.pool(), "spc_shared", "shared", "entry-wire").await;
+    assert_eq!(
+        checkpoint_revisions(&store.pool(), "shared", "entry-wire").await,
+        [1],
+        "the displaced revision is the stored checkpoint"
+    );
+
+    let from = expect_ok(
+        port.get_history_snapshot(&peer, &admitted, "knowledge_entry", "entry-wire", 1)
+            .await,
+        "replay the displaced revision",
+    );
+    let to = expect_ok(
+        port.get_history_snapshot(&peer, &admitted, "knowledge_entry", "entry-wire", 2)
+            .await,
+        "replay the live revision",
+    );
+    let source = serde_json::to_value(&from.snapshot).expect("the source snapshot serializes");
+    let target = serde_json::to_value(&to.snapshot).expect("the target snapshot serializes");
+    assert_eq!(
+        source.get("created_at"),
+        Some(&json!("2019-09-09T09:09:09.000000000Z")),
+        "the source keeps the stored timestamp spelling"
+    );
+    assert_eq!(
+        source.get("modules"),
+        Some(&json!({})),
+        "the source keeps the present empty modules member"
+    );
+    assert_ne!(
+        target.get("modules"),
+        source.get("modules"),
+        "the full put writes no empty modules member"
+    );
+
+    let patch = expect_ok(
+        port.diff_history_revisions(&peer, &admitted, "knowledge_entry", "entry-wire", 1, 2)
+            .await,
+        "diff the displaced revision",
+    );
+    assert_eq!(
+        apply_patch(source, &patch.operations),
+        target,
+        "applying the patch to the served source yields the served target"
+    );
+
+    store.close().await;
+    remove_database(&path);
+}
+
 #[tokio::test]
 async fn a_history_replay_outside_the_admitted_scope_answers_the_generic_absence() {
     let path = database_path("history-replay-visibility");
@@ -1803,6 +1935,21 @@ async fn a_history_replay_outside_the_admitted_scope_answers_the_generic_absence
             .await,
         "publish entry-v",
     );
+    expect_ok(
+        shared
+            .put_knowledge_entry(entry_with("entry-v", REVISION_THREE), Some(2))
+            .await,
+        "append entry-v's third revision",
+    );
+    expect_ok(
+        shared
+            .put_knowledge_entry(
+                entry_with("entry-v", "the north gate stands open at dawn"),
+                Some(3),
+            )
+            .await,
+        "append entry-v's fourth revision",
+    );
     register_mind(&store.pool(), "spc_shared", "shared", "entry-v").await;
 
     let details = expect_history_reject(
@@ -1819,6 +1966,41 @@ async fn a_history_replay_outside_the_admitted_scope_answers_the_generic_absence
         port.get_history_snapshot(&peer, &admitted, "knowledge_entry", "entry-v", 2)
             .await,
         "the visible revision still replays",
+    );
+
+    let first = expect_ok(
+        port.list_history_revisions(&peer, &admitted, "knowledge_entry", "entry-v", 2, None)
+            .await,
+        "the list under the same admitted view",
+    );
+    assert_eq!(first.floor_revision, 1);
+    assert_eq!(
+        revisions_of(&first),
+        vec![2, 3],
+        "the hidden revision is skipped and the public span still fills the page"
+    );
+    let cursor = first.next_cursor.clone().expect("a later revision remains");
+    let second = expect_ok(
+        port.list_history_revisions(
+            &peer,
+            &admitted,
+            "knowledge_entry",
+            "entry-v",
+            2,
+            Some(&cursor),
+        )
+        .await,
+        "the list past the hidden revision",
+    );
+    assert_eq!(second.floor_revision, 1);
+    assert_eq!(
+        revisions_of(&second),
+        vec![4],
+        "the public revisions above the hidden span are still listed"
+    );
+    assert!(
+        second.next_cursor.is_none(),
+        "the retained range ends at the live revision"
     );
 
     store.close().await;
