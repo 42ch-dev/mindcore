@@ -362,8 +362,8 @@ Three rules follow, and each one was a defect before it was a rule:
   retry's own settlement (`## 2.4`) and the sweeper's (`## 5.2` step 1) are one entry,
   `entry::sweep::settle_tenant`, which takes that fence before the roll-forward — so no publish,
   retry or sweep can advance a head between that read and that commit. A held fence is ordinary
-  contention, not a fault: the settlement waits `SETTLEMENT_FENCE_WAIT` for it, then answers
-  `Settlement::Busy` and the pass skips **the whole tenant pass** — the release scan needs the same
+  contention, not a fault: the foreground replay waits for it; the sweeper waits
+  `SETTLEMENT_FENCE_WAIT`, then answers `Settlement::Busy` and the pass skips **the whole tenant pass** — the release scan needs the same
   connection, so settlement and release both wait for the next tick, and nothing is counted as a
   failure. The sweeper's async half is
   `Sweeper::run_pass`, what `run_once_until` awaits and the daemon's blocking task drives; a caller
