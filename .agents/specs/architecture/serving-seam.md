@@ -43,7 +43,7 @@ runs on. Memory space and workflow knowledge grants remain separate and go throu
 for a list with an explicit `viewpoint`; it neither chooses the collection nor grants the peer
 entry access, and this face does not advertise the flag (above).
 
-**The caller the scope carries.** `ScopedKnowledgePort` carries no principal, so the callback binds the caller it admitted into the `Scope` it returns, under this workspace's own extensions namespace: `mindcore_caller` / `principal` (`mindcore_sqlite::bind_caller`, read back by `bound_caller`). `validate_admission_scope` admits that one namespace and refuses every other extension selection, and the callback runs both before it returns, so no scope leaves the face unbound. Binding on every successful return is an obligation, not a precaution: Connect's `effective_scope` merges admitted extension namespaces over the request's on conflict **and passes a request's extensions through unchanged when the admitted scope carries none**, so an admission that answered an unbound scope would let a peer-supplied `mindcore_caller` decide the caller. A Mind the callback cannot resolve to a live admitted grant is therefore refused, never answered with an unbound scope (`.agents/adr/implemented/architecture/2026-11-26-knowledge-caller-in-scope-extensions.md`).
+**The caller the scope carries.** `ScopedKnowledgePort` carries no principal, so the callback binds the caller it admitted into the `Scope` it returns, under this workspace's own extensions namespace: `mindcore_caller` / `principal` (`mindcore_sqlite::bind_caller`, read back by `bound_caller`). `validate_admission_scope` admits that binding and the one product namespace the read carriers ride in (`mindcore`, see *Extension carriers*), and refuses every other extension selection, and the callback runs both before it returns, so no scope leaves the face unbound. Binding on every successful return is an obligation, not a precaution: Connect's `effective_scope` merges admitted extension namespaces over the request's on conflict **and passes a request's extensions through unchanged when the admitted scope carries none**, so an admission that answered an unbound scope would let a peer-supplied `mindcore_caller` decide the caller. A Mind the callback cannot resolve to a live admitted grant is therefore refused, never answered with an unbound scope (`.agents/adr/implemented/architecture/2026-11-26-knowledge-caller-in-scope-extensions.md`).
 
 That binding stays off the wire: neither the `mindcore_caller` namespace nor the principal id bound into the scope appears in any answer, at any depth and as a key as well as a value. One explicit exception: a protocol receipt's own `requester_principal_id` member, at the receipt's own path, holding the expected scalar caller id. That member is the caller's attribution of its own request, required by the receipt polling contract, and is not the admission binding; any other position, object key, nesting or value is a leak.
 
@@ -111,6 +111,60 @@ transaction. The ordinary put therefore routes a document to `SplitKnowledgePort
 exactly as before, and the guarded method refuses a document-typed entry
 (`DOCUMENT_IN_TRANSACTION`) — the re-anchor's owner is always a row. This is the one inherent
 exception to the single-boundary rule, and it is a routing exception, not a second row writer.
+
+### Extension carriers
+
+**One namespace, one shape.** The read carriers ride `scope.extensions.mindcore`, the same product
+namespace the write path carries its intent in. `validate_admission_scope` admits exactly two
+namespaces on a scope: the caller binding `mindcore_caller` and `mindcore` with its closed member set
+`view_levels`, `span_handles`, `document_ref`. Every other namespace, and every other member inside
+either one, is `INVALID_INPUT` before a statement runs; `mindcore` values are checked as a shape only
+and the protocol adapter refuses a layer, handle or reference it cannot serve by name. A no-hint scope
+is admitted and answered exactly as before, so the carriers are additive.
+
+**The layer set is explicit.** `port.scope.list_knowledge_entries` reads `view_levels` — a set drawn
+from `l0` and `l1` — and writes the requested layer on each document-backed item's
+`extensions.mindcore`: a `card` (the L0 view), an `outline` (the L1 view, with a complete pinned
+`SectionHandle` per section) or both, always with `layers` naming what the item carries and the
+document's immutable version as its `revision`. A list never recurses into a container, and `l2` on a
+list is refused `INVALID_INPUT {reason: "VIEW_LAYER_UNSUPPORTED"}` rather than downgraded.
+
+**Spans are pinned.** `port.knowledge.get` reads `span_handles` and answers `extensions.mindcore.spans`
+— text, section id, document version, byte range and digest per handle — hydrated at exactly the
+version the handle names, so a commit after the outline leaves the bytes at the pinned version and
+never answers `ViewStale`. An `l2` get without handles is `SPAN_SELECTION_REQUIRED`; an `l0`/`l1` get
+is `VIEW_LAYER_UNSUPPORTED`.
+
+**A qualified read names its collection.** `extensions.mindcore.document_ref {collection, entry_id}`
+addresses a document in any collection of the caller's admitted read set. The primary Mind collection
+keeps the claim route; any other collection is admitted through the same candidate derivation the
+layered read uses (grant, admitted set, disclosure), and a collection outside that set answers
+absent-like. Search results and pinned handles already carry the same `document_ref` shape, so one
+spelling addresses a result everywhere. An unqualified get still resolves only the primary collection.
+
+**`read_container_view` is the reachable container receiver.** `tools.mindcore.read_container_view`
+takes `{scope_id, path, layers}` with `l0` and `l1` only: the derived L0 card and the bounded L1
+direct-child navigation (id, canonical path, kind, version, continuation), never a child body, never a
+fabricated container version and never the authorization fingerprint. The scope is required — a caller
+with several Minds has no default — and the call runs the knowledge face's own admission and
+`knowledge_read` grant. `l2` on a container is `VIEW_LAYER_UNSUPPORTED`.
+
+**The peer learns the features at hello.** A composed knowledge face writes
+`extensions.mindcore.features` into the manifest it signs: `knowledge.view_levels`,
+`knowledge.span_handles`, `knowledge.document_ref`, `knowledge.read_container_view` and
+`knowledge.source_anchor`. A peer that requires a carrier therefore never has to tell an omission from
+a refusal. The receipt, delete, history and frame tools are not declared: they are the next work
+package.
+
+**An anchor names its bytes.** `source_anchor.extensions.mindcore` carries
+`{document_ref, version, section_id, byte_start, byte_end, span_digest}`. The Fact put already requires
+that namespace (`fact_put_needs_anchor`); `mindcore_spoke::carrier::SourceAnchorCarrier` is its reader,
+and its `handle()` is the pinned handle whose hydration must hash to `span_digest`.
+
+**The frame carrier keeps the split.** The frame's carrier is its serialization
+(`mindcore_spi::frame_binding`): the hard part travels in `m1` and the soft-procedure part in
+`m1_proc`, with `completeness_flags.token_meter` reporting `m1_hard` and `m1_proc` separately. A
+Phase 1A frame carries no `m1_proc` and decodes as an empty procedure part, never as a hard one.
 
 ### History
 

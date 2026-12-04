@@ -46,6 +46,7 @@ use spoke_schemas::knowledge_entry::{KnowledgeEntryBody, KnowledgeEntryCanonical
 use spoke_schemas::{KnowledgeEntry, Scope};
 
 use crate::admission;
+use crate::carrier::{self, EntryPayload, Span, ViewLayer};
 use crate::entry::catchup::{self, CatchUpOutcome};
 use crate::entry::container::{self, Constraint, Derivation};
 use crate::entry::evidence::{self, Gap, Unclassifiable};
@@ -461,6 +462,65 @@ impl MindKnowledgePort {
             }
             Reading::Sqlite => self.store.get_scoped_knowledge_entry(scope, entry_id).await,
             Reading::Absent => absent(entry_id),
+        }
+    }
+
+    /// One collection-qualified by-id read.
+    ///
+    /// `document_ref` names a collection in the caller's admitted read set, so a shared or other
+    /// non-primary document is reachable without a second Mind-routing field. The primary
+    /// collection keeps the claim route (`read`); any other collection is admitted through the same
+    /// candidate derivation the layered read uses — grant, admitted set and disclosure, in one
+    /// authority transaction — so a collection outside the set, a hidden head and an absent one all
+    /// answer the same absence.
+    async fn read_qualified(
+        &self,
+        scope: &Scope,
+        reference: &DocumentRef,
+    ) -> SpokeResult<KnowledgeEntry> {
+        let admitted = match self.authorize(scope, &[KNOWLEDGE_READ]).await {
+            SpokeResult::Ok(admitted) => admitted,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let primary = match registered_collection(&admitted.authority, &scope.scope_id).await {
+            SpokeResult::Ok(collection) => collection,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        if reference.collection == primary {
+            return self.read(scope, &reference.entry_id).await;
+        }
+        let admission =
+            SqliteReadAdmission::new(admitted.authority.pool.clone(), admitted.principal.clone());
+        let routing = ReadScope {
+            mind: scope.scope_id.clone(),
+            collection: reference.collection.clone(),
+        };
+        let candidates = match admission.candidates(&routing).await {
+            Ok(candidates) => candidates,
+            Err(error) => return entry_refusal(error, &reference.entry_id),
+        };
+        if !candidates
+            .iter()
+            .any(|candidate| &candidate.document == reference)
+        {
+            return absent(&reference.entry_id);
+        }
+        let head = match self
+            .served_head(&admitted, &reference.collection, &reference.entry_id)
+            .await
+        {
+            SpokeResult::Ok(Some(head)) => head,
+            SpokeResult::Ok(None) => return absent(&reference.entry_id),
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let entry = match served_document(&head, &reference.entry_id).await {
+            SpokeResult::Ok(entry) => entry,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        match filter_knowledge_entries_by_scope(std::slice::from_ref(&entry), scope) {
+            SpokeResult::Ok(visible) if visible.is_empty() => absent(&reference.entry_id),
+            SpokeResult::Ok(_) => SpokeResult::Ok(entry),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
         }
     }
 
@@ -1637,6 +1697,16 @@ impl ServedLayeredRead {
         }
     }
 
+    /// The Mind's registered knowledge collection: the one collection a layer view addresses.
+    /// A Mind the registry no longer names answers not-found, never an empty view.
+    pub async fn registered_collection(&self) -> Result<String, KnowledgeError> {
+        match mindcore_sqlite::minds::registered_collection(&self.binding.pool, &self.mind).await {
+            SpokeResult::Ok(Some(collection)) => Ok(collection),
+            SpokeResult::Ok(None) => Err(KnowledgeError::NotFound(self.mind.clone())),
+            SpokeResult::Reject(_) => Err(read_unavailable()),
+        }
+    }
+
     /// Re-admit every version a frame carries, in one transaction: the primitive a release
     /// boundary calls with the complete version set it is about to release. A grant revoked,
     /// expired or narrowed since the read refuses here, and a version that left the read set,
@@ -2316,6 +2386,75 @@ where
     }
 }
 
+/// The wire entry a document-backed list item answers with when the collection's rows do not
+/// already carry it: the card's declared metadata and the document's immutable version, never its
+/// sections.
+fn document_entry(card: &L0Card) -> SpokeResult<KnowledgeEntry> {
+    let name = if card.canonical_path.is_empty() {
+        card.entry_id.clone()
+    } else {
+        card.canonical_path.clone()
+    };
+    let Ok(canonical_name) = KnowledgeEntryCanonicalName::try_from(name) else {
+        return storage_unavailable();
+    };
+    SpokeResult::Ok(KnowledgeEntry {
+        adoption_anchor: None,
+        body: KnowledgeEntryBody {
+            summary: Some(card.summary.clone()),
+            tags: card.tags.clone(),
+            ..KnowledgeEntryBody::default()
+        },
+        canonical_name,
+        created_at: None,
+        disclosure: None,
+        entry_id: card.entry_id.clone(),
+        entry_type: DOCUMENT_TYPE.to_string(),
+        extensions: HashMap::new(),
+        modules: HashMap::new(),
+        owner: None,
+        revision: Some(card.version),
+        schema_version: NonZeroU64::new(1).expect("non-zero wire baseline"),
+        source_anchor: None,
+        status: "confirmed".to_string(),
+        updated_at: None,
+    })
+}
+
+/// The named refusal of a layer this surface does not serve on the op it was asked on.
+fn carrier_layer_unsupported<T>(message: &str) -> SpokeResult<T> {
+    let mut details = serde_json::Map::new();
+    details.insert(
+        "reason".to_owned(),
+        serde_json::Value::String(carrier::VIEW_LAYER_UNSUPPORTED.to_owned()),
+    );
+    spoke_reject(SpokeRejectCode::InvalidInput, message, Some(details))
+}
+
+/// A layer read's failure as the served face states it: an uncovered caller keeps the fixed
+/// no-detail refusal, a vanished document answers absent-like, a named budget rule keeps its
+/// reason, and a moved projection is the protocol's stale fence.
+fn entry_refusal<T>(error: KnowledgeError, entry_id: &str) -> SpokeResult<T> {
+    match error {
+        KnowledgeError::CapabilityUnavailable(_) => refuse(),
+        KnowledgeError::NotFound(_) => absent(entry_id),
+        KnowledgeError::ViewStale => spoke_reject(
+            SpokeRejectCode::StoredRevisionStale,
+            "the projection moved; retry the read",
+            None,
+        ),
+        KnowledgeError::InvalidDocument(reason) => {
+            let mut details = serde_json::Map::new();
+            details.insert(
+                "reason".to_owned(),
+                serde_json::Value::String(reason.clone()),
+            );
+            spoke_reject(SpokeRejectCode::InvalidInput, reason, Some(details))
+        }
+        _ => storage_unavailable(),
+    }
+}
+
 /// One absent document: the answer a missing row gives on this face, so a read cannot tell a
 /// reservation apart from an id that never existed.
 fn absent<T>(entry_id: &str) -> SpokeResult<T> {
@@ -2330,12 +2469,86 @@ fn absent<T>(entry_id: &str) -> SpokeResult<T> {
 impl ScopedKnowledgePort for MindKnowledgePort {
     /// The by-id read is the only op the claim routes: a document never exists as a row, so the
     /// wrapped store never sees an id a claim sends to the file store.
+    ///
+    /// The `mindcore` carrier rides the request scope: a `document_ref` qualifies the read to a
+    /// collection in the caller's admitted read set, and `span_handles` asks for pinned `l2` spans
+    /// hydrated at exactly the version they name. A get serves no other layer — cards and outlines
+    /// belong to the list — so an `l0`/`l1` selection is refused by name rather than downgraded.
     async fn get_scoped_knowledge_entry(
         &self,
         scope: &Scope,
         entry_id: &str,
     ) -> SpokeResult<KnowledgeEntry> {
-        self.read(scope, entry_id).await
+        let carrier = match carrier::Request::from_scope(scope) {
+            SpokeResult::Ok(carrier) => carrier,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        if carrier.wants(ViewLayer::L0) || carrier.wants(ViewLayer::L1) {
+            return carrier_layer_unsupported(
+                "a get serves l2 spans; cards and outlines are a list",
+            );
+        }
+        if carrier.wants(ViewLayer::L2) && carrier.span_handles.is_empty() {
+            let mut details = serde_json::Map::new();
+            details.insert(
+                "reason".to_owned(),
+                serde_json::Value::String(carrier::SPAN_SELECTION_REQUIRED.to_owned()),
+            );
+            return spoke_reject(
+                SpokeRejectCode::InvalidInput,
+                "an l2 get must name the span handles it reads",
+                Some(details),
+            );
+        }
+        let mut entry = match &carrier.document_ref {
+            None => match self.read(scope, entry_id).await {
+                SpokeResult::Ok(entry) => entry,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            },
+            Some(reference) if reference.entry_id == entry_id => {
+                match self.read_qualified(scope, reference).await {
+                    SpokeResult::Ok(entry) => entry,
+                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                }
+            }
+            Some(_) => {
+                return spoke_reject(
+                    SpokeRejectCode::InvalidInput,
+                    "extensions.mindcore.document_ref names another entry",
+                    None,
+                )
+            }
+        };
+        if carrier.span_handles.is_empty() {
+            return SpokeResult::Ok(entry);
+        }
+        let layered = match self.layered_read(scope).await {
+            SpokeResult::Ok(layered) => layered,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let mut spans = Vec::with_capacity(carrier.span_handles.len());
+        for handle in &carrier.span_handles {
+            let routing = layered.scope(&handle.document.collection);
+            let hydrated = match layered.reader().hydrate(Some(&routing), handle).await {
+                Ok(hydrated) => hydrated,
+                Err(error) => return entry_refusal(error, &handle.document.entry_id),
+            };
+            match Span::from_hydrated(&hydrated) {
+                SpokeResult::Ok(span) => spans.push(span),
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            }
+        }
+        match carrier::attach(
+            &mut entry,
+            EntryPayload {
+                layers: vec![ViewLayer::L2.as_str()],
+                spans,
+                ..EntryPayload::default()
+            },
+        ) {
+            SpokeResult::Ok(()) => SpokeResult::Ok(entry),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
     }
 
     /// A put is authorized on both capabilities: Connect reads the entry through `get` before it
@@ -2381,10 +2594,34 @@ impl ScopedKnowledgePort for MindKnowledgePort {
     /// attaches: the head inventory is refreshed and every lagging or unready document is ensured
     /// before anything ranks the projection. A document is not a row, so no claim is consulted
     /// (§4, last paragraph); what the list returns is unchanged, and what ranks against it is S7's.
+    ///
+    /// With a `view_levels` hint, each document-backed item also carries the requested layer in
+    /// `extensions.mindcore`: an `l0` card, an `l1` outline with a complete pinned handle per
+    /// section, or both. A hinted list never recurses into a container and never serves `l2` — a
+    /// span is fetched by handle from a get.
     async fn list_scoped_knowledge_entries(
         &self,
         scope: &Scope,
     ) -> SpokeResult<Vec<KnowledgeEntry>> {
+        let carrier = match carrier::Request::from_scope(scope) {
+            SpokeResult::Ok(carrier) => carrier,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        if carrier.wants(ViewLayer::L2) {
+            return carrier_layer_unsupported("a list serves l0 and l1; l2 is a pinned span read");
+        }
+        if carrier.document_ref.is_some() || !carrier.span_handles.is_empty() {
+            let mut details = serde_json::Map::new();
+            details.insert(
+                "reason".to_owned(),
+                serde_json::Value::String(carrier::MEMBER_UNSUPPORTED.to_owned()),
+            );
+            return spoke_reject(
+                SpokeRejectCode::InvalidInput,
+                "a list serves no document_ref or span_handles",
+                Some(details),
+            );
+        }
         let admitted = match self.authorize(scope, &[KNOWLEDGE_READ]).await {
             SpokeResult::Ok(admitted) => admitted,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -2396,7 +2633,72 @@ impl ScopedKnowledgePort for MindKnowledgePort {
         if let SpokeResult::Reject(reject) = self.ensured(&admitted, &collection).await {
             return SpokeResult::Reject(reject);
         }
-        self.store.list_scoped_knowledge_entries(scope).await
+        let mut entries = match self.store.list_scoped_knowledge_entries(scope).await {
+            SpokeResult::Ok(entries) => entries,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        if carrier.view_levels.is_empty() {
+            return SpokeResult::Ok(entries);
+        }
+        let layered = match self.layered_read(scope).await {
+            SpokeResult::Ok(layered) => layered,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let cards = match layered.l0(&collection, None).await {
+            Ok(cards) => cards,
+            Err(error) => return entry_refusal(error, &collection),
+        };
+        let mut rows: HashMap<String, usize> = entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| (entry.entry_id.clone(), index))
+            .collect();
+        for card in cards {
+            let mut payload = EntryPayload {
+                document_ref: Some(DocumentRef {
+                    collection: collection.clone(),
+                    entry_id: card.entry_id.clone(),
+                }),
+                ..EntryPayload::default()
+            };
+            if carrier.wants(ViewLayer::L0) {
+                payload.layers.push(ViewLayer::L0.as_str());
+                payload.card = Some(card.clone());
+            }
+            if carrier.wants(ViewLayer::L1) {
+                let outline = match layered
+                    .outline(&collection, &card.entry_id, card.version, None, B_L1)
+                    .await
+                {
+                    Ok(outline) => outline,
+                    Err(error) => return entry_refusal(error, &card.entry_id),
+                };
+                payload.layers.push(ViewLayer::L1.as_str());
+                payload.outline = Some(outline);
+            }
+            match rows.get(&card.entry_id).copied() {
+                Some(index) => {
+                    entries[index].revision = Some(card.version);
+                    if let SpokeResult::Reject(reject) =
+                        carrier::attach(&mut entries[index], payload)
+                    {
+                        return SpokeResult::Reject(reject);
+                    }
+                }
+                None => {
+                    let mut entry = match document_entry(&card) {
+                        SpokeResult::Ok(entry) => entry,
+                        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                    };
+                    if let SpokeResult::Reject(reject) = carrier::attach(&mut entry, payload) {
+                        return SpokeResult::Reject(reject);
+                    }
+                    rows.insert(card.entry_id.clone(), entries.len());
+                    entries.push(entry);
+                }
+            }
+        }
+        SpokeResult::Ok(entries)
     }
 }
 

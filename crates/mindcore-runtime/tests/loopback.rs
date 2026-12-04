@@ -24,7 +24,9 @@ use tempfile::TempDir;
 use mindcore_base::ids::SpaceId;
 use mindcore_base::ir::MemorySpaceRow;
 use mindcore_base::knowledge::{KnowledgeScope, ADOPTION_FAULT, SERVED_REVISION_BOUND};
-use mindcore_runtime::tools::{ABSORB, DELIBERATE, READ_COGNITION, RECALL_CONTEXT};
+use mindcore_runtime::tools::{
+    ABSORB, DELIBERATE, READ_COGNITION, READ_CONTAINER_VIEW, RECALL_CONTEXT,
+};
 use mindcore_runtime::{
     AdoptionRoute, MindProviders, MindcoreServe, MindcoreSurface, ServeFaces, ToolRegistration,
 };
@@ -4392,6 +4394,85 @@ mod tenant_boundary {
 
     fn knowledge_only(faces: &mut ServeFaces) {
         faces.knowledge = true;
+    }
+
+    /// AC: `read_container_view` is advertised on the composed knowledge face and served through
+    /// the manifest's tool path: the peer's principal, its tenant and the Mind registry row admit
+    /// the call, and the answer is the bounded container view rather than `op_unsupported`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_container_view_tool_is_advertised_and_served() {
+        let root = root_with(&["acme"]).await;
+        let store = seed_tenant(root.path(), "acme", "p_wren", Some("p_wren"), None).await;
+        let database = root
+            .path()
+            .join("tenants")
+            .join("acme")
+            .join("authority.sqlite3");
+        store.close().await;
+
+        let dialer = dialer_peer_id();
+        let (surface, _host) = surface_over(
+            root.path(),
+            &database,
+            &[(&dialer, "p_wren", "acme")],
+            knowledge_only,
+        )
+        .await;
+        assert!(
+            capabilities(&surface).contains(&READ_CONTAINER_VIEW),
+            "the composed knowledge face advertises the container read"
+        );
+        assert_eq!(
+            surface
+                .manifest
+                .tools
+                .iter()
+                .filter(|tool| tool.capability_id.as_str() == READ_CONTAINER_VIEW)
+                .count(),
+            1,
+            "the tool has exactly one descriptor"
+        );
+        let namespace = spoke_schemas::host_capability_manifest::ExtensionKey::try_from("mindcore")
+            .expect("the carrier namespace matches the extension pattern");
+        let features = surface
+            .manifest
+            .extensions
+            .get(&namespace)
+            .and_then(|extensions| extensions.get("features"))
+            .expect("the manifest declares the carrier features");
+        assert!(
+            features
+                .as_array()
+                .expect("features is an array")
+                .contains(&json!("knowledge.read_container_view")),
+            "the container read is a declared feature"
+        );
+
+        let session = connect(
+            &surface,
+            &[
+                "spoke-knowledge",
+                "spoke-knowledge-scoped",
+                READ_CONTAINER_VIEW,
+            ],
+        )
+        .await;
+        match session
+            .adapter
+            .invoke_tool(
+                READ_CONTAINER_VIEW,
+                json!({ "scope_id": SPACE, "path": "docs", "layers": ["l0"] }),
+            )
+            .await
+        {
+            SpokeResult::Ok(view) => {
+                assert_eq!(view["layers"], json!(["l0"]));
+                assert_eq!(view["card"]["canonical_path"], json!("docs"));
+            }
+            SpokeResult::Reject(reject) => {
+                panic!("the advertised tool must be served, not denied: {reject:?}")
+            }
+        }
     }
 
     /// A forged tenant changes no tenant. A peer that declares its own `mindcore_caller` is served

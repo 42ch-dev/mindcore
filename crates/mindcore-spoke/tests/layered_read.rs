@@ -11,7 +11,7 @@
 use std::sync::Arc;
 
 use chrono::Utc;
-use serde_json::json;
+use serde_json::{json, Value};
 use sqlx::SqlitePool;
 use tempfile::TempDir;
 
@@ -31,7 +31,7 @@ use mindcore_spoke::{
 };
 use mindcore_sqlite::minds::{knowledge_collection_of, CreateMind};
 use mindcore_sqlite::{bind_caller, MindStore, RoutedKnowledgeStore, TenantAuthorities, TenantDb};
-use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
+use spoke_operations::{ScopedKnowledgePort, SpokeReject, SpokeRejectCode, SpokeResult};
 use spoke_schemas::KnowledgeEntry;
 use spoke_schemas::Scope;
 
@@ -2043,5 +2043,505 @@ async fn a_hidden_document_that_would_rank_first_takes_no_limit_slot() {
         hit_addresses(&hits),
         vec![format!("{}/spec.rules#rule", collection_of(MIND))],
         "the admitted child takes the slot the hidden document would otherwise rank into"
+    );
+}
+
+/// A scope carrying the `mindcore` read carriers beside the admission's own binding: the same
+/// scope shape Connect hands the store after its merge.
+fn carrier_scope(principal: &str, mind: &str, carrier: Value) -> Scope {
+    let mut scope: Scope = serde_json::from_value(json!({
+        "scope_id": mind,
+        "extensions": { "mindcore": carrier }
+    }))
+    .expect("scope JSON matches the schema");
+    bind_caller(&mut scope, principal, TENANT, SESSION);
+    scope
+}
+
+/// The `mindcore` payload a list or get wrote onto one entry.
+fn carrier_of(entry: &KnowledgeEntry) -> Value {
+    let key = spoke_schemas::knowledge_entry::ExtensionKey::try_from("mindcore")
+        .expect("the carrier namespace matches the extension pattern");
+    Value::Object(
+        entry
+            .extensions
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| panic!("{} carries no carrier payload", entry.entry_id)),
+    )
+}
+
+/// The entry a list returned for one document id.
+fn listed<'a>(entries: &'a [KnowledgeEntry], entry_id: &str) -> &'a KnowledgeEntry {
+    entries
+        .iter()
+        .find(|entry| entry.entry_id == entry_id)
+        .unwrap_or_else(|| panic!("{entry_id} is listed"))
+}
+
+/// BLAKE3-128 as the compiler spells it: the first 16 bytes of the output, lowercase hex.
+fn digest_of(bytes: &[u8]) -> String {
+    let mut out = [0u8; 16];
+    blake3::Hasher::new()
+        .update(bytes)
+        .finalize_xof()
+        .fill(&mut out);
+    hex(&out)
+}
+
+/// AC: a list with `view_levels` returns the requested layer only — an L0 card, an L1 outline with a
+/// complete handle per section, or both — and a no-hint list keeps today's response.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_hint_returns_the_requested_layers_only() {
+    let harness = Harness::open(&[MIND]).await;
+    let collection = collection_of(MIND);
+    harness.publish(&collection, "spec.brief", &["alpha"]).await;
+    harness.project(&collection).await;
+    harness.grant(MIND, READER, &["knowledge_read"]).await;
+    let port = harness.port();
+
+    let unhinted = expect_ok(
+        port.list_scoped_knowledge_entries(&bound_scope(READER, MIND))
+            .await,
+        "the no-hint list",
+    );
+    assert!(
+        unhinted[0].extensions.is_empty(),
+        "a no-hint list keeps today's entry bytes"
+    );
+
+    let cards = expect_ok(
+        port.list_scoped_knowledge_entries(&carrier_scope(
+            READER,
+            MIND,
+            json!({ "view_levels": ["l0"] }),
+        ))
+        .await,
+        "the l0 list",
+    );
+    let card = carrier_of(listed(&cards, "spec.brief"));
+    assert_eq!(card["layers"], json!(["l0"]));
+    assert_eq!(card["card"]["entry_id"], json!("spec.brief"));
+    assert_eq!(card["document_ref"]["collection"], json!(collection));
+    assert!(card.get("outline").is_none(), "l0 carries no outline");
+    assert_eq!(
+        listed(&cards, "spec.brief").revision,
+        Some(1),
+        "the card's version is the entry's revision"
+    );
+
+    let outlines = expect_ok(
+        port.list_scoped_knowledge_entries(&carrier_scope(
+            READER,
+            MIND,
+            json!({ "view_levels": ["l1"] }),
+        ))
+        .await,
+        "the l1 list",
+    );
+    let outline = carrier_of(listed(&outlines, "spec.brief"));
+    assert_eq!(outline["layers"], json!(["l1"]));
+    assert!(outline.get("card").is_none(), "l1 carries no card");
+    let sections = outline["outline"]["sections"]
+        .as_array()
+        .expect("the outline carries its sections");
+    assert!(
+        !sections.is_empty(),
+        "the outline lists the document's sections"
+    );
+    assert!(
+        sections
+            .iter()
+            .all(|section| section["handle"]["document"]["entry_id"] == json!("spec.brief")),
+        "every listed section carries its complete pinned handle"
+    );
+
+    let both = expect_ok(
+        port.list_scoped_knowledge_entries(&carrier_scope(
+            READER,
+            MIND,
+            json!({ "view_levels": ["l0", "l1"] }),
+        ))
+        .await,
+        "the l0+l1 list",
+    );
+    let payload = carrier_of(listed(&both, "spec.brief"));
+    assert_eq!(payload["layers"], json!(["l0", "l1"]));
+    assert!(payload.get("card").is_some() && payload.get("outline").is_some());
+
+    for (label, layers) in [
+        ("l2 on a list", json!(["l2"])),
+        ("an unknown layer", json!(["l9"])),
+    ] {
+        match port
+            .list_scoped_knowledge_entries(&carrier_scope(
+                READER,
+                MIND,
+                json!({ "view_levels": layers }),
+            ))
+            .await
+        {
+            SpokeResult::Reject(reject) => {
+                assert_eq!(reject.code, SpokeRejectCode::InvalidInput, "{label}");
+                assert_eq!(
+                    reject
+                        .details
+                        .as_ref()
+                        .and_then(|details| details.get("reason")),
+                    Some(&json!("VIEW_LAYER_UNSUPPORTED")),
+                    "{label} names the reason"
+                );
+            }
+            SpokeResult::Ok(_) => panic!("{label} must refuse, not be downgraded"),
+        }
+    }
+
+    // A list serves no span and no single-document ref: an unsupported selection is refused by
+    // name rather than silently dropped.
+    let handle = handle_of(&collection, "spec.brief", 1, "alpha");
+    for (label, carrier) in [
+        (
+            "a list with span handles",
+            json!({ "view_levels": ["l1"], "span_handles": [handle] }),
+        ),
+        (
+            "a list with a document ref",
+            json!({ "document_ref": { "collection": collection, "entry_id": "spec.brief" } }),
+        ),
+    ] {
+        match port
+            .list_scoped_knowledge_entries(&carrier_scope(READER, MIND, carrier))
+            .await
+        {
+            SpokeResult::Reject(reject) => {
+                assert_eq!(reject.code, SpokeRejectCode::InvalidInput, "{label}");
+                assert_eq!(
+                    reject
+                        .details
+                        .as_ref()
+                        .and_then(|details| details.get("reason")),
+                    Some(&json!("MEMBER_UNSUPPORTED")),
+                    "{label} names the reason"
+                );
+            }
+            SpokeResult::Ok(_) => panic!("{label} must refuse, not be ignored"),
+        }
+    }
+}
+
+/// AC: a get with an L1 outline's handles returns spans whose text hashes to the handle's digest,
+/// and a commit between the outline and the hydration leaves the bytes at the pinned version.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_get_hydrates_pinned_spans_by_handle() {
+    let harness = Harness::open(&[MIND]).await;
+    let collection = collection_of(MIND);
+    // The head is the later version: a handle from the outline of version 1 still reads version 1.
+    harness
+        .publish(&collection, "spec.rules", &["alpha", "beta"])
+        .await;
+    harness.project(&collection).await;
+    harness.grant(MIND, READER, &["knowledge_read"]).await;
+    let handle = handle_of(&collection, "spec.rules", 1, "alpha");
+
+    let port = harness.port();
+    let entry = expect_ok(
+        port.get_scoped_knowledge_entry(
+            &carrier_scope(
+                READER,
+                MIND,
+                json!({ "view_levels": ["l2"], "span_handles": [handle] }),
+            ),
+            "spec.rules",
+        )
+        .await,
+        "the pinned span read",
+    );
+    let payload = carrier_of(&entry);
+    assert_eq!(payload["layers"], json!(["l2"]));
+    let span = &payload["spans"][0];
+    let text = span["text"].as_str().expect("the span carries text");
+    assert!(
+        text.contains("alpha"),
+        "the pinned version's bytes, not the head's"
+    );
+    assert_eq!(span["version"], json!(1));
+    assert_eq!(
+        span["span_digest"].as_str(),
+        Some(handle.span_digest.as_str())
+    );
+    assert_eq!(
+        digest_of(text.as_bytes()),
+        handle.span_digest,
+        "the span's text hashes to the digest it names"
+    );
+
+    for (label, carrier, reason) in [
+        (
+            "l2 without handles",
+            json!({ "view_levels": ["l2"] }),
+            "SPAN_SELECTION_REQUIRED",
+        ),
+        (
+            "a layer a get does not serve",
+            json!({ "view_levels": ["l0"] }),
+            "VIEW_LAYER_UNSUPPORTED",
+        ),
+        (
+            "an unknown member",
+            json!({ "viewpoint_selector": {} }),
+            "MEMBER_UNSUPPORTED",
+        ),
+    ] {
+        match port
+            .get_scoped_knowledge_entry(&carrier_scope(READER, MIND, carrier), "spec.rules")
+            .await
+        {
+            SpokeResult::Reject(reject) => {
+                assert_eq!(reject.code, SpokeRejectCode::InvalidInput, "{label}");
+                assert_eq!(
+                    reject
+                        .details
+                        .as_ref()
+                        .and_then(|details| details.get("reason")),
+                    Some(&json!(reason)),
+                    "{label} names the reason"
+                );
+            }
+            SpokeResult::Ok(_) => panic!("{label} must refuse, not be downgraded"),
+        }
+    }
+}
+
+/// AC: `document_ref` makes a shared document reachable from a Mind scope, while an unqualified get
+/// still resolves only the primary Mind collection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_qualified_get_resolves_a_shared_document() {
+    let harness = Harness::open(&[MIND]).await;
+    let primary = collection_of(MIND);
+    harness.share(SHARED, MIND).await;
+    harness.publish(&primary, "spec.primary", &["alpha"]).await;
+    harness.publish(SHARED, "spec.brief", &["alpha"]).await;
+    harness.project(&primary).await;
+    harness.project(SHARED).await;
+    harness.grant(MIND, READER, &["knowledge_read"]).await;
+    let port = harness.port();
+
+    let qualified = carrier_scope(
+        READER,
+        MIND,
+        json!({ "document_ref": { "collection": SHARED, "entry_id": "spec.brief" } }),
+    );
+    let entry = expect_ok(
+        port.get_scoped_knowledge_entry(&qualified, "spec.brief")
+            .await,
+        "the shared document through its qualified ref",
+    );
+    assert_eq!(entry.entry_id, "spec.brief");
+    assert_eq!(entry.revision, Some(1));
+
+    match port
+        .get_scoped_knowledge_entry(&bound_scope(READER, MIND), "spec.brief")
+        .await
+    {
+        SpokeResult::Reject(reject) => {
+            assert_eq!(reject.code, SpokeRejectCode::KnowledgeEntryNotFound)
+        }
+        SpokeResult::Ok(_) => panic!("an unqualified get resolves only the primary collection"),
+    }
+
+    let unshared = carrier_scope(
+        READER,
+        MIND,
+        json!({ "document_ref": { "collection": "shared:elsewhere", "entry_id": "spec.brief" } }),
+    );
+    match port
+        .get_scoped_knowledge_entry(&unshared, "spec.brief")
+        .await
+    {
+        SpokeResult::Reject(reject) => {
+            assert_eq!(reject.code, SpokeRejectCode::KnowledgeEntryNotFound)
+        }
+        SpokeResult::Ok(_) => panic!("a collection outside the admitted read set answers absent"),
+    }
+
+    let mismatched = carrier_scope(
+        READER,
+        MIND,
+        json!({ "document_ref": { "collection": SHARED, "entry_id": "spec.other" } }),
+    );
+    match port
+        .get_scoped_knowledge_entry(&mismatched, "spec.brief")
+        .await
+    {
+        SpokeResult::Reject(reject) => assert_eq!(reject.code, SpokeRejectCode::InvalidInput),
+        SpokeResult::Ok(_) => panic!("a ref naming another entry is refused, never silently used"),
+    }
+}
+
+/// AC: `read_container_view` is reachable and bounded: the requested card and child navigation,
+/// never a child body, and `l2` refused by name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_container_tool_serves_bounded_navigation() {
+    let harness = Harness::open(&[MIND]).await;
+    let collection = collection_of(MIND);
+    harness.publish(&collection, "spec.brief", &["alpha"]).await;
+    harness.publish(&collection, "spec.plan", &["alpha"]).await;
+    harness.project(&collection).await;
+    harness.grant(MIND, READER, &["knowledge_read"]).await;
+    let port = harness.port();
+
+    let both = expect_ok(
+        mindcore_spoke::carrier::read_container_view(
+            &port,
+            &bound_scope(READER, MIND),
+            "docs",
+            &["l0".to_owned(), "l1".to_owned()],
+            None,
+        )
+        .await,
+        "the bounded container view",
+    );
+    assert_eq!(both["layers"], json!(["l0", "l1"]));
+    assert_eq!(both["card"]["canonical_path"], json!("docs"));
+    assert!(
+        both["card"].get("version").is_none(),
+        "a container carries no fabricated version"
+    );
+    let children = both["children"]
+        .as_array()
+        .expect("the navigation carries its children");
+    assert_eq!(
+        children
+            .iter()
+            .map(|child| child["entry_id"].as_str().expect("an id"))
+            .collect::<Vec<_>>(),
+        vec!["spec.brief", "spec.plan"],
+        "direct children only, in canonical order"
+    );
+    assert!(
+        children.iter().all(|child| child.get("body").is_none()),
+        "navigation never carries a child body"
+    );
+
+    let card_only = expect_ok(
+        mindcore_spoke::carrier::read_container_view(
+            &port,
+            &bound_scope(READER, MIND),
+            "docs",
+            &["l0".to_owned()],
+            None,
+        )
+        .await,
+        "the l0-only container view",
+    );
+    assert_eq!(card_only["layers"], json!(["l0"]));
+    assert!(
+        card_only.get("children").is_none(),
+        "l0 carries no navigation"
+    );
+
+    match mindcore_spoke::carrier::read_container_view(
+        &port,
+        &bound_scope(READER, MIND),
+        "docs",
+        &["l2".to_owned()],
+        None,
+    )
+    .await
+    {
+        SpokeResult::Reject(reject) => {
+            assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
+            assert_eq!(
+                reject
+                    .details
+                    .as_ref()
+                    .and_then(|details| details.get("reason")),
+                Some(&json!("VIEW_LAYER_UNSUPPORTED"))
+            );
+        }
+        SpokeResult::Ok(_) => panic!("a container l2 request is refused by name"),
+    }
+
+    let unbound: Scope =
+        serde_json::from_value(json!({ "scope_id": MIND })).expect("scope JSON matches the schema");
+    match mindcore_spoke::carrier::read_container_view(
+        &port,
+        &unbound,
+        "docs",
+        &["l0".to_owned()],
+        None,
+    )
+    .await
+    {
+        SpokeResult::Reject(reject) => {
+            assert_eq!(reject.code, SpokeRejectCode::NotAuthorized);
+            assert!(reject.details.is_none(), "the refusal names no target");
+        }
+        SpokeResult::Ok(_) => panic!("a scope without a bound caller is refused"),
+    }
+}
+
+/// AC: an anchor round-trips — the bytes named by `source_anchor.extensions.mindcore` hydrate and
+/// hash to its `span_digest`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_source_anchor_carrier_hydrates_to_its_digest() {
+    let harness = Harness::open(&[MIND]).await;
+    let collection = collection_of(MIND);
+    harness.publish(&collection, "spec.rules", &["alpha"]).await;
+    harness.project(&collection).await;
+    harness
+        .grant(MIND, OWNER, &["knowledge_read", "knowledge_write"])
+        .await;
+    let handle = handle_of(&collection, "spec.rules", 1, "alpha");
+    let anchor = json!({
+        "document_ref": { "collection": collection, "entry_id": "spec.rules" },
+        "version": handle.version,
+        "section_id": handle.section,
+        "byte_start": handle.span.start,
+        "byte_end": handle.span.end,
+        "span_digest": handle.span_digest,
+    });
+    let entry: KnowledgeEntry = serde_json::from_value(json!({
+        "schema_version": 1,
+        "entry_id": "ke_anchored",
+        "entry_type": "note",
+        "canonical_name": "the anchored fact",
+        "status": "confirmed",
+        "body": { "summary": "a fact that names the bytes it came from" },
+        "extensions": {},
+        "source_anchor": {
+            "schema_version": 1,
+            "source_id": "spec.rules",
+            "extensions": { "mindcore": anchor }
+        }
+    }))
+    .expect("the anchored entry matches the wire shape");
+    let port = harness.port();
+    let scope = bound_scope(OWNER, MIND);
+    expect_ok(
+        port.put_scoped_knowledge_entry(&scope, entry, None).await,
+        "the anchored Fact put",
+    );
+
+    let stored = expect_ok(
+        port.get_scoped_knowledge_entry(&scope, "ke_anchored").await,
+        "the anchored Fact read back",
+    );
+    let carrier = mindcore_spoke::carrier::SourceAnchorCarrier::from_entry(&stored)
+        .expect("the stored anchor carries the mindcore namespace");
+    assert_eq!(carrier.handle().span_digest, handle.span_digest);
+    let layered = expect_ok(port.layered_read(&scope).await, "the admitted read");
+    let routing = layered.scope(&collection);
+    let hydrated = expect_read_ok(
+        layered
+            .reader()
+            .hydrate(Some(&routing), &carrier.handle())
+            .await,
+        "the anchored bytes",
+    );
+    assert_eq!(
+        digest_of(&hydrated.bytes),
+        carrier.span_digest,
+        "the anchored bytes hash to the digest the anchor names"
     );
 }

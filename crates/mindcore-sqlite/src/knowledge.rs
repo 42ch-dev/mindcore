@@ -58,6 +58,18 @@ pub const SESSION_MEMBER: &str = "session";
 /// scope binding names.
 pub const PRINCIPAL_NAMESPACE: &str = "mindcore";
 
+/// The one product namespace a request scope may carry beside the caller binding: the read
+/// carriers (`view_levels`, `span_handles`, `document_ref`) ride here.
+///
+/// It is the same namespace the write path carries its intent in on the entry extensions. The
+/// namespace is admitted here as a *shape* only; the protocol adapter decodes the members and
+/// refuses a layer or member it does not serve by name.
+pub const CARRIER_NAMESPACE: &str = "mindcore";
+
+/// The members the carrier namespace accepts. A closed set: a second product's selector beside
+/// these has no home here.
+const CARRIER_MEMBERS: [&str; 3] = ["document_ref", "span_handles", "view_levels"];
+
 fn caller_key() -> ExtensionKey {
     ExtensionKey::try_from(CALLER_NAMESPACE)
         .expect("the caller namespace matches the extension-key pattern")
@@ -140,15 +152,16 @@ pub fn principal_tenant(principal: &Principal) -> Option<&str> {
 /// selection admitted but never validated would be dropped from the list scope while `get`/`put`
 /// still see it. The routed store applies the same rule to every caller-declared scope.
 ///
-/// Absent `extensions` is admitted; a present one must be exactly the caller binding and nothing
-/// else. Every other namespace, every extra member of [`CALLER_NAMESPACE`], a `principal` that is
-/// not a non-empty string, and the cognition, timeline and fork selections are refused.
+/// Absent `extensions` is admitted; a present one must be the caller binding plus, optionally, the
+/// one product namespace [`CARRIER_NAMESPACE`] with its closed member set. Every other namespace,
+/// every extra member of [`CALLER_NAMESPACE`], a `principal` that is not a non-empty string, and
+/// the cognition, timeline and fork selections are refused.
 pub fn validate_admission_scope(scope: &Scope) -> SpokeResult<()> {
     if scope.cognition.is_some()
         || scope.timeline_event_ids.is_some()
         || scope.timeline_scale.is_some()
         || scope.fork_id.is_some()
-        || !is_exact_caller_binding(scope)
+        || !is_admitted_selection(scope)
     {
         return spoke_reject(
             SpokeRejectCode::InvalidInput,
@@ -159,21 +172,34 @@ pub fn validate_admission_scope(scope: &Scope) -> SpokeResult<()> {
     SpokeResult::Ok(())
 }
 
-/// Whether `scope` carries no extension selection beyond the binding [`bind_caller`] writes: one
-/// namespace, exactly the three members, each a non-empty plain string. Read as a shape rather
-/// than through [`bound_caller`] so an extra namespace or member cannot ride along with a readable
-/// binding — a smuggled `mindcore_tenant` beside the binding is refused here, before any statement.
-fn is_exact_caller_binding(scope: &Scope) -> bool {
+/// Whether `scope` carries the caller binding [`bind_caller`] writes and no selection beyond it and
+/// the carrier namespace. Read as a shape rather than through [`bound_caller`] so an extra
+/// namespace or member cannot ride along with a readable binding — a smuggled `mindcore_tenant`
+/// beside the binding is refused here, before any statement.
+fn is_admitted_selection(scope: &Scope) -> bool {
     let Some(extensions) = scope.extensions.as_ref() else {
         return true;
     };
-    let mut namespaces = extensions.keys();
-    if namespaces.next() != Some(&caller_key()) || namespaces.next().is_some() {
-        return false;
+    let mut bound = false;
+    for (namespace, value) in &extensions.0 {
+        if namespace == &caller_key() {
+            if bound || !is_binding(value) {
+                return false;
+            }
+            bound = true;
+        } else if namespace == &carrier_key() {
+            if !is_carrier(value) {
+                return false;
+            }
+        } else {
+            return false;
+        }
     }
-    let Some(namespace) = extensions.0.get(&caller_key()) else {
-        return false;
-    };
+    bound
+}
+
+/// The caller binding: exactly the three members, each a non-empty plain string.
+fn is_binding(namespace: &Map<String, Value>) -> bool {
     if namespace.len() != BINDING_MEMBERS.len() {
         return false;
     }
@@ -185,7 +211,43 @@ fn is_exact_caller_binding(scope: &Scope) -> bool {
     })
 }
 
-/// The members [`bind_caller`] writes and [`is_exact_caller_binding`] requires, all of them.
+/// The carrier namespace: the closed member set, each member of the shape the protocol adapter
+/// decodes. Values are checked only as far as the shape rules of the namespace go — a layer name,
+/// a handle's fields and a document reference are the adapter's to refuse by name.
+fn is_carrier(namespace: &Map<String, Value>) -> bool {
+    namespace.iter().all(|(member, value)| {
+        if !CARRIER_MEMBERS.contains(&member.as_str()) {
+            return false;
+        }
+        match member.as_str() {
+            "view_levels" => value
+                .as_array()
+                .is_some_and(|layers| layers.iter().all(Value::is_string)),
+            "span_handles" => value
+                .as_array()
+                .is_some_and(|handles| handles.iter().all(Value::is_object)),
+            "document_ref" => value.as_object().is_some_and(|reference| {
+                reference.len() == 2
+                    && reference
+                        .get("collection")
+                        .and_then(Value::as_str)
+                        .is_some_and(|value| !value.is_empty())
+                    && reference
+                        .get("entry_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|value| !value.is_empty())
+            }),
+            _ => false,
+        }
+    })
+}
+
+fn carrier_key() -> ExtensionKey {
+    ExtensionKey::try_from(CARRIER_NAMESPACE)
+        .expect("the carrier namespace matches the extension-key pattern")
+}
+
+/// The members [`bind_caller`] writes and [`is_binding`] requires, all of them.
 const BINDING_MEMBERS: [&str; 3] = [CALLER_MEMBER, TENANT_MEMBER, SESSION_MEMBER];
 
 /// The id prefix the document claim inventory reserves (`tenant-authority.md` §3.3).
@@ -3143,6 +3205,43 @@ mod tests {
                 "an empty session",
                 json!({ "mindcore_caller": binding("p_wren", "acme", "") }),
             ),
+            (
+                "an unknown member inside the carrier namespace",
+                json!({
+                    "mindcore_caller": binding("p_wren", "acme", "1-0"),
+                    "mindcore": { "view_levels": ["l0"], "filters": {} }
+                }),
+            ),
+            (
+                "a carrier layer that is not a string",
+                json!({
+                    "mindcore_caller": binding("p_wren", "acme", "1-0"),
+                    "mindcore": { "view_levels": [0] }
+                }),
+            ),
+            (
+                "a carrier handle that is not an object",
+                json!({
+                    "mindcore_caller": binding("p_wren", "acme", "1-0"),
+                    "mindcore": { "span_handles": ["one"] }
+                }),
+            ),
+            (
+                "a carrier document reference without its entry id",
+                json!({
+                    "mindcore_caller": binding("p_wren", "acme", "1-0"),
+                    "mindcore": { "document_ref": { "collection": "shared:design" } }
+                }),
+            ),
+            (
+                "a carrier document reference with an empty collection",
+                json!({
+                    "mindcore_caller": binding("p_wren", "acme", "1-0"),
+                    "mindcore": {
+                        "document_ref": { "collection": "", "entry_id": "spec.brief" }
+                    }
+                }),
+            ),
         ] {
             assert_refused(&scope_with_extensions(extensions), label);
         }
@@ -3155,6 +3254,20 @@ mod tests {
                 SpokeResult::Ok(())
             ),
             "the binding's own shape is admitted"
+        );
+        assert!(
+            matches!(
+                validate_admission_scope(&scope_with_extensions(json!({
+                    "mindcore_caller": binding("p_wren", "acme", "1-0"),
+                    "mindcore": {
+                        "view_levels": ["l0", "l1"],
+                        "span_handles": [],
+                        "document_ref": { "collection": "shared:design", "entry_id": "spec.brief" }
+                    }
+                }))),
+                SpokeResult::Ok(())
+            ),
+            "the one product namespace is admitted beside the binding"
         );
     }
 

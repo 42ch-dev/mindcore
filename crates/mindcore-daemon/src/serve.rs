@@ -1615,7 +1615,7 @@ mod tests {
     }
 
     /// The always-composed families: the two knowledge flags, `spoke-judgment` (the `deliberate`
-    /// tool carries it) and the four tools the runtime registers itself.
+    /// tool carries it) and the five tools the runtime registers itself.
     fn default_capabilities() -> Vec<String> {
         let mut expected = vec![
             "spoke-judgment".to_string(),
@@ -1624,6 +1624,7 @@ mod tests {
             "tools.mindcore.absorb".to_string(),
             "tools.mindcore.deliberate".to_string(),
             "tools.mindcore.read_cognition".to_string(),
+            "tools.mindcore.read_container_view".to_string(),
             "tools.mindcore.recall_context".to_string(),
         ];
         expected.sort();

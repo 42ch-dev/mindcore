@@ -61,7 +61,7 @@ use spoke_operations::{
     validate_manifest_tools, AdoptionPort, ScopedKnowledgePort, SpokeReject, SpokeRejectCode,
     SpokeResult,
 };
-use spoke_schemas::host_capability_manifest::ToolDescriptor;
+use spoke_schemas::host_capability_manifest::{ExtensionKey, ToolDescriptor};
 use spoke_schemas::{HostCapabilityManifest, Principal, Scope};
 use sqlx::SqlitePool;
 use tokio::runtime::Handle;
@@ -71,7 +71,7 @@ pub use journal::journal_dir;
 pub use mind::{Capture, Deliberation, Mind, Recall};
 pub use mindcore_spoke::Cognition;
 pub use tools::MindProviders;
-use tools::WorkflowTools;
+use tools::{KnowledgeTools, WorkflowTools};
 
 /// The `tools.*` namespace this runtime owns.
 const TOOLS_NAMESPACE: &str = "mindcore";
@@ -91,6 +91,7 @@ const RETIRED_ADOPT_TOOL: &str = "tools.mindcore.adopt";
 /// installation both read — so a tool added there is reserved without touching this filter.
 fn reserved_tools() -> Vec<&'static str> {
     let mut reserved: Vec<&str> = tools::WorkflowTools::advertised_ids();
+    reserved.push(tools::READ_CONTAINER_VIEW);
     reserved.push(RETIRED_ADOPT_TOOL);
     reserved
 }
@@ -215,6 +216,10 @@ impl MindcoreServe {
         let principals = faces.principals;
         let workflows = self.workflows();
         let engine: Arc<dyn MindWorkflows> = workflows.clone();
+        let knowledge_port = faces.knowledge.then(|| {
+            let routed = Arc::new(RoutedKnowledgeStore::new(Arc::clone(&self.tenants)));
+            knowledge_port(&self.tenants, &self.repos, &routed)
+        });
         let mut tools = WorkflowTools::new(
             engine,
             Arc::clone(&principals),
@@ -222,6 +227,16 @@ impl MindcoreServe {
             self.store.pool(),
         )
         .registrations();
+        if let Some(port) = &knowledge_port {
+            tools.extend(
+                KnowledgeTools::new(
+                    Arc::clone(port),
+                    Arc::clone(&principals),
+                    Arc::clone(&faces.principal_tenants),
+                )
+                .registrations(),
+            );
+        }
         let reserved = reserved_tools();
         tools.extend(
             faces
@@ -323,15 +338,16 @@ impl MindcoreServe {
 ///
 /// `session` is the connection's minted id, bound into every request of that connection so a
 /// commit's attribution can name the connection rather than a process-wide value.
-fn scoped_knowledge(
+/// The served knowledge port: the split write boundary over the per-call routed store, wrapped by
+/// the caller-authorizing face. One construction serves every connection and the container tool;
+/// the connection's own scope binding is what distinguishes its requests.
+fn knowledge_port(
     tenants: &Arc<TenantAuthorities>,
     repos: &Arc<TenantRepos>,
-    principals: MemoryAdmission,
     routed: &Arc<RoutedKnowledgeStore>,
-    session: &str,
-) -> Arc<RemoteScopedKnowledgeFace> {
+) -> Arc<MindKnowledgePort> {
     let routed_store: Arc<dyn ScopedKnowledgeBoundary> = routed.clone();
-    let store: Arc<dyn ScopedKnowledgePort + Send + Sync> = Arc::new(MindKnowledgePort::new(
+    Arc::new(MindKnowledgePort::new(
         Arc::clone(tenants),
         Arc::clone(repos),
         Arc::new(SplitKnowledgePort::new(
@@ -340,7 +356,16 @@ fn scoped_knowledge(
             Arc::clone(repos),
         )),
         routed.clone(),
-    ));
+    ))
+}
+
+fn scoped_knowledge(
+    port: Arc<MindKnowledgePort>,
+    principals: MemoryAdmission,
+    tenants: &Arc<TenantAuthorities>,
+    session: &str,
+) -> Arc<RemoteScopedKnowledgeFace> {
+    let store: Arc<dyn ScopedKnowledgePort + Send + Sync> = port;
     let tenant_cache = Arc::clone(tenants);
     let session = session.to_string();
     let admission: ScopedKnowledgeAdmission = Arc::new(move |peer_id, selector| {
@@ -601,7 +626,7 @@ fn admitted_peer(
 /// The admitted scope every served face returns: the Mind the selector names and no other
 /// member. A face adds only its own step — the knowledge face binds the caller, and history and
 /// adoption return it as it is.
-fn base_scope(scope_id: String) -> Scope {
+pub(crate) fn base_scope(scope_id: String) -> Scope {
     Scope {
         cognition: None,
         entry_ids: None,
@@ -822,10 +847,9 @@ impl MindcoreSurface {
             return Arc::clone(&self.memory_ports);
         };
         let knowledge = scoped_knowledge(
-            &faces.tenants,
-            &faces.repos,
+            knowledge_port(&faces.tenants, &faces.repos, &faces.routed),
             Arc::clone(&faces.principals),
-            &faces.routed,
+            &faces.tenants,
             session,
         );
         let history = match faces.history {
@@ -979,6 +1003,17 @@ fn derive_manifest(
             .push(tool.descriptor.capability_id.to_string());
     }
     manifest.tools = tools.iter().map(|tool| tool.descriptor.clone()).collect();
+    if knowledge {
+        // The read carriers are extension maps, so a peer learns which ones this host serves here,
+        // at hello, rather than by probing and telling an omission from a refusal.
+        let key = ExtensionKey::try_from(mindcore_spoke::carrier::NAMESPACE)
+            .expect("the carrier namespace matches the manifest extension pattern");
+        manifest
+            .extensions
+            .entry(key)
+            .or_default()
+            .insert("features".to_owned(), mindcore_spoke::carrier::features());
+    }
     if !tools.is_empty()
         && !manifest
             .namespaces

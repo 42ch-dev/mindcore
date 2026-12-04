@@ -9,6 +9,7 @@
 //! publication phase.
 
 mod admission;
+pub mod carrier;
 mod content;
 mod control;
 mod effects;

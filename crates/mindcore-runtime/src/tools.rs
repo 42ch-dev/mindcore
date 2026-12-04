@@ -10,6 +10,7 @@
 //! kinds. A policy veto carries the host's reason and a deadline its retry class; provider
 //! internals never reach the wire message.
 
+use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -22,7 +23,8 @@ use mindcore_spi::{
     AbsorbCandidateOutcome, ContextPack, DeliberateOutcome, DeliberateRequest, DomainLens,
     Embedder, Evidence, MindCapabilities, MindWorkflows, PolicyHook, Reasoner, SpiError,
 };
-use mindcore_spoke::MemoryAdapter;
+use mindcore_spoke::{carrier, ContainerCursor, MemoryAdapter, MindKnowledgePort};
+use mindcore_sqlite::bind_caller;
 use spoke_connect::remote::{ConnectResponder, MemoryAdmission, ToolHandler};
 use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
 use spoke_schemas::data::cognition::{CognitionReference, CognitionTarget};
@@ -40,6 +42,9 @@ pub const ABSORB: &str = "tools.mindcore.absorb";
 pub const DELIBERATE: &str = "tools.mindcore.deliberate";
 /// Stable capability id of the cognition read.
 pub const READ_COGNITION: &str = "tools.mindcore.read_cognition";
+
+/// The stable capability id of the container view read.
+pub const READ_CONTAINER_VIEW: &str = "tools.mindcore.read_container_view";
 
 /// The provider capabilities a tool call injects into its workflow.
 ///
@@ -223,6 +228,215 @@ impl WorkflowTools {
             handler
         })
     }
+}
+
+/// The knowledge tools: the carrier read a peer calls without a scope op, and the thin serving
+/// path it shares with the workflow tools.
+///
+/// `read_container_view` is the reachable receiver of the container derivation: a document-list
+/// operation cannot select a folder, so the tool names the Mind, the container's canonical path
+/// and the layers it wants. Admission is the knowledge face's own — the peer's principal, its
+/// tenant, the Mind registry row and the caller's live `knowledge_read` grant — and the result is
+/// bounded navigation only, never a child body.
+pub(crate) struct KnowledgeTools {
+    port: Arc<MindKnowledgePort>,
+    principals: MemoryAdmission,
+    principal_tenants: Arc<BTreeMap<String, String>>,
+}
+
+impl KnowledgeTools {
+    pub(crate) fn new(
+        port: Arc<MindKnowledgePort>,
+        principals: MemoryAdmission,
+        principal_tenants: Arc<BTreeMap<String, String>>,
+    ) -> Self {
+        Self {
+            port,
+            principals,
+            principal_tenants,
+        }
+    }
+
+    /// The one served knowledge tool, advertised and installable.
+    pub(crate) fn registrations(&self) -> Vec<ToolRegistration> {
+        vec![self.install(
+            READ_CONTAINER_VIEW,
+            descriptor(
+                READ_CONTAINER_VIEW,
+                "Read one container's bounded L0 card and L1 child navigation.",
+                read_container_view_input(),
+                read_container_view_output(),
+            ),
+        )]
+    }
+
+    fn install(&self, capability_id: &'static str, descriptor: ToolDescriptor) -> ToolRegistration {
+        let port = Arc::clone(&self.port);
+        let principals = Arc::clone(&self.principals);
+        let principal_tenants = Arc::clone(&self.principal_tenants);
+        ToolRegistration::new(descriptor, move |responder| {
+            let session: Weak<ConnectResponder> = Arc::downgrade(responder);
+            let port = Arc::clone(&port);
+            let principals = Arc::clone(&principals);
+            let principal_tenants = Arc::clone(&principal_tenants);
+            let handler: ToolHandler = Arc::new(move |arguments: Value| {
+                let session = session.clone();
+                let port = Arc::clone(&port);
+                let principals = Arc::clone(&principals);
+                let principal_tenants = Arc::clone(&principal_tenants);
+                Box::pin(async move {
+                    let peer_id = match authenticated_peer(&session) {
+                        Ok(peer_id) => peer_id,
+                        Err(reject) => return SpokeResult::Reject(reject),
+                    };
+                    let Some(session_id) = session
+                        .upgrade()
+                        .and_then(|responder| responder.session_id())
+                    else {
+                        return SpokeResult::Reject(not_admitted());
+                    };
+                    let principal = match principals(&peer_id) {
+                        SpokeResult::Ok(principal) => principal,
+                        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                    };
+                    serve_knowledge(
+                        capability_id,
+                        &port,
+                        &principal,
+                        &principal_tenants,
+                        &session_id,
+                        arguments,
+                    )
+                    .await
+                })
+            });
+            handler
+        })
+    }
+}
+
+/// Serve one knowledge tool call for an already authenticated peer.
+async fn serve_knowledge(
+    capability_id: &str,
+    port: &MindKnowledgePort,
+    principal: &Principal,
+    principal_tenants: &BTreeMap<String, String>,
+    session: &str,
+    arguments: Value,
+) -> SpokeResult<Value> {
+    let arguments: ReadContainerViewArguments = match decode(arguments) {
+        Ok(arguments) => arguments,
+        Err(reject) => return SpokeResult::Reject(reject),
+    };
+    let Some(tenant) = principal_tenants.get(principal.principal_id.as_str()) else {
+        return SpokeResult::Reject(not_admitted());
+    };
+    match capability_id {
+        READ_CONTAINER_VIEW => {
+            let mut scope = crate::base_scope(arguments.scope_id);
+            bind_caller(&mut scope, &principal.principal_id, tenant, session);
+            let after = arguments.after.as_ref().map(|cursor| ContainerCursor {
+                canonical_path: cursor.canonical_path.clone(),
+                entry_id: cursor.entry_id.clone(),
+            });
+            carrier::read_container_view(
+                port,
+                &scope,
+                &arguments.path,
+                &arguments.layers,
+                after.as_ref(),
+            )
+            .await
+        }
+        other => SpokeResult::Reject(SpokeReject {
+            code: SpokeRejectCode::InvalidInput,
+            message: format!("unknown mindcore tool {other}"),
+            details: None,
+        }),
+    }
+}
+
+/// The one refusal a tool gives a caller with no admitted tenant or session: no target, no
+/// capability and no principal is named.
+fn not_admitted() -> SpokeReject {
+    SpokeReject {
+        code: SpokeRejectCode::NotAuthorized,
+        message: "the caller is not admitted to this Mind".into(),
+        details: None,
+    }
+}
+
+/// The container read names one Mind — there is no default — a container path and explicit
+/// layers. `l2` is not advertised: a container has no leaf body.
+fn read_container_view_input() -> Value {
+    json!({
+        "$id": "https://mindcore.invalid/schemas/tools/read-container-view.input.schema.json",
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["scope_id", "path", "layers"],
+        "properties": {
+            "scope_id": {
+                "type": "string",
+                "minLength": 1,
+                "description": "The admitted Mind whose collection the container lives in. \
+                                Required: a caller with several Minds has no default."
+            },
+            "path": {
+                "type": "string",
+                "minLength": 1,
+                "description": "The container's canonical path."
+            },
+            "layers": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": true,
+                "items": { "type": "string", "enum": ["l0", "l1"] },
+                "description": "Explicit layers: l0 is the derived card, l1 the bounded direct \
+                                children. l2 is refused — a container has no leaf body."
+            },
+            "after": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["canonical_path", "entry_id"],
+                "description": "The continuation a previous page returned; omit for the first page.",
+                "properties": {
+                    "canonical_path": { "type": "string" },
+                    "entry_id": { "type": "string" }
+                }
+            }
+        }
+    })
+}
+
+fn read_container_view_output() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["layers"],
+        "properties": {
+            "layers": {
+                "type": "array",
+                "items": { "type": "string", "enum": ["l0", "l1"] },
+                "description": "The layers this answer carries."
+            },
+            "card": {
+                "type": "object",
+                "description": "The container's derived L0 card; never a fabricated container \
+                                version or an authorization fingerprint."
+            },
+            "children": {
+                "type": "array",
+                "items": { "type": "object" },
+                "description": "Bounded direct children: id, canonical path, kind and version."
+            },
+            "truncated": { "type": "boolean" },
+            "omitted": { "type": "integer", "minimum": 0 },
+            "continuation": {
+                "type": ["object", "null"],
+                "description": "Both ordering fields of the last emitted child, or null."
+            }
+        }
+    })
 }
 
 /// The authenticated peer of the session a handler was installed on.
@@ -575,6 +789,25 @@ struct EvidenceArgument {
 #[serde(deny_unknown_fields)]
 struct ReadCognitionArguments {
     space_id: String,
+}
+
+/// The container read names one Mind — there is no default — a container path and its layers, and
+/// optionally the continuation a previous page returned.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadContainerViewArguments {
+    scope_id: String,
+    path: String,
+    layers: Vec<String>,
+    #[serde(default)]
+    after: Option<ContainerAfter>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContainerAfter {
+    canonical_path: String,
+    entry_id: String,
 }
 
 fn descriptor(
