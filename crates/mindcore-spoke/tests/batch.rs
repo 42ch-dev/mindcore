@@ -2723,9 +2723,12 @@ mod documents {
         // delivered state in which nothing was published under the operation.
         let store = expect_ok(fixture.repos.for_tenant(TENANT).await, "the store");
         let batch_request_id = batch.request_id(MIND, "").unwrap_ok("digest");
+        let batch_collection =
+            mindcore_sqlite::minds::knowledge_collection_of(&mindcore_base::ids::MindId::new(MIND));
         let lookup = mindcore_spoke::entry::receipt::receipt(
             &fixture.pool,
             &store,
+            &batch_collection,
             PRINCIPAL,
             &batch_request_id,
         )

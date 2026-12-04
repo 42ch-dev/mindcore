@@ -961,8 +961,9 @@ async fn admit_live_reservation(
         ),
         "the replay digest",
     );
+    let collection = fixture.collection();
     let targets = [AdmittedTarget {
-        collection: &fixture.collection(),
+        collection: &collection,
         entry_id: entry.entry_id.as_str(),
         operation: TargetOperation::Create,
     }];
@@ -970,6 +971,7 @@ async fn admit_live_reservation(
         intent::admit(
             &fixture.pool,
             &NewIntent {
+                collection: &collection,
                 principal_id: WRITER,
                 request_id,
                 session_id: SESSION,

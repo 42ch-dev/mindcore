@@ -31,6 +31,7 @@ const MOVES: &str =
 /// One write_intents row's sixteen members, in declared order.
 #[derive(Clone)]
 struct IntentRow {
+    collection: String,
     principal_id: String,
     request_id: String,
     session_id: String,
@@ -50,6 +51,7 @@ struct IntentRow {
 impl Default for IntentRow {
     fn default() -> Self {
         Self {
+            collection: "c1".to_string(),
             principal_id: "p1".to_string(),
             request_id: "r1".to_string(),
             session_id: "s1".to_string(),
@@ -96,11 +98,12 @@ type FindingCase = (
 async fn insert_row(pool: &SqlitePool, row: &IntentRow) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO write_intents (\
-             principal_id, request_id, session_id, request_digest, tool, compiler, targets, \
-             dependencies, state, attempt, attempt_seq, lease_expires_at, receipt, outcomes, \
-             created_at, updated_at\
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'now', 'now')",
+             collection, principal_id, request_id, session_id, request_digest, tool, compiler, \
+             targets, dependencies, state, attempt, attempt_seq, lease_expires_at, receipt, \
+             outcomes, created_at, updated_at\
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'now', 'now')",
     )
+    .bind(&row.collection)
     .bind(&row.principal_id)
     .bind(&row.request_id)
     .bind(&row.session_id)
@@ -182,6 +185,7 @@ async fn every_declared_table_carries_exactly_the_declared_columns() {
         (
             "write_intents",
             vec![
+                "collection",
                 "principal_id",
                 "request_id",
                 "session_id",
@@ -283,6 +287,7 @@ async fn a_repair_after_the_reservation_was_released_still_settles() {
     let settled = settle_intent(
         &db.pool,
         &Settlement {
+            collection: "c1",
             principal_id: "p1",
             request_id: "r1",
             receipt: ReceiptState::Committed,
@@ -1095,6 +1100,10 @@ async fn insert_ops(
     insert_intent(
         pool,
         &NewIntent {
+            collection: targets
+                .first()
+                .map(|target| target.collection.as_str())
+                .unwrap_or("c1"),
             principal_id,
             request_id,
             session_id: "s1",
@@ -1172,6 +1181,7 @@ async fn an_intent_round_trips_and_advances_once() {
     insert_intent(
         &db.pool,
         &NewIntent {
+            collection: "c1",
             principal_id: "p1",
             request_id: "r1",
             session_id: "s1",
@@ -1371,10 +1381,10 @@ async fn a_claim_moves_reserved_to_published_and_releases_only_while_reserved() 
     // A declared target whose reservation vanished is a contradiction, not a success.
     sqlx::query(
         "INSERT INTO write_intents (\
-             principal_id, request_id, session_id, request_digest, tool, compiler, targets, \
-             dependencies, state, attempt, attempt_seq, lease_expires_at, receipt, outcomes, \
-             created_at, updated_at\
-         ) VALUES ('p2', 'r2', 's1', ?, 'knowledge-port', 'canonical-knowledge/2', \
+             collection, principal_id, request_id, session_id, request_digest, tool, compiler, \
+             targets, dependencies, state, attempt, attempt_seq, lease_expires_at, receipt, \
+             outcomes, created_at, updated_at\
+         ) VALUES ('c1', 'p2', 'r2', 's1', ?, 'knowledge-port', 'canonical-knowledge/2', \
                    '[{\"collection\":\"c1\",\"entry_id\":\"spec.never\"}]', '[]', 'staging', \
                    NULL, 0, '2026-11-30T01:00:00Z', NULL, NULL, 'now', 'now')",
     )
@@ -1816,6 +1826,7 @@ async fn the_version_orders_two_documents_in_one_collection_canonically() {
     insert_intent(
         &db.pool,
         &NewIntent {
+            collection: "c1",
             principal_id: "p1",
             request_id: "r1",
             session_id: "s1",

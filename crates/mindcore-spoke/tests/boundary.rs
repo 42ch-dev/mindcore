@@ -77,7 +77,7 @@ fn unexpected_write_declarations(root: &Path) -> Vec<String> {
         ),
         (
             "mindcore-spoke/src/served_knowledge.rs",
-            "put_scoped_knowledge_entry_guarded",
+            "delete_document put_scoped_knowledge_entry_guarded write_receipt",
         ),
         ("mindcore-sqlite/src/repository.rs", "delete_import_chunks insert_export insert_export_chunk insert_import insert_import_chunk insert_space"),
         ("mindcore-sqlite/src/store.rs", "pool"),
@@ -329,8 +329,31 @@ fn kernel_identifiers_and_phase_1a_exclusions() {
                 );
             }
             if ["mindcore-spoke", "mindcore-binding", "mindcore-daemon"].contains(name) {
+                // Wire feature names ride in string literals; the guard bans code identifiers, not
+                // the manifest's declared capability spelling.
+                let without_strings: String = {
+                    let mut out = String::with_capacity(code.len());
+                    let mut in_string = false;
+                    let mut escaped = false;
+                    for character in code.chars() {
+                        if in_string {
+                            if escaped {
+                                escaped = false;
+                            } else if character == '\\' {
+                                escaped = true;
+                            } else if character == '"' {
+                                in_string = false;
+                            }
+                        } else if character == '"' {
+                            in_string = true;
+                        } else {
+                            out.push(character);
+                        }
+                    }
+                    out
+                };
                 let violations = forbidden(
-                    &source,
+                    &without_strings,
                     &["MindFrame", "FrameRequest", "assemble_mind_frame"],
                 );
                 assert!(violations.is_empty(), "{}: {violations:?}", path.display());

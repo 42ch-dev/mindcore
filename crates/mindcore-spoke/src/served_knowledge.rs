@@ -32,7 +32,7 @@ use mindcore_spi::knowledge::{
     ReadBinding, ReadCapabilities, ReadScope, ReadTarget, SearchHit, SectionHandle,
 };
 use mindcore_spi::{RetrievalChannel, RetrievalInput, RetrievalResponse, VisibleSet};
-use mindcore_sqlite::entry::{read_claim, read_intent, Claim, ClaimTarget};
+use mindcore_sqlite::entry::{read_claim, read_intent_in, Claim, ClaimTarget};
 use mindcore_sqlite::retrieval::SqliteRetrieval;
 use mindcore_sqlite::{
     admitted_collections_in, bound_caller, bound_tenant, candidate_versions_in, disclosed_head_in,
@@ -2150,29 +2150,25 @@ impl MindKnowledgePort {
             SpokeResult::Ok(collection) => collection,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let intent =
-            match read_intent(&admitted.authority.pool, &admitted.principal, request_id).await {
-                SpokeResult::Ok(Some(intent)) => intent,
-                SpokeResult::Ok(None) => {
-                    return SpokeResult::Ok(ServedWriteReceipt {
-                        receipt: Receipt::Unknown,
-                        written: false,
-                    })
-                }
-                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-            };
-        // A request recorded under another Mind is not this Mind's: answer exactly what a never-seen
-        // id answers, before any digest is judged, so the lookup cannot distinguish the two.
-        if intent
-            .targets
-            .iter()
-            .any(|target| target.collection != registered)
+        // The lookup is Mind-scoped: a request recorded under another Mind is invisible and answers
+        // exactly what a never-seen id answers, before any digest is judged.
+        let intent = match read_intent_in(
+            &admitted.authority.pool,
+            &registered,
+            &admitted.principal,
+            request_id,
+        )
+        .await
         {
-            return SpokeResult::Ok(ServedWriteReceipt {
-                receipt: Receipt::Unknown,
-                written: false,
-            });
-        }
+            SpokeResult::Ok(Some(intent)) => intent,
+            SpokeResult::Ok(None) => {
+                return SpokeResult::Ok(ServedWriteReceipt {
+                    receipt: Receipt::Unknown,
+                    written: false,
+                })
+            }
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
         if digest.is_some_and(|digest| intent.request_digest != digest) {
             return SpokeResult::Reject(request_digest_mismatch());
         }
@@ -2231,17 +2227,6 @@ impl MindKnowledgePort {
             SpokeResult::Ok(store) => store,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        // The caller's id may already belong to another Mind's operation. The intent key is
-        // principal-wide, so reusing it would let the gate answer that Mind's conflict; instead
-        // this delete runs under an id scoped to this target Mind, and the same retry derives the
-        // same id. A same-Mind intent keeps the caller's id, so its conflict still answers.
-        let request_id = match self
-            .delete_intent_id(&admitted, request_id, &registered)
-            .await
-        {
-            SpokeResult::Ok(request_id) => request_id,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-        };
         let head = match store.head(document).await {
             Ok(head) => head,
             Err(_) => return storage_unavailable(),
@@ -2258,7 +2243,7 @@ impl MindKnowledgePort {
                     &store,
                     document,
                     &registered,
-                    &request_id,
+                    request_id,
                     &digest,
                 )
                 .await
@@ -2274,7 +2259,7 @@ impl MindKnowledgePort {
                 &store,
                 document,
                 &registered,
-                &request_id,
+                request_id,
                 &digest,
             )
             .await
@@ -2295,7 +2280,7 @@ impl MindKnowledgePort {
         let request = crate::entry::gate::GateRequest {
             principal_id: &admitted.principal,
             session_id: &session,
-            request_id: &request_id,
+            request_id,
             request_digest: &digest,
             tool: "spec-delete",
             targets: vec![crate::entry::gate::Target {
@@ -2313,39 +2298,11 @@ impl MindKnowledgePort {
         }
     }
 
-    /// The id this delete runs under: the caller's unless it is already recorded for another Mind.
-    ///
-    /// The intent key is `(principal_id, request_id)` with no Mind of its own, so reusing an id
-    /// recorded under another Mind would make the gate answer that Mind's conflict. A foreign
-    /// intent therefore moves this delete to a deterministic id scoped to the target Mind; a
-    /// same-Mind intent keeps the caller's id, so its digest conflict still answers.
-    async fn delete_intent_id(
-        &self,
-        admitted: &Admitted,
-        request_id: &str,
-        registered: &str,
-    ) -> SpokeResult<String> {
-        let intent =
-            match read_intent(&admitted.authority.pool, &admitted.principal, request_id).await {
-                SpokeResult::Ok(Some(intent)) => intent,
-                SpokeResult::Ok(None) => return SpokeResult::Ok(request_id.to_string()),
-                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-            };
-        if intent
-            .targets
-            .iter()
-            .any(|target| target.collection != registered)
-        {
-            return scoped_delete_id(request_id, registered);
-        }
-        SpokeResult::Ok(request_id.to_string())
-    }
-
     /// The recorded delete one request id already holds, when it names this Mind and this target.
     ///
     /// `None` is a distinct request (a different id): its caller gets the uniform absence or a new
-    /// delete, never the first call's success. The recorded request's Mind and target are checked
-    /// before the digest, so a caller admitted elsewhere cannot distinguish an id there by digest.
+    /// delete, never the first call's success. The intent read is Mind-scoped, so a request id
+    /// recorded under another Mind is invisible here.
     async fn delete_replay(
         &self,
         admitted: &Admitted,
@@ -2355,21 +2312,18 @@ impl MindKnowledgePort {
         request_id: &str,
         digest: &str,
     ) -> SpokeResult<Option<DeletedDocument>> {
-        let intent =
-            match read_intent(&admitted.authority.pool, &admitted.principal, request_id).await {
-                SpokeResult::Ok(Some(intent)) => intent,
-                SpokeResult::Ok(None) => return SpokeResult::Ok(None),
-                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-            };
-        // A request recorded under another Mind is not this Mind's operation: it is the same as a
-        // distinct request here, so the caller gets the uniform absence and no digest oracle.
-        if intent
-            .targets
-            .iter()
-            .any(|target| target.collection != registered)
+        let intent = match read_intent_in(
+            &admitted.authority.pool,
+            registered,
+            &admitted.principal,
+            request_id,
+        )
+        .await
         {
-            return SpokeResult::Ok(None);
-        }
+            SpokeResult::Ok(Some(intent)) => intent,
+            SpokeResult::Ok(None) => return SpokeResult::Ok(None),
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
         if intent.request_digest != digest {
             return SpokeResult::Reject(request_digest_mismatch());
         }
@@ -2467,19 +2421,6 @@ fn document_not_found<T>(document: &DocumentRef) -> SpokeResult<T> {
         ),
         None,
     )
-}
-
-/// A deterministic gate id for a delete whose caller id is recorded under another Mind: derived
-/// from the caller id and the target collection, so every retry of the same delete derives it.
-fn scoped_delete_id(request_id: &str, collection: &str) -> SpokeResult<String> {
-    match crate::policy::digest(&serde_json::json!({
-        "operation": "delete-scope",
-        "request_id": request_id,
-        "collection": collection,
-    })) {
-        Ok(digest) => SpokeResult::Ok(format!("d.{digest}")),
-        Err(reject) => SpokeResult::Reject(reject.into_spoke()),
-    }
 }
 
 /// The delete request's canonical identity: the Mind and the target, never the request id, so the

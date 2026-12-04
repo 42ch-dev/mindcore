@@ -3127,6 +3127,7 @@ mod tests {
             mindcore_sqlite::entry::insert_intent(
                 &db.pool,
                 &mindcore_sqlite::entry::NewIntent {
+                    collection: "mind_wren",
                     principal_id: "prn_a",
                     request_id: "req-swept",
                     session_id: "session-1",

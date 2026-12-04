@@ -32,7 +32,7 @@ use chrono::{SecondsFormat, Utc};
 use mindcore_knowledge::store::{operation_id, AttemptState, GitDocumentStore, OperationId};
 use mindcore_spi::knowledge::{AttemptCredential, DocumentRef, DocumentStore, KnowledgeError};
 use mindcore_sqlite::entry::{
-    expired_intents_after, read_claim, read_intent, ClaimState, IntentState, WriteIntent,
+    expired_intents_after, read_claim, read_intent_in, ClaimState, IntentState, WriteIntent,
 };
 use mindcore_sqlite::TenantAuthorities;
 use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
@@ -227,16 +227,23 @@ impl Sweeper {
         // The budget pays for release attempts, not for reads: a row skipped as busy is retried on
         // the next pass and does not starve the rows behind it (§5.4). The keyset cursor is the
         // total order the selection already uses.
-        let mut cursor: Option<(String, String, String)> = None;
+        let mut cursor: Option<(String, String, String, String)> = None;
         let mut handled = 0usize;
         while handled < self.pass_budget {
             let remaining = i64::try_from(self.pass_budget - handled).unwrap_or(i64::MAX);
             let rows = match expired_intents_after(
                 &db.pool,
                 &now,
-                cursor.as_ref().map(|(lease, principal, request)| {
-                    (lease.as_str(), principal.as_str(), request.as_str())
-                }),
+                cursor
+                    .as_ref()
+                    .map(|(lease, collection, principal, request)| {
+                        (
+                            lease.as_str(),
+                            collection.as_str(),
+                            principal.as_str(),
+                            request.as_str(),
+                        )
+                    }),
                 remaining,
             )
             .await
@@ -247,18 +254,24 @@ impl Sweeper {
             if rows.is_empty() {
                 break;
             }
-            for (principal_id, request_id, _, lease_expires_at) in rows {
+            for (collection, principal_id, request_id, _, lease_expires_at) in rows {
                 // A stop that lands mid-pass ends it here, after the row in flight: an
                 // unreleasable backlog must not hold the shutdown join open (§5.4, QC3-P2-3).
                 if stop() {
                     return Ok(());
                 }
-                cursor = Some((lease_expires_at, principal_id.clone(), request_id.clone()));
-                let observed = match read_intent(&db.pool, &principal_id, &request_id).await {
-                    SpokeResult::Ok(Some(observed)) => observed,
-                    SpokeResult::Ok(None) => continue,
-                    SpokeResult::Reject(reject) => return Err(reject),
-                };
+                cursor = Some((
+                    lease_expires_at,
+                    collection.clone(),
+                    principal_id.clone(),
+                    request_id.clone(),
+                ));
+                let observed =
+                    match read_intent_in(&db.pool, &collection, &principal_id, &request_id).await {
+                        SpokeResult::Ok(Some(observed)) => observed,
+                        SpokeResult::Ok(None) => continue,
+                        SpokeResult::Reject(reject) => return Err(reject),
+                    };
                 // Selection and read are two statements; a retry may have advanced the row in
                 // between. The advanced row's lease is in the future, so its new attempt is not
                 // this pass's to revoke.
@@ -267,7 +280,10 @@ impl Sweeper {
                 }
                 // The decided-batch skip is a ref read, not the store's refusal text: a decision
                 // this request owns is settled by a later pass and is never released (§5.2 step 3).
-                let operation = match operation_id(&principal_id, &request_id) {
+                let operation = match operation_id(
+                    &principal_id,
+                    &super::intent::operation_request_id(&collection, &request_id),
+                ) {
                     Ok(operation) => operation,
                     Err(error) => {
                         return Err(internal(format!(
@@ -1049,7 +1065,11 @@ mod tests {
     }
 
     fn operation(principal_id: &str, request_id: &str) -> OperationId {
-        operation_id(principal_id, request_id).expect("the operation id")
+        operation_id(
+            principal_id,
+            &super::intent::operation_request_id(COLLECTION, request_id),
+        )
+        .expect("the operation id")
     }
 
     async fn admit(
@@ -1088,6 +1108,7 @@ mod tests {
             })
             .collect();
         let intent = NewIntent {
+            collection: COLLECTION,
             principal_id,
             request_id,
             session_id: "session-7",
@@ -1167,7 +1188,7 @@ mod tests {
 
     async fn read_row(db: &TenantDb, principal_id: &str, request_id: &str) -> WriteIntent {
         expect_ok(
-            read_intent(&db.pool, principal_id, request_id).await,
+            read_intent_in(&db.pool, COLLECTION, principal_id, request_id).await,
             "the write intent",
         )
         .expect("the write intent exists")
@@ -1267,7 +1288,14 @@ mod tests {
         );
         assert_eq!(
             expect_ok(
-                receipt(&tenant.db.pool, &tenant.store, PRINCIPAL, "req-one").await,
+                receipt(
+                    &tenant.db.pool,
+                    &tenant.store,
+                    COLLECTION,
+                    PRINCIPAL,
+                    "req-one"
+                )
+                .await,
                 "the receipt"
             ),
             Receipt::Unknown,
@@ -1528,7 +1556,14 @@ mod tests {
         );
         assert!(matches!(
             expect_ok(
-                receipt(&tenant.db.pool, &tenant.store, PRINCIPAL, "req-batch").await,
+                receipt(
+                    &tenant.db.pool,
+                    &tenant.store,
+                    COLLECTION,
+                    PRINCIPAL,
+                    "req-batch"
+                )
+                .await,
                 "the receipt"
             ),
             Receipt::Committed(_)
@@ -1810,7 +1845,14 @@ mod tests {
         );
         assert!(matches!(
             expect_ok(
-                receipt(&tenant.db.pool, &tenant.store, PRINCIPAL, "req-crash").await,
+                receipt(
+                    &tenant.db.pool,
+                    &tenant.store,
+                    COLLECTION,
+                    PRINCIPAL,
+                    "req-crash"
+                )
+                .await,
                 "the receipt"
             ),
             Receipt::Committed(_)
@@ -1967,7 +2009,7 @@ mod tests {
         assert!(
             matches!(
                 expect_ok(
-                    receipt(&tenant.db.pool, &tenant.store, PRINCIPAL, "req-late").await,
+                    receipt(&tenant.db.pool, &tenant.store, COLLECTION, PRINCIPAL, "req-late").await,
                     "the receipt"
                 ),
                 Receipt::Committed(ref outcomes)
@@ -2049,7 +2091,7 @@ mod tests {
         assert!(
             matches!(
                 expect_ok(
-                    receipt(&tenant.db.pool, &tenant.store, PRINCIPAL, "req-window").await,
+                    receipt(&tenant.db.pool, &tenant.store, COLLECTION, PRINCIPAL, "req-window").await,
                     "the receipt"
                 ),
                 Receipt::Committed(ref outcomes)
@@ -2296,7 +2338,14 @@ mod tests {
 
         // A read now answers from the receipt this pass wrote; nothing is left for a second pass.
         let answered = expect_ok(
-            receipt(&tenant.db.pool, &tenant.store, PRINCIPAL, "req-orphan").await,
+            receipt(
+                &tenant.db.pool,
+                &tenant.store,
+                COLLECTION,
+                PRINCIPAL,
+                "req-orphan",
+            )
+            .await,
             "the receipt read",
         );
         let outcomes = match answered {
@@ -2418,7 +2467,7 @@ mod tests {
         assert!(
             matches!(
                 expect_ok(
-                    receipt(&tenant.db.pool, &tenant.store, PRINCIPAL, "req-v1").await,
+                    receipt(&tenant.db.pool, &tenant.store, COLLECTION, PRINCIPAL, "req-v1").await,
                     "the receipt"
                 ),
                 Receipt::Committed(ref outcomes)
@@ -2518,7 +2567,7 @@ mod tests {
         assert!(
             matches!(
                 expect_ok(
-                    receipt(&tenant.db.pool, &tenant.store, PRINCIPAL, "req-head").await,
+                    receipt(&tenant.db.pool, &tenant.store, COLLECTION, PRINCIPAL, "req-head").await,
                     "the receipt"
                 ),
                 Receipt::Committed(ref outcomes)
@@ -2730,7 +2779,14 @@ mod tests {
         }
         // Capture the read's result before releasing the pass: an assertion fired while the
         // blocked thread still waits would hang the suite instead of failing.
-        let answered = receipt(&tenant.db.pool, &tenant.store, PRINCIPAL, "req-race").await;
+        let answered = receipt(
+            &tenant.db.pool,
+            &tenant.store,
+            COLLECTION,
+            PRINCIPAL,
+            "req-race",
+        )
+        .await;
         gate::release(&key);
         let answered = expect_ok(answered, "the concurrent read");
         assert!(

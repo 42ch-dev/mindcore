@@ -36,13 +36,16 @@ use mindcore_knowledge::store::{
 };
 use mindcore_spi::knowledge::{DocumentRef, KnowledgeError};
 use mindcore_sqlite::entry::{
-    read_intent, read_staged_commits, settle_intent, ClaimTarget, FindingRow, ReceiptState,
+    read_intent_in, read_staged_commits, settle_intent, ClaimTarget, FindingRow, ReceiptState,
     Settlement, WriteIntent,
 };
 use serde::{Deserialize, Serialize};
 
 use spoke_operations::{spoke_reject, SpokeReject, SpokeRejectCode, SpokeResult};
 use sqlx::SqlitePool;
+
+#[cfg(test)]
+use mindcore_sqlite::entry::read_intent;
 
 use super::deps;
 
@@ -92,10 +95,11 @@ pub enum Receipt {
 pub async fn receipt(
     pool: &SqlitePool,
     store: &GitDocumentStore,
+    collection: &str,
     principal_id: &str,
     request_id: &str,
 ) -> SpokeResult<Receipt> {
-    match receipt_with(pool, store, principal_id, request_id).await {
+    match receipt_with(pool, store, collection, principal_id, request_id).await {
         SpokeResult::Ok((answer, _)) => SpokeResult::Ok(answer),
         SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
     }
@@ -109,12 +113,14 @@ pub async fn receipt(
 pub async fn receipt_with(
     pool: &SqlitePool,
     store: &GitDocumentStore,
+    collection: &str,
     principal_id: &str,
     request_id: &str,
 ) -> SpokeResult<(Receipt, bool)> {
-    // 1. The intent row for this principal's request. An absent key is unknown before the store is
-    //    consulted at all: another principal's records under the same id are not this request's.
-    let intent = ok!(read_intent(pool, principal_id, request_id).await);
+    // 1. The intent row for this principal's request in this Mind. An absent key is unknown before
+    //    the store is consulted at all: another principal's records, and another Mind's row under
+    //    the same id, are not this request's.
+    let intent = ok!(read_intent_in(pool, collection, principal_id, request_id).await);
     let Some(intent) = intent else {
         return SpokeResult::Ok((Receipt::Unknown, false));
     };
@@ -140,7 +146,11 @@ pub(crate) async fn receipt_of(
         return SpokeResult::Ok((answer(stored, ok!(stored_outcomes(intent))), false));
     }
 
-    let operation = ok!(operation(&intent.principal_id, &intent.request_id));
+    let operation = ok!(operation(
+        &intent.principal_id,
+        &intent.collection,
+        &intent.request_id,
+    ));
 
     // 3. The transient facts are read first, then the monotone ones, then the row again (§2.2,
     //    "The monotone facts are read last, and after the marker"): a settlement that lands before
@@ -192,7 +202,13 @@ pub(crate) async fn receipt_of(
     //    attempt can be empty for a request whose newest attempt is between the install and the
     //    insert. The closing row read is the guard: the same `attempt_seq` proves that no newer
     //    attempt existed at any read this call made, so no candidate could be inserted unseen.
-    let closing = ok!(read_intent(pool, &intent.principal_id, &intent.request_id).await);
+    let closing = ok!(read_intent_in(
+        pool,
+        &intent.collection,
+        &intent.principal_id,
+        &intent.request_id,
+    )
+    .await);
     if closing.map(|row| row.attempt_seq) != Some(intent.attempt_seq) {
         return SpokeResult::Ok((Receipt::InFlight, false));
     }
@@ -453,8 +469,11 @@ fn created_at_seconds(intent: &WriteIntent) -> SpokeResult<i64> {
 }
 
 /// The principal-qualified operation id every store lookup is addressed by (§2.5).
-fn operation(principal_id: &str, request_id: &str) -> SpokeResult<OperationId> {
-    match operation_id(principal_id, request_id) {
+fn operation(principal_id: &str, collection: &str, request_id: &str) -> SpokeResult<OperationId> {
+    match operation_id(
+        principal_id,
+        &super::intent::operation_request_id(collection, request_id),
+    ) {
         Ok(operation) => SpokeResult::Ok(operation),
         Err(error) => spoke_reject(
             SpokeRejectCode::InternalError,
@@ -507,6 +526,7 @@ async fn repair(
     let wrote = ok!(settle_intent(
         pool,
         &Settlement {
+            collection: &intent.collection,
             principal_id: &intent.principal_id,
             request_id: &intent.request_id,
             receipt: state,
@@ -694,6 +714,7 @@ mod tests {
             })
             .collect();
         let intent = mindcore_sqlite::entry::NewIntent {
+            collection: COLLECTION,
             principal_id: PRINCIPAL,
             request_id,
             session_id: "session-7",
@@ -844,7 +865,10 @@ mod tests {
         assert_eq!(advanced, Some(1));
         let a = stage(&fixture.store, &attempt, "spec.a", request_id, "a").await;
         let b = stage(&fixture.store, &attempt, "spec.b", request_id, "b").await;
-        let operation = match operation_id(PRINCIPAL, request_id) {
+        let operation = match operation_id(
+            PRINCIPAL,
+            &crate::entry::intent::operation_request_id(COLLECTION, request_id),
+        ) {
             Ok(operation) => operation,
             Err(error) => panic!("operation id: {error}"),
         };
@@ -888,7 +912,7 @@ mod tests {
                 .enable_all()
                 .build()
                 .expect("runtime");
-            runtime.block_on(receipt_with(&pool, &store, PRINCIPAL, request))
+            runtime.block_on(receipt_with(&pool, &store, COLLECTION, PRINCIPAL, request))
         });
 
         gate::wait_until_parked(&key);
@@ -933,7 +957,7 @@ mod tests {
                 .enable_all()
                 .build()
                 .expect("runtime");
-            runtime.block_on(receipt_with(&pool, &store, PRINCIPAL, request))
+            runtime.block_on(receipt_with(&pool, &store, COLLECTION, PRINCIPAL, request))
         });
 
         gate::wait_until_parked(&key);
@@ -953,7 +977,14 @@ mod tests {
 
         // The next call reads the record and is the one that settles.
         let (answer, written) = expect_ok(
-            receipt_with(&fixture.db.pool, &fixture.store, PRINCIPAL, request).await,
+            receipt_with(
+                &fixture.db.pool,
+                &fixture.store,
+                COLLECTION,
+                PRINCIPAL,
+                request,
+            )
+            .await,
             "the next read",
         );
         assert_eq!(
@@ -1009,7 +1040,14 @@ mod tests {
         fixture.store.discard(&first).await.expect("the revocation");
 
         let answer = expect_ok(
-            receipt(&fixture.db.pool, &fixture.store, PRINCIPAL, REQUEST).await,
+            receipt(
+                &fixture.db.pool,
+                &fixture.store,
+                COLLECTION,
+                PRINCIPAL,
+                REQUEST,
+            )
+            .await,
             "the receipt",
         );
         assert_ne!(answer, Receipt::Unknown);
@@ -1086,7 +1124,14 @@ mod tests {
 
         assert_eq!(
             expect_ok(
-                receipt(&fixture.db.pool, &fixture.store, PRINCIPAL, REQUEST).await,
+                receipt(
+                    &fixture.db.pool,
+                    &fixture.store,
+                    COLLECTION,
+                    PRINCIPAL,
+                    REQUEST
+                )
+                .await,
                 "the receipt"
             ),
             Receipt::InFlight,
@@ -1115,7 +1160,15 @@ mod tests {
             .expect("the revocation");
 
         assert_eq!(
-            match receipt(&fixture.db.pool, &fixture.store, PRINCIPAL, REQUEST).await {
+            match receipt(
+                &fixture.db.pool,
+                &fixture.store,
+                COLLECTION,
+                PRINCIPAL,
+                REQUEST
+            )
+            .await
+            {
                 SpokeResult::Ok(value) => value,
                 SpokeResult::Reject(reject) => panic!("receipt: {reject:?}"),
             },
@@ -1130,6 +1183,7 @@ mod tests {
     #[test]
     fn a_settled_record_with_an_unpublished_target_answers_incomplete() {
         let intent = WriteIntent {
+            collection: COLLECTION.to_string(),
             principal_id: PRINCIPAL.to_string(),
             request_id: REQUEST.to_string(),
             session_id: "session-7".to_string(),

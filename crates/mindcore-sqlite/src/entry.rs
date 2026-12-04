@@ -140,6 +140,8 @@ impl ReceiptState {
 /// One stored intent, as the orchestrator and the sweeper read it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WriteIntent {
+    /// The Mind the write targets; part of the intent's key.
+    pub collection: String,
     pub principal_id: String,
     pub request_id: String,
     pub session_id: String,
@@ -164,6 +166,8 @@ pub struct WriteIntent {
 /// `targets` carries each target with the operation the gate resolved for it, so an update or a
 /// delete of a published document is admitted while a create racing for one is refused.
 pub struct NewIntent<'a> {
+    /// The Mind the write targets; one intent is one Mind's operation.
+    pub collection: &'a str,
     pub principal_id: &'a str,
     pub request_id: &'a str,
     pub session_id: &'a str,
@@ -365,11 +369,12 @@ pub async fn insert_intent_row(
     let now = now_stamp();
     let inserted = sqlx::query(
         "INSERT INTO write_intents (\
-             principal_id, request_id, session_id, request_digest, tool, compiler, targets, \
-             dependencies, state, attempt, attempt_seq, lease_expires_at, receipt, outcomes, \
-             created_at, updated_at\
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'staging', NULL, 0, ?, NULL, NULL, ?, ?)",
+             collection, principal_id, request_id, session_id, request_digest, tool, compiler, \
+             targets, dependencies, state, attempt, attempt_seq, lease_expires_at, receipt, \
+             outcomes, created_at, updated_at\
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'staging', NULL, 0, ?, NULL, NULL, ?, ?)",
     )
+    .bind(intent.collection)
     .bind(intent.principal_id)
     .bind(intent.request_id)
     .bind(intent.session_id)
@@ -416,13 +421,23 @@ pub async fn advance_intent(
     lease_expires_at: &str,
     targets: &[AdmittedTarget<'_>],
 ) -> SpokeResult<Option<i64>> {
+    let Some(collection) = targets.first().map(|target| target.collection) else {
+        return refusal(
+            SpokeRejectCode::InvalidInput,
+            DOCUMENT_REF_MISMATCH,
+            "the retry names no target",
+        );
+    };
     let mut tx = ok!(begin(pool, "the attempt transaction").await);
-    let Some(declared) = (ok!(read_intent_targets(&mut tx, principal_id, request_id).await)) else {
+    let Some(declared) =
+        (ok!(read_intent_targets(&mut tx, collection, principal_id, request_id).await))
+    else {
         return SpokeResult::Ok(None);
     };
     ok!(same_targets(&declared, targets));
     let advanced = ok!(advance_intent_row(
         &mut tx,
+        collection,
         principal_id,
         request_id,
         expected_attempt_seq,
@@ -456,12 +471,15 @@ pub async fn advance_intent(
 /// `json_array_length(targets) > 0` — so a stored empty list is an error, not a mismatch.
 async fn read_intent_targets(
     conn: &mut SqliteConnection,
+    collection: &str,
     principal_id: &str,
     request_id: &str,
 ) -> SpokeResult<Option<Vec<IntentTarget>>> {
     let declared: Result<Option<String>, sqlx::Error> = sqlx::query_scalar(
-        "SELECT targets FROM write_intents WHERE principal_id = ? AND request_id = ?",
+        "SELECT targets FROM write_intents \
+         WHERE collection = ? AND principal_id = ? AND request_id = ?",
     )
+    .bind(collection)
     .bind(principal_id)
     .bind(request_id)
     .fetch_optional(&mut *conn)
@@ -509,6 +527,7 @@ fn same_targets(declared: &[IntentTarget], requested: &[AdmittedTarget<'_>]) -> 
 /// otherwise leave the integer domain, which SQLite would store as a `REAL` the `CHECK` admits.
 pub async fn advance_intent_row(
     conn: &mut SqliteConnection,
+    collection: &str,
     principal_id: &str,
     request_id: &str,
     expected_attempt_seq: i64,
@@ -526,13 +545,14 @@ pub async fn advance_intent_row(
         "UPDATE write_intents \
          SET state = 'staging', attempt = ?, attempt_seq = ?, \
              lease_expires_at = ?, updated_at = ? \
-         WHERE principal_id = ? AND request_id = ? \
+         WHERE collection = ? AND principal_id = ? AND request_id = ? \
            AND state <> 'settled' AND attempt_seq = ?",
     )
     .bind(attempt)
     .bind(next)
     .bind(lease_expires_at)
     .bind(now_stamp())
+    .bind(collection)
     .bind(principal_id)
     .bind(request_id)
     .bind(expected_attempt_seq)
@@ -545,17 +565,53 @@ pub async fn advance_intent_row(
     }
 }
 
+/// Read one intent by its Mind-scoped key, or `None` when this Mind holds no row.
+///
+/// A request id recorded under another Mind is invisible: the caller's own id is not an oracle for
+/// another Mind's operation, and the two may coexist as independent writes.
+pub async fn read_intent_in(
+    pool: &SqlitePool,
+    collection: &str,
+    principal_id: &str,
+    request_id: &str,
+) -> SpokeResult<Option<WriteIntent>> {
+    let row = sqlx::query(
+        "SELECT collection, principal_id, request_id, session_id, request_digest, tool, compiler, \
+                targets, dependencies, state, attempt, attempt_seq, lease_expires_at, receipt, \
+                outcomes, created_at, updated_at \
+         FROM write_intents WHERE collection = ? AND principal_id = ? AND request_id = ?",
+    )
+    .bind(collection)
+    .bind(principal_id)
+    .bind(request_id)
+    .fetch_optional(pool)
+    .await;
+    let row = match row {
+        Ok(row) => row,
+        Err(error) => return storage("the write intent could not be read", &error),
+    };
+    let Some(row) = row else {
+        return SpokeResult::Ok(None);
+    };
+    match decode_intent(&row) {
+        SpokeResult::Ok(intent) => SpokeResult::Ok(Some(intent)),
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
+}
+
 /// Read one intent by its key, or `None` when the key holds no row.
 pub async fn read_intent(
     pool: &SqlitePool,
     principal_id: &str,
     request_id: &str,
 ) -> SpokeResult<Option<WriteIntent>> {
+    // Unscoped compatibility read: one row for a single-Mind database. Production paths decide a
+    // write through [`read_intent_in`], which filters by the target Mind.
     let row = sqlx::query(
-        "SELECT principal_id, request_id, session_id, request_digest, tool, compiler, targets, \
-                dependencies, state, attempt, attempt_seq, lease_expires_at, receipt, outcomes, \
-                created_at, updated_at \
-         FROM write_intents WHERE principal_id = ? AND request_id = ?",
+        "SELECT collection, principal_id, request_id, session_id, request_digest, tool, compiler, \
+                targets, dependencies, state, attempt, attempt_seq, lease_expires_at, receipt, \
+                outcomes, created_at, updated_at \
+         FROM write_intents WHERE principal_id = ? AND request_id = ? LIMIT 1",
     )
     .bind(principal_id)
     .bind(request_id)
@@ -592,11 +648,15 @@ pub async fn record_staged_commits(
     attempt_seq: i64,
     commits: &[StagedCommit],
 ) -> SpokeResult<bool> {
+    let Some(collection) = commits.first().map(|commit| commit.collection.as_str()) else {
+        return SpokeResult::Ok(true);
+    };
     let mut tx = ok!(begin(pool, "the witness transaction").await);
     let current: Result<Option<i64>, sqlx::Error> = sqlx::query_scalar(
-        "SELECT attempt_seq FROM write_intents WHERE principal_id = ? AND request_id = ? \
-         AND state = 'staging'",
+        "SELECT attempt_seq FROM write_intents \
+         WHERE collection = ? AND principal_id = ? AND request_id = ? AND state = 'staging'",
     )
+    .bind(collection)
     .bind(principal_id)
     .bind(request_id)
     .fetch_optional(&mut *tx)
@@ -683,18 +743,21 @@ pub async fn expired_intents(
     pool: &SqlitePool,
     now: &str,
     limit: i64,
-) -> SpokeResult<Vec<(String, String, Option<String>)>> {
+) -> SpokeResult<Vec<(String, String, String, Option<String>)>> {
     match expired_intents_after(pool, now, None, limit).await {
         SpokeResult::Ok(rows) => SpokeResult::Ok(
             rows.into_iter()
-                .map(|(principal_id, request_id, attempt, _)| (principal_id, request_id, attempt))
+                .map(|(collection, principal_id, request_id, attempt, _)| {
+                    (collection, principal_id, request_id, attempt)
+                })
                 .collect(),
         ),
         SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
     }
 }
 
-/// Expired `staging` intents after `after` in the total `(lease, principal, request)` order.
+/// Expired `staging` intents after `after` in the total `(lease, collection, principal, request)`
+/// order.
 ///
 /// The tuple carries `lease_expires_at` back so the caller can use the row it just read as the
 /// next keyset cursor. A busy row a sweep skips does not consume its budget, and this is how the
@@ -702,39 +765,50 @@ pub async fn expired_intents(
 pub async fn expired_intents_after(
     pool: &SqlitePool,
     now: &str,
-    after: Option<(&str, &str, &str)>,
+    after: Option<(&str, &str, &str, &str)>,
     limit: i64,
-) -> SpokeResult<Vec<(String, String, Option<String>, String)>> {
-    let rows =
-        match after {
-            Some((lease, principal_id, request_id)) => sqlx::query(
-                "SELECT principal_id, request_id, attempt, lease_expires_at FROM write_intents \
+) -> SpokeResult<Vec<(String, String, String, Option<String>, String)>> {
+    let rows = match after {
+        Some((lease, collection, principal_id, request_id)) => {
+            sqlx::query(
+                "SELECT collection, principal_id, request_id, attempt, lease_expires_at \
+                 FROM write_intents \
              WHERE state = 'staging' AND lease_expires_at <= ? \
                AND (lease_expires_at > ? \
-                    OR (lease_expires_at = ? AND principal_id > ?) \
-                    OR (lease_expires_at = ? AND principal_id = ? AND request_id > ?)) \
-             ORDER BY lease_expires_at, principal_id, request_id LIMIT ?",
+                    OR (lease_expires_at = ? AND collection > ?) \
+                    OR (lease_expires_at = ? AND collection = ? AND principal_id > ?) \
+                    OR (lease_expires_at = ? AND collection = ? AND principal_id = ? \
+                        AND request_id > ?)) \
+             ORDER BY lease_expires_at, collection, principal_id, request_id LIMIT ?",
             )
             .bind(now)
             .bind(lease)
             .bind(lease)
+            .bind(collection)
+            .bind(lease)
+            .bind(collection)
             .bind(principal_id)
             .bind(lease)
+            .bind(collection)
             .bind(principal_id)
             .bind(request_id)
             .bind(limit)
             .fetch_all(pool)
-            .await,
-            None => sqlx::query(
-                "SELECT principal_id, request_id, attempt, lease_expires_at FROM write_intents \
+            .await
+        }
+        None => {
+            sqlx::query(
+                "SELECT collection, principal_id, request_id, attempt, lease_expires_at \
+                 FROM write_intents \
              WHERE state = 'staging' AND lease_expires_at <= ? \
-             ORDER BY lease_expires_at, principal_id, request_id LIMIT ?",
+             ORDER BY lease_expires_at, collection, principal_id, request_id LIMIT ?",
             )
             .bind(now)
             .bind(limit)
             .fetch_all(pool)
-            .await,
-        };
+            .await
+        }
+    };
     match rows {
         Ok(rows) => SpokeResult::Ok(
             rows.iter()
@@ -742,8 +816,9 @@ pub async fn expired_intents_after(
                     (
                         row.get::<String, _>(0),
                         row.get::<String, _>(1),
-                        row.get::<Option<String>, _>(2),
-                        row.get::<String, _>(3),
+                        row.get::<String, _>(2),
+                        row.get::<Option<String>, _>(3),
+                        row.get::<String, _>(4),
                     )
                 })
                 .collect(),
@@ -909,8 +984,10 @@ pub async fn publish_claim_row(
     target: &ClaimTarget<'_>,
 ) -> SpokeResult<()> {
     let declared: Result<Option<String>, sqlx::Error> = sqlx::query_scalar(
-        "SELECT targets FROM write_intents WHERE principal_id = ? AND request_id = ?",
+        "SELECT targets FROM write_intents \
+         WHERE collection = ? AND principal_id = ? AND request_id = ?",
     )
+    .bind(target.collection)
     .bind(principal_id)
     .bind(request_id)
     .fetch_optional(&mut *conn)
@@ -990,9 +1067,18 @@ pub async fn release_claims(
     expected_attempt_seq: i64,
     targets: &[ClaimTarget<'_>],
 ) -> SpokeResult<bool> {
+    let Some(collection) = targets.first().map(|target| target.collection) else {
+        return SpokeResult::Ok(false);
+    };
     let mut tx = ok!(begin(pool, "the release transaction").await);
-    let released =
-        ok!(release_intent_row(&mut tx, principal_id, request_id, expected_attempt_seq).await);
+    let released = ok!(release_intent_row(
+        &mut tx,
+        collection,
+        principal_id,
+        request_id,
+        expected_attempt_seq,
+    )
+    .await);
     if released {
         ok!(release_claim_rows(&mut tx, principal_id, request_id, targets).await);
     }
@@ -1003,16 +1089,18 @@ pub async fn release_claims(
 /// Release one intent, inside the caller's transaction, guarded by the attempt the caller read.
 pub async fn release_intent_row(
     conn: &mut SqliteConnection,
+    collection: &str,
     principal_id: &str,
     request_id: &str,
     expected_attempt_seq: i64,
 ) -> SpokeResult<bool> {
     let released = sqlx::query(
         "UPDATE write_intents SET state = 'released', updated_at = ? \
-         WHERE principal_id = ? AND request_id = ? \
+         WHERE collection = ? AND principal_id = ? AND request_id = ? \
            AND state = 'staging' AND attempt_seq = ?",
     )
     .bind(now_stamp())
+    .bind(collection)
     .bind(principal_id)
     .bind(request_id)
     .bind(expected_attempt_seq)
@@ -1093,6 +1181,8 @@ pub struct FindingRow<'a> {
 /// transaction opened (`tenant-authority.md` §2.1): I2 receives data and performs no Git call. An
 /// empty `moves` writes no finding.
 pub struct Settlement<'a> {
+    /// The Mind the settled write targets.
+    pub collection: &'a str,
     pub principal_id: &'a str,
     pub request_id: &'a str,
     pub receipt: ReceiptState,
@@ -1124,9 +1214,11 @@ pub struct Settlement<'a> {
 /// be wrong either way. Refusing instead would turn the one repair path into a permanent rejection
 /// of a write whose evidence is already durable.
 pub async fn settle_intent(pool: &SqlitePool, settlement: &Settlement<'_>) -> SpokeResult<bool> {
+    let collection = settlement.collection;
     let mut tx = ok!(begin(pool, "the receipt transaction").await);
     let settled = ok!(settle_intent_row(
         &mut tx,
+        collection,
         settlement.principal_id,
         settlement.request_id,
         settlement.receipt,
@@ -1202,6 +1294,7 @@ async fn repair_claim_row(
 /// so a repair never moves a receipt and never rewrites the column that records when it did.
 pub async fn settle_intent_row(
     conn: &mut SqliteConnection,
+    collection: &str,
     principal_id: &str,
     request_id: &str,
     receipt: ReceiptState,
@@ -1213,11 +1306,12 @@ pub async fn settle_intent_row(
     };
     let settled = sqlx::query(
         "UPDATE write_intents SET state = 'settled', receipt = ?, outcomes = ?, updated_at = ? \
-         WHERE principal_id = ? AND request_id = ? AND state <> 'settled'",
+         WHERE collection = ? AND principal_id = ? AND request_id = ? AND state <> 'settled'",
     )
     .bind(receipt)
     .bind(outcomes)
     .bind(now_stamp())
+    .bind(collection)
     .bind(principal_id)
     .bind(request_id)
     .execute(&mut *conn)
@@ -1469,11 +1563,11 @@ fn encode_dependencies(dependencies: &[Dependency]) -> SpokeResult<String> {
 }
 
 fn decode_intent(row: &sqlx::sqlite::SqliteRow) -> SpokeResult<WriteIntent> {
-    let state: String = row.get(8);
+    let state: String = row.get(9);
     let Some(state) = IntentState::parse(&state) else {
         return corrupt("state", &state);
     };
-    let receipt: Option<String> = row.get(12);
+    let receipt: Option<String> = row.get(13);
     let receipt = match receipt {
         Some(receipt) => match ReceiptState::parse(&receipt) {
             Some(parsed) => Some(parsed),
@@ -1481,27 +1575,28 @@ fn decode_intent(row: &sqlx::sqlite::SqliteRow) -> SpokeResult<WriteIntent> {
         },
         None => None,
     };
-    let targets: String = row.get(6);
+    let targets: String = row.get(7);
     let targets = ok!(decode_json("targets", &targets));
-    let dependencies: String = row.get(7);
+    let dependencies: String = row.get(8);
     let dependencies = ok!(decode_json("dependencies", &dependencies));
     SpokeResult::Ok(WriteIntent {
-        principal_id: row.get(0),
-        request_id: row.get(1),
-        session_id: row.get(2),
-        request_digest: row.get(3),
-        tool: row.get(4),
-        compiler: row.get(5),
+        collection: row.get(0),
+        principal_id: row.get(1),
+        request_id: row.get(2),
+        session_id: row.get(3),
+        request_digest: row.get(4),
+        tool: row.get(5),
+        compiler: row.get(6),
         targets,
         dependencies,
         state,
-        attempt: row.get(9),
-        attempt_seq: row.get(10),
-        lease_expires_at: row.get(11),
+        attempt: row.get(10),
+        attempt_seq: row.get(11),
+        lease_expires_at: row.get(12),
         receipt,
-        outcomes: row.get(13),
-        created_at: row.get(14),
-        updated_at: row.get(15),
+        outcomes: row.get(14),
+        created_at: row.get(15),
+        updated_at: row.get(16),
     })
 }
 

@@ -894,6 +894,7 @@ mod tests {
         ok(insert_intent(
             &pool,
             &NewIntent {
+                collection: "mind:m",
                 principal_id: "p",
                 request_id: "b.0",
                 session_id: "s",
@@ -965,6 +966,7 @@ mod tests {
         ok(insert_intent(
             &pool,
             &NewIntent {
+                collection: "mind:m",
                 principal_id: "p",
                 request_id: "b.0",
                 session_id: "s",
@@ -1023,6 +1025,7 @@ mod tests {
         let fresh = crate::entry::insert_intent(
             &pool,
             &NewIntent {
+                collection: "mind:m",
                 principal_id: "p",
                 request_id: "b.0",
                 session_id: "s",
@@ -1118,6 +1121,7 @@ mod tests {
             operation: crate::entry::TargetOperation::Create,
         }];
         let intent = |digest: &'static str| crate::entry::NewIntent {
+            collection: "mind_one",
             principal_id: "p",
             request_id: "b.req",
             session_id: "s",
@@ -1173,10 +1177,10 @@ mod tests {
         // An upgraded store's released intent, carried from before the declaration table existed.
         sqlx::query(
             "INSERT INTO write_intents \
-             (principal_id, request_id, session_id, request_digest, tool, compiler, targets, \
-              dependencies, state, attempt, attempt_seq, lease_expires_at, receipt, outcomes, \
-              created_at, updated_at) \
-             VALUES ('p', 'b.req', 's', ?, 'docs.put', 'mindcore', \
+             (collection, principal_id, request_id, session_id, request_digest, tool, compiler, \
+              targets, dependencies, state, attempt, attempt_seq, lease_expires_at, receipt, \
+              outcomes, created_at, updated_at) \
+             VALUES ('mind_one', 'p', 'b.req', 's', ?, 'docs.put', 'mindcore', \
                      '[{\"collection\":\"mind_one\",\"entry_id\":\"spec.alpha\"}]', '[]', \
                      'released', NULL, 0, '2026-12-03T00:00:00.000Z', NULL, NULL, \
                      '2026-12-03T00:00:00.000Z', '2026-12-03T00:00:00.000Z')",
@@ -1198,6 +1202,7 @@ mod tests {
         let mut conn = pool.acquire().await.expect("connection");
         let advanced = crate::entry::advance_intent_row(
             &mut conn,
+            "mind_one",
             "p",
             "b.req",
             0,
@@ -1214,6 +1219,7 @@ mod tests {
             operation: crate::entry::TargetOperation::Create,
         }];
         let intent = crate::entry::NewIntent {
+            collection: "mind_one",
             principal_id: "p",
             request_id: "b.req",
             session_id: "s",

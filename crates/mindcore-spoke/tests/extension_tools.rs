@@ -634,6 +634,37 @@ async fn a_foreign_request_id_takes_the_authorized_delete_path() {
     );
     assert_eq!(replay.revision, 2);
     assert_eq!(harness.head(&second, "spec.second").await, Some(2));
+    // The same Mind's receipt lookup finds its own committed delete under the caller id.
+    let receipt = ok(
+        harness
+            .port
+            .write_receipt(&scope_second, "shared-id", None)
+            .await,
+        "the Mind-scoped receipt lookup",
+    );
+    match receipt.receipt {
+        mindcore_spoke::entry::receipt::Receipt::Committed(outcomes) => {
+            assert_eq!(outcomes.len(), 1);
+            assert_eq!(outcomes[0].entry_id, "spec.second");
+            assert_eq!(outcomes[0].version, Some(2));
+        }
+        other => panic!("the second Mind's own delete is committed: {other:?}"),
+    }
+    // The first Mind still owns its own request under the same id, untouched.
+    let first_scope = bound(OWNER, MIND);
+    let first_receipt = ok(
+        harness
+            .port
+            .write_receipt(&first_scope, "shared-id", None)
+            .await,
+        "the first Mind's receipt",
+    );
+    match first_receipt.receipt {
+        mindcore_spoke::entry::receipt::Receipt::Committed(outcomes) => {
+            assert_eq!(outcomes[0].entry_id, "spec.first");
+        }
+        other => panic!("the first Mind's own write is committed: {other:?}"),
+    }
 
     // A same-Mind intent keeps the caller's id, so its conflict still answers and writes nothing.
     harness
