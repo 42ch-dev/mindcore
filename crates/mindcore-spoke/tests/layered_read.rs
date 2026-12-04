@@ -698,6 +698,59 @@ async fn two_mind_scopes_read_their_own_admitted_subsets_of_one_shared_container
         vec![format!("{SHARED}/spec.a_private#rule")],
         "the owner's first child is the private one it admits"
     );
+
+    // QC1-02: the same shared container through the negotiated tool, addressed by its explicit
+    // collection. The primary-only route would answer the Mind's own `docs` container instead.
+    let owner_view = expect_ok(
+        mindcore_spoke::carrier::read_container_view(
+            &port,
+            &bound_scope(OWNER, MIND),
+            Some(SHARED),
+            "docs",
+            &["l1".to_owned()],
+            None,
+        )
+        .await,
+        "the owner's shared container",
+    );
+    assert_eq!(
+        container_children(&owner_view),
+        vec!["spec.a_private".to_string(), "spec.brief".to_string()],
+        "the owner sees both admitted children of the shared container"
+    );
+    let reader_view = expect_ok(
+        mindcore_spoke::carrier::read_container_view(
+            &port,
+            &bound_scope(READER, SECOND_MIND),
+            Some(SHARED),
+            "docs",
+            &["l1".to_owned()],
+            None,
+        )
+        .await,
+        "the reader's shared container",
+    );
+    assert_eq!(
+        container_children(&reader_view),
+        vec!["spec.brief".to_string()],
+        "the second Mind sees only the child its disclosure admits"
+    );
+    let primary_view = expect_ok(
+        mindcore_spoke::carrier::read_container_view(
+            &port,
+            &bound_scope(READER, SECOND_MIND),
+            None,
+            "docs",
+            &["l1".to_owned()],
+            None,
+        )
+        .await,
+        "the primary container",
+    );
+    assert!(
+        !container_children(&primary_view).contains(&"spec.brief".to_string()),
+        "omitting the collection reads the Mind's primary container, not the shared one"
+    );
     let reader_first = expect_read_ok(
         reader
             .reader()
@@ -2394,6 +2447,7 @@ async fn the_container_tool_serves_bounded_navigation() {
         mindcore_spoke::carrier::read_container_view(
             &port,
             &bound_scope(READER, MIND),
+            None,
             "docs",
             &["l0".to_owned(), "l1".to_owned()],
             None,
@@ -2427,6 +2481,7 @@ async fn the_container_tool_serves_bounded_navigation() {
         mindcore_spoke::carrier::read_container_view(
             &port,
             &bound_scope(READER, MIND),
+            None,
             "docs",
             &["l0".to_owned()],
             None,
@@ -2443,6 +2498,7 @@ async fn the_container_tool_serves_bounded_navigation() {
     match mindcore_spoke::carrier::read_container_view(
         &port,
         &bound_scope(READER, MIND),
+        None,
         "docs",
         &["l2".to_owned()],
         None,
@@ -2467,6 +2523,7 @@ async fn the_container_tool_serves_bounded_navigation() {
     match mindcore_spoke::carrier::read_container_view(
         &port,
         &unbound,
+        None,
         "docs",
         &["l0".to_owned()],
         None,
@@ -2771,4 +2828,119 @@ async fn the_same_shared_version_resolves_through_search_get_hydration_and_histo
             panic!("the unqualified history resolves only the primary collection")
         }
     }
+}
+
+/// The entry ids a container view returned, in page order.
+fn container_children(view: &Value) -> Vec<String> {
+    view["children"]
+        .as_array()
+        .expect("a children array")
+        .iter()
+        .map(|child| child["entry_id"].as_str().expect("an entry id").to_owned())
+        .collect()
+}
+
+/// The document outline a list attached to one entry.
+fn outline_of(entries: &[KnowledgeEntry], entry_id: &str) -> Value {
+    carrier_of(listed(entries, entry_id))
+        .get("outline")
+        .cloned()
+        .unwrap_or_else(|| panic!("{entry_id} carries no outline"))
+}
+
+/// QC1-03: a truncated outline's continuation is wire-consumable: the list accepts the cursor
+/// bound to the document and its pinned version, and resumes at later handles of that version.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_truncated_outline_resumes_at_the_pinned_version() {
+    let harness = Harness::open(&[MIND]).await;
+    let collection = collection_of(MIND);
+    let mut body = String::from(
+        "---\ncanonical_path: docs/spec.big.md\nsummary: the big document\n---\n\n# Big\n",
+    );
+    for index in 0..100 {
+        body.push_str(&format!(
+            "\n## s{index} {{#s{index} kind=rule}}\n\nkeep {index} days.\n"
+        ));
+    }
+    harness
+        .publish_body(&collection, "spec.big", body.as_bytes())
+        .await;
+    harness.project(&collection).await;
+    harness.grant(MIND, READER, &["knowledge_read"]).await;
+    let port = harness.port();
+
+    let first = expect_ok(
+        port.list_scoped_knowledge_entries(&carrier_scope(
+            READER,
+            MIND,
+            json!({ "view_levels": ["l1"] }),
+        ))
+        .await,
+        "the first list",
+    );
+    let outline = outline_of(&first, "spec.big");
+    assert_eq!(outline["truncated"], json!(true));
+    let after = outline["continuation"]
+        .as_u64()
+        .expect("a truncated outline carries a continuation");
+    let first_positions: Vec<u64> = outline["sections"]
+        .as_array()
+        .expect("sections")
+        .iter()
+        .map(|section| section["position"].as_u64().expect("a position"))
+        .collect();
+    assert!(!first_positions.is_empty());
+
+    let resumed = expect_ok(
+        port.list_scoped_knowledge_entries(&carrier_scope(
+            READER,
+            MIND,
+            json!({
+                "view_levels": ["l1"],
+                "outline_cursor": {
+                    "document_ref": { "collection": collection, "entry_id": "spec.big" },
+                    "version": 1,
+                    "after": after,
+                }
+            }),
+        ))
+        .await,
+        "the resumed list",
+    );
+    let outline = outline_of(&resumed, "spec.big");
+    let sections = outline["sections"].as_array().expect("resumed sections");
+    assert!(
+        !sections.is_empty(),
+        "the continuation yields later handles"
+    );
+    assert_eq!(
+        sections[0]["position"].as_u64(),
+        Some(after),
+        "the resume starts at the continuation position"
+    );
+    assert!(
+        sections
+            .iter()
+            .all(|section| section["handle"]["version"] == json!(1)),
+        "every resumed handle stays on the pinned version"
+    );
+
+    let layered = expect_ok(
+        port.layered_read(&bound_scope(READER, MIND)).await,
+        "the layered read",
+    );
+    let handle: mindcore_spi::knowledge::SectionHandle =
+        serde_json::from_value(sections[0]["handle"].clone()).expect("the resumed handle");
+    let hydrated = expect_read_ok(
+        layered
+            .reader()
+            .hydrate(Some(&layered.scope(&collection)), &handle)
+            .await,
+        "the resumed hydration",
+    );
+    assert_eq!(hydrated.handle.version, 1);
+    assert!(
+        String::from_utf8_lossy(&hydrated.bytes).contains("keep"),
+        "the resumed handle hydrates the pinned section's text"
+    );
 }

@@ -164,6 +164,10 @@ with several Minds has no default — and the call runs the knowledge face's own
 `knowledge.assemble_mind_frame` and the M22 peer batch carrier `batch`. A peer that requires a
 carrier therefore never has to tell an omission from a refusal.
 
+The write/recovery contract behind these tools — the released intent key, receipt lookup, retry and
+Git operation identity — is [`knowledge-write-entry.md`](knowledge-write-entry.md); this chapter
+only states what the peer-visible tools add.
+
 **The receipt, delete, history, frame and batch tools add no writer and no read semantics.**
 `tools.mindcore.knowledge_write_receipt {scope_id, request_id, digest?}` runs the internal decider
 (`entry::receipt`) behind the same `knowledge_write`+`knowledge_read` grant a put needs; it answers

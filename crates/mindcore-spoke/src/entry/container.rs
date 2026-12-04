@@ -314,7 +314,7 @@ pub async fn derive(
 
 impl Metadata {
     /// The metadata the path itself gives, with no child read.
-    fn of(path: &str) -> Self {
+    pub(crate) fn of(path: &str) -> Self {
         let (parent, name) = match path.rsplit_once('/') {
             Some((parent, name)) => (Some(parent.to_string()), name.to_string()),
             None => (None, path.to_string()),

@@ -48,6 +48,8 @@ pub const VIEW_LEVELS: &str = "view_levels";
 pub const SPAN_HANDLES: &str = "span_handles";
 /// The collection-qualified document a get addresses, and the document a provenance anchor pins.
 pub const DOCUMENT_REF: &str = "document_ref";
+/// The list-only outline continuation: the document, its pinned version and the section position.
+pub const OUTLINE_CURSOR: &str = "outline_cursor";
 
 /// `details.reason` of a layer this surface does not serve.
 pub const VIEW_LAYER_UNSUPPORTED: &str = "VIEW_LAYER_UNSUPPORTED";
@@ -94,6 +96,16 @@ pub struct Request {
     pub view_levels: Vec<ViewLayer>,
     pub span_handles: Vec<SectionHandle>,
     pub document_ref: Option<DocumentRef>,
+    pub outline_cursor: Option<OutlineCursorRequest>,
+}
+
+/// A resume request for one document's truncated outline: the document, the version its handles
+/// are pinned to and the position to resume at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutlineCursorRequest {
+    pub document_ref: DocumentRef,
+    pub version: u64,
+    pub after: usize,
 }
 
 impl Request {
@@ -120,6 +132,7 @@ impl Request {
                 VIEW_LEVELS => request.view_levels = layers(value)?,
                 SPAN_HANDLES => request.span_handles = handles(value)?,
                 DOCUMENT_REF => request.document_ref = Some(document_ref(value)?),
+                OUTLINE_CURSOR => request.outline_cursor = Some(outline_cursor(value)?),
                 other => {
                     return Err(invalid(
                         MEMBER_UNSUPPORTED,
@@ -151,6 +164,42 @@ pub struct EntryPayload {
     pub document_ref: Option<DocumentRef>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub spans: Vec<Span>,
+}
+
+/// Decode the list-only outline continuation.
+fn outline_cursor(value: &Value) -> Result<OutlineCursorRequest, SpokeReject> {
+    let object = value.as_object().ok_or_else(|| {
+        invalid(
+            MEMBER_UNSUPPORTED,
+            "extensions.mindcore.outline_cursor is an object",
+        )
+    })?;
+    let document_ref = document_ref(object.get("document_ref").ok_or_else(|| {
+        invalid(
+            MEMBER_UNSUPPORTED,
+            "extensions.mindcore.outline_cursor names no document_ref",
+        )
+    })?)?;
+    let version = object
+        .get("version")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| {
+            invalid(
+                MEMBER_UNSUPPORTED,
+                "extensions.mindcore.outline_cursor names no pinned version",
+            )
+        })?;
+    let after = object.get("after").and_then(Value::as_u64).ok_or_else(|| {
+        invalid(
+            MEMBER_UNSUPPORTED,
+            "extensions.mindcore.outline_cursor names no section position",
+        )
+    })?;
+    Ok(OutlineCursorRequest {
+        document_ref,
+        version,
+        after: after as usize,
+    })
 }
 
 /// One pinned span: the section's coordinates, its digest and the text at that version.
@@ -280,6 +329,7 @@ impl SourceAnchorCarrier {
 pub async fn read_container_view(
     port: &MindKnowledgePort,
     scope: &Scope,
+    collection: Option<&str>,
     path: &str,
     layers: &[String],
     after: Option<&ContainerCursor>,
@@ -299,9 +349,14 @@ pub async fn read_container_view(
         SpokeResult::Ok(layered) => layered,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
-    let collection = match layered.registered_collection().await {
-        Ok(collection) => collection,
-        Err(error) => return SpokeResult::Reject(read_refusal(error)),
+    // The container's collection is explicit when the caller names an admitted shared collection;
+    // `scope_id` remains the admission input, and the primary collection is only the default.
+    let collection = match collection {
+        Some(collection) if !collection.is_empty() => collection.to_owned(),
+        _ => match layered.registered_collection().await {
+            Ok(collection) => collection,
+            Err(error) => return SpokeResult::Reject(read_refusal(error)),
+        },
     };
     let view = match layered.container(&collection, path, after, B_L1).await {
         Ok(view) => view,

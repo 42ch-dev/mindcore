@@ -68,7 +68,12 @@ pub const CARRIER_NAMESPACE: &str = "mindcore";
 
 /// The members the carrier namespace accepts. A closed set: a second product's selector beside
 /// these has no home here.
-const CARRIER_MEMBERS: [&str; 3] = ["document_ref", "span_handles", "view_levels"];
+const CARRIER_MEMBERS: [&str; 4] = [
+    "document_ref",
+    "outline_cursor",
+    "span_handles",
+    "view_levels",
+];
 
 fn caller_key() -> ExtensionKey {
     ExtensionKey::try_from(CALLER_NAMESPACE)
@@ -226,6 +231,24 @@ fn is_carrier(namespace: &Map<String, Value>) -> bool {
             "span_handles" => value
                 .as_array()
                 .is_some_and(|handles| handles.iter().all(Value::is_object)),
+            "outline_cursor" => value.as_object().is_some_and(|cursor| {
+                cursor.len() == 3
+                    && cursor.get("after").and_then(Value::as_u64).is_some()
+                    && cursor.get("version").and_then(Value::as_u64).is_some()
+                    && cursor.get("document_ref").is_some_and(|reference| {
+                        reference.as_object().is_some_and(|reference| {
+                            reference.len() == 2
+                                && reference
+                                    .get("collection")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|value| !value.is_empty())
+                                && reference
+                                    .get("entry_id")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|value| !value.is_empty())
+                        })
+                    })
+            }),
             "document_ref" => value.as_object().is_some_and(|reference| {
                 reference.len() == 2
                     && reference

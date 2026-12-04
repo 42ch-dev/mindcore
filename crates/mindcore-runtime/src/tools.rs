@@ -360,6 +360,7 @@ async fn serve_knowledge(
             carrier::read_container_view(
                 port,
                 &scope,
+                arguments.collection.as_deref(),
                 &arguments.path,
                 &arguments.layers,
                 after.as_ref(),
@@ -403,6 +404,12 @@ fn read_container_view_input() -> Value {
                 "type": "string",
                 "minLength": 1,
                 "description": "The container's canonical path."
+            },
+            "collection": {
+                "type": "string",
+                "minLength": 1,
+                "description": "An admitted collection within the scope's read set; omit for the \
+                                Mind's primary collection."
             },
             "layers": {
                 "type": "array",
@@ -1673,6 +1680,9 @@ struct ReadContainerViewArguments {
     layers: Vec<String>,
     #[serde(default)]
     after: Option<ContainerAfter>,
+    /// An admitted shared collection to read; the Mind's primary collection is the default.
+    #[serde(default)]
+    collection: Option<String>,
 }
 
 #[derive(Deserialize)]

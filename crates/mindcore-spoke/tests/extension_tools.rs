@@ -101,6 +101,7 @@ fn collection_of(mind: &str) -> String {
 
 struct Harness {
     _dir: TempDir,
+    repo_path: std::path::PathBuf,
     pool: sqlx::SqlitePool,
     store: Arc<GitDocumentStore>,
     port: MindKnowledgePort,
@@ -115,6 +116,7 @@ impl Harness {
             "the authority root",
         ));
         let authority = ok(authorities.for_tenant(TENANT).await, "the tenant");
+        let repo_path = authority.repo_path.clone();
         let mind_store = MindStore::open(&authority.directory.join("authority.sqlite3"))
             .await
             .expect("a migrated store");
@@ -173,6 +175,7 @@ impl Harness {
         let history = MindHistoryReads::new(Arc::clone(&authorities), Arc::clone(&repos));
         Self {
             _dir: dir,
+            repo_path,
             pool,
             store,
             port,
@@ -199,6 +202,31 @@ impl Harness {
                 .await,
             &format!("the put {request_id}"),
         )
+    }
+
+    /// Hold one document's head ref, so a gate publish under it stays undecided.
+    fn lock_head(&self, collection: &str, entry_id: &str) -> std::path::PathBuf {
+        // The ref namespace percent-encodes every byte outside `a-z 0-9 - _`, the collection's
+        // colon and the entry's dot included.
+        let encode = |value: &str| {
+            let mut encoded = String::new();
+            for byte in value.bytes() {
+                if byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' {
+                    encoded.push(byte as char);
+                } else {
+                    encoded.push_str(&format!("%{byte:02X}"));
+                }
+            }
+            encoded
+        };
+        let lock = self.repo_path.join(format!(
+            "refs/mindcore/docs/{}/{}/head.lock",
+            encode(collection),
+            encode(entry_id)
+        ));
+        std::fs::create_dir_all(lock.parent().expect("ref parent")).expect("ref dirs");
+        std::fs::write(&lock, b"held elsewhere").expect("lock");
+        lock
     }
 
     async fn head(&self, collection: &str, entry_id: &str) -> Option<u64> {
@@ -412,6 +440,19 @@ async fn the_delete_tool_and_a_put_delete_leave_one_tombstone_and_the_same_histo
         assert!(!live.bytes.is_empty());
     }
 
+    let live = ok(
+        harness
+            .port
+            .get_scoped_knowledge_entry(&scope, "spec.tool")
+            .await,
+        "the live get",
+    );
+    assert_eq!(
+        live.canonical_name.as_str(),
+        "docs/spec.tool",
+        "the live get serves the compiled canonical path"
+    );
+
     let deleted = ok(
         harness
             .port
@@ -423,7 +464,11 @@ async fn the_delete_tool_and_a_put_delete_leave_one_tombstone_and_the_same_histo
     assert_eq!(projection["status"], json!("deleted"));
     assert_eq!(projection["revision"], json!(2));
     assert_eq!(projection["entry_id"], json!("spec.tool"));
-    assert_eq!(projection["canonical_name"], json!("spec.tool"));
+    assert_eq!(
+        projection["canonical_name"],
+        json!("docs/spec.tool"),
+        "the projection names the live predecessor's canonical path"
+    );
     assert_eq!(projection["sections"], json!([]));
 
     // The put-based delete: the `document` member is absent, so the gate appends the tombstone.
@@ -695,6 +740,82 @@ async fn a_foreign_request_id_takes_the_authorized_delete_path() {
     assert_eq!(conflict.code, SpokeRejectCode::IdempotencyConflict);
     assert!(!harness.deleted(&second, "spec.target").await);
     assert_eq!(harness.head(&second, "spec.target").await, Some(1));
+}
+
+/// QC1-01: a delete whose publish was blocked keeps a released intent and a live target. The peer
+/// polls `unknown`, resends the same id, and the gate's retry publishes exactly one tombstone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_released_delete_resends_the_same_id_and_leaves_one_tombstone() {
+    let harness = Harness::open().await;
+    let collection = collection_of(MIND);
+    let scope = bound(OWNER, MIND);
+    harness
+        .put(
+            &scope,
+            "spec.hold",
+            "hold-create",
+            Some(body("spec.hold", "one")),
+            None,
+        )
+        .await;
+    let guard = harness.lock_head(&collection, "spec.hold");
+    let refused = harness
+        .port
+        .delete_document(&scope, &document(&collection, "spec.hold"), "hold-delete")
+        .await;
+    assert!(
+        matches!(refused, SpokeResult::Reject(_)),
+        "the blocked publish refuses"
+    );
+    let state: String = sqlx::query_scalar(
+        "SELECT state FROM write_intents \
+         WHERE collection = ? AND principal_id = ? AND request_id = ?",
+    )
+    .bind(&collection)
+    .bind(OWNER)
+    .bind("hold-delete")
+    .fetch_one(&harness.pool)
+    .await
+    .expect("the released intent");
+    assert_eq!(state, "released", "the refused publish released its intent");
+    std::fs::remove_file(&guard).expect("release the head");
+
+    let first = ok(
+        harness
+            .port
+            .delete_document(&scope, &document(&collection, "spec.hold"), "hold-delete")
+            .await,
+        "the resend after the release",
+    );
+    assert_eq!(first.revision, 2, "the resend publishes the tombstone");
+    let replay = ok(
+        harness
+            .port
+            .delete_document(&scope, &document(&collection, "spec.hold"), "hold-delete")
+            .await,
+        "the terminal replay",
+    );
+    assert_eq!(replay.revision, 2);
+    assert_eq!(harness.head(&collection, "spec.hold").await, Some(2));
+    let changes = harness
+        .store
+        .log(
+            &DocumentVersion {
+                document: document(&collection, "spec.hold"),
+                version: 1,
+            },
+            &DocumentVersion {
+                document: document(&collection, "spec.hold"),
+                version: 2,
+            },
+        )
+        .await
+        .expect("the chain");
+    assert_eq!(
+        changes.iter().filter(|change| change.deleted).count(),
+        1,
+        "exactly one tombstone"
+    );
 }
 
 /// AC: a retry that observes the tombstone reconciles the recorded intent deterministically; a

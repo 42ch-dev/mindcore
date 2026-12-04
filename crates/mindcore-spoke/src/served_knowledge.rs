@@ -48,7 +48,7 @@ use spoke_schemas::{ExtensionKey, KnowledgeEntry, Scope};
 use crate::admission;
 use crate::carrier::{self, EntryPayload, Span, ViewLayer};
 use crate::entry::catchup::{self, CatchUpOutcome};
-use crate::entry::container::{self, Constraint, Derivation};
+use crate::entry::container;
 use crate::entry::evidence::{self, Gap, Unclassifiable};
 use crate::entry::receipt::Receipt;
 use crate::entry::routing::{self, Reading};
@@ -1537,16 +1537,71 @@ JOIN json_each(?2) AS pin \
  AND json_extract(pin.value, '$[1]') = d.version \
 WHERE d.collection = ?1";
 
-/// The admitted documents of one collection with the metadata the container derivation reads.
-const CONTAINER_ROWS: &str = "\
-SELECT d.entry_id, d.path, d.version, i.kind, i.tags \
+/// One bounded window of a container's direct admitted children in `(path, entry_id)` order,
+/// after the keyset cursor (`''` for the first page).
+///
+/// The direct-child boundary and the keyset are SQL predicates, so a page never materializes or
+/// sorts the whole admitted collection; the window is one bounded fetch.
+const CONTAINER_PAGE: &str = "\
+SELECT d.entry_id, d.path, d.version, i.kind \
 FROM documents d \
 JOIN document_index i ON i.collection = d.collection AND i.entry_id = d.entry_id \
 JOIN json_each(?2) AS pin \
   ON json_extract(pin.value, '$[0]') = d.entry_id \
  AND json_extract(pin.value, '$[1]') = d.version \
 WHERE d.collection = ?1 \
-ORDER BY d.path, d.entry_id";
+  AND substr(d.path, 1, length(?3) + 1) = ?3 || '/' \
+  AND length(d.path) > length(?3) + 1 \
+  AND instr(substr(d.path, length(?3) + 2), '/') = 0 \
+  AND (d.path > ?4 OR (d.path = ?4 AND d.entry_id > ?5)) \
+ORDER BY d.path, d.entry_id \
+LIMIT ?6";
+
+/// The direct admitted children of one container, the card's count.
+const CONTAINER_TOTAL: &str = "\
+SELECT COUNT(*) \
+FROM documents d \
+JOIN document_index i ON i.collection = d.collection AND i.entry_id = d.entry_id \
+JOIN json_each(?2) AS pin \
+  ON json_extract(pin.value, '$[0]') = d.entry_id \
+ AND json_extract(pin.value, '$[1]') = d.version \
+WHERE d.collection = ?1 \
+  AND substr(d.path, 1, length(?3) + 1) = ?3 || '/' \
+  AND length(d.path) > length(?3) + 1 \
+  AND instr(substr(d.path, length(?3) + 2), '/') = 0";
+
+/// The direct admitted children after a keyset cursor, the page's remaining count.
+const CONTAINER_AFTER: &str = "\
+SELECT COUNT(*) \
+FROM documents d \
+JOIN document_index i ON i.collection = d.collection AND i.entry_id = d.entry_id \
+JOIN json_each(?2) AS pin \
+  ON json_extract(pin.value, '$[0]') = d.entry_id \
+ AND json_extract(pin.value, '$[1]') = d.version \
+WHERE d.collection = ?1 \
+  AND substr(d.path, 1, length(?3) + 1) = ?3 || '/' \
+  AND length(d.path) > length(?3) + 1 \
+  AND instr(substr(d.path, length(?3) + 2), '/') = 0 \
+  AND (d.path > ?4 OR (d.path = ?4 AND d.entry_id > ?5))";
+
+/// The kind declarations of the direct admitted children, one row per distinct non-null kind.
+const CONTAINER_KINDS: &str = "\
+SELECT i.kind, COUNT(*) AS n \
+FROM documents d \
+JOIN document_index i ON i.collection = d.collection AND i.entry_id = d.entry_id \
+JOIN json_each(?2) AS pin \
+  ON json_extract(pin.value, '$[0]') = d.entry_id \
+ AND json_extract(pin.value, '$[1]') = d.version \
+WHERE d.collection = ?1 \
+  AND substr(d.path, 1, length(?3) + 1) = ?3 || '/' \
+  AND length(d.path) > length(?3) + 1 \
+  AND instr(substr(d.path, length(?3) + 2), '/') = 0 \
+  AND i.kind IS NOT NULL \
+GROUP BY i.kind";
+
+/// One page's fetch window: enough rows to let the byte budget choose a prefix, never the whole
+/// collection.
+const CONTAINER_WINDOW: usize = 32;
 
 /// One document's projected sections in position order. The version decision is a separate read
 /// in the same transaction, so the two see one snapshot; a caller outside that transaction would
@@ -1615,31 +1670,90 @@ fn fit_prefix<V: serde::Serialize>(
     Ok(take)
 }
 
-/// The L0 card of a container, derived from the admitted children the derivation saw. The card is
-/// bounded independently of the corpus: the child count and the kind the children agree on, never a
-/// per-child version list or a tag union. Per-child detail is the children page's job.
-fn container_card(derivation: &Derivation) -> ContainerCard {
-    let kind = derivation
-        .constraints
-        .iter()
-        .find_map(|constraint| match constraint {
-            Constraint::Agreed { key, value, .. } if key == "kind" => Some(value.clone()),
-            _ => None,
-        });
-    ContainerCard {
-        node_kind: NodeKind::Collection,
-        canonical_path: derivation.metadata.path.clone(),
-        parent: derivation.metadata.parent.clone(),
-        name: derivation.metadata.name.clone(),
-        depth: derivation.metadata.depth,
-        summary: format!(
-            "{}: {} document(s)",
-            derivation.metadata.path,
-            derivation.children.len()
-        ),
-        kind,
-        children: derivation.children.len() as u64,
+/// Fetch a container page in bounded windows: the byte budget decides the prefix, so each
+/// iteration reads at most one window and stops as soon as the budget is exhausted. `remaining` is
+/// the SQL count after the cursor; `fetch` runs one bounded window from a `(path, entry_id)` cursor.
+async fn bounded_container_page<F>(
+    card: ContainerCard,
+    remaining: usize,
+    budget: usize,
+    start: (String, String),
+    mut fetch: F,
+) -> Result<ContainerView, KnowledgeError>
+where
+    F: FnMut(
+        String,
+        String,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Vec<ContainerChild>, KnowledgeError>> + Send>,
+    >,
+{
+    let envelope = |page: &[ContainerChild], take: usize| ContainerView {
+        card: card.clone(),
+        children: Vec::new(),
+        truncated: take < remaining,
+        omitted: remaining - take,
+        continuation: (take < remaining && take > 0).then(|| {
+            let last = &page[take - 1];
+            ContainerCursor {
+                canonical_path: last.canonical_path.clone(),
+                entry_id: last.entry_id.clone(),
+            }
+        }),
+    };
+    let mut page: Vec<ContainerChild> = Vec::new();
+    let mut cursor = start;
+    let mut previous: Option<(String, String)> = None;
+    loop {
+        if previous.as_ref() == Some(&cursor) {
+            return Err(KnowledgeError::ProviderFailed(
+                "the container page did not advance its cursor".into(),
+            ));
+        }
+        let rows = fetch(cursor.0.clone(), cursor.1.clone()).await?;
+        let window = rows.len();
+        page.extend(rows);
+        if page.len() >= remaining {
+            break;
+        }
+        let fit = fit_prefix(
+            page.len(),
+            budget,
+            |take| envelope(&page, take),
+            |index| encoded_len(&page[index]),
+        )?;
+        if fit < page.len() {
+            // The budget chose its prefix inside this window: no further fetch can change it.
+            break;
+        }
+        if window < CONTAINER_WINDOW {
+            break;
+        }
+        let last = page.last().expect("a fetched window");
+        previous = Some(cursor);
+        cursor = (last.canonical_path.clone(), last.entry_id.clone());
     }
+    if page.is_empty() {
+        return Err(KnowledgeError::ProviderFailed(
+            "the container page counted rows it could not read".into(),
+        ));
+    }
+    let take = fit_prefix(
+        page.len(),
+        budget,
+        |take| envelope(&page, take),
+        |index| encoded_len(&page[index]),
+    )?;
+    if take == 0 {
+        // The envelope fits but the first child does not. A child is navigation with no body to
+        // hydrate, so there is no descriptor to emit and a page truncated without a cursor could
+        // never make progress: the caller's budget is the answer.
+        return Err(budget_too_small());
+    }
+    Ok(ContainerView {
+        children: page[..take].to_vec(),
+        ..envelope(&page, take)
+    })
 }
 
 /// The refusal a caller's budget gives when even the smallest answer cannot fit it: the caller's
@@ -1846,78 +1960,110 @@ impl ServedLayeredRead {
         let scope = self.scope(collection);
         let pairs = self.admitted_pairs(&scope).await?;
         self.require_ready_projection(collection, &pairs).await?;
-        let mut admitted = Vec::new();
-        if !pairs.is_empty() {
-            let rows = sqlx::query(CONTAINER_ROWS)
+        let metadata = container::Metadata::of(path);
+        let (total, remaining, kind) = if pairs.is_empty() {
+            (0usize, 0usize, None)
+        } else {
+            let pins = pinned_json(&pairs)?;
+            let total: i64 = sqlx::query_scalar(CONTAINER_TOTAL)
                 .bind(collection)
-                .bind(pinned_json(&pairs)?)
+                .bind(&pins)
+                .bind(path)
+                .fetch_one(&self.binding.pool)
+                .await
+                .map_err(|_| read_unavailable())?;
+            let remaining: i64 = match after {
+                Some(after) => sqlx::query_scalar(CONTAINER_AFTER)
+                    .bind(collection)
+                    .bind(&pins)
+                    .bind(path)
+                    .bind(&after.canonical_path)
+                    .bind(&after.entry_id)
+                    .fetch_one(&self.binding.pool)
+                    .await
+                    .map_err(|_| read_unavailable())?,
+                None => total,
+            };
+            let kinds = sqlx::query(CONTAINER_KINDS)
+                .bind(collection)
+                .bind(&pins)
+                .bind(path)
                 .fetch_all(&self.binding.pool)
                 .await
                 .map_err(|_| read_unavailable())?;
-            for row in &rows {
-                let tags: String = row.get("tags");
-                admitted.push(container::Child {
-                    document: DocumentRef {
-                        collection: collection.to_owned(),
-                        entry_id: row.get("entry_id"),
-                    },
-                    version: row.get::<i64, _>("version").max(0) as u64,
-                    path: row.get("path"),
-                    kind: row.get("kind"),
-                    tags: serde_json::from_str(&tags).unwrap_or_default(),
-                });
-            }
-        }
-        let derivation = Derivation::of(path, &admitted);
-        let card = container_card(&derivation);
-        let mut children: Vec<ContainerChild> = derivation
-            .children
-            .iter()
-            .map(|child| ContainerChild {
-                node_kind: NodeKind::Document,
-                entry_id: child.document.entry_id.clone(),
-                canonical_path: child.path.clone(),
-                kind: child.kind.clone(),
-                version: child.version,
-            })
-            .collect();
-        children.sort_by(|left, right| {
-            (left.canonical_path.as_str(), left.entry_id.as_str())
-                .cmp(&(right.canonical_path.as_str(), right.entry_id.as_str()))
-        });
-        if let Some(after) = after {
-            children.retain(|child| {
-                (child.canonical_path.as_str(), child.entry_id.as_str())
-                    > (after.canonical_path.as_str(), after.entry_id.as_str())
-            });
-        }
-        let total = children.len();
-        let envelope = |take: usize| ContainerView {
-            card: card.clone(),
-            children: Vec::new(),
-            truncated: take < total,
-            omitted: total - take,
-            continuation: (take < total && take > 0).then(|| {
-                let last = &children[take - 1];
-                ContainerCursor {
-                    canonical_path: last.canonical_path.clone(),
-                    entry_id: last.entry_id.clone(),
-                }
-            }),
+            let kind = match kinds.as_slice() {
+                [row] => Some(row.get::<String, _>("kind")),
+                _ => None,
+            };
+            (total as usize, remaining as usize, kind)
         };
-        let take = fit_prefix(total, budget, envelope, |index| {
-            encoded_len(&children[index])
-        })?;
-        if take == 0 && total > 0 {
-            // The envelope fits but the first child does not. A child is navigation with no body to
-            // hydrate, so there is no descriptor to emit and a page truncated without a cursor
-            // could never make progress: the caller's budget is the answer.
-            return Err(budget_too_small());
+        let card = ContainerCard {
+            node_kind: NodeKind::Collection,
+            canonical_path: metadata.path,
+            parent: metadata.parent,
+            name: metadata.name,
+            depth: metadata.depth,
+            summary: format!("{path}: {total} document(s)"),
+            kind,
+            children: total as u64,
+        };
+        if remaining == 0 {
+            let empty = ContainerView {
+                card,
+                children: Vec::new(),
+                truncated: false,
+                omitted: 0,
+                continuation: None,
+            };
+            if encoded_len(&empty)? > budget {
+                return Err(budget_too_small());
+            }
+            return Ok(empty);
         }
-        Ok(ContainerView {
-            children: children[..take].to_vec(),
-            ..envelope(take)
-        })
+        let pool = self.binding.pool.clone();
+        let collection = collection.to_owned();
+        let path = path.to_owned();
+        let pins = pinned_json(&pairs)?;
+        let fetch = move |cursor_path: String, cursor_entry: String| {
+            let pool = pool.clone();
+            let collection = collection.clone();
+            let path = path.clone();
+            let pins = pins.clone();
+            Box::pin(async move {
+                let rows = sqlx::query(CONTAINER_PAGE)
+                    .bind(&collection)
+                    .bind(&pins)
+                    .bind(&path)
+                    .bind(&cursor_path)
+                    .bind(&cursor_entry)
+                    .bind(CONTAINER_WINDOW as i64)
+                    .fetch_all(&pool)
+                    .await
+                    .map_err(|_| read_unavailable())?;
+                let mut children = Vec::with_capacity(rows.len());
+                for row in &rows {
+                    children.push(ContainerChild {
+                        node_kind: NodeKind::Document,
+                        entry_id: row.get("entry_id"),
+                        canonical_path: row.get("path"),
+                        kind: row.get("kind"),
+                        version: row.get::<i64, _>("version").max(0) as u64,
+                    });
+                }
+                Ok(children)
+            })
+                as std::pin::Pin<
+                    Box<
+                        dyn std::future::Future<
+                                Output = Result<Vec<ContainerChild>, KnowledgeError>,
+                            > + Send,
+                    >,
+                >
+        };
+        let start = after
+            .map(|after| (after.canonical_path.clone(), after.entry_id.clone()))
+            .unwrap_or_default();
+        bounded_container_page(card, remaining, budget, start, fetch).await
     }
 
     /// Document L1: the section outline of one admitted, pinned version, in position order. Every
@@ -2293,7 +2439,7 @@ impl MindKnowledgePort {
             lease_expires_at: &lease,
         };
         match crate::entry::gate::write(&admitted.authority.pool, &store, &request).await {
-            SpokeResult::Ok(receipt) => deleted_from(receipt, document),
+            SpokeResult::Ok(receipt) => deleted_from(&store, receipt, document).await,
             SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
         }
     }
@@ -2333,7 +2479,13 @@ impl MindKnowledgePort {
                 SpokeResult::Ok(answer) => answer,
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             };
-        match deleted_from(receipt, document) {
+        // An unknown receipt means this id recorded an intent that published nothing (a released
+        // delete): on a live target the caller must re-enter the gate's retry, not a resend
+        // refusal. The absence and in-flight states keep their answers.
+        if receipt == Receipt::Unknown {
+            return SpokeResult::Ok(None);
+        }
+        match deleted_from(store, receipt, document).await {
             SpokeResult::Ok(deleted) => SpokeResult::Ok(Some(deleted)),
             SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
         }
@@ -2370,8 +2522,41 @@ impl DeletedDocument {
     }
 }
 
+/// The live predecessor's canonical path, the name a delete projects.
+///
+/// The tombstone itself carries no bytes; the named name is the deleted revision's live
+/// predecessor, read at `revision - 1` and compiled. A version with no predecessor (or an
+/// unreadable blob) falls back to the entry id rather than inventing a path.
+async fn predecessor_canonical_name(
+    store: &mindcore_knowledge::store::GitDocumentStore,
+    document: &DocumentRef,
+    revision: u64,
+) -> String {
+    let Some(previous) = revision.checked_sub(1) else {
+        return document.entry_id.clone();
+    };
+    let bytes = match store
+        .blob(&mindcore_spi::knowledge::DocumentVersion {
+            document: document.clone(),
+            version: previous,
+        })
+        .await
+    {
+        Ok(bytes) => bytes,
+        Err(_) => return document.entry_id.clone(),
+    };
+    mindcore_knowledge::compiler::compile(&bytes)
+        .metadata
+        .map(|metadata| metadata.canonical_path)
+        .unwrap_or_else(|| document.entry_id.clone())
+}
+
 /// The receipt a replay answers, projected where a document is deleted.
-fn deleted_from(receipt: Receipt, document: &DocumentRef) -> SpokeResult<DeletedDocument> {
+async fn deleted_from(
+    store: &mindcore_knowledge::store::GitDocumentStore,
+    receipt: Receipt,
+    document: &DocumentRef,
+) -> SpokeResult<DeletedDocument> {
     let outcomes = match receipt {
         Receipt::Committed(outcomes) | Receipt::Incomplete(outcomes) => outcomes,
         Receipt::InFlight => {
@@ -2401,7 +2586,7 @@ fn deleted_from(receipt: Receipt, document: &DocumentRef) -> SpokeResult<Deleted
             collection: document.collection.clone(),
             entry_id: document.entry_id.clone(),
             revision,
-            canonical_name: document.entry_id.clone(),
+            canonical_name: predecessor_canonical_name(store, document, revision).await,
         }),
         None => spoke_reject(
             SpokeRejectCode::InternalError,
@@ -2859,6 +3044,9 @@ impl ScopedKnowledgePort for MindKnowledgePort {
                 "a get serves l2 spans; cards and outlines are a list",
             );
         }
+        if carrier.outline_cursor.is_some() {
+            return carrier_layer_unsupported("an outline cursor belongs to a list");
+        }
         if carrier.wants(ViewLayer::L2) && carrier.span_handles.is_empty() {
             let mut details = serde_json::Map::new();
             details.insert(
@@ -3083,8 +3271,17 @@ impl ScopedKnowledgePort for MindKnowledgePort {
                 payload.card = Some(card.clone());
             }
             if carrier.wants(ViewLayer::L1) {
+                // A list-only cursor resumes one document's outline at the version it names; a
+                // cursor naming another document or version is ignored, and that card answers its
+                // first page.
+                let after = carrier.outline_cursor.as_ref().and_then(|cursor| {
+                    (cursor.document_ref.collection == collection
+                        && cursor.document_ref.entry_id == card.entry_id
+                        && cursor.version == card.version)
+                        .then_some(cursor.after)
+                });
                 let outline = match layered
-                    .outline(&collection, &card.entry_id, card.version, None, B_L1)
+                    .outline(&collection, &card.entry_id, card.version, after, B_L1)
                     .await
                 {
                     Ok(outline) => outline,
@@ -3172,6 +3369,124 @@ mod tests {
         ) -> SpokeResult<u64> {
             refuse()
         }
+    }
+
+    /// QC3-02: a container page fetches at most one bounded window past the byte budget, never the
+    /// whole admitted collection. A second call for the remaining rows fetches only what it needs.
+    #[tokio::test]
+    async fn a_container_page_fetches_bounded_windows() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let card = || ContainerCard {
+            node_kind: NodeKind::Collection,
+            canonical_path: "docs".into(),
+            parent: None,
+            name: "docs".into(),
+            depth: 1,
+            summary: "docs: 1000 document(s)".into(),
+            kind: None,
+            children: 1000,
+        };
+        let counter = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&counter);
+        let fetch = move |_path: String, entry: String| {
+            let counted = Arc::clone(&counted);
+            Box::pin(async move {
+                counted.fetch_add(1, Ordering::SeqCst);
+                let start = if entry.is_empty() {
+                    0
+                } else {
+                    entry
+                        .trim_start_matches('d')
+                        .parse::<usize>()
+                        .expect("entry")
+                        + 1
+                };
+                Ok((0..CONTAINER_WINDOW)
+                    .map(|offset| {
+                        let number = start + offset;
+                        ContainerChild {
+                            node_kind: NodeKind::Document,
+                            entry_id: format!("d{number:06}"),
+                            canonical_path: format!("docs/d{number:06}"),
+                            kind: None,
+                            version: 1,
+                        }
+                    })
+                    .collect())
+            })
+                as std::pin::Pin<
+                    Box<
+                        dyn std::future::Future<
+                                Output = Result<Vec<ContainerChild>, KnowledgeError>,
+                            > + Send,
+                    >,
+                >
+        };
+        let view = bounded_container_page(card(), 1000, 800, (String::new(), String::new()), fetch)
+            .await
+            .expect("a page");
+        assert_eq!(
+            counter.load(Ordering::SeqCst),
+            1,
+            "one bounded window, not one thousand rows"
+        );
+        assert!(view.children.len() < CONTAINER_WINDOW);
+        assert!(view.truncated);
+        assert_eq!(view.omitted, 1000 - view.children.len());
+        assert!(view.continuation.is_some());
+
+        let counter = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&counter);
+        let fetch = move |_path: String, entry: String| {
+            let counted = Arc::clone(&counted);
+            Box::pin(async move {
+                counted.fetch_add(1, Ordering::SeqCst);
+                let start = if entry.is_empty() {
+                    0
+                } else {
+                    entry
+                        .trim_start_matches('d')
+                        .parse::<usize>()
+                        .expect("entry")
+                        + 1
+                };
+                Ok((0..CONTAINER_WINDOW)
+                    .filter(|offset| start + offset < 40)
+                    .map(|offset| {
+                        let number = start + offset;
+                        ContainerChild {
+                            node_kind: NodeKind::Document,
+                            entry_id: format!("d{number:06}"),
+                            canonical_path: format!("docs/d{number:06}"),
+                            kind: None,
+                            version: 1,
+                        }
+                    })
+                    .collect())
+            })
+                as std::pin::Pin<
+                    Box<
+                        dyn std::future::Future<
+                                Output = Result<Vec<ContainerChild>, KnowledgeError>,
+                            > + Send,
+                    >,
+                >
+        };
+        let view =
+            bounded_container_page(card(), 40, 1_000_000, (String::new(), String::new()), fetch)
+                .await
+                .expect("the remaining page");
+        assert_eq!(
+            counter.load(Ordering::SeqCst),
+            2,
+            "two windows cover forty children"
+        );
+        assert_eq!(view.children.len(), 40);
+        assert!(!view.truncated);
+        assert_eq!(view.omitted, 0);
+        assert!(view.continuation.is_none());
     }
 
     /// QC3-P2-4: `served_head`'s synchronous filesystem and object work runs on the blocking pool,
