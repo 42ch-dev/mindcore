@@ -185,13 +185,10 @@ impl Sweeper {
         };
         let settled = match settle_tenant(&db.pool, &store, FenceWait::Skip).await {
             Ok(Settlement::Done(settled)) => settled,
-            // A held fence is ordinary contention: this pass leaves the decisions for the next one
-            // and still runs its release work below. It is not a tenant failure.
-            Ok(Settlement::Busy) => {
-                #[cfg(test)]
-                gate::settlement_skipped(&format!("sweep-skip:{}", db.repo_path.display()));
-                Vec::new()
-            }
+            // A held fence is ordinary contention, and the release scan would need the same
+            // connection: skip the whole pass and leave both halves for the next tick. It is not a
+            // tenant failure.
+            Ok(Settlement::Busy) => return Ok(()),
             Err(reject) => return Err(reject),
         };
         // One tenant's pass owns its settlement list: the same principal and request id can be
@@ -603,8 +600,6 @@ pub(crate) mod gate {
         armed: BTreeSet<String>,
         parked: BTreeSet<String>,
         released: BTreeSet<String>,
-        /// Store roots whose pass found the publication fence held and skipped its settlement.
-        skipped: BTreeSet<String>,
     }
 
     static STATE: LazyLock<(Mutex<State>, Condvar)> =
@@ -635,21 +630,6 @@ pub(crate) mod gate {
         while !state.released.contains(key) {
             state = wake.wait(state).expect("sweep gate");
         }
-    }
-
-    /// Record that one pass found the publication fence held and skipped its settlement.
-    pub(crate) fn settlement_skipped(key: &str) {
-        let (lock, _) = state();
-        lock.lock()
-            .expect("sweep gate")
-            .skipped
-            .insert(key.to_string());
-    }
-
-    /// Whether a pass reported that it skipped its settlement for a held fence.
-    pub(crate) fn settlement_skipped_at(key: &str) -> bool {
-        let (lock, _) = state();
-        lock.lock().expect("sweep gate").skipped.contains(key)
     }
 
     /// Block until a thread is parked at this key, failing after `timeout`.
@@ -780,6 +760,115 @@ mod tests {
     /// one process cannot satisfy or block each other's gate.
     fn row_gate(db: &TenantDb, principal: &str, request: &str) -> String {
         format!("sweep:{}:{principal}:{request}", db.repo_path.display())
+    }
+
+    /// A held fence skips the whole tenant pass: the release scan needs the same connection, so
+    /// settlement and release both wait for the next tick, and contention is not a failure.
+    #[tokio::test]
+    async fn a_held_fence_skips_settlement_and_release_until_the_next_pass() {
+        let world = world(&["acme"]).await;
+        let tenant = &world.tenants["acme"];
+
+        // One expired staging intent the next pass must release.
+        admit(&tenant.db, PRINCIPAL, "req-release", &["gamma"], EXPIRED).await;
+        let releasing = begin_attempt(
+            &tenant.db,
+            &tenant.store,
+            PRINCIPAL,
+            "req-release",
+            &["gamma"],
+            EXPIRED,
+        )
+        .await;
+        stage(&tenant.store, &releasing, PRINCIPAL, "req-release", "gamma").await;
+
+        // One decided batch whose second head is locked, so the next pass must settle it. Its own
+        // lease is not due, so the release scan never owns it.
+        let entries = ["alpha", "beta"];
+        admit(&tenant.db, PRINCIPAL, "req-settle", &entries, FUTURE).await;
+        let settling = begin_attempt(
+            &tenant.db,
+            &tenant.store,
+            PRINCIPAL,
+            "req-settle",
+            &entries,
+            FUTURE,
+        )
+        .await;
+        let alpha = stage(&tenant.store, &settling, PRINCIPAL, "req-settle", "alpha").await;
+        let beta = stage(&tenant.store, &settling, PRINCIPAL, "req-settle", "beta").await;
+        let operation = operation(PRINCIPAL, "req-settle");
+        let guard = lock_head(tenant, "beta");
+        tenant
+            .store
+            .publish_batch_typed(&operation, &settling, &[alpha, beta], None, false)
+            .await
+            .expect("the decision");
+
+        // The fence a served guarded write holds. The pass must skip it, not wait on it.
+        let fence = expect_ok(
+            crate::entry::gate::publish_fence(&tenant.db.pool).await,
+            "the publication fence",
+        );
+        let report = tokio::time::timeout(
+            Duration::from_secs(10),
+            sweeper(&world, 64).run_pass(&|| false),
+        )
+        .await
+        .expect("a held fence must not hold the pass")
+        .expect("the pass");
+        assert!(report.settled.is_empty(), "{report:?}");
+        assert!(
+            report.released.is_empty(),
+            "the release scan waits for the next tick: {report:?}"
+        );
+        assert_eq!(
+            report.failures, 0,
+            "contention is not a tenant failure: {report:?}"
+        );
+        drop(fence);
+
+        // Nothing moved while the fence was held.
+        assert_eq!(
+            read_row(&tenant.db, PRINCIPAL, "req-release").await.state,
+            IntentState::Staging,
+            "the skipped pass released nothing"
+        );
+        assert!(
+            tenant
+                .store
+                .settled_outcome(&operation)
+                .expect("the settled read")
+                .is_none(),
+            "the skipped pass settled nothing"
+        );
+
+        // The next pass, with the fence free and beta unlocked, settles and releases.
+        std::fs::remove_file(&guard).expect("release the head lock");
+        let report = tokio::time::timeout(
+            Duration::from_secs(30),
+            sweeper(&world, 64).run_pass(&|| false),
+        )
+        .await
+        .expect("the next pass")
+        .expect("the next pass");
+        assert!(report.settled.contains(&operation.key()), "{report:?}");
+        assert_eq!(
+            report.released,
+            vec!["req-release".to_string()],
+            "{report:?}"
+        );
+        assert_eq!(report.failures, 0, "{report:?}");
+        assert_eq!(
+            read_row(&tenant.db, PRINCIPAL, "req-release").await.state,
+            IntentState::Released
+        );
+        let beta = mindcore_spi::knowledge::DocumentRef {
+            collection: COLLECTION.to_string(),
+            entry_id: "beta".to_string(),
+        };
+        let head = tenant.store.head(&beta).await.expect("the head");
+        assert_eq!(head.expect("the settled head").version, 1);
     }
 
     /// A pool that cannot open a transaction is the fence being broken, not held: that is the one

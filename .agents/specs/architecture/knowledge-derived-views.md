@@ -319,5 +319,5 @@ in files the core plan creates — a file-order dependency, not a schema one.
   directly; a second reader of "advanced" is a contract fork.
 - A review decision that writes a document — a re-anchor is the first — reads the target head and
   commits against it inside one held transaction, and every head move takes the publication fence
-  (`knowledge-write-entry.md` §2.5). A head check that is not followed by a commit in the same
+  (`knowledge-write-entry.md` §2.6). A head check that is not followed by a commit in the same
   transaction is a decision recorded against a target that may no longer be the head.
