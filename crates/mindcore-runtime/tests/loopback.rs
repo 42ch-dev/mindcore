@@ -4869,9 +4869,13 @@ mod tenant_boundary {
             "the gate claimed the id"
         );
         assert_eq!(
-            rows_of(&tenant.pool(), "spec.policy").await,
-            0,
-            "a document is not a row"
+            row_types_of(&tenant.pool(), "spec.policy").await,
+            vec!["spec".to_owned()],
+            "the publish seats the document's own metadata row and no dynamic row"
+        );
+        assert_eq!(
+            created["extensions"]["mindcore"]["write_receipt"]["outcomes"][0]["version"], 1,
+            "the receipt names the head the gate moved"
         );
         let staged = staging_refs();
 
@@ -4904,7 +4908,11 @@ mod tenant_boundary {
             Some("spec.policy")
         );
         assert_eq!(staging_refs(), staged, "the retry staged nothing");
-        assert_eq!(rows_of(&tenant.pool(), "spec.policy").await, 0);
+        assert_eq!(
+            row_types_of(&tenant.pool(), "spec.policy").await,
+            vec!["spec".to_owned()],
+            "the retry added no row and rewrote none"
+        );
         assert_eq!(
             claimed_state(&tenant.pool(), "spec.policy").await,
             "Published",
@@ -5181,6 +5189,22 @@ mod tenant_boundary {
             SpokeResult::Ok(Some(claim)) => format!("{:?}", claim.state),
             _ => "absent".to_string(),
         }
+    }
+
+    /// The entry types of the rows one id owns: a published document's own metadata row is the one
+    /// a publish leaves, and no dynamic row may share the id.
+    async fn row_types_of(pool: &sqlx::SqlitePool, entry_id: &str) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT json_extract(payload, '$.entry_type') FROM knowledge_entries \
+             WHERE collection = ? AND entry_id = ?",
+        )
+        .bind(mindcore_sqlite::minds::knowledge_collection_of(
+            &mindcore_base::ids::MindId::new(SPACE),
+        ))
+        .bind(entry_id)
+        .fetch_all(pool)
+        .await
+        .expect("the row types")
     }
 
     async fn rows_of(pool: &sqlx::SqlitePool, entry_id: &str) -> i64 {
