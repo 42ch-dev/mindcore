@@ -184,7 +184,8 @@ rule is a desync of the record, not a cue to guess.
 ### 4.1 Authoritative row
 
 A decision row carries status, reviewer, timestamp and note. It is written only by the review path —
-`crates/mindcore-spoke/src/served_review.rs`, the served face that reads the findings, records a
+`crates/mindcore-spoke/src/served_review/` — `mod.rs` (the face and its read), `admission.rs`,
+`decision.rs`, `reanchor.rs` and `faults.rs` — the served face that reads the findings, records a
 decision and performs the one repair that writes. The reviewer is the admitted caller, never a
 caller-supplied string, and the timestamp is the call's; a decision names a finding the document's
 evidence still carries, and a repeated decision on one key replaces it. The stored finding rows are
