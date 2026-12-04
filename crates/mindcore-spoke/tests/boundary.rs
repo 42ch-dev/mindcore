@@ -93,6 +93,9 @@ fn unexpected_write_declarations(root: &Path) -> Vec<String> {
         ("mindcore-spoke/src/content.rs", "delete_record settle_journal update_profile update_record"),
         ("mindcore-spoke/src/entry/gate.rs", "write"),
         ("mindcore-spoke/src/entry/intent.rs", "admit"),
+        // The document's metadata row: the one row a published document may gain, written through
+        // the shared row writer and touching neither the claim nor the head.
+        ("mindcore-spoke/src/entry/review.rs", "write_document_metadata"),
         ("mindcore-binding/src/lib.rs", "mind_knowledge_put mind_knowledge_put_carrier"),
     ];
     let verbs = [

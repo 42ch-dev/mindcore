@@ -385,9 +385,9 @@ total. Two clause notes:
   the document's own metadata row — entry type `spec` under an id whose claim is `published` — which
   is the disclosure record the qualified review face admits a document by. It is not a citation: the
   row writes no claim and moves no head, and the same id under `absent`, `reserved` or any other
-  entry type is refused `DOCUMENT_NAMESPACE_RESERVED` exactly as before. It is reached by the row
-  writer, never by a labelled put: §3.2 routes every `spec`-typed write to the gate, so no wire
-  request can create it.
+  entry type is refused `DOCUMENT_NAMESPACE_RESERVED` exactly as before. Its one production writer
+  is `entry::review::write_document_metadata`, never a labelled put: §3.2 routes every `spec`-typed
+  write to the gate, so no wire request can create it.
 
 **A tenant's `knowledge.git` is a directory, never a link.** Every boundary refuses a link at that
 leaf — the serving read, the export, and the startup warm — so a host that materialises the repository

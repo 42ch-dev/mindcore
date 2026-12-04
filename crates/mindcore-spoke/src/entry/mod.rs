@@ -13,6 +13,7 @@ pub mod gate;
 pub mod intent;
 pub mod rebuild;
 pub mod receipt;
+pub mod review;
 pub mod routing;
 pub mod split;
 pub mod sweep;
