@@ -666,8 +666,11 @@ async fn entries(
 ) -> SpokeResult<Vec<KnowledgeEntry>> {
     let limit = SERVED_KNOWLEDGE_LIST_LIMIT as i64;
     let rows: Result<Vec<String>, sqlx::Error> = sqlx::query_scalar(
+        // A document's metadata row is the reserved `spec` entry type: it is the disclosure record
+        // review admission reads, not a knowledge row, so it neither lists nor consumes the bound.
         "SELECT payload FROM knowledge_entries \
          WHERE collection = ? AND superseded_by IS NULL AND revoked_at IS NULL \
+           AND COALESCE(json_extract(payload, '$.entry_type'), '') <> 'spec' \
          ORDER BY entry_id ASC LIMIT ?",
     )
     .bind(collection)
@@ -965,8 +968,17 @@ impl ScopedKnowledgePort for RoutedKnowledgeStore {
         entry: KnowledgeEntry,
         expected_base_revision: Option<u64>,
     ) -> SpokeResult<KnowledgeEntry> {
-        self.put_scoped_knowledge_entry_guarded(scope, entry, expected_base_revision, &mut NoGuard)
-            .await
+        // The same fixed refusal as this adapter's get and list: a direct routed caller must not
+        // receive the local store's table and column names from a failed statement.
+        served(
+            self.put_scoped_knowledge_entry_guarded(
+                scope,
+                entry,
+                expected_base_revision,
+                &mut NoGuard,
+            )
+            .await,
+        )
     }
 
     async fn list_scoped_knowledge_entries(
@@ -1519,8 +1531,12 @@ impl ScopedKnowledgePortInTx for RoutedKnowledgeStore {
         expected_base_revision: Option<u64>,
         guard: &mut dyn ScopedPutGuard,
     ) -> SpokeResult<KnowledgeEntry> {
-        self.served_put_guarded(scope, entry, expected_base_revision, guard)
-            .await
+        // The in-transaction boundary every configured port reaches: sanitized here, so an adapter
+        // that composes this store cannot forward the driver's text to its own caller.
+        served(
+            self.served_put_guarded(scope, entry, expected_base_revision, guard)
+                .await,
+        )
     }
 }
 
