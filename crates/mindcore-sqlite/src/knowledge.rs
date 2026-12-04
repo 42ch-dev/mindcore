@@ -1319,7 +1319,8 @@ impl RoutedKnowledgeStore {
     /// One served list: the same admission, live-row and disclosure rules as a replay, over the
     /// revisions the entry still answers — its persisted floor through the live revision. Each
     /// listed revision carries the stored entity's own `created_at`, and a short page names the
-    /// cursor that continues it.
+    /// cursor that continues it. Continuation resumes at the later of the cursor's next revision
+    /// and the floor read for this call, so a prune between pages is never listed across.
     async fn served_history_list(
         &self,
         tenant: &str,
@@ -1372,7 +1373,7 @@ impl RoutedKnowledgeStore {
         };
         let start = match cursor {
             Some(cursor) => match decode_history_cursor(cursor, &binding) {
-                SpokeResult::Ok(after) => after.saturating_add(1),
+                SpokeResult::Ok(after) => after.saturating_add(1).max(floor),
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             },
             None => floor,

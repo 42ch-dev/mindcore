@@ -1929,6 +1929,87 @@ async fn the_served_history_list_pages_from_the_floor_with_bound_cursors() {
 }
 
 #[tokio::test]
+async fn a_stale_history_cursor_resumes_at_the_current_floor() {
+    let path = database_path("history-list-stale-cursor");
+    remove_database(&path);
+    let root = path.with_extension("authority");
+    let store = MindStore::open(&tenant_database(&root))
+        .await
+        .expect("open the tenant's authority");
+    let shared = store.knowledge(KnowledgeScope::new("shared"));
+    let (_authorities, port, admitted) = served(&root).await;
+    let peer = principal("peer-a");
+
+    for (expected, summary) in [
+        (None, REVISION_ONE),
+        (Some(1), REVISION_TWO),
+        (Some(2), REVISION_THREE),
+        (Some(3), "the north gate stands open at dawn"),
+        (Some(4), "the north gate stands open at dawn; the keeper sleeps"),
+    ] {
+        expect_ok(
+            shared
+                .put_knowledge_entry(entry_with("entry-c", summary), expected)
+                .await,
+            "seed entry-c",
+        );
+    }
+    register_mind(&store.pool(), "spc_shared", "shared", "entry-c").await;
+
+    let first = expect_ok(
+        port.list_history_revisions(&peer, &admitted, "knowledge_entry", "entry-c", 2, None)
+            .await,
+        "the page before the prune",
+    );
+    assert_eq!(revisions_of(&first), vec![1, 2]);
+    let cursor = first.next_cursor.clone().expect("a second page remains");
+
+    let pruned = expect_ok(
+        port.prune_history(&peer, &admitted, "knowledge_entry", "entry-c", 1)
+            .await,
+        "prune entry-c to its newest checkpoint",
+    );
+    let floor = pruned.floor_revision.expect("the prune raises the floor");
+    assert_eq!(
+        floor, 4,
+        "the prune retires the revision the cursor would continue with"
+    );
+
+    let continued = expect_ok(
+        port.list_history_revisions(
+            &peer,
+            &admitted,
+            "knowledge_entry",
+            "entry-c",
+            2,
+            Some(&cursor),
+        )
+        .await,
+        "the stale cursor's page",
+    );
+    assert_eq!(continued.floor_revision, floor);
+    assert_eq!(
+        revisions_of(&continued),
+        vec![4, 5],
+        "a stale cursor resumes at the floor instead of listing a pruned revision"
+    );
+    assert!(
+        continued
+            .revisions
+            .iter()
+            .all(|entry| entry.created_at.is_some()),
+        "every listed revision is replayed from a retained checkpoint"
+    );
+    assert!(
+        continued.next_cursor.is_none(),
+        "the retained range ends at the live revision"
+    );
+
+    store.close().await;
+    remove_database(&path);
+}
+
+#[tokio::test]
 async fn the_served_history_list_reconstructs_revisions_across_append_gaps() {
     let path = database_path("history-list-gap");
     remove_database(&path);
