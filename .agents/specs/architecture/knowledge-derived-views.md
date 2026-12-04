@@ -369,12 +369,15 @@ binding does not depend on a ref that publication cleans up.
   core plan has landed it.
 - The rebuild drop list: three names appended to `DERIVED_SET` in
   `crates/mindcore-sqlite/src/projection.rs`, which the core plan creates.
-- The review flow: `crates/mindcore-spoke/src/served_review.rs` (the served face — findings,
-  decisions, re-anchor). `crates/mindcore-sqlite/migrations/0015_review_reanchored.sql` widens the
+- The review flow: `crates/mindcore-spoke/src/served_review/` (the served face — findings, decisions,
+  re-anchor — with its admission, decision, re-anchor and transaction modules and their tests beside
+  them). `crates/mindcore-sqlite/migrations/0015_review_reanchored.sql` widens the
   decision status set to admit `reanchored`; it moves the authoritative rows verbatim and touches no
   derived table. `crates/mindcore-sqlite/migrations/0016_reanchor_operations.sql` adds
   `finding_reanchor_operations`, the re-anchor's own write record, authoritative beside the
-  decisions and absent from the drop list.
+  decisions and absent from the drop list. It ships as its final shape — `pending` and `written`
+  only, the operation's `generation`, and the owner-shape `CHECK`s per kind — because no release
+  carries the earlier intermediate columns; `0017` and `0018` never ship.
 
 The two migrations stay separable. `0006` references no projection row by foreign key and names a
 document only by `(collection, entry_id, version)`; the tenant pool opens with `foreign_keys(true)`

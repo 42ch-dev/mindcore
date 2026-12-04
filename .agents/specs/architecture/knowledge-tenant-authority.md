@@ -386,8 +386,9 @@ grant statement beyond the Mind route:
 | `spec` | present | `reserved` by this `(principal, request_id)` | gate (replay branch: the receipt decides, §3.4) |
 | `spec` | present | `published` | gate (update or delete of the document) |
 | `spec` | present | absent | gate (create) |
-| other | present | `spec.`-prefixed id, existing row, or claim `published` with entry type `spec` | the SQLite path unchanged |
-| other | present | `spec.`-prefixed id, no row, any other claim | refuse `INVALID_INPUT {reason: "DOCUMENT_NAMESPACE_RESERVED"}` |
+| other | present | `spec.`-prefixed id with an existing row, whatever its claim | the SQLite path unchanged (a seeded citation keeps writing) |
+| other | present | `spec.`-prefixed id, no row, entry type `spec`, claim `published` | the SQLite path unchanged (the document's metadata row) |
+| other | present | `spec.`-prefixed id, no row, any other claim or entry type | refuse `INVALID_INPUT {reason: "DOCUMENT_NAMESPACE_RESERVED"}` |
 | other | absent | any | the SQLite path unchanged |
 | other | present | any other id | the SQLite path unchanged |
 
