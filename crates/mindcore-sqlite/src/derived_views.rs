@@ -14,7 +14,6 @@
 //! Every statement takes the tenant's pool: the tables carry no tenant column, because the database
 //! file is the tenant.
 
-use mindcore_base::ids::mint;
 use serde_json::{json, Value};
 use spoke_operations::{spoke_reject, SpokeRejectCode, SpokeResult};
 use sqlx::sqlite::Sqlite;
@@ -631,13 +630,12 @@ pub async fn read_decisions(
     SpokeResult::Ok(decisions)
 }
 
-/// One re-anchor's persisted write record (`0018_reanchor_fencing.sql`).
+/// One re-anchor's persisted write record (`0016_reanchor_operations.sql`).
 ///
 /// The record is what makes a replay honest: it is created only while the finding is still evidence
 /// of its document, so a forged key can never obtain one. `generation` is the operation's own write
 /// marker — the boundary write stamps it into the owner's anchor, so an anchor that names the target
-/// without it proves nothing — and `claim_token` is the fencing token of the claim currently allowed
-/// to release, clear or finish the operation.
+/// without it proves nothing. Two states only: a write and its decision commit together.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReanchorOperation {
     pub key: FindingKey,
@@ -650,12 +648,8 @@ pub struct ReanchorOperation {
     pub target_section: String,
     /// The marker this operation's boundary write stamps on the anchor.
     pub generation: String,
-    /// Where the operation is: opened, its write claimed, or written.
+    /// Where the operation is: opened, or written with its decision.
     pub state: ReanchorState,
-    /// The instant the current write attempt was claimed; `None` while only opened.
-    pub attempted_at: Option<String>,
-    /// The live claim's fencing token; `None` while only opened or written.
-    pub claim_token: Option<String>,
     /// The revision the boundary write settled at; `None` until the operation is written.
     pub revision: Option<u64>,
     pub started_at: String,
@@ -664,14 +658,13 @@ pub struct ReanchorOperation {
 
 /// One re-anchor operation's state.
 ///
-/// `Pending` is "opened, no boundary write attempted"; `Writing` is "one caller holds the claim and
-/// its put may or may not have landed"; `Written` is "the put landed and its decision is recorded".
-/// The middle state is what a retry reads to prove an earlier put of the same operation, and what a
-/// concurrent caller reads to stand back instead of racing it.
+/// `Pending` is "opened, not written"; `Written` is "the boundary's write and its decision
+/// committed". There is no in-between state: the boundary owns the transaction, so a write and its
+/// record land together or not at all, and a blocked second caller waits on that transaction instead
+/// of meeting a claimed operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReanchorState {
     Pending,
-    Writing,
     Written,
 }
 
@@ -679,7 +672,6 @@ impl ReanchorState {
     fn parse(text: &str) -> Option<Self> {
         match text {
             "pending" => Some(Self::Pending),
-            "writing" => Some(Self::Writing),
             "written" => Some(Self::Written),
             _ => None,
         }
@@ -700,10 +692,9 @@ pub async fn begin_reanchor(
         "INSERT INTO finding_reanchor_operations (\
              collection, owner_kind, owner_identity, document_collection, document_entry_id, \
              section_id, finding_kind, document_version, reviewer, owner_collection, \
-             owner_entry_id, target_version, target_section, generation, state, attempted_at, \
-             claim_token, revision, started_at, finished_at\
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, NULL, ?, \
-                   NULL) \
+             owner_entry_id, target_version, target_section, generation, state, revision, \
+             started_at, finished_at\
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', NULL, ?, NULL) \
          ON CONFLICT (collection, owner_kind, owner_identity, document_collection, \
                       document_entry_id, section_id, finding_kind, document_version) \
          DO NOTHING",
@@ -743,8 +734,8 @@ pub async fn read_reanchor(
     let row = sqlx::query(
         "SELECT collection, owner_kind, owner_identity, document_collection, document_entry_id, \
                 section_id, finding_kind, document_version, reviewer, owner_collection, \
-                owner_entry_id, target_version, target_section, generation, state, attempted_at, \
-                claim_token, revision, started_at, finished_at \
+                owner_entry_id, target_version, target_section, generation, state, revision, \
+                started_at, finished_at \
          FROM finding_reanchor_operations \
          WHERE collection = ? AND owner_kind = ? AND owner_identity = ? \
            AND document_collection = ? AND document_entry_id = ? AND section_id = ? \
@@ -782,8 +773,6 @@ pub async fn read_reanchor(
             Some(state) => state,
             None => return corrupt("state", "it is not a re-anchor state this layer writes"),
         },
-        attempted_at: row.get("attempted_at"),
-        claim_token: row.get("claim_token"),
         revision: row
             .get::<Option<i64>, _>("revision")
             .map(|revision| revision as u64),
@@ -793,16 +782,15 @@ pub async fn read_reanchor(
     SpokeResult::Ok(Some(operation))
 }
 
-/// Marks one claimed re-anchor written and records its decision, in one transaction.
+/// Marks one re-anchor written and records its decision, in one transaction.
 ///
 /// The two halves are the operation's receipt and the review state it produced; a crash between them
-/// would leave a written anchor with no decision, so they commit together. The update is fenced on
-/// `claim_token`: `false` means this claim no longer owns the operation — it was taken over, or already
-/// finished — and nothing was written.
+/// would leave a written anchor with no decision, so they commit together. `false` means the
+/// operation was already written — inside one transaction that is a desync of this call, never a
+/// competing writer — and nothing was recorded.
 pub async fn finish_reanchor(
     tx: &mut SqliteConnection,
     key: &FindingKey,
-    claim_token: &str,
     revision: u64,
     decision: &Decision,
 ) -> SpokeResult<bool> {
@@ -810,12 +798,10 @@ pub async fn finish_reanchor(
     let stored_revision = ok!(stored_integer(revision, "revision"));
     let finished = sqlx::query(
         "UPDATE finding_reanchor_operations \
-         SET state = 'written', revision = ?, finished_at = ?, attempted_at = NULL, \
-             claim_token = NULL \
+         SET state = 'written', revision = ?, finished_at = ? \
          WHERE collection = ? AND owner_kind = ? AND owner_identity = ? \
            AND document_collection = ? AND document_entry_id = ? AND section_id = ? \
-           AND finding_kind = ? AND document_version = ? AND state = 'writing' \
-           AND claim_token = ?",
+           AND finding_kind = ? AND document_version = ? AND state = 'pending'",
     )
     .bind(stored_revision)
     .bind(&decision.decided_at)
@@ -827,7 +813,6 @@ pub async fn finish_reanchor(
     .bind(&key.section_id)
     .bind(&key.finding_kind)
     .bind(key.document_version)
-    .bind(claim_token)
     .execute(&mut *tx)
     .await;
     match finished {
@@ -839,80 +824,6 @@ pub async fn finish_reanchor(
         return storage("the review decision could not be written", &error);
     }
     SpokeResult::Ok(true)
-}
-
-/// Claims one operation's write for `reviewer`, answering the fencing token this claim owns.
-///
-/// A fresh `pending` row is claimed outright; a `writing` row only when its claim is older than
-/// `cutoff` (a caller that stopped without finishing). `None` means another caller holds a live claim
-/// and this one must stand back — the anchor alone never lets a second caller finish a live operation.
-pub async fn claim_reanchor(
-    conn: &mut SqliteConnection,
-    key: &FindingKey,
-    reviewer: &str,
-    cutoff: &str,
-) -> SpokeResult<Option<String>> {
-    let identity = key.owner_identity.to_string();
-    let claimed_at = now_stamp();
-    let token = mint("clm");
-    let fresh = sqlx::query(
-        "UPDATE finding_reanchor_operations \
-         SET state = 'writing', attempted_at = ?, claim_token = ? \
-         WHERE collection = ? AND owner_kind = ? AND owner_identity = ? \
-           AND document_collection = ? AND document_entry_id = ? AND section_id = ? \
-           AND finding_kind = ? AND document_version = ? AND reviewer = ? AND state = 'pending'",
-    )
-    .bind(&claimed_at)
-    .bind(&token)
-    .bind(&key.collection)
-    .bind(&key.owner_kind)
-    .bind(&identity)
-    .bind(&key.document_collection)
-    .bind(&key.document_entry_id)
-    .bind(&key.section_id)
-    .bind(&key.finding_kind)
-    .bind(key.document_version)
-    .bind(reviewer)
-    .execute(&mut *conn)
-    .await;
-    match fresh {
-        Ok(done) if done.rows_affected() == 1 => return SpokeResult::Ok(Some(token)),
-        Ok(_) => {}
-        Err(error) => return storage("the re-anchor operation could not be claimed", &error),
-    }
-    let stale = sqlx::query(
-        "UPDATE finding_reanchor_operations \
-         SET state = 'writing', attempted_at = ?, claim_token = ? \
-         WHERE collection = ? AND owner_kind = ? AND owner_identity = ? \
-           AND document_collection = ? AND document_entry_id = ? AND section_id = ? \
-           AND finding_kind = ? AND document_version = ? AND reviewer = ? AND state = 'writing' \
-           AND attempted_at <= ?",
-    )
-    .bind(&claimed_at)
-    .bind(&token)
-    .bind(&key.collection)
-    .bind(&key.owner_kind)
-    .bind(&identity)
-    .bind(&key.document_collection)
-    .bind(&key.document_entry_id)
-    .bind(&key.section_id)
-    .bind(&key.finding_kind)
-    .bind(key.document_version)
-    .bind(reviewer)
-    .bind(cutoff)
-    .execute(&mut *conn)
-    .await;
-    match stale {
-        Ok(done) if done.rows_affected() == 1 => SpokeResult::Ok(Some(token)),
-        Ok(_) => SpokeResult::Ok(None),
-        Err(error) => storage("the re-anchor operation could not be claimed", &error),
-    }
-}
-
-/// The instant one stamp is written at: RFC 3339 with nanoseconds, so two stamps compare as text in
-/// the order they were taken.
-fn now_stamp() -> String {
-    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
 }
 
 /// The whole inbound index in one transaction: the index is a function of the retained records, so
