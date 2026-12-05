@@ -17,8 +17,7 @@
  * @module tooling/release/bump-version
  */
 
-import { spawnSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -150,75 +149,24 @@ export function canonicalVersion(text) {
 }
 
 /**
- * The `--prerelease` move: a stable workspace version to a prerelease of the same
- * core. `resolveNextVersion` is forward-only, so the plain path cannot express it:
- * `0.2.0-alpha.1` is lower than `0.2.0` and would be refused.
- *
- * @param {string} current
- * @param {string} target
- */
-export function assertPrereleaseMove(current, target) {
-  const next = parseVersion(target);
-  if (next === null) {
-    throw new Error(`Invalid SemVer: "${target}"`);
-  }
-  if (next.prerelease === null) {
-    throw new Error(
-      `--prerelease needs a prerelease target (X.Y.Z-<identifier>); ${target} is a stable version`,
-    );
-  }
-  const stable = parseVersion(current);
-  if (stable === null || stable.prerelease !== null) {
-    throw new Error(`--prerelease applies to a stable workspace version; ${current} is not one`);
-  }
-  if (next.major !== stable.major || next.minor !== stable.minor || next.patch !== stable.patch) {
-    throw new Error(
-      `--prerelease keeps the core: ${current} -> ${target} changes major.minor.patch`,
-    );
-  }
-}
-
-/**
- * Whether the stable release tag for this version exists. `git tag --list` here
- * answers for exactly one name, so a `v0.2.0` elsewhere in history does not
- * stand in for the version being cut.
- *
- * Fails closed: a Git that cannot answer (not a repository, no binary, a killed
- * process) throws instead of reporting "no tag", because the guard exists to
- * protect a release that may already have shipped.
+ * Pin `bindings/node/package.json` — the Node host that loads the addon — at the
+ * same version, so the release commit carries one version everywhere. A checkout
+ * without the package (a fixture, a trimmed tree) is left alone.
  *
  * @param {string} root
- * @param {string} tag
- * @returns {boolean}
+ * @param {string} version
  */
-function isTagged(root, tag) {
-  // A shallow clone hides tags, so "no v<current> tag" would be an answer the
-  // clone cannot give. Ask first, and refuse before reading anything else.
-  const shallow = spawnSync("git", ["rev-parse", "--is-shallow-repository"], {
-    cwd: root,
-    encoding: "utf8",
-  });
-  if (shallow.status !== 0) {
-    throw new Error(
-      `could not tell whether this clone is shallow (git rev-parse exited ` +
-        `${shallow.status ?? "without a status"}); refusing to rewrite a version whose release ` +
-        "state is unknown",
-    );
+export function replaceNodePackageVersion(root, version) {
+  const path = join(root, "bindings/node/package.json");
+  if (!existsSync(path)) {
+    return;
   }
-  if (shallow.stdout.trim() === "true") {
-    throw new Error(
-      `shallow clone: it hides the release tags, so ${tag} cannot be shown to be unreleased. ` +
-        "Fetch the full history and the tags (git fetch --unshallow --tags) before cutting",
-    );
+  const contents = readFileSync(path, "utf8");
+  const pattern = /("version"\s*:\s*")[^"]*(")/;
+  if (!pattern.test(contents)) {
+    throw new Error(`bindings/node/package.json: missing "version"`);
   }
-  const result = spawnSync("git", ["tag", "--list", tag], { cwd: root, encoding: "utf8" });
-  if (result.status !== 0) {
-    throw new Error(
-      `could not read release tags (git tag --list exited ${result.status ?? "without a status"}); ` +
-        "refusing to rewrite a version whose release state is unknown",
-    );
-  }
-  return result.stdout.split("\n").includes(tag);
+  writeFileSync(path, contents.replace(pattern, `$1${version}$2`), "utf8");
 }
 
 /**
@@ -233,18 +181,8 @@ export function bumpVersion(root, target, { prerelease = false } = {}) {
   if (version === null) {
     throw new Error(`Invalid or noncanonical version: ${JSON.stringify(target)}`);
   }
-  if (prerelease) {
-    assertPrereleaseMove(current, version);
-    // The stable core already shipped: its prerelease would claim the same version
-    // line retroactively, after consumers have pinned the release.
-    if (isTagged(root, `v${current}`)) {
-      throw new Error(
-        `v${current} is already released; a prerelease of a released version cannot be cut`,
-      );
-    }
-  } else if (resolveNextVersion(current, version, root) !== version) {
-    // Same rule as next-version: an explicit version must be strictly greater,
-    // except equality before the first release (no v* tag yet).
+  // One rule with next-version: forward-only, except the same-core prerelease move.
+  if (resolveNextVersion(current, version, root, { prerelease }) !== version) {
     throw new Error(`Refusing to bump ${current} to ${version}.`);
   }
 
@@ -272,6 +210,7 @@ export function bumpVersion(root, target, { prerelease = false } = {}) {
 
   writeFileSync(cargoPath, replaceWorkspaceVersion(cargo, version), "utf8");
   writeFileSync(lockPath, lock, "utf8");
+  replaceNodePackageVersion(root, version);
   return { current, members, version };
 }
 

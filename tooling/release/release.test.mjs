@@ -274,6 +274,52 @@ describe("next-version", () => {
     const below = run(root, "next-version.mjs", ["1.0.9007199254740992"]);
     assert.notEqual(below.status, 0);
   });
+
+  it("cuts a same-core prerelease with --prerelease", () => {
+    const root = createTaggedFixture();
+    writeFileSync(join(root, "Cargo.toml"), CARGO_TOML.replace('version = "0.1.0"', 'version = "0.2.0"'));
+    const result = run(root, "next-version.mjs", ["0.2.0-alpha.1", "--prerelease"]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout.trim(), "0.2.0-alpha.1");
+  });
+
+  it("refuses --prerelease once the workspace core is tagged", () => {
+    const result = run(createTaggedFixture("v0.1.0"), "next-version.mjs", ["0.1.0-alpha.1", "--prerelease"]);
+    assert.notEqual(result.status, 0);
+    assert.equal(result.stdout, "");
+    assert.match(result.stderr, /v0\.1\.0 is already released/);
+  });
+
+  it("refuses --prerelease for a stable target, another core or no version", () => {
+    const root = createTaggedFixture();
+    for (const [args, pattern] of [
+      [["0.1.1", "--prerelease"], /prerelease target/],
+      [["0.2.0-alpha.1", "--prerelease"], /keeps the core/],
+      [["--prerelease"], /needs an explicit prerelease version/],
+    ]) {
+      const result = run(root, "next-version.mjs", args);
+      assert.notEqual(result.status, 0, `${JSON.stringify(args)} should be refused`);
+      assert.equal(result.stdout, "");
+      assert.match(result.stderr, pattern);
+    }
+  });
+
+  it("refuses --prerelease on a prerelease workspace", () => {
+    const root = createTaggedFixture();
+    writeFileSync(
+      join(root, "Cargo.toml"),
+      CARGO_TOML.replace('version = "0.1.0"', 'version = "0.1.0-alpha.1"'),
+    );
+    const result = run(root, "next-version.mjs", ["0.1.0-alpha.2", "--prerelease"]);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /stable workspace version/);
+  });
+
+  it("refuses an unknown flag", () => {
+    const result = run(createTaggedFixture(), "next-version.mjs", ["0.1.0", "--major"]);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /unknown argument: --major/);
+  });
 });
 
 describe("bump-version", () => {
@@ -371,6 +417,32 @@ describe("bump-version", () => {
     assert.match(
       readFileSync(join(root, "Cargo.toml"), "utf8"),
       /^version = "0\.1\.0-alpha\.1"$/m,
+    );
+  });
+
+  it("cuts 0.2.0 -> 0.2.0-alpha.1 and pins the Node package", () => {
+    const root = createPathDependencyFixture();
+    writeFileSync(
+      join(root, "Cargo.toml"),
+      CARGO_TOML.replaceAll("alpha", "a").replaceAll("beta", "b").replace(
+        'version = "0.1.0"',
+        'version = "0.2.0"',
+      ),
+    );
+    mkdirSync(join(root, "bindings/node"), { recursive: true });
+    const pkg = `{\n  "name": "mindcore",\n  "version": "0.2.0",\n  "private": true\n}\n`;
+    writeFileSync(join(root, "bindings/node/package.json"), pkg);
+    initRepo(root);
+
+    const result = run(root, "bump-version.mjs", ["0.2.0-alpha.1", "--prerelease"]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(
+      readFileSync(join(root, "Cargo.toml"), "utf8"),
+      /^version = "0\.2\.0-alpha\.1"$/m,
+    );
+    assert.equal(
+      readFileSync(join(root, "bindings/node/package.json"), "utf8"),
+      pkg.replace('"version": "0.2.0"', '"version": "0.2.0-alpha.1"'),
     );
   });
 

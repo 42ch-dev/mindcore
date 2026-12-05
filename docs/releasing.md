@@ -3,9 +3,10 @@
 A release is one flow, driven by two workflows:
 
 1. Dispatch `new-release.yml` (`workflow_dispatch`): it bumps the workspace
-   version, renders the changelog section and opens the `release`-labelled
-   bump pull request. Skip this dispatch when the version is already prepared —
-   see [An already-prepared version](#an-already-prepared-version).
+   version, sets `bindings/node/package.json`, renders the changelog section and
+   opens the `release`-labelled bump pull request. It is the only release path,
+   including the same-core prerelease an agent prepares — see
+   [Anticipated versions and agent prereleases](#anticipated-versions-and-agent-prereleases).
 2. Review and merge that pull request with the `release` label.
 3. `release.yml` runs on the merge. `prepare` resolves the version, validates the
    `CHANGELOG.md` section and reconciles earlier release intents. `semver-gate`
@@ -86,52 +87,42 @@ Re-running the failed run (`gh run rerun`) replays the same merge commit end to 
 what exists, and `finalize` accepts a tag that already points at that commit and leaves an existing
 GitHub Release alone.
 
-## An already-prepared version
+## Anticipated versions and agent prereleases
 
-`new-release.yml` always moves the version forward: a blank input takes the next patch of a stable
-version, and an explicit version must be greater than the current one once a `v*` tag exists. When
-the intended version is already in `[workspace.package]` with its `## [<version>]` section
-committed in `CHANGELOG.md`, that dispatch cannot express it — skip it and open the release pull
-request yourself:
+The released-version authority is crates.io and the `v*` tags, never the workspace number. `0.1.0`
+is the released baseline; `[workspace.package]` already reads `0.2.0` with its `## [0.2.0]`
+changelog section committed, and that is preparation state — a version the tree is ready to ship,
+not a release. The workspace number grants no release authority, and a version already prepared on
+`main` is not re-cut as itself.
 
-1. Create a release branch off `main` and give it at least one real commit: a pull request needs a
-   diff, and a branch identical to `main` opens none. When the version and its changelog section
-   already sit on `main` and no release-surface change is left, that commit is an explicit marker —
-   `git commit --allow-empty -m "chore(release): mark v<version>"` — so the version and the changelog
-   stay exactly as committed.
-2. Push the branch and open a pull request against `main`, labelled `release`. It carries the version
-   as committed: no bump, no changelog render.
-3. Merge it. `release.yml` resolves the version from `[workspace.package]` (`next-version.mjs
-   --current`), reads that version's `CHANGELOG.md` section from the merge commit, and tags that
-   commit.
+Every release is cut by dispatching `new-release.yml`; there is no manual release branch, release
+pull request, tag or GitHub Release path.
 
-**An agent cut is a prerelease, and it starts from the stable workspace version.** Work in a full
-clone with current tags — run `git fetch --tags --force origin` first, because a shallow clone or
-stale local tags can hide `v<current>` — then run:
+An agent-prepared release is the same-core prerelease of that prepared version, dispatched against
+`main`:
 
 ```bash
-node tooling/release/bump-version.mjs 0.2.0-alpha.1 --prerelease
+gh workflow run new-release.yml --ref main -f version=0.2.0-alpha.1 -f prerelease=true
 ```
 
-`--prerelease` is the one backward step the bump tool allows: it takes a target only when the
-workspace is stable, the target keeps the same major.minor.patch (`0.2.0` -> `0.2.0-alpha.1`) and no
-`v<current>` tag exists, and it refuses a stable target, a different core, an already-prerelease
-workspace, a released core, and a shallow or unreadable clone — it never reads a missing answer as
-"untagged". It rewrites `[workspace.package]`, every member lock entry and every internal `version`
-pin, exactly as the plain bump does.
+`prerelease=true` applies the same rule as `bump-version.mjs --prerelease`: the target must be a
+prerelease, the workspace must be stable, the target must keep the same major.minor.patch
+(`0.2.0` -> `0.2.0-alpha.1`) and `v0.2.0` must not be tagged — it refuses a stable target, a
+different core, an already-prerelease workspace, a released core and a shallow or unreadable clone,
+and never reads a missing answer as "untagged". The dispatch then bumps `[workspace.package]`, every
+member lock entry and every internal `version` pin, sets `bindings/node/package.json` to the same
+version, renders the `## [0.2.0-alpha.1]` changelog section and opens the `release`-labelled pull
+request. Review that rendered section on the pull request — what merges is what gets tagged — then
+merge it: `release.yml` tags the merge commit from Git and uploads nothing.
 
-The rest of the cut is manual: add a `## [0.2.0-alpha.1]` changelog section carrying the same curated
-notes as the stable `## [0.2.0]` one — copy it, do not rename it, so the stable section stays for the
-owner's later cut — update `bindings/node/package.json` to `0.2.0-alpha.1`, run the scoped checks,
-commit, and open or merge the `release`-labelled pull request.
+An explicit version without `prerelease=true` stays forward-only: it must be greater than the
+current workspace version, and a blank dispatch still takes the next patch of a stable version (or
+the core of a prerelease).
 
-`new-release.yml` and a bare `node tooling/release/bump-version.mjs <X.Y.Z>` stay forward-only: an
-explicit version must be greater, and a blank dispatch takes the next patch of a stable version.
-
-After the alpha merge the two meet: a blank dispatch resolves `0.2.0-alpha.1` to the stable `0.2.0` —
-not to a patch — because a prerelease's default bump is its core. That promotion is the owner's cut.
-An agent must not dispatch `new-release.yml` for it, and must not merge the release pull request that
-dispatch opens, without the owner's authorization.
+**The stable cut is the owner's, through the same dispatch.** After the alpha, a blank dispatch
+resolves `0.2.0-alpha.1` to `0.2.0` — a prerelease's default bump is its core. Cutting that stable
+version, and merging the release pull request it opens, is the owner's action; an agent must not
+dispatch it without the owner's authorization.
 
 ## Publish order
 
@@ -232,13 +223,12 @@ Every name is already claimed, so no crate is published by hand:
   placeholder packages published separately; that claim is not part of this repository and is not
   repeated here.
 
-The first real version of all six is `0.2.0`. `Cargo.toml` already declares it and the changelog
-already carries its section, so the bump dispatch would resolve `0.2.1`; the version ships in
-dependency order through the release-labelled pull request over the committed tree. Who cuts it is
-the owner's call: an agent-prepared release is `0.2.0-alpha.1` — a prerelease, tagged from Git and
-never uploaded — and the stable `0.2.0` is the owner's manual action, not an automatic outcome.
-`tooling/release/bump-version.mjs` only moves forward, so a `0.1.0`-era local recipe that lowers the
-version is refused.
+The released baseline is `0.1.0` on crates.io. `Cargo.toml` already reads `0.2.0` and the changelog
+already carries its section: that is a prepared, unreleased version, and it grants no release
+authority. An agent-applied release stops at `0.2.0-alpha.1` — a prerelease of that core, cut by the
+New release dispatch and tagged from Git but never uploaded — and the later stable cut of `0.2.0`
+stays the owner's action through the same dispatch. `tooling/release/bump-version.mjs` only moves
+forward, so a `0.1.0`-era local recipe that lowers the version is refused.
 
 Trusted Publishing comes after the claim: for each of the six crates on crates.io, add this
 repository and `.github/workflows/release.yml` as a trusted publisher. From that point each

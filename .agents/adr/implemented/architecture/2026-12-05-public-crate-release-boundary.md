@@ -98,13 +98,15 @@ The boundary holds, and is observable, as follows:
 - `README.md`, `README.zh-CN.md`, `docs/semver.md`, `docs/releasing.md` and `docs/quickstart.md`
   list nine crates and state the same public/private boundary and publish order.
 
-**The release policy is the owner's.** An agent-prepared release is `0.2.0-alpha.1`: a prerelease
-tagged from Git and never uploaded. Cutting it is the whole recipe, not the bump tool alone —
-`tooling/release/bump-version.mjs 0.2.0-alpha.1 --prerelease` on an untagged `0.2.0` tree,
-`bindings/node/package.json` at the same version, the curated changelog notes copied into a
-`0.2.0-alpha.1` section, and the release-labelled pull request. The stable `0.2.0` is the owner's
-manual action and must not be cut automatically — it is not an outcome any agent, dispatch or queue
-may produce.
+**The release policy is the owner's.** Releases are cut only by dispatching
+`.github/workflows/new-release.yml`; no manual release branch, release pull request, tag or GitHub
+Release is a release path. crates.io is the released-version authority — `0.1.0` is released and the
+workspace's `0.2.0` is prepared-but-unreleased metadata that grants no authority. An agent-prepared
+release is the same-core prerelease `0.2.0-alpha.1`, cut with
+`-f version=0.2.0-alpha.1 -f prerelease=true`: the dispatch validates the move against the `v0.2.0`
+tag, bumps the manifests, sets `bindings/node/package.json`, renders the changelog and opens the
+`release`-labelled pull request, which is tagged from Git and never uploaded. The stable cut of
+`0.2.0` remains owner-manual through the same dispatch.
 
 ## Risks
 
