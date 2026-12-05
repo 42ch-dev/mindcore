@@ -22,12 +22,17 @@ without persisted Git credentials: `cargo semver-checks` builds dependencies,
 and their build scripts must not run with a token that can write repository
 refs.
 
-Its baseline is the newest stable `v*` tag — the previous release actually on
-crates.io. Prerelease tags never qualify: a prerelease is Git-only, so comparing
-against one would diff against a version the registry never had. With no stable
-tag yet (the first release, or a history of prereleases only) the API diff is
-skipped, and so is every crate the baseline tag itself kept private: that
-release never shipped it, so it owes no compatible API until its first upload.
+Its baseline is the newest stable `v*` tag — the last release that completed.
+Prerelease tags never qualify: a prerelease is Git-only, so comparing against
+one would diff against a version the registry never had. With no stable tag yet
+(the first release, or a history of prereleases only) the API diff is skipped,
+and so is every crate the baseline tag itself kept private: that release never
+shipped it, so it owes no compatible API until its first upload.
+
+The automated diff therefore covers only the last complete stable cohort.
+Crates uploaded under a version that never got its `v<version>` tag are outside
+the baseline entirely: keeping a partial upload compatible is a maintainer
+review, not something the pipeline protects.
 
 There is no manual publish step: publishing is the last automated stage before
 the tag and starts by itself once the release pull request merged. Any SemVer
@@ -39,20 +44,30 @@ keep compatible. The migration-lock step still runs for it, because a tagged
 prerelease ships the same migration set a stable release would. A stable
 version is always gated.
 
-The tag comes last: `finalize` creates it only after the whole cohort published, so a failure
-mid-chain leaves the registry holding some of the six and **no tag**. Recovery depends on the cause:
+The stable tag comes last: `finalize` creates `v<version>` only after the whole cohort published,
+so a failure mid-chain leaves some of the six on the registry and **no stable tag**. What a failed
+release may have left behind is bookkeeping, not a release:
+
+| Tag | Meaning |
+| --- | --- |
+| `release-v<version>` | intent — this version is bound to this merge commit (`prepare`) |
+| `migrations-v<version>` | the migration set that reached the registry (`tag-sqlite`, after the SQLite upload) |
+| `release-skipped-v<version>` | an intent reconciled as never uploaded — no crate shipped under it |
+| `v<version>` | the release — created by `finalize`, only after the full cohort |
+
+Recovery depends on the cause:
 
 - **Transient registry failure** (a 5xx, a timeout, a lost connection): re-run the failed
   `verify-*`/`publish-*` pair on the same commit. Each pair is idempotent — every version already on
   crates.io is skipped — so the rerun uploads only what is missing, and `finalize` then tags the
   merge commit the chain started from.
-- **A defect in what was already published**: a partial cohort cannot be completed by a rerun, and
-  a registry version is immutable. Close the release pull request and fix forward through a new
-  release PR with a new version; the crates already uploaded stay as they are. A replacement change
-  must not break the versions already on the registry unless they are yanked or the change is
-  explicitly treated as breaking — the next version's API diff is what enforces that. `semver-gate`
-  still compares against the newest stable `v*` tag, which this failed release never created, so the
-  baseline remains the last release that actually shipped.
+- **A defect in what was already published**: a merged release pull request is history — the merge,
+  the intent tag and every uploaded version stay as they are, and the pull request is neither
+  reopened nor rebased. A rerun cannot complete the cohort and a registry version is immutable, so
+  the next action is a new fix-forward release PR with a new version. Because this release never
+  created `v<version>`, the automated diff still compares against the last complete cohort: keeping
+  the partially uploaded versions compatible is a maintainer review, and a replacement must not
+  break them unless they are yanked or the change is explicitly treated as breaking.
 - **Yank only versions that exist.** `cargo yank` is per version: yank the versions the chain
   uploaded, and never a crate/version it never reached.
 

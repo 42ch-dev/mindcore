@@ -117,7 +117,10 @@ shipped it, so it owes no compatible API until its first upload. The API diff
 fails the build only on a release tag commit (when the tag itself must carry a
 compatible API), unless `--blocking` is passed: the flag forces the diff to
 block everywhere, which is how `release.yml`'s `semver-gate` job checks the
-merged release PR before `release` creates the tag. Off a tag commit without
+merged release PR before `finalize` creates the tag. A partial upload is not a
+baseline either: a version whose cohort never completed has no `v<version>` tag,
+so nothing diffs against what it did upload — that compatibility is reviewed,
+not enforced. Off a tag commit without
 the flag, violations are reported as non-blocking warnings, so a breaking
 change can land on `main` and be enforced by a release PR's version bump. A
 shallow clone that hides every `v*` tag is an error — fetch the tags and their

@@ -130,6 +130,13 @@ jobs:
           fi
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
+      # A previous release that died between its SQLite upload and `tag-sqlite` leaves an intent
+      # with no migration record; one killed before that upload leaves an intent for a version
+      # that never shipped. Reconcile those first, so every check below compares against what
+      # actually reached the registry.
+      - name: Reconcile earlier release intents
+        run: node tooling/release/reconcile-intents.mjs
+
       # One version, one source: a rerun after a fix must reuse the same merge
       # commit, and a second run for an already-bound version stops here instead
       # of publishing a mixed cohort. Lightweight on purpose — it names a commit
