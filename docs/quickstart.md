@@ -48,16 +48,16 @@ mindcore-base = { git = "https://github.com/42ch-dev/mindcore" }
 mindcore-sqlite = { git = "https://github.com/42ch-dev/mindcore" }
 mindcore-runtime = { git = "https://github.com/42ch-dev/mindcore" }
 # The SPOKE versions this workspace pins.
-spoke-operations = "0.19.1"
-spoke-schemas = "0.19.1"
+spoke-operations = "0.20.0"
+spoke-schemas = "0.20.0"
 # For the host's own subject provisioning (step 3).
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 serde_json = "1"
 ```
 
-`mindcore-base`, `mindcore-spi` and `mindcore-sqlite` are on crates.io at `0.1.0`, the version
-`[workspace.package].version` declares at this head, so a `"0.1"` requirement matches. A host that
+`mindcore-base`, `mindcore-spi` and `mindcore-sqlite` are on crates.io at `0.1.0`; this workspace
+declares `0.2.0`, which is not released yet, so a `"0.1"` requirement matches the published version. A host that
 needs only the record model and the store can take them from the registry. Embedding the facade
 needs `mindcore-runtime`, which is `publish = false`, so the family comes from one source: the git
 entries above, whose revision `Cargo.lock` records. A registry `mindcore-base` beside a git

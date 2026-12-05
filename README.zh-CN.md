@@ -79,15 +79,15 @@ binding 在自己的进程内调用 facade，而不是去连另一个进程；�
 mindcore-base = { git = "https://github.com/42ch-dev/mindcore" }
 mindcore-sqlite = { git = "https://github.com/42ch-dev/mindcore" }
 mindcore-runtime = { git = "https://github.com/42ch-dev/mindcore" }
-spoke-operations = "0.19.1"
-spoke-schemas = "0.19.1"
+spoke-operations = "0.20.0"
+spoke-schemas = "0.20.0"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 serde_json = "1"
 ```
 
-`mindcore-base`、`mindcore-spi` 与 `mindcore-sqlite` 在 crates.io 上是 `0.1.0`，与这个 workspace
-声明的版本一致，因此 `"0.1"` 要求可以匹配；只需要记录模型与 store 的宿主可以直接从 registry 引入。
+`mindcore-base`、`mindcore-spi` 与 `mindcore-sqlite` 在 crates.io 上是 `0.1.0`；这个 workspace 声明的是
+尚未发布的 `0.2.0`，因此 `"0.1"` 要求匹配的是已发布的版本；只需要记录模型与 store 的宿主可以直接从 registry 引入。
 facade 为 `publish = false`，因此这个示例把整个 family 从本仓库的同一个 revision 引入——把 registry
 的 `mindcore-base` 与 git 的 `mindcore-runtime` 混用会得到同一套类型的两份副本。
 

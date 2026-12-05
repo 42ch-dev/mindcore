@@ -18,10 +18,10 @@ crate-type = ["cdylib"]
 # before any facade call.
 napi = { version = "3", features = ["serde-json", "tokio_rt"] }
 napi-derive = { version = "3", default-features = false, features = ["strict"] }
-mindcore-base = { path = "../mindcore-base", version = "0.1.0" }
-mindcore-runtime = { path = "../mindcore-runtime", version = "0.1.0" }
-mindcore-spoke = { path = "../mindcore-spoke", version = "0.1.0" }
-mindcore-sqlite = { path = "../mindcore-sqlite", version = "0.1.0" }
+mindcore-base = { path = "../mindcore-base", version = "0.2.0" }
+mindcore-runtime = { path = "../mindcore-runtime", version = "0.2.0" }
+mindcore-spoke = { path = "../mindcore-spoke", version = "0.2.0" }
+mindcore-sqlite = { path = "../mindcore-sqlite", version = "0.2.0" }
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true

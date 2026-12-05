@@ -3,9 +3,10 @@
 
 use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, Utc};
+use serde::Deserialize;
 use serde_json::{Map, Value};
 use sqlx::{Executor, Sqlite, SqliteConnection, SqlitePool, Transaction};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use mindcore_base::cognition::carrier_record_violation;
@@ -14,10 +15,12 @@ use mindcore_base::knowledge::{
     fact_put_needs_anchor, source_anchor_required, AdoptionWritePort, KnowledgeScope,
 };
 use spoke_operations::{
-    assert_adoption_anchor_preserved, filter_knowledge_entries_by_scope,
-    knowledge_entry_visible_to_viewpoint, spoke_reject, validate_cognition_module,
-    validate_cognition_record, HistoryPort, HistoryPruneResult, KnowledgeEntryPort,
-    RetirementChainEntry, ScopedKnowledgePort, SpokeReject, SpokeRejectCode, SpokeResult,
+    assert_adoption_anchor_preserved, decode_history_cursor, diff_json_values,
+    encode_history_cursor, filter_knowledge_entries_by_scope, knowledge_entry_visible_to_viewpoint,
+    spoke_reject, validate_cognition_module, validate_cognition_record, HistoryCursorBinding,
+    HistoryPort, HistoryPruneResult, HistoryRevisionDiff, HistoryRevisionEntry,
+    HistoryRevisionList, KnowledgeEntryPort, RetirementChainEntry, ScopedKnowledgePort,
+    SpokeReject, SpokeRejectCode, SpokeResult,
 };
 use spoke_schemas::data::revision_snapshot::{RevisionSnapshotSnapshot, Shared2};
 use spoke_schemas::knowledge_entry::{KnowledgeEntryModulesKey, KnowledgeEntryModulesValue};
@@ -1087,7 +1090,7 @@ impl mindcore_base::knowledge::KnowledgeRevocation for RoutedKnowledgeStore {
     }
 }
 
-/// The one served history op: the knowledge face's route, admission, disclosure and write
+/// The served history ops: the knowledge face's route, admission, disclosure and write
 /// permission, over the entry's own revision history.
 ///
 /// The replayed entry is projected onto the released [`RevisionSnapshot`]: `entity_kind` is
@@ -1126,6 +1129,49 @@ impl HistoryPort for RoutedKnowledgeStore {
         served(
             self.served_history_prune(tenant, scope, entity_kind, entity_id, keep)
                 .await,
+        )
+    }
+
+    async fn list_history_revisions(
+        &self,
+        principal: &Principal,
+        scope: &Scope,
+        entity_kind: &str,
+        entity_id: &str,
+        limit: u64,
+        cursor: Option<&str>,
+    ) -> SpokeResult<HistoryRevisionList> {
+        let Some(tenant) = principal_tenant(principal) else {
+            return not_authorized();
+        };
+        served(
+            self.served_history_list(tenant, scope, entity_kind, entity_id, limit, cursor)
+                .await,
+        )
+    }
+
+    async fn diff_history_revisions(
+        &self,
+        principal: &Principal,
+        scope: &Scope,
+        entity_kind: &str,
+        entity_id: &str,
+        from_revision: u64,
+        to_revision: u64,
+    ) -> SpokeResult<HistoryRevisionDiff> {
+        let Some(tenant) = principal_tenant(principal) else {
+            return not_authorized();
+        };
+        served(
+            self.served_history_diff(
+                tenant,
+                scope,
+                entity_kind,
+                entity_id,
+                from_revision,
+                to_revision,
+            )
+            .await,
         )
     }
 }
@@ -1175,8 +1221,9 @@ impl RoutedKnowledgeStore {
             SpokeResult::Ok(false) => return history_not_found(entity_id),
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         }
-        let entry = match read_entry_at_revision(&mut tx, &collection, entity_id, revision).await {
-            SpokeResult::Ok(entry) => entry,
+        let entity = match read_entity_at_revision(&mut tx, &collection, entity_id, revision).await
+        {
+            SpokeResult::Ok(entity) => entity,
             SpokeResult::Reject(reject) if reject.code == SpokeRejectCode::HistoryTruncated => {
                 return SpokeResult::Reject(reject)
             }
@@ -1187,12 +1234,16 @@ impl RoutedKnowledgeStore {
             }
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
+        let entry = match decode_entity(&entity) {
+            SpokeResult::Ok(entry) => entry,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
         match visible(&entry, scope) {
             SpokeResult::Ok(true) => {}
             SpokeResult::Ok(false) => return history_not_found(entity_id),
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         }
-        let snapshot = match history_snapshot(entry, entity_id, revision) {
+        let snapshot = match history_snapshot(entity, entity_id, revision) {
             SpokeResult::Ok(snapshot) => snapshot,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
@@ -1271,6 +1322,288 @@ impl RoutedKnowledgeStore {
         })
     }
 
+    /// One served list: the same admission and disclosure rules as a replay, over the revisions
+    /// the entry still answers — its persisted floor through the live revision. A revision is
+    /// listed only while the checkpoint that supplies it passes the same disclosure predicate a
+    /// replay applies, so a hidden historical revision is skipped and a later visible one is
+    /// still listed. Each listed revision carries the stored entity's own `created_at`, and a
+    /// page that fills before the live revision names the cursor that continues it from its last
+    /// listed revision. Continuation resumes at the later of the cursor's next revision and the
+    /// floor read for this call, so a prune between pages is never listed across.
+    async fn served_history_list(
+        &self,
+        tenant: &str,
+        scope: &Scope,
+        entity_kind: &str,
+        entity_id: &str,
+        limit: u64,
+        cursor: Option<&str>,
+    ) -> SpokeResult<HistoryRevisionList> {
+        let selected = match self.selected_tenant(tenant).await {
+            SpokeResult::Ok(selected) => selected,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let mut tx = match selected.pool.begin().await {
+            Ok(tx) => tx,
+            Err(_) => return storage_unavailable(),
+        };
+        let (collection, stored) = match self
+            .admit_history_row(&mut tx, scope, entity_kind, entity_id)
+            .await
+        {
+            SpokeResult::Ok(admitted) => admitted,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let floor: Result<Option<i64>, sqlx::Error> = sqlx::query_scalar(
+            "SELECT history_floor_revision FROM knowledge_entries \
+             WHERE collection = ? AND entry_id = ?",
+        )
+        .bind(&collection)
+        .bind(entity_id)
+        .fetch_optional(&mut *tx)
+        .await;
+        let floor = match floor {
+            Ok(Some(floor)) => floor,
+            Ok(None) => return history_not_found(entity_id),
+            Err(error) => {
+                return internal(format!(
+                    "knowledge history floor could not be read: {error}"
+                ))
+            }
+        };
+        let (Ok(floor), Ok(live)) = (u64::try_from(floor), u64::try_from(stored.revision)) else {
+            return internal("knowledge entry revision is not a positive integer");
+        };
+        let binding = HistoryCursorBinding {
+            scope: scope.clone(),
+            entity_kind: entity_kind.to_string(),
+            entity_id: entity_id.to_string(),
+            limit,
+        };
+        let start = match cursor {
+            Some(cursor) => match decode_history_cursor(cursor, &binding) {
+                SpokeResult::Ok(after) => after.saturating_add(1).max(floor),
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            },
+            None => floor,
+        };
+        let live_created_at = match payload_created_at(&stored.payload) {
+            SpokeResult::Ok(stamp) => stamp,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        // The page steps one revision at a time and each step is covered by the first saved
+        // checkpoint at or above it. A checkpoint the disclosure predicate hides conceals the
+        // revisions it covers, so the scan continues until the page fills or passes the live
+        // revision. Checkpoints arrive in page-sized batches, keyed by revision, and a batch's
+        // payload is decoded only when its coverage reaches the scan.
+        let mut revisions = Vec::new();
+        let mut revision = start;
+        let mut fetched_through = i64::try_from(start).unwrap_or(i64::MAX);
+        let mut exhausted = false;
+        let mut covering: VecDeque<CheckpointCoverage> = VecDeque::new();
+        while revision <= live && (revisions.len() as u64) < limit {
+            while covering
+                .front()
+                .is_some_and(|(at, _, _)| (*at as u64) < revision)
+            {
+                covering.pop_front();
+            }
+            if covering.is_empty() && !exhausted {
+                let batch: Result<Vec<(i64, String)>, sqlx::Error> = sqlx::query_as(
+                    "SELECT revision, payload FROM knowledge_entry_revisions \
+                     WHERE collection = ? AND entry_id = ? AND revision >= ? \
+                     ORDER BY revision ASC LIMIT ?",
+                )
+                .bind(&collection)
+                .bind(entity_id)
+                .bind(fetched_through)
+                .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+                .fetch_all(&mut *tx)
+                .await;
+                let batch = match batch {
+                    Ok(batch) => batch,
+                    Err(error) => {
+                        return internal(format!(
+                            "knowledge history checkpoints could not be read: {error}"
+                        ))
+                    }
+                };
+                exhausted = (batch.len() as u64) < limit;
+                if let Some((last, _)) = batch.last() {
+                    fetched_through = last.saturating_add(1);
+                }
+                for (at, payload) in batch {
+                    covering.push_back((at, payload, None));
+                }
+                continue;
+            }
+            let Some((_, payload, metadata)) = covering.front_mut() else {
+                // No saved checkpoint at or above this revision: the live row covers it, and
+                // admission already kept that row visible to this caller.
+                revisions.push(HistoryRevisionEntry {
+                    revision,
+                    created_at: live_created_at.clone(),
+                });
+                revision += 1;
+                continue;
+            };
+            if metadata.is_none() {
+                let decoded = match checkpoint_metadata(payload, scope) {
+                    SpokeResult::Ok(decoded) => decoded,
+                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                };
+                *metadata = Some(decoded);
+            }
+            let (created_at, shown) = metadata
+                .as_ref()
+                .expect("the covering checkpoint was just decoded");
+            if *shown {
+                revisions.push(HistoryRevisionEntry {
+                    revision,
+                    created_at: created_at.clone(),
+                });
+            }
+            revision += 1;
+        }
+        let next_cursor = match revisions.last() {
+            Some(last) if (revisions.len() as u64) == limit && revision <= live => {
+                match encode_history_cursor(&binding, last.revision) {
+                    SpokeResult::Ok(cursor) => Some(cursor),
+                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                }
+            }
+            _ => None,
+        };
+        if tx.commit().await.is_err() {
+            return storage_unavailable();
+        }
+        SpokeResult::Ok(HistoryRevisionList {
+            revisions,
+            floor_revision: floor,
+            next_cursor,
+        })
+    }
+
+    /// One served diff between two retained revisions of the entry: both endpoints pass the
+    /// admission, the disclosure record and their own replay rules before either is compared, so
+    /// a hidden or missing side is never disclosed beside a visible one. The endpoints are the
+    /// raw replayed entities, the same JSON `served_history_get` serves, so the patch closes on
+    /// the served snapshots; each is decoded only for the disclosure predicate. Equal endpoints
+    /// take one replay and answer an empty patch; the generator admits only `add`, `remove` and
+    /// `replace`.
+    async fn served_history_diff(
+        &self,
+        tenant: &str,
+        scope: &Scope,
+        entity_kind: &str,
+        entity_id: &str,
+        from_revision: u64,
+        to_revision: u64,
+    ) -> SpokeResult<HistoryRevisionDiff> {
+        let selected = match self.selected_tenant(tenant).await {
+            SpokeResult::Ok(selected) => selected,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let mut tx = match selected.pool.begin().await {
+            Ok(tx) => tx,
+            Err(_) => return storage_unavailable(),
+        };
+        let (collection, _stored) = match self
+            .admit_history_row(&mut tx, scope, entity_kind, entity_id)
+            .await
+        {
+            SpokeResult::Ok(admitted) => admitted,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        if from_revision > to_revision {
+            return invalid_input("a history diff names from_revision <= to_revision");
+        }
+        let mut endpoints = Vec::with_capacity(2);
+        // Equal endpoints need one replay: the patch from a value to itself is empty.
+        let requested: &[u64] = if from_revision == to_revision {
+            &[from_revision]
+        } else {
+            &[from_revision, to_revision]
+        };
+        for &revision in requested {
+            let entity = match read_entity_at_revision(&mut tx, &collection, entity_id, revision)
+                .await
+            {
+                SpokeResult::Ok(entity) => entity,
+                SpokeResult::Reject(reject) if reject.code == SpokeRejectCode::HistoryTruncated => {
+                    return SpokeResult::Reject(reject)
+                }
+                SpokeResult::Reject(reject)
+                    if reject.code == SpokeRejectCode::KnowledgeEntryNotFound =>
+                {
+                    return history_not_found(entity_id)
+                }
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            };
+            let entry = match decode_entity(&entity) {
+                SpokeResult::Ok(entry) => entry,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            };
+            match visible(&entry, scope) {
+                SpokeResult::Ok(true) => {}
+                SpokeResult::Ok(false) => return history_not_found(entity_id),
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            }
+            endpoints.push(entity);
+        }
+        let operations = if endpoints.len() == 2 {
+            diff_json_values(&endpoints[0], &endpoints[1])
+        } else {
+            Vec::new()
+        };
+        if tx.commit().await.is_err() {
+            return storage_unavailable();
+        }
+        SpokeResult::Ok(HistoryRevisionDiff {
+            from_revision,
+            to_revision,
+            operations,
+        })
+    }
+
+    /// The list and diff prelude: the knowledge face's admission and registered route, then the
+    /// live row, its retirement markers and its disclosure record. A missing, retired or hidden
+    /// row is the one absence, so neither op tells a peer which of the three it asked for.
+    async fn admit_history_row(
+        &self,
+        tx: &mut Transaction<'_, Sqlite>,
+        scope: &Scope,
+        entity_kind: &str,
+        entity_id: &str,
+    ) -> SpokeResult<(String, StoredRow)> {
+        let collection = match self.admit_history(tx, scope, entity_kind).await {
+            SpokeResult::Ok(collection) => collection,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let stored = match read_stored_row(tx, &collection, entity_id, false).await {
+            SpokeResult::Ok(stored) => stored,
+            SpokeResult::Reject(reject)
+                if reject.code == SpokeRejectCode::KnowledgeEntryNotFound =>
+            {
+                return history_not_found(entity_id)
+            }
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        if stored.superseded_by.is_some() || stored.revoked_at.is_some() {
+            return history_not_found(entity_id);
+        }
+        let entry = match decode(&stored.payload) {
+            SpokeResult::Ok(entry) => entry,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        match visible(&entry, scope) {
+            SpokeResult::Ok(true) => {}
+            SpokeResult::Ok(false) => return history_not_found(entity_id),
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        }
+        SpokeResult::Ok((collection, stored))
+    }
+
     /// Both history ops start here: the knowledge face's admission and registered route on the
     /// caller's transaction, then the kind this store serves.
     async fn admit_history(
@@ -1302,21 +1635,64 @@ impl RoutedKnowledgeStore {
 /// The one entity kind this store keeps revision history for.
 const KNOWLEDGE_ENTRY_KIND: &str = "knowledge_entry";
 
-/// Project one replayed entry onto the released [`RevisionSnapshot`]: the entry travels as entity
-/// data, so its stored timestamps and cognition envelope keep their spelling.
-fn history_snapshot(
-    entry: KnowledgeEntry,
-    entity_id: &str,
-    revision: u64,
-) -> SpokeResult<RevisionSnapshot> {
-    let entity = match serde_json::to_value(&entry) {
-        Ok(entity) => entity,
+/// The stored entity's own `created_at` at one revision, copied verbatim from the payload that
+/// carries it; absent when the payload has none.
+fn payload_created_at(payload: &str) -> SpokeResult<Option<String>> {
+    let stored: Value = match serde_json::from_str(payload) {
+        Ok(stored) => stored,
         Err(error) => {
             return internal(format!(
-                "knowledge entry snapshot could not project: {error}"
+                "knowledge entry history payload could not be read: {error}"
             ))
         }
     };
+    SpokeResult::Ok(entity_created_at(&stored))
+}
+
+/// The stored entity's own `created_at`, copied verbatim from the payload that carries it.
+fn entity_created_at(stored: &Value) -> Option<String> {
+    stored
+        .get("created_at")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+/// One checkpoint's disclosure metadata: its stored `created_at` and whether the existing
+/// predicate keeps the entry it carries.
+type CheckpointMetadata = (Option<String>, bool);
+
+/// One batched checkpoint on the list's scan queue: its revision, stored payload and the
+/// metadata decoded once its coverage reaches the scan.
+type CheckpointCoverage = (i64, String, Option<CheckpointMetadata>);
+
+/// One checkpoint as the list reads it: the payload's own `created_at` and whether the existing
+/// disclosure predicate keeps the entry the payload carries.
+fn checkpoint_metadata(payload: &str, scope: &Scope) -> SpokeResult<CheckpointMetadata> {
+    let stored: Value = match serde_json::from_str(payload) {
+        Ok(stored) => stored,
+        Err(error) => {
+            return internal(format!(
+                "knowledge entry history payload could not be read: {error}"
+            ))
+        }
+    };
+    let entry = match decode_entity(&stored) {
+        SpokeResult::Ok(entry) => entry,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    match visible(&entry, scope) {
+        SpokeResult::Ok(shown) => SpokeResult::Ok((entity_created_at(&stored), shown)),
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
+}
+
+/// Project one replayed entity onto the released [`RevisionSnapshot`]: the entity travels as its
+/// own JSON, so its stored timestamps and member presence keep their spelling.
+fn history_snapshot(
+    entity: Value,
+    entity_id: &str,
+    revision: u64,
+) -> SpokeResult<RevisionSnapshot> {
     let snapshot = match serde_json::from_value::<RevisionSnapshotSnapshot>(entity) {
         Ok(snapshot) => snapshot,
         Err(error) => {
@@ -1506,6 +1882,15 @@ fn decode(payload: &str) -> SpokeResult<KnowledgeEntry> {
     }
 }
 
+/// The typed entry of a stored entity, decoded for the admission and disclosure predicates
+/// alone: the replay itself projects the entity's own JSON.
+fn decode_entity(entity: &Value) -> SpokeResult<KnowledgeEntry> {
+    match KnowledgeEntry::deserialize(entity) {
+        Ok(entry) => SpokeResult::Ok(entry),
+        Err(error) => internal(format!("stored knowledge payload is not an entry: {error}")),
+    }
+}
+
 fn encode(entry: &KnowledgeEntry) -> SpokeResult<String> {
     match serde_json::to_string(entry) {
         Ok(payload) => SpokeResult::Ok(payload),
@@ -1528,12 +1913,48 @@ fn cognition_module(entry: &KnowledgeEntry) -> Option<Value> {
     }
 }
 
-fn append_prior_shape(entry: &KnowledgeEntry) -> i64 {
-    match entry.modules.get(&module_key()) {
-        None => 1,
-        Some(KnowledgeEntryModulesValue::Object(module)) if module.contains_key("records") => 0,
+/// What the append finds in the stored envelope, as a replay of the revision before it must
+/// reconstruct it: `0` when the cognition module already carries `records`, `2` when it is
+/// present without one (or as an array), `1` when there is no cognition module and no `modules`
+/// member, and `3` when there is no cognition module but `modules` is present.
+///
+/// The shape is read from the stored JSON rather than the typed entry: the typed `modules` map
+/// cannot tell an absent member from a present empty one, and only that difference decides
+/// whether the replay keeps an emptied `modules` member.
+fn append_prior_shape(entity: &Value) -> i64 {
+    let Some(modules) = entity.get("modules").and_then(Value::as_object) else {
+        return 1;
+    };
+    match modules.get(COGNITION_MODULE) {
+        None => 3,
+        Some(Value::Object(module)) if module.contains_key("records") => 0,
         Some(_) => 2,
     }
+}
+
+/// Give the stored envelope the cognition module an append requires, adding a member only where
+/// it is missing: an existing module keeps its other members, and an array module stays one.
+fn prepare_cognition_append(entity: &mut Map<String, Value>) -> SpokeResult<()> {
+    let Some(modules) = entity
+        .entry("modules".to_string())
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+    else {
+        return internal("stored knowledge payload modules is not an object");
+    };
+    let module = modules
+        .entry(COGNITION_MODULE.to_string())
+        .or_insert_with(|| {
+            Value::Object(Map::from_iter([
+                ("records".to_string(), Value::Array(Vec::new())),
+                ("world_facts".to_string(), Value::Array(Vec::new())),
+                ("extensions".to_string(), Value::Object(Map::new())),
+            ]))
+        });
+    if let Value::Object(module) = module {
+        module.insert("records".to_string(), Value::Array(Vec::new()));
+    }
+    SpokeResult::Ok(())
 }
 
 fn stale<T>(entry_id: &str, expected: Option<u64>, stored: Option<u64>) -> SpokeResult<T> {
@@ -1983,6 +2404,20 @@ pub async fn prune_entry_history(
 
 /// One entry of `collection` as it was stored at `revision`, read through the caller's
 /// transaction so checkpoint selection and record hydration project one snapshot.
+pub async fn read_entry_at_revision(
+    tx: &mut Transaction<'_, Sqlite>,
+    collection: &str,
+    entry_id: &str,
+    revision: u64,
+) -> SpokeResult<KnowledgeEntry> {
+    match read_entity_at_revision(tx, collection, entry_id, revision).await {
+        SpokeResult::Ok(entity) => decode_entity(&entity),
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
+}
+
+/// The stored entity as JSON at `revision`, read through the caller's transaction so checkpoint
+/// selection and record hydration project one snapshot.
 ///
 /// The entry row leads the read: it carries the live revision and the floor below which preimages
 /// were pruned, and the first saved checkpoint at or above the request joins it. A request below
@@ -1991,12 +2426,15 @@ pub async fn prune_entry_history(
 /// the live row stands in when no saved revision is that recent. The gap between them is advanced
 /// by dedicated appends alone, so it subtracts from the checkpoint head and the records are read
 /// only through that derived head — a later record never reaches an earlier replay.
-pub async fn read_entry_at_revision(
+///
+/// The payload travels as its own JSON: only `revision` and the hydrated `records` are written,
+/// so replay hands the stored member spelling and presence through untouched.
+async fn read_entity_at_revision(
     tx: &mut Transaction<'_, Sqlite>,
     collection: &str,
     entry_id: &str,
     revision: u64,
-) -> SpokeResult<KnowledgeEntry> {
+) -> SpokeResult<Value> {
     let Ok(assigned) = i64::try_from(revision) else {
         return revision_not_found();
     };
@@ -2039,11 +2477,12 @@ pub async fn read_entry_at_revision(
         return revision_not_found();
     }
     let gap = checkpoint_revision - assigned;
-    let mut entry = match decode(&payload) {
-        SpokeResult::Ok(entry) => entry,
-        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    let mut stored: Value = match serde_json::from_str(&payload) {
+        Ok(stored) => stored,
+        Err(error) => {
+            return internal(format!("stored knowledge payload is not an entry: {error}"))
+        }
     };
-    entry.revision = Some(revision);
     let checkpoint_head = head;
     let head = match checkpoint_head {
         Some(head) => head - gap,
@@ -2059,6 +2498,10 @@ pub async fn read_entry_at_revision(
             "knowledge entry {entry_id} revision {revision} has an impossible cognition head"
         ));
     }
+    let Some(entity) = stored.as_object_mut() else {
+        return internal("stored knowledge payload is not an entry");
+    };
+    entity.insert("revision".to_string(), Value::from(revision));
     if gap > 0 {
         let dedicated =
             match gap_is_dedicated_appends(&mut **tx, collection, entry_id, head, gap).await {
@@ -2076,9 +2519,7 @@ pub async fn read_entry_at_revision(
             SpokeResult::Ok(records) => records,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        if let Some(KnowledgeEntryModulesValue::Object(module)) =
-            entry.modules.get_mut(&module_key())
-        {
+        if let Some(module) = cognition_object(entity) {
             module.insert("records".to_string(), Value::Array(records));
         }
     } else if gap > 0 {
@@ -2088,12 +2529,24 @@ pub async fn read_entry_at_revision(
         };
         match shape {
             Some(1) => {
-                entry.modules.remove(&module_key());
+                let emptied = match entity.get_mut("modules").and_then(Value::as_object_mut) {
+                    Some(modules) => {
+                        modules.remove(COGNITION_MODULE);
+                        modules.is_empty()
+                    }
+                    None => false,
+                };
+                if emptied {
+                    entity.remove("modules");
+                }
+            }
+            Some(3) => {
+                if let Some(modules) = entity.get_mut("modules").and_then(Value::as_object_mut) {
+                    modules.remove(COGNITION_MODULE);
+                }
             }
             Some(2) => {
-                if let Some(KnowledgeEntryModulesValue::Object(module)) =
-                    entry.modules.get_mut(&module_key())
-                {
+                if let Some(module) = cognition_object(entity) {
                     module.remove("records");
                 }
             }
@@ -2110,8 +2563,20 @@ pub async fn read_entry_at_revision(
             }
         }
     }
-    SpokeResult::Ok(entry)
+    SpokeResult::Ok(stored)
 }
+
+/// The stored entity's `modules.cognition` object, the one shape the store hydrates.
+fn cognition_object(entity: &mut Map<String, Value>) -> Option<&mut Map<String, Value>> {
+    entity
+        .get_mut("modules")?
+        .as_object_mut()?
+        .get_mut(COGNITION_MODULE)?
+        .as_object_mut()
+}
+
+/// The stored entity's cognition module namespace inside `modules`.
+const COGNITION_MODULE: &str = "cognition";
 
 /// Projects `modules.cognition.records` of every `entries` member from the holder's record
 /// rows: one statement for the whole list, keyed by the page's entries, and the rows grouped in
@@ -2686,37 +3151,41 @@ pub async fn append_cognition(
     let Ok(next_revision) = i64::try_from(next) else {
         return internal(format!("knowledge entry {entry_id} revision is exhausted"));
     };
-    let mut entry = match decode(&payload) {
-        SpokeResult::Ok(entry) => entry,
-        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    // The live payload is advanced as its own JSON: the append only writes `revision` and the
+    // cognition module it owns, so every other stored member keeps its spelling and presence and
+    // a replay of the previous revision can hand them back untouched.
+    let mut stored: Value = match serde_json::from_str(&payload) {
+        Ok(stored) => stored,
+        Err(error) => {
+            return internal(format!("stored knowledge payload is not an entry: {error}"))
+        }
     };
+    if let SpokeResult::Reject(reject) = decode_entity(&stored) {
+        return SpokeResult::Reject(reject);
+    }
+    let prior_shape = append_prior_shape(&stored);
+    let Some(entity) = stored.as_object_mut() else {
+        return internal("stored knowledge payload is not an entry");
+    };
+    entity.insert("revision".to_string(), Value::from(next));
+    if let SpokeResult::Reject(reject) = prepare_cognition_append(entity) {
+        return SpokeResult::Reject(reject);
+    }
     if let SpokeResult::Reject(reject) = insert_record(
         tx,
         collection,
         entry_id,
         append_seq,
         record,
-        Some(append_prior_shape(&entry)),
+        Some(prior_shape),
     )
     .await
     {
         return SpokeResult::Reject(reject);
     }
-
-    entry.revision = Some(next);
-    let module = entry.modules.entry(module_key()).or_insert_with(|| {
-        KnowledgeEntryModulesValue::Object(Map::from_iter([
-            ("records".to_string(), Value::Array(Vec::new())),
-            ("world_facts".to_string(), Value::Array(Vec::new())),
-            ("extensions".to_string(), Value::Object(Map::new())),
-        ]))
-    });
-    if let KnowledgeEntryModulesValue::Object(module) = module {
-        module.insert("records".to_string(), Value::Array(Vec::new()));
-    }
-    let payload = match encode(&entry) {
-        SpokeResult::Ok(payload) => payload,
-        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    let payload = match serde_json::to_string(&stored) {
+        Ok(payload) => payload,
+        Err(error) => return internal(format!("knowledge entry could not be serialized: {error}")),
     };
     let written = sqlx::query(
         "UPDATE knowledge_entries \

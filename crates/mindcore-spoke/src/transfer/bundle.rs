@@ -20,7 +20,7 @@ use mindcore_base::ir::{
 use mindcore_sqlite::MemoryReceiptSummary;
 use spoke_schemas::data::memory_export_bundle::{
     GrantSummary, MemoryCandidate, ProfileDocument, ReceiptSummary, Reflection, RetainedRecord,
-    Shared57 as BundleContent, Source, Subject,
+    Shared58 as BundleContent, Source, Subject,
 };
 
 use crate::admission;

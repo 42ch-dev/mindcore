@@ -212,6 +212,59 @@ fn only_keys(object: &Object, keys: &[&str], name: &'static str) -> Result<(), W
     Ok(())
 }
 
+fn nonempty_text(value: &Value) -> bool {
+    value.as_str().is_some_and(|value| !value.is_empty())
+}
+
+fn check_snapshot(value: &Value) -> Result<(), WireError> {
+    const NAME: &str = "source_anchor.source_snapshot";
+    let snapshot = value.as_object().ok_or(WireError::ExpectedObject(NAME))?;
+    only_keys(snapshot, &["revision", "system"], NAME)?;
+    if !snapshot.get("revision").is_some_and(nonempty_text) {
+        return Err(WireError::InvalidField {
+            object: NAME,
+            field: "revision",
+        });
+    }
+    if snapshot
+        .get("system")
+        .is_some_and(|value| !nonempty_text(value))
+    {
+        return Err(WireError::InvalidField {
+            object: NAME,
+            field: "system",
+        });
+    }
+    Ok(())
+}
+
+fn check_span_digest(value: &Value) -> Result<(), WireError> {
+    const NAME: &str = "source_anchor.span_digest";
+    let digest = value.as_object().ok_or(WireError::ExpectedObject(NAME))?;
+    only_keys(digest, &["algorithm", "value"], NAME)?;
+    if digest.get("algorithm").and_then(Value::as_str) != Some("sha256") {
+        return Err(WireError::InvalidField {
+            object: NAME,
+            field: "algorithm",
+        });
+    }
+    let value = digest
+        .get("value")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if value.len() != 64
+        || !value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(WireError::InvalidField {
+            object: NAME,
+            field: "value",
+        });
+    }
+    Ok(())
+}
+
 pub fn validate_anchor(value: &Value) -> Result<(), WireError> {
     const NAME: &str = "source_anchor";
     let anchor = value.as_object().ok_or(WireError::ExpectedObject(NAME))?;
@@ -223,6 +276,8 @@ pub fn validate_anchor(value: &Value) -> Result<(), WireError> {
             "span",
             "label",
             "mime_type",
+            "source_snapshot",
+            "span_digest",
             "extensions",
         ],
         NAME,
@@ -270,6 +325,12 @@ pub fn validate_anchor(value: &Value) -> Result<(), WireError> {
                 });
             }
         }
+    }
+    if let Some(snapshot) = anchor.get("source_snapshot") {
+        check_snapshot(snapshot)?;
+    }
+    if let Some(digest) = anchor.get("span_digest") {
+        check_span_digest(digest)?;
     }
     Ok(())
 }

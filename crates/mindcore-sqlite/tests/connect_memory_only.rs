@@ -275,6 +275,7 @@ async fn connect_memory_only_session(fixture: &Fixture) -> MemoryOnlySession {
         allowlist: vec![adapter_peer_id.clone()],
         peer_keys: HashMap::from([(adapter_peer_id.clone(), adapter_pubkey)]),
         ports: Some(ports),
+        assemble_view_policy: None,
         invoke_timeout_ms: Some(10_000),
     })
     .await;

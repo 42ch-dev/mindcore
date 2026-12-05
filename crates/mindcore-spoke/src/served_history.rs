@@ -27,7 +27,8 @@ use mindcore_spi::knowledge::{
 };
 use mindcore_sqlite::TenantAuthorities;
 use spoke_operations::{
-    spoke_reject, HistoryPort, HistoryPruneResult, SpokeRejectCode, SpokeResult,
+    spoke_reject, HistoryPort, HistoryPruneResult, HistoryRevisionDiff, HistoryRevisionList,
+    SpokeRejectCode, SpokeResult,
 };
 use spoke_schemas::{Principal, RevisionSnapshot, Scope};
 
@@ -131,6 +132,49 @@ impl HistoryPort for MindHistoryPort {
         }
         self.port
             .prune_history(principal, scope, entity_kind, entity_id, keep)
+            .await
+    }
+
+    async fn list_history_revisions(
+        &self,
+        principal: &Principal,
+        scope: &Scope,
+        entity_kind: &str,
+        entity_id: &str,
+        limit: u64,
+        cursor: Option<&str>,
+    ) -> SpokeResult<HistoryRevisionList> {
+        match self.authorize(principal, scope, &[KNOWLEDGE_READ]).await {
+            SpokeResult::Ok(()) => {}
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        }
+        self.port
+            .list_history_revisions(principal, scope, entity_kind, entity_id, limit, cursor)
+            .await
+    }
+
+    async fn diff_history_revisions(
+        &self,
+        principal: &Principal,
+        scope: &Scope,
+        entity_kind: &str,
+        entity_id: &str,
+        from_revision: u64,
+        to_revision: u64,
+    ) -> SpokeResult<HistoryRevisionDiff> {
+        match self.authorize(principal, scope, &[KNOWLEDGE_READ]).await {
+            SpokeResult::Ok(()) => {}
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        }
+        self.port
+            .diff_history_revisions(
+                principal,
+                scope,
+                entity_kind,
+                entity_id,
+                from_revision,
+                to_revision,
+            )
             .await
     }
 }

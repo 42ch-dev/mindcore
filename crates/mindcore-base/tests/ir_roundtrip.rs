@@ -23,6 +23,26 @@ fn anchor() -> Value {
     })
 }
 
+fn snapshot() -> Value {
+    json!({"revision": "6c1f0f7a2d31c9e4b8a5", "system": "git"})
+}
+
+fn span_digest() -> Value {
+    json!({"algorithm": "sha256", "value": DIGEST})
+}
+
+fn anchor_with(key: &str, value: Value) -> Value {
+    let mut anchor = anchor();
+    anchor[key] = value;
+    anchor
+}
+
+fn anchored_entry(anchor: Value) -> Value {
+    let mut entry = knowledge_entry();
+    entry["source_anchor"] = anchor;
+    entry
+}
+
 fn provenance() -> Value {
     json!({
         "source_context_ids": ["ctx_z", "ctx_a", "ctx_z"],
@@ -584,4 +604,120 @@ fn timestamps_admit_the_pre_upgrade_stored_spelling() {
     let mut candidate = pending_candidate();
     candidate["occurred_at"] = json!("2026-10-25T09:24:00Z");
     assert!(memory_candidate_from_wire(candidate).is_ok());
+}
+
+#[test]
+fn anchor_admits_and_round_trips_spoke_0_20_members() {
+    for members in [
+        json!({}),
+        json!({"source_snapshot": {"revision": "6c1f0f7a2d31c9e4b8a5"}}),
+        json!({"source_snapshot": snapshot()}),
+        json!({"span_digest": span_digest()}),
+        json!({"source_snapshot": snapshot(), "span_digest": span_digest()}),
+    ] {
+        let mut anchor = anchor();
+        for (key, value) in members.as_object().unwrap() {
+            anchor[key.as_str()] = value.clone();
+        }
+
+        let entry = anchored_entry(anchor.clone());
+        let (version, ir) = knowledge_entry_from_wire(entry.clone()).unwrap();
+        assert_eq!(ir.source_anchor, Some(anchor.clone()));
+        assert_eq!(knowledge_entry_to_wire(version, ir), entry);
+
+        let mut record = live_record();
+        record["provenance"]["anchors"][0] = anchor;
+        let (version, ir) = memory_record_from_wire(record.clone()).unwrap();
+        assert_eq!(memory_record_to_wire(version, ir), record);
+    }
+}
+
+#[test]
+fn rejects_malformed_anchor_snapshot_and_digest() {
+    let entry = anchored_entry(anchor_with(
+        "source_snapshot",
+        json!({"revision": "rev", "typo": 1}),
+    ));
+    assert_unknown_field(knowledge_entry_from_wire(entry), "typo");
+
+    for snapshot in [
+        json!("revision"),
+        json!({}),
+        json!({"revision": ""}),
+        json!({"revision": 7}),
+        json!({"revision": "rev", "system": ""}),
+        json!({"revision": "rev", "system": null}),
+        json!({"revision": "rev", "system": 3}),
+    ] {
+        let entry = anchored_entry(anchor_with("source_snapshot", snapshot.clone()));
+        assert!(
+            knowledge_entry_from_wire(entry).is_err(),
+            "snapshot {snapshot}"
+        );
+    }
+
+    let entry = anchored_entry(anchor_with(
+        "span_digest",
+        json!({"algorithm": "sha256", "value": DIGEST, "typo": 1}),
+    ));
+    assert_unknown_field(knowledge_entry_from_wire(entry), "typo");
+
+    for digest in [
+        json!("sha256"),
+        json!({}),
+        json!({"value": DIGEST}),
+        json!({"algorithm": "sha512", "value": DIGEST}),
+        json!({"algorithm": "SHA256", "value": DIGEST}),
+        json!({"algorithm": 256, "value": DIGEST}),
+        json!({"algorithm": "sha256", "value": DIGEST.to_ascii_uppercase()}),
+        json!({"algorithm": "sha256", "value": &DIGEST[..63]}),
+        json!({"algorithm": "sha256", "value": format!("{DIGEST}0")}),
+        json!({"algorithm": "sha256", "value": format!("g{}", &DIGEST[1..])}),
+        json!({"algorithm": "sha256", "value": 64}),
+        json!({"algorithm": "sha256"}),
+    ] {
+        let entry = anchored_entry(anchor_with("span_digest", digest.clone()));
+        assert!(knowledge_entry_from_wire(entry).is_err(), "digest {digest}");
+    }
+
+    let entry = anchored_entry(anchor_with("source_snapshot", json!({"revision": ""})));
+    assert!(matches!(
+        knowledge_entry_from_wire(entry),
+        Err(WireError::InvalidField {
+            field: "revision",
+            ..
+        })
+    ));
+    let entry = anchored_entry(anchor_with(
+        "span_digest",
+        json!({"algorithm": "sha512", "value": DIGEST}),
+    ));
+    assert!(matches!(
+        knowledge_entry_from_wire(entry),
+        Err(WireError::InvalidField {
+            field: "algorithm",
+            ..
+        })
+    ));
+
+    let mut anchor = anchor();
+    anchor["snapshot"] = snapshot();
+    assert_unknown_field(
+        knowledge_entry_from_wire(anchored_entry(anchor)),
+        "snapshot",
+    );
+}
+
+#[test]
+fn stored_pre_upgrade_anchor_and_timestamp_spelling_read_unchanged() {
+    // A row written before SPOKE 0.20 carries no snapshot/digest and a space-separated time.
+    let mut entry = knowledge_entry();
+    entry["source_anchor"] = anchor();
+    entry["created_at"] = json!("2026-10-25 09:24:00Z");
+    entry["updated_at"] = json!(OTHER_TIME);
+
+    let (version, ir) = knowledge_entry_from_wire(entry.clone()).unwrap();
+    assert_eq!(ir.created_at.as_deref(), Some("2026-10-25 09:24:00Z"));
+    assert_eq!(ir.updated_at.as_deref(), Some(OTHER_TIME));
+    assert_eq!(knowledge_entry_to_wire(version, ir), entry);
 }

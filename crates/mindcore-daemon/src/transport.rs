@@ -704,6 +704,7 @@ mod tests {
             allowlist: Vec::new(),
             peer_keys: HashMap::new(),
             ports: None,
+            assemble_view_policy: None,
             invoke_timeout_ms: Some(1_000),
         })
         .await;

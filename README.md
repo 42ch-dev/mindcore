@@ -83,15 +83,15 @@ two copies of the same types.
 mindcore-base = { git = "https://github.com/42ch-dev/mindcore" }
 mindcore-sqlite = { git = "https://github.com/42ch-dev/mindcore" }
 mindcore-runtime = { git = "https://github.com/42ch-dev/mindcore" }
-spoke-operations = "0.19.1"
-spoke-schemas = "0.19.1"
+spoke-operations = "0.20.0"
+spoke-schemas = "0.20.0"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 serde_json = "1"
 ```
 
-`mindcore-base`, `mindcore-spi` and `mindcore-sqlite` are on crates.io at `0.1.0`, the version this
-workspace declares, so a `"0.1"` requirement matches; a host that needs only the record model and
+`mindcore-base`, `mindcore-spi` and `mindcore-sqlite` are on crates.io at `0.1.0`; this workspace
+declares `0.2.0`, which is not released yet, so a `"0.1"` requirement matches the published version; a host that needs only the record model and
 the store takes them from the registry. The facade is `publish = false`, so this example takes the
 whole family from this repository at one revision — a registry `mindcore-base` beside a git
 `mindcore-runtime` would be two copies of the same types.

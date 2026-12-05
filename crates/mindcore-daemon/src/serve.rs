@@ -1148,6 +1148,7 @@ async fn serve_connection(stream: UnixStream, id: usize, host: Arc<Host>) {
         allowlist: host.allowlist.clone(),
         peer_keys: host.peer_keys.clone(),
         ports: Some(host.surface.ports_for_session(&session).await),
+        assemble_view_policy: Some(mindcore_runtime::assemble_view_policy()),
         invoke_timeout_ms: host.invoke_timeout_ms,
     };
     let responder = connect_responder(options).await;
@@ -2863,6 +2864,7 @@ mod tests {
             allowlist: Vec::new(),
             peer_keys: HashMap::new(),
             ports: None,
+            assemble_view_policy: None,
             invoke_timeout_ms: Some(2_000),
         })
         .await;

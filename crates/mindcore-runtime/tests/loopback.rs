@@ -11,6 +11,8 @@
 //! Advertisement honesty is the negative side: a face the host did not attach advertises nothing
 //! and denies its ops on the wire, a family the runtime composes no face for answers
 //! `CAPABILITY_PORT_MISSING`, and a tool the runtime does not serve answers `op_unsupported`.
+//! Since SPOKE 0.20 a handshake needs one shared capability, so those dialers also claim the
+//! always-advertised `recall_context` tool beside the capability they probe for a denial.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1062,6 +1064,7 @@ async fn connect_as(
             SigningKey::from_bytes(seed).verifying_key().to_bytes(),
         )]),
         ports: Some(surface.ports_for_session("1733020800000000000-1").await),
+        assemble_view_policy: Some(mindcore_runtime::assemble_view_policy()),
         invoke_timeout_ms: Some(10_000),
     })
     .await;
@@ -2709,7 +2712,7 @@ async fn memory_ops_are_served_only_when_the_host_attaches_the_face() {
         capabilities(&absent)
     );
 
-    let session = connect(&absent, &["spoke-memory"]).await;
+    let session = connect(&absent, &["spoke-memory", RECALL_CONTEXT]).await;
     assert_wire_deny(
         MemoryPort::recall(&*session.adapter, &principal(), recall_request()).await,
         "memory.recall",
@@ -3168,7 +3171,7 @@ async fn the_baseline_face_is_never_composed_or_advertised() {
         capabilities(&surface)
     );
 
-    let session = connect(&surface, &["spoke-baseline"]).await;
+    let session = connect(&surface, &["spoke-baseline", RECALL_CONTEXT]).await;
     assert_wire_deny(
         ScopeQueryPort::list_timeline_events(&*session.adapter, &scope_of(SCOPE_ID)).await,
         "port.scope.list_timeline_events",
@@ -3189,7 +3192,7 @@ async fn an_unserved_tool_answers_op_unsupported() {
     .await;
     assert!(!capabilities(&surface).contains(&UNSERVED_TOOL));
 
-    let session = connect(&surface, &[UNSERVED_TOOL]).await;
+    let session = connect(&surface, &[UNSERVED_TOOL, RECALL_CONTEXT]).await;
     assert_wire_deny(
         session.adapter.invoke_tool(UNSERVED_TOOL, json!({})).await,
         UNSERVED_TOOL,
@@ -3243,7 +3246,7 @@ async fn an_un_routed_face_answers_a_missing_port() {
         .as_adoption()
         .is_none());
 
-    let session = connect(&surface, &claimed).await;
+    let session = connect(&surface, &[claimed[0], RECALL_CONTEXT]).await;
     let dialer = &*session.adapter;
     let adopt: KnowledgeAdoptRequest = serde_json::from_value(json!({
         "source_scope_id": SCOPE_ID,
@@ -6467,6 +6470,7 @@ mod raw_wire {
                     .to_bytes(),
             )]),
             ports: Some(surface.ports_for_session("1733020800000000000-1").await),
+            assemble_view_policy: Some(mindcore_runtime::assemble_view_policy()),
             invoke_timeout_ms: Some(10_000),
         })
         .await;
