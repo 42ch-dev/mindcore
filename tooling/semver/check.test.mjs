@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { cpSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test, { after } from 'node:test';
@@ -43,18 +43,41 @@ const crateToml = (
   writeFileSync(join(dir, 'Cargo.toml'), body);
 };
 
+// The internal edges the six public crates ship: each entry lists the crates
+// below it in publish order, and each pin carries the workspace version.
+const PUBLIC_DEPS = {
+  'mindcore-base': [],
+  'mindcore-spi': ['mindcore-base'],
+  'mindcore-sqlite': ['mindcore-base', 'mindcore-spi'],
+  'mindcore-knowledge': ['mindcore-spi'],
+  'mindcore-spoke': ['mindcore-base', 'mindcore-spi', 'mindcore-sqlite', 'mindcore-knowledge'],
+  'mindcore-runtime': [
+    'mindcore-base',
+    'mindcore-spi',
+    'mindcore-sqlite',
+    'mindcore-knowledge',
+    'mindcore-spoke',
+  ],
+};
+
+// `publish = false`: never packaged for the registry, so the rules above do not
+// reach them.
+const PRIVATE_CRATES = ['mindcore-daemon', 'mindcore-binding', 'mindcore-reference'];
+
 const cleanFixture = (root) => {
   workspace(root);
-  crateToml(root, 'mindcore-base');
-  crateToml(root, 'mindcore-spi', {
-    deps: 'mindcore-base = { path = "../mindcore-base", version = "0.2.0" }\n',
-  });
-  // A publishable crate may dev-depend on a private path crate: dev deps never
-  // resolve on crates.io, so no version is needed there.
-  crateToml(root, 'mindcore-sqlite', {
-    deps: 'mindcore-base = { path = "../mindcore-base", version = "0.2.0" }\n',
-    devDeps: 'mindcore-spoke = { path = "../mindcore-spoke" }\n',
-  });
+  for (const name of PUBLISHABLE) {
+    const deps = PUBLIC_DEPS[name]
+      .map((dep) => `${dep} = { path = "../${dep}", version = "0.2.0" }\n`)
+      .join('');
+    crateToml(root, name, { deps });
+  }
+  for (const name of PRIVATE_CRATES) {
+    crateToml(root, name, {
+      publish: 'false',
+      deps: 'mindcore-base = { path = "../mindcore-base" }\n',
+    });
+  }
 };
 
 const fixture = (fn) => {
@@ -103,14 +126,15 @@ test('rejects a publishable crate that lists another registry', () => {
   }
 });
 
-test('rejects a publishable crate that still has publish = false', () => {
-  const root = fixture(cleanFixture);
-  crateToml(root, 'mindcore-base', { publish: 'false' });
-  assert.ok(
-    checkManifests(root).some(
-      (e) => e.includes('mindcore-base') && e.includes('publish = false'),
-    ),
-  );
+test('rejects each public crate that still has publish = false', () => {
+  for (const name of PUBLISHABLE) {
+    const root = fixture(cleanFixture);
+    crateToml(root, name, { publish: 'false' });
+    assert.ok(
+      checkManifests(root).some((e) => e.includes(name) && e.includes('publish = false')),
+      `${name} must be publishable`,
+    );
+  }
 });
 
 test('rejects an internal path dependency without version', () => {
@@ -264,6 +288,16 @@ test('accepts a clean publishable workspace', () => {
   assert.deepEqual(checkManifests(root), []);
 });
 
+test('leaves a private crate unchecked, including its versionless path dependencies', () => {
+  const root = fixture(cleanFixture);
+  crateToml(root, 'mindcore-reference', {
+    publish: 'false',
+    deps: 'mindcore-spi = { path = "../mindcore-spi" }\n',
+    extra: '\n[build-dependencies]\ncodegen = { path = "../codegen" }\n',
+  });
+  assert.deepEqual(checkManifests(root), []);
+});
+
 test('main skips the API diff when the fixture dir has no v* tag', () => {
   const root = fixture(cleanFixture);
   assert.equal(main(root), 0);
@@ -377,6 +411,97 @@ test('a tool failure in the API diff fails even when non-blocking', () => {
   });
 });
 
+
+test('diffs the crates the baseline tag shipped and skips the names it did not publish', () => {
+  gitRepo(({ root, git, commit }) => {
+    // v0.1.0 shipped base, spi and sqlite, kept spoke private, and did not have
+    // knowledge or runtime at all: none of the three owes a compatible API.
+    workspace(root);
+    for (const name of ['mindcore-base', 'mindcore-spi', 'mindcore-sqlite']) {
+      const deps = PUBLIC_DEPS[name]
+        .map((dep) => `${dep} = { path = "../${dep}", version = "0.2.0" }\n`)
+        .join('');
+      crateToml(root, name, { deps });
+    }
+    crateToml(root, 'mindcore-spoke', { publish: 'false', deps: '' });
+    mkdirSync(join(root, 'tooling', 'semver'), { recursive: true });
+    mkdirSync(join(root, 'tooling', 'git'), { recursive: true });
+    cpSync(join(HERE, 'check.mjs'), join(root, 'tooling', 'semver', 'check.mjs'));
+    cpSync(join(HERE, '..', 'git', 'baseline.mjs'), join(root, 'tooling', 'git', 'baseline.mjs'));
+    git('add', '--all');
+    git('commit', '--quiet', '-m', 'release 0.1.0');
+    git('tag', 'v0.1.0');
+    // This head makes all six public.
+    cleanFixture(root);
+    commit('publish the runtime closure');
+
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    const log = join(root, 'cargo-args.log');
+    writeFileSync(
+      join(bin, 'cargo'),
+      `#!/bin/sh\n[ "$1" = semver-checks ] && [ "$2" = --version ] && exit 0\necho "$@" >> "${log}"\nexit 100\n`,
+      { mode: 0o755 },
+    );
+
+    const run = spawnSync(process.execPath, ['tooling/semver/check.mjs'], {
+      cwd: root,
+      encoding: 'utf8',
+      env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+    });
+    assert.equal(run.status, 0, run.stderr);
+
+    const diffs = readFileSync(log, 'utf8');
+    for (const name of ['mindcore-base', 'mindcore-spi', 'mindcore-sqlite']) {
+      assert.ok(diffs.includes(`-p ${name}`), `${name} shipped at v0.1.0 and must be diffed`);
+    }
+    for (const name of ['mindcore-knowledge', 'mindcore-spoke', 'mindcore-runtime']) {
+      assert.ok(!diffs.includes(`-p ${name}`), `${name} was not published at v0.1.0`);
+      assert.ok(run.stdout.includes(`${name} was not published at v0.1.0`), run.stdout);
+    }
+  });
+});
+
+test('fails closed when the baseline manifest cannot be read', () => {
+  gitRepo(({ root, git, commit }) => {
+    cleanFixture(root);
+    mkdirSync(join(root, 'tooling', 'semver'), { recursive: true });
+    mkdirSync(join(root, 'tooling', 'git'), { recursive: true });
+    cpSync(join(HERE, 'check.mjs'), join(root, 'tooling', 'semver', 'check.mjs'));
+    cpSync(join(HERE, '..', 'git', 'baseline.mjs'), join(root, 'tooling', 'git', 'baseline.mjs'));
+    git('add', '--all');
+    git('commit', '--quiet', '-m', 'release 0.1.0');
+    git('tag', 'v0.1.0');
+    // The tag's tree still lists the manifest, but its blob is gone: `ls-tree`
+    // answers, `git show` does not. A gate that cannot read its baseline must
+    // fail rather than treat the crate as unpublished.
+    const rev = spawnSync('git', ['rev-parse', 'v0.1.0:crates/mindcore-knowledge/Cargo.toml'], {
+      cwd: root,
+      encoding: 'utf8',
+    });
+    assert.equal(rev.status, 0, rev.stderr);
+    const manifest = rev.stdout.trim();
+    rmSync(join(root, '.git', 'objects', manifest.slice(0, 2), manifest.slice(2)));
+    commit('this head');
+
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    writeFileSync(
+      join(bin, 'cargo'),
+      '#!/bin/sh\n[ "$1" = semver-checks ] && [ "$2" = --version ] && exit 0\nexit 0\n',
+      { mode: 0o755 },
+    );
+
+    const run = spawnSync(process.execPath, ['tooling/semver/check.mjs'], {
+      cwd: root,
+      encoding: 'utf8',
+      env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+    });
+    assert.equal(run.status, 1, run.stdout + run.stderr);
+    assert.ok(run.stderr.includes('could not read'), run.stderr);
+    assert.ok(!run.stdout.includes('was not published at v0.1.0'), run.stdout);
+  });
+});
 
 function gitRepo(fn) {
   const root = mkdtempSync(join(tmpdir(), 'semver-check-'));

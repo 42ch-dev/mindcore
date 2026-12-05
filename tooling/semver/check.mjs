@@ -14,7 +14,20 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { baselineTag, git, isShallow, SHALLOW_HINT } from '../git/baseline.mjs';
 
-export const PUBLISHABLE = ['mindcore-base', 'mindcore-spi', 'mindcore-sqlite'];
+// The public crates, in the topological order of their internal dependencies:
+// each manifest pins the registry version of the crates it actually depends on,
+// so publishing in this order lets crates.io resolve every upload. The order is
+// not a claim that each crate depends on every earlier one. `mindcore-daemon`,
+// `mindcore-binding` and `mindcore-reference` are private (`publish = false`)
+// and are not checked here.
+export const PUBLISHABLE = [
+  'mindcore-base',
+  'mindcore-spi',
+  'mindcore-sqlite',
+  'mindcore-knowledge',
+  'mindcore-spoke',
+  'mindcore-runtime',
+];
 
 // Tables cargo rejects at package time when a path dep has no `version`.
 // dev-dependencies are absent on purpose: see depTables().
@@ -205,6 +218,24 @@ function hasSemverChecks(cwd) {
   }
 }
 
+// The API baseline of a crate is the version the baseline tag shipped: a crate
+// that release kept private has no shipped API to stay compatible with, so
+// there is nothing to diff against until its first upload. A manifest absent
+// from the tag answers the same way — the crate did not exist yet. A failed Git
+// read does not: it throws, because a gate that cannot read its baseline must
+// not pass.
+function publishableAtBaseline(rootDir, tag, crate) {
+  const path = `crates/${crate}/Cargo.toml`;
+  // List first so "absent from the tag" and "git could not answer" stay apart;
+  // `git show` fails the same way for both.
+  const listed = git(rootDir, ['ls-tree', '--name-only', tag, '--', path]);
+  if (listed === null) throw new Error(`could not list ${path} at ${tag}`);
+  if (listed.trim() === '') return false;
+  const manifest = git(rootDir, ['show', `${tag}:${path}`]);
+  if (manifest === null) throw new Error(`could not read ${path} at ${tag}`);
+  return publishesToCratesIo(parseToml(manifest).package?.publish);
+}
+
 export function main(rootDir = repoRoot(), { blocking: forceBlocking = false } = {}) {
   const errors = checkManifests(rootDir);
   if (errors.length) {
@@ -251,6 +282,17 @@ export function main(rootDir = repoRoot(), { blocking: forceBlocking = false } =
   }
 
   for (const crate of PUBLISHABLE) {
+    let publishable;
+    try {
+      publishable = publishableAtBaseline(rootDir, tag, crate);
+    } catch (error) {
+      console.error(`error: ${error.message}; the API diff needs a readable baseline`);
+      return 1;
+    }
+    if (!publishable) {
+      console.log(`${crate} was not published at ${tag}; its API diff is skipped until the first upload`);
+      continue;
+    }
     // Exit status decides what happened: cargo-semver-checks exits 100 for a
     // completed check with violations; any other failure — a build error, an
     // invalid lint table, a signal or a spawn failure — means the API diff

@@ -4,20 +4,32 @@
 how version numbers move and what storage compatibility is guaranteed. The
 static rules below and the API diff are machine-checked by
 `tooling/semver/check.mjs`, which runs in CI on every push and pull request and
-again in `release.yml`'s read-only `semver-gate` job, before the `release` job
-creates the tag. The dependency-follow rules and the choice between a minor and
-a patch bump are reviewed with the release PR; the checkers do not classify a
-change for you.
+again in `release.yml`'s read-only `semver-gate` job, before `bind` creates the
+version's intent tag and the first crate uploads. The dependency-follow rules and the choice
+between a minor and a patch bump are reviewed with the release PR; the checkers
+do not classify a change for you.
 
 ## Publish scope
 
-| Crate              | Published to crates.io            |
-| ------------------ | --------------------------------- |
-| `mindcore-base`    | yes — public API                  |
-| `mindcore-spi`     | yes — public API                  |
-| `mindcore-sqlite`  | yes — public API                  |
-| `mindcore-spoke`   | no — `publish = false`            |
-| `mindcore-runtime` | no — `publish = false`            |
+Six crates are public and published to crates.io in dependency order; three
+stay private and `cargo publish` refuses them.
+
+| Crate                | Published to crates.io |
+| -------------------- | ---------------------- |
+| `mindcore-base`      | yes — public API       |
+| `mindcore-spi`       | yes — public API       |
+| `mindcore-sqlite`    | yes — public API       |
+| `mindcore-knowledge` | yes — public API       |
+| `mindcore-spoke`     | yes — public API       |
+| `mindcore-runtime`   | yes — public API       |
+| `mindcore-daemon`    | no — `publish = false` |
+| `mindcore-binding`   | no — `publish = false` |
+| `mindcore-reference` | no — `publish = false` |
+
+The registry order is the table's order: each public crate pins the registry
+version of the crates it actually depends on, so publishing them in topological
+order lets crates.io resolve every upload. The order is not a claim that every
+crate depends on every earlier one.
 
 ## Pre-1.0 rules
 
@@ -33,8 +45,10 @@ While the workspace version is `0.x.y`:
 ## Dependency-follow rules
 
 - **SPOKE follow rule** — `spoke-schemas` and `spoke-operations` are part of
-  the published crates' API surface; `spoke-connect` is a workspace
-  dev-dependency of `mindcore-sqlite` and is not published. All three are
+  the published crates' API surface, and so is `spoke-connect`:
+  `mindcore-runtime`'s serving surface is assembled from its
+  `RemoteServePorts` and `ConnectResponder` types. None of the three is ours
+  to publish. All three are
   declared at the `0.20` minor line (`>=0.20.0, <0.21.0`) and follow the same
   version policy. `Cargo.lock` remains the build pin: it fixes the exact
   `0.20.x` version every checkout, CI run and `cargo publish --dry-run` builds
@@ -66,10 +80,17 @@ via `sqlx::migrate!`.
   that baseline is the latest stable `v*` tag, so an alpha upload claims no
   compatible API.
 
-`tooling/migrations/check.mjs` guards this policy in CI. The release PR runs it with
-`--write-lock` so every migration it ships is locked before the tag; `release.yml`'s
-`semver-gate` runs the same command on the tagged commit and fails if the lock changes, which
-catches a migration merged after the release PR opened.
+`tooling/migrations/check.mjs` guards this policy in CI. It compares against the newest
+`migrations-v*` tag — created when `mindcore-sqlite` is uploaded, which is the point the set reached
+consumers — and falls back to the newest stable `v*` release for history before that tag existed.
+The release PR runs it with `--write-lock` so every migration it ships is locked before the tag;
+`release.yml`'s `semver-gate` runs the same command on the tagged commit and fails if the lock
+changes, which catches a migration merged after the release PR opened. That gate runs after
+`prepare`'s intent reconciliation and before the first upload; binding the version (`bind`) follows
+the gate and precedes every upload, so a rejected gate leaves neither a `release-v<version>` intent
+nor a stable tag — though the reconciliation may already have backfilled an older
+`migrations-v<version>`. A missing `mindcore-sqlite@<version>` (a 404) reports that one crate only —
+never that the rest of the cohort is absent.
 
 ## Machine enforcement
 
@@ -85,16 +106,26 @@ catches a migration merged after the release PR opened.
   must never ship;
 - `[workspace.package] version` is not valid SemVer.
 
+Every static rule above applies to the six public crates. A private crate
+(`mindcore-daemon`, `mindcore-binding`, `mindcore-reference`) is never packaged,
+so its `publish = false` and a versionless internal `path` dependency are both
+legal there.
+
 Once a stable `v*` tag exists it additionally runs
 `cargo semver-checks check-release -p <crate> --baseline-rev <tag>` for each
 publishable crate. The baseline is the newest stable `v*` tag — on a tag
 commit, the previous stable release reachable from its parent. A prerelease tag
 never qualifies: it is Git-only, claims no registry version, and would otherwise
-be compared against as if it had shipped one. The API diff
+be compared against as if it had shipped one. A crate the baseline kept private
+(`publish = false`, or absent from that tree) is skipped too: that release never
+shipped it, so it owes no compatible API until its first upload. The API diff
 fails the build only on a release tag commit (when the tag itself must carry a
 compatible API), unless `--blocking` is passed: the flag forces the diff to
 block everywhere, which is how `release.yml`'s `semver-gate` job checks the
-merged release PR before `release` creates the tag. Off a tag commit without
+merged release PR before `finalize` creates the tag. A partial upload is not a
+baseline either: a version whose cohort never completed has no `v<version>` tag,
+so nothing diffs against what it did upload — that compatibility is reviewed,
+not enforced. Off a tag commit without
 the flag, violations are reported as non-blocking warnings, so a breaking
 change can land on `main` and be enforced by a release PR's version bump. A
 shallow clone that hides every `v*` tag is an error — fetch the tags and their

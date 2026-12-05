@@ -3,16 +3,19 @@
 // (contract: docs/storage-compatibility.md). Published files are immutable; a schema
 // change appends a new NNNN_*.sql whose prefix is greater than every locked one.
 //
-// The published set is the lock at the release this tree must stay compatible with
-// (see tooling/git/baseline.mjs). Comparing against that lock — not only against the
-// working-tree lock — is what stops an edit of a published file together with its lock
-// hash from passing: the copy that shipped under the baseline tag has other bytes.
+// The published set is what the newest `migrations-v*` tag shipped — the tag
+// `release.yml` creates the moment `mindcore-sqlite` reached the registry — with
+// the stable `v*` release standing in for history before that tag existed (see
+// tooling/git/baseline.mjs). Comparing against that lock — not only against the
+// working-tree lock — is what stops an edit of a published file together with its
+// lock hash from passing: the copy that shipped under the baseline tag has other
+// bytes.
 import { createHash } from "node:crypto";
 import { readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { baselineTag, git, isShallow, SHALLOW_HINT } from "../git/baseline.mjs";
+import { git, isShallow, migrationsBaselineTag, SHALLOW_HINT } from "../git/baseline.mjs";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const migrationsDir = join(root, "crates", "mindcore-sqlite", "migrations");
@@ -75,7 +78,7 @@ for (const { file, sha256: expected } of locked) {
 
 // What already shipped. A tag whose tree has no lock file shipped no migrations, and
 // with no baseline tag the working-tree lock is the first published set.
-const baseline = baselineTag(root);
+const baseline = migrationsBaselineTag(root);
 if (!baseline && isShallow(root)) failures.push(SHALLOW_HINT);
 if (baseline && git(root, ["cat-file", "-e", `${baseline}^{commit}`]) === null) {
   failures.push(

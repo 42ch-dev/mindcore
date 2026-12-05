@@ -1,8 +1,8 @@
 name: Release
 
-# Gates the merged release-bump PR on its API diff, then tags it, creates the
-# GitHub Release and, for a stable version, publishes the public crates to
-# crates.io.
+# Binds the released version to its merge commit, gates the API diff, publishes the public
+# crates, and only then tags the merge commit and creates the GitHub Release. No upload runs
+# before the gate, and a gated or partial release leaves no stable tag behind.
 #
 # Release notes are the `## [<version>]` section of the committed `CHANGELOG.md`,
 # i.e. the curated notes the release PR carried. Commits merged after the
@@ -12,16 +12,68 @@ on:
     types: [closed]
     branches: [main]
 
+# One release at a time for the whole repository, not one per pull request: the
+# intent tag below binds a version to one merge commit, and a second run of the
+# same version must observe that binding instead of racing it.
 concurrency:
-  group: release-pr-${{ github.event.pull_request.number }}
+  group: release-main
   cancel-in-progress: false
 
 permissions:
   contents: write
 
 jobs:
+  # Resolves the version, validates the release notes and reconciles older release
+  # intents before any check or upload. Binding the current version happens after
+  # the gate (`bind`), and the stable tag and the GitHub Release are created by
+  # `finalize` only after the whole cohort published.
+  prepare:
+    name: prepare
+    if: >
+      github.event.pull_request.merged == true &&
+      contains(github.event.pull_request.labels.*.name, 'release')
+    runs-on: ubuntu-latest
+    # Writes only reconciled older intents; it never touches the registry and never
+    # binds the version being released.
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.notes.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 24.18.1
+          package-manager-cache: false
+
+      # Before anything is uploaded: a missing section must fail the run untouched.
+      - name: Prepare release notes
+        id: notes
+        run: |
+          set -euo pipefail
+          VERSION="$(node tooling/release/next-version.mjs --current)"
+          if ! node tooling/release/extract-changelog-notes.mjs "${VERSION}" > "${RUNNER_TEMP}/release-body.md"; then
+            echo "::error::No committed CHANGELOG.md section for ${VERSION}; nothing published or tagged."
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      # A previous release that died between its SQLite upload and `tag-sqlite` leaves an intent
+      # with no migration record; one killed before that upload leaves an intent for a version
+      # that never shipped. Reconcile those first, so every check below compares against what
+      # actually reached the registry.
+      - name: Reconcile earlier release intents
+        run: node tooling/release/reconcile-intents.mjs
+
+  # Runs after `prepare`: reconciliation happens first, and no upload may precede this gate.
+  # Binding the version comes after it (`bind`), so a rejected gate leaves no intent or tag.
   semver-gate:
     name: semver-gate
+    needs: prepare
     if: >
       github.event.pull_request.merged == true &&
       contains(github.event.pull_request.labels.*.name, 'release')
@@ -88,15 +140,442 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: echo "::notice::${VERSION} is a prerelease and never uploads; the API diff gate is skipped."
 
-  release:
-    name: release
-    needs: semver-gate
-    if: >
-      github.event.pull_request.merged == true &&
-      contains(github.event.pull_request.labels.*.name, 'release')
+  # The six crates publish in the topological order of their internal
+  # dependencies — each manifest pins the registry version of the crates it
+  # actually depends on, so this order is not a claim that every crate depends on
+  # every earlier one — and each pair splits verification from the
+  # credential-bearing upload.
+  #
+  # verify-*: `contents: read`, no `id-token`, credentials not persisted — the
+  # `cargo publish --dry-run` verification build runs dependency build scripts,
+  # and a process (not just its environment) must hold no credential it could
+  # read or mint.
+  #
+  # publish-*: `id-token: write` for crates.io Trusted Publishing; the upload
+  # runs `--no-verify`, so no dependency build script shares its job.
+  #
+  # The `needs` chain keeps that order: base, spi, sqlite, knowledge, spoke,
+  # runtime — with `tag-sqlite` between sqlite and knowledge, so the published
+  # migration set is tagged before anything that depends on it moves on.
+  # `mindcore-daemon`, `mindcore-binding` and
+  # `mindcore-reference` are `publish = false` and have no job here.
+
+  # Binds the version only after the gate passed: a rejected gate therefore leaves no
+  # current-version intent behind, while the reconciliation in `prepare` may already
+  # have backfilled an older migration marker.
+  bind:
+    name: bind
+    needs: [prepare, semver-gate]
     runs-on: ubuntu-latest
-    outputs:
-      version: ${{ steps.notes.outputs.version }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+
+      # One version, one source: a rerun after a fix must reuse the same merge
+      # commit, and a second run for an already-bound version stops here instead
+      # of publishing a mixed cohort. Lightweight on purpose — it names a commit
+      # for the taggers, it is not a release.
+      - name: Bind the version to the merge commit
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SHA: ${{ github.event.pull_request.merge_commit_sha }}
+        run: |
+          set -euo pipefail
+          TAG="release-v${VERSION}"
+          git fetch --tags --force origin
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            BOUND="$(git rev-parse "refs/tags/${TAG}^{commit}")"
+            if [ "$BOUND" != "$SHA" ]; then
+              echo "::error::${TAG} is bound to ${BOUND}, not ${SHA}: version ${VERSION} already claimed another source."
+              exit 1
+            fi
+            echo "${TAG} already binds ${SHA}; continuing."
+          else
+            git tag "$TAG" "$SHA"
+            git push origin "refs/tags/${TAG}"
+            echo "Created ${TAG} at ${SHA}"
+          fi
+
+  verify-base:
+    name: verify-base
+    needs: [prepare, bind]
+    # Any SemVer prerelease (`-...`) skips the upload: a registry version is
+    # immutable, so a release candidate must not claim one.
+    if: >
+      needs.prepare.result == 'success' &&
+      !contains(needs.prepare.outputs.version, '-')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - name: Verify mindcore-base
+        run: ./tooling/release/verify-crate.sh mindcore-base
+
+  publish-base:
+    name: publish-base
+    needs: [prepare, verify-base]
+    if: >
+      needs.prepare.result == 'success' &&
+      !contains(needs.prepare.outputs.version, '-')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      # crates.io Trusted Publishing: a short-lived token minted from the
+      # workflow's OIDC identity; the action revokes it in a post step.
+      - name: Authenticate to crates.io
+        id: crates-io-auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Publish mindcore-base
+        run: ./tooling/release/publish-crate.sh mindcore-base
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
+
+  verify-spi:
+    name: verify-spi
+    needs: [prepare, publish-base]
+    if: >
+      needs.prepare.result == 'success' &&
+      !contains(needs.prepare.outputs.version, '-')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - name: Verify mindcore-spi
+        run: ./tooling/release/verify-crate.sh mindcore-spi
+
+  publish-spi:
+    name: publish-spi
+    needs: [prepare, verify-spi]
+    if: >
+      needs.prepare.result == 'success' &&
+      !contains(needs.prepare.outputs.version, '-')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - name: Authenticate to crates.io
+        id: crates-io-auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Publish mindcore-spi
+        run: ./tooling/release/publish-crate.sh mindcore-spi
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
+
+  verify-sqlite:
+    name: verify-sqlite
+    needs: [prepare, publish-spi]
+    if: >
+      needs.prepare.result == 'success' &&
+      !contains(needs.prepare.outputs.version, '-')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - name: Verify mindcore-sqlite
+        run: ./tooling/release/verify-crate.sh mindcore-sqlite
+
+  publish-sqlite:
+    name: publish-sqlite
+    needs: [prepare, verify-sqlite]
+    if: >
+      needs.prepare.result == 'success' &&
+      !contains(needs.prepare.outputs.version, '-')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - name: Authenticate to crates.io
+        id: crates-io-auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Publish mindcore-sqlite
+        run: ./tooling/release/publish-crate.sh mindcore-sqlite
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
+
+  # The published migration set becomes immutable at the SQLite upload, not at the
+  # full-cohort finalize: `mindcore-sqlite` embeds the migrations and is where a
+  # consumer's database comes from, so once that upload lands the set has shipped
+  # and owes compatibility — whatever happens to the rest of the cohort. The tag is
+  # therefore created here, as soon as sqlite is on the registry, and every later
+  # job in the chain waits for it. `tooling/migrations/check.mjs` treats the newest
+  # `migrations-v*` tag as the published set, so local and CI checks compare against
+  # exactly what shipped rather than against a later cohort's tag.
+  tag-sqlite:
+    name: tag-sqlite
+    needs: [prepare, bind, publish-sqlite]
+    if: >
+      needs.prepare.result == 'success' &&
+      !contains(needs.prepare.outputs.version, '-')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+
+      - name: Tag the published migration set
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SHA: ${{ github.event.pull_request.merge_commit_sha }}
+        run: |
+          set -euo pipefail
+          TAG="migrations-v${VERSION}"
+          git fetch --tags --force origin
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            BOUND="$(git rev-parse "refs/tags/${TAG}^{commit}")"
+            if [ "$BOUND" != "$SHA" ]; then
+              echo "::error::${TAG} is bound to ${BOUND}, not ${SHA}: this migration set already shipped from another source."
+              exit 1
+            fi
+            echo "${TAG} already binds ${SHA}; continuing."
+          else
+            git tag "$TAG" "$SHA"
+            git push origin "refs/tags/${TAG}"
+            echo "Created ${TAG} at ${SHA}"
+          fi
+
+  verify-knowledge:
+    name: verify-knowledge
+    needs: [prepare, tag-sqlite]
+    if: >
+      needs.prepare.result == 'success' &&
+      !contains(needs.prepare.outputs.version, '-')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - name: Verify mindcore-knowledge
+        run: ./tooling/release/verify-crate.sh mindcore-knowledge
+
+  publish-knowledge:
+    name: publish-knowledge
+    needs: [prepare, verify-knowledge]
+    if: >
+      needs.prepare.result == 'success' &&
+      !contains(needs.prepare.outputs.version, '-')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - name: Authenticate to crates.io
+        id: crates-io-auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Publish mindcore-knowledge
+        run: ./tooling/release/publish-crate.sh mindcore-knowledge
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
+
+  verify-spoke:
+    name: verify-spoke
+    needs: [prepare, publish-knowledge]
+    if: >
+      needs.prepare.result == 'success' &&
+      !contains(needs.prepare.outputs.version, '-')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - name: Verify mindcore-spoke
+        run: ./tooling/release/verify-crate.sh mindcore-spoke
+
+  publish-spoke:
+    name: publish-spoke
+    needs: [prepare, verify-spoke]
+    if: >
+      needs.prepare.result == 'success' &&
+      !contains(needs.prepare.outputs.version, '-')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - name: Authenticate to crates.io
+        id: crates-io-auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Publish mindcore-spoke
+        run: ./tooling/release/publish-crate.sh mindcore-spoke
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
+
+  verify-runtime:
+    name: verify-runtime
+    needs: [prepare, publish-spoke]
+    if: >
+      needs.prepare.result == 'success' &&
+      !contains(needs.prepare.outputs.version, '-')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - name: Verify mindcore-runtime
+        run: ./tooling/release/verify-crate.sh mindcore-runtime
+
+  publish-runtime:
+    name: publish-runtime
+    needs: [prepare, verify-runtime]
+    if: >
+      needs.prepare.result == 'success' &&
+      !contains(needs.prepare.outputs.version, '-')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - name: Authenticate to crates.io
+        id: crates-io-auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Publish mindcore-runtime
+        run: ./tooling/release/publish-crate.sh mindcore-runtime
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
+
+  # Runs only after the whole cohort published: the tag and the GitHub Release
+  # are the record that a release actually shipped, so a partial upload must not
+  # leave one behind. Both steps are idempotent, so re-running a failed job or a
+  # failed workflow finishes the release instead of duplicating it.
+  #
+  # A prerelease uploads nothing (every publish job is skipped) and is tagged
+  # from Git alone, so the condition accepts it without a publish result.
+  finalize:
+    name: finalize
+    needs:
+      - prepare
+      - semver-gate
+      - bind
+      - publish-base
+      - publish-spi
+      - publish-sqlite
+      - publish-knowledge
+      - publish-spoke
+      - publish-runtime
+    if: >
+      always() &&
+      !cancelled() &&
+      needs.prepare.result == 'success' &&
+      needs.semver-gate.result == 'success' &&
+      needs.bind.result == 'success' &&
+      (contains(needs.prepare.outputs.version, '-') ||
+       needs.publish-runtime.result == 'success')
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -108,7 +587,8 @@ jobs:
           node-version: 24.18.1
           package-manager-cache: false
 
-      # Before any tag exists: a missing section must fail the run untouched.
+      # Recomputed here, not passed from `prepare`: a job's files are its own, so
+      # the body the tag and the Release carry is read from this checkout.
       - name: Prepare release notes
         id: notes
         run: |
@@ -125,6 +605,26 @@ jobs:
             echo "tag=${TAG}"
             echo "body=${BODY_FILE}"
           } >> "$GITHUB_OUTPUT"
+
+      # The intent tag binds the version to one source; a finalize run whose intent
+      # tag moved must not create the stable tag for a mixed cohort.
+      - name: Verify the source binding
+        env:
+          VERSION: ${{ steps.notes.outputs.version }}
+          SHA: ${{ github.event.pull_request.merge_commit_sha }}
+        run: |
+          set -euo pipefail
+          TAG="release-v${VERSION}"
+          git fetch --tags --force origin
+          BOUND="$(git rev-parse -q --verify "refs/tags/${TAG}^{commit}" || true)"
+          if [ -z "$BOUND" ]; then
+            echo "::error::${TAG} is missing; version ${VERSION} was never bound to ${SHA}."
+            exit 1
+          fi
+          if [ "$BOUND" != "$SHA" ]; then
+            echo "::error::${TAG} points at ${BOUND}, not ${SHA}; the release source moved."
+            exit 1
+          fi
 
       - name: Tag the merge commit
         env:
@@ -181,170 +681,3 @@ jobs:
           else
             gh release create "$TAG" --verify-tag --title "$TAG" --notes-file "$BODY_FILE" "${PRERELEASE[@]}"
           fi
-
-  # The three crates publish in registry order — a manifest pins the registry
-  # version of the crate below it — and each pair splits verification from the
-  # credential-bearing upload.
-  #
-  # verify-*: `contents: read`, no `id-token`, credentials not persisted — the
-  # `cargo publish --dry-run` verification build runs dependency build scripts,
-  # and a process (not just its environment) must hold no credential it could
-  # read or mint.
-  #
-  # publish-*: `id-token: write` for crates.io Trusted Publishing; the upload
-  # runs `--no-verify`, so no dependency build script shares its job.
-  #
-  # The `needs` chain keeps the registry order: base before spi before sqlite.
-  verify-base:
-    name: verify-base
-    needs: release
-    # Any SemVer prerelease (`-...`) skips the upload: a registry version is
-    # immutable, so a release candidate must not claim one.
-    if: >
-      needs.release.result == 'success' &&
-      !contains(needs.release.outputs.version, '-')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.pull_request.merge_commit_sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          toolchain: stable
-
-      - name: Verify mindcore-base
-        run: ./tooling/release/verify-crate.sh mindcore-base
-
-  publish-base:
-    name: publish-base
-    needs: [release, verify-base]
-    if: >
-      needs.release.result == 'success' &&
-      !contains(needs.release.outputs.version, '-')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.pull_request.merge_commit_sha }}
-          fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          toolchain: stable
-
-      # crates.io Trusted Publishing: a short-lived token minted from the
-      # workflow's OIDC identity; the action revokes it in a post step.
-      - name: Authenticate to crates.io
-        id: crates-io-auth
-        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
-
-      - name: Publish mindcore-base
-        run: ./tooling/release/publish-crate.sh mindcore-base
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
-
-  verify-spi:
-    name: verify-spi
-    needs: [release, publish-base]
-    if: >
-      needs.release.result == 'success' &&
-      !contains(needs.release.outputs.version, '-')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.pull_request.merge_commit_sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          toolchain: stable
-
-      - name: Verify mindcore-spi
-        run: ./tooling/release/verify-crate.sh mindcore-spi
-
-  publish-spi:
-    name: publish-spi
-    needs: [release, verify-spi]
-    if: >
-      needs.release.result == 'success' &&
-      !contains(needs.release.outputs.version, '-')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.pull_request.merge_commit_sha }}
-          fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          toolchain: stable
-
-      - name: Authenticate to crates.io
-        id: crates-io-auth
-        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
-
-      - name: Publish mindcore-spi
-        run: ./tooling/release/publish-crate.sh mindcore-spi
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
-
-  verify-sqlite:
-    name: verify-sqlite
-    needs: [release, publish-spi]
-    if: >
-      needs.release.result == 'success' &&
-      !contains(needs.release.outputs.version, '-')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.pull_request.merge_commit_sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          toolchain: stable
-
-      - name: Verify mindcore-sqlite
-        run: ./tooling/release/verify-crate.sh mindcore-sqlite
-
-  publish-sqlite:
-    name: publish-sqlite
-    needs: [release, verify-sqlite]
-    if: >
-      needs.release.result == 'success' &&
-      !contains(needs.release.outputs.version, '-')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.pull_request.merge_commit_sha }}
-          fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          toolchain: stable
-
-      - name: Authenticate to crates.io
-        id: crates-io-auth
-        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
-
-      - name: Publish mindcore-sqlite
-        run: ./tooling/release/publish-crate.sh mindcore-sqlite
-        env:
-          CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}

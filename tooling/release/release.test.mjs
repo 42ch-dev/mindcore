@@ -112,13 +112,12 @@ function createPathDependencyFixture() {
 }
 
 /**
- * A fixture the version rule can inspect for release tags.
+ * Make a fixture a Git repository so release tags can be asked about.
  *
+ * @param {string} root
  * @param {string} [tag] Release tag to create; omitted leaves the repository untagged.
- * @returns {string}
  */
-function createTaggedFixture(tag) {
-  const root = createFixture();
+function initRepo(root, tag) {
   git(root, ["init", "--quiet", "--initial-branch", "main"]);
   // A user's global config may sign tags or commits; this throwaway repo must not.
   for (const [key, value] of [
@@ -129,11 +128,22 @@ function createTaggedFixture(tag) {
   ]) {
     git(root, ["config", key, value]);
   }
-  git(root, ["add", "Cargo.toml"]);
+  git(root, ["add", "--all"]);
   git(root, ["commit", "--quiet", "-m", "chore: fixture"]);
   if (tag !== undefined) {
     git(root, ["tag", tag]);
   }
+}
+
+/**
+ * A fixture the version rule can inspect for release tags.
+ *
+ * @param {string} [tag] Release tag to create; omitted leaves the repository untagged.
+ * @returns {string}
+ */
+function createTaggedFixture(tag) {
+  const root = createFixture();
+  initRepo(root, tag);
   return root;
 }
 
@@ -333,6 +343,144 @@ describe("bump-version", () => {
       readFileSync(join(root, "crates/b/Cargo.toml"), "utf8"),
       /^a = \{ path = "\.\.\/a", version = "0\.2\.0-rc\.1" \}$/m,
     );
+  });
+
+  it("walks a stable workspace to its own prerelease with --prerelease", () => {
+    const root = createPathDependencyFixture();
+    initRepo(root);
+    const result = run(root, "bump-version.mjs", ["0.1.0-alpha.1", "--prerelease"]);
+    assert.equal(result.status, 0, result.stderr);
+
+    assert.match(
+      readFileSync(join(root, "Cargo.toml"), "utf8"),
+      /^version = "0\.1\.0-alpha\.1"$/m,
+    );
+    const lock = readFileSync(join(root, "Cargo.lock"), "utf8");
+    assert.match(lock, /name = "a"\nversion = "0\.1\.0-alpha\.1"/);
+    assert.match(lock, /name = "b"\nversion = "0\.1\.0-alpha\.1"/);
+    assert.match(
+      readFileSync(join(root, "crates/b/Cargo.toml"), "utf8"),
+      /^a = \{ path = "\.\.\/a", version = "0\.1\.0-alpha\.1" \}$/m,
+    );
+  });
+
+  it("allows --prerelease while the stable core is untagged", () => {
+    const root = createTaggedFixture();
+    const result = run(root, "bump-version.mjs", ["0.1.0-alpha.1", "--prerelease"]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(
+      readFileSync(join(root, "Cargo.toml"), "utf8"),
+      /^version = "0\.1\.0-alpha\.1"$/m,
+    );
+  });
+
+  it("refuses --prerelease in a shallow clone, where tags may be hidden", () => {
+    const source = createPathDependencyFixture();
+    initRepo(source);
+    const clone = mkdtempSync(join(tmpdir(), "mindcore-release-shallow-"));
+    tempDirs.push(clone);
+    git(clone, ["clone", "--quiet", "--depth", "1", `file://${source}`, "."]);
+
+    const cargo = readFileSync(join(clone, "Cargo.toml"), "utf8");
+    const lock = readFileSync(join(clone, "Cargo.lock"), "utf8");
+
+    const result = run(clone, "bump-version.mjs", ["0.1.0-alpha.1", "--prerelease"]);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /shallow clone/);
+    assert.equal(readFileSync(join(clone, "Cargo.toml"), "utf8"), cargo);
+    assert.equal(readFileSync(join(clone, "Cargo.lock"), "utf8"), lock);
+  });
+
+  it("fails closed when Git cannot answer for the release tags", () => {
+    // A real workspace that is not a Git repository: the tag question has no
+    // answer, so the cut must stop rather than assume the core is unreleased.
+    const root = createFixture();
+    const cargo = readFileSync(join(root, "Cargo.toml"), "utf8");
+    const lock = readFileSync(join(root, "Cargo.lock"), "utf8");
+
+    const result = run(root, "bump-version.mjs", ["0.1.0-alpha.1", "--prerelease"]);
+    assert.notEqual(result.status, 0);
+    // The shallow probe answers first; either way the cut must stop.
+    assert.match(result.stderr, /could not tell whether this clone is shallow/);
+    assert.equal(readFileSync(join(root, "Cargo.toml"), "utf8"), cargo);
+    assert.equal(readFileSync(join(root, "Cargo.lock"), "utf8"), lock);
+  });
+
+  it("refuses --prerelease once the stable core is tagged", () => {
+    const root = createTaggedFixture("v0.1.0");
+    const cargo = readFileSync(join(root, "Cargo.toml"), "utf8");
+    const lock = readFileSync(join(root, "Cargo.lock"), "utf8");
+
+    const result = run(root, "bump-version.mjs", ["0.1.0-alpha.1", "--prerelease"]);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /v0\.1\.0 is already released/);
+    assert.equal(readFileSync(join(root, "Cargo.toml"), "utf8"), cargo);
+    assert.equal(readFileSync(join(root, "Cargo.lock"), "utf8"), lock);
+  });
+
+  it("is idempotent under --prerelease: a second run refuses and changes nothing", () => {
+    const root = createPathDependencyFixture();
+    initRepo(root);
+    assert.equal(run(root, "bump-version.mjs", ["0.1.0-alpha.1", "--prerelease"]).status, 0);
+    const cargo = readFileSync(join(root, "Cargo.toml"), "utf8");
+    const lock = readFileSync(join(root, "Cargo.lock"), "utf8");
+
+    for (const target of ["0.1.0-alpha.1", "0.1.0-alpha.2"]) {
+      const again = run(root, "bump-version.mjs", [target, "--prerelease"]);
+      assert.notEqual(again.status, 0);
+      assert.match(again.stderr, /stable workspace version/);
+      assert.equal(readFileSync(join(root, "Cargo.toml"), "utf8"), cargo);
+      assert.equal(readFileSync(join(root, "Cargo.lock"), "utf8"), lock);
+    }
+  });
+
+  it("refuses a --prerelease target that is stable, another core or malformed", () => {
+    const root = createPathDependencyFixture();
+    const before = readFileSync(join(root, "Cargo.toml"), "utf8");
+
+    const stable = run(root, "bump-version.mjs", ["0.1.1", "--prerelease"]);
+    assert.notEqual(stable.status, 0);
+    assert.match(stable.stderr, /prerelease target/);
+
+    const core = run(root, "bump-version.mjs", ["0.2.0-alpha.1", "--prerelease"]);
+    assert.notEqual(core.status, 0);
+    assert.match(core.stderr, /keeps the core/);
+
+    const malformed = run(root, "bump-version.mjs", ["0.1-alpha.1", "--prerelease"]);
+    assert.notEqual(malformed.status, 0);
+    assert.match(malformed.stderr, /Invalid or noncanonical version/);
+
+    assert.equal(readFileSync(join(root, "Cargo.toml"), "utf8"), before);
+  });
+
+  it("refuses a noncanonical target and leaves the tree byte-identical", () => {
+    const root = createPathDependencyFixture();
+    const before = {
+      cargo: readFileSync(join(root, "Cargo.toml"), "utf8"),
+      lock: readFileSync(join(root, "Cargo.lock"), "utf8"),
+      member: readFileSync(join(root, "crates/b/Cargo.toml"), "utf8"),
+    };
+
+    // Surrounding whitespace, build metadata and a leading-zero core all parse to
+    // something, but none of them is the string a manifest may carry.
+    for (const target of [" 0.1.0-alpha.1 ", "0.1.0-alpha.1+build", "01.0.0-alpha.1"]) {
+      for (const args of [[target, "--prerelease"], [target]]) {
+        const result = run(root, "bump-version.mjs", args);
+        assert.notEqual(result.status, 0, `${JSON.stringify(args)} must be refused`);
+        assert.match(result.stderr, /Invalid or noncanonical version/);
+        assert.equal(readFileSync(join(root, "Cargo.toml"), "utf8"), before.cargo);
+        assert.equal(readFileSync(join(root, "Cargo.lock"), "utf8"), before.lock);
+        assert.equal(readFileSync(join(root, "crates/b/Cargo.toml"), "utf8"), before.member);
+      }
+    }
+  });
+
+  it("keeps the plain bump forward-only for a prerelease target", () => {
+    const root = createPathDependencyFixture();
+    const before = readFileSync(join(root, "Cargo.toml"), "utf8");
+    const result = run(root, "bump-version.mjs", ["0.1.0-alpha.1"]);
+    assert.notEqual(result.status, 0);
+    assert.equal(readFileSync(join(root, "Cargo.toml"), "utf8"), before);
   });
 });
 

@@ -400,24 +400,24 @@ impl Drop for Submission {
     }
 }
 
-/// Test-only observability seam (feature `test-util`): whether an execution guard for this
-/// identity is currently held by an in-flight invocation. Read-only — it observes the guard's
-/// own state and mutates nothing; it is compiled only under the dev/test feature and is absent
-/// from ordinary production builds.
-#[cfg(feature = "test-util")]
-pub fn execution_guard_held(key: &str) -> bool {
+/// Whether an execution guard for this identity is currently held by an in-flight invocation.
+///
+/// Read-only: it observes the guard's own state and mutates nothing. Compiled for this module's
+/// tests only, so it is absent from production and from the published API.
+#[cfg(test)]
+fn execution_guard_held(key: &str) -> bool {
     IN_FLIGHT
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .contains(key)
 }
 
-/// Test-only key resolution: the key [`execution_guard_held`] observes.
+/// Key resolution: the key [`execution_guard_held`] observes.
 ///
-/// Resolving the key reads the admitted authority (which may open a tenant), so this seam is
-/// separate from the pure probe and is not part of its read-only contract.
-#[cfg(feature = "test-util")]
-pub async fn execution_guard_key(
+/// Resolving the key reads the admitted authority (which may open a tenant), so this is separate
+/// from the pure probe and is not part of its read-only contract. Test-only, for the same reason.
+#[cfg(test)]
+async fn execution_guard_key(
     split: &crate::entry::split::SplitKnowledgePort,
     scope: &Scope,
     identity: &BatchIdentity,
@@ -2693,6 +2693,317 @@ mod tests {
         .fetch_optional(pool)
         .await
         .expect("the stored row")
+    }
+
+    const DOCS_MIND: &str = "spc_unit_docs";
+
+    struct DocumentsFixture {
+        _dir: TempDir,
+        pool: SqlitePool,
+        split: Arc<SplitKnowledgePort>,
+    }
+
+    /// The documents fixture the execution-guard regressions need: one paired split over one
+    /// authority root, with the write entry activated so a declaration can be parked on the
+    /// authority's write lock.
+    async fn documents_fixture() -> DocumentsFixture {
+        let dir = TempDir::new().expect("dir");
+        let authorities = Arc::new(ok(
+            TenantAuthorities::open(dir.path().join("authority")).await
+        ));
+        let db = ok(authorities.for_tenant(TENANT).await);
+        let mut transaction = db.pool.begin().await.expect("begin");
+        ok(mindcore_sqlite::minds::create(
+            &mut transaction,
+            &CreateMind {
+                mind_id: Some(MindId::new(DOCS_MIND)),
+                display_name: None,
+                owner: CallerId::new(PRINCIPAL),
+            },
+        )
+        .await);
+        transaction.commit().await.expect("commit");
+        sqlx::query(
+            "INSERT INTO memory_grants \
+             (grant_id, space_id, subject_id, principal_id, capabilities_json, context_ids_json, \
+              shared_access, expires_at, revoked_at, revision, created_at) \
+             VALUES ('grt_unit_docs', 'spc_unit_docs', NULL, ?, \
+                     '[\"knowledge_read\", \"knowledge_write\"]', '[]', 0, NULL, NULL, 1, \
+                     '2026-12-03T00:00:00.000Z')",
+        )
+        .bind(PRINCIPAL)
+        .execute(&db.pool)
+        .await
+        .expect("grant");
+        ok(mindcore_sqlite::entry::activate(&db.pool).await);
+        let legacy = Arc::new(RoutedKnowledgeStore::new(Arc::clone(&authorities)));
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
+        let split = Arc::new(SplitKnowledgePort::new(
+            Arc::clone(&authorities),
+            legacy,
+            repos,
+        ));
+        DocumentsFixture {
+            _dir: dir,
+            pool: db.pool.clone(),
+            split,
+        }
+    }
+
+    fn docs_scope() -> Scope {
+        let mut scope: Scope =
+            serde_json::from_value(json!({ "scope_id": DOCS_MIND })).expect("scope");
+        bind_caller(&mut scope, PRINCIPAL, TENANT, "1733020800000000000-1");
+        scope
+    }
+
+    fn docs_identity(batch_id: &str) -> BatchIdentity {
+        identity(batch_id, Family::Documents)
+    }
+
+    fn docs_item(entry_id: &str, body: &str) -> DocumentItem<'static> {
+        let entry: KnowledgeEntry = serde_json::from_value(json!({
+            "schema_version": 1,
+            "entry_id": entry_id,
+            "entry_type": "spec",
+            "canonical_name": format!("{entry_id} name"),
+            "status": "confirmed",
+            "body": {},
+            "extensions": {},
+        }))
+        .expect("entry");
+        DocumentItem {
+            item_id: entry_id.trim_start_matches("spec.").to_owned(),
+            entry,
+            collection: None,
+            base: None,
+            bytes: Some(
+                format!(
+                    "---\ncanonical_path: docs/{entry_id}\nsummary: Test\n---\n\n# Test\n\n\
+                     ## rule {{#rule kind=note}}\n\n{body}\n"
+                )
+                .into_bytes(),
+            ),
+        }
+    }
+
+    async fn docs_revision(fixture: &DocumentsFixture, entry_id: &str) -> Option<i64> {
+        sqlx::query_scalar(
+            "SELECT revision FROM knowledge_entries WHERE collection = ? AND entry_id = ?",
+        )
+        .bind(knowledge_collection_of(&MindId::new(DOCS_MIND)))
+        .bind(entry_id)
+        .fetch_optional(&fixture.pool)
+        .await
+        .expect("the stored row")
+    }
+
+    // The execution guard is one process-wide set keyed by the resolved authority, so the same
+    // local batch identity proceeds in a second authority while the first is parked. Moved here
+    // from the integration suite so the probe stays `cfg(test)`-only; the documents entry points
+    // are exercised through the same fixture.
+    #[tokio::test]
+    async fn one_identity_runs_in_two_authorities_and_serializes_inside_one() {
+        let a = documents_fixture().await;
+        let b = documents_fixture().await;
+        let batch = docs_identity("across-authorities");
+        let items = vec![docs_item("spec.alpha", "one")];
+        // Hold authority A's write lock so the sequence parks after it takes the guard.
+        let mut conn = tokio::time::timeout(Duration::from_secs(10), a.pool.acquire())
+            .await
+            .expect("the connection acquisition finished")
+            .expect("a connection");
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn),
+        )
+        .await
+        .expect("the write lock acquisition finished")
+        .expect("the write lock");
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            sqlx::query(
+                "INSERT INTO batch_declarations \
+                 (principal_id, scope_id, batch_id, correction_round, request_digest, \
+                  gate_request_id, mechanism, created_at) \
+                 VALUES ('p_test_blocker', ?, 'write-blocker', 0, \
+                         'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', \
+                         'b.write-blocker', 'gate', '2026-12-03T00:00:00.000Z')",
+            )
+            .bind(DOCS_MIND)
+            .execute(&mut *conn),
+        )
+        .await
+        .expect("the lock-holding write finished")
+        .expect("the lock-holding write");
+        let split_a = Arc::clone(&a.split);
+        let scope_a = docs_scope();
+        let task_batch = batch.clone();
+        let task_items = items.clone();
+        let task = tokio::spawn(async move {
+            documents_fallback(
+                &split_a,
+                &scope_a,
+                &task_batch,
+                &task_items,
+                None,
+                BatchRequirement::PerItem,
+            )
+            .await
+        });
+        let guard_key = ok(execution_guard_key(&a.split, &docs_scope(), &batch).await);
+        let started = std::time::Instant::now();
+        while !execution_guard_held(&guard_key) {
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "the sequence never acquired the execution guard"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        // The same local identity proceeds in the other authority: its guard key carries the
+        // authority, not only the tenant-blind local tuple.
+        let other = ok(documents(&b.split, &docs_scope(), &batch, &items, None).await);
+        assert_eq!(other.state, BatchState::Committed);
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            sqlx::query("ROLLBACK").execute(&mut *conn),
+        )
+        .await
+        .expect("the rollback finished")
+        .expect("the rollback");
+        drop(conn);
+        let first = ok(task.await.expect("the parked sequence"));
+        assert_eq!(first.state, BatchState::Committed);
+    }
+
+    // The gate call that follows an in-flight sequence into the same identity is refused at the
+    // guard, before any database access. Moved with the seam so it stays out of the published
+    // crate.
+    #[tokio::test]
+    async fn a_sequence_in_flight_refuses_the_gate_call_that_follows_it_in() {
+        let fixture = documents_fixture().await;
+        let batch = docs_identity("in-flight-guard");
+        let items = vec![docs_item("spec.alpha", "one")];
+        let gate_split = Arc::clone(&fixture.split);
+        let fallback_split = Arc::clone(&fixture.split);
+        let probe_split = Arc::clone(&fixture.split);
+        let scope_sequence = docs_scope();
+        let scope_probe = scope_sequence.clone();
+        let sequence_batch = batch.clone();
+        let probe_batch = sequence_batch.clone();
+        let sequence_items = items.clone();
+        // The controlled pause (acquisition bounded): the authority's write lock is held BEFORE
+        // the sequence is spawned, so the sequence acquires the execution guard and then parks
+        // at its first blocking authority write — its declaration insert — holding the guard for
+        // as long as the lock is held.
+        let mut conn = tokio::time::timeout(Duration::from_secs(10), fixture.pool.acquire())
+            .await
+            .expect("the connection acquisition finished")
+            .expect("a connection");
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn),
+        )
+        .await
+        .expect("the write lock acquisition finished")
+        .expect("the write lock");
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            sqlx::query(
+                "INSERT INTO batch_declarations \
+                 (principal_id, scope_id, batch_id, correction_round, request_digest, \
+                  gate_request_id, mechanism, created_at) \
+                 VALUES ('p_test_blocker', ?, 'write-blocker', 0, \
+                         'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', \
+                         'b.write-blocker', 'gate', '2026-12-03T00:00:00.000Z')",
+            )
+            .bind(DOCS_MIND)
+            .execute(&mut *conn),
+        )
+        .await
+        .expect("the lock-holding write finished")
+        .expect("the lock-holding write");
+        let sequence = tokio::spawn(async move {
+            documents_fallback(
+                &fallback_split,
+                &scope_sequence,
+                &sequence_batch,
+                &sequence_items,
+                None,
+                BatchRequirement::PerItem,
+            )
+            .await
+        });
+        // The two-way handshake: the probe reports held only while the sequence holds the guard,
+        // and with the write lock held the sequence cannot finish — so probe-held means
+        // guard-still-held. The poll is bounded, and the task's join state is checked on every
+        // iteration, surfacing an early failure here.
+        let guard_key = ok(execution_guard_key(&probe_split, &scope_probe, &probe_batch).await);
+        let mut sequence = Some(sequence);
+        let started = std::time::Instant::now();
+        loop {
+            if sequence.as_ref().expect("the sequence task").is_finished() {
+                let answer = sequence
+                    .as_mut()
+                    .expect("the sequence task")
+                    .await
+                    .expect("the sequence task");
+                panic!("the sequence failed before acquiring the execution guard: {answer:?}");
+            }
+            if execution_guard_held(&guard_key) {
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "the sequence never acquired the execution guard"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        // The gate call submitted mid-flight is refused before any database access. Its own
+        // bound matches the probe deadline: a swallowed guard would stall it behind the parked
+        // sequence and the bound would answer instead — the recorded falsification mode.
+        let gate = tokio::time::timeout(
+            Duration::from_secs(3),
+            documents(&gate_split, &docs_scope(), &batch, &items, None),
+        )
+        .await
+        .expect("the gate call finished");
+        let gate = match gate {
+            SpokeResult::Reject(reject) => reject,
+            SpokeResult::Ok(_) => panic!("the mid-flight gate call was admitted"),
+        };
+        assert_eq!(gate.code, SpokeRejectCode::RevisionConflict);
+        assert_eq!(
+            gate.details
+                .as_ref()
+                .and_then(|details| details.get("reason"))
+                .and_then(Value::as_str),
+            Some(BATCH_IN_FLIGHT)
+        );
+        // Release the pause: the sequence's parked declaration proceeds and it completes as the
+        // identity's only writer.
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            sqlx::query("ROLLBACK").execute(&mut *conn),
+        )
+        .await
+        .expect("the rollback finished")
+        .expect("the rollback");
+        drop(conn);
+        let receipt = tokio::time::timeout(
+            Duration::from_secs(10),
+            sequence.as_mut().expect("the sequence task"),
+        )
+        .await
+        .expect("the sequence finished")
+        .expect("the sequence task");
+        let receipt = ok(receipt);
+        assert_eq!(receipt.state, BatchState::Committed);
+        assert_eq!(
+            docs_revision(&fixture, "spec.alpha").await,
+            Some(1),
+            "the sequence published its one revision"
+        );
     }
 
     #[tokio::test]

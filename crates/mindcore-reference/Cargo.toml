@@ -6,6 +6,7 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 description = "Optional host-side reference rendering and probe"
+publish = false
 
 [dependencies]
 mindcore-spi = { path = "../mindcore-spi", version = "0.2.0" }

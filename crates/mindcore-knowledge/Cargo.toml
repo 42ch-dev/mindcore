@@ -6,6 +6,7 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 description = "MIND knowledge layer: canonical document grammar, deterministic compilation and lineage validation"
+include = ["src/**/*.rs", "Cargo.toml", "LICENSE"]
 
 [dependencies]
 mindcore-spi = { path = "../mindcore-spi", version = "0.2.0" }

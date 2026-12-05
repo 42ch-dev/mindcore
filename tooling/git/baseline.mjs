@@ -58,3 +58,35 @@ export const SHALLOW_HINT =
 export function isShallow(cwd) {
   return git(cwd, ['rev-parse', '--is-shallow-repository'])?.trim() === 'true';
 }
+
+// The published migration set is pinned by the upload that first ships it:
+// `release.yml` creates `migrations-v<version>` once `mindcore-sqlite` is on the
+// registry, because that crate embeds the migrations and a consumer's database
+// comes from it. History before that tag existed has no such marker, so the stable
+// `v*` baseline stands in.
+const MIGRATIONS_TAG = /^migrations-v(\d+)\.(\d+)\.(\d+)$/;
+
+function newestMigrations(cwd) {
+  const tags = git(cwd, ['tag', '--list', 'migrations-v*']);
+  if (tags === null) return null;
+  let best = null;
+  for (const tag of tags.split('\n')) {
+    const match = MIGRATIONS_TAG.exec(tag.trim());
+    if (!match) continue;
+    const version = match.slice(1).map(Number);
+    if (best === null || compareVersions(version, best.version) > 0) best = { tag, version };
+  }
+  return best?.tag ?? null;
+}
+
+function compareVersions(a, b) {
+  for (let i = 0; i < 3; i += 1) {
+    if (a[i] !== b[i]) return a[i] - b[i];
+  }
+  return 0;
+}
+
+// Numeric, not `v:refname`: `migrations-v0.10.0` must outrank `migrations-v0.9.0`.
+export function migrationsBaselineTag(cwd) {
+  return newestMigrations(cwd) ?? baselineTag(cwd);
+}

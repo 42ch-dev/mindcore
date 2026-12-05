@@ -167,3 +167,39 @@ test('dropping a published migration from the lock fails', () => {
   assert.match(result.stderr, /cannot be dropped from the published set/);
   rmSync(s.root, { recursive: true, force: true });
 });
+
+test('prefers the newest migrations-v tag over the stable v* baseline', () => {
+  const s = scratch();
+  git(s.root, 'tag', 'v0.1.0');
+  git(s.root, 'tag', 'migrations-v0.9.0');
+  s.writeMigration('0002_more.sql', 'CREATE TABLE b (x);\n');
+  s.writeLock(['0001_init.sql', '0002_more.sql']);
+  s.commit('ship 0002');
+  // Numeric, not lexical: 0.10.0 must outrank 0.9.0, whose lock has no 0002 entry.
+  git(s.root, 'tag', 'migrations-v0.10.0');
+  // Edit the shipped file and hide it by rewriting its own lock entry: only a
+  // comparison against the newest migrations tag catches this.
+  s.writeMigration('0002_more.sql', 'CREATE TABLE b (x, y);\n');
+  s.writeLock(['0001_init.sql', '0002_more.sql']);
+  s.commit('edit a shipped migration');
+
+  const result = s.run();
+  assert.equal(result.status, 1);
+  assert.match(result.stdout, /baseline: migrations-v0\.10\.0/);
+  assert.match(result.stderr, /0002_more\.sql/);
+  rmSync(s.root, { recursive: true, force: true });
+});
+
+test('falls back to the stable v* baseline when no migrations-v tag exists', () => {
+  const s = scratch();
+  git(s.root, 'tag', 'v0.1.0');
+  // Off the release commit, so the stable tag is the baseline rather than its own
+  // predecessor lookup.
+  writeFileSync(join(s.root, 'README.md'), 'work\n');
+  s.commit('work after the release');
+
+  const result = s.run();
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /baseline: v0\.1\.0/);
+  rmSync(s.root, { recursive: true, force: true });
+});
