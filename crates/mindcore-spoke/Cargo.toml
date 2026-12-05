@@ -5,15 +5,15 @@ edition.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-publish = false
+description = "SPOKE protocol adapter and write entry over the MIND core and its SQLite store"
 
 [dependencies]
-mindcore-base = { path = "../mindcore-base" }
-mindcore-sqlite = { path = "../mindcore-sqlite" }
-mindcore-spi = { path = "../mindcore-spi" }
+mindcore-base = { path = "../mindcore-base", version = "0.2.0" }
+mindcore-sqlite = { path = "../mindcore-sqlite", version = "0.2.0" }
+mindcore-spi = { path = "../mindcore-spi", version = "0.2.0" }
 # The write entry holds the tenant's bare-Git store beside its pool: only this layer depends on
 # both halves of the dual-store boundary (write-entry-orchestration.md §7.1).
-mindcore-knowledge = { path = "../mindcore-knowledge" }
+mindcore-knowledge = { path = "../mindcore-knowledge", version = "0.2.0" }
 async-trait.workspace = true
 # BLAKE3-128, the same digest the compiler uses: the cache identity and its fingerprint are
 # rendered at that width, so a key never changes spelling between layers.

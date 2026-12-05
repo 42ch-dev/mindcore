@@ -10,8 +10,8 @@ A release is one flow, driven by two workflows:
    merged commit's API diff against the previous release — before any tag
    exists, so a rejected release leaves nothing behind. Its `release` job then
    creates the annotated `v<version>` tag on the merge commit and the GitHub
-   Release from that version's `CHANGELOG.md` section; a six-job verify/publish
-   chain then uploads the three public crates to crates.io.
+   Release from that version's `CHANGELOG.md` section; a twelve-job verify/publish
+   chain then uploads the six public crates to crates.io.
 
 `semver-gate` is read-only (`contents: read`) and checks out the merge commit
 without persisted Git credentials: `cargo semver-checks` builds dependencies,
@@ -22,7 +22,8 @@ Its baseline is the newest stable `v*` tag — the previous release actually on
 crates.io. Prerelease tags never qualify: a prerelease is Git-only, so comparing
 against one would diff against a version the registry never had. With no stable
 tag yet (the first release, or a history of prereleases only) the API diff is
-skipped.
+skipped, and so is every crate the baseline tag itself kept private: that
+release never shipped it, so it owes no compatible API until its first upload.
 
 There is no manual publish step: publishing is the last job of the release
 workflow and starts by itself once the release job succeeded. Any SemVer
@@ -42,15 +43,19 @@ version already on the registry and resumes at the first missing crate.
 ## Publish order
 
 ```
-mindcore-base → mindcore-spi → mindcore-sqlite
+mindcore-base → mindcore-spi → mindcore-sqlite → mindcore-knowledge → mindcore-spoke → mindcore-runtime
 ```
 
-crates.io resolves a dependency only after it is already published, and the three crates depend on
-each other through internal path edges:
+crates.io resolves a dependency only after it is already published, and the six public crates depend
+on each other through internal path edges:
 
 - `mindcore-base` has no internal dependency.
 - `mindcore-spi` depends on `mindcore-base`.
-- `mindcore-sqlite` depends on `mindcore-base`.
+- `mindcore-sqlite` depends on `mindcore-base` and `mindcore-spi`.
+- `mindcore-knowledge` depends on `mindcore-spi`.
+- `mindcore-spoke` depends on `mindcore-base`, `mindcore-spi`, `mindcore-sqlite` and
+  `mindcore-knowledge`.
+- `mindcore-runtime` depends on all five above.
 
 The `verify-*`/`publish-*` chain publishes in that order, and stops on the first
 failure: a crate that cannot be published leaves the later crates unpublished rather than half
@@ -92,8 +97,8 @@ previous release before the tag exists.
 Check these before the first release; each one makes `cargo publish` fail rather than publish
 something wrong:
 
-- Each of the three crates is publishable: `publish` is unset or lists `crates-io` (not `publish =
-  false`).
+- Each of the six public crates is publishable: `publish` is unset or lists `crates-io` (not
+  `publish = false`).
 - Every internal dependency edge carries a `version` next to its `path`. The registry ignores
   `path`, so a bare `{ path = "../mindcore-base" }` publishes a manifest nobody can resolve.
 - `mindcore-sqlite` ships its `sqlx` offline cache: `crates/mindcore-sqlite/.sqlx` is a symlink to
@@ -108,7 +113,7 @@ something wrong:
 
 ## First publish and Trusted Publishing
 
-The three crate names are claimed once by a local publish from the maintainer's machine:
+The six crate names are claimed once by a local publish from the maintainer's machine:
 
 ```bash
 cargo login                                   # the maintainer's own token; never committed
@@ -116,6 +121,9 @@ node tooling/release/bump-version.mjs 0.1.0-alpha.1
 cargo publish -p mindcore-base --locked
 cargo publish -p mindcore-spi --locked
 cargo publish -p mindcore-sqlite --locked
+cargo publish -p mindcore-knowledge --locked
+cargo publish -p mindcore-spoke --locked
+cargo publish -p mindcore-runtime --locked
 node tooling/release/bump-version.mjs 0.1.0
 ```
 
@@ -149,20 +157,21 @@ curl -fsS -H 'User-Agent: mindcore-release-check' https://index.crates.io/mi/nd/
 ```
 
 `cargo search`, the crates.io web page and the API can answer a few seconds before `cargo`'s own
-index refresh sees a new version; confirm all three versions match the workspace version, then
+index refresh sees a new version; confirm all six versions match the workspace version, then
 confirm docs.rs built each one.
 
 ## Rollback
 
 `cargo yank --version <version> <crate>` (or the crates.io UI) marks a version unusable for new
 resolutions. It does not delete anything: the version stays downloadable for existing lock files,
-the name stays claimed, and the same version number cannot be published again. Yanking all three
+the name stays claimed, and the same version number cannot be published again. Yanking all six
 crates is the rollback for a broken release; to ship a fix, publish a new version.
 
 ## Not published
 
-`mindcore-spoke` and `mindcore-runtime` stay private — they are integration surfaces for this
-repository, not a supported public API. They are also not published by the workflow.
+`mindcore-daemon`, `mindcore-binding` and `mindcore-reference` are `publish = false`: they are the
+delivery surfaces of this repository — the peer host, the Node addon and the rendering reference —
+not a supported public API, and the workflow has no job for them.
 
 ## Documentation
 

@@ -14,7 +14,18 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { baselineTag, git, isShallow, SHALLOW_HINT } from '../git/baseline.mjs';
 
-export const PUBLISHABLE = ['mindcore-base', 'mindcore-spi', 'mindcore-sqlite'];
+// The public crates, in registry publish order: a manifest pins the version of
+// every crate below it, so crates.io must resolve each one before the next
+// upload. `mindcore-daemon`, `mindcore-binding` and `mindcore-reference` are
+// private (`publish = false`) and are not checked here.
+export const PUBLISHABLE = [
+  'mindcore-base',
+  'mindcore-spi',
+  'mindcore-sqlite',
+  'mindcore-knowledge',
+  'mindcore-spoke',
+  'mindcore-runtime',
+];
 
 // Tables cargo rejects at package time when a path dep has no `version`.
 // dev-dependencies are absent on purpose: see depTables().
@@ -205,6 +216,14 @@ function hasSemverChecks(cwd) {
   }
 }
 
+// The API baseline of a crate is the version the baseline tag published: a
+// crate that release kept private has no shipped API to stay compatible with,
+// so there is nothing to diff against until its first upload.
+function publishedAtBaseline(rootDir, tag, crate) {
+  const manifest = git(rootDir, ['show', `${tag}:crates/${crate}/Cargo.toml`]);
+  return manifest !== null && publishesToCratesIo(parseToml(manifest).package?.publish);
+}
+
 export function main(rootDir = repoRoot(), { blocking: forceBlocking = false } = {}) {
   const errors = checkManifests(rootDir);
   if (errors.length) {
@@ -251,6 +270,10 @@ export function main(rootDir = repoRoot(), { blocking: forceBlocking = false } =
   }
 
   for (const crate of PUBLISHABLE) {
+    if (!publishedAtBaseline(rootDir, tag, crate)) {
+      console.log(`${crate} was not published at ${tag}; its API diff is skipped until the first upload`);
+      continue;
+    }
     // Exit status decides what happened: cargo-semver-checks exits 100 for a
     // completed check with violations; any other failure — a build error, an
     // invalid lint table, a signal or a spawn failure — means the API diff

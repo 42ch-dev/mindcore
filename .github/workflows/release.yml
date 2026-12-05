@@ -182,8 +182,8 @@ jobs:
             gh release create "$TAG" --verify-tag --title "$TAG" --notes-file "$BODY_FILE" "${PRERELEASE[@]}"
           fi
 
-  # The three crates publish in registry order — a manifest pins the registry
-  # version of the crate below it — and each pair splits verification from the
+  # The six crates publish in registry order — a manifest pins the registry
+  # version of every crate below it — and each pair splits verification from the
   # credential-bearing upload.
   #
   # verify-*: `contents: read`, no `id-token`, credentials not persisted — the
@@ -194,7 +194,9 @@ jobs:
   # publish-*: `id-token: write` for crates.io Trusted Publishing; the upload
   # runs `--no-verify`, so no dependency build script shares its job.
   #
-  # The `needs` chain keeps the registry order: base before spi before sqlite.
+  # The `needs` chain keeps the registry order: base, spi, sqlite, knowledge,
+  # spoke, runtime. `mindcore-daemon`, `mindcore-binding` and
+  # `mindcore-reference` are `publish = false` and have no job here.
   verify-base:
     name: verify-base
     needs: release
@@ -346,5 +348,155 @@ jobs:
 
       - name: Publish mindcore-sqlite
         run: ./tooling/release/publish-crate.sh mindcore-sqlite
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
+
+  verify-knowledge:
+    name: verify-knowledge
+    needs: [release, publish-sqlite]
+    if: >
+      needs.release.result == 'success' &&
+      !contains(needs.release.outputs.version, '-')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - name: Verify mindcore-knowledge
+        run: ./tooling/release/verify-crate.sh mindcore-knowledge
+
+  publish-knowledge:
+    name: publish-knowledge
+    needs: [release, verify-knowledge]
+    if: >
+      needs.release.result == 'success' &&
+      !contains(needs.release.outputs.version, '-')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - name: Authenticate to crates.io
+        id: crates-io-auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Publish mindcore-knowledge
+        run: ./tooling/release/publish-crate.sh mindcore-knowledge
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
+
+  verify-spoke:
+    name: verify-spoke
+    needs: [release, publish-knowledge]
+    if: >
+      needs.release.result == 'success' &&
+      !contains(needs.release.outputs.version, '-')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - name: Verify mindcore-spoke
+        run: ./tooling/release/verify-crate.sh mindcore-spoke
+
+  publish-spoke:
+    name: publish-spoke
+    needs: [release, verify-spoke]
+    if: >
+      needs.release.result == 'success' &&
+      !contains(needs.release.outputs.version, '-')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - name: Authenticate to crates.io
+        id: crates-io-auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Publish mindcore-spoke
+        run: ./tooling/release/publish-crate.sh mindcore-spoke
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}
+
+  verify-runtime:
+    name: verify-runtime
+    needs: [release, publish-spoke]
+    if: >
+      needs.release.result == 'success' &&
+      !contains(needs.release.outputs.version, '-')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - name: Verify mindcore-runtime
+        run: ./tooling/release/verify-crate.sh mindcore-runtime
+
+  publish-runtime:
+    name: publish-runtime
+    needs: [release, verify-runtime]
+    if: >
+      needs.release.result == 'success' &&
+      !contains(needs.release.outputs.version, '-')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+
+      - name: Authenticate to crates.io
+        id: crates-io-auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Publish mindcore-runtime
+        run: ./tooling/release/publish-crate.sh mindcore-runtime
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.crates-io-auth.outputs.token }}

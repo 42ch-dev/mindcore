@@ -41,9 +41,9 @@ construct; the rest of this page walks through every step.
 
 ```toml
 [dependencies]
-# The facade is unpublished, so the whole mindcore family comes from this repository at one
-# revision: a registry `mindcore-base` beside a git `mindcore-runtime` would be a second copy of
-# the same crate, and the facade would not accept its types.
+# The facade has no registry version yet, so the whole mindcore family comes from this repository
+# at one revision: a registry `mindcore-base` beside a git `mindcore-runtime` would be a second copy
+# of the same crate, and the facade would not accept its types.
 mindcore-base = { git = "https://github.com/42ch-dev/mindcore" }
 mindcore-sqlite = { git = "https://github.com/42ch-dev/mindcore" }
 mindcore-runtime = { git = "https://github.com/42ch-dev/mindcore" }
@@ -57,11 +57,12 @@ serde_json = "1"
 ```
 
 `mindcore-base`, `mindcore-spi` and `mindcore-sqlite` are on crates.io at `0.1.0`; this workspace
-declares `0.2.0`, which is not released yet, so a `"0.1"` requirement matches the published version. A host that
-needs only the record model and the store can take them from the registry. Embedding the facade
-needs `mindcore-runtime`, which is `publish = false`, so the family comes from one source: the git
-entries above, whose revision `Cargo.lock` records. A registry `mindcore-base` beside a git
-`mindcore-runtime` would load two copies of the same types.
+declares `0.2.0`, which is not released yet, so a `"0.1"` requirement matches the published version.
+A host that needs only the record model and the store can take them from the registry. Embedding the
+facade also needs `mindcore-knowledge` and `mindcore-spoke`: they are public, but have no registry
+version yet, so the family comes from one source — the git entries above, whose revision
+`Cargo.lock` records. A registry `mindcore-base` beside a git `mindcore-runtime` would load two
+copies of the same types.
 
 ## 1. Create a Mind
 

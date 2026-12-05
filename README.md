@@ -48,7 +48,7 @@ an HTTP API is not one of the forms.
 
 | Form | Who it is for | Carried by | Status at this head |
 | --- | --- | --- | --- |
-| In-process Rust | a Rust host that links the library into its own process | `mindcore-runtime`: `minds::{create, list, get}` and the `Mind` handle | built in this repository, `publish = false` |
+| In-process Rust | a Rust host that links the library into its own process | `mindcore-runtime`: `minds::{create, list, get}` and the `Mind` handle | public crate, no registry version at this head; built in this repository |
 | In-process TypeScript | a Node host that links the addon into its own process | `crates/mindcore-binding` (napi `cdylib`), loaded by the `bindings/node` package (`MindcoreClient`, `MindView`, `MindcoreError`) | built from this repository; the package is `private`, not on npm |
 | SPOKE peer | any SPOKE Connect peer | `mindcore-daemon` serves one over a Unix socket; a host that assembles `MindcoreServe` itself serves peers without it | built in this repository, `publish = false` |
 
@@ -58,28 +58,38 @@ and writes the same SQLite store through `mindcore-sqlite`.
 
 ## Crates
 
-Eight crates, one repository. A `crates.io` row takes a plain `"0.1"` requirement; a `git` row means
+Nine crates, one repository. Six are public: they are the supported API, published to crates.io in
+dependency order under the SemVer policy below. Three are private: `publish = false`, so `cargo
+publish` refuses them and they are built from a checkout — this repository's delivery surfaces, not
+a supported public API. A `crates.io` row takes a plain `"0.1"` requirement; a `git` row means
 `{ git = "https://github.com/42ch-dev/mindcore" }` — the family at one revision, so no host holds
 two copies of the same types.
 
-| Crate | Stability promise | Consumed as |
-| --- | --- | --- |
-| `mindcore-base` | SemVer 2.0; before 1.0 the minor bump is the breaking release ([policy](docs/semver.md)) | crates.io `0.1.0`: `mindcore-base = "0.1"` |
-| `mindcore-spi` | SemVer 2.0, same pre-1.0 rule | crates.io `0.1.0`: `mindcore-spi = "0.1"` |
-| `mindcore-sqlite` | SemVer 2.0, same pre-1.0 rule; the shipped migration set is immutable | crates.io `0.1.0`: `mindcore-sqlite = "0.1"` |
-| `mindcore-knowledge` | the same SemVer policy from its first upload; no registry version yet | git-only today (the manifest still requires SPI `0.1.0`, which predates the knowledge module, and the release scope does not yet list this crate — first registry upload gated as noted); requires the same-revision git `mindcore-spi` (registry SPI `0.1.0` predates the knowledge module, so mixing registry SPI with git knowledge does not produce the same DTO types); its first registry upload gates on a published SPI minor carrying the knowledge module |
-| `mindcore-spoke` | none outside this workspace: internal, moves with the workspace | git, `publish = false` |
-| `mindcore-runtime` | none outside this workspace: internal | git, `publish = false` |
-| `mindcore-daemon` | none outside this workspace: internal | git, `publish = false`; the `mindcore-daemon` binary |
-| `mindcore-binding` | none outside this workspace: internal | git, `publish = false`; the addon `bindings/node` loads |
+| Crate | Visibility | Stability promise | Consumed as |
+| --- | --- | --- | --- |
+| `mindcore-base` | public | SemVer 2.0; before 1.0 the minor bump is the breaking release ([policy](docs/semver.md)) | crates.io `0.1.0`: `mindcore-base = "0.1"` |
+| `mindcore-spi` | public | SemVer 2.0, same pre-1.0 rule | crates.io `0.1.0`: `mindcore-spi = "0.1"` |
+| `mindcore-sqlite` | public | SemVer 2.0, same pre-1.0 rule; the shipped migration set is immutable | crates.io `0.1.0`: `mindcore-sqlite = "0.1"` |
+| `mindcore-knowledge` | public | SemVer 2.0 from its first upload | git today; no registry version yet |
+| `mindcore-spoke` | public | SemVer 2.0 from its first upload | git today; no registry version yet |
+| `mindcore-runtime` | public | SemVer 2.0 from its first upload | git today; no registry version yet |
+| `mindcore-daemon` | private | none outside this workspace | git, `publish = false`; the `mindcore-daemon` binary |
+| `mindcore-binding` | private | none outside this workspace | git, `publish = false`; the addon `bindings/node` loads |
+| `mindcore-reference` | private | none outside this workspace | git, `publish = false`; optional host-side rendering and probe |
+
+`mindcore-knowledge`, `mindcore-spoke` and `mindcore-runtime` are public but carry no registry
+version yet: the release workflow publishes them after `mindcore-sqlite`, so the first release that
+carries this boundary uploads all six together. Until then the whole family costs one git revision —
+mixing a registry `mindcore-spi` (whose `0.1.0` predates the knowledge module) with a git
+`mindcore-knowledge` loads two copies of the same types.
 
 ## Quickstart
 
 ```toml
 [dependencies]
-# The facade is unpublished, so the whole mindcore family comes from this repository at one
-# revision: a registry `mindcore-base` beside a git `mindcore-runtime` would be a second copy of
-# the same crate, and the facade would not accept its types.
+# The facade has no registry version yet, so the whole mindcore family comes from this repository
+# at one revision: a registry `mindcore-base` beside a git `mindcore-runtime` would be a second copy
+# of the same crate, and the facade would not accept its types.
 mindcore-base = { git = "https://github.com/42ch-dev/mindcore" }
 mindcore-sqlite = { git = "https://github.com/42ch-dev/mindcore" }
 mindcore-runtime = { git = "https://github.com/42ch-dev/mindcore" }
@@ -91,10 +101,11 @@ serde_json = "1"
 ```
 
 `mindcore-base`, `mindcore-spi` and `mindcore-sqlite` are on crates.io at `0.1.0`; this workspace
-declares `0.2.0`, which is not released yet, so a `"0.1"` requirement matches the published version; a host that needs only the record model and
-the store takes them from the registry. The facade is `publish = false`, so this example takes the
-whole family from this repository at one revision — a registry `mindcore-base` beside a git
-`mindcore-runtime` would be two copies of the same types.
+declares `0.2.0`, which is not released yet, so a `"0.1"` requirement matches the published version,
+and a host that needs only the record model and the store takes them from the registry.
+`mindcore-knowledge`, `mindcore-spoke` and `mindcore-runtime` are public but have no registry version
+yet, so this example takes the whole family from this repository at one revision — a registry
+`mindcore-base` beside a git `mindcore-runtime` would be two copies of the same types.
 
 ```rust
 use mindcore_base::boundary::CallerId;

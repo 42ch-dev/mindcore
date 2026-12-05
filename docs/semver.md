@@ -11,13 +11,24 @@ change for you.
 
 ## Publish scope
 
-| Crate              | Published to crates.io            |
-| ------------------ | --------------------------------- |
-| `mindcore-base`    | yes — public API                  |
-| `mindcore-spi`     | yes — public API                  |
-| `mindcore-sqlite`  | yes — public API                  |
-| `mindcore-spoke`   | no — `publish = false`            |
-| `mindcore-runtime` | no — `publish = false`            |
+Six crates are public and published to crates.io in dependency order; three
+stay private and `cargo publish` refuses them.
+
+| Crate                | Published to crates.io |
+| -------------------- | ---------------------- |
+| `mindcore-base`      | yes — public API       |
+| `mindcore-spi`       | yes — public API       |
+| `mindcore-sqlite`    | yes — public API       |
+| `mindcore-knowledge` | yes — public API       |
+| `mindcore-spoke`     | yes — public API       |
+| `mindcore-runtime`   | yes — public API       |
+| `mindcore-daemon`    | no — `publish = false` |
+| `mindcore-binding`   | no — `publish = false` |
+| `mindcore-reference` | no — `publish = false` |
+
+The registry order is the table's order: a public crate's manifest pins the
+registry version of every crate above it, so crates.io must resolve each one
+before the next upload can resolve it.
 
 ## Pre-1.0 rules
 
@@ -33,8 +44,10 @@ While the workspace version is `0.x.y`:
 ## Dependency-follow rules
 
 - **SPOKE follow rule** — `spoke-schemas` and `spoke-operations` are part of
-  the published crates' API surface; `spoke-connect` is a workspace
-  dev-dependency of `mindcore-sqlite` and is not published. All three are
+  the published crates' API surface, and so is `spoke-connect`:
+  `mindcore-runtime`'s serving surface is assembled from its
+  `RemoteServePorts` and `ConnectResponder` types. None of the three is ours
+  to publish. All three are
   declared at the `0.20` minor line (`>=0.20.0, <0.21.0`) and follow the same
   version policy. `Cargo.lock` remains the build pin: it fixes the exact
   `0.20.x` version every checkout, CI run and `cargo publish --dry-run` builds
@@ -85,12 +98,19 @@ catches a migration merged after the release PR opened.
   must never ship;
 - `[workspace.package] version` is not valid SemVer.
 
+Every static rule above applies to the six public crates. A private crate
+(`mindcore-daemon`, `mindcore-binding`, `mindcore-reference`) is never packaged,
+so its `publish = false` and a versionless internal `path` dependency are both
+legal there.
+
 Once a stable `v*` tag exists it additionally runs
 `cargo semver-checks check-release -p <crate> --baseline-rev <tag>` for each
 publishable crate. The baseline is the newest stable `v*` tag — on a tag
 commit, the previous stable release reachable from its parent. A prerelease tag
 never qualifies: it is Git-only, claims no registry version, and would otherwise
-be compared against as if it had shipped one. The API diff
+be compared against as if it had shipped one. A crate the baseline kept private
+(`publish = false`, or absent from that tree) is skipped too: that release never
+shipped it, so it owes no compatible API until its first upload. The API diff
 fails the build only on a release tag commit (when the tag itself must carry a
 compatible API), unless `--blocking` is passed: the flag forces the diff to
 block everywhere, which is how `release.yml`'s `semver-gate` job checks the
