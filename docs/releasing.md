@@ -97,7 +97,7 @@ request yourself:
 1. Create a release branch off `main` and give it at least one real commit: a pull request needs a
    diff, and a branch identical to `main` opens none. When the version and its changelog section
    already sit on `main` and no release-surface change is left, that commit is an explicit marker —
-   `git commit --allow-empty -m "chore(release): mark v0.2.0"` — so the version and the changelog
+   `git commit --allow-empty -m "chore(release): mark v<version>"` — so the version and the changelog
    stay exactly as committed.
 2. Push the branch and open a pull request against `main`, labelled `release`. It carries the version
    as committed: no bump, no changelog render.
@@ -105,9 +105,11 @@ request yourself:
    --current`), reads that version's `CHANGELOG.md` section from the merge commit, and tags that
    commit.
 
-`0.2.0` ships exactly this way, with the marker commit on `release/0.2.0`. The workspace already
-declares the version and the changelog already carries its section, so the bump dispatch would
-resolve `0.2.1` instead. `new-release.yml` stays the entry for every later increment.
+This is the path an agent-prepared release takes, and it stops at a prerelease: an agent prepares
+`0.2.0-alpha.1`, which is tagged from Git and never uploaded. The stable `0.2.0` is the owner's
+manual action and must not be cut automatically — the workspace already declares it and the
+changelog already carries its section, so the bump dispatch would resolve `0.2.1` instead.
+`new-release.yml` stays the entry for every later increment.
 
 ## Publish order
 
@@ -208,10 +210,13 @@ Every name is already claimed, so no crate is published by hand:
   placeholder packages published separately; that claim is not part of this repository and is not
   repeated here.
 
-The first real version of all six is `0.2.0`, and it ships in dependency order through a
-release-labelled pull request that carries the workspace as committed — no bump, because
-`Cargo.toml` already declares it. `tooling/release/bump-version.mjs` only moves forward, so a
-`0.1.0`-era local recipe that lowers the version is refused.
+The first real version of all six is `0.2.0`. `Cargo.toml` already declares it and the changelog
+already carries its section, so the bump dispatch would resolve `0.2.1`; the version ships in
+dependency order through the release-labelled pull request over the committed tree. Who cuts it is
+the owner's call: an agent-prepared release is `0.2.0-alpha.1` — a prerelease, tagged from Git and
+never uploaded — and the stable `0.2.0` is the owner's manual action, not an automatic outcome.
+`tooling/release/bump-version.mjs` only moves forward, so a `0.1.0`-era local recipe that lowers the
+version is refused.
 
 Trusted Publishing comes after the claim: for each of the six crates on crates.io, add this
 repository and `.github/workflows/release.yml` as a trusted publisher. From that point each

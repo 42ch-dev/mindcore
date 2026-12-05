@@ -21,7 +21,7 @@ Keeping the boundary honest costs a decision because "public" here means two dif
 everything would put a socket-hosting binary, a native addon and a rendering helper on crates.io
 under a SemVer promise nothing needs.
 
-## Proposal
+## Decision
 
 The public cohort is the runtime closure, published in dependency order:
 
@@ -86,9 +86,9 @@ published spoke needs published knowledge.
   an unset `publish` is the default registry, so a stray `cargo publish` would claim a name this
   repository does not support. The explicit marker is what makes the boundary checkable.
 
-## Acceptance criteria
+## Consequences
 
-Observable outcomes:
+The boundary holds, and is observable, as follows:
 
 - `node tooling/semver/check.mjs` enumerates exactly the six public crates and exits 0.
 - `cargo publish -p <crate> --dry-run` succeeds for each of the six, and refuses each of the three
@@ -97,6 +97,10 @@ Observable outcomes:
   crate, `id-token: write` only on the `publish-*` jobs, and no job names a private crate.
 - `README.md`, `README.zh-CN.md`, `docs/semver.md`, `docs/releasing.md` and `docs/quickstart.md`
   list nine crates and state the same public/private boundary and publish order.
+
+**The release policy is the owner's.** An agent-prepared release is `0.2.0-alpha.1`: a prerelease
+that is tagged from Git and never uploaded. The stable `0.2.0` is the owner's manual action and must
+not be cut automatically — it is not an outcome any agent, dispatch or queue may produce.
 
 ## Risks
 
