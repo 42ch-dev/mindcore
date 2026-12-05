@@ -700,6 +700,45 @@ Curated release notes.
     );
   });
 
+  it("adds only the new entries inside an existing generated group", () => {
+    const existing = `# Changelog
+
+## [0.2.0] - 2026-12-05
+
+Curated release notes.
+
+### Added
+
+- Prepared change.
+`;
+    const rendered = renderRelease(existing, "0.2.0", {
+      section:
+        "## [0.2.0] - 2026-12-06\n\n### Added\n\n- Prepared change.\n\n- Late change.",
+      body: null,
+      date: "2026-12-06",
+      header: "# Changelog",
+      preserve: true,
+    });
+    assert.equal(
+      rendered,
+      `# Changelog
+
+## [0.2.0] - 2026-12-05
+
+Curated release notes.
+
+### Added
+
+- Prepared change.
+
+- Late change.
+`,
+    );
+    assert.equal(rendered.match(/### Added/g).length, 1);
+    assert.equal(rendered.match(/- Prepared change\./g).length, 1);
+    assert.equal(rendered.match(/- Late change\./g).length, 1);
+  });
+
   it("injects the curated body under the new heading, before generated groups", () => {
     const section = "## [0.2.0] - 2026-01-03\n\n### Added\n\n- Thing.\n";
     const rendered = withCuratedBody(section, "0.2.0", {

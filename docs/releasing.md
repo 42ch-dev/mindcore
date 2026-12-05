@@ -114,7 +114,7 @@ member lock entry and every internal `version` pin, sets `bindings/node/package.
 version, renders the `## [0.2.0-alpha.1]` changelog section — copying the prepared `## [0.2.0]`
 notes into it while `0.2.0` stays in place — and opens the `release`-labelled pull request. A
 section already committed for the target version is preserved as reviewed: only generated entries it
-does not already carry are appended. Review that section on the pull request — what merges is what
+does not already carry are added. Review that section on the pull request — what merges is what
 gets tagged — then merge it: `release.yml` tags the merge commit from Git and uploads nothing.
 
 An explicit version without `prerelease=true` stays forward-only: it must be greater than the

@@ -108,20 +108,79 @@ function sectionBody(section) {
 }
 
 /**
- * Generated groups the curated body does not already carry. A group whose exact
- * text is already present is not repeated; a group that gained a commit since
- * the curated copy landed is appended whole.
+ * `### <heading>` groups of a body, in order.
+ *
+ * @param {string} body
+ * @returns {{ heading: string; body: string }[]}
+ */
+function splitGroups(body) {
+  return body
+    .split(/^(?=### )/m)
+    .map((part) => part.trim())
+    .filter((part) => part.startsWith("### "))
+    .map((part) => {
+      const [heading, ...rest] = part.split("\n");
+      return { heading: heading.trim(), body: rest.join("\n").trim() };
+    });
+}
+
+/**
+ * Bullet entries of a group body; content without bullets is one entry.
+ *
+ * @param {string} body
+ * @returns {string[]}
+ */
+function groupEntries(body) {
+  return body
+    .split(/\n(?=- )/)
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+}
+
+/**
+ * Merge generated entries into the curated body: an entry whose exact text is
+ * already present is not repeated, a new entry joins its own group instead of
+ * opening a second heading, and a group the curated body lacks is appended.
  *
  * @param {string} curated
  * @param {string} generated
  * @returns {string}
  */
 function mergeGenerated(curated, generated) {
-  return generated
-    .split(/^(?=### )/m)
-    .map((part) => part.trim())
-    .filter((part) => part.length > 0 && !curated.includes(part))
-    .join("\n\n");
+  const groups = splitGroups(generated);
+  if (groups.length === 0) {
+    const text = generated.trim();
+    if (text.length === 0 || curated.includes(text)) {
+      return curated;
+    }
+    return curated.length > 0 ? `${curated}\n\n${text}` : text;
+  }
+  let merged = curated;
+  for (const { heading, body } of groups) {
+    const entries = groupEntries(body).filter((entry) => !merged.includes(entry));
+    if (entries.length === 0) {
+      continue;
+    }
+    const lines = merged.split("\n");
+    const start = lines.indexOf(heading);
+    if (start === -1) {
+      merged =
+        merged.length > 0
+          ? `${merged}\n\n${heading}\n\n${entries.join("\n\n")}`
+          : `${heading}\n\n${entries.join("\n\n")}`;
+      continue;
+    }
+    let insert = lines.findIndex((line, index) => index > start && line.startsWith("### "));
+    if (insert === -1) {
+      insert = lines.length;
+    }
+    while (insert > start + 1 && lines[insert - 1].trim() === "") {
+      insert -= 1;
+    }
+    lines.splice(insert, 0, "", ...entries.join("\n\n").split("\n"));
+    merged = lines.join("\n");
+  }
+  return merged;
 }
 
 /**
@@ -150,10 +209,9 @@ export function withCuratedBody(section, version, { body, date, keep = null, cor
       if (part.includes(combined)) return part;
       return combined.length > 0 ? `${combined}\n\n${part}` : part;
     }, "");
-  const rest = mergeGenerated(curated, sectionBody(section));
+  const below = mergeGenerated(curated, sectionBody(section));
   const generated = sectionLabel(section ?? "") === version ? headingLine(section) : null;
   const heading = headingLine(keep) ?? generated ?? `## [${version}] - ${date}`;
-  const below = [curated, rest].filter((part) => part.length > 0).join("\n\n");
   return `${heading}\n\n${below || PLACEHOLDER}\n`;
 }
 
