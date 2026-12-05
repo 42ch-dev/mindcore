@@ -105,11 +105,24 @@ request yourself:
    --current`), reads that version's `CHANGELOG.md` section from the merge commit, and tags that
    commit.
 
-This is the path an agent-prepared release takes, and it stops at a prerelease: an agent prepares
-`0.2.0-alpha.1`, which is tagged from Git and never uploaded. The stable `0.2.0` is the owner's
-manual action and must not be cut automatically — the workspace already declares it and the
-changelog already carries its section, so the bump dispatch would resolve `0.2.1` instead.
-`new-release.yml` stays the entry for every later increment.
+**An agent cut is a prerelease, and it starts from the stable workspace version.** From a `0.2.0`
+tree the agent path is:
+
+```bash
+node tooling/release/bump-version.mjs 0.2.0-alpha.1 --prerelease
+```
+
+`--prerelease` is the one backward step the bump tool allows: it takes a target only when the
+workspace is stable and the target keeps the same major.minor.patch (`0.2.0` -> `0.2.0-alpha.1`), and
+it refuses a stable target, a different core and a workspace that is already a prerelease. It rewrites
+`[workspace.package]`, every member lock entry and every internal `version` pin, exactly as the plain
+bump does. Then update `bindings/node/package.json` to `0.2.0-alpha.1`, rename the committed changelog
+heading to `## [0.2.0-alpha.1]`, run the scoped checks, commit, and open or merge the
+`release`-labelled pull request.
+
+`new-release.yml` and a bare `node tooling/release/bump-version.mjs <X.Y.Z>` stay forward-only — a
+blank dispatch takes the next patch and an explicit version must be greater — and the stable `0.2.0`
+is the owner's manual cut, not an agent outcome.
 
 ## Publish order
 

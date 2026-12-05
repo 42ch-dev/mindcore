@@ -8,7 +8,11 @@
  * inline dependency (`{ path = "../mindcore-base", version = "0.1.0" }`) still
  * carries a number whose `^` requirement would reject the bumped version.
  *
- * CLI: node tooling/release/bump-version.mjs <X.Y.Z>
+ * The plain move is forward-only. `--prerelease` is the one backward step it
+ * allows: it walks a stable workspace version to a prerelease of the same core
+ * (`0.2.0 -> 0.2.0-alpha.1`), which is the cut an agent prepares.
+ *
+ * CLI: node tooling/release/bump-version.mjs <X.Y.Z[-pre]> [--prerelease]
  *
  * @module tooling/release/bump-version
  */
@@ -17,6 +21,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  parseVersion,
   readWorkspaceVersion,
   repoRoot,
   resolveNextVersion,
@@ -124,15 +129,47 @@ export function replaceMemberDependencyVersions(contents, self, members, version
 }
 
 /**
+ * The `--prerelease` move: a stable workspace version to a prerelease of the same
+ * core. `resolveNextVersion` is forward-only, so the plain path cannot express it:
+ * `0.2.0-alpha.1` is lower than `0.2.0` and would be refused.
+ *
+ * @param {string} current
+ * @param {string} target
+ */
+export function assertPrereleaseMove(current, target) {
+  const next = parseVersion(target);
+  if (next === null) {
+    throw new Error(`Invalid SemVer: "${target}"`);
+  }
+  if (next.prerelease === null) {
+    throw new Error(
+      `--prerelease needs a prerelease target (X.Y.Z-<identifier>); ${target} is a stable version`,
+    );
+  }
+  const stable = parseVersion(current);
+  if (stable === null || stable.prerelease !== null) {
+    throw new Error(`--prerelease applies to a stable workspace version; ${current} is not one`);
+  }
+  if (next.major !== stable.major || next.minor !== stable.minor || next.patch !== stable.patch) {
+    throw new Error(
+      `--prerelease keeps the core: ${current} -> ${target} changes major.minor.patch`,
+    );
+  }
+}
+
+/**
  * @param {string} root
  * @param {string} target
+ * @param {{ prerelease?: boolean }} [options]
  * @returns {{ current: string; members: string[] }}
  */
-export function bumpVersion(root, target) {
+export function bumpVersion(root, target, { prerelease = false } = {}) {
   const current = readWorkspaceVersion(root);
-  // Same rule as next-version: an explicit version must be strictly greater,
-  // except equality before the first release (no v* tag yet).
-  if (resolveNextVersion(current, target, root) !== target) {
+  if (prerelease) {
+    assertPrereleaseMove(current, target);
+  } else if (resolveNextVersion(current, target, root) !== target) {
+    // Same rule as next-version: an explicit version must be strictly greater,
+    // except equality before the first release (no v* tag yet).
     throw new Error(`Refusing to bump ${current} to ${target}.`);
   }
 
@@ -165,14 +202,22 @@ export function bumpVersion(root, target) {
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   const argv = process.argv.slice(2);
-  if (argv.length !== 1) {
-    console.error("Usage: node tooling/release/bump-version.mjs <X.Y.Z>");
+  const flags = argv.filter((arg) => arg.startsWith("-"));
+  const positional = argv.filter((arg) => !arg.startsWith("-"));
+  const unknown = flags.filter((flag) => flag !== "--prerelease");
+  if (positional.length !== 1 || unknown.length > 0) {
+    console.error(
+      `Usage: node tooling/release/bump-version.mjs <X.Y.Z[-pre]> [--prerelease]` +
+        (unknown.length > 0 ? `\nunknown argument: ${unknown[0]}` : ""),
+    );
     process.exit(1);
   }
   try {
-    const { current, members } = bumpVersion(repoRoot(), argv[0]);
+    const { current, members } = bumpVersion(repoRoot(), positional[0], {
+      prerelease: flags.includes("--prerelease"),
+    });
     console.log(
-      `Bumped workspace version ${current} -> ${argv[0]} (${members.length} lock entries: ${members.join(", ")}).`,
+      `Bumped workspace version ${current} -> ${positional[0]} (${members.length} lock entries: ${members.join(", ")}).`,
     );
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));

@@ -334,6 +334,66 @@ describe("bump-version", () => {
       /^a = \{ path = "\.\.\/a", version = "0\.2\.0-rc\.1" \}$/m,
     );
   });
+
+  it("walks a stable workspace to its own prerelease with --prerelease", () => {
+    const root = createPathDependencyFixture();
+    const result = run(root, "bump-version.mjs", ["0.1.0-alpha.1", "--prerelease"]);
+    assert.equal(result.status, 0, result.stderr);
+
+    assert.match(
+      readFileSync(join(root, "Cargo.toml"), "utf8"),
+      /^version = "0\.1\.0-alpha\.1"$/m,
+    );
+    const lock = readFileSync(join(root, "Cargo.lock"), "utf8");
+    assert.match(lock, /name = "a"\nversion = "0\.1\.0-alpha\.1"/);
+    assert.match(lock, /name = "b"\nversion = "0\.1\.0-alpha\.1"/);
+    assert.match(
+      readFileSync(join(root, "crates/b/Cargo.toml"), "utf8"),
+      /^a = \{ path = "\.\.\/a", version = "0\.1\.0-alpha\.1" \}$/m,
+    );
+  });
+
+  it("is idempotent under --prerelease: a second run refuses and changes nothing", () => {
+    const root = createPathDependencyFixture();
+    assert.equal(run(root, "bump-version.mjs", ["0.1.0-alpha.1", "--prerelease"]).status, 0);
+    const cargo = readFileSync(join(root, "Cargo.toml"), "utf8");
+    const lock = readFileSync(join(root, "Cargo.lock"), "utf8");
+
+    for (const target of ["0.1.0-alpha.1", "0.1.0-alpha.2"]) {
+      const again = run(root, "bump-version.mjs", [target, "--prerelease"]);
+      assert.notEqual(again.status, 0);
+      assert.match(again.stderr, /stable workspace version/);
+      assert.equal(readFileSync(join(root, "Cargo.toml"), "utf8"), cargo);
+      assert.equal(readFileSync(join(root, "Cargo.lock"), "utf8"), lock);
+    }
+  });
+
+  it("refuses a --prerelease target that is stable, another core or malformed", () => {
+    const root = createPathDependencyFixture();
+    const before = readFileSync(join(root, "Cargo.toml"), "utf8");
+
+    const stable = run(root, "bump-version.mjs", ["0.1.1", "--prerelease"]);
+    assert.notEqual(stable.status, 0);
+    assert.match(stable.stderr, /prerelease target/);
+
+    const core = run(root, "bump-version.mjs", ["0.2.0-alpha.1", "--prerelease"]);
+    assert.notEqual(core.status, 0);
+    assert.match(core.stderr, /keeps the core/);
+
+    const malformed = run(root, "bump-version.mjs", ["0.1-alpha.1", "--prerelease"]);
+    assert.notEqual(malformed.status, 0);
+    assert.match(malformed.stderr, /Invalid SemVer/);
+
+    assert.equal(readFileSync(join(root, "Cargo.toml"), "utf8"), before);
+  });
+
+  it("keeps the plain bump forward-only for a prerelease target", () => {
+    const root = createPathDependencyFixture();
+    const before = readFileSync(join(root, "Cargo.toml"), "utf8");
+    const result = run(root, "bump-version.mjs", ["0.1.0-alpha.1"]);
+    assert.notEqual(result.status, 0);
+    assert.equal(readFileSync(join(root, "Cargo.toml"), "utf8"), before);
+  });
 });
 
 describe("extract-changelog-notes", () => {
