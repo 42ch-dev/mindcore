@@ -374,6 +374,23 @@ describe("bump-version", () => {
     );
   });
 
+  it("refuses --prerelease in a shallow clone, where tags may be hidden", () => {
+    const source = createPathDependencyFixture();
+    initRepo(source);
+    const clone = mkdtempSync(join(tmpdir(), "mindcore-release-shallow-"));
+    tempDirs.push(clone);
+    git(clone, ["clone", "--quiet", "--depth", "1", `file://${source}`, "."]);
+
+    const cargo = readFileSync(join(clone, "Cargo.toml"), "utf8");
+    const lock = readFileSync(join(clone, "Cargo.lock"), "utf8");
+
+    const result = run(clone, "bump-version.mjs", ["0.1.0-alpha.1", "--prerelease"]);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /shallow clone/);
+    assert.equal(readFileSync(join(clone, "Cargo.toml"), "utf8"), cargo);
+    assert.equal(readFileSync(join(clone, "Cargo.lock"), "utf8"), lock);
+  });
+
   it("fails closed when Git cannot answer for the release tags", () => {
     // A real workspace that is not a Git repository: the tag question has no
     // answer, so the cut must stop rather than assume the core is unreleased.
@@ -383,7 +400,8 @@ describe("bump-version", () => {
 
     const result = run(root, "bump-version.mjs", ["0.1.0-alpha.1", "--prerelease"]);
     assert.notEqual(result.status, 0);
-    assert.match(result.stderr, /could not read release tags/);
+    // The shallow probe answers first; either way the cut must stop.
+    assert.match(result.stderr, /could not tell whether this clone is shallow/);
     assert.equal(readFileSync(join(root, "Cargo.toml"), "utf8"), cargo);
     assert.equal(readFileSync(join(root, "Cargo.lock"), "utf8"), lock);
   });

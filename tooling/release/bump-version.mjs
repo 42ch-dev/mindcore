@@ -192,6 +192,25 @@ export function assertPrereleaseMove(current, target) {
  * @returns {boolean}
  */
 function isTagged(root, tag) {
+  // A shallow clone hides tags, so "no v<current> tag" would be an answer the
+  // clone cannot give. Ask first, and refuse before reading anything else.
+  const shallow = spawnSync("git", ["rev-parse", "--is-shallow-repository"], {
+    cwd: root,
+    encoding: "utf8",
+  });
+  if (shallow.status !== 0) {
+    throw new Error(
+      `could not tell whether this clone is shallow (git rev-parse exited ` +
+        `${shallow.status ?? "without a status"}); refusing to rewrite a version whose release ` +
+        "state is unknown",
+    );
+  }
+  if (shallow.stdout.trim() === "true") {
+    throw new Error(
+      `shallow clone: it hides the release tags, so ${tag} cannot be shown to be unreleased. ` +
+        "Fetch the full history and the tags (git fetch --unshallow --tags) before cutting",
+    );
+  }
   const result = spawnSync("git", ["tag", "--list", tag], { cwd: root, encoding: "utf8" });
   if (result.status !== 0) {
     throw new Error(

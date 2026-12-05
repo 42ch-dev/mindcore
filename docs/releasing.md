@@ -105,8 +105,9 @@ request yourself:
    --current`), reads that version's `CHANGELOG.md` section from the merge commit, and tags that
    commit.
 
-**An agent cut is a prerelease, and it starts from the stable workspace version.** From a `0.2.0`
-tree the agent path is:
+**An agent cut is a prerelease, and it starts from the stable workspace version.** Work in a full
+clone with current tags — run `git fetch --tags --force origin` first, because a shallow clone or
+stale local tags can hide `v<current>` — then run:
 
 ```bash
 node tooling/release/bump-version.mjs 0.2.0-alpha.1 --prerelease
@@ -115,8 +116,9 @@ node tooling/release/bump-version.mjs 0.2.0-alpha.1 --prerelease
 `--prerelease` is the one backward step the bump tool allows: it takes a target only when the
 workspace is stable, the target keeps the same major.minor.patch (`0.2.0` -> `0.2.0-alpha.1`) and no
 `v<current>` tag exists, and it refuses a stable target, a different core, an already-prerelease
-workspace and a released core. It rewrites `[workspace.package]`, every member lock entry and every
-internal `version` pin, exactly as the plain bump does.
+workspace, a released core, and a shallow or unreadable clone — it never reads a missing answer as
+"untagged". It rewrites `[workspace.package]`, every member lock entry and every internal `version`
+pin, exactly as the plain bump does.
 
 The rest of the cut is manual: add a `## [0.2.0-alpha.1]` changelog section carrying the same curated
 notes as the stable `## [0.2.0]` one — copy it, do not rename it, so the stable section stays for the
