@@ -17,6 +17,7 @@
  * @module tooling/release/bump-version
  */
 
+import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -178,10 +179,24 @@ export function assertPrereleaseMove(current, target) {
 }
 
 /**
+ * Whether the stable release tag for this version exists. `git tag --list` here
+ * answers for exactly one name, so a `v0.2.0` elsewhere in history does not
+ * stand in for the version being cut.
+ *
+ * @param {string} root
+ * @param {string} tag
+ * @returns {boolean}
+ */
+function isTagged(root, tag) {
+  const result = spawnSync("git", ["tag", "--list", tag], { cwd: root, encoding: "utf8" });
+  return result.status === 0 && result.stdout.split("\n").includes(tag);
+}
+
+/**
  * @param {string} root
  * @param {string} target
  * @param {{ prerelease?: boolean }} [options]
- * @returns {{ current: string; members: string[] }}
+ * @returns {{ current: string; members: string[]; version: string }}
  */
 export function bumpVersion(root, target, { prerelease = false } = {}) {
   const current = readWorkspaceVersion(root);
@@ -191,6 +206,13 @@ export function bumpVersion(root, target, { prerelease = false } = {}) {
   }
   if (prerelease) {
     assertPrereleaseMove(current, version);
+    // The stable core already shipped: its prerelease would claim the same version
+    // line retroactively, after consumers have pinned the release.
+    if (isTagged(root, `v${current}`)) {
+      throw new Error(
+        `v${current} is already released; a prerelease of a released version cannot be cut`,
+      );
+    }
   } else if (resolveNextVersion(current, version, root) !== version) {
     // Same rule as next-version: an explicit version must be strictly greater,
     // except equality before the first release (no v* tag yet).

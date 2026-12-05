@@ -99,8 +99,10 @@ The boundary holds, and is observable, as follows:
   list nine crates and state the same public/private boundary and publish order.
 
 **The release policy is the owner's.** An agent-prepared release is `0.2.0-alpha.1`: a prerelease
-that is tagged from Git and never uploaded, reached with
-`tooling/release/bump-version.mjs 0.2.0-alpha.1 --prerelease`. The stable `0.2.0` is the owner's
+tagged from Git and never uploaded. Cutting it is the whole recipe, not the bump tool alone —
+`tooling/release/bump-version.mjs 0.2.0-alpha.1 --prerelease` on an untagged `0.2.0` tree,
+`bindings/node/package.json` at the same version, the curated changelog notes copied into a
+`0.2.0-alpha.1` section, and the release-labelled pull request. The stable `0.2.0` is the owner's
 manual action and must not be cut automatically — it is not an outcome any agent, dispatch or queue
 may produce.
 

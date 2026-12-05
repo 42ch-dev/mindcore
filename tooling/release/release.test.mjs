@@ -353,6 +353,28 @@ describe("bump-version", () => {
     );
   });
 
+  it("allows --prerelease while the stable core is untagged", () => {
+    const root = createTaggedFixture();
+    const result = run(root, "bump-version.mjs", ["0.1.0-alpha.1", "--prerelease"]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(
+      readFileSync(join(root, "Cargo.toml"), "utf8"),
+      /^version = "0\.1\.0-alpha\.1"$/m,
+    );
+  });
+
+  it("refuses --prerelease once the stable core is tagged", () => {
+    const root = createTaggedFixture("v0.1.0");
+    const cargo = readFileSync(join(root, "Cargo.toml"), "utf8");
+    const lock = readFileSync(join(root, "Cargo.lock"), "utf8");
+
+    const result = run(root, "bump-version.mjs", ["0.1.0-alpha.1", "--prerelease"]);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /v0\.1\.0 is already released/);
+    assert.equal(readFileSync(join(root, "Cargo.toml"), "utf8"), cargo);
+    assert.equal(readFileSync(join(root, "Cargo.lock"), "utf8"), lock);
+  });
+
   it("is idempotent under --prerelease: a second run refuses and changes nothing", () => {
     const root = createPathDependencyFixture();
     assert.equal(run(root, "bump-version.mjs", ["0.1.0-alpha.1", "--prerelease"]).status, 0);

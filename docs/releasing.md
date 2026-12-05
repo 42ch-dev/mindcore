@@ -113,12 +113,15 @@ node tooling/release/bump-version.mjs 0.2.0-alpha.1 --prerelease
 ```
 
 `--prerelease` is the one backward step the bump tool allows: it takes a target only when the
-workspace is stable and the target keeps the same major.minor.patch (`0.2.0` -> `0.2.0-alpha.1`), and
-it refuses a stable target, a different core and a workspace that is already a prerelease. It rewrites
-`[workspace.package]`, every member lock entry and every internal `version` pin, exactly as the plain
-bump does. Then update `bindings/node/package.json` to `0.2.0-alpha.1`, rename the committed changelog
-heading to `## [0.2.0-alpha.1]`, run the scoped checks, commit, and open or merge the
-`release`-labelled pull request.
+workspace is stable, the target keeps the same major.minor.patch (`0.2.0` -> `0.2.0-alpha.1`) and no
+`v<current>` tag exists, and it refuses a stable target, a different core, an already-prerelease
+workspace and a released core. It rewrites `[workspace.package]`, every member lock entry and every
+internal `version` pin, exactly as the plain bump does.
+
+The rest of the cut is manual: add a `## [0.2.0-alpha.1]` changelog section carrying the same curated
+notes as the stable `## [0.2.0]` one — copy it, do not rename it, so the stable section stays for the
+owner's later cut — update `bindings/node/package.json` to `0.2.0-alpha.1`, run the scoped checks,
+commit, and open or merge the `release`-labelled pull request.
 
 `new-release.yml` and a bare `node tooling/release/bump-version.mjs <X.Y.Z>` stay forward-only: an
 explicit version must be greater, and a blank dispatch takes the next patch of a stable version.
