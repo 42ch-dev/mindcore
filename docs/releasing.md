@@ -7,15 +7,16 @@ A release is one flow, driven by two workflows:
    bump pull request. Skip this dispatch when the version is already prepared —
    see [An already-prepared version](#an-already-prepared-version).
 2. Review and merge that pull request with the `release` label.
-3. `release.yml` runs on the merge. Its `semver-gate` job first checks the
-   merged commit's API diff against the previous release. `prepare` then
-   resolves the version, validates the `CHANGELOG.md` section and binds the
-   version to that merge commit with a `release-v<version>` tag, a twelve-job
-   verify/publish chain uploads the six public crates to crates.io in
-   dependency order (`tag-sqlite` marks the published migration set right after
-   the SQLite upload), and only after the whole cohort published does `finalize`
-   verify that binding, create the annotated `v<version>` tag on the merge
-   commit and the GitHub Release from that version's changelog section.
+3. `release.yml` runs on the merge. `prepare` resolves the version, validates the
+   `CHANGELOG.md` section, reconciles earlier release intents and binds the version
+   to that merge commit with a `release-v<version>` tag. `semver-gate` then checks
+   the merged commit's API diff and the migration lock — after reconciliation and
+   before any upload. A twelve-job verify/publish chain uploads the six public
+   crates to crates.io in dependency order (`tag-sqlite` marks the published
+   migration set right after the SQLite upload), and only after the whole cohort
+   published does `finalize` verify that binding, create the annotated
+   `v<version>` tag on the merge commit and the GitHub Release from that version's
+   changelog section.
 
 `semver-gate` is read-only (`contents: read`) and checks out the merge commit
 without persisted Git credentials: `cargo semver-checks` builds dependencies,
@@ -52,8 +53,11 @@ release may have left behind is bookkeeping, not a release:
 | --- | --- |
 | `release-v<version>` | intent — this version is bound to this merge commit (`prepare`) |
 | `migrations-v<version>` | the migration set that reached the registry (`tag-sqlite`, after the SQLite upload) |
-| `release-skipped-v<version>` | an intent reconciled as never uploaded — no crate shipped under it |
 | `v<version>` | the release — created by `finalize`, only after the full cohort |
+
+An intent whose `mindcore-sqlite@<version>` is not on crates.io stays exactly that: an intent. The
+reconciliation in `prepare` logs it as unresolved and writes no tag, because a 404 answers only
+whether that one crate is missing — it is not proof that the rest of the cohort never shipped.
 
 Recovery depends on the cause:
 
@@ -149,9 +153,14 @@ finishes. `tag-sqlite` therefore pushes `migrations-v<version>` at the merge com
 that upload, and every later job in the chain waits for it.
 
 `tooling/migrations/check.mjs` compares the working tree against the newest `migrations-v*` tag,
-falling back to the newest stable `v*` release for history before that tag existed. The later
-`v<version>` tag records the full cohort; it is not the migration baseline, because the migrations
-reached consumers earlier.
+falling back to the newest stable `v*` release for history before that tag existed. `prepare`
+reconciles older intents first and `semver-gate` runs the lock check after that, before the first
+upload — so the baseline the check reads is already settled. The later `v<version>` tag records the
+full cohort; it is not the migration baseline, because the migrations reached consumers earlier.
+
+A `404` for `mindcore-sqlite@<version>` answers only that one crate's absence. It says nothing about
+the other five, so the reconciliation records no "skipped" verdict from it: the intent stays
+unresolved and a maintainer decides what happened.
 
 ## Breaking changes
 

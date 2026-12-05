@@ -8,10 +8,11 @@
 // are resolved here, before a new version is bound, so later checks never compare against a
 // migration set that did not ship and never treat a dead intent as a live release.
 //
-// For each stable `release-v<X.Y.Z>` with no `v<X.Y.Z>`, no `migrations-v<X.Y.Z>` and no
-// `release-skipped-v<X.Y.Z>`:
+// For each stable `release-v<X.Y.Z>` with no `v<X.Y.Z>` and no `migrations-v<X.Y.Z>`:
 //   mindcore-sqlite@X.Y.Z is on crates.io -> backfill `migrations-v<X.Y.Z>` at the intent commit;
-//   crates.io answers 404                 -> record `release-skipped-v<X.Y.Z>` there;
+//   crates.io answers 404                 -> the intent stays unresolved and nothing is written:
+//                                            404 means this one crate is absent, which is not
+//                                            proof that the cohort never shipped;
 //   anything else                         -> fail closed; a gate that cannot read the registry
 //                                            must not decide what shipped.
 // An existing tag is never moved to another commit.
@@ -64,7 +65,9 @@ export function stableIntents(tags) {
 
 /**
  * What each unresolved intent needs. Pure over its inputs: the caller supplies tag lookup and
- * the crates.io probe, and nothing is written here.
+ * the crates.io probe, and nothing is written here. `tag` is null when the registry does not
+ * know the SQLite version: that crate is simply absent, so the intent stays unresolved and
+ * nothing is recorded about the rest of the cohort.
  *
  * @param {{ tag: string, version: string }[]} intents
  * @param {{
@@ -72,19 +75,17 @@ export function stableIntents(tags) {
  *   commitOf: (tag: string) => string,
  *   probe: (version: string) => Promise<'uploaded' | 'absent'>,
  * }} io
- * @returns {Promise<{ tag: string, version: string, commit: string, state: 'uploaded' | 'absent' }[]>}
+ * @returns {Promise<{ tag: string | null, version: string, commit: string, state: 'uploaded' | 'absent' }[]>}
  */
 export async function planReconciliation(intents, { hasTag, commitOf, probe }) {
   const actions = [];
   for (const { tag, version } of intents) {
-    // A finished release, an already-recorded migration set and an already-recorded dead
-    // intent all answer the same way: nothing to repair.
+    // A finished release and an already-recorded migration set both mean nothing to repair.
     if (hasTag(`v${version}`)) continue;
     if (hasTag(`migrations-v${version}`)) continue;
-    if (hasTag(`release-skipped-v${version}`)) continue;
     const state = await probe(version);
     actions.push({
-      tag: state === 'uploaded' ? `migrations-v${version}` : `release-skipped-v${version}`,
+      tag: state === 'uploaded' ? `migrations-v${version}` : null,
       version,
       commit: commitOf(tag),
       state,
@@ -195,6 +196,13 @@ export async function main(root = repoRoot(), { dryRun = false } = {}) {
   }
 
   for (const { tag, version, commit, state } of actions) {
+    if (tag === null) {
+      console.log(
+        `${version} remains unresolved: ${SQLITE}@${version} is not on crates.io, so the intent ` +
+          'stays unrecorded (nothing was written)',
+      );
+      continue;
+    }
     if (dryRun) {
       console.log(
         `would create ${tag} at ${short(commit)} (${SQLITE}@${version} ` +

@@ -72,7 +72,7 @@ const run = (root, base, args = []) =>
 test('only stable intent tags are intents, ordered numerically', () => {
   assert.equal(parseIntentTag('release-v0.2.0'), '0.2.0');
   assert.equal(parseIntentTag('release-v0.2.0-rc.1'), null);
-  assert.equal(parseIntentTag('release-skipped-v0.2.0'), null);
+  assert.equal(parseIntentTag('releases-v0.2.0'), null);
   assert.equal(parseIntentTag('v0.2.0'), null);
   assert.deepEqual(
     stableIntents(['release-v0.10.0', 'release-v0.9.0', 'release-v0.2.0-rc.1', 'v0.1.0']).map(
@@ -91,11 +91,10 @@ test('resolved intents are skipped without asking the registry', async () => {
   const intents = [
     { tag: 'release-v0.1.0', version: '0.1.0' },
     { tag: 'release-v0.2.0', version: '0.2.0' },
-    { tag: 'release-v0.3.0', version: '0.3.0' },
     { tag: 'release-v0.4.0', version: '0.4.0' },
   ];
-  const resolved = new Set(['v0.1.0', 'migrations-v0.2.0', 'release-skipped-v0.3.0']);
-  const actions = await planReconciliation(intents.slice(0, 3), {
+  const resolved = new Set(['v0.1.0', 'migrations-v0.2.0']);
+  const actions = await planReconciliation(intents.slice(0, 2), {
     hasTag: (tag) => resolved.has(tag),
     commitOf: () => 'c',
     probe,
@@ -103,7 +102,7 @@ test('resolved intents are skipped without asking the registry', async () => {
   assert.deepEqual(actions, []);
   assert.equal(probes, 0);
 
-  const [action] = await planReconciliation([intents[3]], {
+  const [action] = await planReconciliation([intents[2]], {
     hasTag: () => false,
     commitOf: () => 'abcd',
     probe,
@@ -117,13 +116,14 @@ test('resolved intents are skipped without asking the registry', async () => {
   assert.equal(probes, 1);
 });
 
-test('an absent registry answer records the intent as skipped', async () => {
+test('an absent SQLite version leaves the intent unresolved with no tag', async () => {
   const [action] = await planReconciliation([{ tag: 'release-v0.5.0', version: '0.5.0' }], {
     hasTag: () => false,
     commitOf: () => 'c0ffee',
     probe: async () => 'absent',
   });
-  assert.equal(action.tag, 'release-skipped-v0.5.0');
+  // 404 means this one crate is absent; it proves nothing about the rest of the cohort.
+  assert.equal(action.tag, null);
   assert.equal(action.state, 'absent');
 });
 
@@ -159,15 +159,16 @@ test('backfills the migration tag at the intent commit once sqlite is on the reg
   }
 });
 
-test('records a never-uploaded intent as skipped and writes nothing else', async () => {
+test('a SQLite 404 leaves the intent unresolved and writes no tag', async () => {
   const { root, git, head } = repo();
   git('tag', 'release-v0.3.0', head);
   const server = await registry({});
   try {
     const result = await run(root, server.url);
     assert.equal(result.status, 0, result.stderr);
-    assert.match(result.stdout, /created release-skipped-v0\.3\.0/);
-    assert.equal(git('rev-parse', 'release-skipped-v0.3.0^{commit}'), head);
+    assert.match(result.stdout, /0\.3\.0 remains unresolved/);
+    assert.match(result.stdout, /nothing was written/);
+    assert.equal(git('tag', '--list', 'release-v*'), 'release-v0.3.0');
     assert.equal(git('tag', '--list', 'migrations-v*'), '');
   } finally {
     await server.close();
@@ -198,8 +199,7 @@ test('a prerelease intent is ignored and the registry is never asked', async () 
     const result = await run(root, server.url);
     assert.equal(result.status, 0, result.stderr);
     assert.match(result.stdout, /no stable release intents/);
-    assert.equal(git('tag', '--list', 'migrations-v*'), '');
-    assert.equal(git('tag', '--list', 'release-skipped-v*'), '');
+    assert.equal(git('tag', '--list'), 'release-v0.4.0-rc.1');
   } finally {
     await server.close();
   }

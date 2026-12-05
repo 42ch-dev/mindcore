@@ -1,8 +1,8 @@
 name: Release
 
-# Gates the merged release-bump PR on its API diff, publishes the public crates,
-# and only then tags the merge commit and creates the GitHub Release: a failed or
-# partial publish leaves no tag behind.
+# Binds the released version to its merge commit, gates the API diff, publishes the public
+# crates, and only then tags the merge commit and creates the GitHub Release. No upload runs
+# before the gate, and a gated or partial release leaves no stable tag behind.
 #
 # Release notes are the `## [<version>]` section of the committed `CHANGELOG.md`,
 # i.e. the curated notes the release PR carried. Commits merged after the
@@ -23,8 +23,81 @@ permissions:
   contents: write
 
 jobs:
+  # Resolves the version and validates the release notes before any upload, then
+  # binds the version to this merge commit with a lightweight intent tag. The
+  # stable tag and the GitHub Release are created by `finalize`, after the whole
+  # cohort published, so a failed or partial publish leaves neither behind.
+  prepare:
+    name: prepare
+    if: >
+      github.event.pull_request.merged == true &&
+      contains(github.event.pull_request.labels.*.name, 'release')
+    runs-on: ubuntu-latest
+    # Writes only the intent tag below; it never touches the registry.
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.notes.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 24.18.1
+          package-manager-cache: false
+
+      # Before anything is uploaded: a missing section must fail the run untouched.
+      - name: Prepare release notes
+        id: notes
+        run: |
+          set -euo pipefail
+          VERSION="$(node tooling/release/next-version.mjs --current)"
+          if ! node tooling/release/extract-changelog-notes.mjs "${VERSION}" > "${RUNNER_TEMP}/release-body.md"; then
+            echo "::error::No committed CHANGELOG.md section for ${VERSION}; nothing published or tagged."
+            exit 1
+          fi
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+      # A previous release that died between its SQLite upload and `tag-sqlite` leaves an intent
+      # with no migration record; one killed before that upload leaves an intent for a version
+      # that never shipped. Reconcile those first, so every check below compares against what
+      # actually reached the registry.
+      - name: Reconcile earlier release intents
+        run: node tooling/release/reconcile-intents.mjs
+
+      # One version, one source: a rerun after a fix must reuse the same merge
+      # commit, and a second run for an already-bound version stops here instead
+      # of publishing a mixed cohort. Lightweight on purpose — it names a commit
+      # for the taggers, it is not a release.
+      - name: Bind the version to the merge commit
+        env:
+          VERSION: ${{ steps.notes.outputs.version }}
+          SHA: ${{ github.event.pull_request.merge_commit_sha }}
+        run: |
+          set -euo pipefail
+          TAG="release-v${VERSION}"
+          git fetch --tags --force origin
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            BOUND="$(git rev-parse "refs/tags/${TAG}^{commit}")"
+            if [ "$BOUND" != "$SHA" ]; then
+              echo "::error::${TAG} is bound to ${BOUND}, not ${SHA}: version ${VERSION} already claimed another source."
+              exit 1
+            fi
+            echo "${TAG} already binds ${SHA}; continuing."
+          else
+            git tag "$TAG" "$SHA"
+            git push origin "refs/tags/${TAG}"
+            echo "Created ${TAG} at ${SHA}"
+          fi
+
+  # Runs after `prepare`: reconciliation and version binding happen first, and no upload may
+  # precede this gate.
   semver-gate:
     name: semver-gate
+    needs: prepare
     if: >
       github.event.pull_request.merged == true &&
       contains(github.event.pull_request.labels.*.name, 'release')
@@ -91,77 +164,6 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
         run: echo "::notice::${VERSION} is a prerelease and never uploads; the API diff gate is skipped."
 
-  # Resolves the version and validates the release notes before any upload, then
-  # binds the version to this merge commit with a lightweight intent tag. The
-  # stable tag and the GitHub Release are created by `finalize`, after the whole
-  # cohort published, so a failed or partial publish leaves neither behind.
-  prepare:
-    name: prepare
-    needs: semver-gate
-    if: >
-      github.event.pull_request.merged == true &&
-      contains(github.event.pull_request.labels.*.name, 'release')
-    runs-on: ubuntu-latest
-    # Writes only the intent tag below; it never touches the registry.
-    permissions:
-      contents: write
-    outputs:
-      version: ${{ steps.notes.outputs.version }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.event.pull_request.merge_commit_sha }}
-          fetch-depth: 0
-
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
-        with:
-          node-version: 24.18.1
-          package-manager-cache: false
-
-      # Before anything is uploaded: a missing section must fail the run untouched.
-      - name: Prepare release notes
-        id: notes
-        run: |
-          set -euo pipefail
-          VERSION="$(node tooling/release/next-version.mjs --current)"
-          if ! node tooling/release/extract-changelog-notes.mjs "${VERSION}" > "${RUNNER_TEMP}/release-body.md"; then
-            echo "::error::No committed CHANGELOG.md section for ${VERSION}; nothing published or tagged."
-            exit 1
-          fi
-          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-
-      # A previous release that died between its SQLite upload and `tag-sqlite` leaves an intent
-      # with no migration record; one killed before that upload leaves an intent for a version
-      # that never shipped. Reconcile those first, so every check below compares against what
-      # actually reached the registry.
-      - name: Reconcile earlier release intents
-        run: node tooling/release/reconcile-intents.mjs
-
-      # One version, one source: a rerun after a fix must reuse the same merge
-      # commit, and a second run for an already-bound version stops here instead
-      # of publishing a mixed cohort. Lightweight on purpose — it names a commit
-      # for the taggers, it is not a release.
-      - name: Bind the version to the merge commit
-        env:
-          VERSION: ${{ steps.notes.outputs.version }}
-          SHA: ${{ github.event.pull_request.merge_commit_sha }}
-        run: |
-          set -euo pipefail
-          TAG="release-v${VERSION}"
-          git fetch --tags --force origin
-          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
-            BOUND="$(git rev-parse "refs/tags/${TAG}^{commit}")"
-            if [ "$BOUND" != "$SHA" ]; then
-              echo "::error::${TAG} is bound to ${BOUND}, not ${SHA}: version ${VERSION} already claimed another source."
-              exit 1
-            fi
-            echo "${TAG} already binds ${SHA}; continuing."
-          else
-            git tag "$TAG" "$SHA"
-            git push origin "refs/tags/${TAG}"
-            echo "Created ${TAG} at ${SHA}"
-          fi
-
   # The six crates publish in the topological order of their internal
   # dependencies — each manifest pins the registry version of the crates it
   # actually depends on, so this order is not a claim that every crate depends on
@@ -183,7 +185,7 @@ jobs:
   # `mindcore-reference` are `publish = false` and have no job here.
   verify-base:
     name: verify-base
-    needs: prepare
+    needs: [prepare, semver-gate]
     # Any SemVer prerelease (`-...`) skips the upload: a registry version is
     # immutable, so a release candidate must not claim one.
     if: >

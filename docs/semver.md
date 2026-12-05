@@ -85,7 +85,10 @@ via `sqlx::migrate!`.
 consumers — and falls back to the newest stable `v*` release for history before that tag existed.
 The release PR runs it with `--write-lock` so every migration it ships is locked before the tag;
 `release.yml`'s `semver-gate` runs the same command on the tagged commit and fails if the lock
-changes, which catches a migration merged after the release PR opened.
+changes, which catches a migration merged after the release PR opened. That gate runs after
+`prepare`'s intent reconciliation and before the first upload, so the set it compares is already
+settled. A missing `mindcore-sqlite@<version>` (a 404) reports that one crate only — never that the
+rest of the cohort is absent.
 
 ## Machine enforcement
 
