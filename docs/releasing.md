@@ -4,7 +4,8 @@ A release is one flow, driven by two workflows:
 
 1. Dispatch `new-release.yml` (`workflow_dispatch`): it bumps the workspace
    version, renders the changelog section and opens the `release`-labelled
-   bump pull request.
+   bump pull request. Skip this dispatch when the version is already prepared —
+   see [An already-prepared version](#an-already-prepared-version).
 2. Review and merge that pull request with the `release` label.
 3. `release.yml` runs on the merge. Its `semver-gate` job first checks the
    merged commit's API diff against the previous release — before any tag
@@ -39,6 +40,23 @@ The tag is created before the upload, so a failed upload leaves a tag whose vers
 registry; the next release then diffs against that tag. Re-run the failed verify or publish job —
 `verify-*` and `publish-*` re-run as a pair — before starting a new release: a re-run skips every
 version already on the registry and resumes at the first missing crate.
+
+## An already-prepared version
+
+`new-release.yml` always moves the version forward: a blank input takes the next patch of a stable
+version, and an explicit version must be greater than the current one once a `v*` tag exists. When
+the intended version is already in `[workspace.package]` with its `## [<version>]` section
+committed in `CHANGELOG.md`, that dispatch cannot express it — skip it and open the release pull
+request yourself:
+
+1. Branch from `main` and open a pull request against `main`, labelled `release`. It carries the
+   version as committed: no bump, no changelog render.
+2. Merge it. `release.yml` resolves the version from `[workspace.package]` (`next-version.mjs
+   --current`), reads that version's committed `CHANGELOG.md` section, and tags the merge commit.
+
+`0.2.0` ships exactly this way: the workspace already declares it and the changelog already carries
+its section, so the bump dispatch would resolve `0.2.1` instead. `new-release.yml` stays the entry
+for every later increment.
 
 ## Publish order
 
@@ -121,9 +139,10 @@ Every name is already claimed, so no crate is published by hand:
   placeholder packages published separately; that claim is not part of this repository and is not
   repeated here.
 
-The first real version of all six is `0.2.0`, and it ships through the release flow above — bump
-pull request, `release` label, merge — in dependency order. `tooling/release/bump-version.mjs` only
-moves forward, so a `0.1.0`-era local recipe that lowers the version is refused.
+The first real version of all six is `0.2.0`, and it ships in dependency order through a
+release-labelled pull request that carries the workspace as committed — no bump, because
+`Cargo.toml` already declares it. `tooling/release/bump-version.mjs` only moves forward, so a
+`0.1.0`-era local recipe that lowers the version is refused.
 
 Trusted Publishing comes after the claim: for each of the six crates on crates.io, add this
 repository and `.github/workflows/release.yml` as a trusted publisher. From that point each
