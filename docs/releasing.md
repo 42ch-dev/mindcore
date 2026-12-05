@@ -49,14 +49,20 @@ the intended version is already in `[workspace.package]` with its `## [<version>
 committed in `CHANGELOG.md`, that dispatch cannot express it — skip it and open the release pull
 request yourself:
 
-1. Branch from `main` and open a pull request against `main`, labelled `release`. It carries the
-   version as committed: no bump, no changelog render.
-2. Merge it. `release.yml` resolves the version from `[workspace.package]` (`next-version.mjs
-   --current`), reads that version's committed `CHANGELOG.md` section, and tags the merge commit.
+1. Create a release branch off `main` and give it at least one real commit: a pull request needs a
+   diff, and a branch identical to `main` opens none. When the version and its changelog section
+   already sit on `main` and no release-surface change is left, that commit is an explicit marker —
+   `git commit --allow-empty -m "chore(release): mark v0.2.0"` — so the version and the changelog
+   stay exactly as committed.
+2. Push the branch and open a pull request against `main`, labelled `release`. It carries the version
+   as committed: no bump, no changelog render.
+3. Merge it. `release.yml` resolves the version from `[workspace.package]` (`next-version.mjs
+   --current`), reads that version's `CHANGELOG.md` section from the merge commit, and tags that
+   commit.
 
-`0.2.0` ships exactly this way: the workspace already declares it and the changelog already carries
-its section, so the bump dispatch would resolve `0.2.1` instead. `new-release.yml` stays the entry
-for every later increment.
+`0.2.0` ships exactly this way, with the marker commit on `release/0.2.0`. The workspace already
+declares the version and the changelog already carries its section, so the bump dispatch would
+resolve `0.2.1` instead. `new-release.yml` stays the entry for every later increment.
 
 ## Publish order
 
