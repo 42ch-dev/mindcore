@@ -1,6 +1,6 @@
 # ADR: Publish the runtime closure, keep the delivery surfaces private
 
-Status: proposed — the release surface names six public crates where the registry still carries three, and daemon/binding/reference stay private
+Status: implemented — the release surface names six public crates where the registry still carries three, and daemon/binding/reference stay private
 Date: 2026-12-05
 
 ## Problem
