@@ -36,8 +36,9 @@ mindcore-base -> mindcore-spi -> mindcore-sqlite -> mindcore-knowledge -> mindco
 - `mindcore-spoke` — the SPOKE memory adapter and the write entry; depends on base, spi, sqlite and knowledge.
 - `mindcore-runtime` — the `Mind` facade and the serving surface; depends on all five.
 
-Each manifest pins the registry version of every crate below it, and the release workflow publishes
-in that order, one `verify-*`/`publish-*` pair per crate.
+Each manifest pins the registry version of the crates it actually depends on, and the release
+workflow publishes in the topological order of those edges — one `verify-*`/`publish-*` pair per
+crate.
 
 `mindcore-daemon`, `mindcore-binding` and `mindcore-reference` declare `publish = false`:
 
@@ -102,9 +103,11 @@ Observable outcomes:
 - **A wider SemVer promise.** Spoke and the runtime become public API: an exported item can leave
   only on a minor bump while pre-1.0. Mitigation: that is the same pre-1.0 rule the three published
   crates already follow, and the API diff now covers all six.
-- **Three unclaimed names.** `mindcore-knowledge`, `mindcore-spoke` and `mindcore-runtime` are not on
-  crates.io, so the first upload claims them. The placeholder claim is a separate authorization;
-  this change alone publishes nothing.
+- **Three placeholder claims.** `mindcore-knowledge`, `mindcore-spoke` and `mindcore-runtime` are
+  already claimed on crates.io by minimal `0.0.0` placeholder packages. A placeholder reserves a
+  name; it is not a supported implementation, and nothing should depend on it. The first supported
+  version of all six is `0.2.0`, published by the workflow; until then Git remains the recommended
+  source. Republishing a placeholder is a separate authorization, and this change publishes nothing.
 - **First packaging.** These three have never been packaged, so a missing `include` entry or an
   unpackageable path can only show up in the `verify-*` job. Mitigation: verification runs before
   every upload and a failed verify leaves the later crates unpublished rather than half released.

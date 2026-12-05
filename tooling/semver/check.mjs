@@ -14,10 +14,12 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { baselineTag, git, isShallow, SHALLOW_HINT } from '../git/baseline.mjs';
 
-// The public crates, in registry publish order: a manifest pins the version of
-// every crate below it, so crates.io must resolve each one before the next
-// upload. `mindcore-daemon`, `mindcore-binding` and `mindcore-reference` are
-// private (`publish = false`) and are not checked here.
+// The public crates, in the topological order of their internal dependencies:
+// each manifest pins the registry version of the crates it actually depends on,
+// so publishing in this order lets crates.io resolve every upload. The order is
+// not a claim that each crate depends on every earlier one. `mindcore-daemon`,
+// `mindcore-binding` and `mindcore-reference` are private (`publish = false`)
+// and are not checked here.
 export const PUBLISHABLE = [
   'mindcore-base',
   'mindcore-spi',
@@ -216,12 +218,22 @@ function hasSemverChecks(cwd) {
   }
 }
 
-// The API baseline of a crate is the version the baseline tag published: a
-// crate that release kept private has no shipped API to stay compatible with,
-// so there is nothing to diff against until its first upload.
-function publishedAtBaseline(rootDir, tag, crate) {
-  const manifest = git(rootDir, ['show', `${tag}:crates/${crate}/Cargo.toml`]);
-  return manifest !== null && publishesToCratesIo(parseToml(manifest).package?.publish);
+// The API baseline of a crate is the version the baseline tag shipped: a crate
+// that release kept private has no shipped API to stay compatible with, so
+// there is nothing to diff against until its first upload. A manifest absent
+// from the tag answers the same way — the crate did not exist yet. A failed Git
+// read does not: it throws, because a gate that cannot read its baseline must
+// not pass.
+function publishableAtBaseline(rootDir, tag, crate) {
+  const path = `crates/${crate}/Cargo.toml`;
+  // List first so "absent from the tag" and "git could not answer" stay apart;
+  // `git show` fails the same way for both.
+  const listed = git(rootDir, ['ls-tree', '--name-only', tag, '--', path]);
+  if (listed === null) throw new Error(`could not list ${path} at ${tag}`);
+  if (listed.trim() === '') return false;
+  const manifest = git(rootDir, ['show', `${tag}:${path}`]);
+  if (manifest === null) throw new Error(`could not read ${path} at ${tag}`);
+  return publishesToCratesIo(parseToml(manifest).package?.publish);
 }
 
 export function main(rootDir = repoRoot(), { blocking: forceBlocking = false } = {}) {
@@ -270,7 +282,14 @@ export function main(rootDir = repoRoot(), { blocking: forceBlocking = false } =
   }
 
   for (const crate of PUBLISHABLE) {
-    if (!publishedAtBaseline(rootDir, tag, crate)) {
+    let publishable;
+    try {
+      publishable = publishableAtBaseline(rootDir, tag, crate);
+    } catch (error) {
+      console.error(`error: ${error.message}; the API diff needs a readable baseline`);
+      return 1;
+    }
+    if (!publishable) {
       console.log(`${crate} was not published at ${tag}; its API diff is skipped until the first upload`);
       continue;
     }

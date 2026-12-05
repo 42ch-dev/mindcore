@@ -26,9 +26,10 @@ stay private and `cargo publish` refuses them.
 | `mindcore-binding`   | no — `publish = false` |
 | `mindcore-reference` | no — `publish = false` |
 
-The registry order is the table's order: a public crate's manifest pins the
-registry version of every crate above it, so crates.io must resolve each one
-before the next upload can resolve it.
+The registry order is the table's order: each public crate pins the registry
+version of the crates it actually depends on, so publishing them in topological
+order lets crates.io resolve every upload. The order is not a claim that every
+crate depends on every earlier one.
 
 ## Pre-1.0 rules
 

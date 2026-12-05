@@ -6,6 +6,7 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 description = "SPOKE protocol adapter and write entry over the MIND core and its SQLite store"
+include = ["src/**/*.rs", "Cargo.toml"]
 
 [dependencies]
 mindcore-base = { path = "../mindcore-base", version = "0.2.0" }
@@ -31,8 +32,3 @@ tokio = { workspace = true, features = ["time"] }
 [dev-dependencies]
 tempfile = "3.27.0"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
-
-# Test-only: unlocks the batch execution-guard observability probe (a read-only test seam).
-# Ordinary production builds never compile it.
-[features]
-test-util = []

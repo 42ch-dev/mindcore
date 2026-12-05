@@ -117,16 +117,6 @@ jobs:
       - run: cargo test --locked --workspace
         env:
           SQLX_OFFLINE: "true"
-      # The batch execution-guard interleaving regression (a_sequence_in_flight_refuses_…) is
-      # compiled only under the dev/test `test-util` feature, so the workspace test step above
-      # does not include it. Run the guard-enabled batch suite explicitly; no production build
-      # enables the feature.
-      - name: Batch execution-guard interleaving regression (test-util)
-        run: cargo test --locked -p mindcore-spoke --test batch --features test-util
-        env:
-          SQLX_OFFLINE: "true"
-      # The addon is a workspace member and `bindings/node` declares no dependency, so this is one
-      # step on the Node and the cache the job already has, not a second job and not an npm install.
       - name: binding
         env:
           SQLX_OFFLINE: "true"

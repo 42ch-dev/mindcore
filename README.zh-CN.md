@@ -65,17 +65,18 @@ SemVer 策略。三个是私有 crate：`publish = false`，`cargo publish` 会�
 | `mindcore-base` | 公开 | SemVer 2.0；1.0 之前 minor 位就是破坏性发布位（[策略](docs/semver.md)） | crates.io `0.1.0`：`mindcore-base = "0.1"` |
 | `mindcore-spi` | 公开 | SemVer 2.0，同一条 1.0 前规则 | crates.io `0.1.0`：`mindcore-spi = "0.1"` |
 | `mindcore-sqlite` | 公开 | SemVer 2.0，同一条 1.0 前规则；已发布的 migration 集合不可变 | crates.io `0.1.0`：`mindcore-sqlite = "0.1"` |
-| `mindcore-knowledge` | 公开 | 自首次上传起适用 SemVer 2.0 | 目前仅 git；registry 上还没有版本 |
-| `mindcore-spoke` | 公开 | 自首次上传起适用 SemVer 2.0 | 目前仅 git；registry 上还没有版本 |
-| `mindcore-runtime` | 公开 | 自首次上传起适用 SemVer 2.0 | 目前仅 git；registry 上还没有版本 |
+| `mindcore-knowledge` | 公开 | 自首个受支持上传（`0.2.0`）起适用 SemVer 2.0 | 仅有 `0.0.0` 占位包；`0.2.0` 之前用 git |
+| `mindcore-spoke` | 公开 | 自首个受支持上传（`0.2.0`）起适用 SemVer 2.0 | 仅有 `0.0.0` 占位包；`0.2.0` 之前用 git |
+| `mindcore-runtime` | 公开 | 自首个受支持上传（`0.2.0`）起适用 SemVer 2.0 | 仅有 `0.0.0` 占位包；`0.2.0` 之前用 git |
 | `mindcore-daemon` | 私有 | 本 workspace 之外无承诺 | git，`publish = false`；产出 `mindcore-daemon` 可执行文件 |
 | `mindcore-binding` | 私有 | 本 workspace 之外无承诺 | git，`publish = false`；`bindings/node` 加载的 addon |
 | `mindcore-reference` | 私有 | 本 workspace 之外无承诺 | git，`publish = false`；可选的宿主侧渲染与 probe |
 
-`mindcore-knowledge`、`mindcore-spoke` 与 `mindcore-runtime` 是公开 crate，但 registry 上还没有版本：
-release workflow 在 `mindcore-sqlite` 之后发布它们，因此携带这一边界的首个 release 会把六个一起上传。
-在那之前，整个 family 只能取自一个 git revision——把 registry 的 `mindcore-spi`（其 `0.1.0` 早于
-knowledge 模块）与 git 的 `mindcore-knowledge` 混用会加载同一套类型的两份副本。
+`mindcore-knowledge`、`mindcore-spoke` 与 `mindcore-runtime` 在 crates.io 上的名称由最小的 `0.0.0`
+占位包占用。占位包只保留名称，不是受支持的实现，因此不应依赖它。首个受支持的公开集合是 `0.2.0`，由
+release workflow 按依赖顺序发布。在 `0.2.0` 进入 registry 之前，整个 family 推荐取自 git——把
+registry 的 `mindcore-spi`（其 `0.1.0` 早于 knowledge 模块）与 git 的 `mindcore-knowledge` 混用会
+加载同一套类型的两份副本。
 
 ## 快速开始
 
@@ -96,9 +97,10 @@ serde_json = "1"
 
 `mindcore-base`、`mindcore-spi` 与 `mindcore-sqlite` 在 crates.io 上是 `0.1.0`；这个 workspace 声明的是
 尚未发布的 `0.2.0`，因此 `"0.1"` 要求匹配的是已发布的版本；只需要记录模型与 store 的宿主可以直接从
-registry 引入。`mindcore-knowledge`、`mindcore-spoke` 与 `mindcore-runtime` 是公开 crate，但 registry
-上还没有版本，因此这个示例把整个 family 从本仓库的同一个 revision 引入——把 registry 的
-`mindcore-base` 与 git 的 `mindcore-runtime` 混用会得到同一套类型的两份副本。
+registry 引入。`mindcore-knowledge`、`mindcore-spoke` 与 `mindcore-runtime` 是公开 crate，但名称仅由 `0.0.0` 占位包
+占用——那是名称保留，不是受支持的实现——首个受支持的公开集合是 `0.2.0`。在那之前推荐从 git 引入，因此
+这个示例把整个 family 从本仓库的同一个 revision 引入——把 registry 的 `mindcore-base` 与 git 的
+`mindcore-runtime` 混用会得到同一套类型的两份副本。
 
 ```rust
 use mindcore_base::boundary::CallerId;

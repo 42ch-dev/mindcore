@@ -412,19 +412,22 @@ test('a tool failure in the API diff fails even when non-blocking', () => {
 });
 
 
-test('skips the API diff of a crate the baseline tag kept private', () => {
+test('diffs the crates the baseline tag shipped and skips the names it did not publish', () => {
   gitRepo(({ root, git, commit }) => {
-    cleanFixture(root);
+    // v0.1.0 shipped base, spi and sqlite, kept spoke private, and did not have
+    // knowledge or runtime at all: none of the three owes a compatible API.
+    workspace(root);
+    for (const name of ['mindcore-base', 'mindcore-spi', 'mindcore-sqlite']) {
+      const deps = PUBLIC_DEPS[name]
+        .map((dep) => `${dep} = { path = "../${dep}", version = "0.2.0" }\n`)
+        .join('');
+      crateToml(root, name, { deps });
+    }
+    crateToml(root, 'mindcore-spoke', { publish: 'false', deps: '' });
     mkdirSync(join(root, 'tooling', 'semver'), { recursive: true });
     mkdirSync(join(root, 'tooling', 'git'), { recursive: true });
     cpSync(join(HERE, 'check.mjs'), join(root, 'tooling', 'semver', 'check.mjs'));
     cpSync(join(HERE, '..', 'git', 'baseline.mjs'), join(root, 'tooling', 'git', 'baseline.mjs'));
-
-    // v0.1.0 shipped four crates and kept knowledge, spoke and runtime private,
-    // so that release owes no compatible API for them.
-    for (const name of ['mindcore-knowledge', 'mindcore-spoke', 'mindcore-runtime']) {
-      crateToml(root, name, { publish: 'false' });
-    }
     git('add', '--all');
     git('commit', '--quiet', '-m', 'release 0.1.0');
     git('tag', 'v0.1.0');
@@ -449,11 +452,54 @@ test('skips the API diff of a crate the baseline tag kept private', () => {
     assert.equal(run.status, 0, run.stderr);
 
     const diffs = readFileSync(log, 'utf8');
-    assert.ok(diffs.includes('-p mindcore-base'));
+    for (const name of ['mindcore-base', 'mindcore-spi', 'mindcore-sqlite']) {
+      assert.ok(diffs.includes(`-p ${name}`), `${name} shipped at v0.1.0 and must be diffed`);
+    }
     for (const name of ['mindcore-knowledge', 'mindcore-spoke', 'mindcore-runtime']) {
       assert.ok(!diffs.includes(`-p ${name}`), `${name} was not published at v0.1.0`);
       assert.ok(run.stdout.includes(`${name} was not published at v0.1.0`), run.stdout);
     }
+  });
+});
+
+test('fails closed when the baseline manifest cannot be read', () => {
+  gitRepo(({ root, git, commit }) => {
+    cleanFixture(root);
+    mkdirSync(join(root, 'tooling', 'semver'), { recursive: true });
+    mkdirSync(join(root, 'tooling', 'git'), { recursive: true });
+    cpSync(join(HERE, 'check.mjs'), join(root, 'tooling', 'semver', 'check.mjs'));
+    cpSync(join(HERE, '..', 'git', 'baseline.mjs'), join(root, 'tooling', 'git', 'baseline.mjs'));
+    git('add', '--all');
+    git('commit', '--quiet', '-m', 'release 0.1.0');
+    git('tag', 'v0.1.0');
+    // The tag's tree still lists the manifest, but its blob is gone: `ls-tree`
+    // answers, `git show` does not. A gate that cannot read its baseline must
+    // fail rather than treat the crate as unpublished.
+    const rev = spawnSync('git', ['rev-parse', 'v0.1.0:crates/mindcore-knowledge/Cargo.toml'], {
+      cwd: root,
+      encoding: 'utf8',
+    });
+    assert.equal(rev.status, 0, rev.stderr);
+    const manifest = rev.stdout.trim();
+    rmSync(join(root, '.git', 'objects', manifest.slice(0, 2), manifest.slice(2)));
+    commit('this head');
+
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    writeFileSync(
+      join(bin, 'cargo'),
+      '#!/bin/sh\n[ "$1" = semver-checks ] && [ "$2" = --version ] && exit 0\nexit 0\n',
+      { mode: 0o755 },
+    );
+
+    const run = spawnSync(process.execPath, ['tooling/semver/check.mjs'], {
+      cwd: root,
+      encoding: 'utf8',
+      env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
+    });
+    assert.equal(run.status, 1, run.stdout + run.stderr);
+    assert.ok(run.stderr.includes('could not read'), run.stderr);
+    assert.ok(!run.stdout.includes('was not published at v0.1.0'), run.stdout);
   });
 });
 

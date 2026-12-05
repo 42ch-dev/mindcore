@@ -59,10 +59,11 @@ serde_json = "1"
 `mindcore-base`, `mindcore-spi` and `mindcore-sqlite` are on crates.io at `0.1.0`; this workspace
 declares `0.2.0`, which is not released yet, so a `"0.1"` requirement matches the published version.
 A host that needs only the record model and the store can take them from the registry. Embedding the
-facade also needs `mindcore-knowledge` and `mindcore-spoke`: they are public, but have no registry
-version yet, so the family comes from one source — the git entries above, whose revision
-`Cargo.lock` records. A registry `mindcore-base` beside a git `mindcore-runtime` would load two
-copies of the same types.
+facade also needs `mindcore-knowledge` and `mindcore-spoke`: they are public, but their names are
+claimed only by `0.0.0` placeholder packages — name reservations, not supported implementations — and
+the first supported cohort is `0.2.0`. Until then Git is the recommended source, so the family comes
+from one source — the git entries above, whose revision `Cargo.lock` records. A registry
+`mindcore-base` beside a git `mindcore-runtime` would load two copies of the same types.
 
 ## 1. Create a Mind
 

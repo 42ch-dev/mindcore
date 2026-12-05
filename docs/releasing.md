@@ -8,11 +8,12 @@ A release is one flow, driven by two workflows:
    see [An already-prepared version](#an-already-prepared-version).
 2. Review and merge that pull request with the `release` label.
 3. `release.yml` runs on the merge. Its `semver-gate` job first checks the
-   merged commit's API diff against the previous release — before any tag
-   exists, so a rejected release leaves nothing behind. Its `release` job then
-   creates the annotated `v<version>` tag on the merge commit and the GitHub
-   Release from that version's `CHANGELOG.md` section; a twelve-job verify/publish
-   chain then uploads the six public crates to crates.io.
+   merged commit's API diff against the previous release. `prepare` then
+   resolves the version and validates the `CHANGELOG.md` section, a twelve-job
+   verify/publish chain uploads the six public crates to crates.io in
+   dependency order, and only after the whole cohort published does `finalize`
+   create the annotated `v<version>` tag on the merge commit and the GitHub
+   Release from that version's changelog section.
 
 `semver-gate` is read-only (`contents: read`) and checks out the merge commit
 without persisted Git credentials: `cargo semver-checks` builds dependencies,
@@ -26,8 +27,8 @@ tag yet (the first release, or a history of prereleases only) the API diff is
 skipped, and so is every crate the baseline tag itself kept private: that
 release never shipped it, so it owes no compatible API until its first upload.
 
-There is no manual publish step: publishing is the last job of the release
-workflow and starts by itself once the release job succeeded. Any SemVer
+There is no manual publish step: publishing is the last automated stage before
+the tag and starts by itself once the release pull request merged. Any SemVer
 prerelease — a version with a `-` suffix, such as `v0.2.0-beta.1` or
 `v0.2.0-alpha.1` — skips the API diff and the whole verify/publish chain, so a
 prerelease never reaches the registry and never claims a version there. It
@@ -36,10 +37,24 @@ keep compatible. The migration-lock step still runs for it, because a tagged
 prerelease ships the same migration set a stable release would. A stable
 version is always gated.
 
-The tag is created before the upload, so a failed upload leaves a tag whose version is not on the
-registry; the next release then diffs against that tag. Re-run the failed verify or publish job —
-`verify-*` and `publish-*` re-run as a pair — before starting a new release: a re-run skips every
-version already on the registry and resumes at the first missing crate.
+The tag comes last: `finalize` creates it only after the whole cohort published, so a failure
+mid-chain leaves the registry holding some of the six and **no tag**. Recovery depends on the cause:
+
+- **Transient registry failure** (a 5xx, a timeout, a lost connection): re-run the failed
+  `verify-*`/`publish-*` pair on the same commit. Each pair is idempotent — every version already on
+  crates.io is skipped — so the rerun uploads only what is missing, and `finalize` then tags the
+  merge commit the chain started from.
+- **A defect in what was already published**: a partial cohort cannot be completed by a rerun, and
+  a registry version is immutable. Close the release pull request and fix forward through a new
+  release PR with a new version; the crates already uploaded stay as they are. `semver-gate` still
+  compares against the newest stable `v*` tag, which this failed release never created, so the
+  baseline remains the last release that actually shipped.
+- **Yank only versions that exist.** `cargo yank` is per version: yank the versions the chain
+  uploaded, and never a crate/version it never reached.
+
+Re-running the failed run (`gh run rerun`) replays the same merge commit end to end: uploads skip
+what exists, and `finalize` accepts a tag that already points at that commit and leaves an existing
+GitHub Release alone.
 
 ## An already-prepared version
 
@@ -70,8 +85,9 @@ resolve `0.2.1` instead. `new-release.yml` stays the entry for every later incre
 mindcore-base → mindcore-spi → mindcore-sqlite → mindcore-knowledge → mindcore-spoke → mindcore-runtime
 ```
 
-crates.io resolves a dependency only after it is already published, and the six public crates depend
-on each other through internal path edges:
+crates.io resolves a dependency only after it is already published, and each public crate pins the
+registry version of the crates it actually depends on. The order below is the topological order of
+those edges — not a claim that every crate depends on every earlier one:
 
 - `mindcore-base` has no internal dependency.
 - `mindcore-spi` depends on `mindcore-base`.
@@ -185,8 +201,9 @@ confirm docs.rs built each one.
 
 `cargo yank --version <version> <crate>` (or the crates.io UI) marks a version unusable for new
 resolutions. It does not delete anything: the version stays downloadable for existing lock files,
-the name stays claimed, and the same version number cannot be published again. Yanking all six
-crates is the rollback for a broken release; to ship a fix, publish a new version.
+the name stays claimed, and the same version number cannot be published again. Yanking the versions
+that shipped is the rollback for a broken release — and only those, since a version a failed chain
+never uploaded does not exist to yank. To ship a fix, publish a new version.
 
 ## Not published
 
