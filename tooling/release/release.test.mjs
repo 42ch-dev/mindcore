@@ -112,13 +112,12 @@ function createPathDependencyFixture() {
 }
 
 /**
- * A fixture the version rule can inspect for release tags.
+ * Make a fixture a Git repository so release tags can be asked about.
  *
+ * @param {string} root
  * @param {string} [tag] Release tag to create; omitted leaves the repository untagged.
- * @returns {string}
  */
-function createTaggedFixture(tag) {
-  const root = createFixture();
+function initRepo(root, tag) {
   git(root, ["init", "--quiet", "--initial-branch", "main"]);
   // A user's global config may sign tags or commits; this throwaway repo must not.
   for (const [key, value] of [
@@ -129,11 +128,22 @@ function createTaggedFixture(tag) {
   ]) {
     git(root, ["config", key, value]);
   }
-  git(root, ["add", "Cargo.toml"]);
+  git(root, ["add", "--all"]);
   git(root, ["commit", "--quiet", "-m", "chore: fixture"]);
   if (tag !== undefined) {
     git(root, ["tag", tag]);
   }
+}
+
+/**
+ * A fixture the version rule can inspect for release tags.
+ *
+ * @param {string} [tag] Release tag to create; omitted leaves the repository untagged.
+ * @returns {string}
+ */
+function createTaggedFixture(tag) {
+  const root = createFixture();
+  initRepo(root, tag);
   return root;
 }
 
@@ -337,6 +347,7 @@ describe("bump-version", () => {
 
   it("walks a stable workspace to its own prerelease with --prerelease", () => {
     const root = createPathDependencyFixture();
+    initRepo(root);
     const result = run(root, "bump-version.mjs", ["0.1.0-alpha.1", "--prerelease"]);
     assert.equal(result.status, 0, result.stderr);
 
@@ -363,6 +374,20 @@ describe("bump-version", () => {
     );
   });
 
+  it("fails closed when Git cannot answer for the release tags", () => {
+    // A real workspace that is not a Git repository: the tag question has no
+    // answer, so the cut must stop rather than assume the core is unreleased.
+    const root = createFixture();
+    const cargo = readFileSync(join(root, "Cargo.toml"), "utf8");
+    const lock = readFileSync(join(root, "Cargo.lock"), "utf8");
+
+    const result = run(root, "bump-version.mjs", ["0.1.0-alpha.1", "--prerelease"]);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /could not read release tags/);
+    assert.equal(readFileSync(join(root, "Cargo.toml"), "utf8"), cargo);
+    assert.equal(readFileSync(join(root, "Cargo.lock"), "utf8"), lock);
+  });
+
   it("refuses --prerelease once the stable core is tagged", () => {
     const root = createTaggedFixture("v0.1.0");
     const cargo = readFileSync(join(root, "Cargo.toml"), "utf8");
@@ -377,6 +402,7 @@ describe("bump-version", () => {
 
   it("is idempotent under --prerelease: a second run refuses and changes nothing", () => {
     const root = createPathDependencyFixture();
+    initRepo(root);
     assert.equal(run(root, "bump-version.mjs", ["0.1.0-alpha.1", "--prerelease"]).status, 0);
     const cargo = readFileSync(join(root, "Cargo.toml"), "utf8");
     const lock = readFileSync(join(root, "Cargo.lock"), "utf8");

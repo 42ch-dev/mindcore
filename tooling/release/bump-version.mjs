@@ -183,13 +183,23 @@ export function assertPrereleaseMove(current, target) {
  * answers for exactly one name, so a `v0.2.0` elsewhere in history does not
  * stand in for the version being cut.
  *
+ * Fails closed: a Git that cannot answer (not a repository, no binary, a killed
+ * process) throws instead of reporting "no tag", because the guard exists to
+ * protect a release that may already have shipped.
+ *
  * @param {string} root
  * @param {string} tag
  * @returns {boolean}
  */
 function isTagged(root, tag) {
   const result = spawnSync("git", ["tag", "--list", tag], { cwd: root, encoding: "utf8" });
-  return result.status === 0 && result.stdout.split("\n").includes(tag);
+  if (result.status !== 0) {
+    throw new Error(
+      `could not read release tags (git tag --list exited ${result.status ?? "without a status"}); ` +
+        "refusing to rewrite a version whose release state is unknown",
+    );
+  }
+  return result.stdout.split("\n").includes(tag);
 }
 
 /**
