@@ -23,17 +23,18 @@ permissions:
   contents: write
 
 jobs:
-  # Resolves the version and validates the release notes before any upload, then
-  # binds the version to this merge commit with a lightweight intent tag. The
-  # stable tag and the GitHub Release are created by `finalize`, after the whole
-  # cohort published, so a failed or partial publish leaves neither behind.
+  # Resolves the version, validates the release notes and reconciles older release
+  # intents before any check or upload. Binding the current version happens after
+  # the gate (`bind`), and the stable tag and the GitHub Release are created by
+  # `finalize` only after the whole cohort published.
   prepare:
     name: prepare
     if: >
       github.event.pull_request.merged == true &&
       contains(github.event.pull_request.labels.*.name, 'release')
     runs-on: ubuntu-latest
-    # Writes only the intent tag below; it never touches the registry.
+    # Writes only reconciled older intents; it never touches the registry and never
+    # binds the version being released.
     permissions:
       contents: write
     outputs:
@@ -68,33 +69,8 @@ jobs:
       - name: Reconcile earlier release intents
         run: node tooling/release/reconcile-intents.mjs
 
-      # One version, one source: a rerun after a fix must reuse the same merge
-      # commit, and a second run for an already-bound version stops here instead
-      # of publishing a mixed cohort. Lightweight on purpose — it names a commit
-      # for the taggers, it is not a release.
-      - name: Bind the version to the merge commit
-        env:
-          VERSION: ${{ steps.notes.outputs.version }}
-          SHA: ${{ github.event.pull_request.merge_commit_sha }}
-        run: |
-          set -euo pipefail
-          TAG="release-v${VERSION}"
-          git fetch --tags --force origin
-          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
-            BOUND="$(git rev-parse "refs/tags/${TAG}^{commit}")"
-            if [ "$BOUND" != "$SHA" ]; then
-              echo "::error::${TAG} is bound to ${BOUND}, not ${SHA}: version ${VERSION} already claimed another source."
-              exit 1
-            fi
-            echo "${TAG} already binds ${SHA}; continuing."
-          else
-            git tag "$TAG" "$SHA"
-            git push origin "refs/tags/${TAG}"
-            echo "Created ${TAG} at ${SHA}"
-          fi
-
-  # Runs after `prepare`: reconciliation and version binding happen first, and no upload may
-  # precede this gate.
+  # Runs after `prepare`: reconciliation happens first, and no upload may precede this gate.
+  # Binding the version comes after it (`bind`), so a rejected gate leaves no intent or tag.
   semver-gate:
     name: semver-gate
     needs: prepare
@@ -183,9 +159,50 @@ jobs:
   # migration set is tagged before anything that depends on it moves on.
   # `mindcore-daemon`, `mindcore-binding` and
   # `mindcore-reference` are `publish = false` and have no job here.
+
+  # Binds the version only after the gate passed: a rejected gate therefore leaves no
+  # current-version intent behind, while the reconciliation in `prepare` may already
+  # have backfilled an older migration marker.
+  bind:
+    name: bind
+    needs: [prepare, semver-gate]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+
+      # One version, one source: a rerun after a fix must reuse the same merge
+      # commit, and a second run for an already-bound version stops here instead
+      # of publishing a mixed cohort. Lightweight on purpose — it names a commit
+      # for the taggers, it is not a release.
+      - name: Bind the version to the merge commit
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SHA: ${{ github.event.pull_request.merge_commit_sha }}
+        run: |
+          set -euo pipefail
+          TAG="release-v${VERSION}"
+          git fetch --tags --force origin
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            BOUND="$(git rev-parse "refs/tags/${TAG}^{commit}")"
+            if [ "$BOUND" != "$SHA" ]; then
+              echo "::error::${TAG} is bound to ${BOUND}, not ${SHA}: version ${VERSION} already claimed another source."
+              exit 1
+            fi
+            echo "${TAG} already binds ${SHA}; continuing."
+          else
+            git tag "$TAG" "$SHA"
+            git push origin "refs/tags/${TAG}"
+            echo "Created ${TAG} at ${SHA}"
+          fi
+
   verify-base:
     name: verify-base
-    needs: [prepare, semver-gate]
+    needs: [prepare, bind]
     # Any SemVer prerelease (`-...`) skips the upload: a registry version is
     # immutable, so a release candidate must not claim one.
     if: >
@@ -347,7 +364,7 @@ jobs:
   # exactly what shipped rather than against a later cohort's tag.
   tag-sqlite:
     name: tag-sqlite
-    needs: [prepare, publish-sqlite]
+    needs: [prepare, bind, publish-sqlite]
     if: >
       needs.prepare.result == 'success' &&
       !contains(needs.prepare.outputs.version, '-')
@@ -543,6 +560,7 @@ jobs:
     needs:
       - prepare
       - semver-gate
+      - bind
       - publish-base
       - publish-spi
       - publish-sqlite
@@ -554,6 +572,7 @@ jobs:
       !cancelled() &&
       needs.prepare.result == 'success' &&
       needs.semver-gate.result == 'success' &&
+      needs.bind.result == 'success' &&
       (contains(needs.prepare.outputs.version, '-') ||
        needs.publish-runtime.result == 'success')
     runs-on: ubuntu-latest

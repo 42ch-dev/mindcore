@@ -8,13 +8,15 @@ A release is one flow, driven by two workflows:
    see [An already-prepared version](#an-already-prepared-version).
 2. Review and merge that pull request with the `release` label.
 3. `release.yml` runs on the merge. `prepare` resolves the version, validates the
-   `CHANGELOG.md` section, reconciles earlier release intents and binds the version
-   to that merge commit with a `release-v<version>` tag. `semver-gate` then checks
-   the merged commit's API diff and the migration lock — after reconciliation and
-   before any upload. A twelve-job verify/publish chain uploads the six public
+   `CHANGELOG.md` section and reconciles earlier release intents. `semver-gate`
+   then checks the merged commit's API diff and the migration lock, and `bind`
+   creates the `release-v<version>` intent tag on that merge commit only after
+   the gate passed — so a rejected gate leaves no current-version intent and no
+   stable tag (an older migration marker may already have been backfilled by the
+   reconciliation). A twelve-job verify/publish chain then uploads the six public
    crates to crates.io in dependency order (`tag-sqlite` marks the published
    migration set right after the SQLite upload), and only after the whole cohort
-   published does `finalize` verify that binding, create the annotated
+   published does `finalize` verify the binding, create the annotated
    `v<version>` tag on the merge commit and the GitHub Release from that version's
    changelog section.
 
@@ -51,7 +53,7 @@ release may have left behind is bookkeeping, not a release:
 
 | Tag | Meaning |
 | --- | --- |
-| `release-v<version>` | intent — this version is bound to this merge commit (`prepare`) |
+| `release-v<version>` | intent — this version is bound to this merge commit (`bind`, after the gate) |
 | `migrations-v<version>` | the migration set that reached the registry (`tag-sqlite`, after the SQLite upload) |
 | `v<version>` | the release — created by `finalize`, only after the full cohort |
 

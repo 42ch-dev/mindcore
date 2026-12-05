@@ -86,9 +86,11 @@ consumers — and falls back to the newest stable `v*` release for history befor
 The release PR runs it with `--write-lock` so every migration it ships is locked before the tag;
 `release.yml`'s `semver-gate` runs the same command on the tagged commit and fails if the lock
 changes, which catches a migration merged after the release PR opened. That gate runs after
-`prepare`'s intent reconciliation and before the first upload, so the set it compares is already
-settled. A missing `mindcore-sqlite@<version>` (a 404) reports that one crate only — never that the
-rest of the cohort is absent.
+`prepare`'s intent reconciliation and before the first upload; binding the version (`bind`) follows
+the gate and precedes every upload, so a rejected gate leaves neither a `release-v<version>` intent
+nor a stable tag — though the reconciliation may already have backfilled an older
+`migrations-v<version>`. A missing `mindcore-sqlite@<version>` (a 404) reports that one crate only —
+never that the rest of the cohort is absent.
 
 ## Machine enforcement
 
