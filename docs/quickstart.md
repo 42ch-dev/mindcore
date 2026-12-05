@@ -41,9 +41,10 @@ construct; the rest of this page walks through every step.
 
 ```toml
 [dependencies]
-# The facade has no registry version yet, so the whole mindcore family comes from this repository
-# at one revision: a registry `mindcore-base` beside a git `mindcore-runtime` would be a second copy
-# of the same crate, and the facade would not accept its types.
+# The facade has no supported implementation release yet (`0.0.0` placeholder only), so the whole
+# mindcore family comes from this repository at one revision: a registry `mindcore-base` beside a
+# git `mindcore-runtime` would be a second copy of the same crate, and the facade would not accept
+# its types.
 mindcore-base = { git = "https://github.com/42ch-dev/mindcore" }
 mindcore-sqlite = { git = "https://github.com/42ch-dev/mindcore" }
 mindcore-runtime = { git = "https://github.com/42ch-dev/mindcore" }

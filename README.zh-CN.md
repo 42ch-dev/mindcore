@@ -45,7 +45,7 @@ collection、owner 或视角，也没有任何方法替你选择 subject。
 
 | 形态 | 适合谁 | 由谁承载 | 当前状态 |
 | --- | --- | --- | --- |
-| 进程内 Rust | 把库链接进自己进程的 Rust 宿主 | `mindcore-runtime`：`minds::{create, list, get}` 与 `Mind` 句柄 | 公开 crate，当前 head 尚无 registry 版本；已在本仓库构建 |
+| 进程内 Rust | 把库链接进自己进程的 Rust 宿主 | `mindcore-runtime`：`minds::{create, list, get}` 与 `Mind` 句柄 | 公开 crate；仅有 `0.0.0` 占位包，尚无受支持的实现版本；已在本仓库构建 |
 | 进程内 TypeScript | 把 addon 链接进自己进程的 Node 宿主 | `crates/mindcore-binding`（napi `cdylib`），由 `bindings/node` 包加载（`MindcoreClient`、`MindView`、`MindcoreError`） | 从本仓库构建；该 package 为 `private`，不在 npm 上 |
 | SPOKE 对端 | 任何 SPOKE Connect peer | `mindcore-daemon` 通过 Unix socket 提供一个；自行组装 `MindcoreServe` 的宿主无需 daemon 也能服务对端 | 已在本仓库构建，`publish = false` |
 
@@ -82,7 +82,7 @@ registry 的 `mindcore-spi`（其 `0.1.0` 早于 knowledge 模块）与 git 的 
 
 ```toml
 [dependencies]
-# facade 在 registry 上还没有版本，因此整个 mindcore family 取自本仓库的同一个 revision：
+# facade 尚无受支持的实现版本（仅有 `0.0.0` 占位包），因此整个 mindcore family 取自本仓库的同一个 revision：
 # 把 registry 的 `mindcore-base` 与 git 的 `mindcore-runtime` 混用会得到同一套类型的第二份副本，
 # facade 不会接受它。
 mindcore-base = { git = "https://github.com/42ch-dev/mindcore" }

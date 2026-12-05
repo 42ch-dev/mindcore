@@ -6,7 +6,7 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 description = "The Mind facade and serving surface: one Mind's memory, knowledge and cognition"
-include = ["src/**/*.rs", "src/schemas/*.json", "Cargo.toml"]
+include = ["src/**/*.rs", "src/schemas/*.json", "Cargo.toml", "LICENSE"]
 
 [dependencies]
 async-trait.workspace = true

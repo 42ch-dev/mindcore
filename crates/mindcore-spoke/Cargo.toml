@@ -6,7 +6,7 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 description = "SPOKE protocol adapter and write entry over the MIND core and its SQLite store"
-include = ["src/**/*.rs", "Cargo.toml"]
+include = ["src/**/*.rs", "Cargo.toml", "LICENSE"]
 
 [dependencies]
 mindcore-base = { path = "../mindcore-base", version = "0.2.0" }

@@ -4,10 +4,10 @@
 how version numbers move and what storage compatibility is guaranteed. The
 static rules below and the API diff are machine-checked by
 `tooling/semver/check.mjs`, which runs in CI on every push and pull request and
-again in `release.yml`'s read-only `semver-gate` job, before the `release` job
-creates the tag. The dependency-follow rules and the choice between a minor and
-a patch bump are reviewed with the release PR; the checkers do not classify a
-change for you.
+again in `release.yml`'s read-only `semver-gate` job, before `prepare` binds the
+version and the first crate uploads. The dependency-follow rules and the choice
+between a minor and a patch bump are reviewed with the release PR; the checkers
+do not classify a change for you.
 
 ## Publish scope
 
@@ -80,10 +80,12 @@ via `sqlx::migrate!`.
   that baseline is the latest stable `v*` tag, so an alpha upload claims no
   compatible API.
 
-`tooling/migrations/check.mjs` guards this policy in CI. The release PR runs it with
-`--write-lock` so every migration it ships is locked before the tag; `release.yml`'s
-`semver-gate` runs the same command on the tagged commit and fails if the lock changes, which
-catches a migration merged after the release PR opened.
+`tooling/migrations/check.mjs` guards this policy in CI. It compares against the newest
+`migrations-v*` tag — created when `mindcore-sqlite` is uploaded, which is the point the set reached
+consumers — and falls back to the newest stable `v*` release for history before that tag existed.
+The release PR runs it with `--write-lock` so every migration it ships is locked before the tag;
+`release.yml`'s `semver-gate` runs the same command on the tagged commit and fails if the lock
+changes, which catches a migration merged after the release PR opened.
 
 ## Machine enforcement
 

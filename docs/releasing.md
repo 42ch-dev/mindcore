@@ -9,11 +9,13 @@ A release is one flow, driven by two workflows:
 2. Review and merge that pull request with the `release` label.
 3. `release.yml` runs on the merge. Its `semver-gate` job first checks the
    merged commit's API diff against the previous release. `prepare` then
-   resolves the version and validates the `CHANGELOG.md` section, a twelve-job
+   resolves the version, validates the `CHANGELOG.md` section and binds the
+   version to that merge commit with a `release-v<version>` tag, a twelve-job
    verify/publish chain uploads the six public crates to crates.io in
-   dependency order, and only after the whole cohort published does `finalize`
-   create the annotated `v<version>` tag on the merge commit and the GitHub
-   Release from that version's changelog section.
+   dependency order (`tag-sqlite` marks the published migration set right after
+   the SQLite upload), and only after the whole cohort published does `finalize`
+   verify that binding, create the annotated `v<version>` tag on the merge
+   commit and the GitHub Release from that version's changelog section.
 
 `semver-gate` is read-only (`contents: read`) and checks out the merge commit
 without persisted Git credentials: `cargo semver-checks` builds dependencies,
@@ -46,8 +48,10 @@ mid-chain leaves the registry holding some of the six and **no tag**. Recovery d
   merge commit the chain started from.
 - **A defect in what was already published**: a partial cohort cannot be completed by a rerun, and
   a registry version is immutable. Close the release pull request and fix forward through a new
-  release PR with a new version; the crates already uploaded stay as they are. `semver-gate` still
-  compares against the newest stable `v*` tag, which this failed release never created, so the
+  release PR with a new version; the crates already uploaded stay as they are. A replacement change
+  must not break the versions already on the registry unless they are yanked or the change is
+  explicitly treated as breaking — the next version's API diff is what enforces that. `semver-gate`
+  still compares against the newest stable `v*` tag, which this failed release never created, so the
   baseline remains the last release that actually shipped.
 - **Yank only versions that exist.** `cargo yank` is per version: yank the versions the chain
   uploaded, and never a crate/version it never reached.
@@ -116,11 +120,23 @@ would let `mindcore-spi` start while `mindcore-base` is still unresolvable. A ve
 there passes on the first check, so a resumed job does not wait.
 
 The script does not run the SemVer check: `semver-gate` runs
-`node tooling/semver/check.mjs --blocking` on the merge commit before `release`
-creates the tag. `--blocking` is required because HEAD is not yet a tag commit
-there, and checking before the tag means a rejected release leaves no tag behind
-— the next release then still diffs against the last version that actually
-shipped.
+`node tooling/semver/check.mjs --blocking` on the merge commit before `prepare`
+binds the version and the first crate uploads. `--blocking` is required because
+HEAD is not yet a tag commit there, and checking before the tag means a rejected
+release leaves no tag behind — the next release then still diffs against the
+last version that actually shipped.
+
+## Migration baseline
+
+`mindcore-sqlite` embeds the migration set and a consumer's database comes from that crate, so the
+set becomes the published one the moment `publish-sqlite` succeeds — not when the whole cohort
+finishes. `tag-sqlite` therefore pushes `migrations-v<version>` at the merge commit right after
+that upload, and every later job in the chain waits for it.
+
+`tooling/migrations/check.mjs` compares the working tree against the newest `migrations-v*` tag,
+falling back to the newest stable `v*` release for history before that tag existed. The later
+`v<version>` tag records the full cohort; it is not the migration baseline, because the migrations
+reached consumers earlier.
 
 ## Breaking changes
 

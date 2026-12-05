@@ -48,7 +48,7 @@ an HTTP API is not one of the forms.
 
 | Form | Who it is for | Carried by | Status at this head |
 | --- | --- | --- | --- |
-| In-process Rust | a Rust host that links the library into its own process | `mindcore-runtime`: `minds::{create, list, get}` and the `Mind` handle | public crate, no registry version at this head; built in this repository |
+| In-process Rust | a Rust host that links the library into its own process | `mindcore-runtime`: `minds::{create, list, get}` and the `Mind` handle | public crate; `0.0.0` placeholder only, no supported implementation release; built in this repository |
 | In-process TypeScript | a Node host that links the addon into its own process | `crates/mindcore-binding` (napi `cdylib`), loaded by the `bindings/node` package (`MindcoreClient`, `MindView`, `MindcoreError`) | built from this repository; the package is `private`, not on npm |
 | SPOKE peer | any SPOKE Connect peer | `mindcore-daemon` serves one over a Unix socket; a host that assembles `MindcoreServe` itself serves peers without it | built in this repository, `publish = false` |
 
@@ -88,9 +88,10 @@ the knowledge module) with a git `mindcore-knowledge` loads two copies of the sa
 
 ```toml
 [dependencies]
-# The facade has no registry version yet, so the whole mindcore family comes from this repository
-# at one revision: a registry `mindcore-base` beside a git `mindcore-runtime` would be a second copy
-# of the same crate, and the facade would not accept its types.
+# The facade has no supported implementation release yet (`0.0.0` placeholder only), so the whole
+# mindcore family comes from this repository at one revision: a registry `mindcore-base` beside a
+# git `mindcore-runtime` would be a second copy of the same crate, and the facade would not accept
+# its types.
 mindcore-base = { git = "https://github.com/42ch-dev/mindcore" }
 mindcore-sqlite = { git = "https://github.com/42ch-dev/mindcore" }
 mindcore-runtime = { git = "https://github.com/42ch-dev/mindcore" }
