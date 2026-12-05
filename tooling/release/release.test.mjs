@@ -616,6 +616,90 @@ describe("extract-changelog-notes", () => {
 });
 
 describe("render-changelog", () => {
+  it("copies the prepared core notes into an absent prerelease section and keeps the core", () => {
+    const existing = `# Changelog
+
+## [0.2.0] - 2026-12-05
+
+Migration notes for the release.
+
+### Added
+
+- Prepared change.
+`;
+    const rendered = renderRelease(existing, "0.2.0-alpha.1", {
+      section:
+        "## [0.2.0-alpha.1] - 2026-12-06\n\n### Added\n\n- Prepared change.\n\n### Fixed\n\n- Late fix.",
+      body: null,
+      date: "2026-12-06",
+      header: "# Changelog",
+      core: "0.2.0",
+    });
+    assert.equal(
+      rendered,
+      `# Changelog
+
+## [0.2.0-alpha.1] - 2026-12-06
+
+Migration notes for the release.
+
+### Added
+
+- Prepared change.
+
+### Fixed
+
+- Late fix.
+
+## [0.2.0] - 2026-12-05
+
+Migration notes for the release.
+
+### Added
+
+- Prepared change.
+`,
+    );
+  });
+
+  it("preserves an existing stable section instead of replacing its curated body", () => {
+    const existing = `# Changelog
+
+## [0.2.0] - 2026-12-05
+
+Curated release notes.
+
+### Added
+
+- Prepared change.
+`;
+    const rendered = renderRelease(existing, "0.2.0", {
+      section:
+        "## [0.2.0] - 2026-12-06\n\n### Added\n\n- Prepared change.\n\n### Fixed\n\n- Late fix.",
+      body: null,
+      date: "2026-12-06",
+      header: "# Changelog",
+      preserve: true,
+    });
+    assert.equal(
+      rendered,
+      `# Changelog
+
+## [0.2.0] - 2026-12-05
+
+Curated release notes.
+
+### Added
+
+- Prepared change.
+
+### Fixed
+
+- Late fix.
+`,
+    );
+  });
+
   it("injects the curated body under the new heading, before generated groups", () => {
     const section = "## [0.2.0] - 2026-01-03\n\n### Added\n\n- Thing.\n";
     const rendered = withCuratedBody(section, "0.2.0", {

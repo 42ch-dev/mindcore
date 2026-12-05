@@ -128,7 +128,12 @@ jobs:
           ARGS=("$VERSION")
           if [ "$PRERELEASE" = "true" ]; then ARGS+=("--prerelease"); fi
           node tooling/release/bump-version.mjs "${ARGS[@]}"
-          node tooling/release/render-changelog.mjs "$VERSION"
+
+          # Keep a section that is already committed as reviewed, and copy the
+          # prepared stable notes into a prerelease whose own section is absent.
+          RENDER=("$VERSION" --preserve)
+          if [ "$PRERELEASE" = "true" ]; then RENDER+=(--core "${VERSION%%-*}"); fi
+          node tooling/release/render-changelog.mjs "${RENDER[@]}"
           # Lock every migration this release ships; the next check reads the lock
           # from this branch, so an unlocked append would be editable after release.
           node tooling/migrations/check.mjs --write-lock

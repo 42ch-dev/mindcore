@@ -111,9 +111,11 @@ prerelease, the workspace must be stable, the target must keep the same major.mi
 different core, an already-prerelease workspace, a released core and a shallow or unreadable clone,
 and never reads a missing answer as "untagged". The dispatch then bumps `[workspace.package]`, every
 member lock entry and every internal `version` pin, sets `bindings/node/package.json` to the same
-version, renders the `## [0.2.0-alpha.1]` changelog section and opens the `release`-labelled pull
-request. Review that rendered section on the pull request — what merges is what gets tagged — then
-merge it: `release.yml` tags the merge commit from Git and uploads nothing.
+version, renders the `## [0.2.0-alpha.1]` changelog section — copying the prepared `## [0.2.0]`
+notes into it while `0.2.0` stays in place — and opens the `release`-labelled pull request. A
+section already committed for the target version is preserved as reviewed: only generated entries it
+does not already carry are appended. Review that section on the pull request — what merges is what
+gets tagged — then merge it: `release.yml` tags the merge commit from Git and uploads nothing.
 
 An explicit version without `prerelease=true` stays forward-only: it must be greater than the
 current workspace version, and a blank dispatch still takes the next patch of a stable version (or
