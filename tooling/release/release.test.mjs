@@ -739,6 +739,40 @@ Curated release notes.
     assert.equal(rendered.match(/- Late change\./g).length, 1);
   });
 
+  it("does not treat a prefix-sharing entry as already present", () => {
+    const existing = `# Changelog
+
+## [0.2.0] - 2026-12-05
+
+### Fixed
+
+- Fix authentication bypass.
+`;
+    const rendered = renderRelease(existing, "0.2.0", {
+      section: "## [0.2.0] - 2026-12-06\n\n### Fixed\n\n- Fix authentication",
+      body: null,
+      date: "2026-12-06",
+      header: "# Changelog",
+      preserve: true,
+    });
+    assert.equal(
+      rendered,
+      `# Changelog
+
+## [0.2.0] - 2026-12-05
+
+### Fixed
+
+- Fix authentication bypass.
+
+- Fix authentication
+`,
+    );
+    assert.equal(rendered.match(/### Fixed/g).length, 1);
+    assert.equal(rendered.match(/- Fix authentication bypass\./g).length, 1);
+    assert.equal(rendered.match(/^- Fix authentication$/gm).length, 1);
+  });
+
   it("injects the curated body under the new heading, before generated groups", () => {
     const section = "## [0.2.0] - 2026-01-03\n\n### Added\n\n- Thing.\n";
     const rendered = withCuratedBody(section, "0.2.0", {

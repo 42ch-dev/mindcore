@@ -138,9 +138,11 @@ function groupEntries(body) {
 }
 
 /**
- * Merge generated entries into the curated body: an entry whose exact text is
- * already present is not repeated, a new entry joins its own group instead of
- * opening a second heading, and a group the curated body lacks is appended.
+ * Merge generated entries into the curated body: an entry already present in the
+ * same group — compared as the complete trimmed text, so one bullet never
+ * suppresses another that merely shares a prefix — is not repeated, a new entry
+ * joins its own group instead of opening a second heading, and a group the
+ * curated body lacks is appended.
  *
  * @param {string} curated
  * @param {string} generated
@@ -150,15 +152,28 @@ function mergeGenerated(curated, generated) {
   const groups = splitGroups(generated);
   if (groups.length === 0) {
     const text = generated.trim();
-    if (text.length === 0 || curated.includes(text)) {
+    if (text.length === 0) {
+      return curated;
+    }
+    const plain = new Set(
+      curated
+        .split(/\n{2,}/)
+        .map((part) => part.trim())
+        .filter((part) => part.length > 0),
+    );
+    if (plain.has(text)) {
       return curated;
     }
     return curated.length > 0 ? `${curated}\n\n${text}` : text;
   }
+  const known = new Map(
+    splitGroups(curated).map(({ heading, body }) => [heading, new Set(groupEntries(body))]),
+  );
   let merged = curated;
   for (const { heading, body } of groups) {
-    const entries = groupEntries(body).filter((entry) => !merged.includes(entry));
-    if (entries.length === 0) {
+    const existing = known.get(heading);
+    const fresh = groupEntries(body).filter((entry) => !existing?.has(entry));
+    if (fresh.length === 0) {
       continue;
     }
     const lines = merged.split("\n");
@@ -166,8 +181,9 @@ function mergeGenerated(curated, generated) {
     if (start === -1) {
       merged =
         merged.length > 0
-          ? `${merged}\n\n${heading}\n\n${entries.join("\n\n")}`
-          : `${heading}\n\n${entries.join("\n\n")}`;
+          ? `${merged}\n\n${heading}\n\n${fresh.join("\n\n")}`
+          : `${heading}\n\n${fresh.join("\n\n")}`;
+      known.set(heading, new Set(fresh));
       continue;
     }
     let insert = lines.findIndex((line, index) => index > start && line.startsWith("### "));
@@ -177,8 +193,11 @@ function mergeGenerated(curated, generated) {
     while (insert > start + 1 && lines[insert - 1].trim() === "") {
       insert -= 1;
     }
-    lines.splice(insert, 0, "", ...entries.join("\n\n").split("\n"));
+    lines.splice(insert, 0, "", ...fresh.join("\n\n").split("\n"));
     merged = lines.join("\n");
+    for (const entry of fresh) {
+      existing?.add(entry);
+    }
   }
   return merged;
 }
