@@ -108,33 +108,29 @@ something wrong:
   build, not at the registry.
 - The workspace version in `Cargo.toml` is the version `release.yml` tagged: the script reads that
   version, so the tag and the registry have to agree.
-- The maintainer's own crates.io token is available for the one local alpha publish (see below);
-  the repository stores no registry secret.
+- Every crate name is claimed on crates.io and carries this repository's trusted publisher (see
+  below); the repository stores no registry secret.
 
-## First publish and Trusted Publishing
+## Name claims and Trusted Publishing
 
-The six crate names are claimed once by a local publish from the maintainer's machine:
+Every name is already claimed, so no crate is published by hand:
 
-```bash
-cargo login                                   # the maintainer's own token; never committed
-node tooling/release/bump-version.mjs 0.1.0-alpha.1
-cargo publish -p mindcore-base --locked
-cargo publish -p mindcore-spi --locked
-cargo publish -p mindcore-sqlite --locked
-cargo publish -p mindcore-knowledge --locked
-cargo publish -p mindcore-spoke --locked
-cargo publish -p mindcore-runtime --locked
-node tooling/release/bump-version.mjs 0.1.0
-```
+- `mindcore-base`, `mindcore-spi` and `mindcore-sqlite` were claimed at `0.1.0` by a local publish
+  from the maintainer's machine and are on crates.io at that version.
+- `mindcore-knowledge`, `mindcore-spoke` and `mindcore-runtime` are claimed by minimal `0.0.0`
+  placeholder packages published separately; that claim is not part of this repository and is not
+  repeated here.
 
-The alpha version is chosen explicitly and never goes through `release.yml`: the workflow uploads
-stable versions only, and a prerelease is Git-only. Claiming the names with an alpha keeps the
-first stable version free for the normal release flow.
+The first real version of all six is `0.2.0`, and it ships through the release flow above — bump
+pull request, `release` label, merge — in dependency order. `tooling/release/bump-version.mjs` only
+moves forward, so a `0.1.0`-era local recipe that lowers the version is refused.
 
-Then, for each crate on crates.io, add this repository and `.github/workflows/release.yml` as a
-trusted publisher. From that point each `publish-*` job mints a short-lived OIDC token
-(`rust-lang/crates-io-auth-action`); the repository stores no registry secret and no secret has to
-be rotated.
+Trusted Publishing comes after the claim: for each of the six crates on crates.io, add this
+repository and `.github/workflows/release.yml` as a trusted publisher. From that point each
+`publish-*` job mints a short-lived OIDC token (`rust-lang/crates-io-auth-action`); the repository
+stores no registry secret and no secret has to be rotated. A crate whose trusted publisher is not
+registered yet makes its `publish-*` job fail before uploading, so register all six before the
+first release.
 
 Verification and upload are separate jobs because verification needs a build and the upload needs
 a credential, and the two must never share a process. Unsetting `CARGO_REGISTRY_TOKEN` and the
