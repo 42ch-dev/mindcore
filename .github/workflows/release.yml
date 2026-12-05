@@ -542,6 +542,7 @@ jobs:
     name: finalize
     needs:
       - prepare
+      - semver-gate
       - publish-base
       - publish-spi
       - publish-sqlite
@@ -552,6 +553,7 @@ jobs:
       always() &&
       !cancelled() &&
       needs.prepare.result == 'success' &&
+      needs.semver-gate.result == 'success' &&
       (contains(needs.prepare.outputs.version, '-') ||
        needs.publish-runtime.result == 'success')
     runs-on: ubuntu-latest
