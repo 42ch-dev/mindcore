@@ -4,8 +4,8 @@
 how version numbers move and what storage compatibility is guaranteed. The
 static rules below and the API diff are machine-checked by
 `tooling/semver/check.mjs`, which runs in CI on every push and pull request and
-again in `release.yml`'s read-only `semver-gate` job, before `prepare` binds the
-version and the first crate uploads. The dependency-follow rules and the choice
+again in `release.yml`'s read-only `semver-gate` job, before `bind` creates the
+version's intent tag and the first crate uploads. The dependency-follow rules and the choice
 between a minor and a patch bump are reviewed with the release PR; the checkers
 do not classify a change for you.
 

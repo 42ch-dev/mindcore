@@ -63,6 +63,11 @@ whether that one crate is missing — it is not proof that the rest of the cohor
 
 Recovery depends on the cause:
 
+- **Bound, but nothing reached crates.io** (the chain failed before its first upload): confirm that
+  none of the six crates carries `<version>` on crates.io, delete only that version's
+  `release-v<version>` intent tag, and retry the same version from the corrected commit — the retry
+  binds the corrected commit, and nothing was published under the old one. If any crate of the
+  cohort did upload, keep the intent tag and fix forward instead: the version already owns a source.
 - **Transient registry failure** (a 5xx, a timeout, a lost connection): re-run the failed
   `verify-*`/`publish-*` pair on the same commit. Each pair is idempotent — every version already on
   crates.io is skipped — so the rerun uploads only what is missing, and `finalize` then tags the
@@ -141,8 +146,8 @@ would let `mindcore-spi` start while `mindcore-base` is still unresolvable. A ve
 there passes on the first check, so a resumed job does not wait.
 
 The script does not run the SemVer check: `semver-gate` runs
-`node tooling/semver/check.mjs --blocking` on the merge commit before `prepare`
-binds the version and the first crate uploads. `--blocking` is required because
+`node tooling/semver/check.mjs --blocking` on the merge commit before `bind`
+creates the version's intent tag and the first crate uploads. `--blocking` is required because
 HEAD is not yet a tag commit there, and checking before the tag means a rejected
 release leaves no tag behind — the next release then still diffs against the
 last version that actually shipped.
