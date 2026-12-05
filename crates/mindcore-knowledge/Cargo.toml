@@ -9,7 +9,7 @@ description = "MIND knowledge layer: canonical document grammar, deterministic c
 include = ["src/**/*.rs", "Cargo.toml", "LICENSE"]
 
 [dependencies]
-mindcore-spi = { path = "../mindcore-spi", version = "0.2.0" }
+mindcore-spi = { path = "../mindcore-spi", version = "0.2.0-alpha.1" }
 async-trait.workspace = true
 pulldown-cmark = { version = "=0.13.6", default-features = false }
 blake3 = "1"

@@ -20,12 +20,12 @@ path = "src/main.rs"
 async-trait.workspace = true
 # `shutdown(2)` on the socket's own descriptor: teardown must not queue behind a blocked writer.
 libc = "0.2"
-mindcore-base = { path = "../mindcore-base", version = "0.2.0" }
-mindcore-runtime = { path = "../mindcore-runtime", version = "0.2.0" }
-mindcore-sqlite = { path = "../mindcore-sqlite", version = "0.2.0" }
+mindcore-base = { path = "../mindcore-base", version = "0.2.0-alpha.1" }
+mindcore-runtime = { path = "../mindcore-runtime", version = "0.2.0-alpha.1" }
+mindcore-sqlite = { path = "../mindcore-sqlite", version = "0.2.0-alpha.1" }
 # The `export` subcommand runs `mindcore_spoke::entry::export`; the runtime holds the same edge
 # for its served faces, so this adds no third-party crate.
-mindcore-spoke = { path = "../mindcore-spoke", version = "0.2.0" }
+mindcore-spoke = { path = "../mindcore-spoke", version = "0.2.0-alpha.1" }
 serde.workspace = true
 serde_json.workspace = true
 spoke-connect = { workspace = true, features = ["remote-adapter"] }
@@ -43,6 +43,6 @@ tempfile = "3.27.0"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 # `tests/rebuild_command.rs` seeds a tenant through the same write path the daemon serves, and
 # reads the projection's rows through the statement layer; both are workspace crates.
-mindcore-knowledge = { path = "../mindcore-knowledge", version = "0.2.0" }
-mindcore-spi = { path = "../mindcore-spi", version = "0.2.0" }
+mindcore-knowledge = { path = "../mindcore-knowledge", version = "0.2.0-alpha.1" }
+mindcore-spi = { path = "../mindcore-spi", version = "0.2.0-alpha.1" }
 sqlx.workspace = true
