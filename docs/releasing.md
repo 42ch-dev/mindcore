@@ -120,9 +120,13 @@ bump does. Then update `bindings/node/package.json` to `0.2.0-alpha.1`, rename t
 heading to `## [0.2.0-alpha.1]`, run the scoped checks, commit, and open or merge the
 `release`-labelled pull request.
 
-`new-release.yml` and a bare `node tooling/release/bump-version.mjs <X.Y.Z>` stay forward-only — a
-blank dispatch takes the next patch and an explicit version must be greater — and the stable `0.2.0`
-is the owner's manual cut, not an agent outcome.
+`new-release.yml` and a bare `node tooling/release/bump-version.mjs <X.Y.Z>` stay forward-only: an
+explicit version must be greater, and a blank dispatch takes the next patch of a stable version.
+
+After the alpha merge the two meet: a blank dispatch resolves `0.2.0-alpha.1` to the stable `0.2.0` —
+not to a patch — because a prerelease's default bump is its core. That promotion is the owner's cut.
+An agent must not dispatch `new-release.yml` for it, and must not merge the release pull request that
+dispatch opens, without the owner's authorization.
 
 ## Publish order
 

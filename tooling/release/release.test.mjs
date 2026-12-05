@@ -382,9 +382,31 @@ describe("bump-version", () => {
 
     const malformed = run(root, "bump-version.mjs", ["0.1-alpha.1", "--prerelease"]);
     assert.notEqual(malformed.status, 0);
-    assert.match(malformed.stderr, /Invalid SemVer/);
+    assert.match(malformed.stderr, /Invalid or noncanonical version/);
 
     assert.equal(readFileSync(join(root, "Cargo.toml"), "utf8"), before);
+  });
+
+  it("refuses a noncanonical target and leaves the tree byte-identical", () => {
+    const root = createPathDependencyFixture();
+    const before = {
+      cargo: readFileSync(join(root, "Cargo.toml"), "utf8"),
+      lock: readFileSync(join(root, "Cargo.lock"), "utf8"),
+      member: readFileSync(join(root, "crates/b/Cargo.toml"), "utf8"),
+    };
+
+    // Surrounding whitespace, build metadata and a leading-zero core all parse to
+    // something, but none of them is the string a manifest may carry.
+    for (const target of [" 0.1.0-alpha.1 ", "0.1.0-alpha.1+build", "01.0.0-alpha.1"]) {
+      for (const args of [[target, "--prerelease"], [target]]) {
+        const result = run(root, "bump-version.mjs", args);
+        assert.notEqual(result.status, 0, `${JSON.stringify(args)} must be refused`);
+        assert.match(result.stderr, /Invalid or noncanonical version/);
+        assert.equal(readFileSync(join(root, "Cargo.toml"), "utf8"), before.cargo);
+        assert.equal(readFileSync(join(root, "Cargo.lock"), "utf8"), before.lock);
+        assert.equal(readFileSync(join(root, "crates/b/Cargo.toml"), "utf8"), before.member);
+      }
+    }
   });
 
   it("keeps the plain bump forward-only for a prerelease target", () => {

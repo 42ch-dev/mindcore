@@ -129,6 +129,26 @@ export function replaceMemberDependencyVersions(contents, self, members, version
 }
 
 /**
+ * The one spelling a version may be written as: no surrounding whitespace, no
+ * build metadata, no reordered prerelease identifiers. Every rewrite below uses
+ * this string, so what was validated is exactly what lands in the manifests.
+ *
+ * @param {string} text
+ * @returns {string | null}
+ */
+export function canonicalVersion(text) {
+  if (typeof text !== "string" || text === "" || text !== text.trim()) {
+    return null;
+  }
+  const parsed = parseVersion(text);
+  if (parsed === null) {
+    return null;
+  }
+  const core = `${parsed.major}.${parsed.minor}.${parsed.patch}`;
+  return parsed.prerelease === null ? core : `${core}-${parsed.prerelease.join(".")}`;
+}
+
+/**
  * The `--prerelease` move: a stable workspace version to a prerelease of the same
  * core. `resolveNextVersion` is forward-only, so the plain path cannot express it:
  * `0.2.0-alpha.1` is lower than `0.2.0` and would be refused.
@@ -165,12 +185,16 @@ export function assertPrereleaseMove(current, target) {
  */
 export function bumpVersion(root, target, { prerelease = false } = {}) {
   const current = readWorkspaceVersion(root);
+  const version = canonicalVersion(target);
+  if (version === null) {
+    throw new Error(`Invalid or noncanonical version: ${JSON.stringify(target)}`);
+  }
   if (prerelease) {
-    assertPrereleaseMove(current, target);
-  } else if (resolveNextVersion(current, target, root) !== target) {
+    assertPrereleaseMove(current, version);
+  } else if (resolveNextVersion(current, version, root) !== version) {
     // Same rule as next-version: an explicit version must be strictly greater,
     // except equality before the first release (no v* tag yet).
-    throw new Error(`Refusing to bump ${current} to ${target}.`);
+    throw new Error(`Refusing to bump ${current} to ${version}.`);
   }
 
   const cargoPath = join(root, "Cargo.toml");
@@ -185,19 +209,19 @@ export function bumpVersion(root, target, { prerelease = false } = {}) {
   const lockPath = join(root, "Cargo.lock");
   let lock = readFileSync(lockPath, "utf8");
   for (const member of members) {
-    lock = replaceLockVersion(lock, member, target);
+    lock = replaceLockVersion(lock, member, version);
   }
 
   for (const manifest of manifests) {
-    const updated = replaceMemberDependencyVersions(manifest.contents, manifest, manifests, target);
+    const updated = replaceMemberDependencyVersions(manifest.contents, manifest, manifests, version);
     if (updated !== manifest.contents) {
       writeFileSync(join(manifest.dir, "Cargo.toml"), updated, "utf8");
     }
   }
 
-  writeFileSync(cargoPath, replaceWorkspaceVersion(cargo, target), "utf8");
+  writeFileSync(cargoPath, replaceWorkspaceVersion(cargo, version), "utf8");
   writeFileSync(lockPath, lock, "utf8");
-  return { current, members };
+  return { current, members, version };
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
@@ -213,11 +237,11 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
     process.exit(1);
   }
   try {
-    const { current, members } = bumpVersion(repoRoot(), positional[0], {
+    const { current, members, version } = bumpVersion(repoRoot(), positional[0], {
       prerelease: flags.includes("--prerelease"),
     });
     console.log(
-      `Bumped workspace version ${current} -> ${positional[0]} (${members.length} lock entries: ${members.join(", ")}).`,
+      `Bumped workspace version ${current} -> ${version} (${members.length} lock entries: ${members.join(", ")}).`,
     );
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
