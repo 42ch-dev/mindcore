@@ -62,13 +62,14 @@ An intent whose `mindcore-sqlite@<version>` is not on crates.io stays exactly th
 reconciliation in `prepare` logs it as unresolved and writes no tag, because a 404 answers only
 whether that one crate is missing — it is not proof that the rest of the cohort never shipped.
 
-Recovery depends on the cause:
+Recovery is action-only. Stop when it is unclear whether anything reached the registry — a 404 for
+one crate's `<version>` is not proof that the rest of the cohort never shipped — and never hand-edit,
+delete or retag a release tag (`release-v<version>`, `migrations-v<version>`, `v<version>`). Continue
+through an action instead:
 
-- **Bound, but nothing reached crates.io** (the chain failed before its first upload): confirm that
-  none of the six crates carries `<version>` on crates.io, delete only that version's
-  `release-v<version>` intent tag, and retry the same version from the corrected commit — the retry
-  binds the corrected commit, and nothing was published under the old one. If any crate of the
-  cohort did upload, keep the intent tag and fix forward instead: the version already owns a source.
+- **Zero-upload or partial-upload uncertainty**: stop and escalate to the owner. Do not delete the
+  intent tag or retry the same version from a corrected commit; the recovery is a new prerelease
+  dispatch (a new version) or the owner-authorized recovery action.
 - **Transient registry failure** (a 5xx, a timeout, a lost connection): re-run the failed
   `verify-*`/`publish-*` pair on the same commit. Each pair is idempotent — every version already on
   crates.io is skipped — so the rerun uploads only what is missing, and `finalize` then tags the
@@ -76,10 +77,11 @@ Recovery depends on the cause:
 - **A defect in what was already published**: a merged release pull request is history — the merge,
   the intent tag and every uploaded version stay as they are, and the pull request is neither
   reopened nor rebased. A rerun cannot complete the cohort and a registry version is immutable, so
-  the next action is a new fix-forward release PR with a new version. Because this release never
-  created `v<version>`, the automated diff still compares against the last complete cohort: keeping
-  the partially uploaded versions compatible is a maintainer review, and a replacement must not
-  break them unless they are yanked or the change is explicitly treated as breaking.
+  the next action is a new fix-forward release dispatch (a new prerelease) or the owner-authorized
+  recovery action. Because this release never created `v<version>`, the automated diff still
+  compares against the last complete cohort: keeping the partially uploaded versions compatible is a
+  maintainer review, and a replacement must not break them unless they are yanked or the change is
+  explicitly treated as breaking.
 - **Yank only versions that exist.** `cargo yank` is per version: yank the versions the chain
   uploaded, and never a crate/version it never reached.
 
@@ -117,9 +119,10 @@ section already committed for the target version is preserved as reviewed: only 
 does not already carry are added. Review that section on the pull request — what merges is what
 gets tagged — then merge it: `release.yml` tags the merge commit from Git and uploads nothing.
 
-An explicit version without `prerelease=true` stays forward-only: it must be greater than the
-current workspace version, and a blank dispatch still takes the next patch of a stable version (or
-the core of a prerelease).
+An explicit version without `prerelease=true` follows the forward-only rule: it must be greater than
+the current workspace version — equality is accepted only before any `v*` tag exists, where naming
+the current version is how the first release ships — and a blank dispatch still takes the next patch
+of a stable version (or the core of a prerelease).
 
 **The stable cut is the owner's, through the same dispatch.** After the alpha, a blank dispatch
 resolves `0.2.0-alpha.1` to `0.2.0` — a prerelease's default bump is its core. Cutting that stable

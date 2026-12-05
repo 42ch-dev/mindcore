@@ -17,7 +17,7 @@
  * @module tooling/release/bump-version
  */
 
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -149,24 +149,47 @@ export function canonicalVersion(text) {
 }
 
 /**
- * Pin `bindings/node/package.json` — the Node host that loads the addon — at the
- * same version, so the release commit carries one version everywhere. A checkout
- * without the package (a fixture, a trimmed tree) is left alone.
+ * Read and validate `bindings/node/package.json` — the Node host that loads the
+ * addon — before the first manifest write. An absent package (a fixture, a
+ * trimmed tree) answers null; any other read error, or a package without a
+ * version, throws, so a failed bump leaves the tree byte-identical.
  *
  * @param {string} root
- * @param {string} version
+ * @returns {{ path: string; contents: string } | null}
  */
-export function replaceNodePackageVersion(root, version) {
+function readNodePackage(root) {
   const path = join(root, "bindings/node/package.json");
-  if (!existsSync(path)) {
-    return;
+  let contents;
+  try {
+    contents = readFileSync(path, "utf8");
+  } catch (error) {
+    if (error.code === "ENOENT") {
+      return null;
+    }
+    throw error;
   }
-  const contents = readFileSync(path, "utf8");
-  const pattern = /("version"\s*:\s*")[^"]*(")/;
-  if (!pattern.test(contents)) {
+  if (!/("version"\s*:\s*")[^"]*(")/.test(contents)) {
     throw new Error(`bindings/node/package.json: missing "version"`);
   }
-  writeFileSync(path, contents.replace(pattern, `$1${version}$2`), "utf8");
+  return { path, contents };
+}
+
+/**
+ * Pin the Node package at the same version, so the release commit carries one
+ * version everywhere.
+ *
+ * @param {{ path: string; contents: string } | null} nodePackage
+ * @param {string} version
+ */
+function writeNodePackage(nodePackage, version) {
+  if (nodePackage === null) {
+    return;
+  }
+  writeFileSync(
+    nodePackage.path,
+    nodePackage.contents.replace(/("version"\s*:\s*")[^"]*(")/, `$1${version}$2`),
+    "utf8",
+  );
 }
 
 /**
@@ -185,6 +208,10 @@ export function bumpVersion(root, target, { prerelease = false } = {}) {
   if (resolveNextVersion(current, version, root, { prerelease }) !== version) {
     throw new Error(`Refusing to bump ${current} to ${version}.`);
   }
+  // Every read and validation that can refuse the bump happens before the first
+  // write, so a rejected bump leaves the Cargo manifests and the Node package as
+  // they were.
+  const nodePackage = readNodePackage(root);
 
   const cargoPath = join(root, "Cargo.toml");
   const cargo = readFileSync(cargoPath, "utf8");
@@ -210,7 +237,7 @@ export function bumpVersion(root, target, { prerelease = false } = {}) {
 
   writeFileSync(cargoPath, replaceWorkspaceVersion(cargo, version), "utf8");
   writeFileSync(lockPath, lock, "utf8");
-  replaceNodePackageVersion(root, version);
+  writeNodePackage(nodePackage, version);
   return { current, members, version };
 }
 

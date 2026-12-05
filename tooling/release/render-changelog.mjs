@@ -322,6 +322,18 @@ function main(argv) {
   const root = repoRoot();
   const changelogPath = join(root, CHANGELOG);
   const existing = existsSync(changelogPath) ? readFileSync(changelogPath, "utf8") : "";
+  // A declared copy source must exist: rendering without it would silently drop
+  // the prepared notes the cut is supposed to carry.
+  if (
+    core !== null &&
+    !splitSections(existing).sections.some((entry) => sectionLabel(entry) === core)
+  ) {
+    console.error(
+      `render-changelog: --core ${core} has no prepared "## [${core}]" section in ${CHANGELOG}`,
+    );
+    process.exitCode = 1;
+    return;
+  }
   const curated = unreleasedBody(existing);
 
   // Failure paths set exitCode and return so the scratch dir still goes away.

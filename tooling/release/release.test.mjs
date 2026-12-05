@@ -446,6 +446,29 @@ describe("bump-version", () => {
     );
   });
 
+  it("leaves the tree untouched when the Node package has no version", () => {
+    const root = createPathDependencyFixture();
+    mkdirSync(join(root, "bindings/node"), { recursive: true });
+    writeFileSync(
+      join(root, "bindings/node/package.json"),
+      `{\n  "name": "mindcore",\n  "private": true\n}\n`,
+    );
+    const before = {
+      cargo: readFileSync(join(root, "Cargo.toml"), "utf8"),
+      lock: readFileSync(join(root, "Cargo.lock"), "utf8"),
+      member: readFileSync(join(root, "crates/b/Cargo.toml"), "utf8"),
+      node: readFileSync(join(root, "bindings/node/package.json"), "utf8"),
+    };
+
+    const result = run(root, "bump-version.mjs", ["0.2.0"]);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /missing "version"/);
+    assert.equal(readFileSync(join(root, "Cargo.toml"), "utf8"), before.cargo);
+    assert.equal(readFileSync(join(root, "Cargo.lock"), "utf8"), before.lock);
+    assert.equal(readFileSync(join(root, "crates/b/Cargo.toml"), "utf8"), before.member);
+    assert.equal(readFileSync(join(root, "bindings/node/package.json"), "utf8"), before.node);
+  });
+
   it("refuses --prerelease in a shallow clone, where tags may be hidden", () => {
     const source = createPathDependencyFixture();
     initRepo(source);
@@ -892,6 +915,15 @@ Hand-written curated body.
       rendered,
       "# Changelog\n\n## [0.1.0] - 2026-01-04\n\n_No user-visible changes._\n",
     );
+  });
+
+  it("refuses --core when the prepared section is missing", () => {
+    const root = createFixture();
+    const before = readFileSync(join(root, "CHANGELOG.md"), "utf8");
+    const result = run(root, "render-changelog.mjs", ["0.2.0-alpha.1", "--core", "0.2.0"]);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /no prepared "## \[0\.2\.0\]" section/);
+    assert.equal(readFileSync(join(root, "CHANGELOG.md"), "utf8"), before);
   });
 
   it("leaves no scratch directory behind when git-cliff fails", () => {
