@@ -27,14 +27,6 @@ const SECTION_HEADING = /^## \[/m;
 export const PLACEHOLDER = "_No user-visible changes._";
 
 /**
- * @param {string} value
- * @returns {string}
- */
-function escapeRegex(value) {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-/**
  * @param {string} markdown
  * @returns {{ preamble: string; sections: string[] }} `preamble` is everything
  *   before the first `## [` heading; each section starts at its heading.
@@ -96,51 +88,179 @@ export function cliffParts(output) {
 }
 
 /**
+ * Heading line of a section, or null.
+ *
+ * @param {string | null} section
+ * @returns {string | null}
+ */
+function headingLine(section) {
+  return /^## \[[^\]]*\][^\n]*/.exec(section ?? "")?.[0] ?? null;
+}
+
+/**
+ * Body of a section, trimmed, without its heading line.
+ *
+ * @param {string | null} section
+ * @returns {string}
+ */
+function sectionBody(section) {
+  return (section ?? "").replace(/^## \[[^\]]*\][^\n]*\n?/, "").trim();
+}
+
+/**
+ * `### <heading>` groups of a body, in order.
+ *
+ * @param {string} body
+ * @returns {{ heading: string; body: string }[]}
+ */
+function splitGroups(body) {
+  return body
+    .split(/^(?=### )/m)
+    .map((part) => part.trim())
+    .filter((part) => part.startsWith("### "))
+    .map((part) => {
+      const [heading, ...rest] = part.split("\n");
+      return { heading: heading.trim(), body: rest.join("\n").trim() };
+    });
+}
+
+/**
+ * Bullet entries of a group body; content without bullets is one entry.
+ *
+ * @param {string} body
+ * @returns {string[]}
+ */
+function groupEntries(body) {
+  return body
+    .split(/\n(?=- )/)
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+}
+
+/**
+ * Merge generated entries into the curated body: an entry already present in the
+ * same group — compared as the complete trimmed text, so one bullet never
+ * suppresses another that merely shares a prefix — is not repeated, a new entry
+ * joins its own group instead of opening a second heading, and a group the
+ * curated body lacks is appended.
+ *
+ * @param {string} curated
+ * @param {string} generated
+ * @returns {string}
+ */
+function mergeGenerated(curated, generated) {
+  const groups = splitGroups(generated);
+  if (groups.length === 0) {
+    const text = generated.trim();
+    if (text.length === 0) {
+      return curated;
+    }
+    const plain = new Set(
+      curated
+        .split(/\n{2,}/)
+        .map((part) => part.trim())
+        .filter((part) => part.length > 0),
+    );
+    if (plain.has(text)) {
+      return curated;
+    }
+    return curated.length > 0 ? `${curated}\n\n${text}` : text;
+  }
+  const known = new Map(
+    splitGroups(curated).map(({ heading, body }) => [heading, new Set(groupEntries(body))]),
+  );
+  let merged = curated;
+  for (const { heading, body } of groups) {
+    const existing = known.get(heading);
+    const fresh = groupEntries(body).filter((entry) => !existing?.has(entry));
+    if (fresh.length === 0) {
+      continue;
+    }
+    const lines = merged.split("\n");
+    const start = lines.indexOf(heading);
+    if (start === -1) {
+      merged =
+        merged.length > 0
+          ? `${merged}\n\n${heading}\n\n${fresh.join("\n\n")}`
+          : `${heading}\n\n${fresh.join("\n\n")}`;
+      known.set(heading, new Set(fresh));
+      continue;
+    }
+    let insert = lines.findIndex((line, index) => index > start && line.startsWith("### "));
+    if (insert === -1) {
+      insert = lines.length;
+    }
+    while (insert > start + 1 && lines[insert - 1].trim() === "") {
+      insert -= 1;
+    }
+    lines.splice(insert, 0, "", ...fresh.join("\n\n").split("\n"));
+    merged = lines.join("\n");
+    for (const entry of fresh) {
+      existing?.add(entry);
+    }
+  }
+  return merged;
+}
+
+/**
  * Place the curated body directly under a section's heading, before the
  * generated groups. A missing — or rendered but empty — section carries the
- * placeholder when there is no curated body. Pure.
+ * placeholder when there is no curated body.
+ *
+ * `keep` is an existing section for this version: its heading (date included)
+ * and body are preserved, so edits made on the release pull request survive a
+ * re-render. `core` is the prepared stable section a prerelease copies from
+ * when its own section does not exist yet; the core section itself is untouched.
+ * Pure.
  *
  * @param {string | null} section Section text starting at its `## [` heading.
  * @param {string} version
- * @param {{ body?: string | null; date: string }} options `date` is YYYY-MM-DD.
+ * @param {{ body?: string | null; date: string; keep?: string | null; core?: string | null }} options
+ *   `date` is YYYY-MM-DD; `body` is the curated `[Unreleased]` block.
  * @returns {string}
  */
-export function withCuratedBody(section, version, { body, date }) {
-  const curated = body?.trim() ?? "";
-  const heading = new RegExp(
-    `^## \\[${escapeRegex(version)}\\][^\\n]*$`,
-    "m",
-  ).exec(section ?? "");
-  if (!heading) {
-    return `## [${version}] - ${date}\n\n${curated || PLACEHOLDER}\n`;
-  }
-  const rest = (section ?? "")
-    .slice(heading.index + heading[0].length)
-    .replace(/^\n+/, "")
-    .replace(/\s*$/, "");
-  const below = [curated, rest].filter((part) => part.length > 0).join("\n\n");
-  return `${heading[0]}\n\n${below || PLACEHOLDER}\n`;
+export function withCuratedBody(section, version, { body, date, keep = null, core = null }) {
+  const curated = [body, sectionBody(keep), sectionBody(core)]
+    .map((part) => part?.trim() ?? "")
+    .filter((part) => part.length > 0)
+    .reduce((combined, part) => {
+      if (combined.includes(part)) return combined;
+      if (part.includes(combined)) return part;
+      return combined.length > 0 ? `${combined}\n\n${part}` : part;
+    }, "");
+  const below = mergeGenerated(curated, sectionBody(section));
+  const generated = sectionLabel(section ?? "") === version ? headingLine(section) : null;
+  const heading = headingLine(keep) ?? generated ?? `## [${version}] - ${date}`;
+  return `${heading}\n\n${below || PLACEHOLDER}\n`;
 }
 
 /**
  * Prepend the new version section to the committed file and drop the
- * `[Unreleased]` section (and any stale section for the same version). Every
- * other section survives untouched. Pure.
+ * `[Unreleased]` section (and, unless `preserve` keeps it, any section for the
+ * same version). Every other section survives untouched. Pure.
  *
  * @param {string} existing Committed `CHANGELOG.md` ("" when there is none).
  * @param {string} version
- * @param {{ section?: string | null; body?: string | null; date: string; header?: string }} options
+ * @param {{ section?: string | null; body?: string | null; date: string; header?: string; core?: string | null; preserve?: boolean }} options
  *   `section` is the git-cliff render; `header` supplies the preamble when the
- *   committed file has none.
+ *   committed file has none; `core` is the prepared stable version a prerelease
+ *   copies its notes from; `preserve` keeps an existing section for `version`.
  * @returns {string}
  */
-export function renderRelease(existing, version, { section, body, date, header }) {
+export function renderRelease(existing, version, { section, body, date, header, core = null, preserve = false }) {
   const { preamble, sections } = splitSections(existing);
   const kept = sections.filter((entry) => {
     const label = sectionLabel(entry);
     return label !== "Unreleased" && label !== version;
   });
-  const next = withCuratedBody(section ?? null, version, { body, date });
+  const find = (label) =>
+    label === null ? null : (sections.find((entry) => sectionLabel(entry) === label) ?? null);
+  const next = withCuratedBody(section ?? null, version, {
+    body,
+    date,
+    keep: preserve ? find(version) : null,
+    core: find(core),
+  });
   const head = preamble.length > 0 ? preamble : (header?.trim() ?? "");
   const parts = [...(head.length > 0 ? [head] : []), next, ...kept].map((part) =>
     part.replace(/\s*$/, ""),
@@ -159,21 +279,61 @@ export function todayUtc() {
  * @param {string[]} argv
  */
 function main(argv) {
-  if (argv.length !== 1) {
-    console.error("Usage: node tooling/release/render-changelog.mjs <X.Y.Z>");
+  const usage =
+    "Usage: node tooling/release/render-changelog.mjs <X.Y.Z[-pre]> [--core <X.Y.Z>] [--preserve]";
+  let version = null;
+  let core = null;
+  let preserve = false;
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
+    if (arg === "--preserve") {
+      preserve = true;
+    } else if (arg === "--core" && index + 1 < argv.length) {
+      core = argv[index + 1];
+      index += 1;
+    } else if (arg.startsWith("-") || version !== null) {
+      console.error(usage);
+      process.exitCode = 1;
+      return;
+    } else {
+      version = arg;
+    }
+  }
+  const parsed = parseVersion(version ?? "");
+  if (!parsed) {
+    console.error(`render-changelog: invalid SemVer "${version ?? ""}"`);
     process.exitCode = 1;
     return;
   }
-  const version = argv[0];
-  if (!parseVersion(version)) {
-    console.error(`render-changelog: invalid SemVer "${version}"`);
-    process.exitCode = 1;
-    return;
+  // The copy source is the stable core a prerelease announces, and nothing else:
+  // a stable target has no prepared section to inherit from.
+  const ownCore = `${parsed.major}.${parsed.minor}.${parsed.patch}`;
+  if (core !== null) {
+    const parsedCore = parseVersion(core);
+    if (!parsedCore || parsedCore.prerelease !== null || core !== ownCore) {
+      console.error(
+        `render-changelog: --core must be the stable core ${ownCore} of ${version}`,
+      );
+      process.exitCode = 1;
+      return;
+    }
   }
 
   const root = repoRoot();
   const changelogPath = join(root, CHANGELOG);
   const existing = existsSync(changelogPath) ? readFileSync(changelogPath, "utf8") : "";
+  // A declared copy source must exist: rendering without it would silently drop
+  // the prepared notes the cut is supposed to carry.
+  if (
+    core !== null &&
+    !splitSections(existing).sections.some((entry) => sectionLabel(entry) === core)
+  ) {
+    console.error(
+      `render-changelog: --core ${core} has no prepared "## [${core}]" section in ${CHANGELOG}`,
+    );
+    process.exitCode = 1;
+    return;
+  }
   const curated = unreleasedBody(existing);
 
   // Failure paths set exitCode and return so the scratch dir still goes away.
@@ -204,6 +364,8 @@ function main(argv) {
         body: curated,
         date: todayUtc(),
         header,
+        core,
+        preserve,
       }),
       "utf8",
     );
@@ -212,7 +374,8 @@ function main(argv) {
   }
 
   console.log(
-    `Rendered ${CHANGELOG} for v${version}${curated ? " with the curated Unreleased body" : ""}.`,
+    `Rendered ${CHANGELOG} for v${version}${curated ? " with the curated Unreleased body" : ""}` +
+      `${core ? ` from the prepared ${core} section` : ""}.`,
   );
 }
 

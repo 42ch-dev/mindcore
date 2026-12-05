@@ -18,6 +18,16 @@ on:
         required: false
         type: string
         default: ""
+      prerelease:
+        description: >-
+          Cut a prerelease of the current stable core instead of a forward
+          bump: the version must be X.Y.Z-<identifier> with the same
+          major.minor.patch as the workspace, and the core must not carry a
+          `v<version>` tag. Refused for a prerelease workspace and for a blank
+          version.
+        required: false
+        type: boolean
+        default: false
 
 # One group for every dispatch: an empty and an explicit input can compute the
 # same `release/<version>` branch, so they must never run side by side.
@@ -54,11 +64,17 @@ jobs:
         id: version
         env:
           INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
         run: |
           set -euo pipefail
-          VERSION="$(node tooling/release/next-version.mjs ${INPUT_VERSION:+"$INPUT_VERSION"})"
-          TAG="v${VERSION}"
+          # Tags decide the release state: fetch them before the rule reads them,
+          # or a stale checkout cannot show that the core is untagged.
           git fetch --tags --force origin
+          ARGS=()
+          if [ -n "$INPUT_VERSION" ]; then ARGS+=("$INPUT_VERSION"); fi
+          if [ "$INPUT_PRERELEASE" = "true" ]; then ARGS+=("--prerelease"); fi
+          VERSION="$(node tooling/release/next-version.mjs "${ARGS[@]}")"
+          TAG="v${VERSION}"
           if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
             echo "::error::Tag ${TAG} already exists; choose a higher version."
             exit 1
@@ -101,6 +117,7 @@ jobs:
         if: steps.pr.outputs.number == ''
         env:
           VERSION: ${{ steps.version.outputs.version }}
+          PRERELEASE: ${{ inputs.prerelease }}
         run: |
           set -euo pipefail
           BRANCH="release/${VERSION}"
@@ -108,8 +125,15 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -B "$BRANCH" origin/main
 
-          node tooling/release/bump-version.mjs "$VERSION"
-          node tooling/release/render-changelog.mjs "$VERSION"
+          ARGS=("$VERSION")
+          if [ "$PRERELEASE" = "true" ]; then ARGS+=("--prerelease"); fi
+          node tooling/release/bump-version.mjs "${ARGS[@]}"
+
+          # Keep a section that is already committed as reviewed, and copy the
+          # prepared stable notes into a prerelease whose own section is absent.
+          RENDER=("$VERSION" --preserve)
+          if [ "$PRERELEASE" = "true" ]; then RENDER+=(--core "${VERSION%%-*}"); fi
+          node tooling/release/render-changelog.mjs "${RENDER[@]}"
           # Lock every migration this release ships; the next check reads the lock
           # from this branch, so an unlocked append would be editable after release.
           node tooling/migrations/check.mjs --write-lock
@@ -122,9 +146,9 @@ jobs:
           fi
 
           # The bump rewrites the internal dependency requirements in the member
-          # manifests as well as the workspace version, so stage them all.
+          # manifests, the workspace version and the Node package, so stage them all.
           git add Cargo.toml Cargo.lock CHANGELOG.md crates/*/Cargo.toml \
-            tooling/migrations/migrations.lock.json
+            bindings/node/package.json tooling/migrations/migrations.lock.json
           git commit -m "chore(release): bump version to ${VERSION}"
           # A dispatch whose PR was closed leaves the branch behind, so replace it;
           # learn the remote tip first or the lease has no expected value.

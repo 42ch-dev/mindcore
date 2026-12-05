@@ -3,13 +3,17 @@
  * Resolve the next workspace release version from `[workspace.package] version`.
  *
  * CLI:
- *   node tooling/release/next-version.mjs            # patch bump of the current version
- *   node tooling/release/next-version.mjs --current  # print the current version
- *   node tooling/release/next-version.mjs <X.Y.Z>    # validate an explicit version
+ *   node tooling/release/next-version.mjs                       # patch bump of the current version
+ *   node tooling/release/next-version.mjs --current             # print the current version
+ *   node tooling/release/next-version.mjs <X.Y.Z>               # validate an explicit version
+ *   node tooling/release/next-version.mjs <X.Y.Z-pre> --prerelease  # same-core prerelease cut
  *
  * An explicit version must exceed the current one, except before the first
  * release: with no `v*` tag in the repository, the current version is still
  * free, so naming it is how the first release ships.
+ *
+ * `--prerelease` is the one backward move: a stable workspace to a prerelease of
+ * the same core (`0.2.0 -> 0.2.0-alpha.1`), refused once that core is tagged.
  *
  * @module tooling/release/next-version
  */
@@ -150,22 +154,112 @@ export function hasReleaseTag(root = repoRoot()) {
 }
 
 /**
+ * Whether one release tag exists. `git tag --list` here answers for exactly one
+ * name, so a `v0.2.0` elsewhere in history does not stand in for the version
+ * being cut.
+ *
+ * Fails closed: a Git that cannot answer (not a repository, no binary, a killed
+ * process) throws instead of reporting "no tag", because the guard exists to
+ * protect a release that may already have shipped.
+ *
+ * @param {string} root
+ * @param {string} tag
+ * @returns {boolean}
+ */
+export function hasTag(root, tag) {
+  // A shallow clone hides tags, so "no v<current> tag" would be an answer the
+  // clone cannot give. Ask first, and refuse before reading anything else.
+  const shallow = spawnSync("git", ["rev-parse", "--is-shallow-repository"], {
+    cwd: root,
+    encoding: "utf8",
+  });
+  if (shallow.status !== 0) {
+    throw new Error(
+      `could not tell whether this clone is shallow (git rev-parse exited ` +
+        `${shallow.status ?? "without a status"}); refusing to rewrite a version whose release ` +
+        "state is unknown",
+    );
+  }
+  if (shallow.stdout.trim() === "true") {
+    throw new Error(
+      `shallow clone: it hides the release tags, so ${tag} cannot be shown to be unreleased. ` +
+        "Fetch the full history and the tags (git fetch --unshallow --tags) before cutting",
+    );
+  }
+  const result = spawnSync("git", ["tag", "--list", tag], { cwd: root, encoding: "utf8" });
+  if (result.status !== 0) {
+    throw new Error(
+      `could not read release tags (git tag --list exited ${result.status ?? "without a status"}); ` +
+        "refusing to rewrite a version whose release state is unknown",
+    );
+  }
+  return result.stdout.split("\n").includes(tag);
+}
+
+/**
+ * The `--prerelease` move: a stable workspace version to a prerelease of the same
+ * core. The plain rule is forward-only, so it cannot express this one:
+ * `0.2.0-alpha.1` is lower than `0.2.0` and would be refused.
+ *
+ * @param {string} current
+ * @param {string} target
+ */
+export function assertPrereleaseMove(current, target) {
+  const next = parseVersion(target);
+  if (next === null) {
+    throw new Error(`Invalid SemVer: "${target}"`);
+  }
+  if (next.prerelease === null) {
+    throw new Error(
+      `--prerelease needs a prerelease target (X.Y.Z-<identifier>); ${target} is a stable version`,
+    );
+  }
+  const stable = parseVersion(current);
+  if (stable === null || stable.prerelease !== null) {
+    throw new Error(`--prerelease applies to a stable workspace version; ${current} is not one`);
+  }
+  if (next.major !== stable.major || next.minor !== stable.minor || next.patch !== stable.patch) {
+    throw new Error(
+      `--prerelease keeps the core: ${current} -> ${target} changes major.minor.patch`,
+    );
+  }
+}
+
+/**
  * The one version rule: an explicit input must be strictly greater than the
  * current version — except before the first release, where the current version
  * is not yet tagged and naming it is how it ships. Otherwise the next patch is
  * the answer.
  *
+ * `prerelease` replaces that rule with the same-core move, which no default can
+ * express and which names the target: a blank input has no core to keep.
+ *
  * @param {string} current
  * @param {string | undefined} input
  * @param {string} [root]
+ * @param {{ prerelease?: boolean }} [options]
  * @returns {string}
  */
-export function resolveNextVersion(current, input, root = repoRoot()) {
+export function resolveNextVersion(current, input, root = repoRoot(), { prerelease = false } = {}) {
   if (input === undefined || input === "") {
+    if (prerelease) {
+      throw new Error("--prerelease needs an explicit prerelease version (X.Y.Z-<identifier>)");
+    }
     return patchBump(current);
   }
   if (!parseVersion(input)) {
     throw new Error(`Invalid SemVer: "${input}"`);
+  }
+  if (prerelease) {
+    assertPrereleaseMove(current, input);
+    // The stable core already shipped: its prerelease would claim the same version
+    // line retroactively, after consumers have pinned the release.
+    if (hasTag(root, `v${current}`)) {
+      throw new Error(
+        `v${current} is already released; a prerelease of a released version cannot be cut`,
+      );
+    }
+    return input;
   }
   const order = compareVersions(input, current);
   if (order > 0 || (order === 0 && !hasReleaseTag(root))) {
@@ -229,23 +323,28 @@ function main(argv) {
   const root = repoRoot();
   const current = readWorkspaceVersion(root);
 
-  if (argv.length === 0) {
-    process.stdout.write(`${resolveNextVersion(current)}\n`);
-    return;
-  }
   if (argv.length === 1 && argv[0] === "--current") {
     process.stdout.write(`${current}\n`);
     return;
   }
-  if (argv.length === 1 && !argv[0].startsWith("-")) {
-    process.stdout.write(`${resolveNextVersion(current, argv[0], root)}\n`);
+  const flags = argv.filter((arg) => arg.startsWith("-"));
+  const positional = argv.filter((arg) => !arg.startsWith("-"));
+  const unknown = flags.filter((flag) => flag !== "--prerelease");
+  if (positional.length > 1 || unknown.length > 0) {
+    console.error(
+      "Usage: node tooling/release/next-version.mjs [--current | [<X.Y.Z>] [--prerelease]]" +
+        (unknown.length > 0 ? `\nunknown argument: ${unknown[0]}` : ""),
+    );
+    process.exit(1);
+  }
+  if (positional.length === 0 && flags.length === 0) {
+    process.stdout.write(`${resolveNextVersion(current)}\n`);
     return;
   }
-  console.error(
-    "Usage: node tooling/release/next-version.mjs [--current | <X.Y.Z>]\n" +
-      "<X.Y.Z> must be greater than the current version; it may equal it before the first release (no v* tag).",
+  // `--prerelease` alone reaches the rule, which then asks for its target.
+  process.stdout.write(
+    `${resolveNextVersion(current, positional[0], root, { prerelease: flags.includes("--prerelease") })}\n`,
   );
-  process.exit(1);
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {

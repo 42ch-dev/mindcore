@@ -274,6 +274,52 @@ describe("next-version", () => {
     const below = run(root, "next-version.mjs", ["1.0.9007199254740992"]);
     assert.notEqual(below.status, 0);
   });
+
+  it("cuts a same-core prerelease with --prerelease", () => {
+    const root = createTaggedFixture();
+    writeFileSync(join(root, "Cargo.toml"), CARGO_TOML.replace('version = "0.1.0"', 'version = "0.2.0"'));
+    const result = run(root, "next-version.mjs", ["0.2.0-alpha.1", "--prerelease"]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout.trim(), "0.2.0-alpha.1");
+  });
+
+  it("refuses --prerelease once the workspace core is tagged", () => {
+    const result = run(createTaggedFixture("v0.1.0"), "next-version.mjs", ["0.1.0-alpha.1", "--prerelease"]);
+    assert.notEqual(result.status, 0);
+    assert.equal(result.stdout, "");
+    assert.match(result.stderr, /v0\.1\.0 is already released/);
+  });
+
+  it("refuses --prerelease for a stable target, another core or no version", () => {
+    const root = createTaggedFixture();
+    for (const [args, pattern] of [
+      [["0.1.1", "--prerelease"], /prerelease target/],
+      [["0.2.0-alpha.1", "--prerelease"], /keeps the core/],
+      [["--prerelease"], /needs an explicit prerelease version/],
+    ]) {
+      const result = run(root, "next-version.mjs", args);
+      assert.notEqual(result.status, 0, `${JSON.stringify(args)} should be refused`);
+      assert.equal(result.stdout, "");
+      assert.match(result.stderr, pattern);
+    }
+  });
+
+  it("refuses --prerelease on a prerelease workspace", () => {
+    const root = createTaggedFixture();
+    writeFileSync(
+      join(root, "Cargo.toml"),
+      CARGO_TOML.replace('version = "0.1.0"', 'version = "0.1.0-alpha.1"'),
+    );
+    const result = run(root, "next-version.mjs", ["0.1.0-alpha.2", "--prerelease"]);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /stable workspace version/);
+  });
+
+  it("refuses an unknown flag", () => {
+    const result = run(createTaggedFixture(), "next-version.mjs", ["0.1.0", "--major"]);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /unknown argument: --major/);
+  });
 });
 
 describe("bump-version", () => {
@@ -372,6 +418,55 @@ describe("bump-version", () => {
       readFileSync(join(root, "Cargo.toml"), "utf8"),
       /^version = "0\.1\.0-alpha\.1"$/m,
     );
+  });
+
+  it("cuts 0.2.0 -> 0.2.0-alpha.1 and pins the Node package", () => {
+    const root = createPathDependencyFixture();
+    writeFileSync(
+      join(root, "Cargo.toml"),
+      CARGO_TOML.replaceAll("alpha", "a").replaceAll("beta", "b").replace(
+        'version = "0.1.0"',
+        'version = "0.2.0"',
+      ),
+    );
+    mkdirSync(join(root, "bindings/node"), { recursive: true });
+    const pkg = `{\n  "name": "mindcore",\n  "version": "0.2.0",\n  "private": true\n}\n`;
+    writeFileSync(join(root, "bindings/node/package.json"), pkg);
+    initRepo(root);
+
+    const result = run(root, "bump-version.mjs", ["0.2.0-alpha.1", "--prerelease"]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(
+      readFileSync(join(root, "Cargo.toml"), "utf8"),
+      /^version = "0\.2\.0-alpha\.1"$/m,
+    );
+    assert.equal(
+      readFileSync(join(root, "bindings/node/package.json"), "utf8"),
+      pkg.replace('"version": "0.2.0"', '"version": "0.2.0-alpha.1"'),
+    );
+  });
+
+  it("leaves the tree untouched when the Node package has no version", () => {
+    const root = createPathDependencyFixture();
+    mkdirSync(join(root, "bindings/node"), { recursive: true });
+    writeFileSync(
+      join(root, "bindings/node/package.json"),
+      `{\n  "name": "mindcore",\n  "private": true\n}\n`,
+    );
+    const before = {
+      cargo: readFileSync(join(root, "Cargo.toml"), "utf8"),
+      lock: readFileSync(join(root, "Cargo.lock"), "utf8"),
+      member: readFileSync(join(root, "crates/b/Cargo.toml"), "utf8"),
+      node: readFileSync(join(root, "bindings/node/package.json"), "utf8"),
+    };
+
+    const result = run(root, "bump-version.mjs", ["0.2.0"]);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /missing "version"/);
+    assert.equal(readFileSync(join(root, "Cargo.toml"), "utf8"), before.cargo);
+    assert.equal(readFileSync(join(root, "Cargo.lock"), "utf8"), before.lock);
+    assert.equal(readFileSync(join(root, "crates/b/Cargo.toml"), "utf8"), before.member);
+    assert.equal(readFileSync(join(root, "bindings/node/package.json"), "utf8"), before.node);
   });
 
   it("refuses --prerelease in a shallow clone, where tags may be hidden", () => {
@@ -544,6 +639,163 @@ describe("extract-changelog-notes", () => {
 });
 
 describe("render-changelog", () => {
+  it("copies the prepared core notes into an absent prerelease section and keeps the core", () => {
+    const existing = `# Changelog
+
+## [0.2.0] - 2026-12-05
+
+Migration notes for the release.
+
+### Added
+
+- Prepared change.
+`;
+    const rendered = renderRelease(existing, "0.2.0-alpha.1", {
+      section:
+        "## [0.2.0-alpha.1] - 2026-12-06\n\n### Added\n\n- Prepared change.\n\n### Fixed\n\n- Late fix.",
+      body: null,
+      date: "2026-12-06",
+      header: "# Changelog",
+      core: "0.2.0",
+    });
+    assert.equal(
+      rendered,
+      `# Changelog
+
+## [0.2.0-alpha.1] - 2026-12-06
+
+Migration notes for the release.
+
+### Added
+
+- Prepared change.
+
+### Fixed
+
+- Late fix.
+
+## [0.2.0] - 2026-12-05
+
+Migration notes for the release.
+
+### Added
+
+- Prepared change.
+`,
+    );
+  });
+
+  it("preserves an existing stable section instead of replacing its curated body", () => {
+    const existing = `# Changelog
+
+## [0.2.0] - 2026-12-05
+
+Curated release notes.
+
+### Added
+
+- Prepared change.
+`;
+    const rendered = renderRelease(existing, "0.2.0", {
+      section:
+        "## [0.2.0] - 2026-12-06\n\n### Added\n\n- Prepared change.\n\n### Fixed\n\n- Late fix.",
+      body: null,
+      date: "2026-12-06",
+      header: "# Changelog",
+      preserve: true,
+    });
+    assert.equal(
+      rendered,
+      `# Changelog
+
+## [0.2.0] - 2026-12-05
+
+Curated release notes.
+
+### Added
+
+- Prepared change.
+
+### Fixed
+
+- Late fix.
+`,
+    );
+  });
+
+  it("adds only the new entries inside an existing generated group", () => {
+    const existing = `# Changelog
+
+## [0.2.0] - 2026-12-05
+
+Curated release notes.
+
+### Added
+
+- Prepared change.
+`;
+    const rendered = renderRelease(existing, "0.2.0", {
+      section:
+        "## [0.2.0] - 2026-12-06\n\n### Added\n\n- Prepared change.\n\n- Late change.",
+      body: null,
+      date: "2026-12-06",
+      header: "# Changelog",
+      preserve: true,
+    });
+    assert.equal(
+      rendered,
+      `# Changelog
+
+## [0.2.0] - 2026-12-05
+
+Curated release notes.
+
+### Added
+
+- Prepared change.
+
+- Late change.
+`,
+    );
+    assert.equal(rendered.match(/### Added/g).length, 1);
+    assert.equal(rendered.match(/- Prepared change\./g).length, 1);
+    assert.equal(rendered.match(/- Late change\./g).length, 1);
+  });
+
+  it("does not treat a prefix-sharing entry as already present", () => {
+    const existing = `# Changelog
+
+## [0.2.0] - 2026-12-05
+
+### Fixed
+
+- Fix authentication bypass.
+`;
+    const rendered = renderRelease(existing, "0.2.0", {
+      section: "## [0.2.0] - 2026-12-06\n\n### Fixed\n\n- Fix authentication",
+      body: null,
+      date: "2026-12-06",
+      header: "# Changelog",
+      preserve: true,
+    });
+    assert.equal(
+      rendered,
+      `# Changelog
+
+## [0.2.0] - 2026-12-05
+
+### Fixed
+
+- Fix authentication bypass.
+
+- Fix authentication
+`,
+    );
+    assert.equal(rendered.match(/### Fixed/g).length, 1);
+    assert.equal(rendered.match(/- Fix authentication bypass\./g).length, 1);
+    assert.equal(rendered.match(/^- Fix authentication$/gm).length, 1);
+  });
+
   it("injects the curated body under the new heading, before generated groups", () => {
     const section = "## [0.2.0] - 2026-01-03\n\n### Added\n\n- Thing.\n";
     const rendered = withCuratedBody(section, "0.2.0", {
@@ -663,6 +915,15 @@ Hand-written curated body.
       rendered,
       "# Changelog\n\n## [0.1.0] - 2026-01-04\n\n_No user-visible changes._\n",
     );
+  });
+
+  it("refuses --core when the prepared section is missing", () => {
+    const root = createFixture();
+    const before = readFileSync(join(root, "CHANGELOG.md"), "utf8");
+    const result = run(root, "render-changelog.mjs", ["0.2.0-alpha.1", "--core", "0.2.0"]);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /no prepared "## \[0\.2\.0\]" section/);
+    assert.equal(readFileSync(join(root, "CHANGELOG.md"), "utf8"), before);
   });
 
   it("leaves no scratch directory behind when git-cliff fails", () => {

@@ -22,3 +22,9 @@
 - Do not restate `CONTRIBUTING.md` or `CHANGELOG.md` in either README; link to them.
 - SemVer & storage-compatibility policy → `docs/semver.md` (machine-checked by
   `tooling/semver/check.mjs` in CI).
+- Releases are cut only by dispatching `.github/workflows/new-release.yml`
+  (`workflow_dispatch`). Never create a release branch, release pull request, tag or GitHub Release
+  by hand.
+- crates.io is the released-version authority: the released version is `0.1.0`, and the workspace
+  version is preparation state, not a stable release. Agent-prepared releases stop at a prerelease
+  (`0.2.0-alpha.1`); stable releases stay owner-manual through the same dispatch.
