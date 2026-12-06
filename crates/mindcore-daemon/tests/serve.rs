@@ -810,15 +810,17 @@ fn principal_admission() -> MemoryAdmission {
     })
 }
 
-/// One session, coordinated overlap: request 1 is held *inside the provider*, request 2 is read by
-/// the same session and must stay out of the provider until request 1's signed response is sent, so
-/// the overlap covers the dispatch interval the production gate protects. Both signed answers keep
-/// their own shape.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn overlapping_standard_and_legacy_invokes_keep_their_own_shapes() {
+/// One session, coordinated overlap: request 1 is held *inside the provider* and request 2 is read
+/// by the same session, over the same seeding and synchronization either way. `gated` selects
+/// whether the production `SessionInvokeGate` sits in the chain: gated, request 2 must stay out of
+/// the provider until request 1's signed response is sent, so the overlap covers the dispatch
+/// interval the gate protects and both answers keep their own shape; bypassed, the same body proves
+/// request 2 enters the provider while request 1 is blocked, and that its dispatch then clears
+/// request 1's prepared catalog — the corruption the gate prevents.
+async fn assert_overlap(gated: bool) {
     let dir = TempDir::new().expect("a scratch directory");
     let mind = seed(dir.path()).await;
-    let mut overlap = open_overlap(dir.path(), true).await;
+    let mut overlap = open_overlap(dir.path(), gated).await;
     let scope = scope_of(mind.as_str());
     let view: KnowledgeViewRequest = serde_json::from_value(json!({ "layers": ["l0", "l1"] }))
         .expect("the standard view JSON matches the schema");
@@ -863,47 +865,89 @@ async fn overlapping_standard_and_legacy_invokes_keep_their_own_shapes() {
         "the second read is request 2, not a queued event of request 1"
     );
 
-    // The gate keeps request 2 out of the provider until request 1's answer is sent.
-    let entered =
-        tokio::time::timeout(PROVIDER_WINDOW, overlap.provider_signals.entries.recv()).await;
-    assert!(
-        entered.is_err(),
-        "request 2 entered the provider while request 1 was blocked: {entered:?}"
-    );
+    // The gate keeps request 2 out of the provider until request 1's answer is sent; the bypassed
+    // control enters the provider while request 1 is still blocked there.
+    match gated {
+        true => {
+            let entered =
+                tokio::time::timeout(PROVIDER_WINDOW, overlap.provider_signals.entries.recv())
+                    .await;
+            assert!(
+                entered.is_err(),
+                "request 2 entered the provider while request 1 was blocked: {entered:?}"
+            );
+        }
+        false => {
+            let entered =
+                tokio::time::timeout(PROVIDER_WINDOW, overlap.provider_signals.entries.recv())
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!(
+                            "a bypassed gate admits request 2 into the provider within \
+                             {PROVIDER_WINDOW:?}"
+                        )
+                    })
+                    .expect("the provider entry signal stays open");
+            assert_eq!(
+                entered, 2,
+                "request 2 is the second list the provider serves"
+            );
+        }
+    }
 
     overlap.provider.release();
-    let standard = ok(first.await.expect("the first task"), "the standard answer");
+    let standard = first.await.expect("the first task");
     let legacy = ok(second.await.expect("the second task"), "the legacy answer");
 
-    // The standard answer: v1 ids only, and the document card the view projected from the
-    // published head — its compiled name and outline are values the legacy row does not carry.
-    assert!(!standard.is_empty(), "the standard list");
-    for item in &standard {
-        assert!(
-            item.entry_id.starts_with("v1:"),
-            "a standard answer carries v1 ids only, got {}",
-            item.entry_id
+    if gated {
+        let standard = ok(standard, "the standard answer");
+        // The standard answer: v1 ids only, and the document card the view projected from the
+        // published head — its compiled name and outline are values the legacy row does not carry.
+        assert!(!standard.is_empty(), "the standard list");
+        for item in &standard {
+            assert!(
+                item.entry_id.starts_with("v1:"),
+                "a standard answer carries v1 ids only, got {}",
+                item.entry_id
+            );
+        }
+        let document = standard
+            .iter()
+            .find(|item| item.entry_type == "spec")
+            .unwrap_or_else(|| panic!("the standard document card: {standard:?}"));
+        assert_eq!(
+            document.canonical_name.as_str(),
+            "docs/standard.md",
+            "the compiled document name, not the legacy row's"
         );
+        assert_eq!(
+            document.summary.as_deref(),
+            Some(DOC_SUMMARY),
+            "the compiled document summary"
+        );
+        assert_eq!(
+            document.outline.as_ref().map(Vec::len),
+            Some(DOC_SECTIONS),
+            "the standard outline has one handle per section"
+        );
+    } else {
+        // Serving request 2 cleared request 1's prepared catalog while request 1 was still
+        // blocked in the provider, so its standard shape is gone. That loss is the corruption
+        // the gate exists to prevent, and the bypassed control asserts it where the gated run
+        // asserts the shape.
+        match standard {
+            SpokeResult::Reject(reject) => assert_eq!(
+                reject.code,
+                SpokeRejectCode::KnowledgeEntryNotFound,
+                "the bypassed dispatch cleared request 1's prepared catalog: {}: {}",
+                reject.code,
+                reject.message
+            ),
+            SpokeResult::Ok(_) => panic!(
+                "a bypassed gate must corrupt request 1's answer: the standard shape survived"
+            ),
+        }
     }
-    let document = standard
-        .iter()
-        .find(|item| item.entry_type == "spec")
-        .unwrap_or_else(|| panic!("the standard document card: {standard:?}"));
-    assert_eq!(
-        document.canonical_name.as_str(),
-        "docs/standard.md",
-        "the compiled document name, not the legacy row's"
-    );
-    assert_eq!(
-        document.summary.as_deref(),
-        Some(DOC_SUMMARY),
-        "the compiled document summary"
-    );
-    assert_eq!(
-        document.outline.as_ref().map(Vec::len),
-        Some(DOC_SECTIONS),
-        "the standard outline has one handle per section"
-    );
 
     // The legacy answer: the store's own bare rows, none of them a standard id. The bare list
     // carries no document, so a document card here would be the standard answer.
@@ -928,4 +972,16 @@ async fn overlapping_standard_and_legacy_invokes_keep_their_own_shapes() {
 
     overlap.adapter.close();
     overlap.responder.close();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overlapping_standard_and_legacy_invokes_keep_their_own_shapes() {
+    assert_overlap(true).await;
+}
+
+/// The fails-first control: the same overlap body with the production gate bypassed admits
+/// request 2 into the provider while request 1 is still blocked there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bypassed_gate_admits_the_second_invoke_into_the_provider() {
+    assert_overlap(false).await;
 }

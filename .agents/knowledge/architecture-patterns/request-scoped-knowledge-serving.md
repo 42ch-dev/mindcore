@@ -88,11 +88,11 @@ let value = serde_json::from_value(serde_json::to_value(&typed)?)?;
 ### After
 
 ```text
-catalogs.take_ready().consume_after_projection();
-pins.publish_only_after_success();
-
-let permit = session_gate.acquire().await?;
-let answer = project_and_sign(request).await?;
-session.finish_request();
-drop(permit); // the signed answer/refusal is already sent
+let permit = session_gate.acquire().await?;      // before dispatch, preparation and projection
+let answer = project_and_sign(request).await?;    // the signed answer or refusal
+catalogs.take_ready().consume_after_projection(); // consumed only after the projection
+pins.publish_only_after_success();                // handles published only after success
+transport.send(&answer).await?;                   // the wire send, not implied by the projection
+session.finish_request();                         // request state finished before release
+drop(permit);                                     // last: the answer is already on the wire
 ```

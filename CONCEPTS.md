@@ -9,8 +9,9 @@ The SPOKE 0.20 primary-collection view and hydration surface, negotiated by
 
 ### V1 entry id
 
-The encoded `scope_id:entry_id` identity used on the standard path. It is unique
-within one serving runtime; independent runtimes must namespace the scope.
+The identity `v1:<enc(scope_id)>:<enc(entry_id)>` used on the standard path, where
+`enc` is the id encoding. It is unique within one serving runtime; independent
+runtimes must namespace the scope.
 
 ### Request-scoped catalog
 
