@@ -4673,6 +4673,32 @@ mod tenant_boundary {
                 panic!("the advertised tool must be served, not denied: {reject:?}")
             }
         }
+
+        // The path check precedes the layer check on the handler path too: `path: ""` with a
+        // refused layer keeps the original empty-path refusal, with no details.
+        match session
+            .adapter
+            .invoke_tool(
+                READ_CONTAINER_VIEW,
+                json!({ "scope_id": SPACE, "path": "", "layers": ["l2"] }),
+            )
+            .await
+        {
+            SpokeResult::Reject(reject) => {
+                assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
+                assert_eq!(
+                    reject.message,
+                    "read_container_view requires a container path"
+                );
+                assert!(
+                    reject.details.is_none(),
+                    "the empty-path refusal carries no details"
+                );
+            }
+            SpokeResult::Ok(view) => {
+                panic!("the combined invalid request was served: {view}")
+            }
+        }
     }
 
     /// A forged tenant changes no tenant. A peer that declares its own `mindcore_caller` is served

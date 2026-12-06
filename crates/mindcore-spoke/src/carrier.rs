@@ -388,6 +388,9 @@ pub async fn read_container_view(
     layers: &[String],
     after: Option<&ContainerCursor>,
 ) -> SpokeResult<Value> {
+    if let Err(reject) = container_path(path) {
+        return SpokeResult::Reject(reject);
+    }
     let layers = match container_layers(layers) {
         Ok(layers) => layers,
         Err(reject) => return SpokeResult::Reject(reject),
@@ -408,14 +411,18 @@ pub async fn container_view(
     layers: &[ViewLayer],
     after: Option<&ContainerCursor>,
 ) -> SpokeResult<ContainerView> {
+    if let Err(reject) = container_path(path) {
+        return SpokeResult::Reject(reject);
+    }
     if let Err(reject) = container_selection(layers) {
         return SpokeResult::Reject(reject);
     }
     container_view_selected(port, scope, collection, path, after).await
 }
 
-/// The one derivation both the wire and typed entries run: the path must be named, the collection
-/// is explicit or the registered primary collection, and the answer is the bounded container view.
+/// The one derivation both the wire and typed entries run: the collection is explicit or the
+/// registered primary collection, and the answer is the bounded container view. The path and
+/// layer checks precede it, in that order, on both entries.
 async fn container_view_selected(
     port: &MindKnowledgePort,
     scope: &Scope,
@@ -423,13 +430,6 @@ async fn container_view_selected(
     path: &str,
     after: Option<&ContainerCursor>,
 ) -> SpokeResult<ContainerView> {
-    if path.is_empty() {
-        return spoke_operations::spoke_reject(
-            SpokeRejectCode::InvalidInput,
-            "read_container_view requires a container path",
-            None,
-        );
-    }
     let layered = match port.layered_read(scope).await {
         SpokeResult::Ok(layered) => layered,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -470,6 +470,19 @@ pub fn container_value(layers: &[ViewLayer], view: &ContainerView) -> Value {
         body.insert("continuation".to_owned(), json!(view.continuation));
     }
     Value::Object(body)
+}
+
+/// The one refusal an unnamed container path answers, before any layer is parsed. Both the wire
+/// and typed entries check it first, so `path: ""` with a bad layer keeps the original refusal.
+pub fn container_path(path: &str) -> Result<(), SpokeReject> {
+    if path.is_empty() {
+        return Err(SpokeReject {
+            code: SpokeRejectCode::InvalidInput,
+            message: "read_container_view requires a container path".to_owned(),
+            details: None,
+        });
+    }
+    Ok(())
 }
 
 /// The container tool's requested layers: a container serves `l0` and `l1` only. The parse order

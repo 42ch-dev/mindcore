@@ -21,7 +21,7 @@ use mindcore_knowledge::store::GitDocumentStore;
 use mindcore_knowledge::CanonicalCompiler;
 use mindcore_runtime::{Mind, ScopedKnowledge, SessionNegotiation};
 use mindcore_spi::knowledge::{Compiler, DocumentRef, DocumentStore, StageRequest};
-use mindcore_spoke::carrier::ViewLayer;
+use mindcore_spoke::carrier::{self, ViewLayer};
 use mindcore_spoke::entry::catchup::catch_up_collection;
 use mindcore_spoke::entry::receipt::Receipt;
 use mindcore_spoke::entry::split::SplitKnowledgePort;
@@ -1768,6 +1768,44 @@ async fn the_mind_facade_serves_the_scoped_surface_from_its_own_scope() {
         matches!(receipt.receipt, Receipt::Committed(_)),
         "the delete's receipt is committed"
     );
+}
+
+/// The combined invalid request keeps the original empty-path refusal on every entry: the wire
+/// helper, the typed shared method and the facade must not let the layer check run first.
+#[tokio::test]
+async fn an_empty_container_path_precedes_layer_validation() {
+    let harness = Harness::open().await;
+    let scoped = Arc::new(harness.scoped());
+    let mind = harness.mind(Arc::clone(&scoped)).await;
+    let scope = harness.scope(MIND);
+
+    let wire = expect_reject(
+        carrier::read_container_view(&harness.port, &scope, None, "", &["l2".to_owned()], None)
+            .await,
+        "the wire container read",
+    );
+    let typed = expect_reject(
+        scoped
+            .container(&scope, None, "", &[ViewLayer::L2], None)
+            .await,
+        "the typed container read",
+    );
+    let facade = expect_reject(
+        mind.knowledge_container_view(None, "", vec![ViewLayer::L2], None)
+            .await,
+        "the facade container read",
+    );
+    for reject in [wire, typed, facade] {
+        assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
+        assert_eq!(
+            reject.message,
+            "read_container_view requires a container path"
+        );
+        assert!(
+            reject.details.is_none(),
+            "the empty-path refusal carries no details"
+        );
+    }
 }
 
 #[tokio::test]

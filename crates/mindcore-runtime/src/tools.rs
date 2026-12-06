@@ -359,8 +359,12 @@ async fn serve_knowledge(
         READ_CONTAINER_VIEW => {
             let mut scope = crate::base_scope(arguments.scope_id);
             bind_caller(&mut scope, &principal.principal_id, tenant, session);
-            // The wire validator is the one typed validator: a string request and a `ViewLayer`
-            // request answer the same refusals and the same dedup order.
+            // The shared order is path first, then layers: a combined invalid request keeps the
+            // original empty-path refusal. The wire validator is the one typed validator, so a
+            // string request and a `ViewLayer` request answer the same layer refusals.
+            if let Err(reject) = carrier::container_path(&arguments.path) {
+                return SpokeResult::Reject(reject);
+            }
             let layers = match carrier::container_layers(&arguments.layers) {
                 Ok(layers) => layers,
                 Err(reject) => return SpokeResult::Reject(reject),
