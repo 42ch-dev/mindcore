@@ -7019,35 +7019,77 @@ const OLD_CLIENT_FIXTURES: &str = concat!(
 /// The frozen document: stable bytes, two sections, fixed metadata card.
 const OLD_CLIENT_DOCUMENT: &str = "---\ncanonical_path: docs/spec.brief.md\nsummary: the frozen brief\n---\n\n# spec.brief\n\n## rule {#rule kind=policy}\n\nkeep alpha days.\n\n## notes\n\nfrozen bytes.\n";
 
-/// The exact bytes of one answer: a canonical JSON rendering, indented, one trailing newline.
-fn fixture_bytes<T: serde::Serialize>(value: &T) -> String {
-    let mut text =
-        serde_json::to_string_pretty(&serde_json::to_value(value).expect("the answer is JSON"))
-            .expect("serialize the answer");
-    text.push('\n');
-    text
+/// The answer envelope's `payload`, borrowed from the frame's own bytes.
+#[derive(serde::Deserialize)]
+struct AnswerEnvelope<'a> {
+    #[serde(borrow)]
+    payload: &'a serde_json::value::RawValue,
 }
 
-/// One answer must equal its `1a036ae` fixture byte for byte, and the fixture carries no `v1:`
-/// string: the old cohort sees bare ids only.
-fn assert_frozen_fixture(name: &str, value: &impl serde::Serialize) {
-    let expected = std::fs::read_to_string(std::path::Path::new(OLD_CLIENT_FIXTURES).join(name))
+/// The one answer frame's `payload` bytes, exactly as the responder wrote them.
+///
+/// The signed envelope's own members (signature, request id, nonce) vary per run, so only the
+/// payload is compared; the payload itself is never decoded and re-serialized, so a change to its
+/// object order, spacing or a member no DTO declares still fails the fixture.
+fn take_answer_payload(session: &Session, context: &str) -> Vec<u8> {
+    let frames = session.wire.drain();
+    let [frame] = frames.as_slice() else {
+        panic!(
+            "{context}: one answer frame, got {}: {frames:?}",
+            frames.len()
+        );
+    };
+    let envelope: AnswerEnvelope<'_> = serde_json::from_str(frame).unwrap_or_else(|error| {
+        panic!("{context}: the answer envelope is JSON ({error}): {frame}")
+    });
+    envelope.payload.get().as_bytes().to_vec()
+}
+
+/// The `scope_id` the dialer actually put on the wire, read from the request envelope's own
+/// payload bytes. The recorded fixtures were produced on the same scope, so this pins the request
+/// side the answers cannot carry.
+fn take_sent_scope_id(session: &Session, context: &str) -> String {
+    let frames = session.wire.drain_sent();
+    let [frame] = frames.as_slice() else {
+        panic!(
+            "{context}: one request frame, got {}: {frames:?}",
+            frames.len()
+        );
+    };
+    let envelope: AnswerEnvelope<'_> = serde_json::from_str(frame).unwrap_or_else(|error| {
+        panic!("{context}: the request envelope is JSON ({error}): {frame}")
+    });
+    let payload: Value = serde_json::from_str(envelope.payload.get()).unwrap_or_else(|error| {
+        panic!("{context}: the request payload is JSON ({error}): {frame}")
+    });
+    payload
+        .pointer("/scope/scope_id")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| panic!("{context}: the request names a scope: {payload}"))
+        .to_owned()
+}
+
+/// One answer's payload bytes must equal its `1a036ae` fixture byte for byte, and the fixture
+/// carries no `v1:` string: the old cohort sees bare ids only.
+fn assert_frozen_fixture(name: &str, payload: &[u8]) {
+    let expected = std::fs::read(std::path::Path::new(OLD_CLIENT_FIXTURES).join(name))
         .unwrap_or_else(|error| panic!("read the {name} fixture: {error}"));
     assert!(
-        !expected.contains("v1:"),
+        !expected.windows(3).any(|bytes| bytes == b"v1:"),
         "{name} is an old-client answer and carries no standard id"
     );
     assert_eq!(
-        fixture_bytes(value),
-        expected,
-        "{name} moved off the 1a036ae bytes"
+        std::str::from_utf8(payload).expect("a JSON answer is UTF-8"),
+        std::str::from_utf8(&expected).expect("the fixture is UTF-8"),
+        "{name} moved off the 1a036ae payload bytes"
     );
 }
 
-/// M25 wp1 Task 2, closing the M24 R2 residual (`I-000262`): the three old-client answers are
-/// frozen from `1a036ae` and a peer that does not negotiate `spoke-knowledge-view` reproduces
-/// them byte for byte at the wp1 head. The fixtures live in
-/// `crates/mindcore-spoke/tests/fixtures/m25/old-client/`; the same requests recorded them.
+/// M25 wp1 Task 2, closing the M24 R2 residual (`I-000262`): the three old-client answer
+/// payloads are frozen from `1a036ae` and a peer that does not negotiate
+/// `spoke-knowledge-view` reproduces them byte for byte at the wp1 head. The fixtures live in
+/// `crates/mindcore-spoke/tests/fixtures/m25/old-client/`; the same requests recorded them, and
+/// the recorder is retained under the plan's `evidence/old-client-recorder/`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_old_client_receives_the_frozen_1a036ae_bytes() {
     // A collection with no documents at all: the second fixture of the three.
@@ -7055,7 +7097,10 @@ async fn an_old_client_receives_the_frozen_1a036ae_bytes() {
     let (_bare_dir, bare_serve) = bare.serve();
     let bare_surface = knowledge_surface(&bare_serve, principal_admission()).await;
     let bare_client = connect(&bare_surface, &KNOWLEDGE_CAPABILITIES).await;
-    let document_free = expect_ok(
+    // The handshake's own frames precede the answer; the fixture is the answer alone.
+    bare_client.wire.drain();
+    bare_client.wire.drain_sent();
+    expect_ok(
         KnowledgeQueryPort::list_knowledge_entries(
             &*bare_client.adapter,
             &request_scope(SPACE, None),
@@ -7063,6 +7108,12 @@ async fn an_old_client_receives_the_frozen_1a036ae_bytes() {
         .await,
         "the document-free collection list",
     );
+    assert_eq!(
+        take_sent_scope_id(&bare_client, "the document-free collection list"),
+        SPACE,
+        "the old client sends the fixture's own scope"
+    );
+    let document_free = take_answer_payload(&bare_client, "the document-free collection list");
     assert_frozen_fixture("document-free-collection-list.json", &document_free);
     drop(bare_client);
 
@@ -7075,11 +7126,13 @@ async fn an_old_client_receives_the_frozen_1a036ae_bytes() {
     // The two knowledge flags and no view flag: this peer never negotiates
     // `spoke-knowledge-view`, so every request below stays on the `1a036ae` path.
     let old_client = connect(&surface, &KNOWLEDGE_CAPABILITIES).await;
-    let dialer = &*old_client.adapter;
+    // The handshake's own frames precede the answer; the fixture is the answer alone.
+    old_client.wire.drain();
+    old_client.wire.drain_sent();
 
-    let dynamic = expect_ok(
+    expect_ok(
         KnowledgeQueryPort::list_knowledge_entries(
-            dialer,
+            &*old_client.adapter,
             &request_scope(
                 SPACE,
                 Some(json!({ "mindcore": { "view_levels": ["l0", "l1"] } })),
@@ -7088,11 +7141,17 @@ async fn an_old_client_receives_the_frozen_1a036ae_bytes() {
         .await,
         "the dynamic-entry list",
     );
+    assert_eq!(
+        take_sent_scope_id(&old_client, "the dynamic-entry list"),
+        SPACE,
+        "the old client sends the fixture's own scope"
+    );
+    let dynamic = take_answer_payload(&old_client, "the dynamic-entry list");
     assert_frozen_fixture("dynamic-entry-list.json", &dynamic);
 
     let outline = expect_ok(
         KnowledgeQueryPort::list_knowledge_entries(
-            dialer,
+            &*old_client.adapter,
             &request_scope(
                 SPACE,
                 Some(json!({ "mindcore": { "view_levels": ["l1"] } })),
@@ -7101,6 +7160,8 @@ async fn an_old_client_receives_the_frozen_1a036ae_bytes() {
         .await,
         "the outline list",
     );
+    take_sent_scope_id(&old_client, "the outline list");
+    take_answer_payload(&old_client, "the outline list");
     let handle = outline
         .iter()
         .find(|entry| entry.entry_id == "spec.brief")
@@ -7117,12 +7178,19 @@ async fn an_old_client_receives_the_frozen_1a036ae_bytes() {
         SPACE,
         Some(json!({ "mindcore": { "view_levels": ["l2"], "span_handles": [handle] } })),
     );
-    let span = expect_ok(
-        dialer
+    expect_ok(
+        old_client
+            .adapter
             .get_knowledge_entry_in_scope("spec.brief", Some(&span_request))
             .await,
         "the one-handle get",
     );
+    assert_eq!(
+        take_sent_scope_id(&old_client, "the one-handle get"),
+        SPACE,
+        "the old client sends the fixture's own scope"
+    );
+    let span = take_answer_payload(&old_client, "the one-handle get");
     assert_frozen_fixture("span-handle-get.json", &span);
 }
 

@@ -1,14 +1,1 @@
-[
-  {
-    "body": {
-      "summary": "what this holder currently holds"
-    },
-    "canonical_name": "ke_carrier's carrier",
-    "entry_id": "ke_carrier",
-    "entry_type": "note",
-    "extensions": {},
-    "revision": 1,
-    "schema_version": 1,
-    "status": "confirmed"
-  }
-]
+[{"body":{"summary":"what this holder currently holds"},"canonical_name":"ke_carrier's carrier","entry_id":"ke_carrier","entry_type":"note","extensions":{},"revision":1,"schema_version":1,"status":"confirmed"}]
