@@ -11167,6 +11167,42 @@ async fn the_retained_rows_keep_their_frozen_1a036ae_bytes() {
     );
     m25_assert_golden("v34-fence-stale.json", &stale_body, "V34's stale fence");
 
+    // Post-stale state proof, not a golden: the refusal wrote nothing. D is still at revision 2
+    // and its history has no third version.
+    let after_stale = expect_ok(
+        session
+            .adapter
+            .get_knowledge_entry_in_scope("spec.d", Some(&request_scope(SPACE, None)))
+            .await,
+        "V34's post-stale read of D",
+    );
+    assert_eq!(
+        after_stale.revision,
+        Some(2),
+        "V34: D stays at revision 2 after the stale refusal"
+    );
+    m25_take_answer(&session, "V34 post-stale get");
+    let third = expect_reject(
+        session
+            .adapter
+            .invoke_tool(
+                mindcore_runtime::tools::KNOWLEDGE_HISTORY_GET,
+                json!({
+                    "scope_id": SPACE,
+                    "document_ref": { "collection": COLLECTION, "entry_id": "spec.d" },
+                    "revision": 3,
+                }),
+            )
+            .await,
+        "V34's third-version history read",
+    );
+    assert_eq!(
+        third.code,
+        SpokeRejectCode::NotFound,
+        "V34: no third version of spec.d exists"
+    );
+    m25_take_answer(&session, "V34 post-stale history");
+
     let fence_sibling = session
         .adapter
         .put_knowledge_entry_in_scope(
