@@ -17,6 +17,19 @@ export interface CreateMindOptions {
   displayName?: string;
 }
 
+/**
+ * The host-trusted configuration an authenticated client opens with: the authority root the
+ * tenant's database and repository live under, the principal every call admits, and the tenant
+ * it belongs to. No later call selects any of them.
+ */
+export interface AuthenticatedClientOptions {
+  authorityRoot: string;
+  callerId: string;
+  tenant: string;
+  /** Journal root `review` publishes under. Absent: `review` refuses `INVALID_INPUT`. */
+  journalDir?: string;
+}
+
 export interface MindInfo {
   id: string;
   displayName: string | null;
@@ -470,6 +483,8 @@ export declare class MindcoreClient {
   private constructor(handle: object);
   /** Open the one store file this client serves. */
   static open(options: MindcoreClientOptions): Promise<MindcoreClient>;
+  /** Open a client admitted by the host-supplied principal and served from its tenant. */
+  static openAuthenticated(options: AuthenticatedClientOptions): Promise<MindcoreClient>;
   createMind(options?: CreateMindOptions): Promise<MindView>;
   listMinds(): Promise<MindInfo[]>;
   getMind(id: string): Promise<MindView>;

@@ -108,6 +108,14 @@ export class MindcoreClient {
     return new MindcoreClient(settle(await binding.openClient(options)));
   }
 
+  /**
+   * Open a client whose every Mind is admitted by the host-supplied principal and served from
+   * that principal's tenant. The authority root and tenant are host configuration, named once.
+   */
+  static async openAuthenticated(options) {
+    return new MindcoreClient(settle(await binding.openAuthenticatedClient(options)));
+  }
+
   async createMind(options = {}) {
     return new MindView(settle(await binding.clientCreateMind(this.#handle, options)));
   }

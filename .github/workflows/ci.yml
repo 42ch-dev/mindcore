@@ -122,7 +122,10 @@ jobs:
           SQLX_OFFLINE: "true"
         run: |
           cargo build --locked -p mindcore-binding
-          node --test bindings/node/test.mjs
+          # The Node suite's generated-type conformance check requires these devDependencies and
+          # fails, rather than skips, when either is absent.
+          npm install --prefix bindings/node --no-package-lock --no-audit --no-fund
+          npm test --prefix bindings/node
 
   corpus:
     runs-on: ubuntu-latest

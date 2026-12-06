@@ -559,12 +559,72 @@ describe('the scoped binding face', () => {
     );
   });
 
-  it('mirrors the generated SPOKE 0.20 wire types', (context) => {
+  it('serves one tenant through a host-trusted authenticated client', async () => {
+    // The host names the authority root, the principal and the tenant once, at open. Every Mind
+    // the client opens is then admitted by that principal and served from that tenant.
+    const client = await MindcoreClient.openAuthenticated({
+      authorityRoot: scratchDirectory('mindcore-authority-'),
+      callerId: CALLER,
+      tenant: 'acme',
+      journalDir: join(root, 'authenticated-journal'),
+    });
+    const first = await client.createMind({ id: 'scoped_a', displayName: 'A' });
+    const second = await client.createMind({ id: 'scoped_b', displayName: 'B' });
+
+    const listedFirst = await first.knowledgeViewList(['l0']);
+    const listedSecond = await second.knowledgeViewList(['l0']);
+    assert.deepEqual(
+      listedFirst.map((entry) => entry.entry_id),
+      ['v1:scoped_a:ke_carrier'],
+      'the standard list speaks the opaque v1 id of this Mind',
+    );
+    assert.deepEqual(
+      listedSecond.map((entry) => entry.entry_id),
+      ['v1:scoped_b:ke_carrier'],
+      'the second Mind answers its own id for the same local carrier',
+    );
+
+    const view = await first.knowledgeView(listedFirst[0].entry_id, ['l0']);
+    assert.equal(view.entry_id, 'v1:scoped_a:ke_carrier');
+    assert.equal(typeof view.revision, 'number');
+
+    // The other Mind's id is the facade's named refusal: no scope matches it, and the binding
+    // neither rewrites nor strips it.
+    await assert.rejects(
+      () => first.knowledgeView(listedSecond[0].entry_id, ['l0']),
+      (error) => {
+        assert.ok(error instanceof MindcoreError);
+        assert.equal(error.code, 'INVALID_INPUT');
+        assert.deepEqual(error.details, {
+          field: 'entry_id',
+          reason: 'ENTRY_ID_SCOPE_MISMATCH',
+        });
+        return true;
+      },
+    );
+
+    // An authorized lookup of a request id nobody wrote is the decider's `unknown`.
+    const receipt = await first.knowledgeWriteReceipt({ request_id: 'never-written' });
+    assert.equal(receipt.request_id, 'never-written');
+    assert.equal(receipt.state, 'unknown');
+    assert.deepEqual(receipt.outcomes, []);
+
+    // The old direct-store reads keep answering on the same authenticated handle.
+    const carrier = await first.knowledgeGet('ke_carrier');
+    assert.equal(carrier.entry_id, 'ke_carrier');
+    assert.deepEqual(
+      (await first.knowledgeList()).map((entry) => entry.entry_id),
+      ['ke_carrier'],
+    );
+  });
+
+  it('mirrors the generated SPOKE 0.20 wire types', () => {
     const compiler = conformanceCompiler();
-    if (!compiler) {
-      context.skip('install bindings/node devDependencies to run the type conformance check');
-      return;
-    }
+    assert.ok(
+      compiler,
+      'the generated-type conformance check requires bindings/node devDependencies; ' +
+        'install them with `npm install` before running this suite',
+    );
     const here = dirname(fileURLToPath(import.meta.url));
     const checked = spawnSync(
       process.execPath,
