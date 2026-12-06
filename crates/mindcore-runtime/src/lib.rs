@@ -703,12 +703,28 @@ fn no_peer_only_admission(_peer_id: &str) -> SpokeResult<(Principal, Scope)> {
 pub struct SessionPorts {
     ports: Arc<dyn RemoteServePorts + Send + Sync>,
     negotiation: Arc<SessionNegotiation>,
+    /// The session's concrete scoped entry, so the host's per-session invoke gate can complete
+    /// the request whose signed response it just sent.
+    scoped: Option<Arc<ScopedKnowledge>>,
 }
 
 impl SessionPorts {
     /// The negotiation handle the host binds to this connection's `ConnectResponder`.
     pub fn negotiation(&self) -> &Arc<SessionNegotiation> {
         &self.negotiation
+    }
+
+    /// Complete the knowledge request whose signed response (or refusal) the host just sent:
+    /// clear its view routing bit and every transient catalog it still holds.
+    ///
+    /// The pinned 0.20 responder gives the host no completion callback, so the daemon's
+    /// per-session invoke gate calls this after the matching response send and before it
+    /// releases the session permit (`standard-cohort.md` §3.4). A session with no knowledge face
+    /// has nothing to complete.
+    pub fn finish_request(&self) {
+        if let Some(scoped) = &self.scoped {
+            scoped.finish_request();
+        }
     }
 }
 
@@ -992,6 +1008,7 @@ impl MindcoreSurface {
             return SessionPorts {
                 ports: Arc::clone(&self.memory_ports),
                 negotiation,
+                scoped: None,
             };
         };
         let port = knowledge_port(&faces.tenants, &faces.repos, &faces.routed);
@@ -999,6 +1016,7 @@ impl MindcoreSurface {
             Arc::clone(&port),
             Arc::clone(&negotiation),
         ));
+        let gate_scoped = Arc::clone(&scoped);
         let store: Arc<dyn ScopedKnowledgePort + Send + Sync> = scoped.clone();
         let knowledge = scoped_knowledge(
             store,
@@ -1041,6 +1059,7 @@ impl MindcoreSurface {
                 adoption,
             }),
             negotiation,
+            scoped: Some(gate_scoped),
         }
     }
 

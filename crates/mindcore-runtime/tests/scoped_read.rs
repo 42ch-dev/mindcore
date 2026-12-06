@@ -32,14 +32,13 @@ use mindcore_sqlite::{
 };
 use spoke_operations::{
     hydrate_knowledge, orchestrate_assemble_with_view, AssembleCapabilities, FindingPort,
-    HostManifestPort, KnowledgeEntryPort, KnowledgeQueryPort, RelationPort, RuleQueryPort,
-    ScopeQueryPort, ScopedKnowledgePort, SpokeReject, SpokeRejectCode, SpokeResult,
+    HostManifestPort, KnowledgeEntryPort, KnowledgeQueryPort, KnowledgeViewPort, RelationPort,
+    RuleQueryPort, ScopeQueryPort, ScopedKnowledgePort, SpokeReject, SpokeRejectCode, SpokeResult,
 };
-use spoke_schemas::data::assemble_packet::{AssembleEntry, AssembleEntryLayersItem};
 use spoke_schemas::data::knowledge_view::KnowledgeViewEntryLayersItem;
 use spoke_schemas::{
-    AssembleRequest, ExtensionKey, Finding, HostCapabilityManifest, KnowledgeEntry,
-    KnowledgeViewRequest, Principal, Relation, Rule, Scope, TimelineEvent,
+    AssembleRequest, AssembleResponse, ExtensionKey, Finding, HostCapabilityManifest,
+    KnowledgeEntry, KnowledgeViewRequest, Principal, Relation, Rule, Scope, TimelineEvent,
 };
 
 const TENANT: &str = "acme";
@@ -213,6 +212,35 @@ impl Harness {
             "the document's disclosure record",
         );
         tx.commit().await.expect("commit the row");
+        expect_ok(
+            catch_up_collection(&self.pool, self.store.as_ref(), &collection).await,
+            "the projection walk",
+        );
+    }
+
+    /// Publish and project one new revision of an existing document (the disclosure row stays).
+    async fn publish_update(&self, mind: &str, entry_id: &str, body: &str, base: u64) {
+        let collection = knowledge_collection_of(&MindId::new(mind));
+        let document = DocumentRef {
+            collection: collection.clone(),
+            entry_id: entry_id.to_owned(),
+        };
+        let attempt = self.store.begin_attempt().await.expect("an attempt");
+        let staged = self
+            .store
+            .stage(StageRequest {
+                document: &document,
+                path: &format!("docs/{entry_id}.md"),
+                bytes: body.as_bytes(),
+                expected_base: Some(base),
+                attempt: &attempt,
+            })
+            .await
+            .expect("a staged update");
+        self.store
+            .publish(&attempt, &staged)
+            .await
+            .expect("a published update");
         expect_ok(
             catch_up_collection(&self.pool, self.store.as_ref(), &collection).await,
             "the projection walk",
@@ -474,6 +502,377 @@ async fn the_standard_list_is_sorted_by_v1_id() {
         ],
         "sorted by v1 id, ASCII ascending"
     );
+}
+
+/// Fix 2: an L0 request builds and publishes no L1 catalog. A later L1 request does, and its pin
+/// answers the catalog port by re-reading the pinned document, never by retaining section text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_l0_request_builds_no_catalog() {
+    let harness = Harness::open().await;
+    let scoped = Arc::new(harness.scoped());
+    let scope = harness.scope(MIND);
+    let doc = v1(MIND, ENTRY);
+    let face = KnowledgeViewFace::new(scoped.clone());
+
+    expect_ok(scoped.list(&scope, view(&["l0"])).await, "the l0 list");
+    let reject = expect_reject(
+        face.get_knowledge_view_section_catalog(&doc, 1).await,
+        "an L0 request issues no catalog",
+    );
+    assert_eq!(reject.code, SpokeRejectCode::KnowledgeEntryNotFound);
+
+    expect_ok(
+        scoped.list(&scope, view(&["l0", "l1"])).await,
+        "the l1 list",
+    );
+    let catalog = expect_ok(
+        face.get_knowledge_view_section_catalog(&doc, 1).await,
+        "the issued pin's catalog",
+    );
+    assert_eq!(catalog.sections.len(), compiled_sections(BODY).len());
+}
+
+/// Fix 2: a request whose projection fails after successful preparation publishes nothing from
+/// it, and an older pin still hydrates its own pinned bytes. The broken document is a valid
+/// published head whose empty section heading the standard projector refuses, so every catalog
+/// was built before the failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_list_projection_publishes_nothing_and_keeps_old_pins() {
+    let harness = Harness::open().await;
+    let scoped = Arc::new(harness.scoped());
+    let scope = harness.scope(MIND);
+    let principal = harness.principal();
+    let face = KnowledgeHydrationFace::new(scoped.clone());
+    let catalog_face = KnowledgeViewFace::new(scoped.clone());
+    let doc = v1(MIND, ENTRY);
+
+    let first = expect_ok(
+        scoped.view(&scope, &doc, view(&["l0", "l1"])).await,
+        "the pinned v1 get",
+    );
+    let first_handle = first.outline.clone().expect("the v1 outline")[0].clone();
+
+    // Two heads sort after the issued document and before the broken one: the valid `zy-valid`
+    // is never issued before this list, so its absent key proves the whole list published
+    // nothing even though its own projection succeeded.
+    harness
+        .publish_document(
+            MIND,
+            "zy-valid.doc",
+            "---\ncanonical_path: docs/zy-valid.md\nsummary: a valid document\n---\n\n\
+             # valid\n\n## alpha {#alpha kind=policy}\n\nvalid text\n",
+        )
+        .await;
+    harness
+        .publish_document(
+            MIND,
+            "zz-broken.doc",
+            "---\ncanonical_path: docs/zz-broken.md\nsummary: the broken document\n---\n\n\
+             # broken\n\n## {#blank kind=policy}\n\nbroken text\n",
+        )
+        .await;
+    let valid = v1(MIND, "zy-valid.doc");
+    let broken = v1(MIND, "zz-broken.doc");
+    let reject = expect_reject(
+        scoped.list(&scope, view(&["l0", "l1"])).await,
+        "the list with one unprojectable document",
+    );
+    assert_eq!(reject.code, SpokeRejectCode::InvalidPacketInput);
+    let details = reject.details.expect("the projector's named field");
+    assert_eq!(details["field"], json!("label"));
+
+    // Nothing from the failed request was published: the previously unissued valid document and
+    // the broken document both keep no pin.
+    for entry in [&valid, &broken] {
+        let reject = expect_reject(
+            catalog_face
+                .get_knowledge_view_section_catalog(entry, 1)
+                .await,
+            "the failed request's key",
+        );
+        assert_eq!(reject.code, SpokeRejectCode::KnowledgeEntryNotFound);
+    }
+
+    // The v1 pin still hydrates its pinned bytes.
+    let served = expect_ok(
+        hydrate_knowledge(
+            &face,
+            &principal,
+            &scope,
+            &json!({ "handles": [serde_json::to_value(&first_handle).expect("serializes")] }),
+        )
+        .await,
+        "the old pin",
+    );
+    assert_eq!(served.spans.len(), 1);
+    assert_eq!(served.spans[0].text, compiled_sections(BODY)[0].1);
+}
+
+/// Fix 2: the catalog port consumes each catalog it returns, so a completed request holds no
+/// catalog text: after the last one the active slot is empty, and `finish_request` clears the
+/// transient request a wire store call leaves behind (L0 included).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_catalog_port_consumes_catalogs_and_finish_request_clears_the_request() {
+    let harness = Harness::open().await;
+    let scope = harness.scope(MIND);
+    let doc = v1(MIND, ENTRY);
+    let carrier = v1(MIND, CARRIER_ENTRY_ID);
+
+    // A single-entry get: the triggering catalog is consumed before the request is restored and
+    // nothing remains active. A non-document entry has no pin, so a second ask cannot answer.
+    let single = Arc::new(harness.scoped());
+    single.begin_request();
+    single.note_view_request();
+    let served = expect_ok(
+        single.get_scoped_knowledge_entry(&scope, &carrier).await,
+        "the wire carrier get",
+    );
+    assert_eq!(served.entry_id, carrier);
+    let catalog = expect_ok(
+        single.issued_catalog(&carrier, 1).await,
+        "the single get's catalog",
+    );
+    assert!(catalog.sections.is_empty());
+    let reject = expect_reject(
+        single.issued_catalog(&carrier, 1).await,
+        "the consumed single-get catalog",
+    );
+    assert_eq!(reject.code, SpokeRejectCode::KnowledgeEntryNotFound);
+
+    // A multi-entry list: the document's catalog is built, published and consumed; the carrier's
+    // still-unconsumed catalog stays until it is asked for, and the slot empties with the last
+    // one. The document still answers afterwards by re-reading its compact pin.
+    let list = Arc::new(harness.scoped());
+    list.begin_request();
+    list.note_view_request();
+    let listed = expect_ok(
+        list.list_scoped_knowledge_entries(&scope).await,
+        "the wire l1 list",
+    );
+    assert!(listed.iter().any(|entry| entry.entry_id == doc));
+    let sections = expect_ok(
+        list.issued_catalog(&doc, 1).await,
+        "the list's document catalog",
+    );
+    assert_eq!(sections.sections.len(), compiled_sections(BODY).len());
+    let empty = expect_ok(
+        list.issued_catalog(&carrier, 1).await,
+        "the list's carrier catalog",
+    );
+    assert!(empty.sections.is_empty());
+    let reject = expect_reject(
+        list.issued_catalog(&carrier, 1).await,
+        "the consumed list catalogs",
+    );
+    assert_eq!(reject.code, SpokeRejectCode::KnowledgeEntryNotFound);
+    let rebuilt = expect_ok(
+        list.issued_catalog(&doc, 1).await,
+        "the compact pin's catalog",
+    );
+    assert_eq!(rebuilt.sections.len(), compiled_sections(BODY).len());
+
+    // A wire L0 store call leaves a transient prepared request but builds and publishes nothing;
+    // only the catalog port would build one. Finishing the request clears it, so the port has
+    // neither a lazy entry nor a pin to answer with.
+    let transient = harness.scoped();
+    transient.begin_request();
+    transient.note_view_request();
+    expect_ok(
+        transient.list_scoped_knowledge_entries(&scope).await,
+        "the wire l0 list",
+    );
+    let lazily_built = expect_ok(
+        transient.issued_catalog(&doc, 1).await,
+        "the transient l0 request",
+    );
+    assert_eq!(lazily_built.sections.len(), compiled_sections(BODY).len());
+
+    let finished = harness.scoped();
+    finished.begin_request();
+    finished.note_view_request();
+    expect_ok(
+        finished.list_scoped_knowledge_entries(&scope).await,
+        "the wire l0 list",
+    );
+    finished.finish_request();
+    let reject = expect_reject(
+        finished.issued_catalog(&doc, 1).await,
+        "the finished l0 request",
+    );
+    assert_eq!(reject.code, SpokeRejectCode::KnowledgeEntryNotFound);
+}
+
+/// Fix 2: an L1 list answers its catalog callbacks in the sorted answer order. A non-document
+/// entry consumed before a deferred document must not discard the request, so a fresh session
+/// serves every entry with no `KNOWLEDGE_ENTRY_NOT_FOUND`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fresh_wire_list_serves_a_note_before_a_document_in_sorted_callback_order() {
+    let harness = Harness::open_empty().await;
+    harness.seed_note(MIND, "a-note").await;
+    harness.publish_document(MIND, "b-doc", THIRD_BODY).await;
+    let scope = harness.scope(MIND);
+    let scoped = Arc::new(harness.scoped());
+    scoped.begin_request();
+    scoped.note_view_request();
+
+    let listed = expect_ok(
+        scoped.list_scoped_knowledge_entries(&scope).await,
+        "the fresh wire l1 list",
+    );
+    assert_eq!(
+        listed
+            .iter()
+            .map(|entry| entry.entry_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            v1(MIND, "a-note"),
+            v1(MIND, "b-doc"),
+            v1(MIND, CARRIER_ENTRY_ID),
+        ],
+        "the answer is sorted by v1 id"
+    );
+
+    // The responder asks for each entry's catalog in the answer's own order.
+    for entry in &listed {
+        let revision = entry.revision.expect("a pinned revision");
+        let catalog = expect_ok(
+            scoped.issued_catalog(&entry.entry_id, revision).await,
+            "each sorted catalog callback",
+        );
+        if entry.entry_id == v1(MIND, "b-doc") {
+            assert_eq!(
+                catalog.sections.len(),
+                compiled_sections(THIRD_BODY).len(),
+                "the document callback still finds its deferred catalog"
+            );
+        } else {
+            assert!(
+                catalog.sections.is_empty(),
+                "a non-document entry carries an empty catalog"
+            );
+        }
+    }
+
+    // Every entry was consumed, so the request is empty: the note has no pin, and the document
+    // answers from its compact pin.
+    let reject = expect_reject(
+        scoped.issued_catalog(&v1(MIND, "a-note"), 1).await,
+        "the consumed note catalog",
+    );
+    assert_eq!(reject.code, SpokeRejectCode::KnowledgeEntryNotFound);
+    let rebuilt = expect_ok(
+        scoped.issued_catalog(&v1(MIND, "b-doc"), 1).await,
+        "the document's compact pin",
+    );
+    assert_eq!(rebuilt.sections.len(), compiled_sections(THIRD_BODY).len());
+}
+
+/// Fix 2: a later revision never replaces an old pin; both hydrate their own pinned bytes by
+/// re-reading the pinned document.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_old_pin_hydrates_after_a_new_revision() {
+    let harness = Harness::open().await;
+    let scoped = Arc::new(harness.scoped());
+    let scope = harness.scope(MIND);
+    let principal = harness.principal();
+    let face = KnowledgeHydrationFace::new(scoped.clone());
+    let doc = v1(MIND, ENTRY);
+
+    let first = expect_ok(
+        scoped.view(&scope, &doc, view(&["l0", "l1"])).await,
+        "the v1 get",
+    );
+    let first_handle = first.outline.clone().expect("the v1 outline")[1].clone();
+
+    harness.publish_update(MIND, ENTRY, SECOND_BODY, 1).await;
+    let second = expect_ok(
+        scoped.view(&scope, &doc, view(&["l0", "l1"])).await,
+        "the v2 get",
+    );
+    assert_eq!(second.revision, 2);
+    let second_handle = second.outline.clone().expect("the v2 outline")[1].clone();
+
+    for (handle, expected) in [
+        (&first_handle, compiled_sections(BODY)[1].1.clone()),
+        (&second_handle, compiled_sections(SECOND_BODY)[1].1.clone()),
+    ] {
+        let served = expect_ok(
+            hydrate_knowledge(
+                &face,
+                &principal,
+                &scope,
+                &json!({ "handles": [serde_json::to_value(handle).expect("serializes")] }),
+            )
+            .await,
+            "the pinned handle",
+        );
+        assert_eq!(served.spans.len(), 1);
+        assert_eq!(served.spans[0].text, expected);
+    }
+}
+
+/// Fix 2: over the per-session handle bound the whole L1 request refuses with the named budget
+/// reason, publishes nothing and never evicts the old pins.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_issuance_budget_refuses_new_issuance_and_keeps_old_pins() {
+    let harness = Harness::open().await;
+    let scoped = Arc::new(harness.scoped());
+    let scope = harness.scope(MIND);
+    let principal = harness.principal();
+    let face = KnowledgeHydrationFace::new(scoped.clone());
+    let catalog_face = KnowledgeViewFace::new(scoped.clone());
+    let doc = v1(MIND, ENTRY);
+
+    let first = expect_ok(
+        scoped.view(&scope, &doc, view(&["l0", "l1"])).await,
+        "the baseline get",
+    );
+    let first_handle = first.outline.clone().expect("the baseline outline")[0].clone();
+
+    // One document with more sections than the session's compact-handle bound.
+    let mut body = String::from(
+        "---\ncanonical_path: docs/huge.md\nsummary: the huge document\n---\n\n# Huge\n\n",
+    );
+    for index in 0..16_385 {
+        body.push_str(&format!(
+            "## s{index} {{#s{index} kind=policy}}\n\ntext {index}\n\n"
+        ));
+    }
+    harness.publish_document(MIND, "huge.doc", &body).await;
+    let huge = v1(MIND, "huge.doc");
+
+    let reject = expect_reject(
+        scoped.view(&scope, &huge, view(&["l0", "l1"])).await,
+        "the over-budget get",
+    );
+    assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
+    let details = reject.details.expect("the named budget refusal");
+    assert_eq!(details["field"], json!("knowledge_view"));
+    assert_eq!(details["reason"], json!("SESSION_ISSUANCE_BUDGET"));
+
+    // Nothing from the refused request was published, and the old pin is intact.
+    let reject = expect_reject(
+        catalog_face
+            .get_knowledge_view_section_catalog(&huge, 1)
+            .await,
+        "the refused request's key",
+    );
+    assert_eq!(reject.code, SpokeRejectCode::KnowledgeEntryNotFound);
+    let served = expect_ok(
+        hydrate_knowledge(
+            &face,
+            &principal,
+            &scope,
+            &json!({ "handles": [serde_json::to_value(&first_handle).expect("serializes")] }),
+        )
+        .await,
+        "the old pin after the budget refusal",
+    );
+    assert_eq!(served.spans.len(), 1);
+    assert_eq!(served.spans[0].text, compiled_sections(BODY)[0].1);
+
+    // L0 is unaffected: it issues no handles.
+    expect_ok(scoped.list(&scope, view(&["l0"])).await, "the l0 list");
 }
 
 /// I1: a document with no admitted/disclosed card answers absent on every standard path, and
@@ -911,10 +1310,72 @@ async fn a_standard_view_retires_the_primary_carriers_and_refuses_mixing() {
         "an old client's collection-qualified get",
     );
     assert_eq!(qualified.entry_id, ENTRY);
+
+    // A present empty retired member is still the retired primary spelling on both standard
+    // operations, even though it carries no layer or handle.
+    for member in ["view_levels", "span_handles"] {
+        let empty = carrier_scope(harness.scope(MIND), member, json!([]));
+        scoped.note_view_request();
+        let reject = expect_reject(
+            ScopedKnowledgePort::list_scoped_knowledge_entries(&scoped, &empty).await,
+            "a standard list with an empty retired member",
+        );
+        assert_eq!(reject.code, SpokeRejectCode::InvalidInput, "{member}");
+        assert_eq!(
+            reject.details.expect("the named refusal")["reason"],
+            json!("VIEW_CARRIER_RETIRED"),
+            "{member}"
+        );
+        scoped.note_view_request();
+        let reject = expect_reject(
+            ScopedKnowledgePort::get_scoped_knowledge_entry(&scoped, &empty, ENTRY).await,
+            "a standard get with an empty retired member",
+        );
+        assert_eq!(reject.code, SpokeRejectCode::InvalidInput, "{member}");
+        assert_eq!(
+            reject.details.expect("the named refusal")["reason"],
+            json!("VIEW_CARRIER_RETIRED"),
+            "{member}"
+        );
+    }
+}
+
+/// The committed `1a036ae`-cohort fixtures: the same convention the signed loopback reads.
+const M25_CONFORMANCE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../mindcore-spoke/tests/fixtures/m25/conformance"
+);
+/// V21's golden: one `AssembleResponse` success packet from the standard path.
+const V21_GOLDEN: &str = "v21-standard-assemble-packet.json";
+
+fn m25_golden(name: &str) -> Vec<u8> {
+    std::fs::read(std::path::Path::new(M25_CONFORMANCE).join(name))
+        .unwrap_or_else(|error| panic!("read the {name} fixture: {error}"))
+}
+
+/// The recorded packet with the one member every assemble mints replaced, so a live response is
+/// comparable with the golden. Nothing else is normalized.
+fn masked_packet(response: &AssembleResponse) -> Value {
+    let mut value = serde_json::to_value(response).expect("the assemble response serializes");
+    let path = if value.get("packet").is_some_and(Value::is_object) {
+        "/packet"
+    } else {
+        ""
+    };
+    let Some(packet) = value.pointer_mut(path).and_then(Value::as_object_mut) else {
+        panic!("the assemble packet is an object");
+    };
+    assert!(
+        packet.contains_key("packet_id"),
+        "the assemble packet names itself"
+    );
+    packet.insert("packet_id".to_owned(), json!("<minted>"));
+    value
 }
 
 /// V21: the standard assemble packet is proven with a test-only minimal baseline port over the
-/// issued catalog; the runtime never composes or serves that baseline.
+/// issued catalog; the runtime never composes or serves that baseline, and the served packet is
+/// the committed `AssembleResponse` golden modulo its minted packet id.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_standard_assemble_packet_is_proven_without_a_served_baseline() {
     let harness = Harness::open().await;
@@ -971,8 +1432,8 @@ async fn the_standard_assemble_packet_is_proven_without_a_served_baseline() {
         .await,
         "the standard assemble packet",
     );
-    let packet = match served {
-        spoke_schemas::AssembleResponse::Variant0 { packet, .. } => packet,
+    let packet = match &served {
+        AssembleResponse::Variant0 { packet, .. } => packet,
         other => panic!("the assemble answered an error: {other:?}"),
     };
     let assembled = packet
@@ -980,22 +1441,63 @@ async fn the_standard_assemble_packet_is_proven_without_a_served_baseline() {
         .iter()
         .find(|candidate| candidate.entry_id.as_str() == identity)
         .expect("the document reaches the packet");
-    let decoded: AssembleEntry =
-        serde_json::from_value(serde_json::to_value(assembled).expect("serializes"))
-            .expect("the packet entry decodes as AssembleEntry");
     assert_eq!(
-        decoded.layers,
-        Some(vec![
-            AssembleEntryLayersItem::L0,
-            AssembleEntryLayersItem::L1
-        ])
+        serde_json::to_value(&assembled.layers).expect("serializes"),
+        json!(["l0", "l1"]),
+        "V21: the packet entry carries both layers"
     );
     assert_eq!(
-        decoded.outline.as_ref().map(|outline| outline.len()),
+        assembled.outline.as_ref().map(|outline| outline.len()),
         Some(compiled_sections(BODY).len())
     );
-    assert_eq!(decoded.revision, Some(1));
-    assert_eq!(decoded.summary.as_deref(), Some("the cohort document"));
+    assert_eq!(assembled.revision, Some(1));
+    assert_eq!(assembled.summary.as_deref(), Some("the cohort document"));
+
+    let golden: AssembleResponse =
+        serde_json::from_slice(&m25_golden(V21_GOLDEN)).expect("V21's golden decodes");
+    assert_eq!(
+        masked_packet(&served),
+        masked_packet(&golden),
+        "V21: the served packet is the committed golden"
+    );
+}
+
+/// V21 as generated DTOs: the committed golden's bytes decode with the pinned types, its
+/// `AssembleEntry` members are verified, and it re-encodes byte for byte.
+#[test]
+fn assemble_packet_golden_round_trips_through_generated_types() {
+    let bytes = m25_golden(V21_GOLDEN);
+    let response: AssembleResponse =
+        serde_json::from_slice(&bytes).expect("V21's golden decodes as AssembleResponse");
+    let packet = match &response {
+        AssembleResponse::Variant0 { packet, extensions } => {
+            assert!(extensions.is_none(), "V21: the bare success packet");
+            packet
+        }
+        other => panic!("V21's golden is a success packet: {other:?}"),
+    };
+    assert!(!packet.packet_id.is_empty(), "the packet names itself");
+    let document = packet
+        .entries
+        .iter()
+        .find(|entry| entry.entry_id == v1(MIND, ENTRY))
+        .expect("the document reaches the golden packet");
+    assert_eq!(
+        serde_json::to_value(&document.layers).expect("serializes"),
+        json!(["l0", "l1"]),
+        "V21: the golden entry carries both layers"
+    );
+    assert_eq!(
+        document.outline.as_ref().map(|outline| outline.len()),
+        Some(compiled_sections(BODY).len())
+    );
+    assert_eq!(document.revision, Some(1));
+    assert_eq!(document.summary.as_deref(), Some("the cohort document"));
+    assert_eq!(
+        serde_json::to_vec(&response).expect("V21 re-encodes"),
+        bytes,
+        "V21's golden re-encodes byte for byte"
+    );
 }
 
 /// A minimal baseline port for V21: only the two reads assemble uses, and every other family
