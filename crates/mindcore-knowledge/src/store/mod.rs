@@ -54,6 +54,9 @@ pub use objects::reads;
 #[cfg(test)]
 use objects::ReadTally;
 pub use objects::{read_attribution, Attribution, Dependency};
+// The v1 standard-id codec applies the ref byte map under its own wire bounds; both halves
+// stay crate-private so no consumer can reach the ref-name encoder or its 64-byte rule.
+pub(crate) use refs::{dec, encode_bytes};
 pub use refs::{operation_id, operation_of, OperationId};
 
 pub use recovery::SettledRecord;

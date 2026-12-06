@@ -603,3 +603,65 @@ async fn a_refusal_names_no_caller() {
         );
     }
 }
+
+/// Critical 2's gate distinguishes the two retired primary spellings from the retained
+/// collection-qualified read: a negotiating peer retires `view_levels`, never `document_ref`.
+#[test]
+fn the_retirement_gate_holds_only_the_primary_spellings() {
+    use mindcore_spoke::{retired_primary_carrier, VIEW_CARRIER_RETIRED};
+
+    let clean: Scope =
+        serde_json::from_value(json!({ "scope_id": MIND })).expect("scope JSON matches the schema");
+    assert!(retired_primary_carrier(&clean).is_none());
+    let qualified: Scope = serde_json::from_value(json!({
+        "scope_id": MIND,
+        "extensions": { "mindcore": { "document_ref": { "collection": "c", "entry_id": "e" } } },
+    }))
+    .expect("scope JSON matches the schema");
+    assert!(
+        retired_primary_carrier(&qualified).is_none(),
+        "the collection-qualified extension is retained"
+    );
+    // R2: the qualified layered read/span keeps its extension path even beside a primary layer
+    // or span selection; only a primary spelling retires.
+    let qualified_layers: Scope = serde_json::from_value(json!({
+        "scope_id": MIND,
+        "extensions": { "mindcore": {
+            "document_ref": { "collection": "c", "entry_id": "e" },
+            "view_levels": ["l0", "l1"],
+        } },
+    }))
+    .expect("scope JSON matches the schema");
+    assert!(
+        retired_primary_carrier(&qualified_layers).is_none(),
+        "a collection-qualified layered read is retained"
+    );
+    let qualified_spans: Scope = serde_json::from_value(json!({
+        "scope_id": MIND,
+        "extensions": { "mindcore": {
+            "document_ref": { "collection": "c", "entry_id": "e" },
+            "span_handles": [{
+                "document": { "collection": "c", "entry_id": "e" },
+                "version": 1,
+                "section": "s",
+                "span": { "start": 0, "end": 5 },
+                "span_digest": "abc",
+            }],
+        } },
+    }))
+    .expect("scope JSON matches the schema");
+    assert!(
+        retired_primary_carrier(&qualified_spans).is_none(),
+        "a collection-qualified span read is retained"
+    );
+    let hinted: Scope = serde_json::from_value(json!({
+        "scope_id": MIND,
+        "extensions": { "mindcore": { "view_levels": ["l0"] } },
+    }))
+    .expect("scope JSON matches the schema");
+    let reject = retired_primary_carrier(&hinted).expect("the retired primary spelling");
+    assert_eq!(
+        reject.details.expect("the named refusal")["reason"],
+        json!(VIEW_CARRIER_RETIRED)
+    );
+}

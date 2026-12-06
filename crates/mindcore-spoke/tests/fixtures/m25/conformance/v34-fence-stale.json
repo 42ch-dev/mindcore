@@ -1,0 +1,1 @@
+{"code":"STORED_REVISION_STALE","details":{"entry_id":"spec.d","expectedBaseRevision":1,"storeRevision":2},"extensions":{},"message":"Store revision 2 does not match expected base 1"}
