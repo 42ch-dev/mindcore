@@ -265,7 +265,7 @@ mod tests {
     /// absent-prefix `Bare` answer still wins over the length check.
     #[test]
     fn an_overlength_value_is_malformed_only_after_the_prefix() {
-        let bare = "x".repeat(MAX_ENCODED);
+        let bare = "x".repeat(MAX_ENCODED + 1);
         assert_eq!(decode(&bare), Err(Error::Bare));
 
         let prefixed = format!("v1:{}", "a".repeat(MAX_ENCODED));

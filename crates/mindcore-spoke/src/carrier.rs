@@ -118,6 +118,11 @@ pub struct Request {
     pub span_handles: Vec<SectionHandle>,
     pub document_ref: Option<DocumentRef>,
     pub outline_cursor: Option<OutlineCursorRequest>,
+    /// The scope named `view_levels`, even as an empty array: the retired primary spelling is a
+    /// member's presence, not its content.
+    view_levels_present: bool,
+    /// The scope named `span_handles`, even as an empty array.
+    span_handles_present: bool,
 }
 
 /// A resume request for one document's truncated outline: the document, the version its handles
@@ -150,8 +155,14 @@ impl Request {
         let mut request = Self::default();
         for (member, value) in namespace {
             match member.as_str() {
-                VIEW_LEVELS => request.view_levels = layers(value)?,
-                SPAN_HANDLES => request.span_handles = handles(value)?,
+                VIEW_LEVELS => {
+                    request.view_levels = layers(value)?;
+                    request.view_levels_present = true;
+                }
+                SPAN_HANDLES => {
+                    request.span_handles = handles(value)?;
+                    request.span_handles_present = true;
+                }
                 DOCUMENT_REF => request.document_ref = Some(document_ref(value)?),
                 OUTLINE_CURSOR => request.outline_cursor = Some(outline_cursor(value)?),
                 other => {
@@ -167,13 +178,18 @@ impl Request {
 
     /// The one classification of this request: `Qualified` outranks `Continuation`, which outranks
     /// `RetiredPrimary`, so a continuation that also names `l1` stays a continuation and a
-    /// qualified read never retires.
+    /// qualified read never retires. A retired spelling counts by membership, so a present empty
+    /// `view_levels` or `span_handles` array still retires.
     pub fn class(&self) -> CarrierClass {
         if self.document_ref.is_some() {
             CarrierClass::Qualified
         } else if self.outline_cursor.is_some() {
             CarrierClass::Continuation
-        } else if !self.view_levels.is_empty() || !self.span_handles.is_empty() {
+        } else if self.view_levels_present
+            || self.span_handles_present
+            || !self.view_levels.is_empty()
+            || !self.span_handles.is_empty()
+        {
             CarrierClass::RetiredPrimary
         } else {
             CarrierClass::Plain

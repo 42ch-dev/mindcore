@@ -6971,6 +6971,39 @@ async fn a_negotiated_connection_retires_the_primary_carriers_and_an_old_client_
         Some("VIEW_CARRIER_RETIRED")
     );
 
+    // A present empty retired member retires by presence, never by content, on both operations.
+    for member in ["view_levels", "span_handles"] {
+        let empty = request_scope(SPACE, Some(json!({ "mindcore": { (member): [] } })));
+        let listed = expect_reject(
+            KnowledgeQueryPort::list_knowledge_entries(&*negotiating.adapter, &empty).await,
+            "a negotiating peer's empty retired member list",
+        );
+        assert_eq!(
+            listed
+                .details
+                .as_ref()
+                .and_then(|details| details.get("reason"))
+                .and_then(Value::as_str),
+            Some("VIEW_CARRIER_RETIRED"),
+            "{member}: {listed:?}"
+        );
+        let got = expect_reject(
+            negotiating
+                .adapter
+                .get_knowledge_entry_in_scope(CARRIER, Some(&empty))
+                .await,
+            "a negotiating peer's empty retired member get",
+        );
+        assert_eq!(
+            got.details
+                .as_ref()
+                .and_then(|details| details.get("reason"))
+                .and_then(Value::as_str),
+            Some("VIEW_CARRIER_RETIRED"),
+            "{member}: {got:?}"
+        );
+    }
+
     // R2: the collection-qualified layered read stays on the extension path even on this
     // negotiating connection; it reaches the M24 named refusal, never retirement.
     let qualified = request_scope(
@@ -7006,6 +7039,15 @@ async fn a_negotiated_connection_retires_the_primary_carriers_and_an_old_client_
     assert!(
         !served.is_empty(),
         "the old-client extension path is unchanged"
+    );
+    let old_client_empty = request_scope(SPACE, Some(json!({ "mindcore": { "view_levels": [] } })));
+    let served = expect_ok(
+        KnowledgeQueryPort::list_knowledge_entries(&*old_client.adapter, &old_client_empty).await,
+        "an old client's empty primary view carrier",
+    );
+    assert!(
+        !served.is_empty(),
+        "without negotiation the empty member keeps the extension path"
     );
 }
 

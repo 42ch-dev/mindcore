@@ -713,6 +713,19 @@ fn the_carrier_classifier_orders_the_four_classes() {
     assert_eq!(reason(view_request_refusal(&scope)), None);
     assert_eq!(reason(retired_primary_carrier(&scope)), None);
 
+    // A retired spelling counts by presence, so a present empty array still retires.
+    for member in ["view_levels", "span_handles"] {
+        let (class, scope) = class_of(json!({ (member): [] }));
+        assert_eq!(class, CarrierClass::RetiredPrimary, "{member}");
+        assert_eq!(reason(view_request_refusal(&scope)), retired, "{member}");
+        assert_eq!(reason(retired_primary_carrier(&scope)), retired, "{member}");
+    }
+    // ...and presence never outranks a qualified read or a continuation.
+    let (class, _scope) = class_of(json!({ "document_ref": document, "view_levels": [] }));
+    assert_eq!(class, CarrierClass::Qualified);
+    let (class, _scope) = class_of(json!({ "outline_cursor": cursor, "span_handles": [] }));
+    assert_eq!(class, CarrierClass::Continuation);
+
     let (class, scope) = class_of(json!({ "document_ref": document }));
     assert_eq!(class, CarrierClass::Qualified);
     assert_eq!(reason(view_request_refusal(&scope)), member_unsupported);

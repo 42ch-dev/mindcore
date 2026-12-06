@@ -911,6 +911,34 @@ async fn a_standard_view_retires_the_primary_carriers_and_refuses_mixing() {
         "an old client's collection-qualified get",
     );
     assert_eq!(qualified.entry_id, ENTRY);
+
+    // A present empty retired member is still the retired primary spelling on both standard
+    // operations, even though it carries no layer or handle.
+    for member in ["view_levels", "span_handles"] {
+        let empty = carrier_scope(harness.scope(MIND), member, json!([]));
+        scoped.note_view_request();
+        let reject = expect_reject(
+            ScopedKnowledgePort::list_scoped_knowledge_entries(&scoped, &empty).await,
+            "a standard list with an empty retired member",
+        );
+        assert_eq!(reject.code, SpokeRejectCode::InvalidInput, "{member}");
+        assert_eq!(
+            reject.details.expect("the named refusal")["reason"],
+            json!("VIEW_CARRIER_RETIRED"),
+            "{member}"
+        );
+        scoped.note_view_request();
+        let reject = expect_reject(
+            ScopedKnowledgePort::get_scoped_knowledge_entry(&scoped, &empty, ENTRY).await,
+            "a standard get with an empty retired member",
+        );
+        assert_eq!(reject.code, SpokeRejectCode::InvalidInput, "{member}");
+        assert_eq!(
+            reject.details.expect("the named refusal")["reason"],
+            json!("VIEW_CARRIER_RETIRED"),
+            "{member}"
+        );
+    }
 }
 
 /// V21: the standard assemble packet is proven with a test-only minimal baseline port over the
