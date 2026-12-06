@@ -10,7 +10,7 @@
 //! the facade cannot silently diverge from the served tool.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ed25519_dalek::SigningKey;
@@ -426,6 +426,47 @@ fn principal_of(spec: &Spec) -> Principal {
 // The fixture
 // ---------------------------------------------------------------------------------------------
 
+/// The exclusive claim one seed root carries for its lifetime: a second invocation names the
+/// same directory and is refused before it writes anything.
+const SEED_LOCK: &str = ".mindcore-parity-seed.lock";
+
+/// Claim a fresh seed root: it must be absent or empty, and exactly one caller wins the claim.
+///
+/// The emptiness check refuses a root that already holds any output — `authority/`, `journal/`,
+/// `parity-seed.json` or anything else — rather than mixing new state into it. The `create_new`
+/// lock then closes the race: two callers that both saw an absent or empty root cannot both own
+/// it.
+fn claim_seed_root(root: &Path) -> Result<(), String> {
+    if root.exists() {
+        let mut entries = std::fs::read_dir(root)
+            .map_err(|error| format!("the seed root {} cannot be read: {error}", root.display()))?;
+        if entries.next().is_some() {
+            return Err(format!(
+                "the seed root {} must be empty: it already holds an entry",
+                root.display()
+            ));
+        }
+    } else {
+        std::fs::create_dir_all(root).map_err(|error| {
+            format!(
+                "the seed root {} could not be created: {error}",
+                root.display()
+            )
+        })?;
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(root.join(SEED_LOCK))
+        .map_err(|error| {
+            format!(
+                "the seed root {} is already claimed: {error}",
+                root.display()
+            )
+        })?;
+    Ok(())
+}
+
 struct Fixture {
     /// The throwaway root the fixture owns; `None` when the seed entrypoint named a kept root.
     _dir: Option<TempDir>,
@@ -464,11 +505,9 @@ impl Fixture {
     }
 
     async fn open_at(spec: Spec, reflections: bool, root: PathBuf, dir: Option<TempDir>) -> Self {
-        assert!(
-            !root.join("authority").exists(),
-            "the seed root {} already carries a fixture",
-            root.display()
-        );
+        if let Err(reason) = claim_seed_root(&root) {
+            panic!("{reason}");
+        }
         // The reflection capture's review settles through the host's journal publisher, which
         // requires its root to exist before publication.
         std::fs::create_dir_all(root.join("journal")).expect("the journal root");
@@ -975,6 +1014,7 @@ async fn seed_report(fixture: &Fixture) -> Value {
             "space_id": mind_id(spec, "a"),
         },
         "activation": true,
+        "grant_snapshot": fixture_grant_snapshot(fixture).await,
         "documents": documents,
         "reflection": {
             "reflection_id": fixture.reflection.reflection_id,
@@ -2086,6 +2126,8 @@ fn fixture_path(name: &str) -> std::path::PathBuf {
 
 const RESULTS_FILE: &str = "rust-results.json";
 const RESULTS_FORMAT: &str = "mindcore.parity-results.v1";
+/// The label one fixture's actual grant-snapshot identity is normalized to.
+const GRANT_SNAPSHOT_LABEL: &str = "<grant-snapshot>";
 
 /// One step's complete canonical answer: a success value, or a refusal's code and details.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2100,10 +2142,11 @@ struct ReferenceAnswer {
 }
 
 /// The identities a canonical answer cannot carry across independent fixture constructions:
-/// Git head commits and the reflection-derived memory record are minted per fixture. They are
-/// replaced by stable role labels; `grant_snapshot` hashes those volatile rows and is replaced
-/// too. Everything else in an answer is deterministic.
-async fn fixture_identities(fixture: &Fixture) -> BTreeMap<String, String> {
+/// Git head commits, the reflection-derived memory record and this fixture's actual
+/// `grant_snapshot`. Each is replaced by a stable role label. The snapshot is taken from the
+/// frame the vector run assembled, so a stale or unrelated snapshot in another answer is not a
+/// known identity and stays literal for comparison. Everything else is deterministic.
+async fn fixture_identities(fixture: &Fixture, runs: &Runs) -> BTreeMap<String, String> {
     let mut identities = BTreeMap::new();
     let store = expect_ok(
         fixture.repos.for_tenant(&fixture.spec.tenant).await,
@@ -2128,7 +2171,56 @@ async fn fixture_identities(fixture: &Fixture) -> BTreeMap<String, String> {
         fixture.reflection.record_id.clone(),
         "<record:reflection>".to_owned(),
     );
+    if let Some(snapshot) = run_grant_snapshot(runs) {
+        identities.insert(snapshot, GRANT_SNAPSHOT_LABEL.to_owned());
+    }
     identities
+}
+
+/// This fixture's actual grant-snapshot identity: the value the production frame produced in
+/// the P1 run every frame vector requires. A vector without a frame answer has none.
+fn run_grant_snapshot(runs: &Runs) -> Option<String> {
+    match runs.get("P1")?.answers.first()? {
+        Answer::Value(frame) => frame["watermark"]["grant_snapshot"]
+            .as_str()
+            .map(str::to_owned),
+        Answer::Refusal { .. } => None,
+    }
+}
+
+/// The declared P1 frame request: the seed report's actual grant snapshot is read from the
+/// production frame this request assembles.
+fn p1_request(spec: &Spec) -> Value {
+    json!({
+        "mind_id": mind_id(spec, "a"),
+        "memory": {
+            "space_id": mind_id(spec, "a"),
+            "subject_id": spec.subject,
+            "selection": { "mode": "subject_all" },
+            "budget": { "max_items": 10 },
+        },
+        "counterparty_id": "other",
+        "scene_ctx": "scene",
+        "collection": primary_collection(spec, "a"),
+        "retrieval": { "text": "visible frame", "k": 10, "per_document_cap": 10 },
+        "budget": 1000,
+        "now": spec.now,
+    })
+}
+
+/// The actual grant-snapshot identity of a seeded fixture, through its production frame.
+async fn fixture_grant_snapshot(fixture: &Fixture) -> String {
+    let frame = expect_ok(
+        fixture
+            .mind("a")
+            .assemble_frame(p1_request(&fixture.spec))
+            .await,
+        "the fixture's frame",
+    );
+    frame["watermark"]["grant_snapshot"]
+        .as_str()
+        .expect("the frame carries a grant snapshot")
+        .to_owned()
 }
 
 fn normalize_value(value: &mut Value, identities: &BTreeMap<String, String>) {
@@ -2144,11 +2236,7 @@ fn normalize_value(value: &mut Value, identities: &BTreeMap<String, String>) {
             }
         }
         Value::Object(object) => {
-            for (key, member) in object.iter_mut() {
-                if key == "grant_snapshot" && member.is_string() {
-                    *member = json!("<grant-snapshot>");
-                    continue;
-                }
+            for member in object.values_mut() {
                 normalize_value(member, identities);
             }
         }
@@ -2192,7 +2280,7 @@ async fn generate_reference(spec: &Spec) -> BTreeMap<String, Vec<ReferenceAnswer
                 &spoke.runs[&Form::Spoke]["P14"],
                 "P14: independently seeded facade vs spoke",
             );
-            let identities = fixture_identities(&facade.fixture).await;
+            let identities = fixture_identities(&facade.fixture, &facade.runs[&Form::Facade]).await;
             facade.runs[&Form::Facade]["P14"]
                 .answers
                 .iter()
@@ -2201,7 +2289,8 @@ async fn generate_reference(spec: &Spec) -> BTreeMap<String, Vec<ReferenceAnswer
         } else {
             let mut harness = Harness::open(false, false).await;
             harness.run(&vector.id).await;
-            let identities = fixture_identities(&harness.fixture).await;
+            let identities =
+                fixture_identities(&harness.fixture, &harness.runs[&Form::Facade]).await;
             harness.runs[&Form::Facade][&vector.id]
                 .answers
                 .iter()
@@ -2396,6 +2485,44 @@ fn the_canonical_reference_declares_every_step() {
     }
 }
 
+/// Normalization replaces only this fixture's actual snapshot identity. A stale, wrong or
+/// unrelated value is not a known identity, so it survives and makes the answer differ from the
+/// reference.
+#[test]
+fn a_mismatched_grant_snapshot_is_not_hidden_by_normalization() {
+    let actual = "a".repeat(64);
+    let stale = "b".repeat(64);
+    let identities = BTreeMap::from([(actual.clone(), GRANT_SNAPSHOT_LABEL.to_owned())]);
+    let answer = |snapshot: &str| {
+        Answer::Value(json!({
+            "watermark": { "grant_snapshot": snapshot }
+        }))
+    };
+    let normalized = |answer: &Answer| {
+        serde_json::to_value(reference_answer(answer, &identities))
+            .expect("the reference answer encodes")
+    };
+
+    let actual_reference = normalized(&answer(&actual));
+    assert_eq!(
+        actual_reference["value"]["watermark"]["grant_snapshot"],
+        json!(GRANT_SNAPSHOT_LABEL),
+        "the fixture's own snapshot is the one normalized identity"
+    );
+
+    let stale_reference = normalized(&answer(&stale));
+    assert_eq!(
+        stale_reference["value"]["watermark"]["grant_snapshot"],
+        json!(stale),
+        "a wrong snapshot survives normalization"
+    );
+    assert_ne!(
+        canonical(&actual_reference),
+        canonical(&stale_reference),
+        "a wrong snapshot fails the reference comparison"
+    );
+}
+
 /// The seed entrypoint's own proof: the declared fixture state, built through the production
 /// paths in the declared order, in both reflection settings. The body and every setting-independent
 /// fact must match; only the minted identities differ.
@@ -2513,6 +2640,83 @@ async fn seed_parity_fixture_for_the_binding_form() {
         written["reflection"]["record_id"],
         json!(fixture.reflection.record_id)
     );
+    let snapshot = written["grant_snapshot"]
+        .as_str()
+        .expect("the seed report records the actual grant snapshot");
+    assert_eq!(snapshot.len(), 64, "a blake3 hex snapshot");
+    assert!(
+        snapshot
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+        "the snapshot is lowercase hex: {snapshot}"
+    );
+}
+
+/// The seed root must be fresh: any existing output refuses the root before it is touched.
+#[test]
+fn a_seed_root_with_existing_outputs_is_refused() {
+    let parent = TempDir::new().expect("a scratch parent");
+
+    let report_root = parent.path().join("report-root");
+    std::fs::create_dir(&report_root).expect("the report root");
+    std::fs::write(report_root.join("parity-seed.json"), b"{}").expect("the existing report");
+    let reason = claim_seed_root(&report_root).expect_err("an existing report refuses the root");
+    assert!(reason.contains("must be empty"), "{reason}");
+
+    let journal_root = parent.path().join("journal-root");
+    std::fs::create_dir_all(journal_root.join("journal")).expect("the existing journal");
+    let reason = claim_seed_root(&journal_root).expect_err("an existing journal refuses the root");
+    assert!(reason.contains("must be empty"), "{reason}");
+}
+
+/// Two claims on one absent root cannot both own it: exactly one wins the exclusive create.
+#[test]
+fn two_concurrent_seed_root_claims_yield_one_owner() {
+    let parent = TempDir::new().expect("a scratch parent");
+    let root = parent.path().join("seed");
+    let barrier = std::sync::Barrier::new(3);
+    let claims: Vec<Result<(), String>> = std::thread::scope(|scope| {
+        let spawn = || {
+            let root = root.clone();
+            let barrier = &barrier;
+            scope.spawn(move || {
+                barrier.wait();
+                claim_seed_root(&root)
+            })
+        };
+        let first = spawn();
+        let second = spawn();
+        barrier.wait();
+        vec![
+            first.join().expect("the first claim"),
+            second.join().expect("the second claim"),
+        ]
+    });
+    assert_eq!(
+        claims.iter().filter(|claim| claim.is_ok()).count(),
+        1,
+        "exactly one claim owns the root: {claims:?}"
+    );
+    let loser = claims
+        .iter()
+        .find(|claim| claim.is_err())
+        .expect("the losing claim");
+    assert!(
+        loser.as_ref().unwrap_err().contains("seed root"),
+        "{loser:?}"
+    );
+}
+
+/// A root that already carries a fixture is refused, not re-seeded or overwritten.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[should_panic(expected = "must be empty")]
+async fn a_reused_seed_root_is_refused() {
+    let spec: Spec = serde_json::from_str(SPEC).expect("the parity fixture decodes");
+    let parent = TempDir::new().expect("a scratch parent");
+    let root = parent.path().join("seed");
+    let first = Fixture::open_kept(spec.clone(), false, root.clone()).await;
+    drop(first);
+    let _second = Fixture::open_kept(spec, false, root).await;
 }
 
 async fn run_parity(id: &str) {

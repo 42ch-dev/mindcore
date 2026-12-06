@@ -286,11 +286,14 @@ any difference; `the_canonical_reference_declares_every_step` checks that the co
 file names every vector and step and that each answer is complete.
 
 Three identity families are minted per fixture: Git head commits, the reflection-derived
-memory record, and the `grant_snapshot` hash over the volatile grant rows. They are
-replaced by stable role labels — `<head:<collection>:<entry_id>>`,
-`<record:reflection>`, `<grant-snapshot>` — so one reference survives independent
-constructions. A consumer substitutes its own seeded commits and reflection record id
-with the same labels before comparing.
+memory record, and the frame's `grant_snapshot` hash over the volatile grant rows. Only
+the **particular fixture's actual identity** is replaced, by a stable role label —
+`<head:<collection>:<entry_id>>`, `<record:reflection>`, `<grant-snapshot>` — so one
+reference survives independent constructions. A stale, wrong or unrelated snapshot is
+not a known identity: it stays literal in the normalized answer and fails the
+comparison, which is what catches divergent replay state. A consumer substitutes its own
+seeded commits, reflection record id and the `grant_snapshot` recorded in its
+`parity-seed.json`; nothing else is replaced.
 
 Regenerate:
 
@@ -314,19 +317,23 @@ MINDCORE_PARITY_SEED_REFLECTIONS=false \
     -- seed_parity_fixture_for_the_binding_form --exact
 ```
 
-- `MINDCORE_PARITY_SEED_ROOT` must not already contain `authority/`: the entrypoint
-  builds a fresh fixture and refuses an already-used root.
+- `MINDCORE_PARITY_SEED_ROOT` must be fresh: the root is refused if it exists and
+  holds any entry — `authority/`, `journal/`, `parity-seed.json` or anything else — and
+  is never mixed into or overwritten. The entrypoint then claims the root exclusively
+  with `.mindcore-parity-seed.lock` (`create_new`), so a second or concurrent invocation
+  cannot reuse it; exactly one claim owns the root.
 - `MINDCORE_PARITY_SEED_REFLECTIONS` is `false` (default) or `true`; the seeded state is
   equivalent in both, which
   `the_seed_entrypoint_builds_the_declared_state_in_both_settings` proves by comparing
   the rendered body and every setting-independent fact.
 - The entrypoint writes `<root>/parity-seed.json` (`mindcore.parity-seed.v1`): the
   authority root, tenant/database/repository/journal paths, the stored carrier, the
-  owner and foreign grants, the shared admission, the activation fact, each document's
-  collection/entry/path/write/version/commit, and the reflection id, captured record id
-  and rendered body. It asserts the same facts (`assert_seed_state`), including that a
-  gate document's commit carries its write attribution and settled request intent while
-  a direct document carries neither, and that the captured record holds the rendered
-  body.
-- The report's `documents[].commit` and `reflection.record_id` are the identities to
-  normalize when comparing a binding answer against `rust-results.json`.
+  owner and foreign grants, the shared admission, the activation fact, the frame's
+  actual `grant_snapshot`, each document's collection/entry/path/write/version/commit,
+  and the reflection id, captured record id and rendered body. It asserts the same
+  facts (`assert_seed_state`), including that a gate document's commit carries its write
+  attribution and settled request intent while a direct document carries neither, and
+  that the captured record holds the rendered body.
+- The report's `documents[].commit`, `reflection.record_id` and `grant_snapshot` are
+  the identities to substitute when comparing a binding answer against
+  `rust-results.json`. A value that is not one of those identities stays literal.
