@@ -96,6 +96,20 @@ impl ViewLayer {
     }
 }
 
+/// What one request's carrier names, most specific first. Both the standard and the legacy branch
+/// read this one classification instead of re-testing the members themselves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CarrierClass {
+    /// A collection-qualified document read (`document_ref`).
+    Qualified,
+    /// An outline continuation of one pinned document (`outline_cursor`).
+    Continuation,
+    /// A retired primary-collection selection (`view_levels` or `span_handles`).
+    RetiredPrimary,
+    /// No carrier member at all.
+    Plain,
+}
+
 /// What one request's scope asks the carrier for. Absent members are empty, so a scope that names
 /// no carrier answers today's response unchanged.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -149,6 +163,21 @@ impl Request {
             }
         }
         Ok(request)
+    }
+
+    /// The one classification of this request: `Qualified` outranks `Continuation`, which outranks
+    /// `RetiredPrimary`, so a continuation that also names `l1` stays a continuation and a
+    /// qualified read never retires.
+    pub fn class(&self) -> CarrierClass {
+        if self.document_ref.is_some() {
+            CarrierClass::Qualified
+        } else if self.outline_cursor.is_some() {
+            CarrierClass::Continuation
+        } else if !self.view_levels.is_empty() || !self.span_handles.is_empty() {
+            CarrierClass::RetiredPrimary
+        } else {
+            CarrierClass::Plain
+        }
     }
 
     /// Whether the request names `layer`.

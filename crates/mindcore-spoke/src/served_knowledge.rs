@@ -3277,53 +3277,57 @@ pub const VIEW_CARRIER_RETIRED: &str = "VIEW_CARRIER_RETIRED";
 /// The retirement refusal a peer that negotiated `spoke-knowledge-view` owes when a primary
 /// read still carries `extensions.mindcore.view_levels` or `span_handles`.
 ///
-/// A `document_ref`-qualified read is *not* included: the collection-qualified extension is the
-/// retained path (`standard-cohort.md` §1.2), and only the two primary spellings retire. The
-/// gate is the session's negotiated capability, never a request marker.
+/// A `document_ref`-qualified read and an `outline_cursor` continuation are *not* included: both
+/// are retained extension paths (`standard-cohort.md` §3.7), and only the two primary spellings
+/// retire — any of them, including an `l2` selection with no handle. The gate is the session's
+/// negotiated capability, never a request marker.
 pub fn retired_primary_carrier(scope: &Scope) -> Option<SpokeReject> {
     let carrier = match carrier::Request::from_scope(scope) {
         SpokeResult::Ok(carrier) => carrier,
         SpokeResult::Reject(reject) => return Some(reject),
     };
-    // A collection-qualified read is the retained extension path: its layers and span handles
-    // still name a document the standard view cannot address, so retirement never applies.
-    if carrier.document_ref.is_some() {
-        return None;
+    match carrier.class() {
+        carrier::CarrierClass::RetiredPrimary => Some(retirement_refusal()),
+        _ => None,
     }
-    let retired = carrier.wants(ViewLayer::L0)
-        || carrier.wants(ViewLayer::L1)
-        || !carrier.span_handles.is_empty();
-    retired.then(retirement_refusal)
 }
 
 /// The retirement and mixing refusals a *standard* view request owes when its scope still
-/// carries a primary-collection extension carrier.
+/// carries a collection or continuation extension.
 ///
-/// `None` is the ordinary standard request: no carrier member rides the scope. A
-/// `document_ref` mixes the collection-qualified extension with the entry-only standard and is
-/// refused as `MEMBER_UNSUPPORTED`; `view_levels`/`span_handles` are the two retired primary
-/// spellings and are refused as `VIEW_CARRIER_RETIRED`.
+/// `None` is the ordinary standard request: no carrier member rides the scope. A `document_ref`
+/// or an `outline_cursor` mixes the extension path with the entry-only standard and is refused as
+/// `MEMBER_UNSUPPORTED`; `view_levels`/`span_handles` are the two retired primary spellings and
+/// are refused as `VIEW_CARRIER_RETIRED`.
 pub fn view_request_refusal(scope: &Scope) -> Option<SpokeReject> {
     let carrier = match carrier::Request::from_scope(scope) {
         SpokeResult::Ok(carrier) => carrier,
         SpokeResult::Reject(reject) => return Some(reject),
     };
-    if carrier.document_ref.is_some() {
-        let mut details = serde_json::Map::new();
-        details.insert(
-            "reason".to_owned(),
-            serde_json::Value::String(carrier::MEMBER_UNSUPPORTED.to_owned()),
-        );
-        return Some(SpokeReject {
-            code: SpokeRejectCode::InvalidInput,
-            message: "a standard knowledge view serves the primary collection; document_ref is the extension path".to_owned(),
-            details: Some(details),
-        });
+    match carrier.class() {
+        carrier::CarrierClass::Plain => None,
+        carrier::CarrierClass::RetiredPrimary => Some(retirement_refusal()),
+        carrier::CarrierClass::Qualified => Some(member_unsupported(
+            "a standard knowledge view serves the primary collection; document_ref is the extension path",
+        )),
+        carrier::CarrierClass::Continuation => Some(member_unsupported(
+            "a standard knowledge view serves one entry; outline_cursor is the list extension path",
+        )),
     }
-    let retired = carrier.wants(ViewLayer::L0)
-        || carrier.wants(ViewLayer::L1)
-        || !carrier.span_handles.is_empty();
-    retired.then(retirement_refusal)
+}
+
+/// The one named `MEMBER_UNSUPPORTED` mixing refusal.
+fn member_unsupported(message: &str) -> SpokeReject {
+    let mut details = serde_json::Map::new();
+    details.insert(
+        "reason".to_owned(),
+        serde_json::Value::String(carrier::MEMBER_UNSUPPORTED.to_owned()),
+    );
+    SpokeReject {
+        code: SpokeRejectCode::InvalidInput,
+        message: message.to_owned(),
+        details: Some(details),
+    }
 }
 
 /// The one named retirement refusal.

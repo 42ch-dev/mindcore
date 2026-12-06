@@ -20,6 +20,10 @@ const PREFIX: &str = "v1:";
 const MAX_SCOPE_ID: usize = 255;
 /// Longest accepted local `entry_id`, in bytes.
 const MAX_ENTRY_ID: usize = 64;
+/// Longest value [`encode`] can produce: the prefix, both components at their wire width, and
+/// the delimiter. A longer prefixed value cannot decode, so it is refused before any component
+/// work.
+const MAX_ENCODED: usize = PREFIX.len() + MAX_SCOPE_ID * 3 + 1 + MAX_ENTRY_ID * 3;
 
 /// The decoded identity a v1 standard id names.
 ///
@@ -87,6 +91,9 @@ pub fn decode(value: &str) -> Result<StandardId, Error> {
     let Some(rest) = value.strip_prefix(PREFIX) else {
         return Err(Error::Bare);
     };
+    if value.len() > MAX_ENCODED {
+        return Err(Error::Malformed);
+    }
     let mut components = rest.split(':');
     let (Some(scope), Some(entry), None) =
         (components.next(), components.next(), components.next())
@@ -252,6 +259,23 @@ mod tests {
                 entry_id: "\u{0}".to_owned(),
             })
         });
+    }
+
+    /// A prefixed value longer than an id can ever be is refused before any component work; the
+    /// absent-prefix `Bare` answer still wins over the length check.
+    #[test]
+    fn an_overlength_value_is_malformed_only_after_the_prefix() {
+        let bare = "x".repeat(MAX_ENCODED);
+        assert_eq!(decode(&bare), Err(Error::Bare));
+
+        let prefixed = format!("v1:{}", "a".repeat(MAX_ENCODED));
+        assert!(prefixed.len() > MAX_ENCODED);
+        assert_eq!(decode(&prefixed), Err(Error::Malformed));
+
+        let longest =
+            encode(&"!".repeat(MAX_SCOPE_ID), &"!".repeat(MAX_ENTRY_ID)).expect("encodable");
+        assert_eq!(longest.len(), MAX_ENCODED);
+        assert!(decode(&longest).is_ok(), "the bound itself still decodes");
     }
 
     /// Scope and entry round trips, including the bytes the map must escape.
