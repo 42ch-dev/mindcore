@@ -84,21 +84,25 @@ two fixtures is the enablement:
   `updated_by "adapter"`, revision 1.
 - `grant`: one live grant for `owner` on `a` with `grant` capabilities.
 
-Under `reflections = true`, the harness generates one reflection through the
-production two-phase path (`get_reflection_state` → `generate_reflection` →
-`complete_reflection` with `generate.idempotency_key`) and captures the rendered body
-as a memory record through the production capture + promote review
-(`capture.source_id`, `capture.idempotency_key`, `capture.review_idempotency_key`).
-Under `reflections = false`, it asserts `get_reflection_state` refuses with
-`CAPABILITY_PORT_MISSING`, so no reflection and no reflection body exist.
+The harness generates one reflection through the production two-phase path
+(`get_reflection_state` → `generate_reflection` → `complete_reflection` with
+`generate.idempotency_key`) and captures the rendered body as a memory record
+through the production capture + promote review (`capture.source_id`,
+`capture.idempotency_key`, `capture.review_idempotency_key`) in **both** settings,
+before constructing the selected serve. The serve setting never changes the
+seeded database.
 
-The frame reaches memory only through its version vector: the runtime frame session
-supplies no memory anchor verifier, so recalled records are named by
+Under `reflections = false`, the harness then asserts `get_reflection_state`
+refuses with `CAPABILITY_PORT_MISSING` on that same populated state; the
+already-generated reflection record and captured body remain present.
+
+The frame reaches memory only through its version vector: the runtime frame
+session supplies no memory anchor verifier, so recalled records are named by
 `watermark.memory_snapshot` identity/revision and listed in
-`completeness_flags.unanchored`, never packed into `m2`. The enabled frame therefore
-carries the reflection-derived record's identity in its watermark; the disabled
-fixture cannot produce it. The reflection body itself is asserted at capture time and
-is not a frame member.
+`completeness_flags.unanchored`, never packed into `m2`. Both frames therefore
+carry the same reflection-derived record identity in their watermarks; the
+setting changes access to reflection state, not the frame bytes. The reflection
+body itself is asserted at capture time and is not a frame member.
 
 ## Vectors
 
@@ -220,7 +224,7 @@ messages.
 | P6 | `knowledge_view` l0+l1 | The view bytes and handles. |
 | P7 | `knowledge_hydrate` | P6's beta handle hydrates to its own text. |
 | P8 | `knowledge_hydrate` | A valid never-issued handle answers `{ spans: [] }`. |
-| P9 | `knowledge_view` l2 | `INVALID_INPUT`, details `{ reason: "unsupported_view_layer", layer: "l2" }`. The pinned `spoke-operations` 0.20.0 validator supplies exactly those two members; the cohort spec's extra `field` member is not produced by the pinned library, and Mindcore implements no layer logic of its own. |
+| P9 | `knowledge_view` l2 | `INVALID_INPUT`, details `{ reason: "unsupported_view_layer", layer: "l2" }`. The pinned `spoke-operations` 0.20.0 validator supplies exactly those two members; the cohort spec is corrected to the same pinned shape, and Mindcore implements no layer logic of its own. |
 | P10 | `knowledge_container_view` | The container page bytes. |
 | P11 | `knowledge_container_view` l2 | `INVALID_INPUT`, no page. |
 | P12 | `knowledge_history_get` | The shared collection's copy, not the primary's. |
