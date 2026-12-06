@@ -23,7 +23,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.0-alpha.1"
 edition = "2021"
 license = "Apache-2.0"
 authors = ["42ch-dev"]

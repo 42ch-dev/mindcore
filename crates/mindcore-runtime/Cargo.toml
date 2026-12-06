@@ -12,11 +12,11 @@ include = ["src/**/*.rs", "src/schemas/*.json", "Cargo.toml", "LICENSE"]
 async-trait.workspace = true
 blake3 = "1"
 chrono.workspace = true
-mindcore-base = { path = "../mindcore-base", version = "0.2.0" }
-mindcore-knowledge = { path = "../mindcore-knowledge", version = "0.2.0" }
-mindcore-sqlite = { path = "../mindcore-sqlite", version = "0.2.0" }
-mindcore-spi = { path = "../mindcore-spi", version = "0.2.0" }
-mindcore-spoke = { path = "../mindcore-spoke", version = "0.2.0" }
+mindcore-base = { path = "../mindcore-base", version = "0.2.0-alpha.1" }
+mindcore-knowledge = { path = "../mindcore-knowledge", version = "0.2.0-alpha.1" }
+mindcore-sqlite = { path = "../mindcore-sqlite", version = "0.2.0-alpha.1" }
+mindcore-spi = { path = "../mindcore-spi", version = "0.2.0-alpha.1" }
+mindcore-spoke = { path = "../mindcore-spoke", version = "0.2.0-alpha.1" }
 serde.workspace = true
 serde_json.workspace = true
 spoke-connect = { workspace = true, features = ["remote-adapter"] }

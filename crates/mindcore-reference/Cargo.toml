@@ -9,7 +9,7 @@ description = "Optional host-side reference rendering and probe"
 publish = false
 
 [dependencies]
-mindcore-spi = { path = "../mindcore-spi", version = "0.2.0" }
+mindcore-spi = { path = "../mindcore-spi", version = "0.2.0-alpha.1" }
 serde_json.workspace = true
 
 [dev-dependencies]

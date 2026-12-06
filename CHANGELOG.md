@@ -1,5 +1,1699 @@
 # Changelog
 
+## [0.2.0-alpha.1] - 2026-12-05
+
+- **Breaking — dependencies:** the SPOKE cohort moves from 0.19.1 to the `0.20` line (`>=0.20.0,
+  <0.21.0`, locked at 0.20.0): `spoke-schemas` and `spoke-operations` in `[workspace.dependencies]`
+  and `spoke-connect` for the SQLite tests. Under the pre-1.0 rule the SPOKE minor bump makes this a
+  Mindcore minor. Decision: `ADR 2026-12-05 SPOKE 0.20 serving cohort`.
+
+- **`mindcore-spoke` / `mindcore-sqlite`:** `HistoryPort` implements the 0.20-required
+  `list_history_revisions` and `diff_history_revisions` behind the existing `KNOWLEDGE_READ` grant.
+  The list pages an entry's retained revisions ascending from `history_floor_revision` to the live
+  revision with a cursor bound to the scope, entity and limit; the diff is a JSON patch (RFC 6902
+  `add`/`remove`/`replace` with RFC 8785 key order) between two retained revisions, and equal
+  endpoints answer an empty patch. A revision below the floor answers `HISTORY_TRUNCATED`, a
+  missing or hidden entry answers the same `NOT_FOUND` as replay, and a backwards range answers
+  `INVALID_INPUT`. No new table: both read the existing revision chain. A `HistoryPort`
+  implementor outside this workspace must add the two methods.
+
+- **`mindcore-sqlite`: history replay preserves stored bytes.** A replayed snapshot is the stored
+  JSON with the requested revision substituted: `created_at` / `updated_at` spellings and the
+  presence of `modules` are no longer normalised. A dedicated cognition append advances the payload
+  as raw JSON, so replaying a revision earlier than the append reproduces what was stored. The new
+  append-only migration `0020_cognition_append_prior_shape.sql` widens
+  `cognition_records.append_prior_shape` to `(0,1,2,3)`; shape `3` records that `modules` was
+  present without a cognition module before the append (it may be empty or contain other
+  namespace members), where shape `1` records that it was absent. A database that
+  applied `0020` is refused by 0.1.0, so keep a pre-upgrade copy to roll back.
+
+- **`mindcore-base`:** `SourceAnchor` admits the optional 0.20 members `source_snapshot`
+  (`revision` required, `system` optional) and `span_digest` (`algorithm: "sha256"`, 64 lowercase
+  hex). Malformed shapes and unknown keys are still refused, and anchors stored without the
+  members read and re-encode unchanged. Cognition projection and `validate_mind_state` take the
+  0.20 lineage record and slot-inventory signatures; stored cognition records without lineage
+  members are unchanged on the wire.
+
+- **`mindcore-runtime` / `mindcore-daemon`:** the 0.20 Connect responder requires an
+  `assemble_view_policy`. The daemon passes the product policy (`LastCommitted`, the one
+  `read_cognition` already uses) through the new `mindcore_runtime::assemble_view_policy()`. The
+  host still composes no baseline face, so served `assemble` is refused before the policy is
+  consulted; no new capability is advertised.
+
+### Added
+
+- Add the Mind registry with create, list and get ([#54](https://github.com/42ch-dev/mindcore/issues/54))
+
+- **serving:** Admit a Mind before every existence check, and list only Minds
+
+- **serving:** Route memory requests through the Mind's registry row
+
+- **serving:** Serve a Mind's judgment over read_cognition
+
+- **spoke:** Serve memory.spaces.create over the library's create
+
+- **spoke:** Answer the admitted Mind's collection beside its carrier
+
+- **sqlite:** Resolve the served knowledge route per call
+
+- **runtime:** Serve knowledge from the composed per-Mind face
+
+- **runtime:** Restore the durable prune dedup store per Mind
+
+- **spoke:** Guard the served history port on the knowledge grant
+
+- **runtime:** Compose the per-Mind history face
+
+- **runtime:** Restore the single-transaction adoption copy per Mind
+
+- **runtime:** Compose the per-Mind adoption face
+
+- **daemon:** Add the sidecar daemon crate, config and store lock
+
+- **daemon:** Add the Unix-socket transport with length-prefixed framing
+
+- **daemon:** Assemble the surface, accept sessions and drain
+
+- **binding:** A napi-rs addon over the facade's client operations
+
+- **binding:** The MindView knowledge, memory and cognition exports
+
+- **binding:** The Node package, the loader and its test
+
+- **binding:** Classify path faults by their real owner, and give the client a teardown
+
+- **spi:** Declare the Knowledge seam contract
+
+- **spi:** Add the in-memory and read-only Knowledge providers
+
+- **knowledge:** Split Section digest into span_digest and fingerprint
+
+- **knowledge:** Materialise grammar spec and fixture corpus
+
+- **knowledge:** Add the deterministic canonical compiler
+
+- **knowledge:** Add the write-gate lineage validator and classifier
+
+- **knowledge:** Carry id and path spans on the compiled DTOs
+
+- **knowledge:** Tombstone validation, inbound classification, linear indexing
+
+- **knowledge:** Bare-git store skeleton, ref layout and single-ref CAS
+
+- **knowledge:** Attempt lifecycle, staging and single-document publication
+
+- **knowledge:** Batch decision point, per-target outcomes and the decided-attempt guard
+
+- **knowledge:** Settlement, replay and the retained settled record
+
+- **knowledge:** Head enumeration, and close I-000192 against the real store
+
+- **sqlite:** Write entry schema, tenant authorities and statement layer
+
+- **spoke:** Own the write intent lifecycle
+
+- **knowledge:** Carry write attribution on candidate commits
+
+- **spoke:** Decide write receipts from durable evidence
+
+- **knowledge:** Declare, check and record write dependencies
+
+- **knowledge:** Sweep expired intents and settle decided batches
+
+- **spoke:** Activation seeds legacy claims and gates document writes
+
+- **sqlite:** Select a tenant's authority before any knowledge statement
+
+- **runtime:** Derive the tenant from the principal and mint a session per connection
+
+- **daemon:** Configure a peer's tenant and serve per-connection sessions
+
+- **daemon:** Adopt store_path as the authority root directory
+
+- **knowledge:** Open a genuinely read-only store view for export
+
+- **spoke:** The export writes document.md and manifest.json
+
+- **daemon:** The export subcommand
+
+- **spoke:** Drive the knowledge write gate through seven steps
+
+- **spoke:** Route a by-id read from the claim row
+
+- **spoke:** Serve a routed document and repair its claim
+
+- **spoke:** The wire write split routes every put to gate, legacy, or a named refusal
+
+- **sqlite:** The legacy path refuses an unlabelled create under the reserved prefix
+
+- **sqlite:** The legacy guard judges occupancy by the row's own claim, after disclosure
+
+- **daemon:** The start activates every tenant before it binds and sweeps inside the pools
+
+- **eval:** Add the corpus builder and shared manifest module
+
+- **eval:** Add the question validator and wire the eval tests into CI
+
+- **sqlite:** Add projection schema and statement layer
+
+- **knowledge:** Classify projection cursors against the head
+
+- **spoke:** Catch up the projection over the first-parent chain
+
+- **spoke:** Rebuild a document at its cursor when its compiler stamp differs
+
+- **spoke:** Adopt a collection's unprojected heads on the next enumeration
+
+- **spoke:** Project what a served read names and what a search ranks
+
+- **spoke:** Rebuild the projection by name and replay every head
+
+- **knowledge-projection:** Derived views tables, join key and statement layer
+
+- **knowledge-projection:** Compute finding evidence from anchors and lineage
+
+- **knowledge-projection:** Derive the container view from path and visible children
+
+- **knowledge-projection:** Key the container cache on the visible set, the privileges and the compiler
+
+- **knowledge-projection:** Index inbound lineage and refresh successors on a target advance
+
+- **knowledge:** Revocation, supersession and the Fact anchor refusal
+
+- **kernel:** Add retrieval channel, per-document cap and narrow rule reader
+
+- **binding:** Route the Mind carrier through a dedicated update seam
+
+- **spi:** Add frame assembly seam and pure scoring
+
+- Admit frame requests before fail-closed assembly
+
+- Compose tenant frame storage and retrieval
+
+- **frame:** Add published rule head fence
+
+- **frame:** Define memory evidence contract
+
+- **frame:** Bind authenticated tenant composition
+
+- **frame:** Generate tenant-scoped content admission
+
+- **frame:** Bind assembly to authenticated sessions
+
+- **frame:** Bind admission and pack reserved rules
+
+- **frame:** Add replay and optimistic release checks
+
+- **reference:** Add frame renderer and host probe
+
+- **knowledge:** Define admitted layered read contract
+
+- **batch:** Add the batch identity, receipt and the Facts journal
+
+- **batch:** Add the document and Memory batch entries
+
+- **memory:** Stage n candidates in one capture
+
+- **batch:** Append Cognition records in declared order
+
+- **frame:** M20 soft procedure slot beside the hard part
+
+- **spi:** Add the routing envelope, short-ID codec and decision validator
+
+- **batch:** Deliver the explicit sequential fallback, degrade contract and coverage metric
+
+- **knowledge:** Serve the admitted layered read with release revalidation
+
+- **frame:** Refuse a frame whose knowledge grant moved before release
+
+- **knowledge:** Bound the layer answers and the ranking input to the admitted set
+
+- **spi:** Serve route_recall over the frame substrate behind an optional router
+
+- **spi:** Deliver the routed pack's host-group selections
+
+- **reference:** Render routed packs and choose the host read path
+
+- **knowledge:** Serve the cold history path for documents
+
+- **knowledge:** Review drift findings and re-anchor through the boundary
+
+- **knowledge:** The official transaction-capable scoped put
+
+- **knowledge:** Admit the document's metadata row under a published claim
+
+- **knowledge:** Give the document metadata row one production writer
+
+- **knowledge:** Ensure the metadata row from the publish that earns it
+
+- **knowledge:** Backfill the metadata row from the sweeper pass
+
+- **daemon:** Log the sweep's metadata counts
+
+- **knowledge:** Serve the mindcore extension carriers over SPOKE
+
+- **knowledge:** Carry the receipt, delete, history and frame tools over SPOKE
+
+- **history:** Serve SPOKE 0.20 revision list and diff
+
+- **release:** Add the prerelease bump an agent cut needs
+
+- **release:** Cut same-core prereleases from the New release action
+
+### Changed
+
+- **facade:** Observed-state B5 evidence, exclusive temp creation, complete host durability
+
+- **facade:** The cancel regression proves the invariant directly and has teeth
+
+- Apply cargo fmt; specs: facade change obligations
+
+- **serving:** Remove the three un-routed faces
+
+- **serving:** Pin the admin grant view and move its cursor marker
+
+- **serving:** Format the tests this branch added
+
+- Format pre-existing drift outside this branch's files
+
+- **spoke:** Prove memory.spaces.create on the adapter and the signed loopback
+
+- **spoke:** Scope the receipt attribution and snapshot the repeat's Mind
+
+- **spoke:** Refuse a put split across two grants
+
+- **spoke:** Carry the walk's path in segments and snapshot the grant row
+
+- **spoke:** Hold the absence walk to a per-answer receipt expectation
+
+- **spoke:** Stop formatting guarded values into assertion messages
+
+- **runtime:** Prove the forged caller on each wire path and the gate order raw
+
+- **runtime:** Prove the per-Mind signed history loopback
+
+- **runtime:** Pin the missing-registry branch and the grant-before-registry order
+
+- **runtime:** Prove the signed adoption loopback over the composed face
+
+- **runtime:** Compare whole rows and the knowledge face's own refusals
+
+- **runtime:** Await the history surface helper in the layer 3 prune-fault test
+
+- **daemon:** Nest the config keys the contract table names
+
+- **daemon:** Finish the lock-name and cross-directory assertions
+
+- **daemon:** Clean up a failed start explicitly and merge its error
+
+- **daemon:** Drive a real socket, SIGTERM and the second-instance refusal
+
+- **daemon:** Name the tokio time feature the connect poll uses
+
+- **daemon:** Bound every child-exit wait so a stuck drain fails the test
+
+- **daemon:** State the refused socket's identity instead of relying on inode reuse
+
+- **binding:** Drop the client teardown; follow a symlinked store path; refuse an empty journalDir
+
+- **binding:** Provision the capture's subject before the racing batch
+
+- **base:** One grant-expiry predicate for every caller
+
+- **spoke:** One requirement constructor per coverage semantic
+
+- **runtime:** One base scope for the served faces
+
+- **spi:** Prove the duplicate-credential check precedes the lineage write
+
+- **mindcore-spi:** Added the knowledge seam contract suite
+
+- **mindcore-spi:** Make the four open assertions fire on a violating provider
+
+- **spi:** Cover the strict duplicate-target identity set
+
+- **spi:** Probe two live credentials of one target under strict atomicity
+
+- **spi:** Run cargo fmt over the contract suite
+
+- **knowledge:** Pin independent regression evidence for move validation
+
+- **knowledge:** Correct the run-collapse counter-value and record the digest table
+
+- **knowledge:** Use assert! for the capture-proof addition check
+
+- **knowledge:** Extend indexed-once membership discipline everywhere
+
+- **knowledge:** Index the remaining validation lookups, pin the tombstone split
+
+- **knowledge:** Satisfy clippy needless-lifetimes and manual-map lints
+
+- **knowledge:** Make the tombstone refusal fixture discriminating
+
+- **knowledge:** Add a differential oracle for the definition scan
+
+- **knowledge:** Pin attribute token spans across a shared setext line
+
+- **knowledge:** Pin the setext pair on bare text, not ATX markers
+
+- **knowledge:** Make the setext pair share one physical LF line
+
+- **knowledge:** Force the revocation and create-CAS races; refuse cleanly
+
+- **knowledge:** Race both mutations through two store handles
+
+- **knowledge:** Restore the create-CAS and witness-fault regressions
+
+- **knowledge:** Prove exclusion by arrival and reach the batch tail for the disputed outcomes
+
+- **knowledge:** Make the lineage ordering sound and witness the head by commit
+
+- **knowledge:** Cover the pre-probe window, replay sweep order and real moves
+
+- **knowledge:** Restore the live-attempt guard, let settlement advance the head
+
+- **knowledge:** Run both cost measurements in one test function
+
+- **knowledge:** Put the title-continuation shapes inside the oracle region
+
+- **sqlite:** Gate the pending-registration case to unix
+
+- **sqlite:** Align the statement layer's declaration test with the one-per-document rule
+
+- **sqlite:** Prove a forged tenant is refused and an unbound scope selects nothing
+
+- **runtime:** Prove the tenant clauses at the peer boundary
+
+- **runtime:** Prove a tenant-only Mind prunes on the tenant's authority
+
+- **daemon:** Race the first start at the AlreadyExists window, and drop two weak assertions
+
+- **daemon:** Assert the losing start's own LockHeld, not a second acquire
+
+- **spoke:** A provable head settles the expiry row instead of passing through I3
+
+- **spoke,runtime:** Every §3.3 row has a fixture and the peer path reaches the split
+
+- **spoke,runtime:** The responder replay, adoption destination and cross-Mind reuse are pinned
+
+- **spoke,runtime:** The wire exact retry answers the settled receipt; a re-fenced retry conflicts
+
+- **runtime:** Pin the three responder shapes of the wire put and its recovery paths
+
+- **runtime:** Pin the mismatch branch of the responder's stale-base refusal over a served row
+
+- **runtime:** The served retry answers the responder's occupied refusal; the stale fence conflicts at the typed port
+
+- **daemon:** The ordering test runs on one thread and the park refuses an unarmed root
+
+- **daemon:** The stopped pass leaves the seeded intent to the next one
+
+- **gate:** Drive the real losing I1' install instead of injecting it
+
+- **eval:** Add the 40-question pilot set
+
+- **spoke:** Pin the adoption seam's empty, failing and refusing branches
+
+- **spoke:** Prove the mismatched port projects into neither database
+
+- **knowledge-projection:** Make the finding kind an exhaustive enum
+
+- **knowledge-projection:** Prove decision survival at the row level
+
+- **knowledge-projection:** Prove the container rebuild after a move and the two boundaries
+
+- **knowledge-projection:** Spell bare refs in the test that needs them
+
+- **sqlite:** Pin the published migration bytes in the upgrade test
+
+- **spoke:** Settle a same-document Supersedes and refresh the real index
+
+- **kernel:** Lock the borrowed VisibleSet lookup with a zero-allocation regression
+
+- **daemon:** Anchor the served entry fixture
+
+- **runtime:** Anchor the loopback deliberation fixture
+
+- **sqlite:** Snapshot revoked_at around the retired put refusal
+
+- Compare verbatim recall result bytes
+
+- Compare masked full recall wire frame
+
+- **frame:** Strengthen head race and boundary coverage
+
+- **boundary:** Cover qualified public functions
+
+- **frame:** Keep replay watermark for revocation
+
+- **knowledge:** Allow admission boundary; complete spec skeleton
+
+- **sqlite:** Expect migration 0009
+
+- **spi:** Split the routing contract into a module tree
+
+- **batch:** Handshake on the sequence's declaration row instead of a sleep
+
+- **batch:** Park the sequence at its post-declaration write behind the authority lock
+
+- **batch:** Hold the write lock before spawning so the guard park is deterministic
+
+- **batch:** Handshake on the execution guard via a read-only test probe
+
+- **batch:** Check the tenant path the authority actually creates
+
+- **knowledge:** Prove the ranked-read regressions interleaved before judging the refusal
+
+- **knowledge:** Re-check the index and rank after the cold reads
+
+- **boundary:** Allow the cold-path admission helper
+
+- **knowledge:** Key the sweep gate by store root and prove the fence boundary
+
+- **knowledge:** Prove the settlement enters only with the fence in hand
+
+- **knowledge:** Poll the settlement on one thread to prove the fence
+
+- **knowledge:** Poll the production sweep pass against the fence
+
+- **knowledge:** Watch the pass reach its fence before polling it
+
+- **knowledge:** Restore the gate-to-sweeper head-at-commit regression
+
+- **knowledge:** Assert the re-anchor receipt's anchor carries a generation
+
+- **knowledge:** One guarded scoped-put boundary, the ordinary put delegates
+
+- **knowledge:** Publish through the production gate in the fence fixture
+
+- **knowledge:** Pin the two refusals that block the same-document proof
+
+- **knowledge:** Re-anchor against the document's own published head
+
+- **knowledge:** Write the fixture's metadata row through its production entry
+
+- **knowledge:** Let the gate's publish seed the review document
+
+- **knowledge:** The fence, the record and the re-citation, with their regressions
+
+- **runtime:** The wire put seats the document's metadata row
+
+- **knowledge:** Ship the re-anchor record as its final schema
+
+- **knowledge:** Keep each review test beside the module it covers
+
+- **sqlite:** Expect the final 0016 migration set
+
+- **spoke:** Rustfmt the 0.20 upgrade surface
+
+- **spoke:** Decode history list checkpoints only when scanned
+
+- **spoke:** Name the history list coverage queue entry
+
+- **spoke:** Expect migration 0020 on both upgrade paths
+
+### Documentation
+
+- Refresh README and release docs for the published crates ([#48](https://github.com/42ch-dev/mindcore/issues/48))
+
+- **adr:** Propose the Mind-centric product form decisions ([#49](https://github.com/42ch-dev/mindcore/issues/49))
+
+- **adr:** Record the owner's second-round decisions on the product form ([#50](https://github.com/42ch-dev/mindcore/issues/50))
+
+- **adr:** State the freeze rule as the code applies it and place a peer's creation in the stages ([#52](https://github.com/42ch-dev/mindcore/issues/52))
+
+- **facade:** Symlink semantics are replacement, and the quickstart snippet runs
+
+- **knowledge:** Capture that a durability chain must not infer durability from existence
+
+- **serving:** Carry the removed faces' guarantees into the Stage 2 handoff
+
+- **serving:** State the Mind as the route input and promote the record
+
+- **serving:** State the per-Mind knowledge contract for a restored face
+
+- **serving:** Resolve adoption's destination through the admitted Mind
+
+- **knowledge:** Record that query_as! ends the row stream on one bad column
+
+- **spoke:** Record create's occupancy signal and the two scope refusals
+
+- **specs:** Scope the routing page's admission invariant to existing Minds
+
+- **knowledge:** Crystallize the caller-in-scope authorization pattern
+
+- State what the served knowledge guard and the create route actually do
+
+- **knowledge:** Link serving-seam.md from this page's own directory
+
+- **specs:** Record the composed per-Mind knowledge face
+
+- **specs:** Correct the routed history port, the no-scope control and the gate order
+
+- **specs:** Name the gates the scope-op order depends on
+
+- **knowledge:** Distinguish admission faults from authorization refusals
+
+- Make every ke-ownership statement match the composed face
+
+- **surface:** Name the same refusal path the spec and code do
+
+- **specs:** Record the composed per-Mind history face
+
+- **specs:** Correct the prune claim order, the dedup key boundary and the admission split
+
+- **history:** Scope the grant check to execution and correct the admission refusal
+
+- **knowledge:** Never answer success before the outcome is durable
+
+- **history:** State release_claim's real callers and when it is skipped
+
+- **specs:** Record the composed per-Mind adoption face
+
+- **specs:** Separate adoption's refusals and name the destination selector
+
+- **specs:** Scope adoption's transaction checks to actual copy execution
+
+- **knowledge:** Recheck shared resources against the whole registry at call time
+
+- **adoption:** State the guard's real condition and the replay's normalization
+
+- **daemon:** Correct main's comment on what the lock covers
+
+- **daemon:** Say the lock sits beside the store
+
+- **daemon:** Correct the hard-link and socket-replacement comments
+
+- **knowledge:** A lock shares the database's lock space; gate a responder that starts on construction
+
+- **knowledge:** Point the lock note at the tests that pin it
+
+- **knowledge:** A native addon needs one failure channel and declarations written against the wire
+
+- **readme:** Lead with the Mind, and the three ways to reach one
+
+- **quickstart,serving:** Walk one Mind in process, and serve it as the daemon does
+
+- **migration:** Describe the shipped adoption destination
+
+- **migration:** State the migration refusals the embedded set produces
+
+- **knowledge:** State the gate's three states
+
+- **readme,quickstart:** One dependency source, a provisioned subject, a runnable command
+
+- **readme,quickstart:** The published 0.1.0, and the step the example omits
+
+- **specs:** Drop the offline flag the example no longer needs
+
+- **serving,readme,quickstart:** A compiling snippet, the migration prefix rule, --locked
+
+- **specs:** Index the daemon and binding pages
+
+- **adr:** Give the promoted record the sections the corpus lint requires
+
+- **specs,adr:** State what shipped for the handle, the budgets, the artifact table and the seed gate
+
+- **specs,adr:** Separate the two seed faults and keep the issue locator
+
+- **specs,adr:** One seed-fault shape in the prose too, and no clone-local id
+
+- **adr:** Propose knowledge refactor architecture
+
+- **adr:** Address independent review
+
+- **adr:** Close final review findings
+
+- **adr:** Add OpenViking-derived layer safeguards
+
+- **adr:** Adopt tenant-scoped directory knowledge model
+
+- **adr:** Close tenant and shared knowledge review
+
+- **adr:** Record five decisions formerly held only in comments
+
+- **specs:** Move surviving comment rationale into specs
+
+- **specs:** Name the fairness source, not a scheduler fact
+
+- **spi:** State the seam's batch retention and discard refusal
+
+- **adr:** Promote the knowledge seam record to implemented
+
+- **adr:** State the refusal order and the S1 read boundary
+
+- **spi:** State the read scope and atomicity limits where the type lives
+
+- **spi:** Stop promising what the seam does not do
+
+- **spi:** Finish removing the statements the code contradicts
+
+- **spi:** Make the refusal order and retry semantics true
+
+- **spi:** Make the per-candidate refusal pass explicit
+
+- **spi:** Scope the lineage precondition to the Some case
+
+- **spi:** Say that a foreign staging credential is StagingExpired
+
+- **spi:** Align the last contradictory sentences with the code
+
+- **knowledge:** Correct fixture diagnostic-set guidance
+
+- **knowledge:** Keep the purity note out of the entropy scan's terms
+
+- **knowledge:** Align fence closing and purity wording with the pinned parser
+
+- **readme:** Add the public crate table and drop the publish prose
+
+- **knowledge:** State the compile/validate purity boundary in the crate doc
+
+- **knowledge:** Say what the purity boundary actually consumes
+
+- **knowledge:** Normalise against the full-document fence map
+
+- **knowledge:** Record where the sibling specs live
+
+- **knowledge:** Require the H1 at top level
+
+- **knowledge:** Absorb the plan-QC contract amendments into the docs
+
+- **knowledge:** Pin the exact blank-line equivalence and registry gating
+
+- **knowledge:** State the exact blank-line truth on every contract surface
+
+- **knowledge:** Close the seams drift contradiction and fence qualification
+
+- **knowledge:** Qualify the acceptance blank-line rule by fence membership
+
+- **knowledge:** Make fingerprint reclassification conditional on normalised bytes
+
+- **knowledge:** State both settle Ok(None) causes and tighten the replay evidence
+
+- **knowledge:** State the replay order as the amended spec fixes it
+
+- **knowledge:** Correct the two stale replay-order and busy-contract comments
+
+- **knowledge:** Recovery replays settled operations in phase 1, not phase 2
+
+- **knowledge:** Supersede the S3 TTL assignment per compass D19/G4
+
+- **adr:** Rewrite G1-G4 obligations per iteration 018 D27 (seam-inexpressible, named replacements)
+
+- **adr:** Rewrite G2 lineage-binding obligation per D27
+
+- **adr:** Promote canonical-format, stable-section-identity, bare-git-store, per-document-versioning to implemented (iteration 018 close)
+
+- **knowledge:** Correct the recovery claim for a leftover staging credential
+
+- **adr:** Rewrite the four promoted records in implemented shape
+
+- **deps:** State the deferred gate wiring and the one-declaration rule
+
+- **sweep:** State the deferred daemon wiring, the real budget and the failure detail
+
+- **sweep:** Skipped names both a decided batch and a busy ref
+
+- **sweep:** The busy-skip invariant is I3 did not run, not nothing moved
+
+- **entry:** Name the final read order the decider runs
+
+- **activation:** State the deferred gate and startup wiring
+
+- **entry:** State the fallback's limit and the rebuild's real premise
+
+- **entry:** Correct the read order, the row-5 fallback and the dangling block
+
+- **split:** The read decision has one owner, and activation is a startup step
+
+- **adr:** Promote the two S4 ADRs to implemented
+
+- **specs:** Promote the write entry's two packages to the corpus
+
+- **knowledge:** Build the measurement instrument before the retriever
+
+- **knowledge:** Move measurement instrument doc to testing-patterns
+
+- **specs:** Link the evaluation contract from the specs index
+
+- **specs:** Scope the symlink refusal to selected documents
+
+- **specs:** Promote the S5 projection and derived-view packages
+
+- **adr:** Apply the reviewed product-plan alignment ADR set
+
+- **adr:** Apply the expanded production and consumption ADR set
+
+- **adr:** Apply the QC fix delta across the ADR set
+
+- **adr:** Re-validate and apply the final QC fix round
+
+- **adr:** Apply the residual QC fix delta
+
+- **adr:** Add router support decision corpus
+
+- **adr:** Address router review findings
+
+- **adr:** Correct matrix row citations
+
+- **adr:** Apply router deferred decisions
+
+- **adr:** Align trajectory and SMR wording
+
+- **specs:** State 0008's projection-read non-effect and fix the list
+
+- **sqlite:** Drop stale derived-table counts
+
+- **frame:** Align ADR/spec claims with baseline; drop text assertion
+
+- **frame:** State truncated markers exactly
+
+- **frame:** Separate truncated markers; scope revision-tail
+
+- **knowledge:** Add Where it lives section
+
+- **knowledge:** State ahead-version NotFound on ensure_view
+
+- **router:** Freeze the router benchmark pre-registration and contract digest
+
+- **router:** Count realized gold only when delivered and cited
+
+- **router:** Scope the zero-call row, fix latency status and the pack cap
+
+- **router:** Count byte-budget drops apart from router false blocks
+
+- **router:** Classify gold items by one decision-stage precedence
+
+- **router:** Classify by decision presence before the degrade code
+
+- **router:** Separate validity gates, add amendment and fast-path classes
+
+- **router:** Gate the hardware class and scope dual speed to its rate row
+
+- **router:** Record the round-8 amendment and name the arm scopes
+
+- **specs:** Add layered read obligations and index
+
+- **m20:** Complete registration skeleton; drop banned comment token
+
+- **frame:** Describe oversized procedure fallback accurately
+
+- **frame:** Avoid banned capability token in Mod comment
+
+- **m20:** Register descriptor carrier and budget refusal
+
+- **m20:** Reconcile procedure halt exception wording
+
+- **router:** State the v2 reason as a re-seal and move the document digest
+
+- **spi:** Correct validator v2 comment
+
+- **router:** Split the round-9 amendment into the v2 round and this re-seal
+
+- **router:** Point amendment at the sealed value above
+
+- **router:** Seal the corrected document digest
+
+- **router:** Record the digest correction amendment
+
+- **router:** Fold digest correction into the latest amendment
+
+- **router:** Seal the folded amendment digest
+
+- **router:** State the round-9 digest chain in the amendment
+
+- **knowledge:** Name the missing disclosure record in the read contract
+
+- **m19:** Mark release revalidation implemented and optimistic
+
+- **m19:** No layer page is truncated without a continuation
+
+- **knowledge:** Correct card claims and auth race note
+
+- **frame:** Scope the no-grant projection test comment
+
+- **spi:** Scope the routed release claim to the frame and name the host-record gap
+
+- **routing:** Scope RecallRecord anchor to caller admission
+
+- **reference:** Complete the renderer spec skeleton
+
+- **reference:** State the part 1 invariant without the render comparison
+
+- **m23:** Align owning ADR; drop vacuous vector assertion
+
+- **m23:** Reconcile ADR body and cold-path comment
+
+- **m23:** Remove the stale S6 gate sentence
+
+- **m23:** Scope the gate sentence to post-S7 work
+
+- **m23:** Place the gate after S7 work, not after itself
+
+- **eval:** Point the contract at the gated lifecycle ADR
+
+- **knowledge:** Distinguish foreground wait from background skip
+
+- **knowledge:** Separate foreground wait from sweeper skip in §2.6
+
+- **knowledge:** The review row's read contract and the review writes' evidence rule
+
+- **knowledge:** The fenced metadata step, the admission head and the recomputed evidence
+
+- **knowledge:** One admission for every path, and the guard's own recompute
+
+- **knowledge:** The final re-anchor schema, the backfill, and the review modules
+
+- **knowledge:** The final guarded put, the module folder, no compensation
+
+- **knowledge:** The guarded entry carries the guard; HEAD_MOVED is a rollback
+
+- **review:** Distinguish rollback from the concurrent head move
+
+- **seam:** Require wrappers to forward the ordinary put
+
+- **seam:** Align the change obligation with wrapper forwarding
+
+- **spoke:** Name the served container composer
+
+- **spoke:** Record the 0.20 cohort and bump to 0.2.0
+
+- **spoke:** Clarify append shape 3 contract
+
+- **spoke:** Narrow shape 3 ambiguity claim
+
+- **release:** Replace the stale local alpha claim recipe
+
+- **release:** Document the already-prepared 0.2.0 release path
+
+- **release:** Require a real commit on the prepared-version PR
+
+- **release:** Recover a bound version that never published
+
+- **adr:** Promote the public crate release boundary to implemented
+
+- **adr:** Match the implemented skeleton and record the release policy
+
+### Fixed
+
+- **facade:** Close the plan-QC blocking wave B1-B5, A1-A4, D1-D3
+
+- **facade:** Close the second QC round — B2 removal, B3 symlink confinement, B4 root-entry durability, B5 cancellation ownership, F-007 fresh-review withhold
+
+- **facade:** The OUTCOME_UNCERTAIN repeat continues the fold to settlement
+
+- **facade:** Host-owned journal root, target-symlink refusal, honest B5 regressions
+
+- **facade:** Atomic write-rename against symlink swap, host-root docs, handshake B5 evidence
+
+- **serving:** Admit through admit_mind on the reflection and control reads
+
+- **serving:** Resolve the deliberate carrier from the Mind registry row
+
+- **serving:** Gate deliberate admission before any existence read
+
+- **serving:** One transaction for mind admission, one liveness rule
+
+- **serving:** Pre-authorization reads only the caller's own grant rows
+
+- **serving:** A carrier that cannot be derived is a terminal refusal
+
+- **serving:** Admit before coverage in read_cognition, per the plan
+
+- **review:** Journal sync chain, recall wire budget, capture validation order
+
+- **serving:** Admit from the caller's own rows and keep deliberate's refusal split
+
+- **serving:** Serve the admin grant view and keep the deliberate refusal order
+
+- **serving:** Decode grant and registry rows one at a time
+
+- **serving:** Hide an owner-private carrier from the viewpoint-free cognition read
+
+- **serving:** Reserve every runtime tool id, not just the retired adopt tool
+
+- **minds:** Give the served id read the space-row join the registry runs
+
+- **facade:** Hide an owner-private carrier from the facade cognition read
+
+- **facade:** Drop the disclosure predicate from the in-process cognition read
+
+- **spoke:** Guard the served knowledge put on the caller's live grant
+
+- **spoke:** Answer create's coverage refusal with the fixed admission refusal
+
+- **spoke:** Admit only the exact caller binding in an admission scope
+
+- **runtime:** Close the task 4 review's five findings
+
+- **runtime:** Add the envelope recorder the create assertions read
+
+- **runtime:** Discriminate each forged read on its own grant and label the storage adapter
+
+- **runtime:** Separate a storage fault from the knowledge admission refusal
+
+- **runtime:** Stop advertising a knowledge capability the face cannot honour
+
+- **history:** Never answer a failed settlement as success; test the one-grant rule
+
+- **history:** Do not settle a storage fault as the key's prune outcome
+
+- **history:** Release the claim on a fault so the key recovers
+
+- **history:** Release the claim when the post-claim read faults
+
+- **adoption:** Refuse a source that a later-created Mind now holds
+
+- **adoption:** Refuse an unserveable copy before the transaction settles
+
+- **adoption:** Keep repeats, replays and faults honest on the composed face
+
+- **adoption:** Bound the anchored revision, not the requested one
+
+- **adoption:** Guard the served range only where a stored revision is anchored
+
+- **daemon:** Lock the real store and keep the seed out of errors
+
+- **daemon:** Hold the store's inode lock so hard links contend
+
+- **daemon:** Lock the store file's inode instead of deriving a lock name
+
+- **daemon:** Lock a store-identity file outside the store's tree
+
+- **daemon:** Lock a store-identity file beside the store
+
+- **daemon:** Make framing faults and close tear the socket down without the write lock
+
+- **daemon:** Serialize teardown so close cannot return before the socket is shut
+
+- **daemon:** Never unlink an owned file, own every accepted task, report unlink faults
+
+- **daemon:** Unlink nothing but a dead socket
+
+- **daemon:** Remove only the socket this process bound
+
+- **daemon:** Hold the bound socket name in a guard until the accept loop owns it
+
+- **daemon:** Unlink the name when the identity read after bind fails
+
+- **daemon:** Report the leftover name when the bind fallback cannot remove it
+
+- **daemon:** One canonical store name, explicit sockets, honest start failures
+
+- **daemon:** Gate the first frame, resolve the store once, check the journal chain
+
+- **daemon:** Re-sync the whole journal chain on every start
+
+- **daemon:** Sync the current directory for a one-segment relative journal root
+
+- **daemon:** Owner-only store and seed, report panicked tasks, end a rejected session
+
+- **daemon:** Refuse writable seed modes and create journal levels owner-only
+
+- **daemon:** Keep blocking syscalls off the runtime, join both drain faults
+
+- **binding:** The journal root walk re-syncs every level and tolerates a race
+
+- **binding:** Sync the canonical journal chain in full on every start
+
+- **binding:** Make the configured journal path durable beside the canonical chain
+
+- **binding:** One journal-root walk that flushes each level's resolved parent
+
+- **binding:** Answer a serialization failure as BINDING_DEFECT, not a refusal
+
+- **binding:** Field-level declarations for the wire objects, and the package's test script
+
+- **binding:** Pin the resolved journal root and make its whole chain durable
+
+- **binding:** Declare MindcoreError's details as the object the class holds
+
+- **daemon:** Follow the journal path's links, close the pool on early failures, owner-only lock
+
+- **daemon:** Take OsString arguments, bound the probe, close the pool on signal failure
+
+- **daemon:** Terminate on an orderly peer EOF so closed() fires
+
+- **config:** Refuse every group and other bit on the seed, execute included
+
+- **binding:** Default createMind's argument and name the addon per platform
+
+- **binding:** Run the journal walk on the blocking pool, and speak up when debug shadows release
+
+- **binding:** Recall budgets cannot wrap, journalDir faults are the caller's, and one dir syncs once
+
+- **binding:** Begin the subject write immediately, and say what the doc and platform list really claim
+
+- **binding:** Resolve storePath once, and answer a committed create honestly
+
+- **daemon:** Flush the symlinked journal target's own directory entry
+
+- **daemon:** Bound the journal walk and treat ancestor faults as non-fatal
+
+- **daemon:** Keep every journal chain level's holder flush fatal across restarts
+
+- **daemon:** Flush a created level's holder even when the directory was already flushed
+
+- **comments:** Correct a stale test doc and bound two markers
+
+- Restore spec skeleton and cargo fmt after comment removal
+
+- **spi:** Give StageRequest the DTO derive set
+
+- **spi:** Honour the plan's provider semantics for atomicity, fences and settlement
+
+- **spi:** Settle before cleanup and bind settlements to the request
+
+- **spi:** Close the fence and settlement-identity hunks the previous commit split
+
+- **spi:** Delete the batch settlement state machine from S1
+
+- **knowledge:** Key chains by identity and make refusal side-effect-free
+
+- **spi:** Refuse a direct lineage write for a decided operation id
+
+- **spi:** Refuse a newest-first log range instead of answering empty
+
+- **spi:** Gate the test hook, unpin the empty reads, back the ADR claims
+
+- **spi:** Confine the lineage fault flag and its arm to cfg(test)
+
+- **knowledge:** Derive the witness body boundary from the absolute line end
+
+- **knowledge:** Correct fixture expectations per task-2 review
+
+- **knowledge:** Correct compiler spans, digests and diagnostic ordering
+
+- **knowledge:** Gate the canonical block on the exact opener and derive fences from the parser
+
+- **knowledge:** Correct lineage validation against the amended spec
+
+- **knowledge:** Fingerprint an empty body as zero bytes
+
+- **knowledge:** Enforce the document shape and tighten the compile surface
+
+- **knowledge:** Make the invisible-definition scan fence-aware and parser-exact
+
+- **knowledge:** Transcribe parse_refdef_total in full
+
+- **knowledge:** Case-safe ref encoding, byte codec, and typed store refusals
+
+- **knowledge:** Discriminate absence from storage faults in reads and CAS
+
+- **knowledge:** Bind a staged credential to its address and fence the attempt
+
+- **knowledge:** Force the publish race, refuse a stored version zero, key the test gate
+
+- **knowledge:** Fence the decision by operation, compare parents by identity
+
+- **knowledge:** Digest the fence name, drop it at the decision, resolve every refusal
+
+- **knowledge:** Validate the operation id before its fence, and reach the batch tail in tests
+
+- **knowledge:** Open runs recovery, open_raw is the diagnostic escape
+
+- **knowledge:** Fence settlement, scope owned credentials, order replay
+
+- **knowledge:** Re-read under the settle fence, share credentials, never strand revocation
+
+- **knowledge:** Settle a batch deleted before the probe, build the shared state for real
+
+- **knowledge:** A batch ref with a missing object is corruption, not absence
+
+- **knowledge:** Diff in either direction, tombstone through the shared helper, counted cost
+
+- **knowledge:** Report definitions after the metadata closer; keep markup in heading text
+
+- **knowledge:** Transcribe the attribute-block and title-continuation rules
+
+- **knowledge:** Slice the continuation line before testing it
+
+- **knowledge:** Prove candidates, bound recovery and reads, fence cleanup, bound locks
+
+- **knowledge:** Narrow the provider surface, dedupe durable readers and fixtures
+
+- **knowledge:** Bind candidates to their parent, idempotent stage across clocks, owned gates
+
+- **knowledge:** Fail closed on malformed ownership ids, narrow the outcome projection
+
+- **knowledge:** Strict parents, path-bound repeats, one-pass ownership
+
+- **knowledge:** Decide ownership under the fence, match tombstone repeats, scope test gates
+
+- **knowledge:** Type the gate identities, one listing per settlement, one cache per pass
+
+- **knowledge:** One listing in complete_settled, NUL-joined gate keys
+
+- **knowledge:** Key the test gates in enc space, where NUL cannot shift a boundary
+
+- **knowledge:** Review round 1 — publish cleanup replay, repeat-scan faults, init recovery
+
+- **sqlite:** One transaction per rule, tenant aliases, and refusal shapes
+
+- **sqlite:** Gate release deletes, re-reserve on retry, admit published updates
+
+- **sqlite:** Refuse shared storage identities and bind I1-prime to the persisted targets
+
+- **sqlite:** Hold the identity claim only while an open reaches its handle
+
+- **sqlite:** Share a pending identity claim and judge leaf types
+
+- **spoke:** Release and retry act on the observed sequence
+
+- **knowledge:** Make attribution trailers strict and pending reads consistent
+
+- **knowledge:** Drop the writable read-only handle, name the pending order
+
+- **spoke:** Bind receipt evidence to its principal and its own history
+
+- **knowledge:** Name operations by a fixed-width request digest
+
+- **knowledge:** Validate operation ids by segment and decode bare ids on recovery
+
+- **knowledge:** Carry an operation's shape from its ref, not decoded text
+
+- **knowledge:** Keep lineage ids bare and let the attempt answer first
+
+- **knowledge:** Read every seam operation string as bare
+
+- **knowledge:** Validate the operation id after the batch refusals
+
+- **entry:** Tolerate a released reservation in the repair, and type the recovery ids
+
+- **history:** Test attribution before the timestamp cutoff
+
+- **history:** Keep the intent cutoff ahead of attribution
+
+- **knowledge:** Reject positional dependencies and write findings on I2's connection
+
+- **deps:** One declaration per document, and malformed members reach their checks
+
+- **knowledge:** Collect interrupted staging sweeps and classify decided batches from refs
+
+- **knowledge:** Repair published claims, isolate tenant failures and busy skips
+
+- **knowledge:** Scope R3 to this request's reservations and bound the gate wait
+
+- **sweep:** One unexplainable head is one intent's failure, not a stalled tenant pass
+
+- **tenants:** Skip a directory that is not a tenant instead of failing the listing
+
+- **sweep,objects:** Check the proof before the revoke, and refuse an empty trailer set
+
+- **sweep:** Collect the staging set even when the proof refuses the release
+
+- **sweep:** Leave an unexplainable head untouched and report it as needing a decision
+
+- **spoke:** Activation gate reads marker presence, not its value
+
+- **entry:** Witness receipts, mid-read decision check, findings key, I2 boundary
+
+- **entry:** Fenced ownership listing, witness-only receipts, gated I2 findings
+
+- **entry:** Precedence-ordered receipt answers, one findings writer
+
+- **entry:** (base, candidate) witnesses and the settled record as the last read
+
+- **entry:** Append-only witness and the marker-ordered read
+
+- **entry:** Close the generation window before answering unknown
+
+- **recovery:** Decode a peer record only for a non-last owner; state the busy mapping
+
+- **sqlite:** Append the witness and findings key as migration 0004
+
+- **knowledge:** Keep the reachability tally on the store, and name the failing finding row
+
+- **entry:** Prove a witness-less publication by its attribution, not by silence
+
+- **sqlite:** Rename the pre-principal findings table aside instead of dropping it
+
+- **activation:** A marker carries activation only when it holds the active value
+
+- **activation:** Repair a foreign marker instead of locking the tenant out
+
+- **runtime:** Serve knowledge only through a session-bearing handle
+
+- **runtime:** Select the prune dedup's authority from the principal's tenant
+
+- **runtime,daemon:** One tenant per principal, lazily opened, with an unforgeable bucket
+
+- **daemon:** Keep the lock's two guarantees under the directory root
+
+- **spoke:** The export's failure path leaves neither target; links are refused
+
+- **spoke:** Unique export temporaries, hard-link publish, full cleanup, tenant kind
+
+- **spoke:** The export's temporaries are created exclusively
+
+- **spoke:** The gate projects its own decision and owns its attempt
+
+- **spoke:** Every in-flight replay is scoped, and I2 failure is proven
+
+- **spoke:** A failed I2 refuses instead of answering a repaired success
+
+- **spoke:** The sweeper never releases a row with durable publication
+
+- **spoke:** Prove the publisher before repairing a claim, and keep a headless read storage-free
+
+- **spoke:** Read a routed head through the read-only view, by its commit
+
+- **spoke:** Contain the routed head to its tenant, from one commit read
+
+- **spoke:** Refuse a dangling repository leaf, and scope the read tally to the view
+
+- **spoke:** Refuse a gitfile at a routed leaf, whatever it names
+
+- **knowledge:** Open the read-only view as-is, without gitfile discovery
+
+- **knowledge:** Require the read-only view's common directory to be its leaf
+
+- **knowledge:** Refuse a routed leaf that links an alternate object store
+
+- **knowledge:** Re-examine alternates at every object read
+
+- **knowledge:** Carry the alternates check on the commit load and judge links by presence
+
+- **spoke:** The split routes document reads, binds the digest to the resolved target, and refuses before the repo opens
+
+- **sqlite:** The reserved-prefix create rule moves into the shared row writer
+
+- **spoke:** Reads pass through to the §4 owner and the replay identity binds the caller's fence
+
+- **daemon:** The startup phase warms both halves of a tenant and a stop admits no sweep
+
+- **daemon:** The join's pool assertion is in every build and the pass park is keyed per root
+
+- **spoke:** The served read keeps the scope and the shared repository cache
+
+- **receipt:** The no-witness walk stays no-witness and a caller's row answers once
+
+- **sweep:** The release asks its boundary again after the revocation fence
+
+- **sweep:** The pass observes the stop between rows, not only between passes
+
+- **receipt:** Borrow the caller's row, not a re-reference of it
+
+- **daemon:** The sweeper's own stop check is live
+
+- **entry:** The gate refuses a label it does not own, and never answers an unknown put
+
+- **split:** A mismatched document_ref is refused before this face opens a tenant
+
+- **split:** One tenant selector for both halves of a document write
+
+- **store:** A repository leaf is never a link, at every boundary
+
+- **eval:** Resolve defaults against the checkout, not the caller's cwd
+
+- **eval:** Keep a colliding ref identical in every bucket
+
+- **eval:** Check source provenance and test the builder
+
+- **eval:** Make q-0009 name the mind.rs facade replay fixture
+
+- **eval:** Close T4 L2 Important findings in the question validator
+
+- **eval:** Correct the two audited pilot questions
+
+- **eval:** Close the code-side plan QC findings B4-B8, N4, N5 and N7
+
+- **eval:** Enforce the bucket profile and manifest link guard at the certification boundary
+
+- **eval:** Compute the derivation pool once per build
+
+- **eval:** De-duplicate answer refs in the pilot manifest builder
+
+- **eval:** Close the two CodeQL alerts in the manifest reader and CRLF test
+
+- **eval:** Close the seven inspector may-fix threads on PR #88
+
+- **eval:** Keep separators and symlink refusal host-independent
+
+- **eval:** Open the manifest before inspecting its path
+
+- **eval:** Read pinned commits and key refs by the pinned source set
+
+- **eval:** Scope symlink refusal to selected documents and drop the --check --commit hint
+
+- **entry,store:** A failed operation id unwinds, and the tally counts what it measures
+
+- **entry:** A skipped release stops the replay, and the wiring docs match
+
+- **sqlite:** Close four projection review findings
+
+- **sqlite:** Make projection readiness coverage-based and guard the read snapshot
+
+- **spoke:** Refuse a read whose projection cannot be ensured
+
+- **daemon:** Refuse a rebuild of a tenant the authority root does not hold
+
+- **daemon:** Check the tenant's existence before the lock or the root exists
+
+- **knowledge-projection:** Make the derived drop list production and prove 0006's independence
+
+- **knowledge-projection:** Classify evidence by declared lineage kind
+
+- **knowledge-projection:** Prove the binding shape at the write, honour only settled declarations
+
+- **knowledge-projection:** Key lineage uniqueness per section and target, and carry the operation ref
+
+- **knowledge-projection:** Fingerprint every grant field the coverage check reads and prove each identity member
+
+- **knowledge-projection:** Refresh successors from the stored findings, not a source compile
+
+- **knowledge-projection:** Recompute a refreshed source from its projection, not its rows
+
+- **knowledge-projection:** Never read a source's bytes, and key cited shapes per version
+
+- **knowledge-projection:** Admit an anchor only on the shape piece it needs
+
+- **knowledge-projection:** Apply the anchor admission on the full rebuild path too
+
+- **integration:** Order the refresh by dependency and report unclassifiable anchors
+
+- **integration:** Keep an ensure's advances, separate corruption, report refresh failures
+
+- **integration:** Make the refresh obligation durable and split the two anchor gaps
+
+- **integration:** Keep the pending table out of 0006 and make every path drain it
+
+- **integration:** Discharge a target's debt by the sources bound to it
+
+- **knowledge:** Make the Fact put anchor rule stored-row aware
+
+- **knowledge:** Review fixes — served revoke visibility, capture anchors, tests
+
+- **kernel:** Apply admitted visibility, rule suppression and pinned embedding identity
+
+- **kernel:** Decide rule suppression before inspecting projection state
+
+- **daemon:** Derive rebuild drop count from DERIVED_SET
+
+- Address inspector review threads on carrier, anchors and docs
+
+- **spoke:** Make the non-array anchors refusal operation-neutral
+
+- **knowledge:** Gate successor existence, adoption anchors and carrier shape
+
+- **spi:** Anchor every judgment citation and persist the capture quote_span
+
+- **spi,spoke:** Fence rule freshness on the published head
+
+- **sqlite:** Validate query vectors and skip pre-admission cost
+
+- **spi:** Keep the citation anchor gate on the promote path
+
+- **spi:** Anchor every judgment citation including none verdicts
+
+- **knowledge:** Validate a retained lineage declaration before deciding
+
+- **m14:** Close PR #112 inspector findings
+
+- **sqlite:** Reserve the adoption anchor on the public carrier write
+
+- **sqlite:** Refuse a retired row before the anchor gates in the scoped put
+
+- **spi:** Fail closed pending frame admission
+
+- **frame:** Bind admission to tenant and fact snapshots
+
+- **frame:** Refuse missing admitted rule facts
+
+- **frame:** Restrict session access and report conflicts
+
+- **frame:** Prevent unsafe rule packing and budget overruns
+
+- **frame:** Validate fact and memory provenance
+
+- **frame:** Verify facts before packing and halt before memory
+
+- **frame:** Refuse unverified hard rule facts
+
+- **frame:** Pin document heads and strengthen boundary gates
+
+- Harden deterministic frame admission and replay
+
+- **frame:** Recheck expiry and isolate structural conflicts
+
+- **frame:** Preserve replay across live clock advances
+
+- Remove authorization time from frame identity
+
+- **frame:** Seed capability markers separately
+
+- **reference:** Mark absent memory anchors; correct crate comment
+
+- **reference:** Require non-empty source and object quote span
+
+- **knowledge:** Bind admitted reads to document versions
+
+- **knowledge:** Ahead version NotFound; re-export admission types; doc corrections
+
+- **write:** Clean up single publication attempts
+
+- **memory:** Validate the batch capture body and close the wp1 matrix rows
+
+- **batch:** Bind journal identity to the scope and tighten item identity
+
+- **memory:** Validate each batch item with the single-item rules
+
+- **batch:** Make every memory item failure local and bind facts to the port authority
+
+- **batch:** Preserve request provenance, refuse empty batches and reconcile BPD
+
+- **batch:** Refuse request-level provenance faults and empty batches up front
+
+- **memory:** Validate every supplied anchor with the wire anchor rule
+
+- **memory:** Name provenance and shape refusals and verify refusals from committed state
+
+- **frame:** Name a procedure whose head cannot be obtained
+
+- **m20:** Wire compat, reserved-kind predicate and doc corrections
+
+- **frame:** Emit oversized procedure descriptor in truncated
+
+- **spi:** Keep items presence, the schema item limit and ECMA-262 line terminators
+
+- **spi:** Count directive length in UTF-16 units and drop the tautological lens test
+
+- **spi:** Move the routing contract to validator v2 and drop the literal-checking lens test
+
+- **batch:** Bind the fallback's declaration and refuse strict requirements
+
+- **batch:** Make the batch declaration one identity record for both mechanisms
+
+- **batch:** Coordinate the first declaration with the gate's own intent
+
+- **batch:** Let a released gate intent transfer to the identical sequence
+
+- **batch:** Serialize the declaration transfer with gate admission
+
+- **batch:** Surface the execution guard refusal and mark the released intent
+
+- **batch:** Replace the fabricated settlement with a truthful admission fence
+
+- **batch:** Principal-qualify the declaration uniqueness and bound the interleaving test
+
+- **batch:** Feature-gate the guard probe and combine the lock pause with it
+
+- **batch:** Close the plan-QC findings on both seats
+
+- **batch:** Refuse an unpaired split before the tenant is opened
+
+- **batch:** Make terminal item refusals non-retryable and the guard probe pure
+
+- **knowledge:** Apply document disclosure and bind ranking to one projection state
+
+- **knowledge:** Require a disclosure record and hash every ranked input
+
+- **knowledge:** Stamp projection rebuilds so an ABA move cannot hide from ranking
+
+- **projection:** Draw the rebuild stamp from a high-water the rebuild's drop never takes
+
+- **knowledge:** Rank and release only over the set authority still admits
+
+- **knowledge:** Derive the container card, budget whole pages and reindex upgraded projections
+
+- **knowledge:** Refuse unfit empty pages and serve cards only from ready projections
+
+- **knowledge:** Refuse a container page that cannot carry its first child
+
+- **knowledge:** Renumber M19 migrations after 0010 collision
+
+- **knowledge:** Serve pinned outlines and release on a moved read set
+
+- **knowledge:** Pin the outline statement, clock the read set, close the admission window
+
+- **knowledge:** Authorize before the catch-up, snapshot the outline in one transaction
+
+- **spi:** Revalidate the routed release, refuse undeliverable selections, count the schema
+
+- **spi:** Bound the route deadline, keep ids out of the envelope, order the delivery, start from a ranked set
+
+- **spi:** Scope the route timeout doc, dedupe sub-items, refresh the SPI record
+
+- **reference:** Keep route text on one line and gate time and store terms
+
+- **reference:** Label the intent line and widen the purity gate
+
+- **reference:** Decide the read path from the handed features and correct part 1
+
+- **knowledge:** Fence every head move and settle outside it
+
+- **knowledge:** Skip a held fence instead of failing the pass
+
+- **knowledge:** Skip the whole pass on a held fence
+
+- **knowledge:** Admit the review document, fence the re-anchor and record its write
+
+- **knowledge:** Finish an interrupted re-anchor without rewriting it
+
+- **knowledge:** Prove the re-anchor's own write and fence its claim
+
+- **knowledge:** Fence the re-anchor's write and compensation with its claim
+
+- **knowledge:** Hold the re-anchor's claim in one transaction
+
+- **knowledge:** Write the re-anchor through the served boundary in its guard
+
+- **knowledge:** Write the re-anchor through the configured port instance
+
+- **knowledge:** Route ordinary document puts back through the gate
+
+- **knowledge:** Close the QC findings around the review flow and the write boundary
+
+- **knowledge:** Repair the metadata row on the replay that answers the receipt
+
+- **knowledge:** Keep the metadata row out of the row list and sanitize the routed put
+
+- **knowledge:** Remove the metadata row with its document
+
+- **knowledge:** Bind review writes to their document and to current evidence
+
+- **knowledge:** Serialize the metadata step with the publish and recompute owner evidence
+
+- **knowledge:** Revalidate at the guard and admit the head on every path
+
+- **knowledge:** Key every park by its fixture, bound the pass and report it
+
+- **knowledge:** Advance the metadata scan past every claim and bound its page
+
+- **knowledge:** Name a deferred scan instead of leaving an empty metadata line
+
+- **knowledge:** Scope-filter list carriers and pin span handles to the read document
+
+- **knowledge:** Give batch its peer carrier and harden receipt/delete replay
+
+- **knowledge:** Make a foreign receipt unknown and derive the batch wire fields
+
+- **knowledge:** Scope a foreign request id off the live delete path
+
+- **knowledge:** Key write intents by the target Mind
+
+- **knowledge:** Keep pre-upgrade batch identity and scope declarations
+
+- **knowledge:** Own the legacy batch alias and settle it on replay
+
+- **knowledge:** Wire the outline cursor, shared container and bounded page
+
+- **knowledge:** Pin outlines, bound candidates and hold one page snapshot
+
+- **knowledge:** Keep a pinned outline coherent and scan past hidden pages
+
+- **knowledge:** Serve pinned metadata, index container pages and return I2 failures
+
+- **knowledge:** Assert pinned metadata on the first continuation
+
+- **m24:** Drop the unused container derive and align the seam doc
+
+- **history:** Clamp served list continuation to the retention floor
+
+- **history:** Replay stored snapshots byte-identically
+
+- **ir:** Admit SPOKE 0.20 anchor snapshot and digest fields
+
+- **connect:** Wire the product current-view policy for served assemble
+
+- **history:** Preserve the pre-append snapshot across dedicated appends
+
+- **spoke:** Replay history diff and list from the stored wire
+
+- **release:** Close the plan QC findings on the public surface
+
+- **release:** Bind a version to one source and pin the migration baseline
+
+- **release:** Reconcile abandoned intents and scope the API baseline
+
+- **release:** Gate before uploads and stop inferring a dead cohort
+
+- **release:** Require the gate before finalize
+
+- **release:** Bind the current version only after the gate
+
+- **release:** Validate the canonical version before writing
+
+- **release:** Refuse a prerelease of an already released core
+
+- **release:** Fail closed when the release-tag query fails
+
+- **release:** Refuse the prerelease cut in a shallow clone
+
+- **release:** Keep curated changelog notes through prerelease and re-renders
+
+- **release:** Merge new changelog entries into their existing group
+
+- **release:** Compare changelog entries exactly when merging
+
+- **release:** Close review findings in the prerelease release path
+
+### Internal
+
+- Skip the Rust job on documentation-only pull requests ([#51](https://github.com/42ch-dev/mindcore/issues/51))
+
+- The written contract, the documented example and the quickstart path
+
+- The facade snippets carry the real SpokeResult signatures
+
+- Use Option::unwrap_or; drop no-effect unit binding
+
+- **binding:** Build the addon and run its node test in the rust job
+
+- **iteration:** Close 016-mind-delivery-forms — specs/ADR promotion
+
+- **comments:** Point base wire leniency at its ADR
+
+- **comments:** Drop restating and documented comments in binding and spi
+
+- **comments:** Drop restating test comments in binding and spi tests
+
+- **comments:** Drop restating and documented internal comments in mindcore-sqlite
+
+- **comments:** Drop substitute and stale internal comments in mindcore-daemon
+
+- **comments:** Drop restated internal comments in mindcore-spoke
+
+- **comments:** Drop restated and documented internals in mindcore-runtime
+
+- **comments:** Drop substitute and stale internal comments in runtime tests
+
+- **comments:** Drop remaining assertion restatements in mind tests
+
+- **comments:** Remove internal comments now held by specs
+
+- **iteration:** Close 020-eval-corpus — promote the evaluation contract
+
+- **corpus:** Pin the lint CLI to 5.0.1
+
+- Refresh inspector review for fab6017
+
+- Run the batch execution-guard regression under the test-util feature
+
+- **spoke:** Move the SPOKE cohort to 0.20.0
+
+- **spoke:** Adapt compile sites to SPOKE 0.20 signatures
+
 ## [0.2.0] - 2026-12-05
 
 - **Breaking — dependencies:** the SPOKE cohort moves from 0.19.1 to the `0.20` line (`>=0.20.0,
