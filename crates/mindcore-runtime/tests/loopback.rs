@@ -7016,6 +7016,12 @@ const OLD_CLIENT_FIXTURES: &str = concat!(
     "/../mindcore-spoke/tests/fixtures/m25/old-client"
 );
 
+/// The scope the baseline recorder put on the wire, copied from the retained baseline request
+/// `evidence/old-client-recorder/recorded/request-document-free-collection-list.json`. It is a
+/// separate constant on purpose: `SPACE` is this test's own fixture input, so comparing the sent
+/// scope to `SPACE` would move both sides together and guard nothing.
+const OLD_CLIENT_RECORDED_SCOPE: &str = "spc_loopback";
+
 /// The frozen document: stable bytes, two sections, fixed metadata card.
 const OLD_CLIENT_DOCUMENT: &str = "---\ncanonical_path: docs/spec.brief.md\nsummary: the frozen brief\n---\n\n# spec.brief\n\n## rule {#rule kind=policy}\n\nkeep alpha days.\n\n## notes\n\nfrozen bytes.\n";
 
@@ -7110,7 +7116,7 @@ async fn an_old_client_receives_the_frozen_1a036ae_bytes() {
     );
     assert_eq!(
         take_sent_scope_id(&bare_client, "the document-free collection list"),
-        SPACE,
+        OLD_CLIENT_RECORDED_SCOPE,
         "the old client sends the fixture's own scope"
     );
     let document_free = take_answer_payload(&bare_client, "the document-free collection list");
@@ -7143,7 +7149,7 @@ async fn an_old_client_receives_the_frozen_1a036ae_bytes() {
     );
     assert_eq!(
         take_sent_scope_id(&old_client, "the dynamic-entry list"),
-        SPACE,
+        OLD_CLIENT_RECORDED_SCOPE,
         "the old client sends the fixture's own scope"
     );
     let dynamic = take_answer_payload(&old_client, "the dynamic-entry list");
@@ -7187,7 +7193,7 @@ async fn an_old_client_receives_the_frozen_1a036ae_bytes() {
     );
     assert_eq!(
         take_sent_scope_id(&old_client, "the one-handle get"),
-        SPACE,
+        OLD_CLIENT_RECORDED_SCOPE,
         "the old client sends the fixture's own scope"
     );
     let span = take_answer_payload(&old_client, "the one-handle get");
