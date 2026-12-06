@@ -1,37 +1,61 @@
-// The Node half of the M25 three-form parity harness: it reads the shared `mindcore.parity.v1`
-// fixture, seeds the declared authority/document state, drives the binding form and asserts the
-// shared expectations. The fixture file and its README are the contract; the Rust reference
-// harness in `crates/mindcore-runtime/tests/scoped_parity.rs` is the other consumer.
+// The Node half of the M25 three-form parity harness: it consumes the shared `mindcore.parity.v1`
+// fixture, opens each fixture through the approved Rust production seeder, drives the binding form
+// and compares every answer with the Rust reference in `rust-results.json`. The fixture file and
+// its README are the contract; the Rust harness in `crates/mindcore-runtime/tests/scoped_parity.rs`
+// is the other consumer.
 //
-// Seeding is test-only and direct (SQLite rows and bare-Git commits under the tenant directory)
-// because the fixture state includes documents the production binding has no seed operation for.
-// Every operation the vectors name goes through the authenticated binding.
+// No fixture state is constructed here: the seed entrypoint builds it through the production
+// paths, writes `parity-seed.json`, and the binding opens that tenant. The only identity
+// substitution is the exact set recorded in the seed report.
 
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 
 import { MindcoreClient, MindcoreError } from './index.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
+const repositoryRoot = join(here, '../..');
 /** The shared fixture directory, consumed read-only. */
 const PARITY_DIRECTORY = join(
-  here,
-  '../../crates/mindcore-runtime/tests/fixtures/m25/parity',
+  repositoryRoot,
+  'crates/mindcore-runtime/tests/fixtures/m25/parity',
 );
 
 /** The one fixture shape this harness reads. */
 const PARITY_FORMAT = 'mindcore.parity.v1';
+/** The Rust reference's format. */
+const REFERENCE_FORMAT = 'mindcore.parity-results.v1';
+/** The seed report the production seeder writes. */
+const SEED_FORMAT = 'mindcore.parity-seed.v1';
+/** The test names the runtime test binary runs for the binding form. */
+const SEED_TEST = 'seed_parity_fixture_for_the_binding_form';
+const PRELUDE_TEST = 'apply_parity_prelude_to_the_seeded_fixture';
+/** The seed report's file name inside a claimed root. */
+const SEED_REPORT = 'parity-seed.json';
 
 /** The declared fixture, decoded. */
 export function readParityFixture() {
   const spec = JSON.parse(readFileSync(join(PARITY_DIRECTORY, 'vectors.json'), 'utf8'));
   assert.equal(spec.format, PARITY_FORMAT, 'the fixture declares the parity format');
   return spec;
+}
+
+let cachedReference;
+/** The Rust reference answers, decoded once. */
+export function readParityReference() {
+  cachedReference ??= (() => {
+    const reference = JSON.parse(
+      readFileSync(join(PARITY_DIRECTORY, 'rust-results.json'), 'utf8'),
+    );
+    assert.equal(reference.format, REFERENCE_FORMAT, 'the reference declares its format');
+    assert.equal(reference.fixture, PARITY_FORMAT, 'the reference consumes this fixture');
+    return reference;
+  })();
+  return cachedReference;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -58,7 +82,7 @@ function standardEntryId(mindId, entryId) {
   return `v1:${encodeComponent(mindId)}:${encodeComponent(entryId)}`;
 }
 
-/** Key-sorted compact JSON: the one canonical answer encoding the fixture compares. */
+/** Key-sorted compact JSON: the one canonical answer encoding the reference uses. */
 function canonicalJson(value) {
   return JSON.stringify(sorted(value));
 }
@@ -173,442 +197,229 @@ function resolve(spec, runs, value) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// The bare document repository
+// The Rust production seeder
 // ---------------------------------------------------------------------------------------------
 
-const DOCUMENT_IDENTITY = {
-  GIT_AUTHOR_NAME: 'mindcore-knowledge',
-  GIT_AUTHOR_EMAIL: 'knowledge@mindcore.invalid',
-  GIT_COMMITTER_NAME: 'mindcore-knowledge',
-  GIT_COMMITTER_EMAIL: 'knowledge@mindcore.invalid',
-};
-
-/** The tenant's bare repository, written with the store's own commit layout. */
-class DocumentRepository {
-  #path;
-
-  constructor(path) {
-    this.#path = path;
-  }
-
-  #git(args, input) {
-    const result = spawnSync('git', [`--git-dir=${this.#path}`, ...args], {
-      input,
-      encoding: 'utf8',
-      env: { ...process.env, ...DOCUMENT_IDENTITY },
-    });
-    assert.equal(result.status, 0, `git ${args.join(' ')}: ${result.stderr}`);
-    return result.stdout.trim();
-  }
-
-  /** The document's head, or `undefined` when the ref names nothing. */
-  head(collection, entryId) {
-    const result = spawnSync(
-      'git',
-      [
-        `--git-dir=${this.#path}`,
-        'rev-parse',
-        '--verify',
-        '--quiet',
-        `refs/mindcore/docs/${encodeComponent(collection)}/${encodeComponent(entryId)}/head`,
-      ],
-      { encoding: 'utf8', env: { ...process.env, ...DOCUMENT_IDENTITY } },
-    );
-    return result.status === 0 ? result.stdout.trim() : undefined;
-  }
-
-  /** The version and parent a head commit carries, read from its trailers. */
-  version(collection, entryId) {
-    const head = this.head(collection, entryId);
-    if (!head) return 0;
-    const message = this.#git(['cat-file', 'commit', head]);
-    const match = /^Document-Version: (\d+)$/m.exec(message);
-    assert.ok(match, `the head of ${collection}/${entryId} carries a version trailer`);
-    return Number(match[1]);
-  }
-
-  /**
-   * Publish one document version: the body tree, the store's trailer message and the head ref.
-   * A version advance names its parent, exactly as a staged-then-published revision does.
-   */
-  publish(collection, entryId, path, body, { parent, version } = {}) {
-    assert.ok(path && !path.split('/').some((segment) => segment === ''), `a path: ${path}`);
-    const blob = this.#git(['hash-object', '-w', '--stdin'], body);
-    const segments = path.split('/').reverse();
-    let tree = this.#git(['mktree'], `100644 blob ${blob}\t${segments[0]}\n`);
-    for (const segment of segments.slice(1)) {
-      tree = this.#git(['mktree'], `040000 tree ${tree}\t${segment}\n`);
-    }
-    // `Attribution::none` composes no `Write-*` line: the fixture's seed writes carry none.
-    const message =
-      `mindcore document v${version}\n\nDocument-Version: ${version}\n` +
-      `Document-State: live\nDocument-Address: ${encodeComponent(collection)}/` +
-      `${encodeComponent(entryId)}\n`;
-    const commit = this.#git(
-      ['commit-tree', tree, ...(parent ? ['-p', parent] : []), '-F', '-'],
-      message,
-    );
-    this.#git([
-      'update-ref',
-      `refs/mindcore/docs/${encodeComponent(collection)}/${encodeComponent(entryId)}/head`,
-      commit,
-    ]);
-    return { commit, version };
-  }
-}
-
-// ---------------------------------------------------------------------------------------------
-// The fixture
-// ---------------------------------------------------------------------------------------------
-
-/** Seed the declared document and authority state, then open the binding form over it. */
-export async function openFixture(spec) {
-  const root = mkdtempSync(join(tmpdir(), 'mindcore-parity-'));
-  const tenantDirectory = join(root, 'tenants', spec.tenant);
-  const databasePath = join(tenantDirectory, 'authority.sqlite3');
-  const repository = new DocumentRepository(join(tenantDirectory, 'knowledge.git'));
-  const journalDir = join(root, 'journal');
-  const authenticated = { authorityRoot: root, tenant: spec.tenant, journalDir };
-
-  // 1. Every Mind through the registry create path. `a` and `b` belong to the fixture owner;
-  // `foreign` is created by its own owner so the caller's only grant on it is the declared
-  // recall grant, seeded below.
-  const client = await MindcoreClient.openAuthenticated({
-    ...authenticated,
-    callerId: spec.owner,
-  });
-  const created = {};
-  for (const key of ['a', 'b']) {
-    created[key] = await client.createMind({ id: mindId(spec, key) });
-  }
-  const foreignOwner = await MindcoreClient.openAuthenticated({
-    ...authenticated,
-    callerId: spec.foreign_owner,
-  });
-  created.foreign = await foreignOwner.createMind({ id: mindId(spec, 'foreign') });
-
-  // 2. The subject on Mind `a`, through the memory adapter's own provisioning duty.
-  await client.ensureSubject(mindId(spec, 'a'), spec.subject);
-
-  const database = new DatabaseSync(databasePath);
-  const heads = new Map();
-  try {
-    // 3. Every direct document: head commit, disclosure row, projection on the first read.
-    for (const document of spec.documents.filter((doc) => (doc.write ?? 'direct') === 'direct')) {
-      seedDirectDocument(spec, repository, database, heads, document);
-    }
-
-    // 4. The shared collection, admitted to Mind `a` when a document lives there.
-    if (spec.documents.some((document) => document.collection === 'shared')) {
-      assert.ok(
-        spec.seed.shared_collection_access,
-        'a shared document needs the declared shared_collection_access row',
-      );
-      database
-        .prepare('INSERT INTO shared_collection_access (collection, space_id) VALUES (?, ?)')
-        .run(spec.shared_collection, mindId(spec, 'a'));
-    }
-
-    // 5. The tenant's claims were activated by the authenticated open: the binding performs that
-    // host duty before a client can serve a gate write, so it necessarily precedes these seeds.
-
-    // 6. Every gate document: the same head commit, plus the disclosure row the gate writes.
-    for (const document of spec.documents.filter((doc) => doc.write === 'gate')) {
-      seedGateDocument(spec, repository, database, heads, document);
-    }
-
-    // 7. The reflection state the frame reads: the basis record, the personality profile and the
-    // reflection grant. The binding exposes no reflection generator, so the image itself is not
-    // produced here; no P1-P20 member reads reflection content, and the capture identity below
-    // still runs through the production capture path.
-    seedReflectionState(spec, database);
-    seedGrant(database, mindId(spec, 'a'), spec.owner, spec.seed.reflections.grant, spec.now);
-    // The foreign Mind is registry-visible to the caller through this recall-only grant, which
-    // admits the open and still refuses every knowledge read.
-    seedGrant(
-      database,
-      mindId(spec, 'foreign'),
-      spec.owner,
-      spec.seed.foreign_grant.capabilities,
-      spec.now,
-    );
-  } finally {
-    database.close();
-  }
-
-  // The fixture's capture identity runs through the binding's own capture + promote review. The
-  // captured body is the declared basis text because the reflection generator has no binding
-  // surface; the record is what the frame's version vector names as unanchored.
-  const reflections = spec.seed.reflections;
-  const bodyText = reflections.basis.text;
-  const captured = await created.a.capture({
-    subject: spec.subject,
-    content: { text: bodyText },
-    extensions: {
-      mindcore: {
-        source_id: reflections.capture.source_id,
-        quote_span: { start: 0, end: Buffer.byteLength(bodyText, 'utf8') },
-      },
-    },
-    idempotencyKey: reflections.capture.idempotency_key,
-  });
-  const candidate = captured.result.candidate_ids[0];
-  assert.ok(candidate, 'the reflection capture stages one candidate');
-  await created.a.review(
-    candidate,
-    { action: 'promote' },
-    reflections.capture.review_idempotency_key,
+let seederBinary;
+/**
+ * The runtime test binary, built once: the seed and prelude entrypoints live there and need no
+ * production export. Cargo reports the executable path in its JSON artifact messages.
+ */
+function paritySeeder() {
+  if (seederBinary !== undefined) return seederBinary;
+  const built = spawnSync(
+    'cargo',
+    [
+      'test',
+      '--locked',
+      '-p',
+      'mindcore-runtime',
+      '--test',
+      'scoped_parity',
+      '--no-run',
+      '--message-format=json',
+    ],
+    { cwd: repositoryRoot, encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 },
   );
-
-  const views = {
-    a: created.a,
-    b: created.b,
-    foreign: await client.getMind(mindId(spec, 'foreign')),
-  };
-
-  const fixture = {
-    spec,
-    root,
-    databasePath,
-    repository,
-    heads,
-    views,
-    close() {
-      rmSync(root, { recursive: true, force: true });
-    },
-  };
-  assertSeed(spec, fixture);
-  return fixture;
-}
-
-function resolvedPath(document) {
-  return document.path ?? `docs/${document.entry_id}.md`;
-}
-
-function collectionOf(spec, document) {
-  switch (document.collection) {
-    case 'primary':
-      return primaryCollection(spec, document.mind);
-    case 'shared':
-      return spec.shared_collection;
-    default:
-      throw new Error(`the fixture names an unknown collection ${document.collection}`);
-  }
-}
-
-function disclosurePayload(document, { gated }) {
-  const entry = {
-    schema_version: 1,
-    entry_id: document.entry_id,
-    entry_type: 'spec',
-    canonical_name: gated ? resolvedPath(document) : document.entry_id,
-    status: 'confirmed',
-    body: {},
-    extensions: {},
-    revision: 1,
-  };
-  if (gated) {
-    const path = resolvedPath(document);
-    entry.extensions = {
-      mindcore: { request_id: `parity-seed-${document.entry_id}`, document: document.body },
-    };
-    entry.source_anchor = { schema_version: 1, source_id: path, extensions: { mindcore: {} } };
-  }
-  return entry;
-}
-
-function insertDisclosure(database, spec, entry, document) {
-  const now = spec.now;
-  database
-    .prepare(
-      'INSERT INTO knowledge_entries ' +
-        '(collection, entry_id, revision, payload, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)',
-    )
-    .run(
-      collectionOf(spec, document),
-      document.entry_id,
-      1,
-      JSON.stringify(entry),
-      now,
-      now,
-    );
-}
-
-function seedDirectDocument(spec, repository, database, heads, document) {
-  const head = repository.publish(
-    collectionOf(spec, document),
-    document.entry_id,
-    resolvedPath(document),
-    document.body,
-    { version: 1 },
+  assert.equal(
+    built.status,
+    0,
+    `the parity seeder did not build:\n${built.stdout}\n${built.stderr}`,
   );
-  heads.set(`${collectionOf(spec, document)}\0${document.entry_id}`, head);
-  insertDisclosure(database, spec, disclosurePayload(document, { gated: false }), document);
+  const executable = built.stdout
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => {
+      try {
+        return JSON.parse(line);
+      } catch {
+        return undefined;
+      }
+    })
+    .filter((message) => message && message.reason === 'compiler-artifact')
+    .find((message) => message.target?.name === 'scoped_parity' && message.executable)
+    ?.executable;
+  assert.ok(executable, 'cargo reported the scoped_parity test binary');
+  seederBinary = executable;
+  return seederBinary;
 }
 
-function seedGateDocument(spec, repository, database, heads, document) {
-  const head = repository.publish(
-    collectionOf(spec, document),
-    document.entry_id,
-    resolvedPath(document),
-    document.body,
-    { version: 1 },
+/** Run one entrypoint test against a seed root; a refusal fails the whole run. */
+function runEntrypoint(root, testName, environment = {}) {
+  const result = spawnSync(paritySeeder(), [testName, '--exact', '--nocapture'], {
+    encoding: 'utf8',
+    env: { ...process.env, MINDCORE_PARITY_SEED_ROOT: root, ...environment },
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  assert.equal(
+    result.status,
+    0,
+    `the parity entrypoint ${testName} failed:\n${result.stdout}\n${result.stderr}`,
   );
-  heads.set(`${collectionOf(spec, document)}\0${document.entry_id}`, head);
-  insertDisclosure(database, spec, disclosurePayload(document, { gated: true }), document);
 }
 
-function seedGrant(database, mind, principal, capabilities, now) {
-  database
-    .prepare(
-      'INSERT INTO memory_grants ' +
-        '(grant_id, space_id, subject_id, principal_id, capabilities_json, context_ids_json, ' +
-        "shared_access, expires_at, revoked_at, revision, created_at) VALUES (?, ?, NULL, ?, ?, '[]', 0, NULL, NULL, 1, ?)",
-    )
-    .run(
-      `grt_parity_${mind}_${principal}`,
-      mind,
-      principal,
-      JSON.stringify(capabilities),
-      now,
-    );
+function readSeedReport(root) {
+  return JSON.parse(readFileSync(join(root, SEED_REPORT), 'utf8'));
 }
 
-function seedReflectionState(spec, database) {
-  const reflections = spec.seed.reflections;
-  database
-    .prepare(
-      'INSERT INTO memory_records ' +
-        '(record_id, space_id, subject_id, kind, content_json, scope_visibility, scope_context_id, ' +
-        'provenance_json, import_ref_json, occurred_at, tombstone_json, revision, created_at, updated_at) ' +
-        "VALUES (?, ?, ?, ?, ?, 'shared', NULL, ?, NULL, NULL, NULL, 1, ?, ?)",
-    )
-    .run(
-      reflections.basis.record_id,
-      mindId(spec, 'a'),
-      spec.subject,
-      reflections.basis.kind,
-      JSON.stringify({ text: reflections.basis.text }),
-      JSON.stringify({
-        source_context_ids: [],
-        anchors: [],
-        captured_by: 'adapter',
-        captured_at: spec.now,
-      }),
-      spec.now,
-      spec.now,
-    );
-  database
-    .prepare(
-      'INSERT INTO memory_profiles ' +
-        '(space_id, subject_id, profile_kind, document_json, updated_by, revision, created_at, updated_at) ' +
-        'VALUES (?, ?, ?, ?, ?, 1, ?, ?)',
-    )
-    .run(
-      mindId(spec, 'a'),
-      spec.subject,
-      reflections.profile.kind,
-      JSON.stringify(reflections.profile.document),
-      'adapter',
-      spec.now,
-      spec.now,
-    );
+function headLabel(document) {
+  return `<head:${document.collection}:${document.entry_id}>`;
+}
+
+/** The exact identities the seed report names: head commits, the reflection record, the snapshot. */
+function seedIdentities(report) {
+  const identities = new Map();
+  for (const document of report.documents) identities.set(document.commit, headLabel(document));
+  identities.set(report.reflection.record_id, '<record:reflection>');
+  identities.set(report.grant_snapshot, '<grant-snapshot>');
+  return identities;
+}
+
+function declaredCollection(spec, document) {
+  return document.collection === 'shared'
+    ? spec.shared_collection
+    : `mind:${spec.minds[document.mind]}`;
 }
 
 /**
- * The README's own assertions: the declared carrier, owner grant, foreign grant, shared
- * admission, reflection state and document heads are the state the vectors run over.
+ * Verify the seeder's report against the fixture: the declared carrier and grants, the shared
+ * admission, the activation fact, every document's declared identity and head, and the
+ * generated/captured reflection. `advanced` is the one document a prelude moved.
  */
-function assertSeed(spec, fixture) {
-  const database = new DatabaseSync(fixture.databasePath);
-  try {
-    const carrier = database
-      .prepare('SELECT payload FROM knowledge_entries WHERE collection = ? AND entry_id = ?')
-      .get(primaryCollection(spec, 'a'), 'ke_carrier');
-    assert.ok(carrier, 'the create path seeded the carrier row');
-    assert.equal(
-      canonicalJson(JSON.parse(carrier.payload)),
-      canonicalJson(spec.seed.carrier),
-      'the seeded carrier is the fixture declaration',
-    );
-
-    const ownerGrant = database
-      .prepare(
-        'SELECT capabilities_json, subject_id, shared_access FROM memory_grants WHERE space_id = ? ' +
-          'AND principal_id = ? AND subject_id IS NULL AND revoked_at IS NULL ' +
-          'ORDER BY grant_id LIMIT 1',
-      )
-      .get(mindId(spec, 'a'), spec.owner);
-    assert.ok(ownerGrant, 'the create path seeded the owner grant');
-    assert.deepEqual(
-      JSON.parse(ownerGrant.capabilities_json).sort(),
-      [...spec.seed.owner_grant.capabilities].sort(),
-      'the seeded owner grant is the fixture declaration',
-    );
-    assert.equal(ownerGrant.subject_id, null);
-    assert.equal(ownerGrant.shared_access, 0);
-
-    const foreignGrant = database
-      .prepare(
-        'SELECT capabilities_json FROM memory_grants WHERE space_id = ? AND principal_id = ? ' +
-          'AND subject_id IS NULL AND revoked_at IS NULL',
-      )
-      .get(mindId(spec, 'foreign'), spec.owner);
-    assert.ok(foreignGrant, 'the foreign Mind carries the declared recall grant');
-    assert.deepEqual(JSON.parse(foreignGrant.capabilities_json), spec.seed.foreign_grant.capabilities);
-
-    if (spec.documents.some((document) => document.collection === 'shared')) {
-      const admission = database
-        .prepare('SELECT space_id FROM shared_collection_access WHERE collection = ?')
-        .get(spec.shared_collection);
-      assert.equal(admission?.space_id, mindId(spec, 'a'));
-    }
-
-    const basis = database
-      .prepare('SELECT content_json, revision FROM memory_records WHERE record_id = ?')
-      .get(spec.seed.reflections.basis.record_id);
-    assert.deepEqual(JSON.parse(basis.content_json), { text: spec.seed.reflections.basis.text });
-    assert.equal(basis.revision, 1);
-
-    const profile = database
-      .prepare(
-        'SELECT document_json, updated_by FROM memory_profiles WHERE space_id = ? AND subject_id = ?',
-      )
-      .get(mindId(spec, 'a'), spec.subject);
-    assert.deepEqual(JSON.parse(profile.document_json), spec.seed.reflections.profile.document);
-    assert.equal(profile.updated_by, 'adapter');
-  } finally {
-    database.close();
+function verifySeedReport(spec, report, root, advanced = undefined) {
+  assert.equal(report.format, SEED_FORMAT, 'the seeder wrote its report format');
+  assert.equal(report.fixture, spec.format);
+  assert.equal(report.tenant, spec.tenant);
+  assert.equal(report.reflections, false);
+  assert.equal(report.activation, true);
+  assert.deepEqual(canonicalJson(report.carrier), canonicalJson(spec.seed.carrier));
+  assert.deepEqual(
+    [...report.owner_grant].sort(),
+    [...spec.seed.owner_grant.capabilities].sort(),
+    'the owner grant is the declaration',
+  );
+  assert.deepEqual(report.foreign_grant, spec.seed.foreign_grant.capabilities);
+  assert.deepEqual(report.shared_collection_access, {
+    collection: spec.shared_collection,
+    space_id: spec.minds.a,
+  });
+  // The tenant directory is canonicalized by the authority layer (`/var` and `/private/var` on
+  // macOS name one directory); the report's root paths echo the caller's spelling.
+  const resolved = (path) => realpathSync(path);
+  assert.equal(resolved(report.authority_root), resolved(join(root, 'authority')));
+  assert.equal(resolved(report.journal), resolved(join(root, 'journal')));
+  assert.equal(
+    resolved(report.tenant_directory),
+    resolved(join(root, 'authority', 'tenants', spec.tenant)),
+  );
+  assert.equal(resolved(report.database), resolved(join(report.tenant_directory, 'authority.sqlite3')));
+  assert.equal(resolved(report.repository), resolved(join(report.tenant_directory, 'knowledge.git')));
+  for (const path of [
+    report.authority_root,
+    report.database,
+    report.repository,
+    report.journal,
+  ]) {
+    assert.ok(existsSync(path), `${path} exists`);
   }
+  assert.match(report.grant_snapshot, /^[0-9a-f]{64}$/);
+  assert.ok(report.reflection.reflection_id, 'the reflection has an identity');
+  assert.ok(report.reflection.record_id, 'the captured reflection record has an identity');
+  assert.ok(report.reflection.body_text.startsWith('# Reflection'));
 
+  assert.equal(report.documents.length, spec.documents.length);
   for (const document of spec.documents) {
-    const collection = collectionOf(spec, document);
-    assert.ok(
-      fixture.repository.head(collection, document.entry_id),
-      `${collection}/${document.entry_id} has a published head`,
+    const collection = declaredCollection(spec, document);
+    const seeded = report.documents.find(
+      (candidate) =>
+        candidate.collection === collection && candidate.entry_id === document.entry_id,
     );
+    assert.ok(seeded, `${collection}/${document.entry_id} is seeded`);
+    assert.equal(seeded.mind, document.mind);
+    assert.equal(seeded.path, document.path ?? `docs/${document.entry_id}.md`);
+    assert.equal(seeded.write, document.write ?? 'direct');
+    const moved =
+      advanced &&
+      advanced.collection === collection &&
+      advanced.entry_id === document.entry_id;
+    assert.equal(seeded.version, moved ? advanced.version : 1);
+    assert.match(seeded.commit, /^[0-9a-f]{40}$/);
   }
-}
-
-/** The vector plus its transitive `requires`, in dependency order. */
-function vectorOrder(spec, id) {
-  const seen = new Set();
-  const ordered = [];
-  const visit = (vectorId) => {
-    if (seen.has(vectorId)) return;
-    seen.add(vectorId);
-    const vector = spec.vectors.find((candidate) => candidate.id === vectorId);
-    assert.ok(vector, `the fixture declares no vector ${vectorId}`);
-    for (const required of vector.requires ?? []) visit(required);
-    ordered.push(vector);
-  };
-  visit(id);
-  return ordered;
 }
 
 // ---------------------------------------------------------------------------------------------
 // The binding form
 // ---------------------------------------------------------------------------------------------
+
+/**
+ * Open one fresh fixture: a named root inside a throwaway parent, seeded by the production
+ * entrypoint and then opened by the authenticated binding client.
+ */
+export async function openFixture(spec) {
+  const parent = mkdtempSync(join(tmpdir(), 'mindcore-parity-'));
+  const root = join(parent, 'seed');
+  runEntrypoint(root, SEED_TEST, { MINDCORE_PARITY_SEED_REFLECTIONS: 'false' });
+  const report = readSeedReport(root);
+  verifySeedReport(spec, report, root);
+  const client = await MindcoreClient.openAuthenticated({
+    authorityRoot: report.authority_root,
+    callerId: spec.owner,
+    tenant: spec.tenant,
+    journalDir: report.journal,
+  });
+  return {
+    spec,
+    root,
+    report,
+    identities: seedIdentities(report),
+    views: {
+      a: await client.getMind(spec.minds.a),
+      b: await client.getMind(spec.minds.b),
+      foreign: await client.getMind(spec.minds.foreign),
+    },
+    close() {
+      rmSync(parent, { recursive: true, force: true });
+    },
+  };
+}
+
+/**
+ * Apply the declared fixture-state operation through the Rust entrypoint, after the required
+ * vectors have run, and refresh the seed report with the advanced document head.
+ */
+function applyPrelude(spec, fixture, prelude, vectorId) {
+  assert.equal(
+    prelude.op,
+    'advance_document',
+    `the fixture names an unknown prelude ${prelude.op}`,
+  );
+  const collection = primaryCollection(spec, prelude.mind);
+  const before = fixture.report.documents.find(
+    (document) =>
+      document.collection === collection && document.entry_id === prelude.entry_id,
+  );
+  assert.ok(before, `the prelude advances a seeded ${collection}/${prelude.entry_id}`);
+  assert.equal(before.version, 1, 'the prelude advances the seeded revision 1');
+
+  runEntrypoint(fixture.root, PRELUDE_TEST, { MINDCORE_PARITY_PRELUDE: vectorId });
+  const refreshed = readSeedReport(fixture.root);
+  verifySeedReport(spec, refreshed, fixture.root, {
+    collection,
+    entry_id: prelude.entry_id,
+    version: 2,
+  });
+  const after = refreshed.documents.find(
+    (document) =>
+      document.collection === collection && document.entry_id === prelude.entry_id,
+  );
+  assert.notEqual(after.commit, before.commit, 'the prelude publishes a new head');
+
+  fixture.report = refreshed;
+  // The prelude's head is new; the pre-prelude head stays known for the answers already taken.
+  for (const document of refreshed.documents) {
+    fixture.identities.set(document.commit, headLabel(document));
+  }
+}
 
 function ok(value) {
   return { kind: 'ok', value };
@@ -653,6 +464,62 @@ async function applyStep(views, step, args) {
       details: error.details,
     };
   }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The Rust reference comparison
+// ---------------------------------------------------------------------------------------------
+
+/** Replace exactly the identities the seed report names; every other value stays literal. */
+function normalizeIdentities(value, identities) {
+  if (Array.isArray(value)) return value.map((item) => normalizeIdentities(item, identities));
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(
+      Object.entries(value).map(([key, member]) => [
+        key,
+        normalizeIdentities(member, identities),
+      ]),
+    );
+  }
+  if (typeof value === 'string' && identities.has(value)) return identities.get(value);
+  return value;
+}
+
+/**
+ * Compare one binding answer with the Rust reference's full canonical answer: the success value,
+ * or the refusal's code and canonical details. Only the seed report's identities are substituted,
+ * so a wrong value or an unknown identity fails.
+ */
+export function assertReferenceAnswer(
+  reference,
+  vectorId,
+  stepIndex,
+  answer,
+  identities,
+  context,
+) {
+  const expected = reference.answers?.[vectorId]?.[stepIndex];
+  assert.ok(expected, `${context}: the reference names ${vectorId} step ${stepIndex}`);
+  assert.equal(
+    answer.kind,
+    expected.kind,
+    `${context}: the reference classifies the step as ${expected.kind}`,
+  );
+  if (expected.kind === 'ok') {
+    assert.ok(expected.value !== undefined, `${context}: the reference answer carries a value`);
+    assert.equal(
+      canonicalJson(normalizeIdentities(answer.value, identities)),
+      canonicalJson(expected.value),
+      `${context}: the binding answer is not the Rust reference`,
+    );
+    return;
+  }
+  assert.equal(answer.code, expected.code, `${context}: the reference refusal code`);
+  assert.equal(
+    canonicalDetails(answer.details),
+    expected.details === undefined ? 'null' : canonicalJson(expected.details),
+    `${context}: the reference refusal details`,
+  );
 }
 
 function assertExpectation(spec, runs, expectation, answer, context) {
@@ -732,16 +599,34 @@ function assertExpectation(spec, runs, expectation, answer, context) {
   }
 }
 
+/** The vector plus its transitive `requires`, in dependency order. */
+function vectorOrder(spec, id) {
+  const seen = new Set();
+  const ordered = [];
+  const visit = (vectorId) => {
+    if (seen.has(vectorId)) return;
+    seen.add(vectorId);
+    const vector = spec.vectors.find((candidate) => candidate.id === vectorId);
+    assert.ok(vector, `the fixture declares no vector ${vectorId}`);
+    for (const required of vector.requires ?? []) visit(required);
+    ordered.push(vector);
+  };
+  visit(id);
+  return ordered;
+}
+
 /**
- * Run one vector on the binding form over its own fresh fixture: the transitive `requires`
- * first, then the vector's prelude once, then every step with its expectation.
+ * Run one vector on the binding form over its own Rust-seeded fixture: the transitive `requires`
+ * first, then the vector's prelude through the Rust entrypoint, then every step with the
+ * fixture's own expectation and the full Rust reference comparison.
  */
 export async function runParityVector(spec, id) {
+  const reference = readParityReference();
   const fixture = await openFixture(spec);
   const runs = new Map();
   try {
     for (const vector of vectorOrder(spec, id)) {
-      if (vector.prelude) applyPrelude(spec, fixture, vector.prelude);
+      if (vector.prelude) applyPrelude(spec, fixture, vector.prelude, vector.id);
       if (runs.has(vector.id)) continue;
       const run = { args: [], answers: [] };
       runs.set(vector.id, run);
@@ -758,10 +643,15 @@ export async function runParityVector(spec, id) {
         const answer = await applyStep(fixture.views, step, args);
         if (step.expect) {
           assertExpectation(spec, runs, step.expect, answer, context);
-        } else {
-          // No per-form expectation exists; the step must still classify as an answer here.
-          assert.equal(answer.kind, 'ok', `${context}: the fixture declares no refusal`);
         }
+        assertReferenceAnswer(
+          reference,
+          vector.id,
+          index,
+          answer,
+          fixture.identities,
+          context,
+        );
         run.args.push(args);
         run.answers.push(answer);
       }
@@ -770,18 +660,4 @@ export async function runParityVector(spec, id) {
   } finally {
     fixture.close();
   }
-}
-
-/** Apply the one declared fixture-state operation, once per fixture. */
-function applyPrelude(spec, fixture, prelude) {
-  assert.equal(prelude.op, 'advance_document', `the fixture names an unknown prelude ${prelude.op}`);
-  const collection = primaryCollection(spec, prelude.mind);
-  const head = fixture.repository.head(collection, prelude.entry_id);
-  assert.ok(head, `the prelude advances a published ${collection}/${prelude.entry_id}`);
-  const version = fixture.repository.version(collection, prelude.entry_id);
-  assert.equal(version, 1, 'the prelude advances the seeded revision 1');
-  fixture.repository.publish(collection, prelude.entry_id, prelude.path, prelude.body, {
-    parent: head,
-    version: version + 1,
-  });
 }

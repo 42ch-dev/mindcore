@@ -337,3 +337,31 @@ MINDCORE_PARITY_SEED_REFLECTIONS=false \
 - The report's `documents[].commit`, `reflection.record_id` and `grant_snapshot` are
   the identities to substitute when comparing a binding answer against
   `rust-results.json`. A value that is not one of those identities stays literal.
+
+## Binding-form consumption (Node)
+
+`bindings/node/parity.mjs` constructs no fixture state itself. For each vector it:
+
+1. builds the runtime test binary once
+   (`cargo test -p mindcore-runtime --test scoped_parity --no-run --message-format=json`)
+   and keeps the executable cargo reports;
+2. creates a fresh root inside a throwaway parent and invokes
+   `seed_parity_fixture_for_the_binding_form` on it, then verifies `parity-seed.json`
+   against the fixture (carrier, grants, admission, activation, document heads and the
+   generated/captured reflection);
+3. opens `MindcoreClient.openAuthenticated` on the report's `authority_root` and reads
+   the three Minds;
+4. runs the vector's own transitive `requires`, then applies a declared prelude by
+   invoking `apply_parity_prelude_to_the_seeded_fixture`, which advances the document
+   through the production store and refreshes the advanced document's head and version in
+   `parity-seed.json`;
+5. compares every answer with `rust-results.json`: the full canonical success value, or
+   the refusal `code` and canonical `details`. The only substitutions are the seed
+   report's `documents[].commit`, `reflection.record_id` and `grant_snapshot`; any other
+   value stays literal and fails. The fixture's own expectations remain additional
+   assertions.
+
+The prelude entrypoint accepts only a root carrying the seed lock and a valid
+`parity-seed.json`; an unrelated directory is refused. The generated-TypeScript
+conformance stays type-level (mutual assignability with `@42ch/spoke-schemas` 0.20.0);
+the package has no runtime decoder and none is invented.

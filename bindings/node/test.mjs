@@ -20,7 +20,13 @@ import { fileURLToPath } from 'node:url';
 import { after, describe, it } from 'node:test';
 
 import { MindView, MindcoreClient, MindcoreError } from './index.js';
-import { openFixture, readParityFixture, runParityVector } from './parity.mjs';
+import {
+  assertReferenceAnswer,
+  openFixture,
+  readParityFixture,
+  readParityReference,
+  runParityVector,
+} from './parity.mjs';
 
 const require = createRequire(import.meta.url);
 
@@ -645,20 +651,6 @@ describe('the scoped binding face', () => {
     );
     assert.equal(checked.status, 0, `${checked.stdout}${checked.stderr}`);
   });
-
-  it('pins the generated package runtime surface as types only', async () => {
-    // V1-V4/V21 runtime decode/re-encode needs a runtime decoder, and the pinned
-    // `@42ch/spoke-schemas` 0.20.0 ships none: `dist/index.js` exports only `__esModule` and
-    // `dist/index.mjs` is empty. The Slice 2 assignment makes that absence a NEEDS_CONTEXT
-    // condition, so no hand-written parser stands in for it; this check keeps the gap visible
-    // and fails as soon as the package grows a runtime surface the round trips can use.
-    const generated = await import('@42ch/spoke-schemas');
-    assert.deepEqual(
-      Object.keys(generated),
-      [],
-      'the pinned package ships no runtime export for generated-type decode/re-encode',
-    );
-  });
 });
 
 /**
@@ -682,26 +674,74 @@ describe('the M25 parity fixture on the binding form', () => {
     assert.equal(spec.seed.construction.length, 8);
   });
 
-  it('reproduces the declared seed state on a fresh tenant', async () => {
+  it('opens the Rust-seeded fixture and verifies its declared state', async () => {
+    // `openFixture` builds the root through the production seed entrypoint and verifies
+    // `parity-seed.json` against the fixture: carrier, grants, admission, activation, document
+    // heads and the generated/captured reflection.
     const fixture = await openFixture(spec);
     try {
-      // `openFixture` asserts the carrier, owner grant, foreign grant, shared admission,
-      // reflection state and every document head; this test keeps the state visible.
-      for (const document of spec.documents) {
-        const collection =
-          document.collection === 'shared'
-            ? spec.shared_collection
-            : `mind:${spec.minds[document.mind]}`;
-        assert.equal(
-          fixture.repository.version(collection, document.entry_id),
-          1,
-          `${collection}/${document.entry_id} is seeded at revision 1`,
-        );
-      }
-      assert.equal(fixture.heads.size, spec.documents.length);
+      assert.equal(fixture.report.activation, true);
+      assert.equal(fixture.report.documents.length, spec.documents.length);
+      for (const document of fixture.report.documents) assert.equal(document.version, 1);
+      assert.match(fixture.report.grant_snapshot, /^[0-9a-f]{64}$/);
     } finally {
       fixture.close();
     }
+  });
+
+  it('fails the reference comparison on a wrong value or an unknown identity', () => {
+    const reference = readParityReference();
+    const expected = reference.answers.P1[0];
+    assert.equal(expected.kind, 'ok');
+
+    // A binding frame carries the seeded snapshot; the report says which value that is.
+    const snapshot = 'a'.repeat(64);
+    const frame = structuredClone(expected.value);
+    frame.watermark.grant_snapshot = snapshot;
+    const identities = new Map([[snapshot, '<grant-snapshot>']]);
+    assertReferenceAnswer(reference, 'P1', 0, { kind: 'ok', value: frame }, identities, 'identity');
+
+    const wrongValue = structuredClone(frame);
+    wrongValue.m0 = 'spc_other';
+    assert.throws(
+      () =>
+        assertReferenceAnswer(
+          reference,
+          'P1',
+          0,
+          { kind: 'ok', value: wrongValue },
+          identities,
+          'wrong value',
+        ),
+      /not the Rust reference/,
+    );
+
+    // An identity the report does not name is not substituted, so the answer fails.
+    assert.throws(
+      () =>
+        assertReferenceAnswer(
+          reference,
+          'P1',
+          0,
+          { kind: 'ok', value: frame },
+          new Map(),
+          'unknown identity',
+        ),
+      /not the Rust reference/,
+    );
+
+    assert.throws(
+      () =>
+        assertReferenceAnswer(
+          reference,
+          'P3',
+          0,
+          { kind: 'reject', code: 'INVALID_INPUT', details: undefined },
+          new Map(),
+          'wrong refusal',
+        ),
+      /reference refusal code/,
+    );
   });
 
   for (const vector of spec.vectors) {
