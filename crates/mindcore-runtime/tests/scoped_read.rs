@@ -35,11 +35,10 @@ use spoke_operations::{
     HostManifestPort, KnowledgeEntryPort, KnowledgeQueryPort, KnowledgeViewPort, RelationPort,
     RuleQueryPort, ScopeQueryPort, ScopedKnowledgePort, SpokeReject, SpokeRejectCode, SpokeResult,
 };
-use spoke_schemas::data::assemble_packet::{AssembleEntry, AssembleEntryLayersItem};
 use spoke_schemas::data::knowledge_view::KnowledgeViewEntryLayersItem;
 use spoke_schemas::{
-    AssembleRequest, ExtensionKey, Finding, HostCapabilityManifest, KnowledgeEntry,
-    KnowledgeViewRequest, Principal, Relation, Rule, Scope, TimelineEvent,
+    AssembleRequest, AssembleResponse, ExtensionKey, Finding, HostCapabilityManifest,
+    KnowledgeEntry, KnowledgeViewRequest, Principal, Relation, Rule, Scope, TimelineEvent,
 };
 
 const TENANT: &str = "acme";
@@ -1341,8 +1340,42 @@ async fn a_standard_view_retires_the_primary_carriers_and_refuses_mixing() {
     }
 }
 
+/// The committed `1a036ae`-cohort fixtures: the same convention the signed loopback reads.
+const M25_CONFORMANCE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../mindcore-spoke/tests/fixtures/m25/conformance"
+);
+/// V21's golden: one `AssembleResponse` success packet from the standard path.
+const V21_GOLDEN: &str = "v21-standard-assemble-packet.json";
+
+fn m25_golden(name: &str) -> Vec<u8> {
+    std::fs::read(std::path::Path::new(M25_CONFORMANCE).join(name))
+        .unwrap_or_else(|error| panic!("read the {name} fixture: {error}"))
+}
+
+/// The recorded packet with the one member every assemble mints replaced, so a live response is
+/// comparable with the golden. Nothing else is normalized.
+fn masked_packet(response: &AssembleResponse) -> Value {
+    let mut value = serde_json::to_value(response).expect("the assemble response serializes");
+    let path = if value.get("packet").is_some_and(Value::is_object) {
+        "/packet"
+    } else {
+        ""
+    };
+    let Some(packet) = value.pointer_mut(path).and_then(Value::as_object_mut) else {
+        panic!("the assemble packet is an object");
+    };
+    assert!(
+        packet.contains_key("packet_id"),
+        "the assemble packet names itself"
+    );
+    packet.insert("packet_id".to_owned(), json!("<minted>"));
+    value
+}
+
 /// V21: the standard assemble packet is proven with a test-only minimal baseline port over the
-/// issued catalog; the runtime never composes or serves that baseline.
+/// issued catalog; the runtime never composes or serves that baseline, and the served packet is
+/// the committed `AssembleResponse` golden modulo its minted packet id.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_standard_assemble_packet_is_proven_without_a_served_baseline() {
     let harness = Harness::open().await;
@@ -1399,8 +1432,8 @@ async fn the_standard_assemble_packet_is_proven_without_a_served_baseline() {
         .await,
         "the standard assemble packet",
     );
-    let packet = match served {
-        spoke_schemas::AssembleResponse::Variant0 { packet, .. } => packet,
+    let packet = match &served {
+        AssembleResponse::Variant0 { packet, .. } => packet,
         other => panic!("the assemble answered an error: {other:?}"),
     };
     let assembled = packet
@@ -1408,22 +1441,63 @@ async fn the_standard_assemble_packet_is_proven_without_a_served_baseline() {
         .iter()
         .find(|candidate| candidate.entry_id.as_str() == identity)
         .expect("the document reaches the packet");
-    let decoded: AssembleEntry =
-        serde_json::from_value(serde_json::to_value(assembled).expect("serializes"))
-            .expect("the packet entry decodes as AssembleEntry");
     assert_eq!(
-        decoded.layers,
-        Some(vec![
-            AssembleEntryLayersItem::L0,
-            AssembleEntryLayersItem::L1
-        ])
+        serde_json::to_value(&assembled.layers).expect("serializes"),
+        json!(["l0", "l1"]),
+        "V21: the packet entry carries both layers"
     );
     assert_eq!(
-        decoded.outline.as_ref().map(|outline| outline.len()),
+        assembled.outline.as_ref().map(|outline| outline.len()),
         Some(compiled_sections(BODY).len())
     );
-    assert_eq!(decoded.revision, Some(1));
-    assert_eq!(decoded.summary.as_deref(), Some("the cohort document"));
+    assert_eq!(assembled.revision, Some(1));
+    assert_eq!(assembled.summary.as_deref(), Some("the cohort document"));
+
+    let golden: AssembleResponse =
+        serde_json::from_slice(&m25_golden(V21_GOLDEN)).expect("V21's golden decodes");
+    assert_eq!(
+        masked_packet(&served),
+        masked_packet(&golden),
+        "V21: the served packet is the committed golden"
+    );
+}
+
+/// V21 as generated DTOs: the committed golden's bytes decode with the pinned types, its
+/// `AssembleEntry` members are verified, and it re-encodes byte for byte.
+#[test]
+fn assemble_packet_golden_round_trips_through_generated_types() {
+    let bytes = m25_golden(V21_GOLDEN);
+    let response: AssembleResponse =
+        serde_json::from_slice(&bytes).expect("V21's golden decodes as AssembleResponse");
+    let packet = match &response {
+        AssembleResponse::Variant0 { packet, extensions } => {
+            assert!(extensions.is_none(), "V21: the bare success packet");
+            packet
+        }
+        other => panic!("V21's golden is a success packet: {other:?}"),
+    };
+    assert!(!packet.packet_id.is_empty(), "the packet names itself");
+    let document = packet
+        .entries
+        .iter()
+        .find(|entry| entry.entry_id == v1(MIND, ENTRY))
+        .expect("the document reaches the golden packet");
+    assert_eq!(
+        serde_json::to_value(&document.layers).expect("serializes"),
+        json!(["l0", "l1"]),
+        "V21: the golden entry carries both layers"
+    );
+    assert_eq!(
+        document.outline.as_ref().map(|outline| outline.len()),
+        Some(compiled_sections(BODY).len())
+    );
+    assert_eq!(document.revision, Some(1));
+    assert_eq!(document.summary.as_deref(), Some("the cohort document"));
+    assert_eq!(
+        serde_json::to_vec(&response).expect("V21 re-encodes"),
+        bytes,
+        "V21's golden re-encodes byte for byte"
+    );
 }
 
 /// A minimal baseline port for V21: only the two reads assemble uses, and every other family

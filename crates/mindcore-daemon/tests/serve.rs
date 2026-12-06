@@ -25,14 +25,18 @@ use mindcore_base::ids::MindId;
 use mindcore_daemon::transport::UnixSocketTransport;
 use mindcore_runtime::minds::{self, CreateMind};
 use mindcore_runtime::Mind;
-use mindcore_sqlite::MindStore;
+use mindcore_spi::knowledge::{DocumentRef, DocumentStore, StageRequest};
+use mindcore_spoke::entry::catchup::catch_up_collection;
+use mindcore_spoke::entry::TenantRepos;
+use mindcore_sqlite::minds::{knowledge_collection_of, CARRIER_ENTRY_ID};
+use mindcore_sqlite::{write_entry, MindStore, TenantAuthorities};
 use spoke_connect::core::derive_peer_id_from_ed25519_pubkey;
 use spoke_connect::remote::{
     connect_remote_adapter, RemoteAdapter, RemoteAdapterOptions, RemoteIdentity,
 };
-use spoke_operations::SpokeResult;
+use spoke_operations::{KnowledgeQueryPort, SpokeResult};
 use spoke_schemas::knowledge_entry::{KnowledgeEntryBody, KnowledgeEntryCanonicalName};
-use spoke_schemas::{HostCapabilityManifest, KnowledgeEntry, Scope};
+use spoke_schemas::{HostCapabilityManifest, KnowledgeEntry, KnowledgeViewRequest, Scope};
 
 const STORE_FILE: &str = "mind.db";
 const SOCKET_FILE: &str = "mind.sock";
@@ -45,12 +49,24 @@ const PRINCIPAL: &str = "prn_serve";
 const TENANT: &str = "acme";
 const ENTRY_ID: &str = "ke_north_gate";
 const SUMMARY: &str = "the north gate is shut after dusk";
+/// The published document the standard view serves beside the stored note.
+const DOC_ENTRY: &str = "spec.standard";
+const DOC_SUMMARY: &str = "the standard brief";
+const DOC_BODY: &str = "---\ncanonical_path: docs/standard.md\nsummary: the standard brief\n---\n\n# Standard\n\n## alpha {#alpha kind=policy}\n\nfirst alpha text\n\n## beta {#beta kind=policy}\n\nsecond beta text\n";
+/// The document's two `##` sections: the standard outline has one handle per section.
+const DOC_SECTIONS: usize = 2;
 
 const DIALER_SEED: [u8; 32] = [0x42u8; 32];
 const RESPONDER_SEED: [u8; 32] = [0xA7u8; 32];
 
 /// The knowledge face's two flags: a scoped get is negotiated, so the dialer claims both.
 const KNOWLEDGE_CAPABILITIES: [&str; 2] = ["spoke-knowledge", "spoke-knowledge-scoped"];
+/// The same two flags plus the standard view: the overlapping regression negotiates both paths.
+const STANDARD_CAPABILITIES: [&str; 3] = [
+    "spoke-knowledge",
+    "spoke-knowledge-scoped",
+    "spoke-knowledge-view",
+];
 
 /// How long a start may take before the test calls it a failure, and how often it re-probes.
 const CONNECT_BUDGET: Duration = Duration::from_secs(10);
@@ -152,7 +168,7 @@ fn entry() -> KnowledgeEntry {
 }
 
 /// The store the daemon serves: one Mind owned by the peer's principal with one entry put through
-/// the `Mind` handle, closed before the daemon opens the same file.
+/// the `Mind` handle and one published document, closed before the daemon opens the same file.
 async fn seed(dir: &Path) -> MindId {
     // `store_path` is the authority root, and the daemon serves the tenant's authority under it.
     // The fixture seeds that same file, so the Mind and entry it writes are the ones the served
@@ -179,8 +195,76 @@ async fn seed(dir: &Path) -> MindId {
     );
     let handle = ok(Mind::open(&store, &owner, &mind.id).await, "open the Mind");
     ok(handle.knowledge_put(entry(), None).await, "store the entry");
+    publish_document(&store, &root, &mind.id).await;
     store.close().await;
     mind.id
+}
+
+/// One published document into the Mind's own collection, its disclosure row, and the projection
+/// walk: the standard view's L1 catalog reads exactly this head.
+async fn publish_document(store: &MindStore, root: &Path, mind: &MindId) {
+    let tenants = Arc::new(ok(
+        TenantAuthorities::open(root.to_path_buf()).await,
+        "the authority root",
+    ));
+    let repos = TenantRepos::new(Arc::clone(&tenants));
+    let documents = ok(repos.for_tenant(TENANT).await, "the tenant repository");
+    let collection = knowledge_collection_of(mind);
+    let document = DocumentRef {
+        collection: collection.clone(),
+        entry_id: DOC_ENTRY.to_owned(),
+    };
+    let attempt = documents.begin_attempt().await.expect("an attempt");
+    let staged = documents
+        .stage(StageRequest {
+            document: &document,
+            path: &format!("docs/{DOC_ENTRY}.md"),
+            bytes: DOC_BODY.as_bytes(),
+            expected_base: None,
+            attempt: &attempt,
+        })
+        .await
+        .expect("a staged document");
+    documents
+        .publish(&attempt, &staged)
+        .await
+        .expect("a published head");
+    let mut tx = store
+        .pool()
+        .begin()
+        .await
+        .expect("begin the disclosure row");
+    ok(
+        write_entry(
+            &mut tx,
+            &collection,
+            KnowledgeEntry {
+                adoption_anchor: None,
+                body: Default::default(),
+                canonical_name: DOC_ENTRY.try_into().expect("a non-empty canonical name"),
+                created_at: None,
+                disclosure: None,
+                entry_id: DOC_ENTRY.to_owned(),
+                entry_type: "spec".to_owned(),
+                extensions: Default::default(),
+                modules: Default::default(),
+                owner: None,
+                revision: None,
+                schema_version: std::num::NonZeroU64::new(1).expect("non-zero schema"),
+                source_anchor: None,
+                status: "confirmed".to_owned(),
+                updated_at: None,
+            },
+            None,
+        )
+        .await,
+        "the document's disclosure row",
+    );
+    tx.commit().await.expect("commit the disclosure row");
+    ok(
+        catch_up_collection(&store.pool(), documents.as_ref(), &collection).await,
+        "the projection walk",
+    );
 }
 
 /// The config the daemon reads, written where a host would put it: one store, one socket, the
@@ -431,4 +515,84 @@ async fn a_second_instance_is_refused_and_sigterm_stops_the_first() {
         "the lock file outlives the process: {}",
         lock.display()
     );
+}
+
+/// One session, overlapping requests: the production `SessionInvokeGate` serializes the invoke
+/// from its request frame through the signed response send, so a standard request that declares
+/// `knowledge_view` and a bare legacy list each answer their own shape. A standard success signed
+/// over the legacy store answer would carry bare ids or the disclosure row's name, so each round
+/// rejects both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overlapping_standard_and_legacy_invokes_keep_their_own_shapes() {
+    let dir = TempDir::new().expect("a scratch directory");
+    let mind = seed(dir.path()).await;
+    write_seed(dir.path());
+    let socket = dir.path().join(SOCKET_FILE);
+    let config = write(dir.path(), "daemon.toml", &config_text(dir.path(), &socket));
+
+    let _daemon = Daemon::spawn(&config);
+    let adapter = dial_claiming(wait_for_socket(&socket).await, &STANDARD_CAPABILITIES).await;
+    let scope = scope_of(mind.as_str());
+    let view: KnowledgeViewRequest = serde_json::from_value(json!({ "layers": ["l0", "l1"] }))
+        .expect("the standard view JSON matches the schema");
+
+    for round in 0..4 {
+        let (standard, legacy) = tokio::join!(
+            adapter.list_knowledge_entries_view(&scope, view.clone()),
+            KnowledgeQueryPort::list_knowledge_entries(&*adapter, &scope),
+        );
+        let standard = ok(standard, "the standard list");
+        let legacy = ok(legacy, "the legacy list");
+
+        // The standard answer: v1 ids only, and the document card the view projected from the
+        // published head — its compiled name and outline are values the legacy row does not carry.
+        assert!(!standard.is_empty(), "round {round}: the standard list");
+        for item in &standard {
+            assert!(
+                item.entry_id.starts_with("v1:"),
+                "round {round}: a standard answer carries v1 ids only, got {}",
+                item.entry_id
+            );
+        }
+        let document = standard
+            .iter()
+            .find(|item| item.entry_type == "spec")
+            .unwrap_or_else(|| panic!("round {round}: the standard document card: {standard:?}"));
+        assert_eq!(
+            document.canonical_name.as_str(),
+            "docs/standard.md",
+            "round {round}: the compiled document name, not the legacy row's"
+        );
+        assert_eq!(
+            document.summary.as_deref(),
+            Some(DOC_SUMMARY),
+            "round {round}: the compiled document summary"
+        );
+        assert_eq!(
+            document.outline.as_ref().map(Vec::len),
+            Some(DOC_SECTIONS),
+            "round {round}: the standard outline has one handle per section"
+        );
+
+        // The legacy answer: the store's own bare rows, none of them a standard id. The bare
+        // list carries no document, so a document card here would be the standard answer.
+        assert!(!legacy.is_empty(), "round {round}: the legacy list");
+        for entry in &legacy {
+            assert!(
+                !entry.entry_id.starts_with("v1:"),
+                "round {round}: a legacy answer keeps its bare ids, got {}",
+                entry.entry_id
+            );
+            assert_ne!(
+                entry.entry_id, DOC_ENTRY,
+                "round {round}: the bare list carries no document"
+            );
+        }
+        for expected in [CARRIER_ENTRY_ID, ENTRY_ID] {
+            assert!(
+                legacy.iter().any(|entry| entry.entry_id == expected),
+                "round {round}: the legacy list keeps {expected}: {legacy:?}"
+            );
+        }
+    }
 }
