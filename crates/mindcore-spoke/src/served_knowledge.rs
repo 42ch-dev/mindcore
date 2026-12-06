@@ -2414,6 +2414,20 @@ impl ServedLayeredRead {
 }
 
 impl MindKnowledgePort {
+    /// The collection rows without the projection catch-up.
+    ///
+    /// The standard list's non-document source. A Mind whose collection exceeds the storage ref
+    /// bound (64 bytes) cannot name a document ref at all, so its rows still list while its card
+    /// source is empty (`standard-cohort.md` V32); the read still requires the caller's live
+    /// `knowledge_read` grant.
+    pub async fn rows(&self, scope: &Scope) -> SpokeResult<Vec<KnowledgeEntry>> {
+        match self.authorize(scope, &[KNOWLEDGE_READ]).await {
+            SpokeResult::Ok(_) => {}
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        }
+        self.store.list_scoped_knowledge_entries(scope).await
+    }
+
     /// The served layered read for one admitted caller: the face's own `knowledge_read` grant
     /// check first, then the projection-backed binding over the tenant's Git store and the
     /// caller's own admission port. A scope that binds no caller, or a caller whose grant does

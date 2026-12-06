@@ -26,6 +26,7 @@ use tempfile::TempDir;
 use mindcore_base::ids::SpaceId;
 use mindcore_base::ir::MemorySpaceRow;
 use mindcore_base::knowledge::{KnowledgeScope, ADOPTION_FAULT, SERVED_REVISION_BOUND};
+use mindcore_knowledge::standard_id::encode as encode_id;
 use mindcore_runtime::tools::{
     ABSORB, DELIBERATE, READ_COGNITION, READ_CONTAINER_VIEW, RECALL_CONTEXT,
 };
@@ -57,8 +58,9 @@ use spoke_schemas::knowledge_entry::{
     KnowledgeEntryModulesKey, KnowledgeEntryModulesValue, KnowledgeEntryOwner,
 };
 use spoke_schemas::{
-    HostCapabilityManifest, KnowledgeAdoptRequest, KnowledgeEntry, MemoryGrantsListRequest,
-    MemoryGrantsListResponse, MemoryRecallRequest, Principal, Scope,
+    HostCapabilityManifest, KnowledgeAdoptRequest, KnowledgeEntry, KnowledgeHydrateRequest,
+    KnowledgeViewRequest, MemoryGrantsListRequest, MemoryGrantsListResponse, MemoryRecallRequest,
+    Principal, Scope,
 };
 
 const SCOPE_ID: &str = "spoke-scope-001";
@@ -9404,4 +9406,226 @@ async fn recall_context_wire_matches_cdb5990() {
         mask_wire_frame(&frames[0], &envelope).as_bytes(),
         include_bytes!("recall_context_base_cdb5990.golden")
     );
+}
+
+/// The v1 identity for one fixture Mind and local id (the codec is the oracle).
+fn v1(scope: &str, local: &str) -> String {
+    encode_id(scope, local).expect("the fixture identity is encodable")
+}
+
+fn view_l0() -> KnowledgeViewRequest {
+    serde_json::from_value(json!({ "layers": ["l0"] })).expect("view JSON")
+}
+
+fn assert_identity(reject: &SpokeReject, field: &str, reason: &str) {
+    assert_eq!(reject.code, SpokeRejectCode::InvalidInput, "{reject:?}");
+    let details = reject.details.as_ref().expect("the named refusal");
+    assert_eq!(details["field"], json!(field), "{reject:?}");
+    assert_eq!(details["reason"], json!(reason), "{reject:?}");
+}
+
+/// V26–V28 over the signed responder: a standard get decodes before authorization and refuses
+/// malformed, bare and cross-Mind ids by name, with no entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_standard_get_refuses_non_canonical_and_cross_mind_ids_over_the_wire() {
+    let fixture = Fixture::open().await;
+    fixture.seed_second_mind().await;
+    let (_dir, serve) = fixture.serve();
+    let surface = knowledge_surface(&serve, principal_admission()).await;
+    let session = connect(
+        &surface,
+        &[
+            "spoke-knowledge",
+            "spoke-knowledge-scoped",
+            "spoke-knowledge-view",
+        ],
+    )
+    .await;
+    let dialer = &*session.adapter;
+    let scope = request_scope(SPACE, None);
+
+    let long_entry = format!("v1:m:{}", "a".repeat(65));
+    for entry_id in [
+        "v1::d",
+        "v1:m:",
+        "v1:m:d:extra",
+        "v1:M:d",
+        "v1:m:d%6fc",
+        "v1:m:d%2f",
+        "v1:m:d%",
+        "v1:m:d%zz",
+        "v1:m:%FF",
+        long_entry.as_str(),
+    ] {
+        let reject = expect_reject(
+            dialer
+                .get_knowledge_entry_view(entry_id, view_l0(), Some(&scope))
+                .await,
+            "V26's malformed id",
+        );
+        assert_identity(&reject, "entry_id", "ENTRY_ID_MALFORMED");
+    }
+    for entry_id in ["d", "v2:m:d"] {
+        let reject = expect_reject(
+            dialer
+                .get_knowledge_entry_view(entry_id, view_l0(), Some(&scope))
+                .await,
+            "V27's bare id",
+        );
+        assert_identity(&reject, "entry_id", "ENTRY_ID_BARE");
+    }
+    let reject = expect_reject(
+        dialer
+            .get_knowledge_entry_view(&v1(SPACE_TWO, CARRIER_TWO), view_l0(), Some(&scope))
+            .await,
+        "V28's cross-Mind id",
+    );
+    assert_identity(&reject, "entry_id", "ENTRY_ID_SCOPE_MISMATCH");
+}
+
+/// V31 over the signed responder: a hydrate handle with a bare or malformed entry id rejects
+/// the whole request by name, with no spans.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hydration_refuses_bare_and_malformed_handle_ids_over_the_wire() {
+    let fixture = Fixture::open().await;
+    let (_dir, serve) = fixture.serve();
+    let surface = knowledge_surface(&serve, principal_admission()).await;
+    let session = connect(
+        &surface,
+        &[
+            "spoke-knowledge",
+            "spoke-knowledge-scoped",
+            "spoke-knowledge-view",
+        ],
+    )
+    .await;
+    let dialer = &*session.adapter;
+    for (entry_id, reason) in [("d", "ENTRY_ID_BARE"), ("v1::x", "ENTRY_ID_MALFORMED")] {
+        let request: KnowledgeHydrateRequest = serde_json::from_value(json!({
+            "handles": [{
+                "entry_id": entry_id,
+                "revision": 1,
+                "section_id": "alpha",
+                "label": "alpha",
+                "byte_size": 5,
+            }],
+        }))
+        .expect("hydrate request JSON");
+        let reject = expect_reject(dialer.hydrate_knowledge(&request).await, "V31's handle id");
+        assert_identity(&reject, "handles.entry_id", reason);
+    }
+}
+
+/// V23–V24 over the signed responder: one session reaches two Minds holding the same local id
+/// and revision, and each standard get/list carries its own v1 ids and its own content.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_minds_with_the_same_local_id_serve_their_own_views_over_the_wire() {
+    let fixture = Fixture::open().await;
+    fixture.seed_second_mind().await;
+    fixture
+        .grant_in_second("grt_second_reader", PRINCIPAL, &["knowledge_read"])
+        .await;
+    for (collection, summary) in [(COLLECTION, "first x"), (COLLECTION_TWO, "second x")] {
+        sqlx::query(
+            "INSERT INTO knowledge_entries \
+             (collection, entry_id, revision, payload, created_at, updated_at) \
+             VALUES (?, 'x', 1, ?, ?, ?)",
+        )
+        .bind(collection)
+        .bind(
+            json!({
+                "schema_version": 1,
+                "entry_id": "x",
+                "entry_type": "note",
+                "canonical_name": "shared x",
+                "status": "confirmed",
+                "revision": 1,
+                "body": { "summary": summary },
+                "extensions": {},
+            })
+            .to_string(),
+        )
+        .bind(NOW)
+        .bind(NOW)
+        .execute(&fixture.store.pool())
+        .await
+        .expect("seed the shared local id");
+    }
+    let (_dir, serve) = fixture.serve();
+    let surface = knowledge_surface(&serve, principal_admission()).await;
+    let session = connect(
+        &surface,
+        &[
+            "spoke-knowledge",
+            "spoke-knowledge-scoped",
+            "spoke-knowledge-view",
+        ],
+    )
+    .await;
+    let dialer = &*session.adapter;
+
+    let first = expect_ok(
+        dialer
+            .get_knowledge_entry_view(
+                &v1(SPACE, "x"),
+                view_l0(),
+                Some(&request_scope(SPACE, None)),
+            )
+            .await,
+        "V23's first get",
+    );
+    let second = expect_ok(
+        dialer
+            .get_knowledge_entry_view(
+                &v1(SPACE_TWO, "x"),
+                view_l0(),
+                Some(&request_scope(SPACE_TWO, None)),
+            )
+            .await,
+        "V23's second get",
+    );
+    assert_eq!(first.entry_id, v1(SPACE, "x"));
+    assert_eq!(second.entry_id, v1(SPACE_TWO, "x"));
+    assert_eq!(first.summary.as_deref(), Some("first x"));
+    assert_eq!(second.summary.as_deref(), Some("second x"));
+
+    let first_list = expect_ok(
+        dialer
+            .list_knowledge_entries_view(&request_scope(SPACE, None), view_l0())
+            .await,
+        "V24's first list",
+    );
+    let second_list = expect_ok(
+        dialer
+            .list_knowledge_entries_view(&request_scope(SPACE_TWO, None), view_l0())
+            .await,
+        "V24's second list",
+    );
+    let first_prefix = format!(
+        "{}:",
+        v1(SPACE, "x").rsplit_once(':').expect("two components").0
+    );
+    let second_prefix = format!(
+        "{}:",
+        v1(SPACE_TWO, "x")
+            .rsplit_once(':')
+            .expect("two components")
+            .0
+    );
+    assert!(first_list
+        .iter()
+        .all(|entry| entry.entry_id.starts_with(&first_prefix)));
+    assert!(second_list
+        .iter()
+        .all(|entry| entry.entry_id.starts_with(&second_prefix)));
+    let first_ids: Vec<&str> = first_list
+        .iter()
+        .map(|entry| entry.entry_id.as_str())
+        .collect();
+    let second_ids: Vec<&str> = second_list
+        .iter()
+        .map(|entry| entry.entry_id.as_str())
+        .collect();
+    assert!(first_ids.contains(&v1(SPACE, CARRIER).as_str()));
+    assert!(second_ids.contains(&v1(SPACE_TWO, CARRIER_TWO).as_str()));
 }

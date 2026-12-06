@@ -1,13 +1,12 @@
 //! The session scoped-knowledge entry: SPOKE 0.20's standard view and hydration path over the
 //! one served knowledge port.
 //!
-//! One `ScopedKnowledge` per session owns the issued table (`standard-cohort.md` §3.2), keyed by
-//! the issuing Mind as well as `(entry_id, revision)` so two Minds never replace each other's
-//! issuance. `view`/`list` record the catalog and the exact standard handle of every document
-//! they authorize and return, and `read_span` serves only an exact issued handle, re-authorizes
-//! the session principal on the issuing scope and answers the pinned bytes. The standard faces
-//! in `mindcore-spoke` delegate here; a peer that never demands a standard view never reaches
-//! this table or these reads.
+//! Every standard identity on the wire is the v1 id
+//! `v1:<enc(scope_id)>:<enc(entry_id)>` (`standard-cohort.md` §1.4): the Mind is inside the
+//! bytes the pinned key already carries, so two Minds with the same local id never share a
+//! catalog or a handle. One `ScopedKnowledge` per session owns the issued table, keyed by the v1
+//! id and the pinned revision. Inbound ids decode before any store access; outbound entries,
+//! catalogs and handles carry the v1 id while the store and cards keep local ids.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -15,6 +14,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use async_trait::async_trait;
 
+use mindcore_knowledge::standard_id::{decode, encode, Error as IdError};
 use mindcore_spi::knowledge::SectionHandle;
 use mindcore_spoke::{
     document_entry, layer_refusal, retired_primary_carrier, view_request_refusal,
@@ -97,10 +97,9 @@ impl SessionNegotiation {
 pub struct ScopedKnowledge {
     port: Arc<MindKnowledgePort>,
     negotiation: Arc<SessionNegotiation>,
-    /// `(issuing Mind, entry_id, revision) -> issuance`. The Mind is part of the key: two Minds
-    /// may pin the same id and revision to different documents, and one must never replace the
-    /// other's catalog or handle.
-    issued: Mutex<HashMap<(String, String, u64), IssuedView>>,
+    /// `(v1 entry_id, revision) -> issuance`. The v1 id carries the Mind, so two Minds in one
+    /// session never share a key and a later revision never replaces an issued catalog.
+    issued: Mutex<HashMap<(String, u64), IssuedView>>,
     /// The responder is serving a request that declared `knowledge_view`: the only signal the
     /// 0.20 responder gives a host before the store call, and the gate of the standard view
     /// routing only. Retirement reads [`SessionNegotiation`], never this bit.
@@ -135,8 +134,7 @@ impl ScopedKnowledge {
         self.view_request.store(false, Ordering::SeqCst);
     }
 
-    /// The standard view of one primary-collection document: the catalog issued here is the one
-    /// the responder's projection reads back through [`KnowledgeViewFace`](mindcore_spoke::KnowledgeViewFace).
+    /// The standard view of one primary-collection entry named by its v1 id.
     pub async fn view(
         &self,
         scope: &Scope,
@@ -147,25 +145,27 @@ impl ScopedKnowledge {
             SpokeResult::Ok(validated) => validated,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let (entry, layered, collection) = match self.document_entry(scope, entry_id).await {
+        let local = match local_id(scope, entry_id) {
+            SpokeResult::Ok(local) => local,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let (entry, source) = match self.served_entry(scope, &local).await {
             SpokeResult::Ok(served) => served,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let revision = match pinned_revision(&entry) {
-            SpokeResult::Ok(revision) => revision,
+        let entry = match identify(scope, entry) {
+            SpokeResult::Ok(entry) => entry,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let catalog = match self
-            .record_catalog(&layered, &collection, scope, &entry, revision)
-            .await
-        {
+        let catalog = match self.issue(scope, &local, &entry, source).await {
             SpokeResult::Ok(catalog) => catalog,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         project_knowledge_view_entry(&entry, &validated, &catalog)
     }
 
-    /// The standard view of every admitted document in the primary collection.
+    /// The standard view of the primary collection: the bare list's non-document rows plus one
+    /// item per document card, each under its v1 id, sorted by that id (section 3.6).
     pub async fn list(
         &self,
         scope: &Scope,
@@ -190,8 +190,8 @@ impl ScopedKnowledge {
     }
 
     /// The pinned span the exact issued handle names, re-authorized as the session principal on
-    /// the issuing scope. An unissued `(Mind, entry_id, revision)` or section, or a handle whose
-    /// label, size, range or digest was altered, omits.
+    /// the issuing scope. An unissued `(v1 id, revision)` or section, or a handle whose label,
+    /// size, range or digest was altered, omits.
     pub async fn read_span(
         &self,
         principal: &Principal,
@@ -205,21 +205,18 @@ impl ScopedKnowledge {
         }
         let issued = {
             let issued = self.issued.lock().expect("issued table lock");
-            match issued.get(&(
-                scope.scope_id.clone(),
-                handle.entry_id.clone(),
-                handle.revision,
-            )) {
-                Some(issued) => issued
-                    .sections
-                    .iter()
-                    .find(|(standard, _)| same_handle(standard, handle))
-                    .cloned(),
-                None => None,
-            }
+            issued
+                .get(&(handle.entry_id.clone(), handle.revision))
+                .and_then(|issued| {
+                    issued
+                        .sections
+                        .iter()
+                        .find(|(standard, _)| same_handle(standard, handle))
+                        .cloned()
+                })
         };
         let Some((standard, section)) = issued else {
-            // Not an exact handle this Mind issued: the standard's one generic absence.
+            // Not an exact handle this session issued: the standard's one generic absence.
             return SpokeResult::Ok(None);
         };
         let layered = match self.port.layered_read(scope).await {
@@ -243,47 +240,28 @@ impl ScopedKnowledge {
         }
     }
 
-    /// The catalog issued for `(entry_id, revision)`.
+    /// The catalog issued for a `(v1 entry_id, revision)` key.
     ///
-    /// The 0.20 catalog port names no Mind (limit L1), so two Minds may have issued the same
-    /// pinned key. Identical catalogs are the same bytes and answer either; two different
-    /// catalogs cannot be told apart by this call, and the only safe answer is absence.
+    /// The v1 id carries the Mind, so the key is unique within the session and the lookup is
+    /// exact. An unissued key answers `KNOWLEDGE_ENTRY_NOT_FOUND`.
     fn catalog(&self, entry_id: &str, revision: u64) -> SpokeResult<KnowledgeViewSectionCatalog> {
-        let issued = self.issued.lock().expect("issued table lock");
-        let mut found: Option<&KnowledgeViewSectionCatalog> = None;
-        for view in issued.values() {
-            if view.catalog.entry_id != entry_id || view.catalog.revision != revision {
-                continue;
-            }
-            match found {
-                None => found = Some(&view.catalog),
-                Some(previous) => {
-                    if previous != &view.catalog {
-                        return not_issued();
-                    }
-                }
-            }
-        }
-        match found {
-            Some(catalog) => SpokeResult::Ok(catalog.clone()),
+        match self
+            .issued
+            .lock()
+            .expect("issued table lock")
+            .get(&(entry_id.to_owned(), revision))
+        {
+            Some(issued) => SpokeResult::Ok(issued.catalog.clone()),
             None => not_issued(),
         }
     }
 
-    /// The standard view's served entries: one per admitted document card, after the collection
-    /// read brought the projection to its heads. A collection item that is not a document (the
-    /// Mind's cognition carrier, a note) refuses the request by name (`V1`).
+    /// The standard list: non-document rows from the bare list plus one item per document card,
+    /// identified as v1 ids and sorted by that id ascending (section 3.6).
     async fn standard_list(
         &self,
         scope: &Scope,
     ) -> SpokeResult<Vec<(KnowledgeEntry, KnowledgeViewSectionCatalog)>> {
-        let rows = match self.port.list_scoped_knowledge_entries(scope).await {
-            SpokeResult::Ok(rows) => rows,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-        };
-        if rows.iter().any(|row| row.entry_type != DOCUMENT_TYPE) {
-            return invalid_view_entry();
-        }
         let layered = match self.port.layered_read(scope).await {
             SpokeResult::Ok(layered) => layered,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -292,59 +270,96 @@ impl ScopedKnowledge {
             Ok(collection) => collection,
             Err(error) => return layer_refusal(error, &scope.scope_id),
         };
-        let cards = match layered.l0(&collection, None).await {
-            Ok(cards) => cards,
-            Err(error) => return layer_refusal(error, &collection),
+        // The storage ref bound is 64 bytes. A longer collection names no document ref at all,
+        // so its rows still list while its card source is empty (V32's 65-byte Mind). The bare
+        // list itself is unchanged: it keeps its own catch-up and its own answer.
+        let encodable = collection.len() <= 64;
+        let rows = if encodable {
+            match self.port.list_scoped_knowledge_entries(scope).await {
+                SpokeResult::Ok(rows) => rows,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            }
+        } else {
+            match self.port.rows(scope).await {
+                SpokeResult::Ok(rows) => rows,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            }
         };
-        let mut entries = Vec::with_capacity(cards.len());
-        for card in cards {
-            let entry = match document_entry(&card) {
+        let cards = if encodable {
+            match layered.l0(&collection, None).await {
+                Ok(cards) => cards,
+                Err(error) => return layer_refusal(error, &collection),
+            }
+        } else {
+            Vec::new()
+        };
+        let mut served = Vec::with_capacity(rows.len() + cards.len());
+        for row in rows {
+            let revision = match pinned_revision(&row) {
+                SpokeResult::Ok(revision) => revision,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            };
+            let entry = match identify(scope, row) {
                 SpokeResult::Ok(entry) => entry,
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             };
-            match filter_knowledge_entries_by_scope(std::slice::from_ref(&entry), scope) {
+            let catalog = self.record_empty(scope, &entry.entry_id, revision);
+            served.push((entry, catalog));
+        }
+        for card in cards {
+            let local = match document_entry(&card) {
+                SpokeResult::Ok(entry) => entry,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            };
+            match filter_knowledge_entries_by_scope(std::slice::from_ref(&local), scope) {
                 SpokeResult::Ok(visible) if visible.is_empty() => continue,
                 SpokeResult::Ok(_) => {}
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             }
-            entries.push(entry);
-        }
-        // The frozen revision refusal runs over every candidate before any catalog read.
-        for entry in &entries {
-            if let SpokeResult::Reject(reject) = pinned_revision(entry) {
-                return SpokeResult::Reject(reject);
-            }
-        }
-        let mut served = Vec::with_capacity(entries.len());
-        for entry in entries {
-            let revision = entry.revision.expect("the revision preflight passed");
-            match self
-                .record_catalog(&layered, &collection, scope, &entry, revision)
+            let revision = match pinned_revision(&local) {
+                SpokeResult::Ok(revision) => revision,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            };
+            let entry = match identify(scope, local) {
+                SpokeResult::Ok(entry) => entry,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            };
+            let catalog = match self
+                .record_catalog(
+                    &layered,
+                    &collection,
+                    scope,
+                    &card.entry_id,
+                    &entry,
+                    revision,
+                )
                 .await
             {
-                SpokeResult::Ok(catalog) => served.push((entry, catalog)),
+                SpokeResult::Ok(catalog) => catalog,
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-            }
+            };
+            served.push((entry, catalog));
         }
+        served.sort_by(|(left, _), (right, _)| left.entry_id.cmp(&right.entry_id));
         SpokeResult::Ok(served)
     }
 
-    /// One document's standard entry, its layered read and the collection it lives in.
+    /// One primary-collection id's stored entry and the catalog source it carries.
     ///
-    /// The document's wire shape is the card's (the same entry a list serves), never its
-    /// disclosure row: V3 compares the get with V2's list item. The port read runs first, so
-    /// the projection is current and an absence or a hidden document keeps the store's answer.
-    async fn document_entry(
+    /// A document with an admitted card takes the card's shape and pinned revision and a catalog
+    /// source; every other entry — the `character` carrier, a note, or a document row with no
+    /// admitted card — is its own row with no sections.
+    async fn served_entry(
         &self,
         scope: &Scope,
         entry_id: &str,
-    ) -> SpokeResult<(KnowledgeEntry, ServedLayeredRead, String)> {
+    ) -> SpokeResult<(KnowledgeEntry, Option<(ServedLayeredRead, String)>)> {
         let row = match self.port.get_scoped_knowledge_entry(scope, entry_id).await {
             SpokeResult::Ok(row) => row,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         if row.entry_type != DOCUMENT_TYPE {
-            return invalid_view_entry();
+            return SpokeResult::Ok((row, None));
         }
         let layered = match self.port.layered_read(scope).await {
             SpokeResult::Ok(layered) => layered,
@@ -358,38 +373,75 @@ impl ScopedKnowledge {
             Ok(cards) => cards,
             Err(error) => return layer_refusal(error, entry_id),
         };
-        let card = match cards.into_iter().find(|card| card.entry_id == entry_id) {
-            Some(card) => card,
-            // No admitted card means no document view; the row is not a standard entry.
-            None => return absent_entry(entry_id),
-        };
-        let entry = match document_entry(&card) {
-            SpokeResult::Ok(entry) => entry,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-        };
-        match filter_knowledge_entries_by_scope(std::slice::from_ref(&entry), scope) {
-            SpokeResult::Ok(visible) if visible.is_empty() => return absent_entry(entry_id),
-            SpokeResult::Ok(_) => {}
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        match cards.into_iter().find(|card| card.entry_id == entry_id) {
+            Some(card) => match document_entry(&card) {
+                SpokeResult::Ok(entry) => SpokeResult::Ok((entry, Some((layered, collection)))),
+                SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+            },
+            None => SpokeResult::Ok((row, None)),
         }
-        SpokeResult::Ok((entry, layered, collection))
+    }
+
+    /// The catalog one served entry carries: the pinned outline for a document card, or the
+    /// standard's empty catalog for an entry without sections (compass D16). `local_id` names
+    /// the store/card id; the entry (and therefore the catalog and handles) carries the v1 id.
+    async fn issue(
+        &self,
+        scope: &Scope,
+        local_id: &str,
+        entry: &KnowledgeEntry,
+        source: Option<(ServedLayeredRead, String)>,
+    ) -> SpokeResult<KnowledgeViewSectionCatalog> {
+        let revision = match pinned_revision(entry) {
+            SpokeResult::Ok(revision) => revision,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        match source {
+            Some((layered, collection)) => {
+                self.record_catalog(&layered, &collection, scope, local_id, entry, revision)
+                    .await
+            }
+            None => SpokeResult::Ok(self.record_empty(scope, &entry.entry_id, revision)),
+        }
+    }
+
+    /// Record an entry without sections: the standard projects it with an empty outline and
+    /// issues no handle.
+    fn record_empty(
+        &self,
+        scope: &Scope,
+        entry_id: &str,
+        revision: u64,
+    ) -> KnowledgeViewSectionCatalog {
+        let catalog = KnowledgeViewSectionCatalog {
+            entry_id: entry_id.to_owned(),
+            revision,
+            sections: Vec::new(),
+        };
+        self.issued.lock().expect("issued table lock").insert(
+            (entry_id.to_owned(), revision),
+            IssuedView {
+                scope: scope.clone(),
+                catalog: catalog.clone(),
+                sections: Vec::new(),
+            },
+        );
+        catalog
     }
 
     /// One document's catalog and exact standard handles, recorded before the entry leaves this
-    /// function. The handles are the pinned projection's own: catalog order, label, byte size,
-    /// byte range and digest are the standard's, so a caller can only replay an exact handle.
+    /// function. `local_id` is read from the store; the entry's v1 id is the catalog and handle
+    /// identity.
     async fn record_catalog(
         &self,
         layered: &ServedLayeredRead,
         collection: &str,
         scope: &Scope,
+        local_id: &str,
         entry: &KnowledgeEntry,
         revision: u64,
     ) -> SpokeResult<KnowledgeViewSectionCatalog> {
-        let sections = match layered
-            .view_sections(collection, &entry.entry_id, revision)
-            .await
-        {
+        let sections = match layered.view_sections(collection, local_id, revision).await {
             SpokeResult::Ok(sections) => sections,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
@@ -408,7 +460,7 @@ impl ScopedKnowledge {
             .zip(sections.into_iter().map(|view| view.handle))
             .collect();
         self.issued.lock().expect("issued table lock").insert(
-            (scope.scope_id.clone(), entry.entry_id.clone(), revision),
+            (entry.entry_id.clone(), revision),
             IssuedView {
                 scope: scope.clone(),
                 catalog: catalog.clone(),
@@ -417,6 +469,67 @@ impl ScopedKnowledge {
         );
         SpokeResult::Ok(catalog)
     }
+}
+
+/// Decode a request's v1 id and require it to name the request's Mind.
+fn local_id(scope: &Scope, entry_id: &str) -> SpokeResult<String> {
+    match decode(entry_id) {
+        Ok(identity) if identity.scope_id == scope.scope_id => SpokeResult::Ok(identity.entry_id),
+        Ok(_) => scope_mismatch(),
+        Err(error) => identity_refusal(error, "entry_id"),
+    }
+}
+
+/// Rewrite a served entry's local id as its v1 id.
+fn identify(scope: &Scope, mut entry: KnowledgeEntry) -> SpokeResult<KnowledgeEntry> {
+    match encode(&scope.scope_id, &entry.entry_id) {
+        Ok(identity) => {
+            entry.entry_id = identity;
+            SpokeResult::Ok(entry)
+        }
+        Err(error) => identity_refusal(error, "entry_id"),
+    }
+}
+
+/// The named identity refusal (`ENTRY_ID_BARE` / `ENTRY_ID_MALFORMED` / `ENTRY_ID_UNENCODABLE`).
+fn identity_refusal<T>(error: IdError, field: &str) -> SpokeResult<T> {
+    let reason = match error {
+        IdError::Bare => "ENTRY_ID_BARE",
+        IdError::Malformed => "ENTRY_ID_MALFORMED",
+        IdError::Unencodable => "ENTRY_ID_UNENCODABLE",
+    };
+    let mut details = serde_json::Map::new();
+    details.insert(
+        "field".to_owned(),
+        serde_json::Value::String(field.to_owned()),
+    );
+    details.insert(
+        "reason".to_owned(),
+        serde_json::Value::String(reason.to_owned()),
+    );
+    spoke_reject(
+        SpokeRejectCode::InvalidInput,
+        "the standard entry id is not a canonical v1 identity",
+        Some(details),
+    )
+}
+
+/// The routing refusal for a valid v1 id that names another Mind than the request.
+fn scope_mismatch<T>() -> SpokeResult<T> {
+    let mut details = serde_json::Map::new();
+    details.insert(
+        "field".to_owned(),
+        serde_json::Value::String("entry_id".to_owned()),
+    );
+    details.insert(
+        "reason".to_owned(),
+        serde_json::Value::String("ENTRY_ID_SCOPE_MISMATCH".to_owned()),
+    );
+    spoke_reject(
+        SpokeRejectCode::InvalidInput,
+        "the standard entry id names another Mind than the request",
+        Some(details),
+    )
 }
 
 /// The exact standard layer pair a catalog projection needs to emit one handle per section.
@@ -462,30 +575,6 @@ fn not_issued<T>() -> SpokeResult<T> {
     })
 }
 
-/// One absent document: the answer a standard view of an unseen id gives, so a read cannot tell
-/// a hidden document apart from an id that never existed.
-fn absent_entry<T>(entry_id: &str) -> SpokeResult<T> {
-    SpokeResult::Reject(SpokeReject {
-        code: SpokeRejectCode::KnowledgeEntryNotFound,
-        message: format!("no knowledge entry {entry_id} in the admitted scope"),
-        details: None,
-    })
-}
-
-/// A collection item the standard view cannot serve: `V1`'s named refusal.
-fn invalid_view_entry<T>() -> SpokeResult<T> {
-    let mut details = serde_json::Map::new();
-    details.insert(
-        "field".to_owned(),
-        serde_json::Value::String("knowledge_view".to_owned()),
-    );
-    spoke_reject(
-        SpokeRejectCode::InvalidInput,
-        "the standard knowledge view serves documents; this collection item is not one",
-        Some(details),
-    )
-}
-
 /// Whether two standard handles are byte-for-byte the same handle (every member, not only the
 /// identifiers). The generated handle has no `PartialEq`, so its wire value is the comparison.
 fn same_handle(left: &HydrationHandle, right: &HydrationHandle) -> bool {
@@ -514,43 +603,25 @@ impl StandardKnowledgeSource for ScopedKnowledge {
         principal: &Principal,
         handle: &HydrationHandle,
     ) -> SpokeResult<Option<KnowledgeHydrateSpan>> {
-        let matches = {
-            let issued = self.issued.lock().expect("issued table lock");
-            let mut matches = Vec::new();
-            for view in issued.values() {
-                if view.catalog.entry_id != handle.entry_id
-                    || view.catalog.revision != handle.revision
-                {
-                    continue;
-                }
-                if let Some((standard, section)) = view
-                    .sections
-                    .iter()
-                    .find(|(standard, _)| same_handle(standard, handle))
-                {
-                    matches.push((view.scope.clone(), standard.clone(), section.clone()));
-                }
-            }
-            matches
-        };
-        let Some((scope, standard, section)) = matches.first() else {
-            return SpokeResult::Ok(None);
-        };
-        // Two Minds can issue the same exact handle only when their bytes are identical; a
-        // differing pinned section under one handle means the handle cannot name one Mind, so
-        // the standard's generic absence is safer than serving another Mind's bytes.
-        if matches.iter().any(|(_, _, other)| other != section) {
-            return SpokeResult::Ok(None);
+        if let Err(error) = decode(&handle.entry_id) {
+            return identity_refusal(error, "handles.entry_id");
         }
-        self.read_span(principal, scope, standard).await
+        let scope = {
+            let issued = self.issued.lock().expect("issued table lock");
+            match issued.get(&(handle.entry_id.clone(), handle.revision)) {
+                Some(issued) => issued.scope.clone(),
+                None => return SpokeResult::Ok(None),
+            }
+        };
+        self.read_span(principal, &scope, handle).await
     }
 }
 
 #[async_trait]
 impl ScopedKnowledgePort for ScopedKnowledge {
     /// A request that declared `knowledge_view` is prepared here: its retired or mixed extension
-    /// carriers are refused before the store, and a served document has its catalog issued
-    /// before the responder projects it.
+    /// carriers are refused before the store, its v1 id decodes before any read, and a served
+    /// entry has its catalog issued before the responder projects it.
     async fn get_scoped_knowledge_entry(
         &self,
         scope: &Scope,
@@ -561,18 +632,19 @@ impl ScopedKnowledgePort for ScopedKnowledge {
             if let Some(reject) = view_request_refusal(scope) {
                 return SpokeResult::Reject(reject);
             }
-            let (entry, layered, collection) = match self.document_entry(scope, entry_id).await {
+            let local = match local_id(scope, entry_id) {
+                SpokeResult::Ok(local) => local,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            };
+            let (entry, source) = match self.served_entry(scope, &local).await {
                 SpokeResult::Ok(served) => served,
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             };
-            let revision = match pinned_revision(&entry) {
-                SpokeResult::Ok(revision) => revision,
+            let entry = match identify(scope, entry) {
+                SpokeResult::Ok(entry) => entry,
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             };
-            if let SpokeResult::Reject(reject) = self
-                .record_catalog(&layered, &collection, scope, &entry, revision)
-                .await
-            {
+            if let SpokeResult::Reject(reject) = self.issue(scope, &local, &entry, source).await {
                 return SpokeResult::Reject(reject);
             }
             return SpokeResult::Ok(entry);
