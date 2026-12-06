@@ -21,7 +21,9 @@ use mindcore_knowledge::store::GitDocumentStore;
 use mindcore_knowledge::CanonicalCompiler;
 use mindcore_runtime::{Mind, ScopedKnowledge, SessionNegotiation};
 use mindcore_spi::knowledge::{Compiler, DocumentRef, DocumentStore, StageRequest};
+use mindcore_spoke::carrier::ViewLayer;
 use mindcore_spoke::entry::catchup::catch_up_collection;
+use mindcore_spoke::entry::receipt::Receipt;
 use mindcore_spoke::entry::split::SplitKnowledgePort;
 use mindcore_spoke::entry::TenantRepos;
 use mindcore_spoke::{
@@ -1687,19 +1689,19 @@ async fn the_mind_facade_serves_the_scoped_surface_from_its_own_scope() {
     );
 
     let container = expect_ok(
-        mind.knowledge_container_view(None, "docs", vec!["l0".to_owned(), "l1".to_owned()], None)
+        mind.knowledge_container_view(None, "docs", vec![ViewLayer::L0, ViewLayer::L1], None)
             .await,
         "the facade container view",
     );
-    assert_eq!(container["layers"], json!(["l0", "l1"]));
+    assert_eq!(container.card.canonical_path, "docs");
     assert!(
-        container["children"]
-            .as_array()
-            .expect("the l1 children")
+        container
+            .children
             .iter()
-            .any(|child| child["canonical_path"] == json!("docs/cohort.md")),
+            .any(|child| child.canonical_path == "docs/cohort.md"),
         "the document is a child of its container"
     );
+    assert!(!container.truncated, "the fixture fits the L1 budget");
 
     let collection = knowledge_collection_of(&MindId::new(MIND));
     let document = DocumentRef {
@@ -1762,8 +1764,10 @@ async fn the_mind_facade_serves_the_scoped_surface_from_its_own_scope() {
         mind.knowledge_write_receipt("facade-delete", None).await,
         "the facade receipt",
     );
-    assert_eq!(receipt["request_id"], json!("facade-delete"));
-    assert_eq!(receipt["state"], json!("committed"));
+    assert!(
+        matches!(receipt.receipt, Receipt::Committed(_)),
+        "the delete's receipt is committed"
+    );
 }
 
 #[tokio::test]
@@ -1786,7 +1790,7 @@ async fn an_unauthenticated_mind_refuses_every_facade_method_without_details() {
     assert_not_authorized(mind.knowledge_view_list(vec![KnowledgeViewLayer::L0]).await);
     assert_not_authorized(mind.knowledge_hydrate(Vec::new()).await);
     assert_not_authorized(
-        mind.knowledge_container_view(None, "docs", vec!["l0".to_owned()], None)
+        mind.knowledge_container_view(None, "docs", vec![ViewLayer::L0], None)
             .await,
     );
     assert_not_authorized(mind.knowledge_history_get(&document, 1).await);

@@ -31,9 +31,10 @@ use mindcore_spi::knowledge::DocumentRef;
 use mindcore_spi::{
     DeliberateOutcome, DeliberateRequest, MindWorkflows, SpiError, SpiMindWorkflows,
 };
+use mindcore_spoke::carrier::ViewLayer;
 use mindcore_spoke::{
-    Cognition, ContainerCursor, DeletedDocument, KnowledgeHydrationFace, MemoryAdapter,
-    MemoryStage, MemoryWorkflowBinding, StandardKnowledgeSource,
+    Cognition, ContainerView, DeletedDocument, KnowledgeHydrationFace, MemoryAdapter, MemoryStage,
+    MemoryWorkflowBinding, ServedWriteReceipt, StandardKnowledgeSource,
 };
 use mindcore_sqlite::minds::Mind as MindRow;
 use mindcore_sqlite::{
@@ -52,8 +53,8 @@ use sqlx::SqlitePool;
 use std::sync::Arc;
 
 use crate::frame::FrameComposition;
-use crate::scoped_read::ScopedKnowledge;
-use crate::tools::{workflow_reject, ContainerAfter};
+use crate::scoped_read::{ContainerAfter, ScopedKnowledge};
+use crate::tools::workflow_reject;
 
 /// The host's journal publisher: the handle never invents one.
 type JournalPublisher = dyn Fn(&[Value]) -> Result<(), SpiError> + Send + Sync;
@@ -690,33 +691,30 @@ impl Mind {
         &self,
         collection: Option<&str>,
         path: &str,
-        layers: Vec<String>,
+        layers: Vec<ViewLayer>,
         after: Option<ContainerAfter>,
-    ) -> SpokeResult<Value> {
+    ) -> SpokeResult<ContainerView> {
         let (scoped, _, scope) = match self.scoped_scope() {
             SpokeResult::Ok(value) => value,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let after = after.map(|cursor| ContainerCursor {
-            canonical_path: cursor.canonical_path,
-            entry_id: cursor.entry_id,
-        });
         scoped
-            .container(&scope, collection, path, &layers, after.as_ref())
+            .container(&scope, collection, path, &layers, after)
             .await
     }
 
-    /// One document version inside the handle's admitted read set, as the tool's wire value.
+    /// One document version inside the handle's admitted read set, as the tool's wire value. The
+    /// opened Mind's bound scope is the only identity; no principal is supplied beside it.
     pub async fn knowledge_history_get(
         &self,
         document: &DocumentRef,
         revision: u64,
     ) -> SpokeResult<Value> {
-        let (scoped, principal, scope) = match self.scoped_scope() {
+        let (scoped, _, scope) = match self.scoped_scope() {
             SpokeResult::Ok(value) => value,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        scoped.history(principal, &scope, document, revision).await
+        scoped.history(&scope, document, revision).await
     }
 
     /// Delete one document through the write gate, answering its tombstone projection.
@@ -737,7 +735,7 @@ impl Mind {
         &self,
         request_id: &str,
         digest: Option<&str>,
-    ) -> SpokeResult<Value> {
+    ) -> SpokeResult<ServedWriteReceipt> {
         let (scoped, _, scope) = match self.scoped_scope() {
             SpokeResult::Ok(value) => value,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -746,7 +744,8 @@ impl Mind {
     }
 
     /// Assemble one frame from its complete replay request, through the authenticated composition
-    /// and the retained repository the handle opened with.
+    /// and the retained repository the handle opened with. A request naming another Mind is
+    /// refused before delegation: the handle is the frame's Mind, never an argument.
     pub async fn assemble_frame(&self, arguments: Value) -> SpokeResult<Value> {
         let Some(frame) = &self.frame else {
             return not_authorized();
@@ -754,6 +753,15 @@ impl Mind {
         let Some(repos) = &self.repos else {
             return not_authorized();
         };
+        if let Some(mind_id) = arguments.get("mind_id").and_then(Value::as_str) {
+            if mind_id != self.row.id.as_str() {
+                return reject(
+                    SpokeRejectCode::InvalidInput,
+                    "frame request does not name this Mind",
+                    "not_retryable",
+                );
+            }
+        }
         crate::frame_tool::assemble(frame.principal(), repos, &self.pool, false, arguments).await
     }
 

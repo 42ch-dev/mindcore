@@ -26,7 +26,7 @@ use mindcore_spi::{
 use mindcore_spoke::entry::batch::{self, BatchIdentity, DocumentItem, Family};
 use mindcore_spoke::entry::split::SplitKnowledgePort;
 use mindcore_spoke::entry::TenantRepos;
-use mindcore_spoke::{ContainerCursor, MemoryAdapter, MindKnowledgePort};
+use mindcore_spoke::{carrier, MemoryAdapter, MindKnowledgePort};
 use mindcore_sqlite::bind_caller;
 use spoke_connect::remote::{ConnectResponder, MemoryAdmission, ToolHandler};
 use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
@@ -35,7 +35,9 @@ use spoke_schemas::host_capability_manifest::ToolDescriptor;
 use spoke_schemas::{KnowledgeEntry, MemoryCaptureRequest, MemoryRecallRequest, Principal};
 use sqlx::SqlitePool;
 
-use crate::scoped_read::{ScopedKnowledge, SessionNegotiation};
+use crate::scoped_read::{
+    write_receipt_value, ContainerAfter, ScopedKnowledge, SessionNegotiation,
+};
 use crate::ToolRegistration;
 
 /// Stable capability id of the context-pack workflow.
@@ -357,19 +359,25 @@ async fn serve_knowledge(
         READ_CONTAINER_VIEW => {
             let mut scope = crate::base_scope(arguments.scope_id);
             bind_caller(&mut scope, &principal.principal_id, tenant, session);
-            let after = arguments.after.as_ref().map(|cursor| ContainerCursor {
-                canonical_path: cursor.canonical_path.clone(),
-                entry_id: cursor.entry_id.clone(),
-            });
-            scoped
+            // The wire validator is the one typed validator: a string request and a `ViewLayer`
+            // request answer the same refusals and the same dedup order.
+            let layers = match carrier::container_layers(&arguments.layers) {
+                Ok(layers) => layers,
+                Err(reject) => return SpokeResult::Reject(reject),
+            };
+            match scoped
                 .container(
                     &scope,
                     arguments.collection.as_deref(),
                     &arguments.path,
-                    &arguments.layers,
-                    after.as_ref(),
+                    &layers,
+                    arguments.after,
                 )
                 .await
+            {
+                SpokeResult::Ok(view) => SpokeResult::Ok(carrier::container_value(&layers, &view)),
+                SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+            }
         }
         other => SpokeResult::Reject(SpokeReject {
             code: SpokeRejectCode::InvalidInput,
@@ -668,9 +676,18 @@ async fn serve_extension(
                 Err(reject) => return SpokeResult::Reject(reject),
             };
             let scope = scope(&arguments.scope_id);
-            scoped
+            let receipt = match scoped
                 .write_receipt(&scope, &arguments.request_id, arguments.digest.as_deref())
                 .await
+            {
+                SpokeResult::Ok(receipt) => receipt,
+                SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+            };
+            SpokeResult::Ok(write_receipt_value(
+                receipt,
+                &arguments.request_id,
+                arguments.digest.as_deref(),
+            ))
         }
         DELETE_KNOWLEDGE_DOCUMENT => {
             let arguments: DeleteArguments = match decode(arguments) {
@@ -785,9 +802,7 @@ async fn serve_extension(
             };
             let scope = scope(&arguments.scope_id);
             let document = arguments.document_ref.document();
-            scoped
-                .history(principal, &scope, &document, arguments.revision)
-                .await
+            scoped.history(&scope, &document, arguments.revision).await
         }
         other => SpokeResult::Reject(SpokeReject {
             code: SpokeRejectCode::InvalidInput,
@@ -1642,15 +1657,6 @@ struct ReadContainerViewArguments {
     /// An admitted shared collection to read; the Mind's primary collection is the default.
     #[serde(default)]
     collection: Option<String>,
-}
-
-/// The continuation a previous container page returned: both ordering fields, so a facade caller
-/// can name the same cursor the wire tool names.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ContainerAfter {
-    pub canonical_path: String,
-    pub entry_id: String,
 }
 
 fn descriptor(
