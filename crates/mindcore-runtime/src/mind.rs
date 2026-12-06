@@ -766,9 +766,11 @@ impl Mind {
         scoped.write_receipt(&scope, request_id, digest).await
     }
 
-    /// Assemble one frame from its complete replay request, through the authenticated composition
-    /// and the retained repository the handle opened with. A request naming another Mind is
-    /// refused before delegation: the handle is the frame's Mind, never an argument.
+    /// Assemble one frame from its complete replay request, through the authenticated
+    /// composition the handle opened with and the handle's own pool. Document,
+    /// retrieval and rule dependencies come from that `FrameComposition`. A request
+    /// naming another Mind is refused before delegation: the handle is the frame's
+    /// Mind, never an argument.
     pub async fn assemble_frame(&self, arguments: Value) -> SpokeResult<Value> {
         let Some(frame) = &self.frame else {
             return not_authorized();
