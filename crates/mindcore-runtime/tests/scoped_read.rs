@@ -553,8 +553,17 @@ async fn a_failed_list_projection_publishes_nothing_and_keeps_old_pins() {
     );
     let first_handle = first.outline.clone().expect("the v1 outline")[0].clone();
 
-    // The broken head sorts after the valid document, so its projection is reached last, after
-    // the valid document's catalog was built and projected.
+    // Two heads sort after the issued document and before the broken one: the valid `zy-valid`
+    // is never issued before this list, so its absent key proves the whole list published
+    // nothing even though its own projection succeeded.
+    harness
+        .publish_document(
+            MIND,
+            "zy-valid.doc",
+            "---\ncanonical_path: docs/zy-valid.md\nsummary: a valid document\n---\n\n\
+             # valid\n\n## alpha {#alpha kind=policy}\n\nvalid text\n",
+        )
+        .await;
     harness
         .publish_document(
             MIND,
@@ -563,6 +572,7 @@ async fn a_failed_list_projection_publishes_nothing_and_keeps_old_pins() {
              # broken\n\n## {#blank kind=policy}\n\nbroken text\n",
         )
         .await;
+    let valid = v1(MIND, "zy-valid.doc");
     let broken = v1(MIND, "zz-broken.doc");
     let reject = expect_reject(
         scoped.list(&scope, view(&["l0", "l1"])).await,
@@ -572,15 +582,17 @@ async fn a_failed_list_projection_publishes_nothing_and_keeps_old_pins() {
     let details = reject.details.expect("the projector's named field");
     assert_eq!(details["field"], json!("label"));
 
-    // Nothing from the failed request was published: the broken document's key has no pin,
-    // although its catalog was built before the projection failed.
-    let reject = expect_reject(
-        catalog_face
-            .get_knowledge_view_section_catalog(&broken, 1)
-            .await,
-        "the failed request's key",
-    );
-    assert_eq!(reject.code, SpokeRejectCode::KnowledgeEntryNotFound);
+    // Nothing from the failed request was published: the previously unissued valid document and
+    // the broken document both keep no pin.
+    for entry in [&valid, &broken] {
+        let reject = expect_reject(
+            catalog_face
+                .get_knowledge_view_section_catalog(entry, 1)
+                .await,
+            "the failed request's key",
+        );
+        assert_eq!(reject.code, SpokeRejectCode::KnowledgeEntryNotFound);
+    }
 
     // The v1 pin still hydrates its pinned bytes.
     let served = expect_ok(
@@ -689,6 +701,71 @@ async fn the_catalog_port_consumes_catalogs_and_finish_request_clears_the_reques
         "the finished l0 request",
     );
     assert_eq!(reject.code, SpokeRejectCode::KnowledgeEntryNotFound);
+}
+
+/// Fix 2: an L1 list answers its catalog callbacks in the sorted answer order. A non-document
+/// entry consumed before a deferred document must not discard the request, so a fresh session
+/// serves every entry with no `KNOWLEDGE_ENTRY_NOT_FOUND`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_fresh_wire_list_serves_a_note_before_a_document_in_sorted_callback_order() {
+    let harness = Harness::open_empty().await;
+    harness.seed_note(MIND, "a-note").await;
+    harness.publish_document(MIND, "b-doc", THIRD_BODY).await;
+    let scope = harness.scope(MIND);
+    let scoped = Arc::new(harness.scoped());
+    scoped.begin_request();
+    scoped.note_view_request();
+
+    let listed = expect_ok(
+        scoped.list_scoped_knowledge_entries(&scope).await,
+        "the fresh wire l1 list",
+    );
+    assert_eq!(
+        listed
+            .iter()
+            .map(|entry| entry.entry_id.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            v1(MIND, "a-note"),
+            v1(MIND, "b-doc"),
+            v1(MIND, CARRIER_ENTRY_ID),
+        ],
+        "the answer is sorted by v1 id"
+    );
+
+    // The responder asks for each entry's catalog in the answer's own order.
+    for entry in &listed {
+        let revision = entry.revision.expect("a pinned revision");
+        let catalog = expect_ok(
+            scoped.issued_catalog(&entry.entry_id, revision).await,
+            "each sorted catalog callback",
+        );
+        if entry.entry_id == v1(MIND, "b-doc") {
+            assert_eq!(
+                catalog.sections.len(),
+                compiled_sections(THIRD_BODY).len(),
+                "the document callback still finds its deferred catalog"
+            );
+        } else {
+            assert!(
+                catalog.sections.is_empty(),
+                "a non-document entry carries an empty catalog"
+            );
+        }
+    }
+
+    // Every entry was consumed, so the request is empty: the note has no pin, and the document
+    // answers from its compact pin.
+    let reject = expect_reject(
+        scoped.issued_catalog(&v1(MIND, "a-note"), 1).await,
+        "the consumed note catalog",
+    );
+    assert_eq!(reject.code, SpokeRejectCode::KnowledgeEntryNotFound);
+    let rebuilt = expect_ok(
+        scoped.issued_catalog(&v1(MIND, "b-doc"), 1).await,
+        "the document's compact pin",
+    );
+    assert_eq!(rebuilt.sections.len(), compiled_sections(THIRD_BODY).len());
 }
 
 /// Fix 2: a later revision never replaces an old pin; both hydrate their own pinned bytes by

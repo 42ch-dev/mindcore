@@ -140,6 +140,18 @@ struct PreparedRequest {
     entries: Vec<PreparedEntry>,
 }
 
+/// One entry's catalog within the active request. `Deferred` and `Consumed` both hold no
+/// catalog, but only `Consumed` means the catalog port took it: clearing the active request on
+/// "no catalog" would discard the unbuilt catalogs of documents later in the sorted answer.
+enum PreparedCatalog {
+    /// A document's L1 catalog, not built yet; the catalog builder runs once for it.
+    Deferred,
+    /// Built and still available to the catalog port.
+    Ready(KnowledgeViewSectionCatalog),
+    /// Taken by the catalog port; the request must not answer from it again.
+    Consumed,
+}
+
 /// One prepared entry: its v1 identity and, once the catalog builder runs, its full catalog and
 /// the projection's exact handles.
 struct PreparedEntry {
@@ -150,12 +162,31 @@ struct PreparedEntry {
     revision: u64,
     /// The document collection when the entry is an admitted document card.
     collection: Option<String>,
-    /// The full catalog, once built; `None` until the catalog builder runs.
-    catalog: Option<KnowledgeViewSectionCatalog>,
+    /// The entry's catalog availability within this request.
+    catalog: PreparedCatalog,
     /// The catalog's pinned read coordinates, in catalog order.
     section_handles: Vec<SectionHandle>,
     /// The exact standard handles the projection produced, in outline order.
     handles: Vec<(HydrationHandle, SectionHandle)>,
+}
+
+impl PreparedEntry {
+    /// Take this entry's built catalog for the catalog port. A deferred or already-consumed
+    /// catalog answers `None` and stays in its state.
+    fn take_catalog(&mut self) -> Option<KnowledgeViewSectionCatalog> {
+        if !matches!(self.catalog, PreparedCatalog::Ready(_)) {
+            return None;
+        }
+        match std::mem::replace(&mut self.catalog, PreparedCatalog::Consumed) {
+            PreparedCatalog::Ready(catalog) => Some(catalog),
+            _ => None,
+        }
+    }
+
+    /// Whether the catalog port already took this entry's catalog.
+    fn consumed(&self) -> bool {
+        matches!(self.catalog, PreparedCatalog::Consumed)
+    }
 }
 
 /// The compact record's measured form: the issuing scope and exact handles, never section text.
@@ -342,9 +373,10 @@ impl ScopedKnowledge {
             SpokeResult::Ok(revision) => revision,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let catalog = collection
-            .is_none()
-            .then(|| empty_catalog(&entry.entry_id, revision));
+        let catalog = match collection {
+            None => PreparedCatalog::Ready(empty_catalog(&entry.entry_id, revision)),
+            Some(_) => PreparedCatalog::Deferred,
+        };
         SpokeResult::Ok(PreparedEntry {
             entry,
             local_id: local.to_owned(),
@@ -403,7 +435,7 @@ impl ScopedKnowledge {
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             };
             entries.push(PreparedEntry {
-                catalog: Some(empty_catalog(&entry.entry_id, revision)),
+                catalog: PreparedCatalog::Ready(empty_catalog(&entry.entry_id, revision)),
                 entry,
                 local_id,
                 revision,
@@ -436,7 +468,7 @@ impl ScopedKnowledge {
                 local_id,
                 revision,
                 collection: Some(collection.clone()),
-                catalog: None,
+                catalog: PreparedCatalog::Deferred,
                 section_handles: Vec::new(),
                 handles: Vec::new(),
             });
@@ -509,7 +541,11 @@ impl ScopedKnowledge {
     /// Build every deferred document catalog in one prepared request, each through the batch
     /// builder: one admitted pinned read and compile per document, never a section loop.
     async fn build_catalogs(&self, prepared: &mut PreparedRequest) -> SpokeResult<()> {
-        if prepared.entries.iter().all(|entry| entry.catalog.is_some()) {
+        if prepared
+            .entries
+            .iter()
+            .all(|entry| !matches!(entry.catalog, PreparedCatalog::Deferred))
+        {
             return SpokeResult::Ok(());
         }
         let layered = match self.port.layered_read(&prepared.scope).await {
@@ -517,7 +553,7 @@ impl ScopedKnowledge {
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         for entry in &mut prepared.entries {
-            if entry.catalog.is_some() {
+            if !matches!(entry.catalog, PreparedCatalog::Deferred) {
                 continue;
             }
             let Some(collection) = entry.collection.clone() else {
@@ -530,7 +566,7 @@ impl ScopedKnowledge {
                 SpokeResult::Ok(sections) => sections,
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             };
-            entry.catalog = Some(KnowledgeViewSectionCatalog {
+            entry.catalog = PreparedCatalog::Ready(KnowledgeViewSectionCatalog {
                 entry_id: entry.entry.entry_id.clone(),
                 revision: entry.revision,
                 sections: sections.iter().map(|view| view.section.clone()).collect(),
@@ -550,10 +586,12 @@ impl ScopedKnowledge {
     ) -> SpokeResult<Vec<KnowledgeViewEntry>> {
         let mut views = Vec::with_capacity(prepared.entries.len());
         for entry in &mut prepared.entries {
-            let catalog = entry
-                .catalog
-                .clone()
-                .unwrap_or_else(|| empty_catalog(&entry.entry.entry_id, entry.revision));
+            let catalog = match &entry.catalog {
+                PreparedCatalog::Ready(catalog) => catalog.clone(),
+                PreparedCatalog::Deferred | PreparedCatalog::Consumed => {
+                    empty_catalog(&entry.entry.entry_id, entry.revision)
+                }
+            };
             let view = match project_knowledge_view_entry(&entry.entry, validated, &catalog) {
                 SpokeResult::Ok(view) => view,
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -636,8 +674,8 @@ impl ScopedKnowledge {
             .entries
             .iter_mut()
             .find(|entry| entry.entry.entry_id == entry_id && entry.revision == revision)
-            .and_then(|entry| entry.catalog.take())?;
-        if prepared.entries.iter().all(|entry| entry.catalog.is_none()) {
+            .and_then(PreparedEntry::take_catalog)?;
+        if prepared.entries.iter().all(PreparedEntry::consumed) {
             *active = None;
         }
         Some(catalog)
@@ -894,34 +932,45 @@ impl StandardKnowledgeSource for ScopedKnowledge {
                 .iter()
                 .any(|entry| entry.entry.entry_id == entry_id && entry.revision == revision);
             if ours {
-                // The first L1 catalog call builds every deferred catalog of this request, then
-                // projects and publishes it atomically: a failed build or projection publishes
-                // nothing and discards the request.
-                if let SpokeResult::Reject(reject) = self.build_catalogs(&mut prepared).await {
-                    return SpokeResult::Reject(reject);
-                }
-                if let SpokeResult::Reject(reject) =
-                    self.project_prepared(&mut prepared, &l1_request())
-                {
-                    return SpokeResult::Reject(reject);
-                }
-                if let SpokeResult::Reject(reject) = self.publish(&prepared) {
-                    return SpokeResult::Reject(reject);
+                let triggering = prepared
+                    .entries
+                    .iter()
+                    .find(|entry| entry.entry.entry_id == entry_id && entry.revision == revision);
+                let deferred = triggering
+                    .is_some_and(|entry| matches!(entry.catalog, PreparedCatalog::Deferred));
+                if deferred {
+                    // The first L1 catalog call builds every deferred catalog of this request,
+                    // then projects and publishes it atomically: a failed build or projection
+                    // publishes nothing and discards the request.
+                    if let SpokeResult::Reject(reject) = self.build_catalogs(&mut prepared).await {
+                        return SpokeResult::Reject(reject);
+                    }
+                    if let SpokeResult::Reject(reject) =
+                        self.project_prepared(&mut prepared, &l1_request())
+                    {
+                        return SpokeResult::Reject(reject);
+                    }
+                    if let SpokeResult::Reject(reject) = self.publish(&prepared) {
+                        return SpokeResult::Reject(reject);
+                    }
                 }
                 // Consume the triggering catalog before restoring the request: the responder
-                // projects with this value once and never asks for that entry again. Only the
-                // still-unconsumed catalogs stay active, and the slot empties with the last one.
+                // projects with this value once and never asks for that entry again. Only still
+                // unconsumed entries stay active, so an unbuilt document later in the sorted
+                // answer never loses the request, and the slot empties with the last entry.
                 let catalog = prepared
                     .entries
                     .iter_mut()
                     .find(|entry| entry.entry.entry_id == entry_id && entry.revision == revision)
-                    .and_then(|entry| entry.catalog.take());
-                let remaining = prepared.entries.iter().any(|entry| entry.catalog.is_some());
+                    .and_then(PreparedEntry::take_catalog);
+                let remaining = prepared.entries.iter().any(|entry| !entry.consumed());
                 *self.active.lock().expect("active request lock") = remaining.then_some(prepared);
-                return match catalog {
-                    Some(catalog) => SpokeResult::Ok(catalog),
-                    None => not_issued(),
-                };
+                if let Some(catalog) = catalog {
+                    return SpokeResult::Ok(catalog);
+                }
+                // The entry was consumed earlier: answer from its compact pin, or the standard's
+                // generic absence when no pin was ever issued.
+                return self.catalog_for_pin(entry_id, revision).await;
             }
             *self.active.lock().expect("active request lock") = Some(prepared);
         }
