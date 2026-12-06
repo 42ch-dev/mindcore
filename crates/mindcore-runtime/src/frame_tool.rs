@@ -85,6 +85,21 @@ struct IdentityArguments {
     dim: usize,
 }
 
+/// The decoded complete replay request: everything the one assembly body reads.
+struct FrameInput {
+    mind_id: String,
+    memory: MemoryRecallRequest,
+    counterparty_id: String,
+    scene_ctx: String,
+    collection: String,
+    retrieval: RetrievalInput,
+    budget: usize,
+    min_reserve: usize,
+    now: chrono::DateTime<chrono::Utc>,
+    host_ext: HostExt,
+    watermark: Option<Watermark>,
+}
+
 /// Decode the request, assemble through the authenticated session, and answer the frame.
 pub async fn assemble(
     principal: &Principal,
@@ -93,6 +108,40 @@ pub async fn assemble(
     reflections: bool,
     arguments: Value,
 ) -> SpokeResult<Value> {
+    let input = match decode(arguments) {
+        SpokeResult::Ok(input) => input,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    let composition = match FrameComposition::for_authenticated_principal_with_clock(
+        principal.clone(),
+        repos,
+        Arc::new(SystemFrameClock),
+    )
+    .await
+    {
+        SpokeResult::Ok(composition) => Arc::new(composition),
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    assemble_decoded(composition, pool, reflections, input).await
+}
+
+/// Decode the request and assemble through the authenticated composition the handle opened with.
+/// The facade keeps the host's trusted clock; the SPOKE tool above keeps its system-clock one.
+pub(crate) async fn assemble_in_composition(
+    composition: &Arc<FrameComposition>,
+    pool: &SqlitePool,
+    reflections: bool,
+    arguments: Value,
+) -> SpokeResult<Value> {
+    let input = match decode(arguments) {
+        SpokeResult::Ok(input) => input,
+        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+    };
+    assemble_decoded(Arc::clone(composition), pool, reflections, input).await
+}
+
+/// The one request decode: every wire member becomes the in-process input it names.
+fn decode(arguments: Value) -> SpokeResult<FrameInput> {
     let arguments: FrameArguments = match serde_json::from_value(arguments) {
         Ok(arguments) => arguments,
         Err(error) => return invalid(error.to_string()),
@@ -129,30 +178,42 @@ pub async fn assemble(
         per_document_cap: arguments.retrieval.per_document_cap,
         visible,
     };
-    let request = FrameRequest {
-        mind_id: &arguments.mind_id,
+    SpokeResult::Ok(FrameInput {
+        mind_id: arguments.mind_id,
         memory,
-        counterparty_id: &arguments.counterparty_id,
-        scene_ctx: &arguments.scene_ctx,
-        collection: &arguments.collection,
+        counterparty_id: arguments.counterparty_id,
+        scene_ctx: arguments.scene_ctx,
+        collection: arguments.collection,
         retrieval,
         budget: arguments.budget,
         min_reserve: arguments.min_reserve,
-        tokenizer: str::len,
+        now,
         host_ext: arguments.host_ext,
         watermark: arguments.watermark,
-    };
+    })
+}
 
-    let composition = match FrameComposition::for_authenticated_principal_with_clock(
-        principal.clone(),
-        repos,
-        Arc::new(SystemFrameClock),
-    )
-    .await
-    {
-        SpokeResult::Ok(composition) => Arc::new(composition),
-        SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+/// The one assembly body: the decoded request over the authenticated composition.
+async fn assemble_decoded(
+    composition: Arc<FrameComposition>,
+    pool: &SqlitePool,
+    reflections: bool,
+    input: FrameInput,
+) -> SpokeResult<Value> {
+    let request = FrameRequest {
+        mind_id: &input.mind_id,
+        memory: input.memory,
+        counterparty_id: &input.counterparty_id,
+        scene_ctx: &input.scene_ctx,
+        collection: &input.collection,
+        retrieval: input.retrieval,
+        budget: input.budget,
+        min_reserve: input.min_reserve,
+        tokenizer: str::len,
+        host_ext: input.host_ext,
+        watermark: input.watermark,
     };
+    let principal = composition.principal();
     let admission = FrameAdmission::default();
     let session: Arc<dyn FrameSession> = composition.clone();
     let freshness = composition.rule_version_fence();
@@ -168,7 +229,7 @@ pub async fn assemble(
     let workflows = SpiMindWorkflows::new(MemoryWorkflowBinding::new(pool.clone(), reflections))
         .with_frame_session(session);
     match workflows
-        .assemble_mind_frame(principal, &request, &deps, now, None)
+        .assemble_mind_frame(principal, &request, &deps, input.now, None)
         .await
     {
         Ok(frame) => match serde_json::to_value(&frame) {

@@ -26,9 +26,7 @@ use mindcore_spi::{
 use mindcore_spoke::entry::batch::{self, BatchIdentity, DocumentItem, Family};
 use mindcore_spoke::entry::split::SplitKnowledgePort;
 use mindcore_spoke::entry::TenantRepos;
-use mindcore_spoke::{
-    carrier, ContainerCursor, MemoryAdapter, MindHistoryReads, MindKnowledgePort,
-};
+use mindcore_spoke::{MemoryAdapter, MindKnowledgePort};
 use mindcore_sqlite::bind_caller;
 use spoke_connect::remote::{ConnectResponder, MemoryAdmission, ToolHandler};
 use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
@@ -37,6 +35,9 @@ use spoke_schemas::host_capability_manifest::ToolDescriptor;
 use spoke_schemas::{KnowledgeEntry, MemoryCaptureRequest, MemoryRecallRequest, Principal};
 use sqlx::SqlitePool;
 
+use crate::scoped_read::{
+    write_receipt_value, ContainerAfter, ScopedKnowledge, SessionNegotiation,
+};
 use crate::ToolRegistration;
 
 /// Stable capability id of the context-pack workflow.
@@ -257,7 +258,7 @@ impl WorkflowTools {
 /// tenant, the Mind registry row and the caller's live `knowledge_read` grant — and the result is
 /// bounded navigation only, never a child body.
 pub(crate) struct KnowledgeTools {
-    port: Arc<MindKnowledgePort>,
+    scoped: Arc<ScopedKnowledge>,
     principals: MemoryAdmission,
     principal_tenants: Arc<BTreeMap<String, String>>,
 }
@@ -269,7 +270,12 @@ impl KnowledgeTools {
         principal_tenants: Arc<BTreeMap<String, String>>,
     ) -> Self {
         Self {
-            port,
+            // One entry per surface: the container read uses no per-session issuance state, so
+            // the surface's tools and each session's standard face share one implementation.
+            scoped: Arc::new(ScopedKnowledge::new(
+                port,
+                Arc::new(SessionNegotiation::new(Vec::new())),
+            )),
             principals,
             principal_tenants,
         }
@@ -289,17 +295,17 @@ impl KnowledgeTools {
     }
 
     fn install(&self, capability_id: &'static str, descriptor: ToolDescriptor) -> ToolRegistration {
-        let port = Arc::clone(&self.port);
+        let scoped = Arc::clone(&self.scoped);
         let principals = Arc::clone(&self.principals);
         let principal_tenants = Arc::clone(&self.principal_tenants);
         ToolRegistration::new(descriptor, move |responder| {
             let session: Weak<ConnectResponder> = Arc::downgrade(responder);
-            let port = Arc::clone(&port);
+            let scoped = Arc::clone(&scoped);
             let principals = Arc::clone(&principals);
             let principal_tenants = Arc::clone(&principal_tenants);
             let handler: ToolHandler = Arc::new(move |arguments: Value| {
                 let session = session.clone();
-                let port = Arc::clone(&port);
+                let scoped = Arc::clone(&scoped);
                 let principals = Arc::clone(&principals);
                 let principal_tenants = Arc::clone(&principal_tenants);
                 Box::pin(async move {
@@ -319,7 +325,7 @@ impl KnowledgeTools {
                     };
                     serve_knowledge(
                         capability_id,
-                        &port,
+                        &scoped,
                         &principal,
                         &principal_tenants,
                         &session_id,
@@ -336,7 +342,7 @@ impl KnowledgeTools {
 /// Serve one knowledge tool call for an already authenticated peer.
 async fn serve_knowledge(
     capability_id: &str,
-    port: &MindKnowledgePort,
+    scoped: &ScopedKnowledge,
     principal: &Principal,
     principal_tenants: &BTreeMap<String, String>,
     session: &str,
@@ -353,19 +359,17 @@ async fn serve_knowledge(
         READ_CONTAINER_VIEW => {
             let mut scope = crate::base_scope(arguments.scope_id);
             bind_caller(&mut scope, &principal.principal_id, tenant, session);
-            let after = arguments.after.as_ref().map(|cursor| ContainerCursor {
-                canonical_path: cursor.canonical_path.clone(),
-                entry_id: cursor.entry_id.clone(),
-            });
-            carrier::read_container_view(
-                port,
-                &scope,
-                arguments.collection.as_deref(),
-                &arguments.path,
-                &arguments.layers,
-                after.as_ref(),
-            )
-            .await
+            // The wire entry runs the shared path-first and one-pass layer selection itself, so
+            // the handler never selects ahead of the facade and never discards a selection.
+            scoped
+                .container_wire(
+                    &scope,
+                    arguments.collection.as_deref(),
+                    &arguments.path,
+                    &arguments.layers,
+                    arguments.after,
+                )
+                .await
         }
         other => SpokeResult::Reject(SpokeReject {
             code: SpokeRejectCode::InvalidInput,
@@ -466,15 +470,14 @@ fn read_container_view_output() -> Value {
 
 /// The wp2 tools over the write gate and the M23 qualified history.
 ///
-/// Each one reuses the delivered entry rather than a second implementation: the receipt lookup is
-/// the internal decider behind the served port's grant, the delete is the write gate's own steps,
-/// the history read is `MindHistoryReads`, and the frame is `frame_tool`'s replay of
-/// `assemble_mind_frame`. The tools are advertised only on a composed knowledge face, so a host
-/// that serves no knowledge never claims them.
+/// Each one reuses the delivered entry rather than a second implementation: the receipt lookup,
+/// the delete and the history read are `ScopedKnowledge`'s shared extension methods, and the frame
+/// is `frame_tool`'s replay of `assemble_mind_frame`. The tools are advertised only on a composed
+/// knowledge face, so a host that serves no knowledge never claims them.
 pub(crate) struct ExtensionTools {
     port: Arc<MindKnowledgePort>,
     split: Arc<SplitKnowledgePort>,
-    history: Arc<MindHistoryReads>,
+    scoped: Arc<ScopedKnowledge>,
     repos: Arc<TenantRepos>,
     pool: SqlitePool,
     principals: MemoryAdmission,
@@ -487,7 +490,6 @@ impl ExtensionTools {
     pub(crate) fn new(
         port: Arc<MindKnowledgePort>,
         split: Arc<SplitKnowledgePort>,
-        history: Arc<MindHistoryReads>,
         repos: Arc<TenantRepos>,
         pool: SqlitePool,
         principals: MemoryAdmission,
@@ -495,9 +497,14 @@ impl ExtensionTools {
         reflections: bool,
     ) -> Self {
         Self {
+            // One entry per surface: history, delete and receipt carry no per-session issuance
+            // state, so the tools and each session's standard face share one implementation.
+            scoped: Arc::new(ScopedKnowledge::new(
+                Arc::clone(&port),
+                Arc::new(SessionNegotiation::new(Vec::new())),
+            )),
             port,
             split,
-            history,
             repos,
             pool,
             principals,
@@ -561,7 +568,7 @@ impl ExtensionTools {
     fn install(&self, capability_id: &'static str, descriptor: ToolDescriptor) -> ToolRegistration {
         let port = Arc::clone(&self.port);
         let split = Arc::clone(&self.split);
-        let history = Arc::clone(&self.history);
+        let scoped = Arc::clone(&self.scoped);
         let repos = Arc::clone(&self.repos);
         let pool = self.pool.clone();
         let principals = Arc::clone(&self.principals);
@@ -571,7 +578,7 @@ impl ExtensionTools {
             let session: Weak<ConnectResponder> = Arc::downgrade(responder);
             let port = Arc::clone(&port);
             let split = Arc::clone(&split);
-            let history = Arc::clone(&history);
+            let scoped = Arc::clone(&scoped);
             let repos = Arc::clone(&repos);
             let pool = pool.clone();
             let principals = Arc::clone(&principals);
@@ -580,7 +587,7 @@ impl ExtensionTools {
                 let session = session.clone();
                 let port = Arc::clone(&port);
                 let split = Arc::clone(&split);
-                let history = Arc::clone(&history);
+                let scoped = Arc::clone(&scoped);
                 let repos = Arc::clone(&repos);
                 let pool = pool.clone();
                 let principals = Arc::clone(&principals);
@@ -623,7 +630,7 @@ impl ExtensionTools {
                         capability_id,
                         &port,
                         &split,
-                        &history,
+                        &scoped,
                         &principal,
                         &tenant,
                         &session_id,
@@ -643,7 +650,7 @@ async fn serve_extension(
     capability_id: &str,
     port: &MindKnowledgePort,
     split: &SplitKnowledgePort,
-    history: &MindHistoryReads,
+    scoped: &ScopedKnowledge,
     principal: &Principal,
     tenant: &str,
     session: &str,
@@ -661,34 +668,18 @@ async fn serve_extension(
                 Err(reject) => return SpokeResult::Reject(reject),
             };
             let scope = scope(&arguments.scope_id);
-            let answer = match port
+            let receipt = match scoped
                 .write_receipt(&scope, &arguments.request_id, arguments.digest.as_deref())
                 .await
             {
-                SpokeResult::Ok(answer) => answer,
+                SpokeResult::Ok(receipt) => receipt,
                 SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
             };
-            let (state, outcomes) = match answer.receipt {
-                mindcore_spoke::entry::receipt::Receipt::Committed(outcomes) => {
-                    ("committed", outcomes)
-                }
-                mindcore_spoke::entry::receipt::Receipt::Incomplete(outcomes) => {
-                    ("incomplete", outcomes)
-                }
-                mindcore_spoke::entry::receipt::Receipt::InFlight => ("in_flight", Vec::new()),
-                mindcore_spoke::entry::receipt::Receipt::Unknown => ("unknown", Vec::new()),
-            };
-            let mut result = json!({
-                "request_id": arguments.request_id,
-                "state": state,
-                "outcomes": outcomes,
-            });
-            // The digest is the caller's own request identity, not a decider result: an omitted
-            // one is absent from the answer, never a null that the schema cannot admit.
-            if let Some(digest) = arguments.digest {
-                result["digest"] = json!(digest);
-            }
-            SpokeResult::Ok(result)
+            SpokeResult::Ok(write_receipt_value(
+                receipt,
+                &arguments.request_id,
+                arguments.digest.as_deref(),
+            ))
         }
         DELETE_KNOWLEDGE_DOCUMENT => {
             let arguments: DeleteArguments = match decode(arguments) {
@@ -696,8 +687,8 @@ async fn serve_extension(
                 Err(reject) => return SpokeResult::Reject(reject),
             };
             let scope = scope(&arguments.scope_id);
-            match port
-                .delete_document(
+            match scoped
+                .delete(
                     &scope,
                     &arguments.document_ref.document(),
                     &arguments.request_id,
@@ -803,32 +794,7 @@ async fn serve_extension(
             };
             let scope = scope(&arguments.scope_id);
             let document = arguments.document_ref.document();
-            match history
-                .history(principal, &scope, &document, arguments.revision)
-                .await
-            {
-                SpokeResult::Ok(revision) => {
-                    let bytes = match String::from_utf8(revision.bytes) {
-                        Ok(bytes) => bytes,
-                        Err(_) => {
-                            return SpokeResult::Reject(SpokeReject {
-                                code: SpokeRejectCode::InternalError,
-                                message: "the replayed document is not UTF-8".into(),
-                                details: None,
-                            })
-                        }
-                    };
-                    SpokeResult::Ok(json!({
-                        "entity_id": document.entry_id,
-                        "entity_kind": "knowledge_entry",
-                        "collection": document.collection,
-                        "revision": revision.version.version,
-                        "deleted": revision.deleted,
-                        "bytes": bytes,
-                    }))
-                }
-                SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
-            }
+            scoped.history(&scope, &document, arguments.revision).await
         }
         other => SpokeResult::Reject(SpokeReject {
             code: SpokeRejectCode::InvalidInput,
@@ -1683,13 +1649,6 @@ struct ReadContainerViewArguments {
     /// An admitted shared collection to read; the Mind's primary collection is the default.
     #[serde(default)]
     collection: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ContainerAfter {
-    canonical_path: String,
-    entry_id: String,
 }
 
 fn descriptor(

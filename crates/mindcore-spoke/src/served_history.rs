@@ -231,6 +231,31 @@ impl MindHistoryReads {
             SpokeResult::Ok(store) => store,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
+        self.replay(store, document, version).await
+    }
+
+    /// One version of `document` with the scope's own bound caller and tenant as the only
+    /// identity: the shared scoped entry has no separately supplied principal.
+    pub async fn history_scoped(
+        &self,
+        scope: &Scope,
+        document: &DocumentRef,
+        version: u64,
+    ) -> SpokeResult<ServedRevision> {
+        let store = match self.admit_scoped(scope, &[document]).await {
+            SpokeResult::Ok(store) => store,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        self.replay(store, document, version).await
+    }
+
+    /// The one-entry replay over an admitted chain.
+    async fn replay(
+        &self,
+        store: Arc<GitDocumentStore>,
+        document: &DocumentRef,
+        version: u64,
+    ) -> SpokeResult<ServedRevision> {
         let pinned = DocumentVersion {
             document: document.clone(),
             version,
@@ -308,6 +333,35 @@ impl MindHistoryReads {
         let Some(tenant) = mindcore_sqlite::principal_tenant(principal) else {
             return refuse();
         };
+        self.admit_identity(crate::principal_id(principal), tenant, scope, documents)
+            .await
+    }
+
+    /// The scoped entry's admission: the scope's bound caller and tenant are the only identity,
+    /// so a scope and a separately supplied principal can never diverge.
+    async fn admit_scoped(
+        &self,
+        scope: &Scope,
+        documents: &[&DocumentRef],
+    ) -> SpokeResult<Arc<GitDocumentStore>> {
+        let (Some(principal), Some(tenant)) = (
+            mindcore_sqlite::bound_caller(scope),
+            mindcore_sqlite::bound_tenant(scope),
+        ) else {
+            return refuse();
+        };
+        self.admit_identity(principal, tenant, scope, documents)
+            .await
+    }
+
+    /// The shared admission body over one already-selected caller identity.
+    async fn admit_identity(
+        &self,
+        principal: &str,
+        tenant: &str,
+        scope: &Scope,
+        documents: &[&DocumentRef],
+    ) -> SpokeResult<Arc<GitDocumentStore>> {
         if let SpokeResult::Reject(reject) = mindcore_sqlite::validate_admission_scope(scope) {
             return SpokeResult::Reject(reject);
         }
@@ -325,13 +379,8 @@ impl MindHistoryReads {
             Err(_) => return storage_unavailable(),
         };
         let space = SpaceId::new(scope.scope_id.as_str());
-        if let SpokeResult::Reject(reject) = authorize_knowledge(
-            &mut tx,
-            crate::principal_id(principal),
-            &space,
-            &[KNOWLEDGE_READ],
-        )
-        .await
+        if let SpokeResult::Reject(reject) =
+            authorize_knowledge(&mut tx, principal, &space, &[KNOWLEDGE_READ]).await
         {
             return SpokeResult::Reject(reject);
         }
@@ -345,7 +394,7 @@ impl MindHistoryReads {
                 &mut tx,
                 &collections,
                 document,
-                crate::principal_id(principal),
+                principal,
             )
             .await
             {

@@ -108,6 +108,14 @@ export class MindcoreClient {
     return new MindcoreClient(settle(await binding.openClient(options)));
   }
 
+  /**
+   * Open a client whose every Mind is admitted by the host-supplied principal and served from
+   * that principal's tenant. The authority root and tenant are host configuration, named once.
+   */
+  static async openAuthenticated(options) {
+    return new MindcoreClient(settle(await binding.openAuthenticatedClient(options)));
+  }
+
   async createMind(options = {}) {
     return new MindView(settle(await binding.clientCreateMind(this.#handle, options)));
   }
@@ -156,6 +164,38 @@ export class MindView {
 
   async knowledgeList() {
     return settle(await binding.mindKnowledgeList(this.#handle));
+  }
+
+  async knowledgeView(entryId, layers) {
+    return settle(await binding.mindKnowledgeView(this.#handle, entryId, layers));
+  }
+
+  async knowledgeViewList(layers) {
+    return settle(await binding.mindKnowledgeViewList(this.#handle, layers));
+  }
+
+  async knowledgeHydrate(handles) {
+    return settle(await binding.mindKnowledgeHydrate(this.#handle, handles));
+  }
+
+  async knowledgeContainerView(input) {
+    return settle(await binding.mindKnowledgeContainerView(this.#handle, input));
+  }
+
+  async knowledgeHistoryGet(input) {
+    return settle(await binding.mindKnowledgeHistoryGet(this.#handle, input));
+  }
+
+  async knowledgeDeleteDocument(input) {
+    return settle(await binding.mindKnowledgeDeleteDocument(this.#handle, input));
+  }
+
+  async knowledgeWriteReceipt(input) {
+    return settle(await binding.mindKnowledgeWriteReceipt(this.#handle, input));
+  }
+
+  async assembleFrame(request) {
+    return settle(await binding.mindAssembleFrame(this.#handle, request));
   }
 
   async capture(input) {

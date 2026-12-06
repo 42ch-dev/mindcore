@@ -13,25 +13,28 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use async_trait::async_trait;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
 use mindcore_knowledge::standard_id::{decode, encode, Error as IdError};
-use mindcore_spi::knowledge::SectionHandle;
+use mindcore_spi::knowledge::{DocumentRef, SectionHandle};
 use mindcore_spoke::{
-    document_entry, layer_refusal, retired_primary_carrier, view_request_refusal,
-    MindKnowledgePort, StandardKnowledgeSource, DOCUMENT_TYPE,
+    carrier, document_entry, layer_refusal, retired_primary_carrier, view_request_refusal,
+    ContainerCursor, ContainerView, DeletedDocument, MindHistoryReads, MindKnowledgePort,
+    ServedWriteReceipt, StandardKnowledgeSource, DOCUMENT_TYPE,
 };
 use mindcore_sqlite::bound_caller;
 use spoke_connect::core::{negotiated_capabilities, CAPABILITY_SPOKE_KNOWLEDGE_VIEW};
 use spoke_connect::remote::ConnectResponder;
 use spoke_operations::{
-    filter_knowledge_entries_by_scope, project_knowledge_view_entry, spoke_reject,
-    validate_knowledge_view_request, KnowledgeViewSectionCatalog, ScopedKnowledgePort, SpokeReject,
-    SpokeRejectCode, SpokeResult, ValidatedKnowledgeViewRequest, KNOWLEDGE_VIEW_CAPABILITY,
+    filter_knowledge_entries_by_scope, hydrate_knowledge, project_knowledge_view_entry,
+    spoke_reject, validate_knowledge_view_request, KnowledgeHydrationPort,
+    KnowledgeViewSectionCatalog, ScopedKnowledgePort, SpokeReject, SpokeRejectCode, SpokeResult,
+    ValidatedKnowledgeViewRequest, KNOWLEDGE_VIEW_CAPABILITY,
 };
 use spoke_schemas::{
-    HydrationHandle, KnowledgeEntry, KnowledgeHydrateSpan, KnowledgeViewEntry,
-    KnowledgeViewEntryLayer, KnowledgeViewRequest, Principal, Scope,
+    HydrationHandle, KnowledgeEntry, KnowledgeHydrateResponse, KnowledgeHydrateSpan,
+    KnowledgeViewEntry, KnowledgeViewEntryLayer, KnowledgeViewRequest, Principal, Scope,
 };
 
 /// Largest exact revision the standard view domain carries (`2^53`).
@@ -98,6 +101,76 @@ impl SessionNegotiation {
                 view
             }
         }
+    }
+}
+
+/// The continuation a previous container page returned: both ordering fields, so a facade caller
+/// names the same cursor the wire tool decodes.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContainerAfter {
+    pub canonical_path: String,
+    pub entry_id: String,
+}
+
+impl ContainerAfter {
+    /// The pinned read cursor the one container derivation consumes.
+    pub fn into_cursor(self) -> ContainerCursor {
+        ContainerCursor {
+            canonical_path: self.canonical_path,
+            entry_id: self.entry_id,
+        }
+    }
+}
+
+/// The wire answer of one receipt lookup: the decider's state, its outcomes and the caller's own
+/// digest when one was declared. The tool handler and the native binding share this projection.
+pub fn write_receipt_value(
+    receipt: ServedWriteReceipt,
+    request_id: &str,
+    digest: Option<&str>,
+) -> Value {
+    let (state, outcomes) = match receipt.receipt {
+        mindcore_spoke::entry::receipt::Receipt::Committed(outcomes) => ("committed", outcomes),
+        mindcore_spoke::entry::receipt::Receipt::Incomplete(outcomes) => ("incomplete", outcomes),
+        mindcore_spoke::entry::receipt::Receipt::InFlight => ("in_flight", Vec::new()),
+        mindcore_spoke::entry::receipt::Receipt::Unknown => ("unknown", Vec::new()),
+    };
+    let mut result = json!({
+        "request_id": request_id,
+        "state": state,
+        "outcomes": outcomes,
+    });
+    // The digest is the caller's own request identity, not a decider result: an omitted one is
+    // absent from the answer, never a null that the schema cannot admit.
+    if let Some(digest) = digest {
+        result["digest"] = json!(digest);
+    }
+    result
+}
+
+/// The facade's hydration port: the opened Mind's scope is the boundary. A handle naming another
+/// Mind in a shared issuance table is not issued here and omits; the SPOKE face keeps the
+/// session-wide `KnowledgeHydrationFace` lookup.
+struct MindHydration<'a> {
+    source: &'a ScopedKnowledge,
+    mind: &'a str,
+}
+
+#[async_trait]
+impl KnowledgeHydrationPort for MindHydration<'_> {
+    async fn read_knowledge_hydration_span(
+        &self,
+        principal: &Principal,
+        admitted: &Scope,
+        handle: &HydrationHandle,
+    ) -> SpokeResult<Option<KnowledgeHydrateSpan>> {
+        match decode(&handle.entry_id) {
+            Ok(decoded) if decoded.scope_id == self.mind => {}
+            Ok(_) => return SpokeResult::Ok(None),
+            Err(error) => return identity_refusal(error, "handles.entry_id"),
+        }
+        self.source.read_span(principal, admitted, handle).await
     }
 }
 
@@ -356,6 +429,113 @@ impl ScopedKnowledge {
                 None,
             ),
         }
+    }
+
+    /// Hydrate the exact handles this opened Mind issued. The facade's own scope is the
+    /// boundary: a handle naming another Mind in a shared issuance table is not issued here and
+    /// omits, while the SPOKE face keeps its session-wide multi-Mind lookup.
+    pub async fn hydrate(
+        &self,
+        principal: &Principal,
+        scope: &Scope,
+        handles: Vec<HydrationHandle>,
+    ) -> SpokeResult<KnowledgeHydrateResponse> {
+        let port = MindHydration {
+            source: self,
+            mind: &scope.scope_id,
+        };
+        let request = json!({ "handles": handles });
+        hydrate_knowledge(&port, principal, scope, &request).await
+    }
+
+    /// The wire container read: one selection pass, the same derivation and the tool's wire
+    /// value. The handler calls this entry so it never validates the selection twice.
+    pub async fn container_wire(
+        &self,
+        scope: &Scope,
+        collection: Option<&str>,
+        path: &str,
+        layers: &[String],
+        after: Option<ContainerAfter>,
+    ) -> SpokeResult<Value> {
+        let after = after.map(ContainerAfter::into_cursor);
+        carrier::read_container_view(&self.port, scope, collection, path, layers, after.as_ref())
+            .await
+    }
+
+    /// The retained M24 container read: one admitted scope's bounded L0 card and L1 child
+    /// navigation, with the wire tool's own layer rules and the typed view it derives.
+    pub async fn container(
+        &self,
+        scope: &Scope,
+        collection: Option<&str>,
+        path: &str,
+        layers: &[carrier::ViewLayer],
+        after: Option<ContainerAfter>,
+    ) -> SpokeResult<ContainerView> {
+        let after = after.map(ContainerAfter::into_cursor);
+        carrier::container_view(&self.port, scope, collection, path, layers, after.as_ref()).await
+    }
+
+    /// The retained M24 history read: one document version inside the admitted read set, answered
+    /// as the tool's wire value. The scope's bound caller and tenant are the only identity, so no
+    /// separately supplied principal can diverge from the scope.
+    pub async fn history(
+        &self,
+        scope: &Scope,
+        document: &DocumentRef,
+        revision: u64,
+    ) -> SpokeResult<Value> {
+        let Some(repos) = self.port.repos() else {
+            return spoke_reject(
+                SpokeRejectCode::InternalError,
+                "the served history face was built over a document-store cache of another authority root",
+                None,
+            );
+        };
+        let history = MindHistoryReads::new(Arc::clone(self.port.authorities()), Arc::clone(repos));
+        let revision = match history.history_scoped(scope, document, revision).await {
+            SpokeResult::Ok(revision) => revision,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let bytes = match String::from_utf8(revision.bytes) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                return spoke_reject(
+                    SpokeRejectCode::InternalError,
+                    "the replayed document is not UTF-8",
+                    None,
+                )
+            }
+        };
+        SpokeResult::Ok(json!({
+            "entity_id": document.entry_id,
+            "entity_kind": "knowledge_entry",
+            "collection": document.collection,
+            "revision": revision.version.version,
+            "deleted": revision.deleted,
+            "bytes": bytes,
+        }))
+    }
+
+    /// The retained M24 delete: the write gate's own steps, answering the tombstone projection.
+    pub async fn delete(
+        &self,
+        scope: &Scope,
+        document: &DocumentRef,
+        request_id: &str,
+    ) -> SpokeResult<DeletedDocument> {
+        self.port.delete_document(scope, document, request_id).await
+    }
+
+    /// The retained M24 receipt lookup: the decider's state and whether this call wrote it.
+    pub async fn write_receipt(
+        &self,
+        scope: &Scope,
+        request_id: &str,
+        digest: Option<&str>,
+    ) -> SpokeResult<ServedWriteReceipt> {
+        self.port.write_receipt(scope, request_id, digest).await
     }
 
     /// One entry's standard preparation: its v1 identity and, for an entry without sections, the
