@@ -158,6 +158,38 @@ export class MindView {
     return settle(await binding.mindKnowledgeList(this.#handle));
   }
 
+  async knowledgeView(entryId, layers) {
+    return settle(await binding.mindKnowledgeView(this.#handle, entryId, layers));
+  }
+
+  async knowledgeViewList(layers) {
+    return settle(await binding.mindKnowledgeViewList(this.#handle, layers));
+  }
+
+  async knowledgeHydrate(handles) {
+    return settle(await binding.mindKnowledgeHydrate(this.#handle, handles));
+  }
+
+  async knowledgeContainerView(input) {
+    return settle(await binding.mindKnowledgeContainerView(this.#handle, input));
+  }
+
+  async knowledgeHistoryGet(input) {
+    return settle(await binding.mindKnowledgeHistoryGet(this.#handle, input));
+  }
+
+  async knowledgeDeleteDocument(input) {
+    return settle(await binding.mindKnowledgeDeleteDocument(this.#handle, input));
+  }
+
+  async knowledgeWriteReceipt(input) {
+    return settle(await binding.mindKnowledgeWriteReceipt(this.#handle, input));
+  }
+
+  async assembleFrame(request) {
+    return settle(await binding.mindAssembleFrame(this.#handle, request));
+  }
+
   async capture(input) {
     return settle(await binding.mindCapture(this.#handle, input));
   }

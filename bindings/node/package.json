@@ -11,5 +11,9 @@
   ],
   "scripts": {
     "test": "node --test test.mjs"
+  },
+  "devDependencies": {
+    "@42ch/spoke-schemas": "0.20.0",
+    "typescript": "5.9.3"
   }
 }

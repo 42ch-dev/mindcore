@@ -25,20 +25,24 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use napi_derive::napi;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use mindcore_base::boundary::CallerId;
 use mindcore_base::ids::MindId;
 use mindcore_runtime::minds::{self, CreateMind, Mind as MindRow, MindStatus};
+use mindcore_runtime::scoped_read::{write_receipt_value, ContainerAfter};
 use mindcore_runtime::{journal_dir, Capture, Mind, Recall};
+use mindcore_spi::knowledge::DocumentRef;
+use mindcore_spoke::carrier;
 use mindcore_spoke::{MemoryAdapter, MemoryStage};
 use mindcore_sqlite::MindStore;
 use spoke_operations::{spoke_reject, SpokeReject, SpokeRejectCode, SpokeResult};
 use spoke_schemas::memory_candidates_review_request::Decision as ReviewDecision;
 use spoke_schemas::{
-    KnowledgeEntry, MemoryCandidatesReviewResponse, MemoryCaptureResponse, MemoryRecallResponse,
-    Principal,
+    HydrationHandle, KnowledgeEntry, KnowledgeHydrateResponse, KnowledgeViewEntry,
+    KnowledgeViewLayer, MemoryCandidatesReviewResponse, MemoryCaptureResponse,
+    MemoryRecallResponse, Principal,
 };
 
 /// What `openClient` is given: the one store file this client serves, the caller every call
@@ -799,6 +803,222 @@ pub async fn mind_knowledge_put_carrier(
 #[napi]
 pub async fn mind_knowledge_list(view: &MindView) -> Value {
     settle(view.mind.knowledge_list().await)
+}
+
+/// One standard view request's layer set as its wire enum. The caller names layers as strings; an
+/// unknown spelling is the caller's `INVALID_INPUT` before any facade call.
+fn view_layers(layers: Vec<String>) -> SpokeResult<Vec<KnowledgeViewLayer>> {
+    match serde_json::from_value(Value::Array(
+        layers.into_iter().map(Value::String).collect(),
+    )) {
+        Ok(layers) => SpokeResult::Ok(layers),
+        Err(error) => invalid_input(format!("layers is not a knowledge view layer set: {error}")),
+    }
+}
+
+/// One JavaScript object as its decoded wire shape. A member the shape refuses is the caller's
+/// `INVALID_INPUT`, naming the member; nothing is defaulted or silently ignored.
+fn decode_input<T: serde::de::DeserializeOwned>(value: Value, member: &str) -> SpokeResult<T> {
+    match serde_json::from_value(value) {
+        Ok(input) => SpokeResult::Ok(input),
+        Err(error) => invalid_input(format!("{member} is not a valid request: {error}")),
+    }
+}
+
+/// One document on the retained extension face: a collection and the local entry id inside it.
+/// Collection-qualified reads are the only face that names a collection.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DocumentRefInput {
+    collection: String,
+    entry_id: String,
+}
+
+impl DocumentRefInput {
+    fn document(&self) -> DocumentRef {
+        DocumentRef {
+            collection: self.collection.clone(),
+            entry_id: self.entry_id.clone(),
+        }
+    }
+}
+
+/// One container read as JavaScript supplies it: the path and layers the wire tool takes, an
+/// optional admitted collection and the continuation a previous page returned.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContainerViewInput {
+    path: String,
+    layers: Vec<String>,
+    #[serde(default)]
+    collection: Option<String>,
+    #[serde(default)]
+    after: Option<ContainerAfter>,
+}
+
+impl ContainerViewInput {
+    /// The requested layers through the shared wire rules, in the wire's order: an unnamed path
+    /// is refused before any layer is parsed, so a request wrong twice keeps the original refusal.
+    fn requested_layers(&self) -> SpokeResult<Vec<carrier::ViewLayer>> {
+        if let Err(reject) = carrier::container_path(&self.path) {
+            return SpokeResult::Reject(reject);
+        }
+        match carrier::container_layers(&self.layers) {
+            Ok(layers) => SpokeResult::Ok(layers),
+            Err(reject) => SpokeResult::Reject(reject),
+        }
+    }
+}
+
+/// One qualified history read: a document and the exact revision to replay.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryGetInput {
+    document_ref: DocumentRefInput,
+    revision: u64,
+}
+
+/// One document delete through the write gate, under the caller's own request id.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeleteDocumentInput {
+    document_ref: DocumentRefInput,
+    request_id: String,
+}
+
+/// One receipt lookup: the request id the write recorded and the caller's own digest, if any.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WriteReceiptInput {
+    request_id: String,
+    #[serde(default)]
+    digest: Option<String>,
+}
+
+/// The standard view of one primary-collection entry, named by its opaque v1 id. The id crosses
+/// as one string: the binding never parses it, and the facade owns its refusal.
+#[napi]
+pub async fn mind_knowledge_view(view: &MindView, entry_id: String, layers: Vec<String>) -> Value {
+    let layers = match view_layers(layers) {
+        SpokeResult::Ok(layers) => layers,
+        SpokeResult::Reject(reject) => {
+            return settle::<KnowledgeViewEntry>(SpokeResult::Reject(reject))
+        }
+    };
+    settle(view.mind.knowledge_view(&entry_id, layers).await)
+}
+
+/// The standard view of the whole primary collection, under the same opaque ids.
+#[napi]
+pub async fn mind_knowledge_view_list(view: &MindView, layers: Vec<String>) -> Value {
+    let layers = match view_layers(layers) {
+        SpokeResult::Ok(layers) => layers,
+        SpokeResult::Reject(reject) => {
+            return settle::<Vec<KnowledgeViewEntry>>(SpokeResult::Reject(reject))
+        }
+    };
+    settle(view.mind.knowledge_view_list(layers).await)
+}
+
+/// Hydrate the exact handles this Mind's scoped entry issued; any other handle is omitted.
+#[napi]
+pub async fn mind_knowledge_hydrate(view: &MindView, handles: Value) -> Value {
+    let handles: Vec<HydrationHandle> = match decode_input(handles, "handles") {
+        SpokeResult::Ok(handles) => handles,
+        SpokeResult::Reject(reject) => {
+            return settle::<KnowledgeHydrateResponse>(SpokeResult::Reject(reject))
+        }
+    };
+    settle(view.mind.knowledge_hydrate(handles).await)
+}
+
+/// The retained container read: the Mind's primary collection unless one is named.
+#[napi]
+pub async fn mind_knowledge_container_view(view: &MindView, input: Value) -> Value {
+    let input: ContainerViewInput = match decode_input(input, "input") {
+        SpokeResult::Ok(input) => input,
+        SpokeResult::Reject(reject) => return settle::<Value>(SpokeResult::Reject(reject)),
+    };
+    let layers = match input.requested_layers() {
+        SpokeResult::Ok(layers) => layers,
+        SpokeResult::Reject(reject) => return settle::<Value>(SpokeResult::Reject(reject)),
+    };
+    let settled = match view
+        .mind
+        .knowledge_container_view(
+            input.collection.as_deref(),
+            &input.path,
+            layers.clone(),
+            input.after,
+        )
+        .await
+    {
+        SpokeResult::Ok(container) => {
+            SpokeResult::Ok(carrier::container_value(&layers, &container))
+        }
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    };
+    settle(settled)
+}
+
+/// Replay one document version inside this Mind's admitted read set.
+#[napi]
+pub async fn mind_knowledge_history_get(view: &MindView, input: Value) -> Value {
+    let input: HistoryGetInput = match decode_input(input, "input") {
+        SpokeResult::Ok(input) => input,
+        SpokeResult::Reject(reject) => return settle::<Value>(SpokeResult::Reject(reject)),
+    };
+    settle(
+        view.mind
+            .knowledge_history_get(&input.document_ref.document(), input.revision)
+            .await,
+    )
+}
+
+/// Delete one document through the write gate, answering its tombstone projection.
+#[napi]
+pub async fn mind_knowledge_delete_document(view: &MindView, input: Value) -> Value {
+    let input: DeleteDocumentInput = match decode_input(input, "input") {
+        SpokeResult::Ok(input) => input,
+        SpokeResult::Reject(reject) => return settle::<Value>(SpokeResult::Reject(reject)),
+    };
+    let settled = match view
+        .mind
+        .knowledge_delete_document(&input.document_ref.document(), &input.request_id)
+        .await
+    {
+        SpokeResult::Ok(deleted) => SpokeResult::Ok(deleted.to_value()),
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    };
+    settle(settled)
+}
+
+/// Resolve one of this Mind's own document writes from its recorded receipt.
+#[napi]
+pub async fn mind_knowledge_write_receipt(view: &MindView, input: Value) -> Value {
+    let input: WriteReceiptInput = match decode_input(input, "input") {
+        SpokeResult::Ok(input) => input,
+        SpokeResult::Reject(reject) => return settle::<Value>(SpokeResult::Reject(reject)),
+    };
+    let settled = match view
+        .mind
+        .knowledge_write_receipt(&input.request_id, input.digest.as_deref())
+        .await
+    {
+        SpokeResult::Ok(receipt) => SpokeResult::Ok(write_receipt_value(
+            receipt,
+            &input.request_id,
+            input.digest.as_deref(),
+        )),
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    };
+    settle(settled)
+}
+
+/// Assemble one frame from its complete replay request through the handle's own composition.
+#[napi]
+pub async fn mind_assemble_frame(view: &MindView, arguments: Value) -> Value {
+    settle(view.mind.assemble_frame(arguments).await)
 }
 
 /// Capture one memory into this Mind.
@@ -1895,5 +2115,77 @@ mod tests {
             before + 1,
             "the shared ancestor is flushed once, not once per walk"
         );
+    }
+
+    /// The standard view's layers are decoded from the wire spellings; an unknown one is the
+    /// caller's `INVALID_INPUT` naming the member, before any facade call.
+    #[test]
+    fn a_view_layer_outside_the_wire_set_is_invalid_input() {
+        use super::view_layers;
+        use spoke_operations::{SpokeRejectCode, SpokeResult};
+
+        assert!(matches!(
+            view_layers(vec!["l0".to_string(), "l1".to_string()]),
+            SpokeResult::Ok(layers) if layers.len() == 2
+        ));
+        match view_layers(vec!["l3".to_string()]) {
+            SpokeResult::Reject(reject) => {
+                assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
+                assert!(
+                    reject.message.contains("layers"),
+                    "the refusal names the member: {}",
+                    reject.message
+                );
+            }
+            SpokeResult::Ok(_) => panic!("l3 is not a view layer"),
+        }
+    }
+
+    /// The container request keeps the wire's refusal order: an unnamed path answers before any
+    /// layer is parsed, so a request that is wrong twice keeps the original refusal.
+    #[test]
+    fn an_empty_container_path_is_refused_before_its_layers() {
+        use super::ContainerViewInput;
+        use spoke_operations::{SpokeRejectCode, SpokeResult};
+
+        let unnamed = ContainerViewInput {
+            path: String::new(),
+            layers: vec!["l2".to_string()],
+            collection: None,
+            after: None,
+        };
+        match unnamed.requested_layers() {
+            SpokeResult::Reject(reject) => {
+                assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
+                assert!(
+                    reject.message.contains("container path"),
+                    "the path refusal wins: {}",
+                    reject.message
+                );
+            }
+            SpokeResult::Ok(_) => panic!("an unnamed container path is refused"),
+        }
+
+        let leaf_only = ContainerViewInput {
+            path: "/a".to_string(),
+            layers: vec!["l2".to_string()],
+            collection: None,
+            after: None,
+        };
+        assert!(matches!(
+            leaf_only.requested_layers(),
+            SpokeResult::Reject(reject) if reject.code == SpokeRejectCode::InvalidInput
+        ));
+
+        let layered = ContainerViewInput {
+            path: "/a".to_string(),
+            layers: vec!["l0".to_string(), "l1".to_string()],
+            collection: None,
+            after: None,
+        };
+        assert!(matches!(
+            layered.requested_layers(),
+            SpokeResult::Ok(layers) if layers.len() == 2
+        ));
     }
 }
