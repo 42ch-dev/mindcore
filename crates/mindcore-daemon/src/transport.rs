@@ -115,6 +115,125 @@ impl Transport for GatedTransport {
     }
 }
 
+/// Serializes one session's invokes: from an inbound request until its signed response is sent.
+///
+/// `spoke-connect` 0.20's responder verifies each inbound invoke inline and then dispatches it on
+/// its own task, and it hands the signed response to the transport fire-and-forget. Two knowledge
+/// invokes on one session can therefore overlap, and the request-scoped view marker the store seam
+/// shares can be reset by the later request between the earlier store answer and its projection
+/// (`standard-cohort.md` §3.4). This decorator takes the session's one permit when an invoke is
+/// read and releases it only after the matching signed response — a refusal included — has been
+/// accepted by the transport; the host's completion hook then clears the finished request's
+/// transient state before the next request can begin. Different sessions keep their own permit and
+/// stay parallel. The marker remains as defense in depth, never as the correctness boundary.
+///
+/// Hello, inbound responses to this side's reverse invokes and unsolicited events are not
+/// invokes: they pass through without taking or releasing the permit.
+///
+/// shortcut: an inbound response that arrives while an invoke holds the permit waits behind it,
+/// because the serve loop is the connection's only reader and no served knowledge op waits for a
+/// peer round trip. Upgrade when a served op must await a reverse invoke.
+pub struct SessionInvokeGate {
+    inner: Arc<dyn Transport>,
+    /// The session's one invoke permit, owned so a guard can wait in [`ActiveInvoke`] between the
+    /// request read and its response send.
+    permit: Arc<Mutex<()>>,
+    /// The invoke whose response is still owed, with its permit guard.
+    active: std::sync::Mutex<Option<ActiveInvoke>>,
+    /// The request completion hook: clears the finished request's transient state. Runs before
+    /// the permit is released.
+    finish: Arc<dyn Fn() + Send + Sync>,
+}
+
+/// One in-flight invoke: the correlation its response must echo, and the permit it holds.
+struct ActiveInvoke {
+    request_id: String,
+    /// Dropped only after [`SessionInvokeGate::finish`], which releases the permit.
+    _permit: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl SessionInvokeGate {
+    /// Wraps `inner` with a fresh session permit and the host's request completion hook.
+    #[must_use]
+    pub fn new(inner: Arc<dyn Transport>, finish: impl Fn() + Send + Sync + 'static) -> Self {
+        Self {
+            inner,
+            permit: Arc::new(Mutex::new(())),
+            active: std::sync::Mutex::new(None),
+            finish: Arc::new(finish),
+        }
+    }
+}
+
+/// The request id of the pinned `ConnectInvokeRequest` shape, or `None` for any other envelope.
+///
+/// The rule is the pinned serve loop's own (`spoke-connect-0.20.0/src/remote/remote_adapter.rs`
+/// `is_connect_invoke_request`): an inbound envelope carrying `op` is a request, never a response,
+/// even though a reverse request carries the same correlation echo fields plus a payload.
+fn invoke_request_id(frame: &[u8]) -> Option<String> {
+    let doc: serde_json::Value = serde_json::from_slice(frame).ok()?;
+    for key in ["session_id", "sequence", "request_id", "op", "payload"] {
+        doc.get(key)?;
+    }
+    doc.get("request_id")?.as_str().map(str::to_owned)
+}
+
+/// Whether `frame` is the signed response to `request_id`.
+///
+/// The pinned response discriminator (`remote_adapter.rs` `wire_response_correlation`): no `op`,
+/// the correlation echo fields, and one of the response branches.
+fn is_response_to(frame: &[u8], request_id: &str) -> bool {
+    let Ok(doc) = serde_json::from_slice::<serde_json::Value>(frame) else {
+        return false;
+    };
+    doc.get("op").is_none()
+        && doc.get("session_id").is_some()
+        && doc.get("sequence").is_some()
+        && (doc.get("payload").is_some() || doc.get("error").is_some())
+        && doc.get("request_id").and_then(serde_json::Value::as_str) == Some(request_id)
+}
+
+#[async_trait]
+impl Transport for SessionInvokeGate {
+    async fn send(&self, envelope: &[u8]) -> Result<(), TransportError> {
+        let sent = self.inner.send(envelope).await;
+        // Complete the request this frame answers, whichever way the send ended: a failed send
+        // ends the session, and the permit and the request's transient state must not outlive it.
+        let completed = {
+            let mut active = self.active.lock().expect("active invoke lock");
+            match active.as_ref() {
+                Some(current) if is_response_to(envelope, &current.request_id) => active.take(),
+                _ => None,
+            }
+        };
+        if let Some(completed) = completed {
+            (self.finish)();
+            // `completed` drops here, after the hook, releasing the permit.
+            drop(completed);
+        }
+        sent
+    }
+
+    async fn recv(&self) -> Result<Vec<u8>, TransportError> {
+        let envelope = self.inner.recv().await?;
+        let Some(request_id) = invoke_request_id(&envelope) else {
+            return Ok(envelope);
+        };
+        // Wait for the previous invoke's response to reach the transport before this one is
+        // handed to the responder, so no later request can reset the shared request state first.
+        let permit = Arc::clone(&self.permit).lock_owned().await;
+        *self.active.lock().expect("active invoke lock") = Some(ActiveInvoke {
+            request_id,
+            _permit: permit,
+        });
+        Ok(envelope)
+    }
+
+    async fn close(&self) -> Result<(), TransportError> {
+        self.inner.close().await
+    }
+}
+
 /// The largest body one frame may carry: 16 MiB (16,777,216 bytes).
 ///
 /// A prefix of `0` or above this is a protocol fault — the body is not read and the transport
@@ -333,9 +452,12 @@ mod tests {
     use super::*;
 
     use std::collections::HashMap;
+    use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
 
+    use serde_json::json;
     use spoke_connect::remote::loopback_transport_pair;
+    use tokio::sync::{mpsc, Semaphore};
 
     use tokio::io::AsyncReadExt;
     use tokio::net::UnixListener;
@@ -781,5 +903,257 @@ mod tests {
             "an opened gate hands the recv to the inner transport, which has no frame"
         );
         waiting.abort();
+    }
+
+    /// A transport the gate tests drive: queued inbound frames, and a send that waits for a permit
+    /// so a test can hold one "in flight".
+    struct StubTransport {
+        inbound: Mutex<mpsc::UnboundedReceiver<Vec<u8>>>,
+        send_permits: Arc<Semaphore>,
+    }
+
+    #[async_trait]
+    impl Transport for StubTransport {
+        async fn send(&self, _envelope: &[u8]) -> Result<(), TransportError> {
+            let _permit = Arc::clone(&self.send_permits)
+                .acquire_owned()
+                .await
+                .expect("the send gate stays open");
+            Ok(())
+        }
+
+        async fn recv(&self) -> Result<Vec<u8>, TransportError> {
+            self.inbound
+                .lock()
+                .await
+                .recv()
+                .await
+                .ok_or(TransportError::Closed)
+        }
+
+        async fn close(&self) -> Result<(), TransportError> {
+            Ok(())
+        }
+    }
+
+    /// One gate under test and the handles its assertions read.
+    struct GateHarness {
+        gate: Arc<SessionInvokeGate>,
+        inbound: mpsc::UnboundedSender<Vec<u8>>,
+        finishes: Arc<AtomicUsize>,
+        send_permits: Arc<Semaphore>,
+    }
+
+    impl GateHarness {
+        fn new(send_permits: usize) -> Self {
+            let (inbound, inbound_rx) = mpsc::unbounded_channel();
+            let finishes = Arc::new(AtomicUsize::new(0));
+            let send_permits = Arc::new(Semaphore::new(send_permits));
+            let stub: Arc<dyn Transport> = Arc::new(StubTransport {
+                inbound: Mutex::new(inbound_rx),
+                send_permits: Arc::clone(&send_permits),
+            });
+            let counted = Arc::clone(&finishes);
+            let gate = Arc::new(SessionInvokeGate::new(stub, move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }));
+            Self {
+                gate,
+                inbound,
+                finishes,
+                send_permits,
+            }
+        }
+
+        fn enqueue(&self, envelope: Vec<u8>) {
+            self.inbound.send(envelope).expect("inbound open");
+        }
+    }
+
+    fn frame(value: serde_json::Value) -> Vec<u8> {
+        serde_json::to_vec(&value).expect("frame serializes")
+    }
+
+    fn invoke(request_id: &str) -> Vec<u8> {
+        frame(json!({
+            "session_id": "session-1", "sequence": 1, "request_id": request_id,
+            "op": "port.knowledge.get", "payload": { "scope_id": "m" },
+        }))
+    }
+
+    fn response(request_id: &str) -> Vec<u8> {
+        frame(json!({
+            "session_id": "session-1", "sequence": 1, "request_id": request_id,
+            "payload": { "entry_id": "v1:m:doc" },
+        }))
+    }
+
+    fn refusal(request_id: &str) -> Vec<u8> {
+        frame(json!({
+            "session_id": "session-1", "sequence": 1, "request_id": request_id,
+            "error": { "code": "invalid_input", "message": "refused" },
+        }))
+    }
+
+    /// The correctness boundary: the next invoke is not handed to the responder until the previous
+    /// invoke's response has reached the transport, so no later request can reset the shared
+    /// request state first (`standard-cohort.md` §3.4).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_second_invoke_waits_for_the_first_response_send() {
+        let harness = GateHarness::new(64);
+        harness.enqueue(invoke("r1"));
+        assert_eq!(
+            harness.gate.recv().await.expect("first invoke"),
+            invoke("r1")
+        );
+
+        harness.enqueue(invoke("r2"));
+        let waiting = {
+            let gate = Arc::clone(&harness.gate);
+            tokio::spawn(async move { gate.recv().await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !waiting.is_finished(),
+            "the second invoke waits for the first response"
+        );
+
+        harness.gate.send(&response("r1")).await.expect("response");
+        let read = tokio::time::timeout(Duration::from_secs(2), waiting)
+            .await
+            .expect("the response send releases the next invoke")
+            .expect("recv task");
+        assert_eq!(read.expect("second invoke"), invoke("r2"));
+    }
+
+    /// The hook runs after the transport accepted the response and before the permit is released.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_completion_hook_runs_after_the_send_and_before_the_permit_is_released() {
+        let harness = GateHarness::new(0);
+        harness.enqueue(invoke("r1"));
+        harness.gate.recv().await.expect("first invoke");
+
+        let sending = {
+            let gate = Arc::clone(&harness.gate);
+            tokio::spawn(async move { gate.send(&response("r1")).await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            harness.finishes.load(Ordering::SeqCst),
+            0,
+            "the send has not completed, so the request is not complete"
+        );
+        assert!(!sending.is_finished());
+
+        harness.enqueue(invoke("r2"));
+        let observed = {
+            let gate = Arc::clone(&harness.gate);
+            let finishes = Arc::clone(&harness.finishes);
+            tokio::spawn(async move {
+                let frame = gate.recv().await.expect("next invoke");
+                (frame, finishes.load(Ordering::SeqCst))
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !observed.is_finished(),
+            "the send is still in flight, so the next invoke still waits"
+        );
+
+        harness.send_permits.add_permits(1);
+        sending
+            .await
+            .expect("send task")
+            .expect("the response is accepted");
+        let (frame, finished_at_acquire) = tokio::time::timeout(Duration::from_secs(2), observed)
+            .await
+            .expect("the permit is released once the send completes")
+            .expect("recv task");
+        assert_eq!(frame, invoke("r2"));
+        assert_eq!(
+            finished_at_acquire, 1,
+            "the hook ran before the permit was released"
+        );
+    }
+
+    /// Hello, responses to this side's reverse invokes and unsolicited events never take, hold or
+    /// release the permit, and a response to another correlation does not complete this request.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn hello_reverse_responses_and_events_pass_without_the_permit() {
+        let harness = GateHarness::new(64);
+        harness.enqueue(invoke("r1"));
+        harness.gate.recv().await.expect("first invoke");
+
+        for envelope in [
+            json!({ "peer_id": "p", "nonce": "n", "host": {}, "signature": "s" }),
+            json!({
+                "session_id": "session-1", "sequence": 9, "request_id": "reverse-1",
+                "payload": { "ok": true },
+            }),
+            json!({ "event": "session.closed" }),
+        ] {
+            let bytes = frame(envelope);
+            harness.enqueue(bytes.clone());
+            let read = tokio::time::timeout(Duration::from_secs(2), harness.gate.recv())
+                .await
+                .expect("a non-invoke frame is not serialized")
+                .expect("the frame arrives");
+            assert_eq!(read, bytes);
+        }
+        assert_eq!(
+            harness.finishes.load(Ordering::SeqCst),
+            0,
+            "no non-invoke frame completes the request"
+        );
+
+        harness.gate.send(&response("other")).await.expect("send");
+        harness.enqueue(invoke("r2"));
+        let waiting = {
+            let gate = Arc::clone(&harness.gate);
+            tokio::spawn(async move { gate.recv().await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !waiting.is_finished(),
+            "an unrelated response does not release the permit"
+        );
+
+        harness.gate.send(&response("r1")).await.expect("response");
+        tokio::time::timeout(Duration::from_secs(2), waiting)
+            .await
+            .expect("the matching response releases the permit")
+            .expect("recv task")
+            .expect("second invoke");
+    }
+
+    /// A refusal is a matching response: it completes the request and frees the permit.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_refusal_response_completes_the_request_too() {
+        let harness = GateHarness::new(64);
+        harness.enqueue(invoke("r1"));
+        harness.gate.recv().await.expect("invoke");
+
+        harness.gate.send(&refusal("r1")).await.expect("refusal");
+        assert_eq!(harness.finishes.load(Ordering::SeqCst), 1);
+
+        harness.enqueue(invoke("r2"));
+        let next = tokio::time::timeout(Duration::from_secs(2), harness.gate.recv())
+            .await
+            .expect("the refusal released the permit")
+            .expect("invoke");
+        assert_eq!(next, invoke("r2"));
+    }
+
+    /// Each session owns its permit: one session's in-flight invoke never serializes another's.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn different_sessions_hold_separate_permits() {
+        let first = GateHarness::new(64);
+        let second = GateHarness::new(64);
+        first.enqueue(invoke("a1"));
+        second.enqueue(invoke("b1"));
+
+        let (a, b) = tokio::join!(first.gate.recv(), second.gate.recv());
+        assert_eq!(a.expect("session a"), invoke("a1"));
+        assert_eq!(b.expect("session b"), invoke("b1"));
     }
 }
