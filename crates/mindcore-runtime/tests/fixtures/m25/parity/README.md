@@ -33,8 +33,10 @@ to `a`.
 
 ## Seed state
 
-`seed` declares the rest of the state and, in `seed.construction`, the operation order
-a consumer must reproduce. A harness must apply all of it before the first vector.
+`seed` declares the rest of the state. `seed.construction` records the initial seed
+operations and the vector-specific execution rules. A harness must apply the
+initial seed operations before the first vector; P3 and P14 entries run at their
+own vector boundaries.
 
 | Member | Value a harness must produce |
 |--------|------------------------------|
@@ -45,11 +47,11 @@ a consumer must reproduce. A harness must apply all of it before the first vecto
 | `seed.activation` | `after-direct-documents-before-gate-documents`: activate the tenant once, after the direct documents and before the gate document. |
 | `seed.reflections` | The reflection basis record, personality profile, `reflect`/`records_read`/`records_write` grant, generation and capture identities (below). |
 
-`seed.construction` is authoritative for the operation order. It covers Mind
-creation, subject registration, direct documents, shared-collection admission,
-tenant activation, gate documents, P3's capture-then-advance prelude and P14's
-independent fixture per form. Reflection state is declared separately in
-`seed.reflections`; it is not a construction step.
+`seed.construction` is authoritative for the operation order. Its initial entries
+cover Mind creation, subject registration, direct documents, shared-collection
+admission, tenant activation, gate documents and reflection state. Its final
+entries define P3's capture-then-advance prelude and P14's independent fixture per
+form; those two entries run at their vector boundaries, not during initial seed.
 
 ### Reflection state
 
