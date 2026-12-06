@@ -567,11 +567,12 @@ async fn prepared_journal_root(journal_dir: Option<&str>) -> Result<Option<PathB
 ///
 /// The caller names the authority root and the tenant once, at open; the binding opens the
 /// tenant's authority database and repository through [`TenantAuthorities`], opens the Mind
-/// store on the very database the tenant's pool serves, and builds the same routed knowledge
-/// port the served face composes. No later call selects a principal, a tenant, a repository or
-/// a scope, and the binding adds no admission rule of its own: `Mind::open_authenticated`
-/// resolves the tenant from the host-supplied principal and the registry read then runs under
-/// the caller's live grants.
+/// store on the very database the tenant's pool serves, performs the served host's activation
+/// duty (open the repository leaf, seed the tenant's knowledge claims) and builds the same
+/// routed knowledge port the served face composes. No later call selects a principal, a tenant,
+/// a repository or a scope, and the binding adds no admission rule of its own:
+/// `Mind::open_authenticated` resolves the tenant from the host-supplied principal and the
+/// registry read then runs under the caller's live grants.
 #[napi]
 pub async fn open_authenticated_client(options: AuthenticatedClientOptions) -> ClientResult {
     let journal_root = match prepared_journal_root(options.journal_dir.as_deref()).await {
@@ -614,6 +615,17 @@ pub async fn open_authenticated_client(options: AuthenticatedClientOptions) -> C
         }
     };
     let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
+    // The served host's activation duty, in its order: open the tenant's repository leaf, then
+    // seed its knowledge claims. A gate write or delete refuses until this row is active, so a
+    // binding client opened without it could not serve the write face at all.
+    if let SpokeResult::Reject(reject) = repos.for_tenant(&options.tenant).await {
+        return ClientResult::refused(&reject);
+    }
+    if let SpokeResult::Reject(reject) =
+        mindcore_spoke::entry::activation::activate(&authority.pool).await
+    {
+        return ClientResult::refused(&reject);
+    }
     let routed = Arc::new(RoutedKnowledgeStore::new(Arc::clone(&authorities)));
     let routed_store: Arc<dyn ScopedKnowledgeBoundary> = routed.clone();
     let port = Arc::new(MindKnowledgePort::new(
@@ -1506,9 +1518,9 @@ mod tests {
         absolute, client_create_mind, durable_root, knowledge_entry, occurred_at,
         open_authenticated_client, optional_budget, optional_revision, path_fault, review_decision,
         settle, store_open_details, store_path_fault, store_path_refusal, whole_budget,
-        whole_number, AuthenticatedClientOptions, ClientResult, CreateMindOptions, DocumentRef,
-        MindId, MindResult, MindView, MindcoreClient, SpokeResult, TenantRepos, Value,
-        BINDING_DEFECT, CREATE_CONCURRENTLY, INJECT_SYNC_FAILURE, OPEN_FAILURE, SYNC_ATTEMPTS,
+        whole_number, AuthenticatedClientOptions, ClientResult, CreateMindOptions, MindId,
+        MindResult, MindView, MindcoreClient, SpokeResult, Value, BINDING_DEFECT,
+        CREATE_CONCURRENTLY, INJECT_SYNC_FAILURE, OPEN_FAILURE, SYNC_ATTEMPTS,
     };
     use serde_json::json;
     use spoke_operations::ScopedKnowledgePort;
@@ -2369,12 +2381,11 @@ mod tests {
     const MIND_B: &str = "b";
     const ENTRY: &str = "spec.doc";
     const BODY_A: &str =
-        "---\ncanonical_path: docs/spec.doc.md\nsummary: the cohort document\n---\n\n\
+        "---\ncanonical_path: docs/spec.doc\nsummary: the cohort document\n---\n\n\
 # Cohort\n\n## alpha {#alpha kind=policy}\n\nfirst alpha text\n\n\
 ## beta {#beta kind=policy}\n\nfirst beta text\n\n\
 ## gamma {#gamma kind=policy}\n\nfirst gamma text\n";
-    const BODY_B: &str =
-        "---\ncanonical_path: docs/spec.doc.md\nsummary: the other document\n---\n\n\
+    const BODY_B: &str = "---\ncanonical_path: docs/spec.doc\nsummary: the other document\n---\n\n\
 # Other\n\n## alpha {#alpha kind=policy}\n\nfirst other text\n\n\
 ## beta {#beta kind=policy}\n\nfirst other beta\n\n\
 ## gamma {#gamma kind=policy}\n\nfirst other gamma\n";
@@ -2410,65 +2421,38 @@ mod tests {
         )
     }
 
-    /// Publish one real document, its disclosure row and its projection into the tenant's
-    /// repository: the fixture a standard L1 view and a hydration need.
-    async fn publish_document(
+    /// Gate-write one document through the one write path this tenant serves: the same
+    /// `ScopedKnowledgePort::put_scoped_knowledge_entry` a host's write face calls.
+    async fn gate_document(
         client: &MindcoreClient,
-        repos: &Arc<TenantRepos>,
         mind: &str,
         entry_id: &str,
         body: &str,
+        request_id: &str,
     ) {
-        use mindcore_spi::knowledge::{DocumentStore, StageRequest};
-        use mindcore_spoke::entry::catchup::catch_up_collection;
-        use mindcore_sqlite::minds::knowledge_collection_of;
-        use mindcore_sqlite::write_entry;
-        use spoke_schemas::KnowledgeEntry;
+        use spoke_schemas::{KnowledgeEntry, Scope};
 
-        let collection = knowledge_collection_of(&MindId::new(mind));
-        let store = match repos.for_tenant(TENANT).await {
-            SpokeResult::Ok(store) => store,
-            SpokeResult::Reject(reject) => panic!("the tenant repository: {reject:?}"),
-        };
-        let document = DocumentRef {
-            collection: collection.clone(),
-            entry_id: entry_id.to_string(),
-        };
-        let attempt = store.begin_attempt().await.expect("a document attempt");
-        let staged = store
-            .stage(StageRequest {
-                document: &document,
-                path: &format!("docs/{entry_id}.md"),
-                bytes: body.as_bytes(),
-                expected_base: None,
-                attempt: &attempt,
-            })
-            .await
-            .expect("a staged document");
-        store
-            .publish(&attempt, &staged)
-            .await
-            .expect("a published document");
-
-        let mut tx = client.store.pool().begin().await.expect("a transaction");
-        let disclosure: KnowledgeEntry = serde_json::from_value(json!({
+        let mut scope: Scope =
+            serde_json::from_value(json!({ "scope_id": mind })).expect("the scope");
+        mindcore_sqlite::bind_caller(&mut scope, OWNER, TENANT, "in-process");
+        let entry: KnowledgeEntry = serde_json::from_value(json!({
             "schema_version": 1,
             "entry_id": entry_id,
             "entry_type": "spec",
             "canonical_name": entry_id,
             "status": "confirmed",
             "body": {},
-            "extensions": {},
+            "extensions": { "mindcore": { "request_id": request_id, "document": body } }
         }))
-        .expect("the disclosure entry");
-        match write_entry(&mut tx, &collection, disclosure, None).await {
+        .expect("the gate document entry");
+        let port = &client
+            .authenticated
+            .as_ref()
+            .expect("the client was opened authenticated")
+            .port;
+        match port.put_scoped_knowledge_entry(&scope, entry, None).await {
             SpokeResult::Ok(_) => {}
-            SpokeResult::Reject(reject) => panic!("the disclosure row: {reject:?}"),
-        }
-        tx.commit().await.expect("the disclosure commit");
-        match catch_up_collection(&client.store.pool(), store.as_ref(), &collection).await {
-            SpokeResult::Ok(_) => {}
-            SpokeResult::Reject(reject) => panic!("the projection walk: {reject:?}"),
+            SpokeResult::Reject(reject) => panic!("the gate document put: {reject:?}"),
         }
     }
 
@@ -2490,13 +2474,14 @@ mod tests {
             })
             .await,
         );
-        let repos = Arc::clone(
-            &client
-                .authenticated
-                .as_ref()
-                .expect("the client was opened authenticated")
-                .repos,
-        );
+        // The open performed the served host's activation duty: a gate write below needs it, and
+        // nothing in this test seeds it.
+        match mindcore_spoke::entry::activation::require_activated(&client.store.pool()).await {
+            SpokeResult::Ok(()) => {}
+            SpokeResult::Reject(reject) => {
+                panic!("the authenticated open did not activate the tenant: {reject:?}")
+            }
+        }
 
         let view_a = created(
             client_create_mind(
@@ -2518,8 +2503,8 @@ mod tests {
             )
             .await,
         );
-        publish_document(&client, &repos, MIND_A, ENTRY, BODY_A).await;
-        publish_document(&client, &repos, MIND_B, ENTRY, BODY_B).await;
+        gate_document(&client, MIND_A, ENTRY, BODY_A, "gate-a").await;
+        gate_document(&client, MIND_B, ENTRY, BODY_B, "gate-b").await;
 
         let v1_a = format!("v1:{MIND_A}:spec%2Edoc");
         let v1_b = format!("v1:{MIND_B}:spec%2Edoc");
@@ -2612,7 +2597,7 @@ mod tests {
                 .as_array()
                 .expect("the container children")
                 .iter()
-                .any(|child| child["canonical_path"] == json!("docs/spec.doc.md")),
+                .any(|child| child["canonical_path"] == json!("docs/spec.doc")),
             "the document is a child of its container"
         );
 
@@ -2668,36 +2653,8 @@ mod tests {
         assert_eq!(frame["host_ext_keys"], json!([]));
 
         // A gate-written document, then its delete and committed receipt: the write gate owns
-        // the tombstone, and the tenant's claims are activated first exactly as a host does.
-        match mindcore_spoke::entry::activation::activate(&client.store.pool()).await {
-            SpokeResult::Ok(_) => {}
-            SpokeResult::Reject(reject) => panic!("the tenant's knowledge claims: {reject:?}"),
-        }
-        let mut scope: spoke_schemas::Scope =
-            serde_json::from_value(json!({ "scope_id": MIND_A })).expect("the scope");
-        mindcore_sqlite::bind_caller(&mut scope, OWNER, TENANT, "in-process");
-        let gate_entry: spoke_schemas::KnowledgeEntry = serde_json::from_value(json!({
-            "schema_version": 1,
-            "entry_id": "spec.third",
-            "entry_type": "spec",
-            "canonical_name": "spec.third",
-            "status": "confirmed",
-            "body": {},
-            "extensions": { "mindcore": { "request_id": "gate-create", "document": GATE_BODY } }
-        }))
-        .expect("the gate document entry");
-        let port = &client
-            .authenticated
-            .as_ref()
-            .expect("the client was opened authenticated")
-            .port;
-        match port
-            .put_scoped_knowledge_entry(&scope, gate_entry, None)
-            .await
-        {
-            SpokeResult::Ok(_) => {}
-            SpokeResult::Reject(reject) => panic!("the gate document put: {reject:?}"),
-        }
+        // the tombstone, and the open (not this fixture) activated the tenant's claims.
+        gate_document(&client, MIND_A, "spec.third", GATE_BODY, "gate-create").await;
         let deleted = ok_value(
             super::mind_knowledge_delete_document(
                 &view_a,
