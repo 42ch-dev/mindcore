@@ -815,8 +815,9 @@ fn principal_admission() -> MemoryAdmission {
 /// whether the production `SessionInvokeGate` sits in the chain: gated, request 2 must stay out of
 /// the provider until request 1's signed response is sent, so the overlap covers the dispatch
 /// interval the gate protects and both answers keep their own shape; bypassed, the same body proves
-/// request 2 enters the provider while request 1 is blocked, and that its dispatch then clears
-/// request 1's prepared catalog — the corruption the gate prevents.
+/// request 2 enters the provider while request 1 is blocked, and that its dispatch resets the
+/// session-wide view-routing bit while request 1's standard view is in flight — the race the gate
+/// prevents.
 async fn assert_overlap(gated: bool) {
     let dir = TempDir::new().expect("a scratch directory");
     let mind = seed(dir.path()).await;
@@ -931,20 +932,22 @@ async fn assert_overlap(gated: bool) {
             "the standard outline has one handle per section"
         );
     } else {
-        // Serving request 2 cleared request 1's prepared catalog while request 1 was still
-        // blocked in the provider, so its standard shape is gone. That loss is the corruption
-        // the gate exists to prevent, and the bypassed control asserts it where the gated run
-        // asserts the shape.
+        // Request 2 is the legacy bare list: its dispatch probes the scoped knowledge face, and
+        // that probe resets the session-wide `view_request` routing bit while request 1's standard
+        // view is still in flight. Request 1's projection then finds no catalog issued for its
+        // entry revision. That routing race is what the gate prevents, so the bypassed control
+        // asserts the refusal where the gated run asserts the shape.
         match standard {
             SpokeResult::Reject(reject) => assert_eq!(
                 reject.code,
                 SpokeRejectCode::KnowledgeEntryNotFound,
-                "the bypassed dispatch cleared request 1's prepared catalog: {}: {}",
+                "the bypassed dispatch reset the session's view routing while request 1 was in \
+                 flight: {}: {}",
                 reject.code,
                 reject.message
             ),
             SpokeResult::Ok(_) => panic!(
-                "a bypassed gate must corrupt request 1's answer: the standard shape survived"
+                "a bypassed gate must lose request 1's view routing: the standard shape survived"
             ),
         }
     }
