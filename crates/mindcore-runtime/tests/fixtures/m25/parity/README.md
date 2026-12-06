@@ -49,9 +49,10 @@ own vector boundaries.
 
 `seed.construction` is authoritative for the operation order. Its initial entries
 cover Mind creation, subject registration, direct documents, shared-collection
-admission, tenant activation, gate documents and reflection state. Its final
-entries define P3's capture-then-advance prelude and P14's independent fixture per
-form; those two entries run at their vector boundaries, not during initial seed.
+admission, tenant activation and gate documents. Reflection state is declared
+separately in `seed.reflections`. The final construction entries define P3's
+capture-then-advance prelude and P14's independent fixture per form; those two
+entries run at their vector boundaries, not during initial seed.
 
 ### Reflection state
 
