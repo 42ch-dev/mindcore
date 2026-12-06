@@ -485,33 +485,18 @@ pub fn container_path(path: &str) -> Result<(), SpokeReject> {
     Ok(())
 }
 
-/// The container tool's requested layers: a container serves `l0` and `l1` only. The parse order
-/// and the selection rules are the wire tool's own, so a mixed request answers the same refusal.
-pub fn container_layers(layers: &[String]) -> Result<Vec<ViewLayer>, SpokeReject> {
-    if layers.is_empty() {
-        return Err(no_view_layer());
-    }
-    let mut requested = Vec::with_capacity(layers.len());
-    for layer in layers {
-        let parsed = ViewLayer::parse(layer).ok_or_else(|| unsupported_layer(layer))?;
-        if parsed == ViewLayer::L2 {
-            return Err(leaf_layer_not_served());
-        }
-        if !requested.contains(&parsed) {
-            requested.push(parsed);
-        }
-    }
-    Ok(requested)
-}
-
-/// The typed selection a facade caller's `ViewLayer` list gets: the same empty and `l2` refusals
-/// and the same first-seen dedup order as a wire request.
-pub fn container_selection(layers: &[ViewLayer]) -> Result<Vec<ViewLayer>, SpokeReject> {
-    if layers.is_empty() {
-        return Err(no_view_layer());
-    }
-    let mut requested = Vec::with_capacity(layers.len());
-    for &layer in layers {
+/// The one selection rule both inputs run: an empty selection, an `l2` token and the first-seen
+/// dedup order, in token order. The wire adapter parses its tokens first; the typed adapter
+/// supplies the layers it already holds.
+fn select_container_layers(
+    tokens: impl IntoIterator<Item = Result<ViewLayer, String>>,
+) -> Result<Vec<ViewLayer>, SpokeReject> {
+    let mut requested = Vec::new();
+    for token in tokens {
+        let layer = match token {
+            Ok(layer) => layer,
+            Err(token) => return Err(unsupported_layer(&token)),
+        };
         if layer == ViewLayer::L2 {
             return Err(leaf_layer_not_served());
         }
@@ -519,7 +504,26 @@ pub fn container_selection(layers: &[ViewLayer]) -> Result<Vec<ViewLayer>, Spoke
             requested.push(layer);
         }
     }
+    if requested.is_empty() {
+        return Err(no_view_layer());
+    }
     Ok(requested)
+}
+
+/// The container tool's requested layers: a container serves `l0` and `l1` only. The parse order
+/// and the selection rules are the wire tool's own, so a mixed request answers the same refusal.
+pub fn container_layers(layers: &[String]) -> Result<Vec<ViewLayer>, SpokeReject> {
+    select_container_layers(
+        layers
+            .iter()
+            .map(|layer| ViewLayer::parse(layer).ok_or_else(|| layer.clone())),
+    )
+}
+
+/// The typed selection a facade caller's `ViewLayer` list gets: the same empty and `l2` refusals
+/// and the same first-seen dedup order as a wire request.
+pub fn container_selection(layers: &[ViewLayer]) -> Result<Vec<ViewLayer>, SpokeReject> {
+    select_container_layers(layers.iter().copied().map(Ok))
 }
 
 /// The one refusal a request naming no layer answers.

@@ -20,6 +20,13 @@ import { fileURLToPath } from 'node:url';
 import { after, describe, it } from 'node:test';
 
 import { MindView, MindcoreClient, MindcoreError } from './index.js';
+import {
+  assertReferenceAnswer,
+  openFixture,
+  readParityFixture,
+  readParityReference,
+  runParityVector,
+} from './parity.mjs';
 
 const require = createRequire(import.meta.url);
 
@@ -528,21 +535,25 @@ describe('the scoped binding face', () => {
       },
     );
 
-    // The shared container order: an unnamed path answers before any layer is parsed.
+    // The container selection belongs to the facade's wire adapter, after admission: an
+    // unauthenticated handle answers the facade refusal before any path or layer is parsed.
     await assert.rejects(
       () => mind.knowledgeContainerView({ path: '', layers: ['l2'] }),
       (error) => {
         assert.ok(error instanceof MindcoreError);
-        assert.equal(error.code, 'INVALID_INPUT');
-        assert.match(error.message, /container path/);
+        assert.equal(error.code, 'NOT_AUTHORIZED');
+        assert.equal(error.details, undefined);
         return true;
       },
     );
+
+    // An unknown member is still the binding's own shape refusal, before any facade call.
     await assert.rejects(
-      () => mind.knowledgeContainerView({ path: '/a', layers: ['l2'] }),
+      () => mind.knowledgeContainerView({ path: '/a', layers: ['l0'], scope_id: 'another-mind' }),
       (error) => {
         assert.ok(error instanceof MindcoreError);
         assert.equal(error.code, 'INVALID_INPUT');
+        assert.match(error.message, /scope_id/);
         return true;
       },
     );
@@ -644,6 +655,120 @@ describe('the scoped binding face', () => {
     );
     assert.equal(checked.status, 0, `${checked.stdout}${checked.stderr}`);
   });
+});
+
+/**
+ * The shared M25 parity fixture on the binding form: one freshly seeded tenant per vector, the
+ * fixture's tokens, preludes and expectations, and every operation through the authenticated
+ * binding. The Rust harness drives the in-process and SPOKE forms over the same file.
+ */
+describe('the M25 parity fixture on the binding form', () => {
+  const spec = readParityFixture();
+
+  it('declares the documented format and all twenty vectors', () => {
+    assert.equal(spec.format, 'mindcore.parity.v1');
+    assert.deepEqual(
+      spec.vectors.map((vector) => vector.id),
+      Array.from({ length: 20 }, (_, index) => `P${index + 1}`),
+      'the fixture declares P1-P20 in order',
+    );
+    assert.equal(spec.execution.mode, 'fresh-fixture-per-vector');
+  });
+
+  it('releases the scratch parent when fixture setup fails', async () => {
+    // The parent is acquired before the seeder runs. A refused seed root, a failed report
+    // verification and a failed Mind open (a caller with no grant) must all leave no temp
+    // directory behind.
+    const parents = [];
+    const scratchParent = () => {
+      const parent = mkdtempSync(join(tmpdir(), 'mindcore-n2-'));
+      parents.push(parent);
+      return parent;
+    };
+
+    // The seeder refuses a used root.
+    const refused = scratchParent();
+    mkdirSync(join(refused, 'seed'), { recursive: true });
+    writeFileSync(join(refused, 'seed', 'occupied'), 'not a seed root');
+    await assert.rejects(() => openFixture(spec, { scratchParent: refused }));
+
+    await assert.rejects(() =>
+      openFixture({ ...spec, tenant: 'not-acme' }, { scratchParent: scratchParent() }),
+    );
+    await assert.rejects(() =>
+      openFixture({ ...spec, owner: 'prn_stranger' }, { scratchParent: scratchParent() }),
+    );
+    for (const parent of parents) {
+      assert.equal(existsSync(parent), false, `${parent} is released after setup failure`);
+    }
+  });
+
+  it('fails the reference comparison on a wrong value or an unknown identity', () => {
+    const reference = readParityReference();
+    const expected = reference.answers.P1[0];
+    assert.equal(expected.kind, 'ok');
+
+    // A binding frame carries the seeded snapshot; the report says which value that is.
+    const snapshot = 'a'.repeat(64);
+    const frame = structuredClone(expected.value);
+    frame.watermark.grant_snapshot = snapshot;
+    const identities = new Map([[snapshot, '<grant-snapshot>']]);
+    assertReferenceAnswer(reference, 'P1', 0, { kind: 'ok', value: frame }, identities, 'identity');
+
+    const wrongValue = structuredClone(frame);
+    wrongValue.m0 = 'spc_other';
+    assert.throws(
+      () =>
+        assertReferenceAnswer(
+          reference,
+          'P1',
+          0,
+          { kind: 'ok', value: wrongValue },
+          identities,
+          'wrong value',
+        ),
+      /not the Rust reference/,
+    );
+
+    // An identity the report does not name is not substituted, so the answer fails.
+    assert.throws(
+      () =>
+        assertReferenceAnswer(
+          reference,
+          'P1',
+          0,
+          { kind: 'ok', value: frame },
+          new Map(),
+          'unknown identity',
+        ),
+      /not the Rust reference/,
+    );
+
+    assert.throws(
+      () =>
+        assertReferenceAnswer(
+          reference,
+          'P3',
+          0,
+          { kind: 'reject', code: 'INVALID_INPUT', details: undefined },
+          new Map(),
+          'wrong refusal',
+        ),
+      /reference refusal code/,
+    );
+  });
+
+  for (const vector of spec.vectors) {
+    it(`${vector.id}: ${vector.title}`, async () => {
+      const runs = await runParityVector(spec, vector.id);
+      const answers = runs.get(vector.id).answers;
+      assert.equal(
+        answers.length,
+        vector.steps.length,
+        `${vector.id} ran every declared step on the binding form`,
+      );
+    });
+  }
 });
 
 /** The compiler and the generated package this package's conformance check reads, when installed. */

@@ -3266,6 +3266,31 @@ mod frame_refusal {
             .assemble_mind_frame(&owner, &frame_request, &deps, now, None)
             .await
             .unwrap();
+        // WP2-QC-01: the JSON entry reads the same trusted clock as the typed entry. The replay
+        // `now` below never changes; only the handle's injected authorization clock moves.
+        let expiry_arguments = json!({
+            "mind_id": created.id.as_str(),
+            "memory": {
+                "space_id": created.id.as_str(), "subject_id": SUBJECT,
+                "selection": {"mode": "subject_all"}, "budget": {"max_items": 10}
+            },
+            "counterparty_id": "other",
+            "scene_ctx": "scene",
+            "collection": collection,
+            "retrieval": {
+                "text": "visible frame",
+                "k": 10,
+                "per_document_cap": 10
+            },
+            "budget": 1000,
+            "now": now.to_rfc3339(),
+        });
+        let json_before = ok(handle.assemble_frame(expiry_arguments.clone()).await);
+        assert_eq!(
+            serde_json::to_value(&before_expiry).unwrap(),
+            json_before,
+            "the JSON entry keeps the trusted clock's before-expiry decision"
+        );
         for authorization_time in [now, now + chrono::Duration::seconds(5)] {
             let child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--exact", "frame_refusal::process_frame", "--nocapture"])
@@ -3320,6 +3345,10 @@ mod frame_refusal {
         ));
         assert!(matches!(
             handle.assemble_mind_frame(&frame_request, &deps, now, None).await,
+            SpokeResult::Reject(refusal) if refusal.code == SpokeRejectCode::NotAuthorized
+        ));
+        assert!(matches!(
+            handle.assemble_frame(expiry_arguments.clone()).await,
             SpokeResult::Reject(refusal) if refusal.code == SpokeRejectCode::NotAuthorized
         ));
         let watermark = frame_request.watermark.take();

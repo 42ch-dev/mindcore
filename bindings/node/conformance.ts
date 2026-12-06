@@ -10,12 +10,15 @@ import type {
   KnowledgeViewLayer as GeneratedKnowledgeViewLayer,
 } from '@42ch/spoke-schemas';
 import type {
+  FrameProcedure,
+  FrameRule,
   HydrationHandle,
   KnowledgeHydrateResponse,
   KnowledgeHydrateSpan,
   KnowledgeViewEntry,
   KnowledgeViewLayer,
   MindView,
+  ProcedureHandle,
 } from './index.js';
 
 type Equal<A, B> =
@@ -39,3 +42,51 @@ export type HydrateSpanConformance = Assert<
 export type HydrateResponseConformance = Assert<
   Equal<KnowledgeHydrateResponse, GeneratedKnowledgeHydrateResponse>
 >;
+
+// The frame declarations mirror mindcore-spi's producers, which have no generated SPOKE
+// counterpart: a section rule carries its section text or an anchored fact's structured payload,
+// and a packed procedure carries its section text. An oversized procedure is not a
+// `FrameProcedure` item: its descriptor is a JSON string in `completeness_flags.truncated`.
+
+export const textRule: FrameRule = {
+  collection: 'mind:a',
+  entry_id: 'spec.frame',
+  section_id: 'rule',
+  kind: 'rule',
+  body: 'Keep this.',
+};
+
+export const factRule: FrameRule = {
+  collection: 'mind:a',
+  entry_id: 'fact.keep',
+  section_id: null,
+  kind: 'rule',
+  body: { predicate: 'keep', asserted_at: '2026-12-07T00:00:00.000Z' },
+};
+
+const procedureHandle: ProcedureHandle = {
+  collection: 'mind:a',
+  entry_id: 'spec.frame',
+  version: 1,
+  section_id: 'procedure',
+  byte_start: 40,
+  byte_end: 67,
+  span_digest: 'a'.repeat(64),
+};
+
+export const packedProcedure: FrameProcedure = {
+  collection: 'mind:a',
+  entry_id: 'spec.frame',
+  section_id: 'procedure',
+  kind: 'procedure',
+  position: 40,
+  byte_size: 27,
+  oversized: false,
+  body: 'Follow the frame procedure.',
+  handle: procedureHandle,
+};
+
+type ProcedureBody = FrameProcedure['body'];
+type ProcedureOversized = FrameProcedure['oversized'];
+export type ProcedureBodyConformance = Assert<Equal<ProcedureBody, string>>;
+export type ProcedureOversizedConformance = Assert<Equal<ProcedureOversized, false>>;

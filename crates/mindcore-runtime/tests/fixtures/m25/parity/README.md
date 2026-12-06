@@ -6,9 +6,8 @@ plain JSON with no Rust, JavaScript or SQL in it: a harness seeds the described
 fixture state, drives its own form and compares canonical answers.
 
 `vectors.json` is the whole contract. `crates/mindcore-runtime/tests/scoped_parity.rs`
-is the Rust reference harness and consumes the file directly. The binding-form
-harness is added by the successor parity-completion layer and consumes the same
-file.
+is the Rust reference harness and `bindings/node/parity.mjs` consumes the same file
+for the binding form.
 
 ## Top level
 
@@ -259,3 +258,94 @@ into the frame would be a production contract change outside this slice.
 
 Frame vectors run one fresh reflection-bearing fixture per vector (P1, P2, P4, P5, P3),
 so P3's prelude cannot contaminate P4.
+
+## Rust reference answers (`rust-results.json`)
+
+`rust-results.json` is the Rust harness's complete canonical answer for every P1–P20
+step: `{ "kind": "ok", "value": … }` for a success, or
+`{ "kind": "reject", "code": "…", "details": … }` for a refusal (`details` is absent
+when the refusal carries none). It is generated from the harness, never hand-authored.
+`the_canonical_reference_matches_every_vector` regenerates it on every run and fails on
+any difference; `the_canonical_reference_declares_every_step` checks that the committed
+file names every vector and step and that each answer is complete.
+
+Three identity families are minted per fixture: Git head commits, the reflection-derived
+memory record, and the frame's `grant_snapshot` hash over the volatile grant rows. Only
+the **particular fixture's actual identity** is replaced, by a stable role label —
+`<head:<collection>:<entry_id>>`, `<record:reflection>`, `<grant-snapshot>` — so one
+reference survives independent constructions. A stale, wrong or unrelated snapshot is
+not a known identity: it stays literal in the normalized answer and fails the
+comparison, which is what catches divergent replay state. A consumer substitutes its own
+seeded commits, reflection record id and the `grant_snapshot` recorded in its
+`parity-seed.json`; nothing else is replaced.
+
+Regenerate:
+
+```
+MINDCORE_PARITY_UPDATE=1 cargo test -p mindcore-runtime --test scoped_parity \
+  -- the_canonical_reference_matches_every_vector --exact
+```
+
+## Binding-form seed entrypoint
+
+The binding form does not construct the declared state itself. The test
+`seed_parity_fixture_for_the_binding_form` builds it through the production paths in the
+declared order — Minds and subject, direct documents with their disclosure rows, shared
+admission, claim activation, the gate write, then reflection generation and capture —
+and leaves it on disk:
+
+```
+MINDCORE_PARITY_SEED_ROOT=/tmp/parity-seed \
+MINDCORE_PARITY_SEED_REFLECTIONS=false \
+  cargo test -p mindcore-runtime --test scoped_parity \
+    -- seed_parity_fixture_for_the_binding_form --exact
+```
+
+- `MINDCORE_PARITY_SEED_ROOT` must be fresh: the root is refused if it exists and
+  holds any entry — `authority/`, `journal/`, `parity-seed.json` or anything else — and
+  is never mixed into or overwritten. The entrypoint then claims the root exclusively
+  with `.mindcore-parity-seed.lock` (`create_new`), so a second or concurrent invocation
+  cannot reuse it; exactly one claim owns the root.
+- `MINDCORE_PARITY_SEED_REFLECTIONS` is `false` (default) or `true`; the seeded state is
+  equivalent in both, which
+  `the_seed_entrypoint_builds_the_declared_state_in_both_settings` proves by comparing
+  the rendered body and every setting-independent fact.
+- The entrypoint writes `<root>/parity-seed.json` (`mindcore.parity-seed.v1`): the
+  authority root, tenant/database/repository/journal paths, the stored carrier, the
+  owner and foreign grants, the shared admission, the activation fact, the frame's
+  actual `grant_snapshot`, each document's collection/entry/path/write/version/commit,
+  and the reflection id, captured record id and rendered body. It asserts the same
+  facts (`assert_seed_state`), including that a gate document's commit carries its write
+  attribution and settled request intent while a direct document carries neither, and
+  that the captured record holds the rendered body.
+- The report's `documents[].commit`, `reflection.record_id` and `grant_snapshot` are
+  the identities to substitute when comparing a binding answer against
+  `rust-results.json`. A value that is not one of those identities stays literal.
+
+## Binding-form consumption (Node)
+
+`bindings/node/parity.mjs` constructs no fixture state itself. For each vector it:
+
+1. builds the runtime test binary once
+   (`cargo test -p mindcore-runtime --test scoped_parity --no-run --message-format=json`)
+   and keeps the executable cargo reports;
+2. creates a fresh root inside a throwaway parent and invokes
+   `seed_parity_fixture_for_the_binding_form` on it, then verifies `parity-seed.json`
+   against the fixture (carrier, grants, admission, activation, document heads and the
+   generated/captured reflection);
+3. opens `MindcoreClient.openAuthenticated` on the report's `authority_root` and reads
+   the three Minds;
+4. runs the vector's own transitive `requires`, then applies a declared prelude by
+   invoking `apply_parity_prelude_to_the_seeded_fixture`, which advances the document
+   through the production store and refreshes the advanced document's head and version in
+   `parity-seed.json`;
+5. compares every answer with `rust-results.json`: the full canonical success value, or
+   the refusal `code` and canonical `details`. The only substitutions are the seed
+   report's `documents[].commit`, `reflection.record_id` and `grant_snapshot`; any other
+   value stays literal and fails. The fixture's own expectations remain additional
+   assertions.
+
+The prelude entrypoint accepts only a root carrying the seed lock and a valid
+`parity-seed.json`; an unrelated directory is refused. The generated-TypeScript
+conformance stays type-level (mutual assignability with `@42ch/spoke-schemas` 0.20.0);
+the package has no runtime decoder and none is invented.

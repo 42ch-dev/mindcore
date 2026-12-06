@@ -33,15 +33,15 @@ use mindcore_spi::{
 };
 use mindcore_spoke::carrier::ViewLayer;
 use mindcore_spoke::{
-    Cognition, ContainerView, DeletedDocument, KnowledgeHydrationFace, MemoryAdapter, MemoryStage,
-    MemoryWorkflowBinding, ServedWriteReceipt, StandardKnowledgeSource,
+    Cognition, ContainerView, DeletedDocument, MemoryAdapter, MemoryStage, MemoryWorkflowBinding,
+    ServedWriteReceipt,
 };
 use mindcore_sqlite::minds::Mind as MindRow;
 use mindcore_sqlite::{
     bind_caller, list_entries_in, principal_tenant, read_entry, read_entry_at_revision,
     validate_admission_scope, write_entry, MindStore, SqliteMemoryRepository,
 };
-use spoke_operations::{hydrate_knowledge, SpokeReject, SpokeRejectCode, SpokeResult};
+use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
 use spoke_schemas::data::cognition::{CognitionReference, CognitionTarget};
 use spoke_schemas::memory_candidates_review_request::Decision;
 use spoke_schemas::{
@@ -73,9 +73,6 @@ pub struct Mind {
     publisher: Option<Arc<JournalPublisher>>,
     providers: crate::MindProviders,
     frame: Option<Arc<FrameComposition>>,
-    /// The document-store cache the authenticated composition resolved at open, retained for the
-    /// facade's frame entry.
-    repos: Option<Arc<mindcore_spoke::entry::TenantRepos>>,
     /// The session's scoped knowledge entry, handed in by the host. `None` on a handle composed
     /// without one, which answers the same fixed refusal as an unauthenticated `Mind`.
     scoped: Option<Arc<ScopedKnowledge>>,
@@ -202,7 +199,6 @@ impl Mind {
                 publisher: None,
                 frame: None,
                 providers: crate::MindProviders::default(),
-                repos: None,
                 scoped: None,
             }),
             SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
@@ -279,7 +275,6 @@ impl Mind {
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
         mind.frame = Some(Arc::new(composition));
-        mind.repos = Some(Arc::clone(repos));
         SpokeResult::Ok(mind)
     }
     /// Publish journaled file targets into the host's medium.
@@ -650,6 +645,9 @@ impl Mind {
         entry_id: &str,
         layers: Vec<KnowledgeViewLayer>,
     ) -> SpokeResult<KnowledgeViewEntry> {
+        if let SpokeResult::Reject(reject) = self.admit_live_mind().await {
+            return SpokeResult::Reject(reject);
+        }
         let (scoped, _, scope) = match self.scoped_scope() {
             SpokeResult::Ok(value) => value,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -664,6 +662,9 @@ impl Mind {
         &self,
         layers: Vec<KnowledgeViewLayer>,
     ) -> SpokeResult<Vec<KnowledgeViewEntry>> {
+        if let SpokeResult::Reject(reject) = self.admit_live_mind().await {
+            return SpokeResult::Reject(reject);
+        }
         let (scoped, _, scope) = match self.scoped_scope() {
             SpokeResult::Ok(value) => value,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -676,13 +677,14 @@ impl Mind {
         &self,
         handles: Vec<HydrationHandle>,
     ) -> SpokeResult<KnowledgeHydrateResponse> {
+        if let SpokeResult::Reject(reject) = self.admit_live_mind().await {
+            return SpokeResult::Reject(reject);
+        }
         let (scoped, principal, scope) = match self.scoped_scope() {
             SpokeResult::Ok(value) => value,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        let face = KnowledgeHydrationFace::new(scoped.clone() as Arc<dyn StandardKnowledgeSource>);
-        let request = json!({ "handles": handles });
-        hydrate_knowledge(&face, principal, &scope, &request).await
+        scoped.hydrate(principal, &scope, handles).await
     }
 
     /// The retained container read: the handle's primary collection unless one is named, with the
@@ -700,6 +702,27 @@ impl Mind {
         };
         scoped
             .container(&scope, collection, path, &layers, after)
+            .await
+    }
+
+    /// The wire spelling of the container read: the raw layer tokens and the tool's wire value.
+    ///
+    /// This is a wire adapter, not a second semantic face: it runs [`Mind::knowledge_container_view`]'s
+    /// own scope resolution and delegates the one selection, path-first validation and derivation
+    /// to [`ScopedKnowledge::container_wire`]. It constructs no admission and clones no selection.
+    pub async fn knowledge_container_view_wire(
+        &self,
+        collection: Option<&str>,
+        path: &str,
+        layers: &[String],
+        after: Option<ContainerAfter>,
+    ) -> SpokeResult<Value> {
+        let (scoped, _, scope) = match self.scoped_scope() {
+            SpokeResult::Ok(value) => value,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        scoped
+            .container_wire(&scope, collection, path, layers, after)
             .await
     }
 
@@ -743,14 +766,13 @@ impl Mind {
         scoped.write_receipt(&scope, request_id, digest).await
     }
 
-    /// Assemble one frame from its complete replay request, through the authenticated composition
-    /// and the retained repository the handle opened with. A request naming another Mind is
-    /// refused before delegation: the handle is the frame's Mind, never an argument.
+    /// Assemble one frame from its complete replay request, through the authenticated
+    /// composition the handle opened with and the handle's own pool. Document,
+    /// retrieval and rule dependencies come from that `FrameComposition`. A request
+    /// naming another Mind is refused before delegation: the handle is the frame's
+    /// Mind, never an argument.
     pub async fn assemble_frame(&self, arguments: Value) -> SpokeResult<Value> {
         let Some(frame) = &self.frame else {
-            return not_authorized();
-        };
-        let Some(repos) = &self.repos else {
             return not_authorized();
         };
         if let Some(mind_id) = arguments.get("mind_id").and_then(Value::as_str) {
@@ -762,7 +784,29 @@ impl Mind {
                 );
             }
         }
-        crate::frame_tool::assemble(frame.principal(), repos, &self.pool, false, arguments).await
+        crate::frame_tool::assemble_in_composition(frame, &self.pool, false, arguments).await
+    }
+
+    /// The served face's live Mind admission, before any standard request is interpreted: a
+    /// handle whose last live grant expired or was revoked answers the fixed target-free refusal,
+    /// not a v1 identity diagnostic.
+    async fn admit_live_mind(&self) -> SpokeResult<()> {
+        let Some(frame) = &self.frame else {
+            return not_authorized();
+        };
+        match mindcore_spoke::admitted_mind(
+            &self.pool,
+            frame.principal().principal_id.as_str(),
+            self.row.id.as_str(),
+        )
+        .await
+        {
+            Ok(_) => SpokeResult::Ok(()),
+            Err(reject) if mindcore_spoke::is_mind_admission_refusal(&reject) => {
+                SpokeResult::Reject(reject)
+            }
+            Err(_) => retryable_internal("the live Mind admission could not be read"),
+        }
     }
 
     /// The scope every facade read runs on: the Mind this handle opened, bound to the caller and

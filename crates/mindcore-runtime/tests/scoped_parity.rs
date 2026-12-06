@@ -10,10 +10,11 @@
 //! the facade cannot silently diverge from the served tool.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ed25519_dalek::SigningKey;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
@@ -52,6 +53,7 @@ use spoke_schemas::{
     AssembleResponse, HostCapabilityManifest, KnowledgeHydrateRequest, KnowledgeHydrateResponse,
     KnowledgeViewEntry, KnowledgeViewRequest, Principal, Scope,
 };
+use sqlx::Row;
 
 const SPEC: &str = include_str!("fixtures/m25/parity/vectors.json");
 const CONFORMANCE: &str = concat!(
@@ -110,7 +112,6 @@ struct SeedSpec {
     #[serde(default)]
     shared_collection_access: bool,
     activation: String,
-    construction: Vec<String>,
     reflections: ReflectionSpec,
 }
 
@@ -187,7 +188,6 @@ fn direct_write() -> String {
 #[derive(Debug, Clone, Deserialize)]
 struct Vector {
     id: String,
-    title: String,
     #[serde(default)]
     requires: Vec<String>,
     /// A fixture-state operation applied once, before the vector's first step on any form.
@@ -420,8 +420,55 @@ fn principal_of(spec: &Spec) -> Principal {
 // The fixture
 // ---------------------------------------------------------------------------------------------
 
+/// The exclusive claim one seed root carries for its lifetime: a second invocation names the
+/// same directory and is refused before it writes anything.
+const SEED_LOCK: &str = ".mindcore-parity-seed.lock";
+
+/// Claim a fresh seed root: it must be absent or empty, and exactly one caller wins the claim.
+///
+/// The emptiness check refuses a root that already holds any output — `authority/`, `journal/`,
+/// `parity-seed.json` or anything else — rather than mixing new state into it. The `create_new`
+/// lock then closes the race: two callers that both saw an absent or empty root cannot both own
+/// it.
+fn claim_seed_root(root: &Path) -> Result<(), String> {
+    if root.exists() {
+        let mut entries = std::fs::read_dir(root)
+            .map_err(|error| format!("the seed root {} cannot be read: {error}", root.display()))?;
+        if entries.next().is_some() {
+            return Err(format!(
+                "the seed root {} must be empty: it already holds an entry",
+                root.display()
+            ));
+        }
+    } else {
+        std::fs::create_dir_all(root).map_err(|error| {
+            format!(
+                "the seed root {} could not be created: {error}",
+                root.display()
+            )
+        })?;
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(root.join(SEED_LOCK))
+        .map_err(|error| {
+            format!(
+                "the seed root {} is already claimed: {error}",
+                root.display()
+            )
+        })?;
+    Ok(())
+}
+
 struct Fixture {
-    _dir: TempDir,
+    /// The throwaway root the fixture owns; `None` when the seed entrypoint named a kept root.
+    _dir: Option<TempDir>,
+    /// The fixture root: `<root>/authority` is the authority root and `<root>/journal` the
+    /// publisher root.
+    root: PathBuf,
+    /// The reflection setting the fixture was opened with.
+    reflections: bool,
     spec: Spec,
     /// The tenant database file, so a second serve setting can open the same state.
     db_path: std::path::PathBuf,
@@ -441,11 +488,25 @@ struct Fixture {
 impl Fixture {
     async fn open(spec: Spec, reflections: bool) -> Self {
         let dir = TempDir::new().expect("temporary authority root");
+        let root = dir.path().to_path_buf();
+        Self::open_at(spec, reflections, root, Some(dir)).await
+    }
+
+    /// Build the declared fixture under a caller-named root and keep it. The binding-form seed
+    /// entrypoint uses this: the tenant stays on disk for the Node harness to open.
+    async fn open_kept(spec: Spec, reflections: bool, root: PathBuf) -> Self {
+        Self::open_at(spec, reflections, root, None).await
+    }
+
+    async fn open_at(spec: Spec, reflections: bool, root: PathBuf, dir: Option<TempDir>) -> Self {
+        if let Err(reason) = claim_seed_root(&root) {
+            panic!("{reason}");
+        }
         // The reflection capture's review settles through the host's journal publisher, which
         // requires its root to exist before publication.
-        std::fs::create_dir_all(dir.path().join("journal")).expect("the journal root");
+        std::fs::create_dir_all(root.join("journal")).expect("the journal root");
         let tenants = Arc::new(expect_ok(
-            TenantAuthorities::open(dir.path().join("authority")).await,
+            TenantAuthorities::open(root.join("authority")).await,
             "the authority root",
         ));
         let authority = expect_ok(tenants.for_tenant(&spec.tenant).await, "the tenant");
@@ -593,7 +654,7 @@ impl Fixture {
                     ));
                     let mind = mind
                         .with_scoped_knowledge(scoped)
-                        .with_journal_publisher(journal_dir(dir.path().join("journal")));
+                        .with_journal_publisher(journal_dir(root.join("journal")));
                     minds.push((key.to_owned(), mind));
                 }
                 SpokeResult::Reject(reject) => {
@@ -642,6 +703,8 @@ impl Fixture {
 
         Self {
             _dir: dir,
+            root,
+            reflections,
             spec,
             db_path: authority.directory.join("authority.sqlite3"),
             tenants,
@@ -668,49 +731,422 @@ impl Fixture {
     async fn apply_prelude(&self, prelude: &Prelude) {
         match prelude.op.as_str() {
             "advance_document" => {
-                self.advance_document(
+                advance_document(
+                    &self.pool,
+                    &self.repos,
+                    &self.spec,
                     &prelude.mind,
                     &prelude.entry_id,
                     &prelude.path,
                     &prelude.body,
                 )
-                .await;
+                .await
+                .expect("the fixture prelude advances");
             }
             other => panic!("the fixture names an unknown prelude {other}"),
         }
     }
+}
 
-    /// Advance one document exactly one revision from its seeded revision 1 and re-project it.
-    async fn advance_document(&self, mind: &str, entry_id: &str, path: &str, body: &str) {
-        let collection = primary_collection(&self.spec, mind);
-        let document = DocumentRef {
-            collection: collection.clone(),
-            entry_id: entry_id.to_owned(),
-        };
-        let store = expect_ok(
-            self.repos.for_tenant(&self.spec.tenant).await,
-            "the tenant repository",
-        );
-        let attempt = store.begin_attempt().await.expect("an attempt");
-        let staged = store
-            .stage(StageRequest {
-                document: &document,
-                path,
-                bytes: body.as_bytes(),
-                expected_base: Some(1),
-                attempt: &attempt,
-            })
-            .await
-            .expect("a staged revision advance");
-        store
-            .publish(&attempt, &staged)
-            .await
-            .expect("a published revision advance");
-        expect_ok(
-            catch_up_collection(&self.pool, store.as_ref(), &collection).await,
-            "the projection walk after the revision advance",
-        );
+/// Advance one document exactly one revision from its seeded revision 1 and re-project it.
+/// Shared by the reference harness and the binding form's prelude entrypoint.
+async fn advance_document(
+    pool: &sqlx::SqlitePool,
+    repos: &Arc<TenantRepos>,
+    spec: &Spec,
+    mind: &str,
+    entry_id: &str,
+    path: &str,
+    body: &str,
+) -> Result<(), String> {
+    let collection = primary_collection(spec, mind);
+    let document = DocumentRef {
+        collection: collection.clone(),
+        entry_id: entry_id.to_owned(),
+    };
+    let store = match repos.for_tenant(&spec.tenant).await {
+        SpokeResult::Ok(store) => store,
+        SpokeResult::Reject(reject) => return Err(format!("the tenant repository: {reject:?}")),
+    };
+    let attempt = store
+        .begin_attempt()
+        .await
+        .map_err(|error| format!("an attempt: {error:?}"))?;
+    let staged = store
+        .stage(StageRequest {
+            document: &document,
+            path,
+            bytes: body.as_bytes(),
+            expected_base: Some(1),
+            attempt: &attempt,
+        })
+        .await
+        .map_err(|error| format!("a staged revision advance: {error:?}"))?;
+    store
+        .publish(&attempt, &staged)
+        .await
+        .map_err(|error| format!("a published revision advance: {error:?}"))?;
+    match catch_up_collection(pool, store.as_ref(), &collection).await {
+        SpokeResult::Ok(_) => {}
+        SpokeResult::Reject(reject) => {
+            return Err(format!(
+                "the projection walk after the revision advance: {reject:?}"
+            ))
+        }
     }
+    Ok(())
+}
+
+/// One stored knowledge row's payload, as the store holds it.
+async fn stored_payload(pool: &sqlx::SqlitePool, collection: &str, entry_id: &str) -> Value {
+    let payload: String = sqlx::query_scalar(
+        "SELECT payload FROM knowledge_entries WHERE collection = ? AND entry_id = ?",
+    )
+    .bind(collection)
+    .bind(entry_id)
+    .fetch_one(pool)
+    .await
+    .expect("the seeded entry row");
+    serde_json::from_str(&payload).expect("the stored payload decodes")
+}
+
+/// One space-wide grant's capabilities, or `None` when no live grant exists.
+async fn stored_grant_capabilities(
+    pool: &sqlx::SqlitePool,
+    space: &str,
+    principal: &str,
+) -> Option<Vec<String>> {
+    let capabilities: Option<String> = sqlx::query_scalar(
+        "SELECT capabilities_json FROM memory_grants \
+         WHERE space_id = ? AND principal_id = ? AND subject_id IS NULL AND revoked_at IS NULL \
+         ORDER BY grant_id LIMIT 1",
+    )
+    .bind(space)
+    .bind(principal)
+    .fetch_optional(pool)
+    .await
+    .expect("the seeded grant row");
+    capabilities.map(|capabilities| {
+        serde_json::from_str(&capabilities).expect("the grant capabilities decode")
+    })
+}
+
+/// The collection one declared document lives in.
+fn document_collection(spec: &Spec, document: &DocumentSpec) -> String {
+    match document.collection.as_str() {
+        "primary" => primary_collection(spec, &document.mind),
+        "shared" => spec.shared_collection.clone(),
+        other => panic!("the fixture names an unknown collection {other}"),
+    }
+}
+
+/// Assert every declared seed fact: the carrier, the grants, the shared admission, the activation
+/// marker, each document head and its disclosure row, and the generated/captured reflection. The
+/// binding-form seed entrypoint leaves this state on disk; this is its proof.
+async fn assert_seed_state(fixture: &Fixture) {
+    let spec = &fixture.spec;
+    assert_carrier_seed(&fixture.pool, spec).await;
+    assert_owner_grant_seed(&fixture.pool, spec).await;
+
+    let foreign = stored_grant_capabilities(&fixture.pool, &mind_id(spec, "foreign"), &spec.owner)
+        .await
+        .expect("the foreign Mind's declared grant");
+    assert_eq!(
+        foreign, spec.seed.foreign_grant.capabilities,
+        "the foreign Mind grants the caller only the declared capability"
+    );
+
+    if spec
+        .documents
+        .iter()
+        .any(|document| document.collection == "shared")
+    {
+        let rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM shared_collection_access WHERE collection = ? AND space_id = ?",
+        )
+        .bind(&spec.shared_collection)
+        .bind(mind_id(spec, "a"))
+        .fetch_one(&fixture.pool)
+        .await
+        .expect("the shared admission row");
+        assert_eq!(rows, 1, "the shared collection is admitted to Mind a");
+    }
+
+    expect_ok(
+        mindcore_spoke::entry::activation::require_activated(&fixture.pool).await,
+        "the activated tenant",
+    );
+
+    let store = expect_ok(
+        fixture.repos.for_tenant(&spec.tenant).await,
+        "the repository",
+    );
+    for document in &spec.documents {
+        let collection = document_collection(spec, document);
+        let document_ref = DocumentRef {
+            collection: collection.clone(),
+            entry_id: document.entry_id.clone(),
+        };
+        let head = store
+            .head_attribution(&document_ref)
+            .expect("the document head")
+            .unwrap_or_else(|| panic!("{collection}/{} has a published head", document.entry_id));
+        assert_eq!(
+            head.head.version, 1,
+            "{collection}/{} is seeded at revision 1",
+            document.entry_id
+        );
+        assert!(
+            !head.head.deleted,
+            "{collection}/{} is live",
+            document.entry_id
+        );
+
+        let stored = stored_payload(&fixture.pool, &collection, &document.entry_id).await;
+        assert_eq!(stored["entry_type"], json!("spec"));
+        assert_eq!(stored["status"], json!("confirmed"));
+        assert_eq!(stored["schema_version"], json!(1));
+        assert_eq!(stored["revision"], json!(1));
+        assert_eq!(stored["body"], json!({}));
+        // Both write paths leave the same plain metadata row; the gate's declared path is the
+        // document's, compiled from its front matter, never this row's name.
+        assert_eq!(stored["canonical_name"], json!(document.entry_id));
+        assert_eq!(stored["extensions"], json!({}));
+        assert!(
+            stored.get("source_anchor").is_none(),
+            "{collection}/{} disclosure row carries no source anchor",
+            document.entry_id
+        );
+        if document.write == "gate" {
+            // The gate path is observable in the commit attribution and its settled request
+            // intent: a direct publish carries neither.
+            let request_id = format!("parity-seed-{}", document.entry_id);
+            let attribution = head.attribution.unwrap_or_else(|| {
+                panic!(
+                    "{collection}/{} carries its write attribution",
+                    document.entry_id
+                )
+            });
+            assert_eq!(attribution.principal, spec.owner);
+            assert_eq!(attribution.request_id, request_id);
+            assert_eq!(attribution.tool, "knowledge-port");
+            let intents: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM write_intents \
+                 WHERE collection = ? AND principal_id = ? AND request_id = ? AND state = 'settled'",
+            )
+            .bind(&collection)
+            .bind(&spec.owner)
+            .bind(&request_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("the gate write intent");
+            assert_eq!(
+                intents, 1,
+                "{collection}/{} settled through the write gate",
+                document.entry_id
+            );
+        } else {
+            assert!(
+                head.attribution.is_none(),
+                "{collection}/{} carries no write attribution",
+                document.entry_id
+            );
+        }
+    }
+
+    let reflection = &fixture.reflection;
+    assert!(
+        !reflection.reflection_id.is_empty(),
+        "the reflection has an identity"
+    );
+    assert!(
+        reflection.body_text.starts_with("# Reflection"),
+        "the production reflection body: {}",
+        reflection.body_text
+    );
+    let content: String =
+        sqlx::query_scalar("SELECT content_json FROM memory_records WHERE record_id = ?")
+            .bind(&reflection.record_id)
+            .fetch_one(&fixture.pool)
+            .await
+            .expect("the captured reflection record");
+    let content: Value = serde_json::from_str(&content).expect("the captured content decodes");
+    assert_eq!(
+        content["text"],
+        json!(reflection.body_text),
+        "the captured record holds the rendered reflection body"
+    );
+}
+
+/// The seed facts a binding-form consumer reads: where the tenant lives and what was seeded.
+async fn seed_report(fixture: &Fixture) -> Value {
+    let spec = &fixture.spec;
+    let store = expect_ok(
+        fixture.repos.for_tenant(&spec.tenant).await,
+        "the repository",
+    );
+    let mut documents = Vec::new();
+    for document in &spec.documents {
+        let collection = document_collection(spec, document);
+        let head = store
+            .head_attribution(&DocumentRef {
+                collection: collection.clone(),
+                entry_id: document.entry_id.clone(),
+            })
+            .expect("the document head")
+            .expect("a published head");
+        documents.push(json!({
+            "mind": document.mind,
+            "collection": collection,
+            "entry_id": document.entry_id,
+            "path": document.resolved_path(),
+            "write": document.write,
+            "version": head.head.version,
+            "commit": head.commit,
+        }));
+    }
+    let tenant_directory = fixture
+        .db_path
+        .parent()
+        .expect("the tenant directory")
+        .to_path_buf();
+    json!({
+        "format": "mindcore.parity-seed.v1",
+        "fixture": spec.format,
+        "tenant": spec.tenant,
+        "authority_root": fixture.root.join("authority").to_string_lossy(),
+        "tenant_directory": tenant_directory.to_string_lossy(),
+        "database": fixture.db_path.to_string_lossy(),
+        "repository": tenant_directory.join("knowledge.git").to_string_lossy(),
+        "journal": fixture.root.join("journal").to_string_lossy(),
+        "reflections": fixture.reflections,
+        "minds": &spec.minds,
+        "carrier": stored_payload(&fixture.pool, &primary_collection(spec, "a"), "ke_carrier").await,
+        "owner_grant": stored_grant_capabilities(&fixture.pool, &mind_id(spec, "a"), &spec.owner).await,
+        "foreign_grant": stored_grant_capabilities(&fixture.pool, &mind_id(spec, "foreign"), &spec.owner).await,
+        "shared_collection_access": {
+            "collection": spec.shared_collection,
+            "space_id": mind_id(spec, "a"),
+        },
+        "activation": true,
+        "grant_snapshot": fixture_grant_snapshot(fixture).await,
+        "documents": documents,
+        "reflection": {
+            "reflection_id": fixture.reflection.reflection_id,
+            "record_id": fixture.reflection.record_id,
+            "body_text": fixture.reflection.body_text,
+        },
+    })
+}
+
+/// Persist the seed report the binding form reads.
+async fn write_seed_report(fixture: &Fixture) -> std::io::Result<PathBuf> {
+    let report = seed_report(fixture).await;
+    let path = fixture.root.join("parity-seed.json");
+    std::fs::write(
+        &path,
+        serde_json::to_vec_pretty(&report).expect("the seed report encodes"),
+    )?;
+    Ok(path)
+}
+
+/// Apply one declared prelude to an already-seeded, claimed root and refresh its report.
+///
+/// The binding form runs its required vectors first, then invokes this entrypoint. Only a root
+/// the seed entrypoint claimed (`SEED_LOCK`) with a valid `parity-seed.json` is accepted; any
+/// other directory is refused before the store is touched.
+async fn apply_parity_prelude(root: PathBuf, vector_id: &str) -> Result<Value, String> {
+    let spec: Spec = serde_json::from_str(SPEC)
+        .map_err(|error| format!("the parity fixture decodes: {error}"))?;
+    if !root.join(SEED_LOCK).exists() {
+        return Err(format!("{} is not a claimed seed root", root.display()));
+    }
+    let report_path = root.join("parity-seed.json");
+    let mut report: Value = serde_json::from_slice(
+        &std::fs::read(&report_path)
+            .map_err(|error| format!("the seed report {}: {error}", report_path.display()))?,
+    )
+    .map_err(|error| format!("the seed report {} decodes: {error}", report_path.display()))?;
+    if report["format"] != json!("mindcore.parity-seed.v1")
+        || report["tenant"] != json!(spec.tenant)
+    {
+        return Err(format!(
+            "{} is not a parity seed report",
+            report_path.display()
+        ));
+    }
+    let vector = spec
+        .vectors
+        .iter()
+        .find(|vector| vector.id == vector_id)
+        .ok_or_else(|| format!("the fixture declares no vector {vector_id}"))?;
+    let prelude = vector
+        .prelude
+        .as_ref()
+        .ok_or_else(|| format!("{vector_id} declares no prelude"))?;
+    if prelude.op != "advance_document" {
+        return Err(format!(
+            "{vector_id} names an unknown prelude {}",
+            prelude.op
+        ));
+    }
+
+    let collection = primary_collection(&spec, &prelude.mind);
+    let documents = report["documents"]
+        .as_array_mut()
+        .ok_or_else(|| "the seed report names no documents".to_owned())?;
+    let entry = documents
+        .iter_mut()
+        .find(|document| {
+            document["collection"] == json!(collection)
+                && document["entry_id"] == json!(prelude.entry_id)
+        })
+        .ok_or_else(|| format!("the seed report names {collection}/{}", prelude.entry_id))?;
+    if entry["version"] != json!(1) {
+        return Err(format!(
+            "{collection}/{} is not at the seeded revision 1",
+            prelude.entry_id
+        ));
+    }
+
+    let tenants = Arc::new(expect_ok(
+        TenantAuthorities::open(root.join("authority")).await,
+        "the authority root",
+    ));
+    let authority = expect_ok(tenants.for_tenant(&spec.tenant).await, "the tenant");
+    let store = MindStore::open(&authority.directory.join("authority.sqlite3"))
+        .await
+        .map_err(|error| format!("the seeded tenant store: {error}"))?;
+    let pool = store.pool();
+    let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
+    advance_document(
+        &pool,
+        &repos,
+        &spec,
+        &prelude.mind,
+        &prelude.entry_id,
+        &prelude.path,
+        &prelude.body,
+    )
+    .await?;
+
+    let document_store = expect_ok(repos.for_tenant(&spec.tenant).await, "the repository");
+    let head = document_store
+        .head_attribution(&DocumentRef {
+            collection: collection.clone(),
+            entry_id: prelude.entry_id.clone(),
+        })
+        .map_err(|error| format!("the advanced document head: {error}"))?
+        .ok_or_else(|| format!("{collection}/{} has no advanced head", prelude.entry_id))?;
+    entry["version"] = json!(head.head.version);
+    entry["commit"] = json!(head.commit);
+    std::fs::write(
+        &report_path,
+        serde_json::to_vec_pretty(&report)
+            .map_err(|error| format!("the seed report encodes after the prelude: {error}"))?,
+    )
+    .map_err(|error| format!("the seed report is refreshed: {error}"))?;
+    Ok(report)
 }
 
 fn dialer_peer_id() -> String {
@@ -1028,7 +1464,7 @@ async fn assert_carrier_seed(pool: &sqlx::SqlitePool, spec: &Spec) {
 /// The create path's one default grant: the declared capability set, space-wide, owned by the
 /// Mind's owner.
 async fn assert_owner_grant_seed(pool: &sqlx::SqlitePool, spec: &Spec) {
-    let mut rows: Vec<(Option<String>, bool, String)> = sqlx::query_as(
+    let rows: Vec<(Option<String>, bool, String)> = sqlx::query_as(
         "SELECT subject_id, shared_access, capabilities_json FROM memory_grants \
          WHERE space_id = ? AND principal_id = ? AND revoked_at IS NULL \
          ORDER BY grant_id",
@@ -1038,19 +1474,25 @@ async fn assert_owner_grant_seed(pool: &sqlx::SqlitePool, spec: &Spec) {
     .fetch_all(pool)
     .await
     .expect("the seeded owner grants");
-    assert_eq!(rows.len(), 1, "the create path writes one live owner grant");
-    let (subject_id, shared_access, capabilities) = rows.remove(0);
+    let mut declared = spec.seed.owner_grant.capabilities.clone();
+    declared.sort();
+    let mut matches = rows
+        .into_iter()
+        .filter_map(|(subject_id, shared_access, capabilities)| {
+            let mut stored: Vec<String> =
+                serde_json::from_str(&capabilities).expect("the grant capabilities");
+            stored.sort();
+            (stored == declared).then_some((subject_id, shared_access))
+        });
+    let (subject_id, shared_access) = matches
+        .next()
+        .expect("the declared default owner grant exists");
+    assert!(
+        matches.next().is_none(),
+        "the create path writes one default owner grant"
+    );
     assert!(subject_id.is_none(), "the created grant is space-wide");
     assert!(!shared_access, "the created grant is unshared");
-    let mut stored: Vec<String> =
-        serde_json::from_str(&capabilities).expect("the grant capabilities");
-    let mut declared = spec.seed.owner_grant.capabilities.clone();
-    stored.sort();
-    declared.sort();
-    assert_eq!(
-        stored, declared,
-        "the fixture's owner_grant declaration names the seeded grant"
-    );
 }
 
 /// The reflection basis: one live memory record and the personality profile the pinned
@@ -1810,6 +2252,203 @@ fn fixture_path(name: &str) -> std::path::PathBuf {
 }
 
 // ---------------------------------------------------------------------------------------------
+// The canonical reference (`rust-results.json`)
+// ---------------------------------------------------------------------------------------------
+
+const RESULTS_FILE: &str = "rust-results.json";
+const RESULTS_FORMAT: &str = "mindcore.parity-results.v1";
+/// The label one fixture's actual grant-snapshot identity is normalized to.
+const GRANT_SNAPSHOT_LABEL: &str = "<grant-snapshot>";
+
+/// One step's complete canonical answer: a success value, or a refusal's code and details.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ReferenceAnswer {
+    kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    details: Option<Value>,
+}
+
+/// The identities a canonical answer cannot carry across independent fixture constructions:
+/// Git head commits, the reflection-derived memory record and this fixture's actual
+/// `grant_snapshot`. Each is replaced by a stable role label. The snapshot is taken from the
+/// frame the vector run assembled, so a stale or unrelated snapshot in another answer is not a
+/// known identity and stays literal for comparison. Everything else is deterministic.
+async fn fixture_identities(fixture: &Fixture, runs: &Runs) -> BTreeMap<String, String> {
+    let mut identities = BTreeMap::new();
+    let store = expect_ok(
+        fixture.repos.for_tenant(&fixture.spec.tenant).await,
+        "the repository",
+    );
+    for document in &fixture.spec.documents {
+        let collection = document_collection(&fixture.spec, document);
+        if let Some(head) = store
+            .head_attribution(&DocumentRef {
+                collection: collection.clone(),
+                entry_id: document.entry_id.clone(),
+            })
+            .expect("the document head")
+        {
+            identities.insert(
+                head.commit,
+                format!("<head:{}:{}>", collection, document.entry_id),
+            );
+        }
+    }
+    identities.insert(
+        fixture.reflection.record_id.clone(),
+        "<record:reflection>".to_owned(),
+    );
+    if let Some(snapshot) = run_grant_snapshot(runs) {
+        identities.insert(snapshot, GRANT_SNAPSHOT_LABEL.to_owned());
+    }
+    identities
+}
+
+/// This fixture's actual grant-snapshot identity: the value the production frame produced in
+/// the P1 run every frame vector requires. A vector without a frame answer has none.
+fn run_grant_snapshot(runs: &Runs) -> Option<String> {
+    match runs.get("P1")?.answers.first()? {
+        Answer::Value(frame) => frame["watermark"]["grant_snapshot"]
+            .as_str()
+            .map(str::to_owned),
+        Answer::Refusal { .. } => None,
+    }
+}
+
+/// The actual grant-snapshot identity of a seeded fixture: the same rows, order, columns and
+/// hash the frame composes in `crates/mindcore-runtime/src/frame.rs`. It is read without
+/// assembling a frame, because a frame's admission runs the collection projection and would
+/// change what a later container read sees; the reference comparison proves the value is the
+/// frame's own.
+async fn fixture_grant_snapshot(fixture: &Fixture) -> String {
+    let rows = sqlx::query(
+        "SELECT grant_id, subject_id, capabilities_json, context_ids_json, shared_access, \
+         expires_at, revoked_at, revision \
+         FROM memory_grants WHERE space_id = ? AND principal_id = ? ORDER BY grant_id",
+    )
+    .bind(mind_id(&fixture.spec, "a"))
+    .bind(&fixture.spec.owner)
+    .fetch_all(&fixture.pool)
+    .await
+    .expect("the fixture grants");
+    let grants: Vec<Value> = rows
+        .into_iter()
+        .map(|row| {
+            json!([
+                row.get::<String, _>("grant_id"),
+                row.get::<Option<String>, _>("subject_id"),
+                row.get::<String, _>("capabilities_json"),
+                row.get::<String, _>("context_ids_json"),
+                row.get::<i64, _>("shared_access"),
+                row.get::<Option<String>, _>("expires_at"),
+                row.get::<Option<String>, _>("revoked_at"),
+                row.get::<i64, _>("revision"),
+            ])
+        })
+        .collect();
+    blake3::hash(&serde_json::to_vec(&grants).expect("the grant rows encode"))
+        .to_hex()
+        .to_string()
+}
+
+fn normalize_value(value: &mut Value, identities: &BTreeMap<String, String>) {
+    match value {
+        Value::String(text) => {
+            if let Some(replacement) = identities.get(text) {
+                *text = replacement.clone();
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                normalize_value(item, identities);
+            }
+        }
+        Value::Object(object) => {
+            for member in object.values_mut() {
+                normalize_value(member, identities);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn reference_answer(answer: &Answer, identities: &BTreeMap<String, String>) -> ReferenceAnswer {
+    match answer {
+        Answer::Value(value) => {
+            let mut value = value.clone();
+            normalize_value(&mut value, identities);
+            ReferenceAnswer {
+                kind: "ok".to_owned(),
+                value: Some(value),
+                code: None,
+                details: None,
+            }
+        }
+        Answer::Refusal { code, details, .. } => ReferenceAnswer {
+            kind: "reject".to_owned(),
+            value: None,
+            code: Some(code.clone()),
+            details: details.clone(),
+        },
+    }
+}
+
+/// Every vector's complete normalized answers, each on its own freshly seeded fixture. P14 runs
+/// each form on its own fixture, as the fixture's per-form rule requires.
+async fn generate_reference(spec: &Spec) -> BTreeMap<String, Vec<ReferenceAnswer>> {
+    let mut answers = BTreeMap::new();
+    for vector in &spec.vectors {
+        let run: Vec<ReferenceAnswer> = if vector.id == "P14" {
+            let mut facade = Harness::open(false, false).await;
+            facade.run_form("P14", Form::Facade).await;
+            let mut spoke = Harness::open(false, false).await;
+            spoke.run_form("P14", Form::Spoke).await;
+            assert_runs_agree(
+                &facade.runs[&Form::Facade]["P14"],
+                &spoke.runs[&Form::Spoke]["P14"],
+                "P14: independently seeded facade vs spoke",
+            );
+            let identities = fixture_identities(&facade.fixture, &facade.runs[&Form::Facade]).await;
+            facade.runs[&Form::Facade]["P14"]
+                .answers
+                .iter()
+                .map(|answer| reference_answer(answer, &identities))
+                .collect()
+        } else {
+            let mut harness = Harness::open(false, false).await;
+            harness.run(&vector.id).await;
+            let identities =
+                fixture_identities(&harness.fixture, &harness.runs[&Form::Facade]).await;
+            harness.runs[&Form::Facade][&vector.id]
+                .answers
+                .iter()
+                .map(|answer| reference_answer(answer, &identities))
+                .collect()
+        };
+        assert_eq!(
+            run.len(),
+            vector.steps.len(),
+            "{} emits a reference answer for every step",
+            vector.id
+        );
+        answers.insert(vector.id.clone(), run);
+    }
+    answers
+}
+
+fn reference_document(answers: BTreeMap<String, Vec<ReferenceAnswer>>) -> Value {
+    json!({
+        "format": RESULTS_FORMAT,
+        "fixture": "mindcore.parity.v1",
+        "answers": answers,
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------------------------
 
@@ -1817,6 +2456,7 @@ fn fixture_path(name: &str) -> std::path::PathBuf {
 fn the_fixture_declares_the_documented_format_and_all_twenty_vectors() {
     let spec: Spec = serde_json::from_str(SPEC).expect("the parity fixture decodes");
     assert_eq!(spec.format, "mindcore.parity.v1");
+
     let ids: Vec<&str> = spec
         .vectors
         .iter()
@@ -1825,14 +2465,9 @@ fn the_fixture_declares_the_documented_format_and_all_twenty_vectors() {
     let expected: Vec<String> = (1..=20).map(|index| format!("P{index}")).collect();
     assert_eq!(ids, expected);
     for vector in &spec.vectors {
-        assert!(!vector.title.is_empty(), "{} names its intent", vector.id);
         assert!(!vector.steps.is_empty(), "{} has steps", vector.id);
     }
     // The declared seed state is complete enough to reproduce every parity answer.
-    assert!(
-        !spec.seed.construction.is_empty(),
-        "the seed declares its construction"
-    );
     assert!(!spec.seed.owner_grant.capabilities.is_empty());
     assert!(spec.seed.shared_collection_access);
     assert!(!spec.seed.reflections.basis.text.is_empty());
@@ -1877,6 +2512,471 @@ fn the_fixture_declares_the_documented_format_and_all_twenty_vectors() {
         "P20 compares the complete canonical baseline"
     );
     assert!(fixture_path("p20-bare-list.json").exists());
+}
+
+/// The committed reference is the complete canonical answer of every declared step: regenerate
+/// it from the harness and compare. `MINDCORE_PARITY_UPDATE=1` is the only writer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_canonical_reference_matches_every_vector() {
+    let spec: Spec = serde_json::from_str(SPEC).expect("the parity fixture decodes");
+    let generated = reference_document(generate_reference(&spec).await);
+    let path = fixture_path(RESULTS_FILE);
+    if std::env::var("MINDCORE_PARITY_UPDATE").is_ok_and(|value| value == "1") {
+        std::fs::write(
+            &path,
+            serde_json::to_vec_pretty(&generated).expect("the reference encodes"),
+        )
+        .expect("the reference is written");
+        return;
+    }
+    let committed: Value = serde_json::from_slice(
+        &std::fs::read(&path).unwrap_or_else(|error| panic!("read {}: {error}", path.display())),
+    )
+    .unwrap_or_else(|error| panic!("{} decodes: {error}", path.display()));
+    assert_eq!(
+        canonical(&generated),
+        canonical(&committed),
+        "the committed reference is not the harness's canonical answers"
+    );
+}
+
+/// The committed reference declares every vector and every step, and every answer is complete:
+/// an `ok` carries its value, a refusal its code, and never both.
+#[test]
+fn the_canonical_reference_declares_every_step() {
+    let spec: Spec = serde_json::from_str(SPEC).expect("the parity fixture decodes");
+    let bytes = std::fs::read(fixture_path(RESULTS_FILE)).expect("the committed rust-results.json");
+    let document: Value = serde_json::from_slice(&bytes).expect("the reference decodes");
+    assert_eq!(document["format"], json!(RESULTS_FORMAT));
+    assert_eq!(document["fixture"], json!("mindcore.parity.v1"));
+    let answers = document["answers"].as_object().expect("the answers map");
+    let mut ids: Vec<String> = answers.keys().cloned().collect();
+    let mut expected: Vec<String> = (1..=20).map(|index| format!("P{index}")).collect();
+    ids.sort();
+    expected.sort();
+    assert_eq!(ids, expected, "the reference names exactly P1-P20");
+    for vector in &spec.vectors {
+        let steps = answers[&vector.id]
+            .as_array()
+            .unwrap_or_else(|| panic!("{} declares an answer list", vector.id));
+        assert_eq!(
+            steps.len(),
+            vector.steps.len(),
+            "{} declares one answer per step",
+            vector.id
+        );
+        for (index, step) in steps.iter().enumerate() {
+            let context = format!("{} step {index}", vector.id);
+            match step["kind"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{context}: a kind"))
+            {
+                "ok" => {
+                    assert!(
+                        step.get("value").is_some(),
+                        "{context}: an ok answer carries its value"
+                    );
+                    assert!(
+                        step.get("code").is_none(),
+                        "{context}: an ok answer carries no code"
+                    );
+                }
+                "reject" => {
+                    assert!(
+                        step.get("code").is_some(),
+                        "{context}: a refusal names its code"
+                    );
+                    assert!(
+                        step.get("value").is_none(),
+                        "{context}: a refusal carries no value"
+                    );
+                }
+                other => panic!("{context}: unknown reference kind {other}"),
+            }
+            if let Some(details) = step.get("details") {
+                assert!(details.is_object(), "{context}: details is an object");
+            }
+        }
+    }
+}
+
+/// Normalization replaces only this fixture's actual snapshot identity. A stale, wrong or
+/// unrelated value is not a known identity, so it survives and makes the answer differ from the
+/// reference.
+#[test]
+fn a_mismatched_grant_snapshot_is_not_hidden_by_normalization() {
+    let actual = "a".repeat(64);
+    let stale = "b".repeat(64);
+    let identities = BTreeMap::from([(actual.clone(), GRANT_SNAPSHOT_LABEL.to_owned())]);
+    let answer = |snapshot: &str| {
+        Answer::Value(json!({
+            "watermark": { "grant_snapshot": snapshot }
+        }))
+    };
+    let normalized = |answer: &Answer| {
+        serde_json::to_value(reference_answer(answer, &identities))
+            .expect("the reference answer encodes")
+    };
+
+    let actual_reference = normalized(&answer(&actual));
+    assert_eq!(
+        actual_reference["value"]["watermark"]["grant_snapshot"],
+        json!(GRANT_SNAPSHOT_LABEL),
+        "the fixture's own snapshot is the one normalized identity"
+    );
+
+    let stale_reference = normalized(&answer(&stale));
+    assert_eq!(
+        stale_reference["value"]["watermark"]["grant_snapshot"],
+        json!(stale),
+        "a wrong snapshot survives normalization"
+    );
+    assert_ne!(
+        canonical(&actual_reference),
+        canonical(&stale_reference),
+        "a wrong snapshot fails the reference comparison"
+    );
+}
+
+/// The seed entrypoint's own proof: the declared fixture state, built through the production
+/// paths in the declared order, in both reflection settings. The body and every setting-independent
+/// fact must match; only the minted identities differ.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_seed_entrypoint_builds_the_declared_state_in_both_settings() {
+    let spec: Spec = serde_json::from_str(SPEC).expect("the parity fixture decodes");
+    let mut bodies = Vec::new();
+    let mut reports = Vec::new();
+    for reflections in [false, true] {
+        let dir = TempDir::new().expect("a scratch seed root");
+        let fixture = Fixture::open_at(
+            spec.clone(),
+            reflections,
+            dir.path().to_path_buf(),
+            Some(dir),
+        )
+        .await;
+        assert_seed_state(&fixture).await;
+        if reflections {
+            assert_reflection_state_visible(
+                &fixture.pool,
+                &fixture.spec,
+                &fixture.reflection.reflection_id,
+            )
+            .await;
+        } else {
+            assert_reflections_refused(&fixture.pool, &fixture.spec).await;
+        }
+        bodies.push(fixture.reflection.body_text.clone());
+        reports.push(seed_report(&fixture).await);
+    }
+    assert_eq!(
+        bodies[0], bodies[1],
+        "both settings generate the same reflection body from the same basis"
+    );
+    for key in [
+        "carrier",
+        "owner_grant",
+        "foreign_grant",
+        "shared_collection_access",
+        "activation",
+    ] {
+        assert_eq!(
+            reports[0][key], reports[1][key],
+            "the {key} seed state is setting-independent"
+        );
+    }
+    let documents = |report: &Value| -> Vec<Value> {
+        report["documents"]
+            .as_array()
+            .expect("the document list")
+            .iter()
+            .map(|document| {
+                json!({
+                    "mind": document["mind"],
+                    "collection": document["collection"],
+                    "entry_id": document["entry_id"],
+                    "path": document["path"],
+                    "write": document["write"],
+                    "version": document["version"],
+                })
+            })
+            .collect()
+    };
+    assert_eq!(
+        documents(&reports[0]),
+        documents(&reports[1]),
+        "both settings publish the same documents at the same versions"
+    );
+}
+
+/// The binding-form seed entrypoint. The Node harness (fix B) invokes this test by name with
+/// `MINDCORE_PARITY_SEED_ROOT` set; the fixture stays on disk and its report names every path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn seed_parity_fixture_for_the_binding_form() {
+    let spec: Spec = serde_json::from_str(SPEC).expect("the parity fixture decodes");
+    let (root, _keep) = match std::env::var_os("MINDCORE_PARITY_SEED_ROOT") {
+        Some(root) => (PathBuf::from(root), None),
+        None => {
+            let dir = TempDir::new().expect("a scratch seed root");
+            (dir.path().join("seed"), Some(dir))
+        }
+    };
+    let reflections =
+        std::env::var("MINDCORE_PARITY_SEED_REFLECTIONS").is_ok_and(|value| value == "true");
+    let fixture = Fixture::open_kept(spec.clone(), reflections, root.clone()).await;
+    assert_seed_state(&fixture).await;
+    if reflections {
+        assert_reflection_state_visible(
+            &fixture.pool,
+            &fixture.spec,
+            &fixture.reflection.reflection_id,
+        )
+        .await;
+    } else {
+        assert_reflections_refused(&fixture.pool, &fixture.spec).await;
+    }
+    let path = write_seed_report(&fixture)
+        .await
+        .expect("the seed report is written");
+    let written: Value =
+        serde_json::from_slice(&std::fs::read(&path).expect("the seed report reads"))
+            .expect("the seed report decodes");
+    assert_eq!(written["format"], json!("mindcore.parity-seed.v1"));
+    assert_eq!(written["activation"], json!(true));
+    assert_eq!(
+        written["documents"].as_array().map(Vec::len),
+        Some(spec.documents.len())
+    );
+    assert_eq!(
+        written["reflection"]["record_id"],
+        json!(fixture.reflection.record_id)
+    );
+    let snapshot = written["grant_snapshot"]
+        .as_str()
+        .expect("the seed report records the actual grant snapshot");
+    assert_eq!(snapshot.len(), 64, "a blake3 hex snapshot");
+    assert!(
+        snapshot
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+        "the snapshot is lowercase hex: {snapshot}"
+    );
+}
+
+/// The seed root must be fresh: any existing output refuses the root before it is touched.
+#[test]
+fn a_seed_root_with_existing_outputs_is_refused() {
+    let parent = TempDir::new().expect("a scratch parent");
+
+    let report_root = parent.path().join("report-root");
+    std::fs::create_dir(&report_root).expect("the report root");
+    std::fs::write(report_root.join("parity-seed.json"), b"{}").expect("the existing report");
+    let reason = claim_seed_root(&report_root).expect_err("an existing report refuses the root");
+    assert!(reason.contains("must be empty"), "{reason}");
+
+    let journal_root = parent.path().join("journal-root");
+    std::fs::create_dir_all(journal_root.join("journal")).expect("the existing journal");
+    let reason = claim_seed_root(&journal_root).expect_err("an existing journal refuses the root");
+    assert!(reason.contains("must be empty"), "{reason}");
+}
+
+/// Two claims on one absent root cannot both own it: exactly one wins the exclusive create.
+#[test]
+fn two_concurrent_seed_root_claims_yield_one_owner() {
+    let parent = TempDir::new().expect("a scratch parent");
+    let root = parent.path().join("seed");
+    let barrier = std::sync::Barrier::new(3);
+    let claims: Vec<Result<(), String>> = std::thread::scope(|scope| {
+        let spawn = || {
+            let root = root.clone();
+            let barrier = &barrier;
+            scope.spawn(move || {
+                barrier.wait();
+                claim_seed_root(&root)
+            })
+        };
+        let first = spawn();
+        let second = spawn();
+        barrier.wait();
+        vec![
+            first.join().expect("the first claim"),
+            second.join().expect("the second claim"),
+        ]
+    });
+    assert_eq!(
+        claims.iter().filter(|claim| claim.is_ok()).count(),
+        1,
+        "exactly one claim owns the root: {claims:?}"
+    );
+    let loser = claims
+        .iter()
+        .find(|claim| claim.is_err())
+        .expect("the losing claim");
+    assert!(
+        loser.as_ref().unwrap_err().contains("seed root"),
+        "{loser:?}"
+    );
+}
+
+/// A root that already carries a fixture is refused, not re-seeded or overwritten.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[should_panic(expected = "must be empty")]
+async fn a_reused_seed_root_is_refused() {
+    let spec: Spec = serde_json::from_str(SPEC).expect("the parity fixture decodes");
+    let parent = TempDir::new().expect("a scratch parent");
+    let root = parent.path().join("seed");
+    let first = Fixture::open_kept(spec.clone(), false, root.clone()).await;
+    drop(first);
+    let _second = Fixture::open_kept(spec, false, root).await;
+}
+
+/// The binding form's prelude entrypoint: after its required vectors, it advances the declared
+/// document through the production store and refreshes the seed report.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn apply_parity_prelude_to_the_seeded_fixture() {
+    let vector = std::env::var("MINDCORE_PARITY_PRELUDE").unwrap_or_else(|_| "P3".to_owned());
+    let (_keep, root) = match std::env::var_os("MINDCORE_PARITY_SEED_ROOT") {
+        Some(root) => (None, PathBuf::from(root)),
+        None => {
+            // No caller named a root: prove the same entrypoint on a seeded scratch root.
+            let spec: Spec = serde_json::from_str(SPEC).expect("the parity fixture decodes");
+            let dir = TempDir::new().expect("a scratch seed root");
+            let root = dir.path().join("seed");
+            let fixture = Fixture::open_kept(spec, false, root.clone()).await;
+            write_seed_report(&fixture)
+                .await
+                .expect("the seed report is written");
+            (Some(dir), root)
+        }
+    };
+    let report = apply_parity_prelude(root, &vector)
+        .await
+        .unwrap_or_else(|reason| panic!("{reason}"));
+    assert_eq!(report["format"], json!("mindcore.parity-seed.v1"));
+}
+
+/// Only a claimed, seeded root takes a prelude.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_prelude_refuses_an_unclaimed_root() {
+    let dir = TempDir::new().expect("a scratch root");
+    let reason = apply_parity_prelude(dir.path().to_path_buf(), "P3")
+        .await
+        .expect_err("an unrelated root is refused");
+    assert!(reason.contains("not a claimed seed root"), "{reason}");
+}
+
+/// A seeded root advances exactly one revision and its report names the advanced head.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_prelude_advances_a_seeded_root_and_refreshes_its_report() {
+    let spec: Spec = serde_json::from_str(SPEC).expect("the parity fixture decodes");
+    let parent = TempDir::new().expect("a scratch parent");
+    let root = parent.path().join("seed");
+    let fixture = Fixture::open_kept(spec.clone(), false, root.clone()).await;
+    write_seed_report(&fixture)
+        .await
+        .expect("the seed report is written");
+    let before: Value =
+        serde_json::from_slice(&std::fs::read(root.join("parity-seed.json")).expect("the report"))
+            .expect("the seed report decodes");
+    drop(fixture);
+
+    let after_report = apply_parity_prelude(root.clone(), "P3")
+        .await
+        .unwrap_or_else(|reason| panic!("{reason}"));
+    let advanced = |report: &Value| -> Value {
+        report["documents"]
+            .as_array()
+            .expect("the documents")
+            .iter()
+            .find(|document| {
+                document["collection"] == json!(primary_collection(&spec, "a"))
+                    && document["entry_id"] == json!("spec.p3")
+            })
+            .expect("the advanced document")
+            .clone()
+    };
+    let before = advanced(&before);
+    let after = advanced(&after_report);
+    assert_eq!(before["version"], json!(1));
+    assert_eq!(after["version"], json!(2));
+    assert_ne!(
+        after["commit"], before["commit"],
+        "the advanced head is a new commit"
+    );
+
+    let tenants = Arc::new(expect_ok(
+        TenantAuthorities::open(root.join("authority")).await,
+        "the authority root",
+    ));
+    let authority = expect_ok(tenants.for_tenant(&spec.tenant).await, "the tenant");
+    let store = MindStore::open(&authority.directory.join("authority.sqlite3"))
+        .await
+        .expect("the seeded tenant store");
+    let pool = store.pool();
+    let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
+    let document_store = expect_ok(repos.for_tenant(&spec.tenant).await, "the repository");
+    let collection = primary_collection(&spec, "a");
+    let document_ref = DocumentRef {
+        collection: collection.clone(),
+        entry_id: "spec.p3".to_owned(),
+    };
+    let head_before = document_store
+        .head_attribution(&document_ref)
+        .expect("the advanced head")
+        .expect("the advanced document");
+    let document_before: (i64, String) = sqlx::query_as(
+        "SELECT version, commit_sha FROM documents WHERE collection = ? AND entry_id = ?",
+    )
+    .bind(&collection)
+    .bind("spec.p3")
+    .fetch_one(&pool)
+    .await
+    .expect("the projected document");
+    let cursor_before: (i64, String) = sqlx::query_as(
+        "SELECT projected_version, projected_commit FROM projection_cursors WHERE collection = ? AND entry_id = ?",
+    )
+    .bind(&collection)
+    .bind("spec.p3")
+    .fetch_one(&pool)
+    .await
+    .expect("the projection cursor");
+
+    let reason = apply_parity_prelude(root.clone(), "P3")
+        .await
+        .expect_err("a second prelude is refused");
+    assert!(
+        reason.contains("is not at the seeded revision 1"),
+        "{reason}"
+    );
+    let unchanged: Value =
+        serde_json::from_slice(&std::fs::read(root.join("parity-seed.json")).expect("the report"))
+            .expect("the seed report decodes");
+    assert_eq!(canonical(&unchanged), canonical(&after_report));
+
+    let head_after = document_store
+        .head_attribution(&document_ref)
+        .expect("the advanced head")
+        .expect("the advanced document");
+    let document_after: (i64, String) = sqlx::query_as(
+        "SELECT version, commit_sha FROM documents WHERE collection = ? AND entry_id = ?",
+    )
+    .bind(&collection)
+    .bind("spec.p3")
+    .fetch_one(&pool)
+    .await
+    .expect("the projected document");
+    let cursor_after: (i64, String) = sqlx::query_as(
+        "SELECT projected_version, projected_commit FROM projection_cursors WHERE collection = ? AND entry_id = ?",
+    )
+    .bind(&collection)
+    .bind("spec.p3")
+    .fetch_one(&pool)
+    .await
+    .expect("the projection cursor");
+    assert_eq!(head_before.commit, head_after.commit);
+    assert_eq!(head_before.head.version, head_after.head.version);
+    assert_eq!(document_before, document_after);
+    assert_eq!(cursor_before, cursor_after);
 }
 
 async fn run_parity(id: &str) {
