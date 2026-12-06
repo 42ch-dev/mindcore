@@ -1119,7 +1119,7 @@ async fn apply_parity_prelude(root: PathBuf, vector_id: &str) -> Result<Value, S
         .map_err(|error| format!("the seeded tenant store: {error}"))?;
     let pool = store.pool();
     let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
-    if let Err(error) = advance_document(
+    advance_document(
         &pool,
         &repos,
         &spec,
@@ -1128,10 +1128,7 @@ async fn apply_parity_prelude(root: PathBuf, vector_id: &str) -> Result<Value, S
         &prelude.path,
         &prelude.body,
     )
-    .await
-    {
-        return Err(error);
-    }
+    .await?;
 
     let document_store = expect_ok(repos.for_tenant(&spec.tenant).await, "the repository");
     let head = document_store
