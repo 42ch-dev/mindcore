@@ -10505,59 +10505,173 @@ async fn m25_p12_surface(serve: &MindcoreServe) -> MindcoreSurface {
     surface(serve, serve_faces).await
 }
 
-/// One typed-port answer as the exact body bytes: the entry's own serialization, or the
-/// refusal's `code`/`message`/`details` object.
-fn m25_port_answer<T: serde::Serialize>(result: SpokeResult<T>) -> Vec<u8> {
-    match result {
-        SpokeResult::Ok(value) => serde_json::to_vec(&value).expect("the answer serializes"),
-        SpokeResult::Reject(reject) => m25_reject_body(&reject),
+/// The end (exclusive) of the JSON value starting at `start`.
+fn m25_value_end(frame: &[u8], start: usize) -> usize {
+    let mut index = start;
+    while matches!(frame.get(index), Some(b' ' | b'\t')) {
+        index += 1;
+    }
+    match frame.get(index) {
+        Some(b'"') => {
+            index += 1;
+            let mut escaped = false;
+            while let Some(byte) = frame.get(index) {
+                if escaped {
+                    escaped = false;
+                } else if *byte == b'\\' {
+                    escaped = true;
+                } else if *byte == b'"' {
+                    return index + 1;
+                }
+                index += 1;
+            }
+            panic!("the string closes");
+        }
+        Some(b'{') | Some(b'[') => {
+            let mut depth = 0i32;
+            let mut in_string = false;
+            let mut escaped = false;
+            while let Some(byte) = frame.get(index) {
+                if in_string {
+                    if escaped {
+                        escaped = false;
+                    } else if *byte == b'\\' {
+                        escaped = true;
+                    } else if *byte == b'"' {
+                        in_string = false;
+                    }
+                } else {
+                    match *byte {
+                        b'"' => in_string = true,
+                        b'{' | b'[' => depth += 1,
+                        b'}' | b']' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                return index + 1;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                index += 1;
+            }
+            panic!("the value closes");
+        }
+        _ => {
+            while let Some(byte) = frame.get(index) {
+                if matches!(*byte, b',' | b'}' | b']' | b' ' | b'\t') {
+                    break;
+                }
+                index += 1;
+            }
+            index
+        }
     }
 }
 
-/// A successful typed-port answer with the one volatile member removed: the write receipt's
-/// `commit` is a Git object id and changes with the fixture's wall clock, so it is excluded from
-/// the golden like the envelope's own request id and signature. Every other byte stays as
-/// serialized.
-fn m25_stable_port_answer(result: SpokeResult<KnowledgeEntry>) -> Vec<u8> {
-    let mut body = m25_port_answer(result);
-    const KEY: &[u8] = b"\"commit\":\"";
-    if let Some(start) = body.windows(KEY.len()).position(|window| window == KEY) {
-        let value_start = start + KEY.len();
-        let value_end = body[value_start..]
-            .iter()
-            .position(|byte| *byte == b'"')
-            .map(|offset| value_start + offset)
-            .expect("the commit id closes");
-        let mut end = value_end + 1;
-        if body.get(end) == Some(&b',') {
-            end += 1;
-        } else if start > 0 && body[start - 1] == b',' {
-            body.drain(start - 1..end);
-            return body;
+/// The key start and value start of one top-level member of the object at `object_start`.
+fn m25_member(frame: &[u8], object_start: usize, key: &str) -> Option<(usize, usize)> {
+    let mut index = object_start;
+    while matches!(frame.get(index), Some(b' ' | b'\t')) {
+        index += 1;
+    }
+    assert_eq!(
+        frame.get(index),
+        Some(&b'{'),
+        "the member owner is an object"
+    );
+    index += 1;
+    loop {
+        while matches!(frame.get(index), Some(b' ' | b'\t')) {
+            index += 1;
         }
+        if frame.get(index) == Some(&b'}') {
+            return None;
+        }
+        assert_eq!(frame.get(index), Some(&b'"'), "the member name is a string");
+        let key_start = index;
+        let key_end = m25_value_end(frame, key_start);
+        index = key_end;
+        while matches!(frame.get(index), Some(b' ' | b'\t')) {
+            index += 1;
+        }
+        assert_eq!(frame.get(index), Some(&b':'), "the member has a value");
+        index += 1;
+        while matches!(frame.get(index), Some(b' ' | b'\t')) {
+            index += 1;
+        }
+        let value_start = index;
+        if &frame[key_start + 1..key_end - 1] == key.as_bytes() {
+            return Some((key_start, value_start));
+        }
+        index = m25_value_end(frame, value_start);
+        while matches!(frame.get(index), Some(b' ' | b'\t')) {
+            index += 1;
+        }
+        match frame.get(index) {
+            Some(b',') => index += 1,
+            Some(b'}') => return None,
+            other => panic!("unexpected member separator {other:?}"),
+        }
+    }
+}
+
+/// Remove exactly `extensions.mindcore.write_receipt.outcomes[*].commit` members from an answer
+/// body. The path is walked member by member; no other `commit` spelling is touched and every
+/// other byte stays as received.
+fn m25_strip_receipt_commits(mut body: Vec<u8>) -> Vec<u8> {
+    let Some((_, extensions)) = m25_member(&body, 0, "extensions") else {
+        return body;
+    };
+    let Some((_, mindcore)) = m25_member(&body, extensions, "mindcore") else {
+        return body;
+    };
+    let Some((_, write_receipt)) = m25_member(&body, mindcore, "write_receipt") else {
+        return body;
+    };
+    let Some((_, outcomes)) = m25_member(&body, write_receipt, "outcomes") else {
+        return body;
+    };
+    let array_end = m25_value_end(&body, outcomes);
+    let mut ranges = Vec::new();
+    let mut element = outcomes + 1;
+    while element < array_end {
+        while matches!(body.get(element), Some(b' ' | b'\t')) {
+            element += 1;
+        }
+        if body.get(element) == Some(&b']') {
+            break;
+        }
+        if let Some((key_start, value_start)) = m25_member(&body, element, "commit") {
+            let value_end = m25_value_end(&body, value_start);
+            let mut end = value_end;
+            if body.get(end) == Some(&b',') {
+                end += 1;
+            } else if key_start > 0 && body[key_start - 1] == b',' {
+                ranges.push((key_start - 1, end));
+                element = m25_value_end(&body, element);
+                while matches!(body.get(element), Some(b' ' | b'\t')) {
+                    element += 1;
+                }
+                if body.get(element) == Some(&b',') {
+                    element += 1;
+                }
+                continue;
+            }
+            ranges.push((key_start, end));
+        }
+        element = m25_value_end(&body, element);
+        while matches!(body.get(element), Some(b' ' | b'\t')) {
+            element += 1;
+        }
+        if body.get(element) == Some(&b',') {
+            element += 1;
+        }
+    }
+    for (start, end) in ranges.into_iter().rev() {
         body.drain(start..end);
     }
     body
-}
-
-/// A typed refusal as the error body a peer receives.
-fn m25_reject_body(reject: &SpokeReject) -> Vec<u8> {
-    let mut body = serde_json::Map::new();
-    body.insert(
-        "code".to_owned(),
-        serde_json::Value::String(reject.code.as_str().to_owned()),
-    );
-    body.insert(
-        "message".to_owned(),
-        serde_json::Value::String(reject.message.clone()),
-    );
-    if let Some(details) = &reject.details {
-        body.insert(
-            "details".to_owned(),
-            serde_json::Value::Object(details.clone()),
-        );
-    }
-    serde_json::to_vec(&serde_json::Value::Object(body)).expect("the refusal body serializes")
 }
 
 /// Publish one document into a collection and write its disclosure record.
@@ -10965,11 +11079,123 @@ async fn the_retained_rows_keep_their_frozen_1a036ae_bytes() {
     drop(serve);
     drop(_dir);
 
-    // V34: the per-document version fence. Driven at the split port the wire put delegates to,
-    // below SPOKE 0.20's responder pre-read: the responder evaluates the caller's expected base
-    // against the served entry first, so a wire put answers the row-path STORED_REVISION_STALE
-    // and never reaches the gate. D and E stand at version 1; the first put moves D to 2, the
-    // repeated put under a fresh request id is stale, and E's own put still moves to 2.
+    // V34: the per-document version fence on the signed wire. D and E stand at version 1; the
+    // first put moves D to 2, the repeated put under a fresh request id is the responder's own
+    // STORED_REVISION_STALE, and E's own put still moves to 2. The three answers are the raw
+    // answer-envelope bodies; only the receipt's volatile outcome commit id is stripped, by the
+    // exact `extensions.mindcore.write_receipt.outcomes[*].commit` path.
+    let fixture = Fixture::open().await;
+    expect_ok(
+        mindcore_sqlite::entry::activate(&fixture.store.pool()).await,
+        "activate the tenant",
+    );
+    let (_dir, serve) = fixture.serve();
+    let surface = knowledge_surface(&serve, principal_admission()).await;
+    let session = connect(&surface, &M25_RETAINED_CAPABILITIES).await;
+    session.wire.drain();
+    session.wire.drain_sent();
+    for (entry_id, request_id, body) in [
+        ("spec.d", "req-m25-doc-d", M25_FENCE_D_ONE),
+        ("spec.e", "req-m25-doc-e", M25_FENCE_E_ONE),
+    ] {
+        expect_ok(
+            session
+                .adapter
+                .put_knowledge_entry_in_scope(
+                    m25_gate_document(entry_id, request_id, body),
+                    None,
+                    Some(&request_scope(SPACE, None)),
+                )
+                .await,
+            "the fence fixture's version-one document",
+        );
+        m25_take_answer(&session, "V34 setup");
+        session.wire.drain_sent();
+    }
+
+    let fence_write = session
+        .adapter
+        .put_knowledge_entry_in_scope(
+            m25_gate_document("spec.d", "req-m25-v34-write", M25_FENCE_D_TWO),
+            Some(1),
+            Some(&request_scope(SPACE, None)),
+        )
+        .await;
+    let write_body = m25_strip_receipt_commits(m25_take_answer(&session, "V34 write"));
+    let write_value: Value =
+        serde_json::from_slice(&write_body).expect("V34's write answer is JSON");
+    assert_eq!(
+        write_value["revision"],
+        json!(2),
+        "V34: D moves to version 2"
+    );
+    assert_eq!(
+        write_value.pointer("/extensions/mindcore/write_receipt/state"),
+        Some(&json!("committed")),
+        "V34: the write receipt is committed"
+    );
+    expect_ok(fence_write, "V34's wire write");
+    m25_assert_golden("v34-fence-write.json", &write_body, "V34's fence write");
+
+    let fence_stale = session
+        .adapter
+        .put_knowledge_entry_in_scope(
+            m25_gate_document("spec.d", "req-m25-v34-stale", M25_FENCE_D_TWO),
+            Some(1),
+            Some(&request_scope(SPACE, None)),
+        )
+        .await;
+    let stale_body = m25_strip_receipt_commits(m25_take_answer(&session, "V34 stale"));
+    let stale_reject = expect_reject(fence_stale, "V34's stale wire put");
+    assert_eq!(stale_reject.code, SpokeRejectCode::StoredRevisionStale);
+    assert_eq!(
+        stale_reject.message,
+        "Store revision 2 does not match expected base 1"
+    );
+    let details = stale_reject
+        .details
+        .as_ref()
+        .expect("V34: the stale refusal names the revisions");
+    assert_eq!(details.get("entry_id"), Some(&json!("spec.d")));
+    assert_eq!(details.get("expectedBaseRevision"), Some(&json!(1)));
+    assert_eq!(details.get("storeRevision"), Some(&json!(2)));
+    assert!(
+        !stale_body
+            .windows(b"write_receipt".len())
+            .any(|window| window == b"write_receipt"),
+        "V34: a stale refusal carries no write receipt"
+    );
+    m25_assert_golden("v34-fence-stale.json", &stale_body, "V34's stale fence");
+
+    let fence_sibling = session
+        .adapter
+        .put_knowledge_entry_in_scope(
+            m25_gate_document("spec.e", "req-m25-v34-sibling", M25_FENCE_E_TWO),
+            Some(1),
+            Some(&request_scope(SPACE, None)),
+        )
+        .await;
+    let sibling_body = m25_strip_receipt_commits(m25_take_answer(&session, "V34 sibling"));
+    let sibling_value: Value =
+        serde_json::from_slice(&sibling_body).expect("V34's sibling answer is JSON");
+    assert_eq!(
+        sibling_value["revision"],
+        json!(2),
+        "V34: E moves to version 2; D's write did not move E's fence"
+    );
+    expect_ok(fence_sibling, "V34's wire sibling write");
+    m25_assert_golden(
+        "v34-fence-sibling.json",
+        &sibling_body,
+        "V34's sibling write",
+    );
+}
+
+/// Supplemental unit invariant: V34's golden is the signed wire answer, which is the responder's
+/// pre-read `STORED_REVISION_STALE` on the repeated put. This test keeps the write gate's own
+/// `REVISION_CONFLICT` covered directly, without making it a conformance golden.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_write_gate_names_both_versions_of_the_document_fence() {
     let fixture = Fixture::open().await;
     expect_ok(
         mindcore_sqlite::entry::activate(&fixture.store.pool()).await,
@@ -10984,12 +11210,12 @@ async fn the_retained_rows_keep_their_frozen_1a036ae_bytes() {
         routed,
         Arc::clone(&repos),
     );
-    let mut fence_scope = request_scope(SPACE, None);
-    mindcore_sqlite::bind_caller(&mut fence_scope, PRINCIPAL, TENANT, M25_SESSION);
+    let mut scope = request_scope(SPACE, None);
+    mindcore_sqlite::bind_caller(&mut scope, PRINCIPAL, TENANT, M25_SESSION);
     let put = |entry: KnowledgeEntry, base: Option<u64>| {
         <mindcore_spoke::entry::split::SplitKnowledgePort as spoke_operations::ScopedKnowledgePort>::put_scoped_knowledge_entry(
             &split,
-            &fence_scope,
+            &scope,
             entry,
             base,
         )
@@ -11004,66 +11230,39 @@ async fn the_retained_rows_keep_their_frozen_1a036ae_bytes() {
         );
     }
 
-    let fence_write = put(
-        m25_gate_document("spec.d", "req-m25-v34-write", M25_FENCE_D_TWO),
-        Some(1),
-    )
-    .await;
-    let write_body = m25_stable_port_answer(fence_write.clone());
-    let write_value: Value =
-        serde_json::from_slice(&write_body).expect("V34's write answer is JSON");
-    assert_eq!(
-        write_value["revision"],
-        json!(2),
-        "V34: D moves to version 2"
+    let written = expect_ok(
+        put(
+            m25_gate_document("spec.d", "req-m25-gate-write", M25_FENCE_D_TWO),
+            Some(1),
+        )
+        .await,
+        "the gate's version-two write",
     );
-    assert_eq!(
-        write_value.pointer("/extensions/mindcore/write_receipt/state"),
-        Some(&json!("committed")),
-        "V34: the write receipt is committed"
+    assert_eq!(written.revision, Some(2));
+    let stale = expect_reject(
+        put(
+            m25_gate_document("spec.d", "req-m25-gate-stale", M25_FENCE_D_TWO),
+            Some(1),
+        )
+        .await,
+        "the gate's stale fence",
     );
-    m25_assert_golden("v34-fence-write.json", &write_body, "V34's fence write");
-
-    let fence_stale = put(
-        m25_gate_document("spec.d", "req-m25-v34-stale", M25_FENCE_D_TWO),
-        Some(1),
-    )
-    .await;
-    let stale_body = m25_stable_port_answer(fence_stale.clone());
-    let stale_reject = expect_reject(fence_stale, "V34's stale fence");
-    assert_eq!(stale_reject.code, SpokeRejectCode::RevisionConflict);
-    assert_eq!(stale_reject.message, "wren/spec.d is at version 2, not 1");
-    let details = stale_reject
+    assert_eq!(stale.code, SpokeRejectCode::RevisionConflict);
+    assert_eq!(stale.message, "wren/spec.d is at version 2, not 1");
+    let details = stale
         .details
         .as_ref()
-        .expect("V34: the fence names both versions");
+        .expect("the gate's fence names both versions");
     assert_eq!(details.get("document"), Some(&json!("wren/spec.d")));
     assert_eq!(details.get("declared_version"), Some(&json!(1)));
     assert_eq!(details.get("current_version"), Some(&json!(2)));
-    assert!(
-        !stale_body
-            .windows(b"write_receipt".len())
-            .any(|window| window == b"write_receipt"),
-        "V34: a stale refusal carries no write receipt"
+    let sibling = expect_ok(
+        put(
+            m25_gate_document("spec.e", "req-m25-gate-sibling", M25_FENCE_E_TWO),
+            Some(1),
+        )
+        .await,
+        "the sibling's version-two write",
     );
-    m25_assert_golden("v34-fence-stale.json", &stale_body, "V34's stale fence");
-
-    let fence_sibling = put(
-        m25_gate_document("spec.e", "req-m25-v34-sibling", M25_FENCE_E_TWO),
-        Some(1),
-    )
-    .await;
-    let sibling_body = m25_stable_port_answer(fence_sibling.clone());
-    let sibling_value: Value =
-        serde_json::from_slice(&sibling_body).expect("V34's sibling answer is JSON");
-    assert_eq!(
-        sibling_value["revision"],
-        json!(2),
-        "V34: E moves to version 2; D's write did not move E's fence"
-    );
-    m25_assert_golden(
-        "v34-fence-sibling.json",
-        &sibling_body,
-        "V34's sibling write",
-    );
+    assert_eq!(sibling.revision, Some(2));
 }
