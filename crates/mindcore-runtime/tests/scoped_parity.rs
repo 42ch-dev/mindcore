@@ -1,0 +1,1407 @@
+//! M25 wp2 three-form parity: the shared P1–P20 vectors on the in-process facade and the
+//! composed SPOKE responder, plus the generated-type round trips of the wp1 conformance
+//! vectors (V1–V4, V21).
+//!
+//! The fixture set is `tests/fixtures/m25/parity/vectors.json`; its README is the format
+//! contract the Node slice will read. This harness seeds the described tenant, drives both
+//! forms over one fixture database and asserts, per step, that the answers agree after
+//! canonical encoding and that the vector's own expectation holds. Frame vectors also run
+//! under `reflections = true`, with `frame_tool::assemble(…, true, …)` as the third form, so
+//! the facade cannot silently diverge from the served tool.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+
+use ed25519_dalek::SigningKey;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tempfile::TempDir;
+
+use mindcore_base::boundary::CallerId;
+use mindcore_base::ids::MindId;
+use mindcore_knowledge::standard_id::encode as encode_id;
+use mindcore_runtime::scoped_read::{write_receipt_value, ContainerAfter};
+use mindcore_runtime::tools::{
+    ASSEMBLE_MIND_FRAME, DELETE_KNOWLEDGE_DOCUMENT, KNOWLEDGE_HISTORY_GET, KNOWLEDGE_WRITE_RECEIPT,
+    READ_CONTAINER_VIEW,
+};
+use mindcore_runtime::{
+    frame_tool, Mind, MindcoreServe, MindcoreSurface, ScopedKnowledge, ServeFaces,
+    SessionNegotiation,
+};
+use mindcore_spi::knowledge::{DocumentRef, DocumentStore, StageRequest};
+use mindcore_spoke::carrier::{self, ViewLayer};
+use mindcore_spoke::entry::catchup::catch_up_collection;
+use mindcore_spoke::entry::TenantRepos;
+use mindcore_spoke::{MemoryAdapter, MindKnowledgePort};
+use mindcore_sqlite::minds::{knowledge_collection_of, CreateMind};
+use mindcore_sqlite::{
+    bind_caller, write_entry, MindStore, RoutedKnowledgeStore, TenantAuthorities,
+};
+use spoke_connect::core::derive_peer_id_from_ed25519_pubkey;
+use spoke_connect::remote::{
+    connect_remote_adapter, connect_responder, loopback_transport_pair, ConnectResponder,
+    ConnectResponderOptions, MemoryAdmission, RemoteAdapter, RemoteAdapterOptions,
+    RemoteAdapterState, RemoteIdentity,
+};
+use spoke_operations::{
+    spoke_ok, KnowledgeQueryPort, ScopedKnowledgePort, SpokeReject, SpokeRejectCode, SpokeResult,
+};
+use spoke_schemas::{
+    AssembleResponse, HostCapabilityManifest, KnowledgeHydrateRequest, KnowledgeHydrateResponse,
+    KnowledgeViewEntry, KnowledgeViewRequest, Principal, Scope,
+};
+
+const SPEC: &str = include_str!("fixtures/m25/parity/vectors.json");
+const CONFORMANCE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../mindcore-spoke/tests/fixtures/m25/conformance"
+);
+const DIALER_SEED: [u8; 32] = [0x31u8; 32];
+/// The knowledge flags and every tool the parity vectors invoke.
+const DIALER_CAPABILITIES: [&str; 8] = [
+    "spoke-knowledge",
+    "spoke-knowledge-scoped",
+    "spoke-knowledge-view",
+    "tools.mindcore.assemble_mind_frame",
+    "tools.mindcore.read_container_view",
+    "tools.mindcore.knowledge_history_get",
+    "tools.mindcore.delete_knowledge_document",
+    "tools.mindcore.knowledge_write_receipt",
+];
+const RESPONDER_SEED: [u8; 32] = [0xB4u8; 32];
+const SESSION: &str = "1733020800000000000-parity";
+
+// ---------------------------------------------------------------------------------------------
+// The fixture format
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize)]
+struct Spec {
+    format: String,
+    description: String,
+    now: String,
+    tenant: String,
+    owner: String,
+    subject: String,
+    foreign_owner: String,
+    shared_collection: String,
+    minds: BTreeMap<String, String>,
+    documents: Vec<DocumentSpec>,
+    vectors: Vec<Vector>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct DocumentSpec {
+    mind: String,
+    collection: String,
+    entry_id: String,
+    body: String,
+    #[serde(default = "direct_write")]
+    write: String,
+}
+
+fn direct_write() -> String {
+    "direct".to_owned()
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct Vector {
+    id: String,
+    title: String,
+    #[serde(default)]
+    requires: Vec<String>,
+    steps: Vec<Step>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct Step {
+    op: String,
+    #[serde(default = "default_mind")]
+    mind: String,
+    #[serde(default)]
+    args: Value,
+    #[serde(rename = "argsChecks", default)]
+    args_checks: BTreeMap<String, Value>,
+    #[serde(default)]
+    expect: Option<Expectation>,
+}
+
+fn default_mind() -> String {
+    "a".to_owned()
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct Expectation {
+    kind: String,
+    #[serde(default)]
+    canonical: Option<Value>,
+    #[serde(rename = "sameAs", default)]
+    same_as: Option<String>,
+    #[serde(default)]
+    ignore: Vec<String>,
+    #[serde(default)]
+    checks: BTreeMap<String, Value>,
+    #[serde(default)]
+    excludes: Option<String>,
+    #[serde(default)]
+    code: Option<String>,
+    #[serde(default)]
+    details: Option<Value>,
+    #[serde(rename = "detailsAbsent", default)]
+    details_absent: bool,
+    #[serde(rename = "messagePrefix", default)]
+    message_prefix: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+enum Answer {
+    Value(Value),
+    Refusal {
+        code: String,
+        message: String,
+        details: Option<Value>,
+    },
+}
+
+impl Answer {
+    fn from(result: SpokeResult<Value>) -> Self {
+        match result {
+            SpokeResult::Ok(value) => Self::Value(value),
+            SpokeResult::Reject(reject) => Self::Refusal {
+                code: reject.code.as_str().to_owned(),
+                message: reject.message,
+                details: reject.details.map(Value::Object),
+            },
+        }
+    }
+
+    fn value(&self) -> &Value {
+        match self {
+            Self::Value(value) => value,
+            Self::Refusal { code, .. } => panic!("expected a value, got the {code} refusal"),
+        }
+    }
+
+    fn canonical(&self) -> String {
+        match self {
+            Self::Value(value) => canonical(value),
+            Self::Refusal { .. } => panic!("a refusal has no canonical value"),
+        }
+    }
+}
+
+fn canonical(value: &Value) -> String {
+    serde_json::to_string(value).expect("a JSON value encodes canonically")
+}
+
+/// `details` compared canonically, `None` as JSON null so absent and null stay distinct.
+fn canonical_details(details: &Option<Value>) -> String {
+    match details {
+        Some(details) => canonical(details),
+        None => "null".to_owned(),
+    }
+}
+
+fn expect_ok<T>(result: SpokeResult<T>, context: &str) -> T {
+    match result {
+        SpokeResult::Ok(value) => value,
+        SpokeResult::Reject(reject) => panic!("{context}: {reject:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tokens
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Default, Clone)]
+struct VectorRun {
+    args: Vec<Value>,
+    answers: Vec<Answer>,
+}
+
+type Runs = HashMap<String, VectorRun>;
+
+/// Resolve every token in `value` against the runs of one form. `current` is the vector being
+/// executed, whose earlier steps are visible to later ones.
+fn resolve(spec: &Spec, runs: &Runs, value: &Value) -> Value {
+    match value {
+        Value::Array(items) => {
+            Value::Array(items.iter().map(|item| resolve(spec, runs, item)).collect())
+        }
+        Value::Object(object) if object.len() == 1 => {
+            let (token, argument) = object.iter().next().expect("one member");
+            match token.as_str() {
+                "$mind" => json!(mind_id(spec, argument.as_str().expect("a logical mind"))),
+                "$primary" => json!(primary_collection(
+                    spec,
+                    argument.as_str().expect("a logical mind")
+                )),
+                "$shared" => json!(spec.shared_collection),
+                "$subject" => json!(spec.subject),
+                "$now" => json!(spec.now),
+                "$v1" => {
+                    let pair = argument.as_array().expect("a [mind, entry] pair");
+                    let mind = pair[0].as_str().expect("the logical mind");
+                    let entry = pair[1].as_str().expect("the local entry id");
+                    json!(encode_id(&mind_id(spec, mind), entry).expect("an encodable identity"))
+                }
+                "$args" => {
+                    let object = argument.as_object().expect("$args takes an object");
+                    let vector = object["vector"].as_str().expect("the source vector");
+                    let mut base = runs
+                        .get(vector)
+                        .and_then(|run| run.args.first())
+                        .cloned()
+                        .unwrap_or_else(|| panic!("$args needs {vector}'s resolved arguments"));
+                    if let Some(set) = object.get("set").and_then(Value::as_object) {
+                        for (key, value) in set {
+                            base[key] = resolve(spec, runs, value);
+                        }
+                    }
+                    base
+                }
+                "$ref" => {
+                    let object = argument.as_object().expect("$ref takes an object");
+                    let vector = object["vector"].as_str().expect("the source vector");
+                    let step = object.get("step").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    let path = object.get("path").and_then(Value::as_str).unwrap_or("");
+                    let run = runs
+                        .get(vector)
+                        .unwrap_or_else(|| panic!("$ref needs {vector} to have run"));
+                    let answer = run
+                        .answers
+                        .get(step)
+                        .unwrap_or_else(|| panic!("$ref needs {vector}'s step {step} to have run"));
+                    let mut target = answer
+                        .value()
+                        .pointer(path)
+                        .unwrap_or_else(|| panic!("$ref path {path} names nothing"))
+                        .clone();
+                    if let Some(set) = object.get("set").and_then(Value::as_object) {
+                        let object = target
+                            .as_object_mut()
+                            .unwrap_or_else(|| panic!("$ref path {path} names no object"));
+                        for (key, value) in set {
+                            object.insert(key.clone(), resolve(spec, runs, value));
+                        }
+                    }
+                    target
+                }
+                _ => Value::Object(
+                    object
+                        .iter()
+                        .map(|(key, value)| (key.clone(), resolve(spec, runs, value)))
+                        .collect(),
+                ),
+            }
+        }
+        Value::Object(object) => Value::Object(
+            object
+                .iter()
+                .map(|(key, value)| (key.clone(), resolve(spec, runs, value)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn mind_id(spec: &Spec, key: &str) -> String {
+    spec.minds
+        .get(key)
+        .unwrap_or_else(|| panic!("the fixture declares no Mind {key}"))
+        .clone()
+}
+
+fn primary_collection(spec: &Spec, key: &str) -> String {
+    knowledge_collection_of(&MindId::new(mind_id(spec, key)))
+}
+
+fn scope_of(mind: &str) -> Scope {
+    serde_json::from_value(json!({ "scope_id": mind })).expect("scope JSON")
+}
+
+fn principal_of(spec: &Spec) -> Principal {
+    serde_json::from_value(json!({
+        "principal_id": spec.owner,
+        "extensions": { "mindcore": { "tenant": spec.tenant } },
+    }))
+    .expect("principal JSON")
+}
+
+// ---------------------------------------------------------------------------------------------
+// The fixture
+// ---------------------------------------------------------------------------------------------
+
+struct Fixture {
+    _dir: TempDir,
+    spec: Spec,
+    pool: sqlx::SqlitePool,
+    repos: Arc<TenantRepos>,
+    principal: Principal,
+    minds: Vec<(String, Mind)>,
+    foreign: HashMap<String, Answer>,
+    _surface: MindcoreSurface,
+    session: (Arc<RemoteAdapter>, Arc<ConnectResponder>),
+}
+
+impl Fixture {
+    async fn open(spec: Spec, reflections: bool) -> Self {
+        let dir = TempDir::new().expect("temporary authority root");
+        let tenants = Arc::new(expect_ok(
+            TenantAuthorities::open(dir.path().join("authority")).await,
+            "the authority root",
+        ));
+        let authority = expect_ok(tenants.for_tenant(&spec.tenant).await, "the tenant");
+        let store = MindStore::open(&authority.directory.join("authority.sqlite3"))
+            .await
+            .expect("the tenant store");
+        let pool = store.pool();
+        let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
+        let document_store = expect_ok(repos.for_tenant(&spec.tenant).await, "the repository");
+
+        for (key, owner) in [
+            ("a", spec.owner.as_str()),
+            ("b", spec.owner.as_str()),
+            ("foreign", spec.foreign_owner.as_str()),
+        ] {
+            create_mind(&pool, &mind_id(&spec, key), owner).await;
+        }
+        // P16's Mind is visible at the registry read (a live grant for the caller) but grants no
+        // knowledge_read, so the open succeeds and the view answers the generic NOT_AUTHORIZED.
+        seed_grant(&pool, &mind_id(&spec, "foreign"), &spec.owner, &["recall"]).await;
+        let subject = serde_json::from_value(json!({
+            "principal_id": spec.owner,
+            "extensions": {},
+        }))
+        .expect("subject principal");
+        let mut tx = pool.begin().await.expect("begin the subject");
+        expect_ok(
+            MemoryAdapter::new(false)
+                .ensure_subject(
+                    &mut tx,
+                    &subject,
+                    json!({ "space_id": mind_id(&spec, "a"), "subject_id": spec.subject }),
+                )
+                .await,
+            "the fixture subject",
+        );
+        tx.commit().await.expect("commit the subject");
+
+        let mut shared_seeded = false;
+        for document in &spec.documents {
+            let collection = match document.collection.as_str() {
+                "primary" => primary_collection(&spec, &document.mind),
+                "shared" => {
+                    shared_seeded = true;
+                    spec.shared_collection.clone()
+                }
+                other => panic!("the fixture names an unknown collection {other}"),
+            };
+            match document.write.as_str() {
+                "direct" => {
+                    publish_document(
+                        &pool,
+                        document_store.as_ref(),
+                        &collection,
+                        &document.entry_id,
+                        &document.body,
+                    )
+                    .await;
+                }
+                "gate" => continue,
+                other => panic!("the fixture names an unknown write path {other}"),
+            }
+        }
+        if shared_seeded {
+            sqlx::query(
+                "INSERT INTO shared_collection_access (collection, space_id) VALUES (?, ?)",
+            )
+            .bind(&spec.shared_collection)
+            .bind(mind_id(&spec, "a"))
+            .execute(&pool)
+            .await
+            .expect("admit the shared collection");
+        }
+        expect_ok(
+            mindcore_spoke::entry::activation::activate(&pool).await,
+            "activate the tenant's claims",
+        );
+        for document in spec
+            .documents
+            .iter()
+            .filter(|document| document.write == "gate")
+        {
+            let mut scope = scope_of(&mind_id(&spec, &document.mind));
+            bind_caller(&mut scope, &spec.owner, &spec.tenant, SESSION);
+            seed_gated_document(
+                &tenants,
+                &repos,
+                &scope,
+                &document.entry_id,
+                &format!("parity-seed-{}", document.entry_id),
+                &document.body,
+            )
+            .await;
+        }
+
+        let routed = Arc::new(RoutedKnowledgeStore::new(Arc::clone(&tenants)));
+        let port = Arc::new(MindKnowledgePort::new(
+            Arc::clone(&tenants),
+            Arc::clone(&repos),
+            routed.clone(),
+            routed,
+        ));
+        let principal = principal_of(&spec);
+        let mut minds = Vec::new();
+        let mut foreign = HashMap::new();
+        for key in ["a", "b", "foreign"] {
+            let id = mind_id(&spec, key);
+            match Mind::open_authenticated(&store, principal.clone(), &id, &repos).await {
+                SpokeResult::Ok(mind) => {
+                    let scoped = Arc::new(ScopedKnowledge::new(
+                        Arc::clone(&port),
+                        Arc::new(SessionNegotiation::new(Vec::new())),
+                    ));
+                    minds.push((key.to_owned(), mind.with_scoped_knowledge(scoped)));
+                }
+                SpokeResult::Reject(reject) => {
+                    foreign.insert(
+                        key.to_owned(),
+                        Answer::Refusal {
+                            code: reject.code.as_str().to_owned(),
+                            message: reject.message,
+                            details: reject.details.map(Value::Object),
+                        },
+                    );
+                }
+            }
+        }
+
+        let serve = MindcoreServe::new(
+            store,
+            Arc::clone(&tenants),
+            Arc::clone(&repos),
+            reflections,
+            |_| Ok(()),
+        );
+        let admission: MemoryAdmission = {
+            let peer = dialer_peer_id();
+            let principal = principal.clone();
+            Arc::new(move |candidate: &str| match candidate == peer {
+                true => spoke_ok(principal.clone()),
+                false => SpokeResult::Reject(SpokeReject {
+                    code: SpokeRejectCode::NotAuthorized,
+                    message: format!("peer {candidate} holds no admission"),
+                    details: None,
+                }),
+            })
+        };
+        let faces = ServeFaces {
+            manifest: hello("parity", &[]),
+            memory: None,
+            knowledge: true,
+            history: false,
+            adoption: None,
+            principals: admission,
+            principal_tenants: Arc::new(
+                [(spec.owner.clone(), spec.tenant.clone())]
+                    .into_iter()
+                    .collect(),
+            ),
+            providers: mindcore_runtime::MindProviders::default(),
+            tools: Vec::new(),
+        };
+        let surface = expect_ok(serve.surface(faces).await, "the composed surface");
+        let advertised: Vec<&str> = surface
+            .manifest
+            .capabilities
+            .iter()
+            .map(|capability| capability.as_str())
+            .collect();
+        assert!(
+            advertised.contains(&"spoke-knowledge-view"),
+            "the composed face advertises the standard view: {advertised:?}"
+        );
+        assert!(
+            !advertised.contains(&"spoke-baseline"),
+            "M25 never advertises spoke-baseline: {advertised:?}"
+        );
+        let session = connect_session(&surface).await;
+
+        Self {
+            _dir: dir,
+            spec,
+            pool,
+            repos,
+            principal,
+            minds,
+            foreign,
+            _surface: surface,
+            session,
+        }
+    }
+
+    fn mind(&self, key: &str) -> &Mind {
+        self.minds
+            .iter()
+            .find(|(candidate, _)| candidate == key)
+            .map(|(_, mind)| mind)
+            .unwrap_or_else(|| panic!("the fixture holds no opened Mind {key}"))
+    }
+
+    fn logical_mind(&self, key: &str) -> String {
+        mind_id(&self.spec, key)
+    }
+}
+
+fn dialer_peer_id() -> String {
+    derive_peer_id_from_ed25519_pubkey(
+        &SigningKey::from_bytes(&DIALER_SEED)
+            .verifying_key()
+            .to_bytes(),
+    )
+}
+
+fn hello(host_id: &str, capabilities: &[&str]) -> HostCapabilityManifest {
+    serde_json::from_value(json!({
+        "schema_version": 1,
+        "host_id": host_id,
+        "roles": ["data-store"],
+        "capabilities": capabilities,
+        "namespaces": ["parity"],
+        "extensions": {},
+    }))
+    .expect("manifest JSON")
+}
+
+async fn connect_session(surface: &MindcoreSurface) -> (Arc<RemoteAdapter>, Arc<ConnectResponder>) {
+    let pair = loopback_transport_pair();
+    let dialer = dialer_peer_id();
+    let responder_pubkey = SigningKey::from_bytes(&RESPONDER_SEED)
+        .verifying_key()
+        .to_bytes();
+    let responder_peer_id = derive_peer_id_from_ed25519_pubkey(&responder_pubkey);
+
+    let ports = surface.ports_for_session(SESSION).await;
+    let negotiation = Arc::clone(ports.negotiation());
+    let responder = connect_responder(ConnectResponderOptions {
+        transport: Arc::new(pair.server),
+        identity: RemoteIdentity {
+            seed: RESPONDER_SEED,
+        },
+        manifest: surface.manifest.clone(),
+        allowlist: vec![dialer.clone()],
+        peer_keys: HashMap::from([(
+            dialer.clone(),
+            SigningKey::from_bytes(&DIALER_SEED)
+                .verifying_key()
+                .to_bytes(),
+        )]),
+        ports: Some(Arc::new(ports)),
+        assemble_view_policy: Some(mindcore_runtime::assemble_view_policy()),
+        invoke_timeout_ms: Some(10_000),
+    })
+    .await;
+    negotiation.bind(&responder);
+    expect_ok(surface.register(&responder), "install the served handlers");
+
+    let adapter = connect_remote_adapter(RemoteAdapterOptions {
+        transport: Arc::new(pair.client),
+        local_identity: RemoteIdentity { seed: DIALER_SEED },
+        local_manifest: hello("parity-dialer", &DIALER_CAPABILITIES),
+        remote_pubkey: responder_pubkey,
+        allowlist: vec![responder_peer_id],
+        invoke_timeout_ms: Some(10_000),
+        capability_token: None,
+    })
+    .await
+    .expect("the signed loopback handshake");
+    assert_eq!(adapter.state(), RemoteAdapterState::Established);
+    (adapter, responder)
+}
+
+async fn create_mind(pool: &sqlx::SqlitePool, mind: &str, owner: &str) {
+    let mut tx = pool.begin().await.expect("begin the Mind");
+    expect_ok(
+        mindcore_sqlite::minds::create(
+            &mut tx,
+            &CreateMind {
+                mind_id: Some(MindId::new(mind)),
+                display_name: None,
+                owner: CallerId::new(owner),
+            },
+        )
+        .await,
+        "the production Mind",
+    );
+    tx.commit().await.expect("commit the Mind");
+}
+
+async fn seed_grant(pool: &sqlx::SqlitePool, mind: &str, principal: &str, capabilities: &[&str]) {
+    sqlx::query(
+        "INSERT INTO memory_grants \
+         (grant_id, space_id, subject_id, principal_id, capabilities_json, context_ids_json, \
+          shared_access, expires_at, revoked_at, revision, created_at) \
+         VALUES (?, ?, NULL, ?, ?, '[]', 0, NULL, NULL, 1, ?)",
+    )
+    .bind(format!("grt_parity_{mind}_{principal}"))
+    .bind(mind)
+    .bind(principal)
+    .bind(json!(capabilities).to_string())
+    .bind("2026-12-06T00:00:00.000Z")
+    .execute(pool)
+    .await
+    .expect("seed the grant");
+}
+
+/// Publish one document through the write gate, the way the retained V14 vector's document exists:
+/// the tombstone's delete path expects a gate-written disclosure row, not a direct one.
+async fn seed_gated_document(
+    tenants: &Arc<TenantAuthorities>,
+    repos: &Arc<TenantRepos>,
+    scope: &Scope,
+    entry_id: &str,
+    request_id: &str,
+    body: &str,
+) {
+    let routed = Arc::new(RoutedKnowledgeStore::new(Arc::clone(tenants)));
+    let port = MindKnowledgePort::new(
+        Arc::clone(tenants),
+        Arc::clone(repos),
+        Arc::new(mindcore_spoke::entry::split::SplitKnowledgePort::new(
+            Arc::clone(tenants),
+            routed.clone(),
+            Arc::clone(repos),
+        )),
+        routed,
+    );
+    let entry: spoke_schemas::KnowledgeEntry = serde_json::from_value(json!({
+        "schema_version": 1,
+        "entry_id": entry_id,
+        "entry_type": "spec",
+        "canonical_name": format!("docs/{entry_id}.md"),
+        "status": "confirmed",
+        "body": {},
+        "extensions": { "mindcore": { "request_id": request_id, "document": body } },
+        "source_anchor": {
+            "schema_version": 1,
+            "source_id": format!("docs/{entry_id}"),
+            "extensions": { "mindcore": {} },
+        },
+    }))
+    .expect("the gated document entry");
+    expect_ok(
+        port.put_scoped_knowledge_entry(scope, entry, None).await,
+        "the gated document",
+    );
+}
+
+/// Publish one document: staged head, disclosure record, projection walk.
+async fn publish_document(
+    pool: &sqlx::SqlitePool,
+    store: &mindcore_knowledge::store::GitDocumentStore,
+    collection: &str,
+    entry_id: &str,
+    body: &str,
+) {
+    let document = DocumentRef {
+        collection: collection.to_owned(),
+        entry_id: entry_id.to_owned(),
+    };
+    let attempt = store.begin_attempt().await.expect("an attempt");
+    let staged = store
+        .stage(StageRequest {
+            document: &document,
+            path: &format!("docs/{entry_id}.md"),
+            bytes: body.as_bytes(),
+            expected_base: None,
+            attempt: &attempt,
+        })
+        .await
+        .expect("a staged document");
+    store
+        .publish(&attempt, &staged)
+        .await
+        .expect("a published head");
+    let mut tx = pool.begin().await.expect("begin the disclosure row");
+    expect_ok(
+        write_entry(
+            &mut tx,
+            collection,
+            spoke_schemas::KnowledgeEntry {
+                adoption_anchor: None,
+                body: Default::default(),
+                canonical_name: entry_id.try_into().expect("a canonical name"),
+                created_at: None,
+                disclosure: None,
+                entry_id: entry_id.to_owned(),
+                entry_type: "spec".to_owned(),
+                extensions: Default::default(),
+                modules: Default::default(),
+                owner: None,
+                revision: None,
+                schema_version: std::num::NonZeroU64::new(1).expect("non-zero schema"),
+                source_anchor: None,
+                status: "confirmed".to_owned(),
+                updated_at: None,
+            },
+            None,
+        )
+        .await,
+        "the disclosure row",
+    );
+    tx.commit().await.expect("commit the disclosure row");
+    expect_ok(
+        catch_up_collection(pool, store, collection).await,
+        "the projection walk",
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// The forms
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Form {
+    Facade,
+    Spoke,
+    FrameTool,
+}
+
+struct Harness {
+    spec: Spec,
+    fixture: Fixture,
+    runs: HashMap<Form, Runs>,
+    forms: Vec<Form>,
+}
+
+impl Harness {
+    async fn open(reflections: bool, frame_tool_form: bool) -> Self {
+        let spec: Spec = serde_json::from_str(SPEC).expect("the parity fixture decodes");
+        let fixture = Fixture::open(spec.clone(), reflections).await;
+        let mut forms = vec![Form::Facade, Form::Spoke];
+        if frame_tool_form {
+            forms.push(Form::FrameTool);
+        }
+        Self {
+            spec,
+            fixture,
+            runs: forms.iter().map(|form| (*form, Runs::new())).collect(),
+            forms,
+        }
+    }
+
+    fn vector(&self, id: &str) -> &Vector {
+        self.spec
+            .vectors
+            .iter()
+            .find(|vector| vector.id == id)
+            .unwrap_or_else(|| panic!("the fixture declares no vector {id}"))
+    }
+
+    /// The vector plus its transitive `requires`, in dependency order.
+    fn order(&self, id: &str) -> Vec<&Vector> {
+        fn visit<'a>(
+            spec: &'a Spec,
+            id: &str,
+            seen: &mut HashSet<String>,
+            out: &mut Vec<&'a Vector>,
+        ) {
+            if !seen.insert(id.to_owned()) {
+                return;
+            }
+            let vector = spec
+                .vectors
+                .iter()
+                .find(|vector| vector.id == id)
+                .unwrap_or_else(|| panic!("the fixture declares no vector {id}"));
+            for required in &vector.requires {
+                visit(spec, required, seen, out);
+            }
+            out.push(vector);
+        }
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        visit(&self.spec, id, &mut seen, &mut out);
+        out
+    }
+
+    async fn run(&mut self, id: &str) {
+        let order: Vec<String> = self
+            .order(id)
+            .iter()
+            .map(|vector| vector.id.clone())
+            .collect();
+        for vector_id in order {
+            let vector = self.vector(&vector_id).clone();
+            for form in self.forms.clone() {
+                if self.runs[&form].contains_key(&vector.id) {
+                    continue;
+                }
+                self.runs
+                    .get_mut(&form)
+                    .expect("the form runs")
+                    .insert(vector.id.clone(), VectorRun::default());
+                for (index, step) in vector.steps.iter().enumerate() {
+                    let args = {
+                        let runs = &self.runs[&form];
+                        resolve(&self.spec, runs, &step.args)
+                    };
+                    for (pointer, expected) in &step.args_checks {
+                        let expected = resolve(&self.spec, &self.runs[&form], expected);
+                        assert_eq!(
+                            args.pointer(pointer),
+                            Some(&expected),
+                            "{} step {index} on {form:?}: the request's {pointer}",
+                            vector.id
+                        );
+                    }
+                    let answer = self.apply(form, step, &args).await;
+                    if let Some(expect) = &step.expect {
+                        let context = format!("{} step {index} on {form:?}", vector.id);
+                        assert_expectation(
+                            &self.spec,
+                            &self.runs[&form],
+                            expect,
+                            &answer,
+                            &context,
+                        );
+                    }
+                    let run = self
+                        .runs
+                        .get_mut(&form)
+                        .expect("the form runs")
+                        .get_mut(&vector.id)
+                        .expect("the vector run");
+                    run.args.push(args);
+                    run.answers.push(answer);
+                }
+            }
+            self.assert_forms_agree(&vector);
+        }
+    }
+
+    async fn apply(&self, form: Form, step: &Step, args: &Value) -> Answer {
+        match form {
+            Form::Facade => self.apply_facade(step, args).await,
+            Form::Spoke => self.apply_spoke(step, args).await,
+            Form::FrameTool => {
+                assert_eq!(
+                    step.op, "assemble_frame",
+                    "the frame-tool form serves frames only"
+                );
+                Answer::from(
+                    frame_tool::assemble(
+                        &self.fixture.principal,
+                        &self.fixture.repos,
+                        &self.fixture.pool,
+                        true,
+                        args.clone(),
+                    )
+                    .await,
+                )
+            }
+        }
+    }
+
+    async fn apply_facade(&self, step: &Step, args: &Value) -> Answer {
+        if let Some(refusal) = self.fixture.foreign.get(&step.mind) {
+            assert_eq!(
+                step.op, "knowledge_view",
+                "only a view reaches an unopened Mind"
+            );
+            return refusal.clone();
+        }
+        let mind = self.fixture.mind(&step.mind);
+        let result = match step.op.as_str() {
+            "assemble_frame" => mind.assemble_frame(args.clone()).await,
+            "knowledge_view" => {
+                let entry_id = args["entry_id"].as_str().expect("an entry id");
+                let request: KnowledgeViewRequest =
+                    serde_json::from_value(json!({ "layers": args["layers"] }))
+                        .expect("the view request");
+                mapped(
+                    mind.knowledge_view(entry_id, request.layers).await,
+                    to_value,
+                )
+            }
+            "knowledge_view_list" => {
+                let request: KnowledgeViewRequest =
+                    serde_json::from_value(json!({ "layers": args["layers"] }))
+                        .expect("the view request");
+                mapped(mind.knowledge_view_list(request.layers).await, to_value)
+            }
+            "knowledge_hydrate" => {
+                let handles: Vec<spoke_schemas::HydrationHandle> =
+                    serde_json::from_value(args["handles"].clone()).expect("the handles");
+                mapped(mind.knowledge_hydrate(handles).await, to_value)
+            }
+            "knowledge_container_view" => {
+                let path = args["path"].as_str().expect("a container path");
+                let collection = args.get("collection").and_then(Value::as_str);
+                let layers: Vec<ViewLayer> = args["layers"]
+                    .as_array()
+                    .expect("the layers")
+                    .iter()
+                    .map(|layer| match layer.as_str().expect("a layer string") {
+                        "l0" => ViewLayer::L0,
+                        "l1" => ViewLayer::L1,
+                        "l2" => ViewLayer::L2,
+                        other => panic!("the fixture names an unknown layer {other}"),
+                    })
+                    .collect();
+                let after: Option<ContainerAfter> = args
+                    .get("after")
+                    .filter(|after| !after.is_null())
+                    .map(|after| serde_json::from_value(after.clone()).expect("the cursor"));
+                mapped(
+                    mind.knowledge_container_view(collection, path, layers.clone(), after)
+                        .await,
+                    |view| carrier::container_value(&layers, &view),
+                )
+            }
+            "knowledge_history_get" => {
+                let document: DocumentRef =
+                    serde_json::from_value(args["document_ref"].clone()).expect("the document ref");
+                let revision = args["revision"].as_u64().expect("a revision");
+                mind.knowledge_history_get(&document, revision).await
+            }
+            "knowledge_delete_document" => {
+                let document: DocumentRef =
+                    serde_json::from_value(args["document_ref"].clone()).expect("the document ref");
+                let request_id = args["request_id"].as_str().expect("a request id");
+                mapped(
+                    mind.knowledge_delete_document(&document, request_id).await,
+                    |deleted| deleted.to_value(),
+                )
+            }
+            "knowledge_write_receipt" => {
+                let request_id = args["request_id"].as_str().expect("a request id");
+                let digest = args.get("digest").and_then(Value::as_str);
+                mapped(
+                    mind.knowledge_write_receipt(request_id, digest).await,
+                    |receipt| write_receipt_value(receipt, request_id, digest),
+                )
+            }
+            "bare_list" => mapped(mind.knowledge_list().await, to_value),
+            "bare_get" => {
+                let entry_id = args["entry_id"].as_str().expect("an entry id");
+                mapped(mind.knowledge_get(entry_id, None).await, to_value)
+            }
+            other => panic!("the facade form does not serve {other}"),
+        };
+        Answer::from(result)
+    }
+
+    async fn apply_spoke(&self, step: &Step, args: &Value) -> Answer {
+        let mind = self.fixture.logical_mind(&step.mind);
+        let scope = scope_of(&mind);
+        let adapter = &self.fixture.session.0;
+        let tool_args = || {
+            let mut tool = args.clone();
+            if let Some(object) = tool.as_object_mut() {
+                object.insert("scope_id".to_owned(), json!(mind));
+            }
+            tool
+        };
+        let result = match step.op.as_str() {
+            "assemble_frame" => adapter.invoke_tool(ASSEMBLE_MIND_FRAME, args.clone()).await,
+            "knowledge_view" => {
+                let entry_id = args["entry_id"].as_str().expect("an entry id");
+                let request: KnowledgeViewRequest =
+                    serde_json::from_value(json!({ "layers": args["layers"] }))
+                        .expect("the view request");
+                mapped(
+                    adapter
+                        .get_knowledge_entry_view(entry_id, request, Some(&scope))
+                        .await,
+                    to_value,
+                )
+            }
+            "knowledge_view_list" => {
+                let request: KnowledgeViewRequest =
+                    serde_json::from_value(json!({ "layers": args["layers"] }))
+                        .expect("the view request");
+                mapped(
+                    adapter.list_knowledge_entries_view(&scope, request).await,
+                    to_value,
+                )
+            }
+            "knowledge_hydrate" => {
+                let request: KnowledgeHydrateRequest =
+                    serde_json::from_value(args.clone()).expect("the hydrate request");
+                mapped(adapter.hydrate_knowledge(&request).await, to_value)
+            }
+            "knowledge_container_view" => {
+                adapter.invoke_tool(READ_CONTAINER_VIEW, tool_args()).await
+            }
+            "knowledge_history_get" => {
+                adapter
+                    .invoke_tool(KNOWLEDGE_HISTORY_GET, tool_args())
+                    .await
+            }
+            "knowledge_delete_document" => {
+                adapter
+                    .invoke_tool(DELETE_KNOWLEDGE_DOCUMENT, tool_args())
+                    .await
+            }
+            "knowledge_write_receipt" => {
+                adapter
+                    .invoke_tool(KNOWLEDGE_WRITE_RECEIPT, tool_args())
+                    .await
+            }
+            "bare_list" => mapped(
+                KnowledgeQueryPort::list_knowledge_entries(adapter.as_ref(), &scope).await,
+                to_value,
+            ),
+            "bare_get" => {
+                let entry_id = args["entry_id"].as_str().expect("an entry id");
+                mapped(
+                    adapter
+                        .get_knowledge_entry_in_scope(entry_id, Some(&scope))
+                        .await,
+                    to_value,
+                )
+            }
+            other => panic!("the SPOKE form does not serve {other}"),
+        };
+        Answer::from(result)
+    }
+
+    fn assert_forms_agree(&self, vector: &Vector) {
+        let baseline = &self.runs[&Form::Facade][&vector.id];
+        for form in &self.forms[1..] {
+            let other = &self.runs[form][&vector.id];
+            for (index, (left, right)) in baseline
+                .answers
+                .iter()
+                .zip(other.answers.iter())
+                .enumerate()
+            {
+                let context = format!("{} step {index}: facade vs {form:?}", vector.id);
+                match (left, right) {
+                    (Answer::Value(left), Answer::Value(right)) => assert_eq!(
+                        canonical(left),
+                        canonical(right),
+                        "{context}: canonical bytes differ\nleft: {}\nright: {}",
+                        canonical(left),
+                        canonical(right)
+                    ),
+                    (
+                        Answer::Refusal {
+                            code: left_code,
+                            details: left_details,
+                            ..
+                        },
+                        Answer::Refusal {
+                            code: right_code,
+                            details: right_details,
+                            ..
+                        },
+                    ) => {
+                        assert_eq!(left_code, right_code, "{context}: refusal codes differ");
+                        assert_eq!(
+                            canonical_details(left_details),
+                            canonical_details(right_details),
+                            "{context}: refusal details differ"
+                        );
+                    }
+                    _ => panic!("{context}: one form served a value and the other refused"),
+                }
+            }
+        }
+    }
+}
+
+fn to_value<T: serde::Serialize>(value: T) -> Value {
+    serde_json::to_value(value).expect("the answer serializes")
+}
+
+/// `SpokeResult` has no `map`; the answer reduction never changes the refusal.
+fn mapped<T, U>(result: SpokeResult<T>, f: impl FnOnce(T) -> U) -> SpokeResult<U> {
+    match result {
+        SpokeResult::Ok(value) => SpokeResult::Ok(f(value)),
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Expectations
+// ---------------------------------------------------------------------------------------------
+
+fn assert_expectation(
+    spec: &Spec,
+    runs: &Runs,
+    expect: &Expectation,
+    answer: &Answer,
+    context: &str,
+) {
+    match (expect.kind.as_str(), answer) {
+        ("ok", Answer::Value(value)) => {
+            if let Some(canonical_expected) = &expect.canonical {
+                assert_eq!(
+                    canonical(value),
+                    canonical(&resolve(spec, runs, canonical_expected)),
+                    "{context}: canonical value differs"
+                );
+            }
+            if let Some(reference) = &expect.same_as {
+                let other = runs
+                    .get(reference)
+                    .and_then(|run| run.answers.first())
+                    .unwrap_or_else(|| panic!("{context}: no {reference} answer to compare"));
+                let mut left = value.clone();
+                let mut right = other.value().clone();
+                for pointer in &expect.ignore {
+                    remove(&mut left, pointer);
+                    remove(&mut right, pointer);
+                }
+                assert_eq!(
+                    canonical(&left),
+                    canonical(&right),
+                    "{context}: not the same as {reference}"
+                );
+            }
+            for (pointer, expected) in &expect.checks {
+                let actual = value
+                    .pointer(pointer)
+                    .unwrap_or_else(|| panic!("{context}: no value at {pointer}"));
+                let expected = resolve(spec, runs, expected);
+                if let Some(prefix) = expected.get("startsWith").and_then(Value::as_str) {
+                    let actual = actual
+                        .as_str()
+                        .unwrap_or_else(|| panic!("{context}: {pointer} is not a string"));
+                    assert!(
+                        actual.starts_with(prefix),
+                        "{context}: {pointer} does not start with {prefix:?}: {actual:?}"
+                    );
+                } else {
+                    assert_eq!(actual, &expected, "{context}: {pointer} differs");
+                }
+            }
+            if let Some(excluded) = &expect.excludes {
+                let encoded = canonical(value);
+                assert!(
+                    !encoded.contains(excluded),
+                    "{context}: the answer carries the excluded {excluded:?}: {encoded}"
+                );
+            }
+        }
+        (
+            "reject",
+            Answer::Refusal {
+                code,
+                message,
+                details,
+            },
+        ) => {
+            if let Some(expected) = &expect.code {
+                assert_eq!(code, expected, "{context}: refusal code");
+            }
+            if let Some(expected) = &expect.details {
+                let expected = resolve(spec, runs, expected);
+                assert_eq!(
+                    details.as_ref().map(canonical),
+                    Some(canonical(&expected)),
+                    "{context}: refusal details"
+                );
+            }
+            if details.is_none() && expect.details.is_some() {
+                panic!("{context}: expected details, the refusal carries none");
+            }
+            assert!(
+                !expect.details_absent || details.is_none(),
+                "{context}: the refusal carries unexpected details: {details:?}"
+            );
+            if let Some(prefix) = &expect.message_prefix {
+                assert!(
+                    message.starts_with(prefix),
+                    "{context}: the refusal message does not start with {prefix:?}: {message:?}"
+                );
+            }
+        }
+        ("ok", Answer::Refusal { code, message, .. }) => {
+            panic!("{context}: expected a value, got the {code} refusal: {message}")
+        }
+        ("reject", Answer::Value(value)) => {
+            panic!(
+                "{context}: expected a refusal, got the value {}",
+                canonical(value)
+            )
+        }
+        (other, _) => panic!("{context}: unknown expectation kind {other}"),
+    }
+}
+
+fn remove(value: &mut Value, pointer: &str) {
+    let Some((parent, key)) = pointer.rsplit_once('/') else {
+        return;
+    };
+    let Some(object) = value.pointer_mut(parent).and_then(Value::as_object_mut) else {
+        return;
+    };
+    object.remove(key);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn the_fixture_declares_the_documented_format_and_all_twenty_vectors() {
+    let spec: Spec = serde_json::from_str(SPEC).expect("the parity fixture decodes");
+    assert_eq!(spec.format, "mindcore.parity.v1");
+    assert!(!spec.description.is_empty(), "the fixture describes itself");
+    let ids: Vec<&str> = spec
+        .vectors
+        .iter()
+        .map(|vector| vector.id.as_str())
+        .collect();
+    let expected: Vec<String> = (1..=20).map(|index| format!("P{index}")).collect();
+    assert_eq!(ids, expected);
+    for vector in &spec.vectors {
+        assert!(!vector.title.is_empty(), "{} names its intent", vector.id);
+        assert!(!vector.steps.is_empty(), "{} has steps", vector.id);
+    }
+}
+
+async fn run_parity(id: &str) {
+    let mut harness = Harness::open(false, false).await;
+    harness.run(id).await;
+}
+
+macro_rules! parity_test {
+    ($name:ident, $vector:literal) => {
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn $name() {
+            run_parity($vector).await;
+        }
+    };
+}
+
+parity_test!(p01_fresh_frame, "P1");
+parity_test!(p02_complete_replay, "P2");
+parity_test!(p03_replay_conflict, "P3");
+parity_test!(p04_admitted_host_ext, "P4");
+parity_test!(p05_decision_bearing_host_ext, "P5");
+parity_test!(p06_standard_view, "P6");
+parity_test!(p07_hydration, "P7");
+parity_test!(p08_never_issued_handle, "P8");
+parity_test!(p09_l2_view_layer, "P9");
+parity_test!(p10_container_view, "P10");
+parity_test!(p11_container_l2, "P11");
+parity_test!(p12_qualified_history, "P12");
+parity_test!(p13_missing_revision, "P13");
+parity_test!(p14_delete_and_replay, "P14");
+parity_test!(p15_unknown_receipt, "P15");
+parity_test!(p16_foreign_mind, "P16");
+parity_test!(p17_two_collections, "P17");
+parity_test!(p18_two_minds, "P18");
+parity_test!(p19_identity_refusals, "P19");
+parity_test!(p20_old_cohort, "P20");
+
+/// Frame parity under both host settings: a `reflections = true` serve adds
+/// `frame_tool::assemble(…, true, …)` as a third form for P1–P4, and the facade (which
+/// assembles with the in-process default) must still answer the same canonical frame as the
+/// served tool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frame_parity_holds_under_both_reflection_settings() {
+    let mut harness = Harness::open(true, true).await;
+    for vector in ["P1", "P2", "P3", "P4", "P5"] {
+        harness.run(vector).await;
+    }
+    let frames = harness.runs[&Form::Facade]["P1"].answers[0].canonical();
+    assert!(
+        frames.contains("\"host_ext_keys\":[]"),
+        "the fresh frame carries no host extension key"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Generated-type round trips (wp1 conformance V1–V4, V21)
+// ---------------------------------------------------------------------------------------------
+
+fn conformance(name: &str) -> Vec<u8> {
+    std::fs::read(std::path::Path::new(CONFORMANCE).join(name))
+        .unwrap_or_else(|error| panic!("read the {name} fixture: {error}"))
+}
+
+fn decodes_and_re_encodes<T>(name: &str) -> T
+where
+    T: serde::de::DeserializeOwned + serde::Serialize,
+{
+    let bytes = conformance(name);
+    let value: T = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|error| panic!("{name} decodes as the generated type: {error}"));
+    assert_eq!(
+        serde_json::to_vec(&value).expect("the generated type re-encodes"),
+        bytes,
+        "{name}: the generated type re-encodes the golden bytes exactly"
+    );
+    value
+}
+
+#[test]
+fn generated_rust_types_decode_v1_to_v4_and_re_encode_byte_for_byte() {
+    let list: Vec<KnowledgeViewEntry> = decodes_and_re_encodes("v1-standard-l0-list.json");
+    assert!(!list.is_empty(), "V1 lists at least the carrier");
+    assert!(list.iter().all(|entry| entry.layers
+        == vec![spoke_schemas::data::knowledge_view::KnowledgeViewEntryLayersItem::L0]));
+
+    let list: Vec<KnowledgeViewEntry> = decodes_and_re_encodes("v2-standard-l1-list.json");
+    let document = list
+        .iter()
+        .find(|entry| {
+            entry
+                .outline
+                .as_ref()
+                .is_some_and(|outline| !outline.is_empty())
+        })
+        .expect("V2 carries the document with an outline");
+    assert_eq!(
+        document.outline.as_ref().map(Vec::len),
+        Some(3),
+        "V2's document carries one handle per section"
+    );
+
+    let entry: KnowledgeViewEntry = decodes_and_re_encodes("v3-standard-document-get.json");
+    assert_eq!(
+        entry.layers,
+        vec![
+            spoke_schemas::data::knowledge_view::KnowledgeViewEntryLayersItem::L0,
+            spoke_schemas::data::knowledge_view::KnowledgeViewEntryLayersItem::L1
+        ]
+    );
+
+    let hydrate: KnowledgeHydrateResponse = decodes_and_re_encodes("v4-standard-hydrate.json");
+    let handle = hydrate.spans[0].handle.clone();
+    let request: KnowledgeHydrateRequest =
+        serde_json::from_value(json!({ "handles": [handle] })).expect("V4's request decodes");
+    let handles = expect_ok(
+        spoke_operations::validate_knowledge_hydration_request(
+            &serde_json::to_value(&request).expect("the request serializes"),
+        ),
+        "V4's request validates",
+    );
+    assert_eq!(handles.len(), 1);
+    assert_eq!(
+        hydrate.spans[0].text,
+        "## beta {#beta kind=policy}\n\nsecond beta text\n\n"
+    );
+
+    let assemble: AssembleResponse = decodes_and_re_encodes("v21-standard-assemble-packet.json");
+    let packet = match &assemble {
+        AssembleResponse::Variant0 { packet, .. } => packet,
+        other => panic!("V21's golden is a success packet: {other:?}"),
+    };
+    assert!(!packet.entries.is_empty(), "V21's packet carries entries");
+    assert!(packet.entries.iter().all(|entry| entry
+        .layers
+        .as_ref()
+        .is_some_and(|layers| !layers.is_empty())));
+    assert!(packet.entries.iter().any(|entry| entry
+        .outline
+        .as_ref()
+        .is_some_and(|outline| !outline.is_empty())));
+}

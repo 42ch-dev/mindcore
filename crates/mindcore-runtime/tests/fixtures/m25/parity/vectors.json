@@ -1,0 +1,873 @@
+{
+  "format": "mindcore.parity.v1",
+  "description": "M25 wp2 three-form parity vectors P1-P20 (specs/scoped-parity.md section 4). The file describes the fixture state and one step list per vector; every language harness seeds the described state, resolves the documented tokens, drives its own form and compares canonical answers. See README.md for the format.",
+  "now": "2026-12-06T00:00:00.000Z",
+  "tenant": "acme",
+  "owner": "prn_parity",
+  "subject": "subj_parity",
+  "foreign_owner": "prn_foreign",
+  "shared_collection": "shared_parity",
+  "minds": {
+    "a": "spc_parity_a",
+    "b": "spc_parity_b",
+    "foreign": "spc_parity_foreign"
+  },
+  "documents": [
+    {
+      "mind": "a",
+      "collection": "primary",
+      "entry_id": "spec.parity",
+      "body": "---\ncanonical_path: docs/spec.parity.md\nsummary: the parity document\n---\n\n# Parity\n\n## alpha {#alpha kind=policy}\n\nfirst alpha text\n\n## beta {#beta kind=policy}\n\nsecond beta text\n\n## gamma {#gamma kind=policy}\n\nthird gamma text\n"
+    },
+    {
+      "mind": "a",
+      "collection": "shared",
+      "entry_id": "spec.parity",
+      "body": "---\ncanonical_path: docs/spec.parity.md\nsummary: the shared parity document\n---\n\n# Shared parity\n\n## alpha {#alpha kind=policy}\n\nshared alpha text\n\n## beta {#beta kind=policy}\n\nshared beta text\n\n## gamma {#gamma kind=policy}\n\nshared gamma text\n"
+    },
+    {
+      "mind": "a",
+      "collection": "primary",
+      "entry_id": "spec.delete",
+      "body": "---\ncanonical_path: docs/spec.delete\nsummary: the delete document\n---\n\n# Delete\n\n## alpha {#alpha kind=policy}\n\ndelete alpha text\n",
+      "write": "gate"
+    },
+    {
+      "mind": "a",
+      "collection": "primary",
+      "entry_id": "x",
+      "body": "---\ncanonical_path: docs/x.md\nsummary: the first mind's x\n---\n\n# First X\n\n## alpha {#alpha kind=policy}\n\nfirst mind alpha text\n\n## beta {#beta kind=policy}\n\nfirst mind beta text\n\n## gamma {#gamma kind=policy}\n\nfirst mind gamma text\n"
+    },
+    {
+      "mind": "b",
+      "collection": "primary",
+      "entry_id": "x",
+      "body": "---\ncanonical_path: docs/x.md\nsummary: the second mind's x\n---\n\n# Second X\n\n## alpha {#alpha kind=policy}\n\nsecond mind alpha text\n\n## beta {#beta kind=policy}\n\nsecond mind beta text\n\n## gamma {#gamma kind=policy}\n\nsecond mind gamma text\n"
+    }
+  ],
+  "vectors": [
+    {
+      "id": "P1",
+      "title": "fresh frame",
+      "steps": [
+        {
+          "op": "assemble_frame",
+          "args": {
+            "mind_id": {
+              "$mind": "a"
+            },
+            "memory": {
+              "space_id": {
+                "$mind": "a"
+              },
+              "subject_id": {
+                "$subject": true
+              },
+              "selection": {
+                "mode": "subject_all"
+              },
+              "budget": {
+                "max_items": 10
+              }
+            },
+            "counterparty_id": "other",
+            "scene_ctx": "scene",
+            "collection": {
+              "$primary": "a"
+            },
+            "retrieval": {
+              "text": "visible frame",
+              "k": 10,
+              "per_document_cap": 10
+            },
+            "budget": 1000,
+            "now": {
+              "$now": true
+            }
+          },
+          "expect": {
+            "kind": "ok",
+            "checks": {
+              "/m0": {
+                "$mind": "a"
+              },
+              "/host_ext_keys": []
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "P2",
+      "title": "complete replay with the watermark at the same now",
+      "requires": [
+        "P1"
+      ],
+      "steps": [
+        {
+          "op": "assemble_frame",
+          "args": {
+            "$args": {
+              "vector": "P1",
+              "set": {
+                "watermark": {
+                  "$ref": {
+                    "vector": "P1",
+                    "path": "/watermark"
+                  }
+                }
+              }
+            }
+          },
+          "expect": {
+            "kind": "ok",
+            "sameAs": "P1"
+          },
+          "argsChecks": {
+            "/watermark": {
+              "$ref": {
+                "vector": "P1",
+                "path": "/watermark"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "P3",
+      "title": "stale replay refuses REVISION_CONFLICT",
+      "requires": [
+        "P1"
+      ],
+      "steps": [
+        {
+          "op": "assemble_frame",
+          "args": {
+            "$args": {
+              "vector": "P1",
+              "set": {
+                "watermark": {
+                  "$ref": {
+                    "vector": "P1",
+                    "path": "/watermark",
+                    "set": {
+                      "knowledge_rev": 999999
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "expect": {
+            "kind": "reject",
+            "code": "REVISION_CONFLICT",
+            "detailsAbsent": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "P4",
+      "title": "correlation_id and timestamp are admitted host_ext keys",
+      "requires": [
+        "P1"
+      ],
+      "steps": [
+        {
+          "op": "assemble_frame",
+          "args": {
+            "$args": {
+              "vector": "P1",
+              "set": {
+                "host_ext": {
+                  "correlation_id": "c1",
+                  "timestamp": {
+                    "$now": true
+                  }
+                }
+              }
+            }
+          },
+          "expect": {
+            "kind": "ok",
+            "sameAs": "P1",
+            "ignore": [
+              "/host_ext_keys"
+            ],
+            "checks": {
+              "/host_ext_keys": [
+                "correlation_id",
+                "timestamp"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "P5",
+      "title": "a decision-bearing host_ext key is refused by name",
+      "requires": [
+        "P1"
+      ],
+      "steps": [
+        {
+          "op": "assemble_frame",
+          "args": {
+            "$args": {
+              "vector": "P1",
+              "set": {
+                "host_ext": {
+                  "scene": "x"
+                }
+              }
+            }
+          },
+          "expect": {
+            "kind": "reject",
+            "code": "INVALID_INPUT",
+            "messagePrefix": "HOST_EXT_DECISION_BEARING: unsupported host_ext key: scene",
+            "detailsAbsent": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "P6",
+      "title": "standard view of document D with l0 and l1",
+      "steps": [
+        {
+          "op": "knowledge_view",
+          "args": {
+            "entry_id": {
+              "$v1": [
+                "a",
+                "spec.parity"
+              ]
+            },
+            "layers": [
+              "l0",
+              "l1"
+            ]
+          },
+          "expect": {
+            "kind": "ok",
+            "checks": {
+              "/entry_id": {
+                "$v1": [
+                  "a",
+                  "spec.parity"
+                ]
+              },
+              "/entry_type": "spec",
+              "/summary": "the parity document",
+              "/layers": [
+                "l0",
+                "l1"
+              ],
+              "/outline/0/section_id": "alpha",
+              "/outline/1/section_id": "beta",
+              "/outline/2/section_id": "gamma"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "P7",
+      "title": "hydration of the issued beta handle",
+      "requires": [
+        "P6"
+      ],
+      "steps": [
+        {
+          "op": "knowledge_hydrate",
+          "args": {
+            "handles": [
+              {
+                "$ref": {
+                  "vector": "P6",
+                  "path": "/outline/1"
+                }
+              }
+            ]
+          },
+          "expect": {
+            "kind": "ok",
+            "checks": {
+              "/spans/0/handle/entry_id": {
+                "$v1": [
+                  "a",
+                  "spec.parity"
+                ]
+              },
+              "/spans/0/handle/section_id": "beta",
+              "/spans/0/text": {
+                "startsWith": "## beta {#beta kind=policy}\n\nsecond beta text"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "P8",
+      "title": "a valid handle this session never issued answers an empty span list",
+      "requires": [
+        "P6"
+      ],
+      "steps": [
+        {
+          "op": "knowledge_hydrate",
+          "args": {
+            "handles": [
+              {
+                "$ref": {
+                  "vector": "P6",
+                  "path": "/outline/1",
+                  "set": {
+                    "entry_id": {
+                      "$v1": [
+                        "a",
+                        "absent"
+                      ]
+                    }
+                  }
+                }
+              }
+            ]
+          },
+          "expect": {
+            "kind": "ok",
+            "canonical": {
+              "spans": []
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "P9",
+      "title": "l2 is an unsupported view layer",
+      "steps": [
+        {
+          "op": "knowledge_view",
+          "args": {
+            "entry_id": {
+              "$v1": [
+                "a",
+                "spec.parity"
+              ]
+            },
+            "layers": [
+              "l2"
+            ]
+          },
+          "expect": {
+            "kind": "reject",
+            "code": "INVALID_INPUT",
+            "details": {
+              "reason": "unsupported_view_layer",
+              "layer": "l2"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "P10",
+      "title": "container view of docs with l0 and l1",
+      "steps": [
+        {
+          "op": "knowledge_container_view",
+          "args": {
+            "path": "docs",
+            "layers": [
+              "l0",
+              "l1"
+            ]
+          },
+          "expect": {
+            "kind": "ok",
+            "checks": {
+              "/layers": [
+                "l0",
+                "l1"
+              ],
+              "/card/canonical_path": "docs",
+              "/truncated": false
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "P11",
+      "title": "container l2 is refused with no page",
+      "steps": [
+        {
+          "op": "knowledge_container_view",
+          "args": {
+            "path": "docs",
+            "layers": [
+              "l2"
+            ]
+          },
+          "expect": {
+            "kind": "reject",
+            "code": "INVALID_INPUT",
+            "details": {
+              "reason": "VIEW_LAYER_UNSUPPORTED"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "P12",
+      "title": "qualified history reads the shared collection's copy",
+      "steps": [
+        {
+          "op": "knowledge_history_get",
+          "args": {
+            "document_ref": {
+              "collection": {
+                "$shared": true
+              },
+              "entry_id": "spec.parity"
+            },
+            "revision": 1
+          },
+          "expect": {
+            "kind": "ok",
+            "checks": {
+              "/collection": {
+                "$shared": true
+              },
+              "/entity_id": "spec.parity",
+              "/revision": 1,
+              "/bytes": {
+                "startsWith": "---\ncanonical_path: docs/spec.parity.md\nsummary: the shared parity document"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "P13",
+      "title": "a missing revision keeps the retained refusal",
+      "steps": [
+        {
+          "op": "knowledge_history_get",
+          "args": {
+            "document_ref": {
+              "collection": {
+                "$shared": true
+              },
+              "entry_id": "spec.parity"
+            },
+            "revision": 999
+          },
+          "expect": {
+            "kind": "reject",
+            "code": "NOT_FOUND",
+            "detailsAbsent": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "P14",
+      "title": "delete, then the idempotent replay",
+      "steps": [
+        {
+          "op": "knowledge_delete_document",
+          "args": {
+            "document_ref": {
+              "collection": {
+                "$primary": "a"
+              },
+              "entry_id": "spec.delete"
+            },
+            "request_id": "parity-delete"
+          },
+          "expect": {
+            "kind": "ok",
+            "canonical": {
+              "canonical_name": "docs/spec.delete",
+              "collection": {
+                "$primary": "a"
+              },
+              "entry_id": "spec.delete",
+              "revision": 2,
+              "sections": [],
+              "status": "deleted"
+            }
+          }
+        },
+        {
+          "op": "knowledge_delete_document",
+          "args": {
+            "document_ref": {
+              "collection": {
+                "$primary": "a"
+              },
+              "entry_id": "spec.delete"
+            },
+            "request_id": "parity-delete"
+          },
+          "expect": {
+            "kind": "ok",
+            "canonical": {
+              "canonical_name": "docs/spec.delete",
+              "collection": {
+                "$primary": "a"
+              },
+              "entry_id": "spec.delete",
+              "revision": 2,
+              "sections": [],
+              "status": "deleted"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "P15",
+      "title": "an unknown request id answers the four-member unknown receipt",
+      "steps": [
+        {
+          "op": "knowledge_write_receipt",
+          "args": {
+            "request_id": "parity-receipt",
+            "digest": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+          },
+          "expect": {
+            "kind": "ok",
+            "canonical": {
+              "digest": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+              "outcomes": [],
+              "request_id": "parity-receipt",
+              "state": "unknown"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "P16",
+      "title": "a foreign Mind refuses with no details",
+      "steps": [
+        {
+          "op": "knowledge_view",
+          "mind": "foreign",
+          "args": {
+            "entry_id": {
+              "$v1": [
+                "foreign",
+                "x"
+              ]
+            },
+            "layers": [
+              "l0"
+            ]
+          },
+          "expect": {
+            "kind": "reject",
+            "code": "NOT_AUTHORIZED",
+            "detailsAbsent": true
+          }
+        }
+      ]
+    },
+    {
+      "id": "P17",
+      "title": "the same local id answers each collection's own body",
+      "steps": [
+        {
+          "op": "knowledge_history_get",
+          "args": {
+            "document_ref": {
+              "collection": {
+                "$primary": "a"
+              },
+              "entry_id": "spec.parity"
+            },
+            "revision": 1
+          },
+          "expect": {
+            "kind": "ok",
+            "checks": {
+              "/collection": {
+                "$primary": "a"
+              },
+              "/bytes": {
+                "startsWith": "---\ncanonical_path: docs/spec.parity.md\nsummary: the parity document"
+              }
+            }
+          }
+        },
+        {
+          "op": "knowledge_history_get",
+          "args": {
+            "document_ref": {
+              "collection": {
+                "$shared": true
+              },
+              "entry_id": "spec.parity"
+            },
+            "revision": 1
+          },
+          "expect": {
+            "kind": "ok",
+            "checks": {
+              "/collection": {
+                "$shared": true
+              },
+              "/bytes": {
+                "startsWith": "---\ncanonical_path: docs/spec.parity.md\nsummary: the shared parity document"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "P18",
+      "title": "two Minds hold the same local id and revision; each serves its own bytes",
+      "steps": [
+        {
+          "op": "knowledge_view",
+          "mind": "a",
+          "args": {
+            "entry_id": {
+              "$v1": [
+                "a",
+                "x"
+              ]
+            },
+            "layers": [
+              "l0",
+              "l1"
+            ]
+          },
+          "expect": {
+            "kind": "ok",
+            "checks": {
+              "/entry_id": {
+                "$v1": [
+                  "a",
+                  "x"
+                ]
+              },
+              "/summary": "the first mind's x",
+              "/outline/0/entry_id": {
+                "$v1": [
+                  "a",
+                  "x"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "op": "knowledge_view",
+          "mind": "b",
+          "args": {
+            "entry_id": {
+              "$v1": [
+                "b",
+                "x"
+              ]
+            },
+            "layers": [
+              "l0",
+              "l1"
+            ]
+          },
+          "expect": {
+            "kind": "ok",
+            "checks": {
+              "/entry_id": {
+                "$v1": [
+                  "b",
+                  "x"
+                ]
+              },
+              "/summary": "the second mind's x",
+              "/outline/0/entry_id": {
+                "$v1": [
+                  "b",
+                  "x"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "op": "knowledge_hydrate",
+          "mind": "a",
+          "args": {
+            "handles": [
+              {
+                "$ref": {
+                  "vector": "P18",
+                  "step": 0,
+                  "path": "/outline/0"
+                }
+              }
+            ]
+          },
+          "expect": {
+            "kind": "ok",
+            "checks": {
+              "/spans/0/handle/entry_id": {
+                "$v1": [
+                  "a",
+                  "x"
+                ]
+              },
+              "/spans/0/text": {
+                "startsWith": "## alpha {#alpha kind=policy}\n\nfirst mind"
+              }
+            }
+          }
+        },
+        {
+          "op": "knowledge_hydrate",
+          "mind": "b",
+          "args": {
+            "handles": [
+              {
+                "$ref": {
+                  "vector": "P18",
+                  "step": 1,
+                  "path": "/outline/0"
+                }
+              }
+            ]
+          },
+          "expect": {
+            "kind": "ok",
+            "checks": {
+              "/spans/0/handle/entry_id": {
+                "$v1": [
+                  "b",
+                  "x"
+                ]
+              },
+              "/spans/0/text": {
+                "startsWith": "## alpha {#alpha kind=policy}\n\nsecond mind"
+              }
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "P19",
+      "title": "bare, malformed and foreign-Mind ids are named refusals",
+      "steps": [
+        {
+          "op": "knowledge_view",
+          "args": {
+            "entry_id": "x",
+            "layers": [
+              "l0"
+            ]
+          },
+          "expect": {
+            "kind": "reject",
+            "code": "INVALID_INPUT",
+            "details": {
+              "field": "entry_id",
+              "reason": "ENTRY_ID_BARE"
+            }
+          }
+        },
+        {
+          "op": "knowledge_view",
+          "args": {
+            "entry_id": "v1::x",
+            "layers": [
+              "l0"
+            ]
+          },
+          "expect": {
+            "kind": "reject",
+            "code": "INVALID_INPUT",
+            "details": {
+              "field": "entry_id",
+              "reason": "ENTRY_ID_MALFORMED"
+            }
+          }
+        },
+        {
+          "op": "knowledge_view",
+          "args": {
+            "entry_id": {
+              "$v1": [
+                "b",
+                "x"
+              ]
+            },
+            "layers": [
+              "l0"
+            ]
+          },
+          "expect": {
+            "kind": "reject",
+            "code": "INVALID_INPUT",
+            "details": {
+              "field": "entry_id",
+              "reason": "ENTRY_ID_SCOPE_MISMATCH"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "id": "P20",
+      "title": "old cohort: the bare list and the bare get of a v1 string",
+      "steps": [
+        {
+          "op": "knowledge_view_list",
+          "args": {
+            "layers": [
+              "l0"
+            ]
+          }
+        },
+        {
+          "op": "bare_list",
+          "expect": {
+            "kind": "ok",
+            "checks": {
+              "/0/entry_id": "ke_carrier",
+              "/0/entry_type": "character"
+            },
+            "excludes": "v1:"
+          }
+        },
+        {
+          "op": "bare_get",
+          "args": {
+            "entry_id": {
+              "$v1": [
+                "a",
+                "x"
+              ]
+            }
+          },
+          "expect": {
+            "kind": "reject",
+            "code": "KNOWLEDGE_ENTRY_NOT_FOUND",
+            "detailsAbsent": true
+          }
+        }
+      ]
+    }
+  ]
+}
