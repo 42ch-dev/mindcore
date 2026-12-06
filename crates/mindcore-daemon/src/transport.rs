@@ -545,6 +545,7 @@ mod tests {
     use super::*;
 
     use std::collections::HashMap;
+    use std::future::Future;
     use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
 
@@ -1007,6 +1008,7 @@ mod tests {
         fail_sends: Arc<AtomicBool>,
         close_calls: Arc<AtomicUsize>,
         delivered: mpsc::UnboundedSender<()>,
+        frames_read: Arc<AtomicUsize>,
     }
 
     #[async_trait]
@@ -1031,6 +1033,7 @@ mod tests {
                 .await
                 .ok_or(TransportError::Closed)?;
             let _ = self.delivered.send(());
+            self.frames_read.fetch_add(1, Ordering::SeqCst);
             Ok(frame)
         }
 
@@ -1040,10 +1043,61 @@ mod tests {
         }
     }
 
+    /// A test-only transport over the gate that reports when a `recv` has read its frame and is
+    /// parked waiting for the previous invoke's permit. It polls the production future itself, so
+    /// the signal means that future returned `Pending` after the frame counter advanced; a `recv`
+    /// that returns its frame instead (a request admitted early) never signals.
+    struct ObservedGate {
+        gate: Arc<SessionInvokeGate>,
+        frames_read: Arc<AtomicUsize>,
+        armed: std::sync::Mutex<Option<Arc<Semaphore>>>,
+    }
+
+    impl ObservedGate {
+        /// Arms the park signal for the next `recv` and returns the signal to await.
+        fn arm(&self) -> Arc<Semaphore> {
+            let parked = Arc::new(Semaphore::new(0));
+            *self.armed.lock().expect("armed lock") = Some(Arc::clone(&parked));
+            parked
+        }
+
+        /// Fires the armed signal at most once.
+        fn signal_park(&self) {
+            if let Some(parked) = self.armed.lock().expect("armed lock").take() {
+                parked.add_permits(1);
+            }
+        }
+    }
+
+    #[async_trait]
+    impl Transport for ObservedGate {
+        async fn send(&self, envelope: &[u8]) -> Result<(), TransportError> {
+            self.gate.send(envelope).await
+        }
+
+        async fn recv(&self) -> Result<Vec<u8>, TransportError> {
+            let baseline = self.frames_read.load(Ordering::SeqCst);
+            let mut inner = Box::pin(self.gate.recv());
+            std::future::poll_fn(|cx| {
+                let polled = inner.as_mut().poll(cx);
+                if polled.is_pending() && self.frames_read.load(Ordering::SeqCst) > baseline {
+                    self.signal_park();
+                }
+                polled
+            })
+            .await
+        }
+
+        async fn close(&self) -> Result<(), TransportError> {
+            self.gate.close().await
+        }
+    }
+
     /// One gate under test and the handles its assertions read. `close` is inert here, so a test
     /// can still prove the permit was released after a failure the gate ends the session for.
     struct GateHarness {
         gate: Arc<SessionInvokeGate>,
+        observed: Arc<ObservedGate>,
         inbound: mpsc::UnboundedSender<Vec<u8>>,
         send_permits: Arc<Semaphore>,
         fail_sends: Arc<AtomicBool>,
@@ -1058,15 +1112,24 @@ mod tests {
             let send_permits = Arc::new(Semaphore::new(send_permits));
             let fail_sends = Arc::new(AtomicBool::new(false));
             let close_calls = Arc::new(AtomicUsize::new(0));
+            let frames_read = Arc::new(AtomicUsize::new(0));
             let stub: Arc<dyn Transport> = Arc::new(StubTransport {
                 inbound: Mutex::new(inbound_rx),
                 send_permits: Arc::clone(&send_permits),
                 fail_sends: Arc::clone(&fail_sends),
                 close_calls: Arc::clone(&close_calls),
                 delivered,
+                frames_read: Arc::clone(&frames_read),
+            });
+            let gate = Arc::new(SessionInvokeGate::new(stub, hook));
+            let observed = Arc::new(ObservedGate {
+                gate: Arc::clone(&gate),
+                frames_read,
+                armed: std::sync::Mutex::new(None),
             });
             Self {
-                gate: Arc::new(SessionInvokeGate::new(stub, hook)),
+                gate,
+                observed,
                 inbound,
                 send_permits,
                 fail_sends,
@@ -1138,11 +1201,16 @@ mod tests {
         );
 
         harness.enqueue(invoke("r2"));
+        let parked = harness.observed.arm();
         let waiting = {
-            let gate = Arc::clone(&harness.gate);
-            tokio::spawn(async move { gate.recv().await })
+            let observed = Arc::clone(&harness.observed);
+            tokio::spawn(async move { observed.recv().await })
         };
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // The spawned `recv` read the r2 frame and parked waiting for the permit.
+        let _ = tokio::time::timeout(Duration::from_secs(2), parked.acquire())
+            .await
+            .expect("the second invoke waits on the permit instead of being admitted")
+            .expect("the park signal stays open");
         assert!(
             !waiting.is_finished(),
             "the second invoke waits for the first response"
@@ -1256,11 +1324,16 @@ mod tests {
 
         harness.gate.send(&response("other")).await.expect("send");
         harness.enqueue(invoke("r2"));
+        let parked = harness.observed.arm();
         let waiting = {
-            let gate = Arc::clone(&harness.gate);
-            tokio::spawn(async move { gate.recv().await })
+            let observed = Arc::clone(&harness.observed);
+            tokio::spawn(async move { observed.recv().await })
         };
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // The spawned `recv` read the r2 frame and parked waiting for the permit.
+        let _ = tokio::time::timeout(Duration::from_secs(2), parked.acquire())
+            .await
+            .expect("the second invoke waits on the permit instead of being admitted")
+            .expect("the park signal stays open");
         assert!(
             !waiting.is_finished(),
             "an unrelated response does not release the permit"
