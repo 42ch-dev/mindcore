@@ -137,6 +137,10 @@ impl Transport for GatedTransport {
 /// the permit only for a session whose transport is already closing. A frame the responder could
 /// never answer still ends the session here.
 ///
+/// Once the session ends — a failed matching response, an unanswerable request frame, or an
+/// explicit `close` — the gate is terminal: a request already buffered behind the permit answers
+/// `Closed` instead of being dispatched into a closed connection.
+///
 /// shortcut: a reverse-invoke response that arrives behind an already-read request waiting for the
 /// permit cannot be dispatched until that request's response is sent, because the serve loop is
 /// the connection's only reader. No served knowledge op awaits a peer round trip today. Upgrade
@@ -148,6 +152,11 @@ pub struct SessionInvokeGate {
     permit: Arc<Mutex<()>>,
     /// The invoke whose response is still owed, with its permit guard.
     active: std::sync::Mutex<Option<ActiveInvoke>>,
+    /// Whether this gate has ended the session. Set before the inner transport is closed on every
+    /// terminal path — a failed matching response, an unanswerable request frame, an explicit
+    /// `close` — so a request already buffered behind the permit is never dispatched after the
+    /// connection is gone. A `watch`, so a `recv` parked on the permit wakes when it is set.
+    terminal: watch::Sender<bool>,
     /// The request completion hook: clears the finished request's transient state. Runs before
     /// the permit is released.
     finish: Arc<dyn Fn() + Send + Sync>,
@@ -168,8 +177,21 @@ impl SessionInvokeGate {
             inner,
             permit: Arc::new(Mutex::new(())),
             active: std::sync::Mutex::new(None),
+            terminal: watch::channel(false).0,
             finish: Arc::new(finish),
         }
+    }
+
+    /// Whether this session has already ended.
+    fn is_terminal(&self) -> bool {
+        *self.terminal.borrow()
+    }
+
+    /// Ends the session: mark it terminal first, so no buffered request can be dispatched, then
+    /// close the transport.
+    async fn terminate(&self) {
+        self.terminal.send_replace(true);
+        let _ = self.inner.close().await;
     }
 }
 
@@ -250,7 +272,7 @@ impl Transport for SessionInvokeGate {
                 // a refused (for example oversized) frame is not written and the pinned responder
                 // discards the send result, which would otherwise leave the session established
                 // and silently drop the response. End it before the permit goes.
-                let _ = self.inner.close().await;
+                self.terminate().await;
             }
             // `completed` drops here, after the hook and the session's end, releasing the permit.
             drop(completed);
@@ -259,20 +281,39 @@ impl Transport for SessionInvokeGate {
     }
 
     async fn recv(&self) -> Result<Vec<u8>, TransportError> {
+        if self.is_terminal() {
+            return Err(TransportError::Closed);
+        }
         let envelope = self.inner.recv().await?;
+        // The session may have ended while this frame was arriving.
+        if self.is_terminal() {
+            return Err(TransportError::Closed);
+        }
         let request_id = match classify(&envelope) {
             InboundFrame::Answerable(request_id) => request_id,
             // The pinned responder drops this frame without a reply, so no response can ever
             // release the permit: end the session instead of stranding every later invoke.
             InboundFrame::Unanswerable => {
-                let _ = self.inner.close().await;
+                self.terminate().await;
                 return Err(TransportError::Closed);
             }
             InboundFrame::Other => return Ok(envelope),
         };
         // Wait for the previous invoke's response to reach the transport before this one is
         // handed to the responder, so no later request can reset the shared request state first.
-        let permit = Arc::clone(&self.permit).lock_owned().await;
+        // A session that ends while this request waits must not dispatch it.
+        let permit = {
+            let mut terminal = self.terminal.subscribe();
+            tokio::select! {
+                permit = Arc::clone(&self.permit).lock_owned() => permit,
+                _ = terminal.wait_for(|terminal| *terminal) => {
+                    return Err(TransportError::Closed);
+                }
+            }
+        };
+        if self.is_terminal() {
+            return Err(TransportError::Closed);
+        }
         *self.active.lock().expect("active invoke lock") = Some(ActiveInvoke {
             request_id,
             _permit: permit,
@@ -281,6 +322,7 @@ impl Transport for SessionInvokeGate {
     }
 
     async fn close(&self) -> Result<(), TransportError> {
+        self.terminal.send_replace(true);
         self.inner.close().await
     }
 }
@@ -957,12 +999,14 @@ mod tests {
     }
 
     /// A transport the gate tests drive: queued inbound frames, a send that waits for a permit so a
-    /// test can hold one "in flight", a send that can be refused, and a close counter.
+    /// test can hold one "in flight", a send that can be refused, a close counter and a delivery
+    /// signal per frame the gate reads.
     struct StubTransport {
         inbound: Mutex<mpsc::UnboundedReceiver<Vec<u8>>>,
         send_permits: Arc<Semaphore>,
         fail_sends: Arc<AtomicBool>,
         close_calls: Arc<AtomicUsize>,
+        delivered: mpsc::UnboundedSender<()>,
     }
 
     #[async_trait]
@@ -979,12 +1023,15 @@ mod tests {
         }
 
         async fn recv(&self) -> Result<Vec<u8>, TransportError> {
-            self.inbound
+            let frame = self
+                .inbound
                 .lock()
                 .await
                 .recv()
                 .await
-                .ok_or(TransportError::Closed)
+                .ok_or(TransportError::Closed)?;
+            let _ = self.delivered.send(());
+            Ok(frame)
         }
 
         async fn close(&self) -> Result<(), TransportError> {
@@ -1001,11 +1048,13 @@ mod tests {
         send_permits: Arc<Semaphore>,
         fail_sends: Arc<AtomicBool>,
         close_calls: Arc<AtomicUsize>,
+        delivered: Mutex<mpsc::UnboundedReceiver<()>>,
     }
 
     impl GateHarness {
         fn with_hook(send_permits: usize, hook: impl Fn() + Send + Sync + 'static) -> Self {
             let (inbound, inbound_rx) = mpsc::unbounded_channel();
+            let (delivered, delivered_rx) = mpsc::unbounded_channel();
             let send_permits = Arc::new(Semaphore::new(send_permits));
             let fail_sends = Arc::new(AtomicBool::new(false));
             let close_calls = Arc::new(AtomicUsize::new(0));
@@ -1014,6 +1063,7 @@ mod tests {
                 send_permits: Arc::clone(&send_permits),
                 fail_sends: Arc::clone(&fail_sends),
                 close_calls: Arc::clone(&close_calls),
+                delivered,
             });
             Self {
                 gate: Arc::new(SessionInvokeGate::new(stub, hook)),
@@ -1021,11 +1071,22 @@ mod tests {
                 send_permits,
                 fail_sends,
                 close_calls,
+                delivered: Mutex::new(delivered_rx),
             }
         }
 
         fn enqueue(&self, envelope: Vec<u8>) {
             self.inbound.send(envelope).expect("inbound open");
+        }
+
+        /// Waits until the stub has handed one frame to the gate, so a test knows a spawned `recv`
+        /// has read its frame before the next step.
+        async fn next_delivery(&self) {
+            let mut delivered = self.delivered.lock().await;
+            tokio::time::timeout(Duration::from_secs(5), delivered.recv())
+                .await
+                .expect("the gate reads a frame")
+                .expect("the delivery signal stays open");
         }
     }
 
@@ -1275,13 +1336,12 @@ mod tests {
                 0,
                 "{case}: nothing is admitted"
             );
-            // No permit is stranded: the queued answerable invoke is read at once (the stub's
-            // close is inert here, which is what makes the released permit observable).
-            let next = tokio::time::timeout(Duration::from_secs(2), harness.gate.recv())
-                .await
-                .unwrap_or_else(|_| panic!("{case}: the next invoke is not stranded"))
-                .unwrap_or_else(|error| panic!("{case}: {error:?}"));
-            assert_eq!(next, invoke("r2"), "{case}");
+            // The buffered answerable invoke is refused, not dispatched; answering at once (rather
+            // than waiting) also shows no permit was left stranded.
+            match tokio::time::timeout(Duration::from_secs(2), harness.gate.recv()).await {
+                Ok(Err(TransportError::Closed)) => {}
+                other => panic!("{case}: the buffered invoke is refused after closure: {other:?}"),
+            }
         }
     }
 
@@ -1329,16 +1389,29 @@ mod tests {
         assert_eq!(next, invoke("r2"));
     }
 
-    /// A matching response the transport refuses is terminal: the request is still completed, the
-    /// permit still released, and the session ends instead of silently dropping the reply.
+    /// A matching response the transport refuses is terminal, and a request already waiting on the
+    /// permit is not dispatched afterwards: the first request is still completed and its permit
+    /// released, but the buffered second request answers `Closed` instead of reaching the responder.
     #[tokio::test(flavor = "multi_thread")]
-    async fn a_failed_response_send_completes_the_request_and_ends_the_session() {
+    async fn a_failed_response_send_does_not_dispatch_a_request_waiting_on_the_permit() {
         let (finishes, hook) = counting_hook();
         let harness = GateHarness::with_hook(64, hook);
         harness.enqueue(invoke("r1"));
-        harness.gate.recv().await.expect("invoke");
-        harness.fail_sends.store(true, Ordering::SeqCst);
+        assert_eq!(
+            harness.gate.recv().await.expect("first invoke"),
+            invoke("r1")
+        );
+        harness.next_delivery().await;
 
+        // Read the second request before the failure, so it is parked on the first invoke's permit.
+        harness.enqueue(invoke("r2"));
+        let waiting = {
+            let gate = Arc::clone(&harness.gate);
+            tokio::spawn(async move { gate.recv().await })
+        };
+        harness.next_delivery().await;
+
+        harness.fail_sends.store(true, Ordering::SeqCst);
         let error = harness
             .gate
             .send(&response("r1"))
@@ -1348,7 +1421,7 @@ mod tests {
         assert_eq!(
             finishes.load(Ordering::SeqCst),
             1,
-            "the request is completed anyway"
+            "the first request is completed anyway"
         );
         assert_eq!(
             harness.close_calls.load(Ordering::SeqCst),
@@ -1356,12 +1429,63 @@ mod tests {
             "the session ends"
         );
 
-        harness.enqueue(invoke("r2"));
-        let next = tokio::time::timeout(Duration::from_secs(2), harness.gate.recv())
+        let buffered = tokio::time::timeout(Duration::from_secs(5), waiting)
             .await
-            .expect("the failed send released the permit")
-            .expect("next invoke");
-        assert_eq!(next, invoke("r2"));
+            .expect("the buffered request does not wait on a stranded permit")
+            .expect("recv task");
+        match buffered {
+            Err(TransportError::Closed) => {}
+            other => panic!(
+                "a request already waiting on the permit is not dispatched after closure: {other:?}"
+            ),
+        }
+        // The waiter is settled, so nothing can hold the permit transiently: the failed request
+        // released it rather than leaking it with the ended session.
+        assert!(
+            harness.gate.permit.try_lock().is_ok(),
+            "the failed request releases the permit"
+        );
+    }
+
+    /// An explicit close is the same terminal state: a request parked on the permit is woken and
+    /// refused instead of being dispatched into a closed session.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_explicit_close_refuses_a_request_parked_on_the_permit() {
+        let (finishes, hook) = counting_hook();
+        let harness = GateHarness::with_hook(64, hook);
+        harness.enqueue(invoke("r1"));
+        assert_eq!(
+            harness.gate.recv().await.expect("first invoke"),
+            invoke("r1")
+        );
+        harness.next_delivery().await;
+
+        harness.enqueue(invoke("r2"));
+        let waiting = {
+            let gate = Arc::clone(&harness.gate);
+            tokio::spawn(async move { gate.recv().await })
+        };
+        harness.next_delivery().await;
+
+        harness.gate.close().await.expect("close the session");
+        assert_eq!(
+            harness.close_calls.load(Ordering::SeqCst),
+            1,
+            "the transport is closed"
+        );
+        let buffered = tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("the parked request wakes on close")
+            .expect("recv task");
+        match buffered {
+            Err(TransportError::Closed) => {}
+            other => panic!("a parked request is refused after close: {other:?}"),
+        }
+        assert_eq!(
+            finishes.load(Ordering::SeqCst),
+            0,
+            "no request completes on close"
+        );
     }
 
     /// The real transport refuses a frame above [`MAX_FRAME`] without closing the socket, so the
@@ -1404,6 +1528,10 @@ mod tests {
             finishes.load(Ordering::SeqCst),
             1,
             "the request is completed anyway"
+        );
+        assert!(
+            gate.permit.try_lock().is_ok(),
+            "the failed request releases the permit"
         );
         tokio::time::timeout(Duration::from_secs(5), transport.closed())
             .await
