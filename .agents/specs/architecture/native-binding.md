@@ -4,9 +4,9 @@
 
 `crates/mindcore-binding` and `bindings/node`: the native addon through which a TypeScript process
 links `mindcore-runtime` into its own process and operates a Mind through the in-process facade —
-the second delivery form. This page covers the exported JavaScript surface, the napi-rs features
-the addon is built with and why, how a facade refusal reaches JavaScript, and how the addon is
-loaded.
+the second delivery form. This page covers the exported JavaScript surface, including the scoped
+Knowledge and frame face, the napi-rs features the addon is built with and why, how a facade refusal
+reaches JavaScript, and how the addon is loaded.
 
 It leaves out the facade's own contract (`facade.md`), the served surface (`serving-seam.md`) and
 the sidecar daemon (`daemon-kernel.md`).
@@ -24,8 +24,9 @@ the sidecar daemon (`daemon-kernel.md`).
   rather than exported and always refused.
 - **No client of the daemon.** The binding is in-process. A TypeScript host that reaches the
   daemon is using the SPOKE-peer form.
-- **No published package.** `bindings/node` is a local, private package with no dependencies; it is
-  not published to npm.
+- **No published package.** `bindings/node` is a local, private package. It has no
+  runtime dependency; TypeScript and `@42ch/spoke-schemas` are devDependencies used
+  only for generated-type conformance.
 
 ## Current state
 
@@ -41,6 +42,16 @@ export interface MindcoreClientOptions {
   /** The authenticated caller every facade call admits. */
   callerId: string;
   /** Journal root `review` publishes under. Absent: `review` refuses `INVALID_INPUT`. */
+  journalDir?: string;
+}
+export interface AuthenticatedClientOptions {
+  /** Root containing the tenant authority databases. */
+  authorityRoot: string;
+  /** Host-trusted caller id. */
+  callerId: string;
+  /** Tenant whose authority and repositories are opened. */
+  tenant: string;
+  /** Journal root `review` publishes under. */
   journalDir?: string;
 }
 export interface CreateMindOptions { id?: string; displayName?: string }
@@ -79,6 +90,7 @@ export declare class MindcoreError extends Error {
 export declare class MindcoreClient {
   private constructor(handle: object);
   static open(options: MindcoreClientOptions): Promise<MindcoreClient>;
+  static openAuthenticated(options: AuthenticatedClientOptions): Promise<MindcoreClient>;
   createMind(options?: CreateMindOptions): Promise<MindView>;
   listMinds(): Promise<MindInfo[]>;
   getMind(id: string): Promise<MindView>;
@@ -91,6 +103,14 @@ export declare class MindView {
   knowledgeGet(entryId: string, revision?: number): Promise<KnowledgeEntry>;
   knowledgePut(entry: KnowledgeEntry, expectedBaseRevision?: number | null): Promise<KnowledgeEntry>;
   knowledgeList(): Promise<KnowledgeEntry[]>;
+  knowledgeView(entryId: string, layers: ViewRequestLayer[]): Promise<KnowledgeViewEntry>;
+  knowledgeViewList(layers: ViewRequestLayer[]): Promise<KnowledgeViewEntry[]>;
+  knowledgeHydrate(handles: HydrationHandle[]): Promise<KnowledgeHydrateResponse>;
+  knowledgeContainerView(input: ContainerViewInput): Promise<ContainerView>;
+  knowledgeHistoryGet(input: KnowledgeHistoryGetInput): Promise<KnowledgeHistory>;
+  knowledgeDeleteDocument(input: KnowledgeDeleteDocumentInput): Promise<DeletedDocument>;
+  knowledgeWriteReceipt(input: KnowledgeWriteReceiptInput): Promise<WriteReceipt>;
+  assembleFrame(request: object): Promise<MindFrame>;
   capture(input: CaptureInput): Promise<MemoryCaptureResponse>;
   review(candidateId: string, decision: ReviewDecision, idempotencyKey: string): Promise<MemoryReviewResponse>;
   recall(input: RecallInput): Promise<MemoryRecallResponse>;
@@ -100,11 +120,15 @@ export declare class MindView {
 
 `KnowledgeEntry`, `MemoryCaptureResponse` and `MemoryRecallResponse` are the SPOKE wire objects of
 those names, `MemoryReviewResponse` aliases SPOKE's `MemoryCandidatesReviewResponse`, and
-`ReviewDecision` is the `decision` member of the SPOKE review request. They cross the boundary as
-plain objects with their published field names unchanged, and the addon declares none of them.
-`bindings/node/index.d.ts` is written by hand — the addon is built without napi-rs's `type-def`
-feature — so it declares each shape once, against the serialized Rust struct of the SPOKE module
-named beside it, and a caller reads a response without a second declaration of its own.
+`ReviewDecision` is the `decision` member of the SPOKE review request. The scoped view,
+hydration, container, history, delete, receipt and frame types are mirrored in
+`index.d.ts`; every standard `entry_id` is one opaque `string`. The addon declares no
+second runtime decoder. `bindings/node/conformance.ts` proves type-level mutual
+assignability with the types-only `@42ch/spoke-schemas` 0.20.0 package for the generated
+view and hydration types. It separately asserts that the `MindView` request-layer
+union is exactly `l0`/`l1`. The container, history, delete, receipt and frame mirrors
+have no generated-schema assertion; frame runtime decode/re-encode is owned by
+`mindcore-spi`, not `spoke-schemas`.
 
 Naming follows one rule: exported names, method names, argument names and the members of the
 binding's own input and record objects are `camelCase`; a SPOKE wire object keeps its field names.
@@ -135,6 +159,7 @@ them.
 | `index.js` member | Rust export | Facade call |
 |---|---|---|
 | `MindcoreClient.open(options)` | `openClient(ClientOptions) -> ClientResult` | `MindStore::open(&store_path)` |
+| `MindcoreClient.openAuthenticated(options)` | `openAuthenticatedClient(AuthenticatedClientOptions) -> ClientResult` | tenant authorities/repos, served activation, then `Mind::open_authenticated(...).with_scoped_knowledge(...)` |
 | `client.createMind(options?)` | `clientCreateMind(&MindcoreClient, Option<CreateMindOptions>) -> MindResult` | `minds::create`, then `Mind::open` |
 | `client.listMinds()` | `clientListMinds(&MindcoreClient) -> Value` | `minds::list` |
 | `client.getMind(id)` | `clientGetMind(&MindcoreClient, id: String) -> MindResult` | `Mind::open` |
@@ -143,17 +168,27 @@ them.
 | `mind.knowledgeGet(entryId, revision?)` | `mindKnowledgeGet(&MindView, entry_id: String, revision: Option<f64>)` | `Mind::knowledge_get` |
 | `mind.knowledgePut(entry, expected?)` | `mindKnowledgePut(&MindView, entry: Value, expected_base_revision: Option<f64>)` | `Mind::knowledge_put` |
 | `mind.knowledgeList()` | `mindKnowledgeList(&MindView)` | `Mind::knowledge_list` |
+| `mind.knowledgeView(entryId, layers)` | `mindKnowledgeView(&MindView, entry_id: String, layers: Vec<String>)` | `Mind::knowledge_view` |
+| `mind.knowledgeViewList(layers)` | `mindKnowledgeViewList(&MindView, layers: Vec<String>)` | `Mind::knowledge_view_list` |
+| `mind.knowledgeHydrate(handles)` | `mindKnowledgeHydrate(&MindView, handles: Value)` | `Mind::knowledge_hydrate` |
+| `mind.knowledgeContainerView(input)` | `mindKnowledgeContainerView(&MindView, input: Value)` | `Mind::knowledge_container_view_wire` |
+| `mind.knowledgeHistoryGet(input)` | `mindKnowledgeHistoryGet(&MindView, input: Value)` | `Mind::knowledge_history_get` |
+| `mind.knowledgeDeleteDocument(input)` | `mindKnowledgeDeleteDocument(&MindView, input: Value)` | `Mind::knowledge_delete_document` |
+| `mind.knowledgeWriteReceipt(input)` | `mindKnowledgeWriteReceipt(&MindView, input: Value)` | `Mind::knowledge_write_receipt` |
+| `mind.assembleFrame(arguments)` | `mindAssembleFrame(&MindView, arguments: Value)` | `Mind::assemble_frame` |
 | `mind.capture(input)` | `mindCapture(&MindView, CaptureInput)` | `Mind::capture(&Capture { .. })` |
 | `mind.review(candidateId, decision, key)` | `mindReview(&MindView, candidate_id: String, decision: Value, idempotency_key: String)` | `Mind::review` |
 | `mind.recall(input)` | `mindRecall(&MindView, RecallInput)` | `Mind::recall(&Recall { .. })` |
 | `mind.cognitionRead()` | `mindCognitionRead(&MindView)` | `Mind::cognition_read` |
 
-- `ClientOptions`, `CreateMindOptions`, `CaptureInput` and `RecallInput` are `#[napi(object)]`
-  structs with the members of the interfaces above. `CaptureInput.content` and `RecallInput.selection`
-  are `serde_json::Value`.
-- `MindcoreClient` holds `Arc<MindStore>`, the `CallerId` built from `callerId` and the optional
-  journal root. `MindView` holds one `Mind`, opened with `Mind::with_journal_publisher(journal_dir(root))`
-  when `journalDir` was given.
+- `ClientOptions`, `AuthenticatedClientOptions`, `CreateMindOptions`, `CaptureInput` and
+  `RecallInput` are `#[napi(object)]` structs with the members of the interfaces above.
+  `CaptureInput.content` and `RecallInput.selection` are `serde_json::Value`.
+- `MindcoreClient` holds one `Arc<MindStore>`, the `CallerId` and the optional
+  journal root. An authenticated client additionally holds the principal, tenant
+  repositories and shared port. `MindView` holds one `Mind`; an authenticated client
+  opens it through `Mind::open_authenticated` and injects one `ScopedKnowledge`, while
+  the plain path keeps `Mind::with_journal_publisher` when `journalDir` is present.
 - An integer argument (`revision`, `expectedBaseRevision`) arrives as `f64` and is converted to
   `u64`; `maxItems` and `maxBytes` are whole numbers bounded by `u32::MAX`. A wire object (`entry`, `decision`) is decoded
   from `serde_json::Value` into its published type, and a response is serialized back to one.
@@ -231,13 +266,16 @@ The load is `process.dlopen` on a fresh `node:module` module, which accepts the 
 name. When no candidate exists the module throws an `Error` naming every path it tried and
 `cargo build -p mindcore-binding` as the command that produces the addon.
 
-`bindings/node/package.json` is `"private": true`, `"type": "module"` and declares no dependency,
-so there is no install step: `node --test bindings/node/test.mjs` runs against the debug build.
+`bindings/node/package.json` is `"private": true` and `"type": "module"`. It has no
+runtime dependency; `typescript` and `@42ch/spoke-schemas` are devDependencies used
+only by the conformance check. The test command is `npm test --prefix bindings/node`.
 
-Continuous integration runs the same test: the `binding` step of the `rust` job in
-`.github/workflows/ci.yml`, after `cargo test --locked --workspace`, builds the addon with
-`cargo build --locked -p mindcore-binding` and runs `node --test bindings/node/test.mjs` on the
-job's existing Node.
+Continuous integration runs the same suite: the `binding` step of the `rust` job in
+`.github/workflows/ci.yml` builds the addon with
+`cargo build --locked -p mindcore-binding`, installs the Node devDependencies with
+`npm ci --prefix bindings/node --no-audit --no-fund`, and
+runs `npm test --prefix bindings/node`. Missing TypeScript or generated schemas
+fail the conformance case rather than skipping it.
 
 ## Invariants
 
@@ -272,7 +310,7 @@ job's existing Node.
   between tests; a reset would clobber a test still running.
 - The binding calls the Rust facade in-process and never the SPOKE FFI. A host that reaches a Mind
   through `spoke-connect`'s FFI instead is bounded by that layer's peer-only admission: SPOKE
-  0.19.1 assembles a peer-only `KnowledgeAdmission` and its `knowledge_scope(peer_id)` has no
+  0.20 assembles a peer-only `KnowledgeAdmission` and its `knowledge_scope(peer_id)` has no
   request selector, so such a host cannot route a Mind per request. That is that layer's contract,
   not this binding's; the two paths are independent.
 
@@ -283,12 +321,16 @@ job's existing Node.
   result-object mapping.
 - `bindings/node/index.js` — the loader and the exported classes.
 - `bindings/node/index.d.ts` — the hand-written declarations of the exported surface.
-- `bindings/node/package.json`, `bindings/node/test.mjs` — the local package and its `node --test`
-  file.
+- `bindings/node/conformance.ts`, `bindings/node/parity.mjs` — generated-type
+  conformance and the binding-form parity harness.
+- `bindings/node/package.json`, `bindings/node/test.mjs` — the local package and its `npm test`
+  suite.
 - `.github/workflows/ci.yml` — the `binding` step of the `rust` job that builds and tests the
   addon.
 - `crates/mindcore-runtime/src/mind.rs`, `crates/mindcore-runtime/src/minds.rs` — the facade the
-  exports call; `crates/mindcore-spoke/src/control.rs` — `MemoryAdapter::ensure_subject`.
+  exports call; `crates/mindcore-runtime/src/scoped_read.rs` — the shared scoped Knowledge
+  implementation; `crates/mindcore-runtime/src/frame_tool.rs` — the shared frame entry;
+  `crates/mindcore-spoke/src/control.rs` — `MemoryAdapter::ensure_subject`.
 - `crates/mindcore-runtime/examples/mind_facade.rs` — the facade path `test.mjs` mirrors.
 
 ## Change obligations
@@ -303,3 +345,6 @@ job's existing Node.
 - Changing a Cargo feature, the load order or the environment variable updates the feature table or
   Loading the addon in the same change.
 - Moving or adding a listed path updates Where it lives in the same change.
+- A changed scoped facade, napi signature or wire type updates the scoped mapping,
+  `index.d.ts`, `conformance.ts` and the P1–P20 parity vectors together. The shared
+  contract is `scoped-knowledge-parity.md`.
