@@ -446,6 +446,42 @@ describe("bump-version", () => {
     );
   });
 
+  it("keeps the Node lockfile root versions in lockstep with package.json", () => {
+    const root = createPathDependencyFixture();
+    mkdirSync(join(root, "bindings/node"), { recursive: true });
+    writeFileSync(
+      join(root, "bindings/node/package.json"),
+      `{\n  "name": "mindcore",\n  "version": "0.1.0",\n  "private": true\n}\n`,
+    );
+    const lock = {
+      name: "mindcore",
+      version: "0.1.0",
+      lockfileVersion: 3,
+      requires: true,
+      packages: {
+        "": { name: "mindcore", version: "0.1.0" },
+        "node_modules/typescript": { version: "5.9.3" },
+      },
+    };
+    writeFileSync(
+      join(root, "bindings/node/package-lock.json"),
+      `${JSON.stringify(lock, null, 2)}\n`,
+    );
+
+    const result = run(root, "bump-version.mjs", ["0.2.0"]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(
+      readFileSync(join(root, "bindings/node/package.json"), "utf8"),
+      /"version": "0\.2\.0"/,
+    );
+    const updated = JSON.parse(
+      readFileSync(join(root, "bindings/node/package-lock.json"), "utf8"),
+    );
+    assert.equal(updated.version, "0.2.0");
+    assert.equal(updated.packages[""].version, "0.2.0");
+    assert.equal(updated.packages["node_modules/typescript"].version, "5.9.3");
+  });
+
   it("leaves the tree untouched when the Node package has no version", () => {
     const root = createPathDependencyFixture();
     mkdirSync(join(root, "bindings/node"), { recursive: true });

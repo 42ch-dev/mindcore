@@ -146,9 +146,9 @@ jobs:
           fi
 
           # The bump rewrites the internal dependency requirements in the member
-          # manifests, the workspace version and the Node package, so stage them all.
+          # manifests, the workspace version and the Node package/lockfile, so stage them all.
           git add Cargo.toml Cargo.lock CHANGELOG.md crates/*/Cargo.toml \
-            bindings/node/package.json tooling/migrations/migrations.lock.json
+            bindings/node/package.json bindings/node/package-lock.json tooling/migrations/migrations.lock.json
           git commit -m "chore(release): bump version to ${VERSION}"
           # A dispatch whose PR was closed leaves the branch behind, so replace it;
           # learn the remote tip first or the lease has no expected value.
