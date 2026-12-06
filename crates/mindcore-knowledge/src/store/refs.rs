@@ -38,13 +38,13 @@ pub const ROOT: &str = "refs/mindcore";
 /// The staging namespace every candidate ref lives under.
 pub const STAGING_ROOT: &str = "refs/mindcore/staging";
 
-/// Encode one component of `value`, naming `field` when it is refused.
-pub fn enc(field: &str, value: &[u8]) -> Result<String, KnowledgeError> {
-    if value.is_empty() || value.len() > MAX_COMPONENT {
-        return Err(KnowledgeError::InvalidDocument(format!(
-            "{field} must be 1 to {MAX_COMPONENT} bytes"
-        )));
-    }
+/// The one byte map: `a-z`, `0-9`, `-` and `_` literal; every other byte `%` plus two
+/// uppercase hex digits.
+///
+/// The storage-ref encoder ([`enc`]) and the standard-id codec both call this; neither
+/// carries a second map. The caller owns the length rule: the ref name's 64-byte component
+/// bound is a filesystem rule and does not apply to a wire identity.
+pub(crate) fn encode_bytes(value: &[u8]) -> String {
     let mut out = String::with_capacity(value.len());
     for byte in value {
         match byte {
@@ -52,6 +52,17 @@ pub fn enc(field: &str, value: &[u8]) -> Result<String, KnowledgeError> {
             _ => out.push_str(&format!("%{byte:02X}")),
         }
     }
+    out
+}
+
+/// Encode one component of `value`, naming `field` when it is refused.
+pub fn enc(field: &str, value: &[u8]) -> Result<String, KnowledgeError> {
+    if value.is_empty() || value.len() > MAX_COMPONENT {
+        return Err(KnowledgeError::InvalidDocument(format!(
+            "{field} must be 1 to {MAX_COMPONENT} bytes"
+        )));
+    }
+    let out = encode_bytes(value);
     assert!(out.len() <= MAX_COMPONENT * 3);
     Ok(out)
 }

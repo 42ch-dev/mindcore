@@ -30,7 +30,7 @@ use mindcore_sqlite::{MindStore, TenantAuthorities};
 use serde_json::json;
 use spoke_connect::remote::{
     connect_responder, ConnectResponder, ConnectResponderOptions, MemoryAdmission, RemoteIdentity,
-    Transport,
+    RemoteServePorts, Transport,
 };
 use spoke_operations::{spoke_ok, spoke_reject, SpokeRejectCode, SpokeResult};
 use spoke_schemas::{HostCapabilityManifest, Principal};
@@ -40,7 +40,7 @@ use tokio::task::JoinSet;
 
 use crate::config::{hex32, DaemonConfig};
 use crate::lock::{host_database, StoreLock};
-use crate::transport::{GatedTransport, UnixSocketTransport};
+use crate::transport::{GatedTransport, SessionInvokeGate, UnixSocketTransport};
 use crate::DaemonError;
 
 /// What every connection shares: the one assembled surface and the responder's own wiring.
@@ -1141,17 +1141,33 @@ async fn serve_connection(stream: UnixStream, id: usize, host: Arc<Host>) {
     // One session per accepted connection: every knowledge request of this connection carries it,
     // and it dies with the process, which is what "session" means for attribution.
     let session = mint_session(id);
+    let ports = Arc::new(host.surface.ports_for_session(&session).await);
+    // The session wiring carries its negotiation handle; keep it before the ports move into the
+    // responder and bind it as soon as the responder exists.
+    let negotiation = Arc::clone(ports.negotiation());
+    // One invoke at a time per session: the gate holds the permit from the request frame through
+    // the signed response send, then completes the request before the next one begins.
+    let gate = Arc::new(SessionInvokeGate::new(
+        Arc::clone(&gated) as Arc<dyn Transport>,
+        {
+            let ports = Arc::clone(&ports);
+            move || ports.finish_request()
+        },
+    ));
     let options = ConnectResponderOptions {
-        transport: Arc::clone(&gated) as Arc<dyn Transport>,
+        transport: Arc::clone(&gate) as Arc<dyn Transport>,
         identity: RemoteIdentity { seed: host.seed },
         manifest: host.surface.manifest.clone(),
         allowlist: host.allowlist.clone(),
         peer_keys: host.peer_keys.clone(),
-        ports: Some(host.surface.ports_for_session(&session).await),
+        ports: Some(Arc::clone(&ports) as Arc<dyn RemoteServePorts + Send + Sync>),
         assemble_view_policy: Some(mindcore_runtime::assemble_view_policy()),
         invoke_timeout_ms: host.invoke_timeout_ms,
     };
     let responder = connect_responder(options).await;
+    // The retirement gate is the connection's negotiated set, read through the responder's
+    // public manifest once the handshake has recorded it.
+    negotiation.bind(&responder);
     host.live
         .lock()
         .expect("live lock")
@@ -1615,13 +1631,14 @@ mod tests {
         capabilities
     }
 
-    /// The always-composed families: the two knowledge flags, `spoke-judgment` (the `deliberate`
+    /// The always-composed families: the three knowledge flags, `spoke-judgment` (the `deliberate`
     /// tool carries it) and the five tools the runtime registers itself.
     fn default_capabilities() -> Vec<String> {
         let mut expected = vec![
             "spoke-judgment".to_string(),
             "spoke-knowledge".to_string(),
             "spoke-knowledge-scoped".to_string(),
+            "spoke-knowledge-view".to_string(),
             "tools.mindcore.absorb".to_string(),
             "tools.mindcore.assemble_mind_frame".to_string(),
             "tools.mindcore.deliberate".to_string(),

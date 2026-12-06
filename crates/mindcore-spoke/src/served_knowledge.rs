@@ -15,6 +15,7 @@
 
 use async_trait::async_trait;
 use chrono::{Duration, SecondsFormat, Utc};
+use sha2::{Digest, Sha256};
 use sqlx::{Sqlite, SqlitePool, Transaction};
 use std::collections::HashMap;
 use std::future::Future;
@@ -40,11 +41,15 @@ use mindcore_sqlite::{
     ScopedKnowledgePortInTx, ScopedPutGuard, TenantAuthorities, TenantDb,
 };
 use spoke_operations::{
-    filter_knowledge_entries_by_scope, spoke_reject, GrantRequirement, ScopedKnowledgePort,
-    SpokeReject, SpokeRejectCode, SpokeResult,
+    filter_knowledge_entries_by_scope, spoke_reject, GrantRequirement, KnowledgeHydrationPort,
+    KnowledgeViewPort, KnowledgeViewSection, KnowledgeViewSectionByteRange,
+    KnowledgeViewSectionCatalog, KnowledgeViewSectionDigest, ScopedKnowledgePort, SpokeReject,
+    SpokeRejectCode, SpokeResult,
 };
 use spoke_schemas::knowledge_entry::{KnowledgeEntryBody, KnowledgeEntryCanonicalName};
-use spoke_schemas::{ExtensionKey, KnowledgeEntry, Scope};
+use spoke_schemas::{
+    ExtensionKey, HydrationHandle, KnowledgeEntry, KnowledgeHydrateSpan, Principal, Scope,
+};
 
 use crate::admission;
 use crate::carrier::{self, EntryPayload, Span, ViewLayer};
@@ -1892,26 +1897,10 @@ impl ServedLayeredRead {
             .map_err(|_| read_unavailable())?;
         let terms = layer_terms(query);
         let mut cards: Vec<(usize, L0Card)> = rows
-            .into_iter()
+            .iter()
             .map(|row| {
                 let tokens: String = row.get("tokens");
-                let tags: String = row.get("tags");
-                (
-                    document_score(&tokens, &terms),
-                    L0Card {
-                        node_kind: NodeKind::Document,
-                        collection: collection.to_owned(),
-                        entry_id: row.get("entry_id"),
-                        canonical_path: row.get("path"),
-                        title: row.get("title"),
-                        kind: row.get("kind"),
-                        tags: serde_json::from_str(&tags).unwrap_or_default(),
-                        summary: row.get("summary"),
-                        version: row.get::<i64, _>("version").max(0) as u64,
-                        sections: row.get::<i64, _>("section_count").max(0) as u64,
-                        size: row.get::<i64, _>("byte_size").max(0) as u64,
-                    },
-                )
+                (document_score(&tokens, &terms), l0_card(collection, row))
             })
             .collect();
         cards.sort_by(|(left_score, left), (right_score, right)| {
@@ -1921,6 +1910,29 @@ impl ServedLayeredRead {
                 .then_with(|| left.entry_id.cmp(&right.entry_id))
         });
         Ok(cards.into_iter().map(|(_, card)| card).collect())
+    }
+
+    /// The admitted L0 card of one entry, filtered by id: the same admission, disclosure and
+    /// projection-readiness predicate as [`Self::l0`] without materialising or sorting every card.
+    pub async fn card_by_id(
+        &self,
+        collection: &str,
+        entry_id: &str,
+    ) -> Result<Option<L0Card>, KnowledgeError> {
+        let scope = self.scope(collection);
+        let mut pairs = self.admitted_pairs(&scope).await?;
+        pairs.retain(|(id, _)| id == entry_id);
+        if pairs.is_empty() {
+            return Ok(None);
+        }
+        self.require_ready_projection(collection, &pairs).await?;
+        let rows = sqlx::query(L0_CARDS)
+            .bind(collection)
+            .bind(pinned_json(&pairs)?)
+            .fetch_all(&self.binding.pool)
+            .await
+            .map_err(|_| read_unavailable())?;
+        Ok(rows.first().map(|row| l0_card(collection, row)))
     }
 
     /// Container L1: the admitted L0 card of one container node and its direct children — the
@@ -2302,7 +2314,222 @@ impl ServedLayeredRead {
     }
 }
 
+/// Lowercase sha256 of `bytes`: the digest a standard hydration handle carries.
+fn sha256_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+impl ServedLayeredRead {
+    /// One pinned span through the same admission and projection the M24 carriers use.
+    pub async fn hydrate(&self, handle: &SectionHandle) -> SpokeResult<HydratedSpan> {
+        let routing = self.scope(&handle.document.collection);
+        match self.reader().hydrate(Some(&routing), handle).await {
+            Ok(hydrated) => SpokeResult::Ok(hydrated),
+            Err(error) => entry_refusal(error, &handle.document.entry_id),
+        }
+    }
+
+    /// The standard view catalog of one admitted, pinned document: every section in outline
+    /// order, hydrated at its own version, with the lowercase sha256 digest the standard handle
+    /// carries. The catalog never invents a section: `outline` owns section identity, order and
+    /// the pinned span each handle names.
+    pub async fn view_sections(
+        &self,
+        collection: &str,
+        entry_id: &str,
+        revision: u64,
+    ) -> SpokeResult<Vec<ViewSection>> {
+        let routing = self.scope(collection);
+        let mut sections = Vec::new();
+        let mut after = None;
+        loop {
+            let page = match self
+                .outline(collection, entry_id, revision, after, B_L1)
+                .await
+            {
+                Ok(page) => page,
+                Err(error) => return entry_refusal(error, entry_id),
+            };
+            for entry in &page.sections {
+                match self
+                    .view_section(&routing, &entry.title, &entry.handle)
+                    .await
+                {
+                    SpokeResult::Ok(section) => sections.push(section),
+                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                }
+            }
+            if let Some(oversized) = &page.oversized {
+                // The one entry that alone cannot fit its page: its handle is the section's
+                // identity, so the catalog still carries it under that id.
+                let label = oversized.handle.section.clone();
+                match self.view_section(&routing, &label, &oversized.handle).await {
+                    SpokeResult::Ok(section) => sections.push(section),
+                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                }
+            }
+            match page.continuation {
+                Some(next) if Some(next) != after => after = Some(next),
+                _ => break,
+            }
+        }
+        SpokeResult::Ok(sections)
+    }
+
+    /// The standard view catalog of one admitted, pinned document from one read and one
+    /// compilation: every section in outline order, derived from the pinned bytes. Never the
+    /// paged `outline`/`hydrate` loop, so an S-section document costs one read, not S.
+    pub async fn view_catalog(
+        &self,
+        collection: &str,
+        entry_id: &str,
+        revision: u64,
+    ) -> SpokeResult<Vec<ViewSection>> {
+        let routing = self.scope(collection);
+        let version = DocumentVersion {
+            document: DocumentRef {
+                collection: collection.to_owned(),
+                entry_id: entry_id.to_owned(),
+            },
+            version: revision,
+        };
+        if let Err(error) = self
+            .admission
+            .admit(&routing, ReadTarget::Version(&version))
+            .await
+        {
+            return entry_refusal(error, entry_id);
+        }
+        let bytes = match self.documents.blob(&version).await {
+            Ok(bytes) => bytes,
+            Err(error) => return entry_refusal(error, entry_id),
+        };
+        let compiled = match CanonicalCompiler.compile(&bytes) {
+            Ok(compiled) => compiled,
+            Err(error) => return entry_refusal(error, entry_id),
+        };
+        let mut sections = Vec::with_capacity(compiled.sections.len());
+        for section in &compiled.sections {
+            let Some(span) = bytes.get(section.span.clone()) else {
+                return entry_refusal(KnowledgeError::NotFound(entry_id.to_owned()), entry_id);
+            };
+            let Ok(text) = String::from_utf8(span.to_vec()) else {
+                return spoke_reject(
+                    SpokeRejectCode::InvalidInput,
+                    "a pinned section is not UTF-8 text",
+                    None,
+                );
+            };
+            let digest = sha256_hex(text.as_bytes());
+            sections.push(ViewSection {
+                section: KnowledgeViewSection {
+                    section_id: section.id.clone(),
+                    label: section.heading.clone(),
+                    text,
+                    byte_range: Some(KnowledgeViewSectionByteRange {
+                        start: section.span.start as i64,
+                        end: section.span.end as i64,
+                    }),
+                    digest: Some(KnowledgeViewSectionDigest {
+                        algorithm: "sha256".to_owned(),
+                        value: digest,
+                    }),
+                },
+                handle: SectionHandle {
+                    document: version.document.clone(),
+                    version: revision,
+                    section: section.id.clone(),
+                    span: section.span.clone(),
+                    span_digest: section.span_digest.clone(),
+                },
+            });
+        }
+        SpokeResult::Ok(sections)
+    }
+
+    async fn view_section(
+        &self,
+        routing: &ReadScope,
+        label: &str,
+        handle: &SectionHandle,
+    ) -> SpokeResult<ViewSection> {
+        let hydrated = match self.reader().hydrate(Some(routing), handle).await {
+            Ok(hydrated) => hydrated,
+            Err(error) => return entry_refusal(error, &handle.document.entry_id),
+        };
+        let Ok(text) = String::from_utf8(hydrated.bytes) else {
+            return spoke_reject(
+                SpokeRejectCode::InvalidInput,
+                "a pinned section is not UTF-8 text",
+                None,
+            );
+        };
+        let digest = sha256_hex(text.as_bytes());
+        SpokeResult::Ok(ViewSection {
+            section: KnowledgeViewSection {
+                section_id: handle.section.clone(),
+                label: label.to_owned(),
+                text,
+                byte_range: Some(KnowledgeViewSectionByteRange {
+                    start: handle.span.start as i64,
+                    end: handle.span.end as i64,
+                }),
+                digest: Some(KnowledgeViewSectionDigest {
+                    algorithm: "sha256".to_owned(),
+                    value: digest,
+                }),
+            },
+            handle: handle.clone(),
+        })
+    }
+}
+
 impl MindKnowledgePort {
+    /// One collection row by id through the authorized row read, never the file-backed primary
+    /// read.
+    ///
+    /// The standard get's non-document fallback and its hidden-document check: a document that
+    /// is not among the admitted L0 cards is answered absent from its `entry_type`, without
+    /// reading or returning its document data (`standard-cohort.md` §3.5).
+    pub async fn row(&self, scope: &Scope, entry_id: &str) -> SpokeResult<KnowledgeEntry> {
+        match self.authorize(scope, &[KNOWLEDGE_READ]).await {
+            SpokeResult::Ok(_) => {}
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        }
+        self.store.get_scoped_knowledge_entry(scope, entry_id).await
+    }
+
+    /// Bring the collection's projection to its published heads for one authorized caller,
+    /// without listing the rows: the catch-up the standard get runs before reading L0 cards.
+    pub async fn ensure(&self, scope: &Scope, collection: &str) -> SpokeResult<()> {
+        let admitted = match self.authorize(scope, &[KNOWLEDGE_READ]).await {
+            SpokeResult::Ok(admitted) => admitted,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        self.ensured(&admitted, collection).await
+    }
+
+    /// The collection rows without the projection catch-up.
+    ///
+    /// The standard list's non-document source. A Mind whose collection exceeds the storage ref
+    /// bound (64 bytes) cannot name a document ref at all, so its rows still list while its card
+    /// source is empty (`standard-cohort.md` V32); the read still requires the caller's live
+    /// `knowledge_read` grant.
+    pub async fn rows(&self, scope: &Scope) -> SpokeResult<Vec<KnowledgeEntry>> {
+        match self.authorize(scope, &[KNOWLEDGE_READ]).await {
+            SpokeResult::Ok(_) => {}
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        }
+        self.store.list_scoped_knowledge_entries(scope).await
+    }
+
     /// The served layered read for one admitted caller: the face's own `knowledge_read` grant
     /// check first, then the projection-backed binding over the tenant's Git store and the
     /// caller's own admission port. A scope that binds no caller, or a caller whose grant does
@@ -2917,7 +3144,7 @@ async fn served_document(head: &ServedHead, entry_id: &str) -> SpokeResult<Knowl
 
 /// The wire label of a document (`tenant-authority.md` §3.2), and the compiler this face reads
 /// bytes with — the same version the write gate pinned into the commit's attribution.
-const DOCUMENT_TYPE: &str = "spec";
+pub const DOCUMENT_TYPE: &str = "spec";
 
 /// The §2.2 refusal: the cursor names work the head's chain does not contain.
 ///
@@ -3050,10 +3277,30 @@ where
     }
 }
 
+/// The L0 card one `L0_CARDS` row carries.
+fn l0_card(collection: &str, row: &sqlx::sqlite::SqliteRow) -> L0Card {
+    use sqlx::Row;
+
+    let tags: String = row.get("tags");
+    L0Card {
+        node_kind: NodeKind::Document,
+        collection: collection.to_owned(),
+        entry_id: row.get("entry_id"),
+        canonical_path: row.get("path"),
+        title: row.get("title"),
+        kind: row.get("kind"),
+        tags: serde_json::from_str(&tags).unwrap_or_default(),
+        summary: row.get("summary"),
+        version: row.get::<i64, _>("version").max(0) as u64,
+        sections: row.get::<i64, _>("section_count").max(0) as u64,
+        size: row.get::<i64, _>("byte_size").max(0) as u64,
+    }
+}
+
 /// The wire entry a document-backed list item answers with when the collection's rows do not
 /// already carry it: the card's declared metadata and the document's immutable version, never its
 /// sections.
-fn document_entry(card: &L0Card) -> SpokeResult<KnowledgeEntry> {
+pub fn document_entry(card: &L0Card) -> SpokeResult<KnowledgeEntry> {
     let name = if card.canonical_path.is_empty() {
         card.entry_id.clone()
     } else {
@@ -3118,6 +3365,175 @@ fn named_refusal<T>(reason: &str, message: &str) -> SpokeResult<T> {
         serde_json::Value::String(reason.to_owned()),
     );
     spoke_reject(SpokeRejectCode::InvalidInput, message, Some(details))
+}
+
+/// `details.reason` of a primary-collection extension carrier retired behind the negotiated
+/// `spoke-knowledge-view` capability (compass D5). A peer that does not demand a standard view
+/// keeps the `1a036ae` answer; see [`view_request_refusal`].
+pub const VIEW_CARRIER_RETIRED: &str = "VIEW_CARRIER_RETIRED";
+
+/// The retirement refusal a peer that negotiated `spoke-knowledge-view` owes when a primary
+/// read still carries `extensions.mindcore.view_levels` or `span_handles`.
+///
+/// A `document_ref`-qualified read and an `outline_cursor` continuation are *not* included: both
+/// are retained extension paths (`standard-cohort.md` §3.7), and only the two primary spellings
+/// retire — any of them, including an `l2` selection with no handle. The gate is the session's
+/// negotiated capability, never a request marker.
+pub fn retired_primary_carrier(scope: &Scope) -> Option<SpokeReject> {
+    let carrier = match carrier::Request::from_scope(scope) {
+        SpokeResult::Ok(carrier) => carrier,
+        SpokeResult::Reject(reject) => return Some(reject),
+    };
+    match carrier.class() {
+        carrier::CarrierClass::RetiredPrimary => Some(retirement_refusal()),
+        _ => None,
+    }
+}
+
+/// The retirement and mixing refusals a *standard* view request owes when its scope still
+/// carries a collection or continuation extension.
+///
+/// `None` is the ordinary standard request: no carrier member rides the scope. A `document_ref`
+/// or an `outline_cursor` mixes the extension path with the entry-only standard and is refused as
+/// `MEMBER_UNSUPPORTED`; `view_levels`/`span_handles` are the two retired primary spellings and
+/// are refused as `VIEW_CARRIER_RETIRED`.
+pub fn view_request_refusal(scope: &Scope) -> Option<SpokeReject> {
+    let carrier = match carrier::Request::from_scope(scope) {
+        SpokeResult::Ok(carrier) => carrier,
+        SpokeResult::Reject(reject) => return Some(reject),
+    };
+    match carrier.class() {
+        carrier::CarrierClass::Plain => None,
+        carrier::CarrierClass::RetiredPrimary => Some(retirement_refusal()),
+        carrier::CarrierClass::Qualified => Some(member_unsupported(
+            "a standard knowledge view serves the primary collection; document_ref is the extension path",
+        )),
+        carrier::CarrierClass::Continuation => Some(member_unsupported(
+            "a standard knowledge view serves one entry; outline_cursor is the list extension path",
+        )),
+    }
+}
+
+/// The one named `MEMBER_UNSUPPORTED` mixing refusal.
+fn member_unsupported(message: &str) -> SpokeReject {
+    let mut details = serde_json::Map::new();
+    details.insert(
+        "reason".to_owned(),
+        serde_json::Value::String(carrier::MEMBER_UNSUPPORTED.to_owned()),
+    );
+    SpokeReject {
+        code: SpokeRejectCode::InvalidInput,
+        message: message.to_owned(),
+        details: Some(details),
+    }
+}
+
+/// The one named retirement refusal.
+fn retirement_refusal() -> SpokeReject {
+    let mut details = serde_json::Map::new();
+    details.insert(
+        "reason".to_owned(),
+        serde_json::Value::String(VIEW_CARRIER_RETIRED.to_owned()),
+    );
+    SpokeReject {
+        code: SpokeRejectCode::InvalidInput,
+        message: "the primary view/span carriers are retired behind the negotiated knowledge view"
+            .to_owned(),
+        details: Some(details),
+    }
+}
+
+/// One standard-view section: the catalog entry and the handle that reproduces its bytes.
+#[derive(Clone, Debug)]
+pub struct ViewSection {
+    pub section: KnowledgeViewSection,
+    pub handle: SectionHandle,
+}
+
+/// The session scoped-knowledge seam the two standard `spoke-knowledge-view` faces delegate to.
+///
+/// `ScopedKnowledge` (mindcore-runtime) implements it behind the one scoped read; the trait
+/// lives here so the faces can name it without depending on the runtime crate.
+#[async_trait]
+pub trait StandardKnowledgeSource: Send + Sync {
+    /// The responder is about to serve a request that declared `knowledge_view`: the only signal
+    /// the 0.20 responder gives a host before it calls the store, and the gate of
+    /// [`view_request_refusal`].
+    fn note_view_request(&self);
+
+    /// The catalog issued for `(entry_id, revision)`, or `KNOWLEDGE_ENTRY_NOT_FOUND` when this
+    /// session issued none.
+    async fn issued_catalog(
+        &self,
+        entry_id: &str,
+        revision: u64,
+    ) -> SpokeResult<KnowledgeViewSectionCatalog>;
+
+    /// The pinned span for a handle issued earlier in this session; an unknown, foreign or
+    /// cross-session handle omits.
+    async fn issued_span(
+        &self,
+        principal: &Principal,
+        handle: &HydrationHandle,
+    ) -> SpokeResult<Option<KnowledgeHydrateSpan>>;
+}
+
+/// The `spoke-knowledge-view` catalog face: one session's issued catalogs.
+pub struct KnowledgeViewFace {
+    source: Arc<dyn StandardKnowledgeSource>,
+}
+
+impl KnowledgeViewFace {
+    pub fn new(source: Arc<dyn StandardKnowledgeSource>) -> Self {
+        Self { source }
+    }
+
+    /// Mark the request the responder is about to serve as a standard view request.
+    pub fn note_view_request(&self) {
+        self.source.note_view_request();
+    }
+}
+
+#[async_trait]
+impl KnowledgeViewPort for KnowledgeViewFace {
+    async fn get_knowledge_view_section_catalog(
+        &self,
+        entry_id: &str,
+        revision: u64,
+    ) -> SpokeResult<KnowledgeViewSectionCatalog> {
+        self.source.issued_catalog(entry_id, revision).await
+    }
+}
+
+/// The `spoke-knowledge-view` pinned hydration face: one session's issued spans.
+pub struct KnowledgeHydrationFace {
+    source: Arc<dyn StandardKnowledgeSource>,
+}
+
+impl KnowledgeHydrationFace {
+    pub fn new(source: Arc<dyn StandardKnowledgeSource>) -> Self {
+        Self { source }
+    }
+}
+
+#[async_trait]
+impl KnowledgeHydrationPort for KnowledgeHydrationFace {
+    /// The hydration admission's own scope names no Mind (limit L2), so the issuing scope comes
+    /// from the session's issued table, never from `_admitted`.
+    async fn read_knowledge_hydration_span(
+        &self,
+        principal: &Principal,
+        _admitted: &Scope,
+        handle: &HydrationHandle,
+    ) -> SpokeResult<Option<KnowledgeHydrateSpan>> {
+        self.source.issued_span(principal, handle).await
+    }
+}
+
+/// A layer read's failure as the served face states it, for callers that assemble their own
+/// layered read.
+pub fn layer_refusal<T>(error: KnowledgeError, entry_id: &str) -> SpokeResult<T> {
+    entry_refusal(error, entry_id)
 }
 
 /// A layer read's failure as the served face states it: an uncovered caller keeps the fixed
@@ -4599,6 +5015,196 @@ mod tests {
         assert_eq!(
             replayed.revision, 2,
             "the repaired delete replays its tombstone"
+        );
+    }
+
+    /// Fix 3: the batch catalog is one admitted pinned read and one compilation for the whole
+    /// document, never one read per section.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_batch_catalog_reads_the_pinned_document_once() {
+        use mindcore_spi::knowledge::{
+            AttemptCredential, BatchOutcome, ChangeEntry, DocumentDiff, DocumentHead,
+            LineageRecord, StageRequest, StagedCandidate, StoreCapabilities,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingStore {
+            inner: Arc<dyn DocumentStore>,
+            reads: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl DocumentStore for CountingStore {
+            fn capabilities(&self) -> StoreCapabilities {
+                self.inner.capabilities()
+            }
+
+            async fn begin_attempt(&self) -> Result<AttemptCredential, KnowledgeError> {
+                self.inner.begin_attempt().await
+            }
+
+            async fn head(
+                &self,
+                document: &DocumentRef,
+            ) -> Result<Option<DocumentHead>, KnowledgeError> {
+                self.inner.head(document).await
+            }
+
+            async fn blob(&self, version: &DocumentVersion) -> Result<Vec<u8>, KnowledgeError> {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                self.inner.blob(version).await
+            }
+
+            async fn stage(
+                &self,
+                request: StageRequest<'_>,
+            ) -> Result<StagedCandidate, KnowledgeError> {
+                self.inner.stage(request).await
+            }
+
+            async fn publish(
+                &self,
+                attempt: &AttemptCredential,
+                candidate: &StagedCandidate,
+            ) -> Result<DocumentVersion, KnowledgeError> {
+                self.inner.publish(attempt, candidate).await
+            }
+
+            async fn publish_batch(
+                &self,
+                operation_id: &str,
+                attempt: &AttemptCredential,
+                candidates: &[StagedCandidate],
+                lineage: Option<&LineageRecord>,
+                require_atomic: bool,
+            ) -> Result<BatchOutcome, KnowledgeError> {
+                self.inner
+                    .publish_batch(operation_id, attempt, candidates, lineage, require_atomic)
+                    .await
+            }
+
+            async fn discard(&self, attempt: &AttemptCredential) -> Result<(), KnowledgeError> {
+                self.inner.discard(attempt).await
+            }
+
+            async fn lineage(
+                &self,
+                operation_id: &str,
+            ) -> Result<Option<LineageRecord>, KnowledgeError> {
+                self.inner.lineage(operation_id).await
+            }
+
+            async fn write_lineage(&self, record: &LineageRecord) -> Result<(), KnowledgeError> {
+                self.inner.write_lineage(record).await
+            }
+
+            async fn changes(
+                &self,
+                document: &DocumentRef,
+            ) -> Result<Vec<ChangeEntry>, KnowledgeError> {
+                self.inner.changes(document).await
+            }
+
+            async fn log(
+                &self,
+                from: &DocumentVersion,
+                to: &DocumentVersion,
+            ) -> Result<Vec<ChangeEntry>, KnowledgeError> {
+                self.inner.log(from, to).await
+            }
+
+            async fn diff(
+                &self,
+                from: &DocumentVersion,
+                to: &DocumentVersion,
+            ) -> Result<DocumentDiff, KnowledgeError> {
+                self.inner.diff(from, to).await
+            }
+        }
+
+        let (_dir, _database, store, binding, pool, collection) = admitted_ranking_fixture().await;
+        let entry_id = "spec.many";
+        let body = "---\ncanonical_path: docs/spec.many.md\nsummary: the many revision\n---\n\n\
+                    # spec.many\n\n## alpha {#alpha kind=policy}\n\nalpha text\n\n\
+                    ## beta {#beta kind=policy}\n\nbeta text\n\n\
+                    ## gamma {#gamma kind=policy}\n\ngamma text\n";
+        let document = DocumentRef {
+            collection: collection.clone(),
+            entry_id: entry_id.to_owned(),
+        };
+        let attempt = store.begin_attempt().await.expect("an attempt");
+        let staged = store
+            .stage(StageRequest {
+                document: &document,
+                path: "docs/spec.many.md",
+                bytes: body.as_bytes(),
+                expected_base: None,
+                attempt: &attempt,
+            })
+            .await
+            .expect("a staged document");
+        store
+            .publish(&attempt, &staged)
+            .await
+            .expect("a published head");
+        let mut tx = pool.begin().await.expect("begin the disclosure row");
+        match mindcore_sqlite::write_entry(
+            &mut tx,
+            &collection,
+            KnowledgeEntry {
+                adoption_anchor: None,
+                body: KnowledgeEntryBody::default(),
+                canonical_name: KnowledgeEntryCanonicalName::try_from(entry_id.to_owned())
+                    .expect("a canonical name"),
+                created_at: None,
+                disclosure: None,
+                entry_id: entry_id.to_owned(),
+                entry_type: "spec".to_owned(),
+                extensions: Default::default(),
+                modules: Default::default(),
+                owner: None,
+                revision: None,
+                schema_version: NonZeroU64::new(1).expect("a non-zero schema"),
+                source_anchor: None,
+                status: "confirmed".to_owned(),
+                updated_at: None,
+            },
+            None,
+        )
+        .await
+        {
+            SpokeResult::Ok(_) => {}
+            SpokeResult::Reject(reject) => panic!("the disclosure row: {reject:?}"),
+        }
+        tx.commit().await.expect("commit the disclosure row");
+        match crate::entry::catchup::catch_up_collection(&pool, store.as_ref(), &collection).await {
+            SpokeResult::Ok(_) => {}
+            SpokeResult::Reject(reject) => panic!("the projection: {reject:?}"),
+        }
+
+        let counting = Arc::new(CountingStore {
+            inner: store as Arc<dyn DocumentStore>,
+            reads: AtomicUsize::new(0),
+        });
+        let served = ServedLayeredRead {
+            binding,
+            admission: SqliteReadAdmission::new(pool, "p_reader"),
+            mind: "spc_wren".to_owned(),
+            documents: counting.clone() as Arc<dyn DocumentStore>,
+        };
+        let sections = match served.view_catalog(&collection, entry_id, 1).await {
+            SpokeResult::Ok(sections) => sections,
+            SpokeResult::Reject(reject) => panic!("the batch catalog: {reject:?}"),
+        };
+        assert_eq!(
+            sections.len(),
+            3,
+            "every compiled section is in the catalog"
+        );
+        assert_eq!(
+            counting.reads.load(Ordering::SeqCst),
+            1,
+            "one pinned read for the whole document"
         );
     }
 }

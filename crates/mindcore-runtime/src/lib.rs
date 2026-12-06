@@ -29,6 +29,7 @@ mod history_dedup;
 pub mod journal;
 pub mod mind;
 pub mod minds;
+pub mod scoped_read;
 pub mod tools;
 
 use std::collections::BTreeMap;
@@ -41,8 +42,9 @@ use mindcore_base::ids::SpaceId;
 use mindcore_spi::{EmbeddingIdentity, MindWorkflows, SpiError, SpiMindWorkflows};
 use mindcore_spoke::{
     admitted_mind, authorize_knowledge, entry::split::SplitKnowledgePort, entry::TenantRepos,
-    is_mind_admission_refusal, MemoryWorkflowBinding, MindHistoryPort, MindHistoryReads,
-    MindKnowledgePort, ScopedKnowledgeBoundary, ServedMemory, TRANSFER_OPERATIONS,
+    is_mind_admission_refusal, KnowledgeHydrationFace, KnowledgeViewFace, MemoryWorkflowBinding,
+    MindHistoryPort, MindHistoryReads, MindKnowledgePort, ScopedKnowledgeBoundary, ServedMemory,
+    StandardKnowledgeSource, TRANSFER_OPERATIONS,
 };
 use mindcore_sqlite::{
     bind_caller, principal_tenant, validate_admission_scope, vectors, MindStore,
@@ -51,17 +53,19 @@ use mindcore_sqlite::{
 use spoke_connect::core::{
     CAPABILITY_SPOKE_HISTORY, CAPABILITY_SPOKE_JUDGMENT, CAPABILITY_SPOKE_KNOWLEDGE,
     CAPABILITY_SPOKE_KNOWLEDGE_ADOPTION, CAPABILITY_SPOKE_KNOWLEDGE_SCOPED,
-    CAPABILITY_SPOKE_MEMORY, CAPABILITY_SPOKE_MEMORY_TRANSFER,
+    CAPABILITY_SPOKE_KNOWLEDGE_VIEW, CAPABILITY_SPOKE_MEMORY, CAPABILITY_SPOKE_MEMORY_TRANSFER,
 };
 use spoke_connect::remote::{
     AdoptionAdmission, AdoptionPortService, ConnectResponder, HistoryAdmission, HistoryPortService,
-    MemoryAdmission, RemoteAdoptionService, RemoteHistoryService, RemoteMemoryService,
-    RemoteScopedKnowledgeFace, RemoteServePorts, ScopedAdoptionAdmission, ScopedHistoryAdmission,
-    ScopedKnowledgeAdmission, ToolHandler,
+    HydrationAdmission, HydrationPortService, MemoryAdmission, RemoteAdoptionService,
+    RemoteExtractService, RemoteHistoryService, RemoteHydrationService, RemoteKnowledgeFace,
+    RemoteMemoryService, RemoteScopedKnowledgeFace, RemoteServePorts, ScopedAdoptionAdmission,
+    ScopedHistoryAdmission, ScopedKnowledgeAdmission, ToolHandler,
 };
 use spoke_operations::{
-    validate_manifest_tools, AdoptionPort, CurrentViewPolicy, ScopedKnowledgePort, SpokeReject,
-    SpokeRejectCode, SpokeResult,
+    validate_manifest_tools, AdoptionPort, BaselinePorts, ComputablePort, CurrentViewPolicy,
+    ForkTimelineQueryPort, KnowledgeHydrationPort, KnowledgeViewPort, ScopedKnowledgePort,
+    SpokeReject, SpokeRejectCode, SpokeResult,
 };
 use spoke_schemas::host_capability_manifest::{ExtensionKey, ToolDescriptor};
 use spoke_schemas::{HostCapabilityManifest, Principal, Scope};
@@ -72,6 +76,7 @@ pub use adoption::AdoptionRoute;
 pub use journal::journal_dir;
 pub use mind::{Capture, Deliberation, Mind, Recall};
 pub use mindcore_spoke::Cognition;
+pub use scoped_read::{ScopedKnowledge, SessionNegotiation};
 pub use tools::MindProviders;
 use tools::{ExtensionTools, KnowledgeTools, WorkflowTools};
 
@@ -304,7 +309,10 @@ impl MindcoreServe {
         SpokeResult::Ok(MindcoreSurface {
             memory_ports: Arc::new(MindPorts {
                 memory: memory.clone(),
+                scoped: None,
                 knowledge: None,
+                view: None,
+                hydration: None,
                 history: None,
                 adoption: None,
             }),
@@ -395,12 +403,11 @@ fn knowledge_port(
 }
 
 fn scoped_knowledge(
-    port: Arc<MindKnowledgePort>,
+    store: Arc<dyn ScopedKnowledgePort + Send + Sync>,
     principals: MemoryAdmission,
     tenants: &Arc<TenantAuthorities>,
     session: &str,
 ) -> Arc<RemoteScopedKnowledgeFace> {
-    let store: Arc<dyn ScopedKnowledgePort + Send + Sync> = port;
     let tenant_cache = Arc::clone(tenants);
     let session = session.to_string();
     let admission: ScopedKnowledgeAdmission = Arc::new(move |peer_id, selector| {
@@ -688,6 +695,85 @@ fn no_peer_only_admission(_peer_id: &str) -> SpokeResult<(Principal, Scope)> {
     })
 }
 
+/// One connection's ports plus the negotiation fact the host binds to its responder.
+///
+/// The value is the only supported session wiring: it carries the [`SessionNegotiation`] handle,
+/// so no caller can drop it, and it delegates every serving probe to the composed ports. A host
+/// that does not bind the negotiation keeps the pre-negotiation answer (no retirement).
+pub struct SessionPorts {
+    ports: Arc<dyn RemoteServePorts + Send + Sync>,
+    negotiation: Arc<SessionNegotiation>,
+    /// The session's concrete scoped entry, so the host's per-session invoke gate can complete
+    /// the request whose signed response it just sent.
+    scoped: Option<Arc<ScopedKnowledge>>,
+}
+
+impl SessionPorts {
+    /// The negotiation handle the host binds to this connection's `ConnectResponder`.
+    pub fn negotiation(&self) -> &Arc<SessionNegotiation> {
+        &self.negotiation
+    }
+
+    /// Complete the knowledge request whose signed response (or refusal) the host just sent:
+    /// clear its view routing bit and every transient catalog it still holds.
+    ///
+    /// The pinned 0.20 responder gives the host no completion callback, so the daemon's
+    /// per-session invoke gate calls this after the matching response send and before it
+    /// releases the session permit (`standard-cohort.md` §3.4). A session with no knowledge face
+    /// has nothing to complete.
+    pub fn finish_request(&self) {
+        if let Some(scoped) = &self.scoped {
+            scoped.finish_request();
+        }
+    }
+}
+
+impl RemoteServePorts for SessionPorts {
+    fn as_baseline(&self) -> Option<&(dyn BaselinePorts + Send + Sync)> {
+        self.ports.as_baseline()
+    }
+
+    fn as_knowledge(&self) -> Option<Arc<RemoteKnowledgeFace>> {
+        self.ports.as_knowledge()
+    }
+
+    fn as_knowledge_view(&self) -> Option<&(dyn KnowledgeViewPort + Send + Sync)> {
+        self.ports.as_knowledge_view()
+    }
+
+    fn as_scoped_knowledge(&self) -> Option<Arc<RemoteScopedKnowledgeFace>> {
+        self.ports.as_scoped_knowledge()
+    }
+
+    fn as_computable(&self) -> Option<&dyn ComputablePort> {
+        self.ports.as_computable()
+    }
+
+    fn as_fork_timeline(&self) -> Option<&dyn ForkTimelineQueryPort> {
+        self.ports.as_fork_timeline()
+    }
+
+    fn as_extract(&self) -> Option<&dyn RemoteExtractService> {
+        self.ports.as_extract()
+    }
+
+    fn as_memory(&self) -> Option<Arc<dyn RemoteMemoryService>> {
+        self.ports.as_memory()
+    }
+
+    fn as_history(&self) -> Option<Arc<dyn RemoteHistoryService>> {
+        self.ports.as_history()
+    }
+
+    fn as_hydration(&self) -> Option<Arc<dyn RemoteHydrationService>> {
+        self.ports.as_hydration()
+    }
+
+    fn as_adoption(&self) -> Option<Arc<dyn RemoteAdoptionService>> {
+        self.ports.as_adoption()
+    }
+}
+
 /// The runtime's own ports: the host's memory service and, when `ServeFaces` asks for them, the
 /// per-Mind scoped knowledge, history and adoption faces.
 ///
@@ -699,7 +785,13 @@ fn no_peer_only_admission(_peer_id: &str) -> SpokeResult<(Principal, Scope)> {
 /// it opens.
 struct MindPorts {
     memory: Option<Arc<dyn ServedMemory>>,
+    /// The session's concrete scoped entry: the viewer face and the hydration face share it, and
+    /// the responder probe resets its per-request view routing bit here.
+    scoped: Option<Arc<ScopedKnowledge>>,
     knowledge: Option<Arc<RemoteScopedKnowledgeFace>>,
+    /// The standard `spoke-knowledge-view` faces: one session's issued catalogs and pinned spans.
+    view: Option<KnowledgeViewFace>,
+    hydration: Option<Arc<dyn RemoteHydrationService>>,
     history: Option<Arc<dyn RemoteHistoryService>>,
     adoption: Option<Arc<dyn RemoteAdoptionService>>,
 }
@@ -714,8 +806,25 @@ impl RemoteServePorts for MindPorts {
         self.memory.clone().map(remote_memory)
     }
 
+    /// The responder probes this first for every knowledge op, before the view accessor and the
+    /// store: clear the previous request's view routing bit.
     fn as_scoped_knowledge(&self) -> Option<Arc<RemoteScopedKnowledgeFace>> {
+        if let Some(scoped) = &self.scoped {
+            scoped.begin_request();
+        }
         self.knowledge.clone()
+    }
+
+    /// A standard view request is served next: note it before the store call, the only signal
+    /// the 0.20 responder gives a host for the retirement and mixing refusals.
+    fn as_knowledge_view(&self) -> Option<&(dyn KnowledgeViewPort + Send + Sync)> {
+        let view = self.view.as_ref()?;
+        view.note_view_request();
+        Some(view)
+    }
+
+    fn as_hydration(&self) -> Option<Arc<dyn RemoteHydrationService>> {
+        self.hydration.clone()
     }
 
     fn as_history(&self) -> Option<Arc<dyn RemoteHistoryService>> {
@@ -725,6 +834,20 @@ impl RemoteServePorts for MindPorts {
     fn as_adoption(&self) -> Option<Arc<dyn RemoteAdoptionService>> {
         self.adoption.clone()
     }
+}
+
+/// The hydration face's peer admission: the session `Principal` and a scope carrying no Mind
+/// (the handle's issued entry names it; `standard-cohort.md` limit L2). A peer the mapping
+/// rejects answers the service's fixed `NOT_AUTHORIZED` before any port call.
+fn hydration_admission(principals: MemoryAdmission) -> HydrationAdmission {
+    Arc::new(
+        move |peer_id: &str| match admitted_peer(&principals, peer_id, None) {
+            SpokeResult::Ok((principal, _)) => {
+                SpokeResult::Ok((principal, base_scope(String::new())))
+            }
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        },
+    )
 }
 
 /// The host's side of the surface: non-capability manifest metadata and the face wiring the
@@ -874,19 +997,41 @@ impl MindcoreSurface {
     /// per accepted connection and calls this once per connection, so two live connections of one
     /// peer carry distinct attribution. Composing is one `Arc` clone for the memory face and one
     /// closure per composed knowledge face, so no per-request work is added.
-    pub async fn ports_for_session(
-        &self,
-        session: &str,
-    ) -> Arc<dyn RemoteServePorts + Send + Sync> {
+    /// The host MUST bind the returned [`SessionNegotiation`] to the connection's responder:
+    /// `serve_ports` cannot see the negotiated capability set (SPOKE 0.20 gives a serving port no
+    /// per-request context), so the retirement decision reads the same public manifest
+    /// intersection the responder's dispatch gate uses. A session whose client never binds keeps
+    /// the pre-negotiation answer: no retirement.
+    pub async fn ports_for_session(&self, session: &str) -> SessionPorts {
+        let negotiation = Arc::new(SessionNegotiation::new(self.manifest.capabilities.clone()));
         let Some(faces) = &self.knowledge else {
-            return Arc::clone(&self.memory_ports);
+            return SessionPorts {
+                ports: Arc::clone(&self.memory_ports),
+                negotiation,
+                scoped: None,
+            };
         };
+        let port = knowledge_port(&faces.tenants, &faces.repos, &faces.routed);
+        let scoped = Arc::new(ScopedKnowledge::new(
+            Arc::clone(&port),
+            Arc::clone(&negotiation),
+        ));
+        let gate_scoped = Arc::clone(&scoped);
+        let store: Arc<dyn ScopedKnowledgePort + Send + Sync> = scoped.clone();
         let knowledge = scoped_knowledge(
-            knowledge_port(&faces.tenants, &faces.repos, &faces.routed),
+            store,
             Arc::clone(&faces.principals),
             &faces.tenants,
             session,
         );
+        let source: Arc<dyn StandardKnowledgeSource> = scoped.clone();
+        let view = KnowledgeViewFace::new(Arc::clone(&source));
+        let hydration_port: Arc<dyn KnowledgeHydrationPort + Send + Sync> =
+            Arc::new(KnowledgeHydrationFace::new(source));
+        let hydration: Arc<dyn RemoteHydrationService> = Arc::new(HydrationPortService::new(
+            hydration_port,
+            hydration_admission(Arc::clone(&faces.principals)),
+        ));
         let history = match faces.history {
             true => Some(
                 served_history(
@@ -903,12 +1048,19 @@ impl MindcoreSurface {
             .adoption
             .clone()
             .map(|route| served_adoption(&faces.tenants, Arc::clone(&faces.principals), route));
-        Arc::new(MindPorts {
-            memory: self.memory.clone(),
-            knowledge: Some(knowledge),
-            history,
-            adoption,
-        })
+        SessionPorts {
+            ports: Arc::new(MindPorts {
+                memory: self.memory.clone(),
+                scoped: Some(scoped),
+                knowledge: Some(knowledge),
+                view: Some(view),
+                hydration: Some(hydration),
+                history,
+                adoption,
+            }),
+            negotiation,
+            scoped: Some(gate_scoped),
+        }
     }
 
     /// Retire one serving identity: clear its in-memory query slot, then delete its stored
@@ -1003,6 +1155,7 @@ fn face_capabilities(
     if knowledge {
         capabilities.push(CAPABILITY_SPOKE_KNOWLEDGE.to_string());
         capabilities.push(CAPABILITY_SPOKE_KNOWLEDGE_SCOPED.to_string());
+        capabilities.push(CAPABILITY_SPOKE_KNOWLEDGE_VIEW.to_string());
     }
     if history {
         capabilities.push(CAPABILITY_SPOKE_HISTORY.to_string());

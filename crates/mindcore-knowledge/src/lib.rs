@@ -96,6 +96,7 @@ pub mod grammar;
 pub mod lineage;
 mod metadata;
 pub mod projection;
+pub mod standard_id;
 pub mod store;
 pub mod validator;
 

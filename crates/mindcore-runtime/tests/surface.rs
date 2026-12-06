@@ -22,7 +22,7 @@ use mindcore_sqlite::{MindStore, TenantAuthorities};
 use spoke_connect::core::CAPABILITY_SPOKE_JUDGMENT;
 use spoke_connect::remote::{
     connect_responder, loopback_transport_pair, ConnectResponderOptions, MemoryAdmission,
-    RemoteIdentity, RemoteMemoryService, ToolHandler,
+    RemoteIdentity, RemoteMemoryService, RemoteServePorts, ToolHandler,
 };
 use spoke_operations::{
     spoke_ok, spoke_reject, validate_manifest_tools, SpokeRejectCode, SpokeResult,
@@ -507,17 +507,20 @@ async fn tool_registrations_drive_advertisement_and_installation() {
     );
 
     let pair = loopback_transport_pair();
+    let ports = surface.ports_for_session("1733020800000000000-1").await;
+    let negotiation = Arc::clone(ports.negotiation());
     let responder = connect_responder(ConnectResponderOptions {
         transport: Arc::new(pair.server),
         identity: RemoteIdentity { seed: [0xA7u8; 32] },
         manifest: surface.manifest.clone(),
         allowlist: Vec::new(),
         peer_keys: HashMap::new(),
-        ports: Some(surface.ports_for_session("1733020800000000000-1").await),
+        ports: Some(Arc::new(ports)),
         assemble_view_policy: Some(mindcore_runtime::assemble_view_policy()),
         invoke_timeout_ms: Some(10_000),
     })
     .await;
+    negotiation.bind(&responder);
     expect_ok(surface.register(&responder), "install handlers");
     responder.close();
 }
@@ -542,7 +545,11 @@ async fn the_knowledge_face_is_advertised_exactly_when_it_is_composed() {
             .await,
         "assemble a knowledge-serving surface",
     );
-    for capability in ["spoke-knowledge", "spoke-knowledge-scoped"] {
+    for capability in [
+        "spoke-knowledge",
+        "spoke-knowledge-scoped",
+        "spoke-knowledge-view",
+    ] {
         assert!(
             capabilities(&composed).contains(&capability),
             "the composed face advertises {capability}: {:?}",
@@ -554,13 +561,18 @@ async fn the_knowledge_face_is_advertised_exactly_when_it_is_composed() {
         "the composed face does not advertise a flag it cannot honour: {:?}",
         capabilities(&composed)
     );
+    let composed_ports = composed.ports_for_session("1733020800000000000-1").await;
     assert!(
-        composed
-            .ports_for_session("1733020800000000000-1")
-            .await
-            .as_scoped_knowledge()
-            .is_some(),
+        composed_ports.as_scoped_knowledge().is_some(),
         "the composed face answers the scoped probe"
+    );
+    assert!(
+        composed_ports.as_knowledge_view().is_some(),
+        "the composed face answers the standard view probe"
+    );
+    assert!(
+        composed_ports.as_hydration().is_some(),
+        "the composed face answers the standard hydration probe"
     );
     assert!(
         composed
@@ -613,20 +625,30 @@ async fn the_knowledge_face_is_advertised_exactly_when_it_is_composed() {
         serve.surface(faces(metadata("runtime"))).await,
         "assemble a surface without the knowledge face",
     );
-    for capability in ["spoke-knowledge", "spoke-knowledge-scoped", "ke-ownership"] {
+    for capability in [
+        "spoke-knowledge",
+        "spoke-knowledge-scoped",
+        "spoke-knowledge-view",
+        "ke-ownership",
+    ] {
         assert!(
             !capabilities(&absent).contains(&capability),
             "the absent face advertises nothing: {capability} in {:?}",
             capabilities(&absent)
         );
     }
+    let absent_ports = absent.ports_for_session("1733020800000000000-1").await;
     assert!(
-        absent
-            .ports_for_session("1733020800000000000-1")
-            .await
-            .as_scoped_knowledge()
-            .is_none(),
+        absent_ports.as_scoped_knowledge().is_none(),
         "the absent face answers no scoped probe"
+    );
+    assert!(
+        absent_ports.as_knowledge_view().is_none(),
+        "the absent face answers no standard view probe"
+    );
+    assert!(
+        absent_ports.as_hydration().is_none(),
+        "the absent face answers no standard hydration probe"
     );
     assert!(
         !absent

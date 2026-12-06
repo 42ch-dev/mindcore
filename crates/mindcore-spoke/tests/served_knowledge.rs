@@ -603,3 +603,159 @@ async fn a_refusal_names_no_caller() {
         );
     }
 }
+
+/// Critical 2's gate distinguishes the two retired primary spellings from the retained
+/// collection-qualified read: a negotiating peer retires `view_levels`, never `document_ref`.
+#[test]
+fn the_retirement_gate_holds_only_the_primary_spellings() {
+    use mindcore_spoke::{retired_primary_carrier, VIEW_CARRIER_RETIRED};
+
+    let clean: Scope =
+        serde_json::from_value(json!({ "scope_id": MIND })).expect("scope JSON matches the schema");
+    assert!(retired_primary_carrier(&clean).is_none());
+    let qualified: Scope = serde_json::from_value(json!({
+        "scope_id": MIND,
+        "extensions": { "mindcore": { "document_ref": { "collection": "c", "entry_id": "e" } } },
+    }))
+    .expect("scope JSON matches the schema");
+    assert!(
+        retired_primary_carrier(&qualified).is_none(),
+        "the collection-qualified extension is retained"
+    );
+    // R2: the qualified layered read/span keeps its extension path even beside a primary layer
+    // or span selection; only a primary spelling retires.
+    let qualified_layers: Scope = serde_json::from_value(json!({
+        "scope_id": MIND,
+        "extensions": { "mindcore": {
+            "document_ref": { "collection": "c", "entry_id": "e" },
+            "view_levels": ["l0", "l1"],
+        } },
+    }))
+    .expect("scope JSON matches the schema");
+    assert!(
+        retired_primary_carrier(&qualified_layers).is_none(),
+        "a collection-qualified layered read is retained"
+    );
+    let qualified_spans: Scope = serde_json::from_value(json!({
+        "scope_id": MIND,
+        "extensions": { "mindcore": {
+            "document_ref": { "collection": "c", "entry_id": "e" },
+            "span_handles": [{
+                "document": { "collection": "c", "entry_id": "e" },
+                "version": 1,
+                "section": "s",
+                "span": { "start": 0, "end": 5 },
+                "span_digest": "abc",
+            }],
+        } },
+    }))
+    .expect("scope JSON matches the schema");
+    assert!(
+        retired_primary_carrier(&qualified_spans).is_none(),
+        "a collection-qualified span read is retained"
+    );
+    let hinted: Scope = serde_json::from_value(json!({
+        "scope_id": MIND,
+        "extensions": { "mindcore": { "view_levels": ["l0"] } },
+    }))
+    .expect("scope JSON matches the schema");
+    let reject = retired_primary_carrier(&hinted).expect("the retired primary spelling");
+    assert_eq!(
+        reject.details.expect("the named refusal")["reason"],
+        json!(VIEW_CARRIER_RETIRED)
+    );
+}
+
+/// `standard-cohort.md` §3.7: one classifier orders qualified > continuation > retired-primary >
+/// plain, and both gates read it. A negotiating legacy session keeps its qualified read and its
+/// continuation; a standard request refuses either as mixed. An `l2`-only selection retires
+/// instead of falling through to the span-selection refusal.
+#[test]
+fn the_carrier_classifier_orders_the_four_classes() {
+    use mindcore_spoke::carrier::{CarrierClass, Request};
+    use mindcore_spoke::{retired_primary_carrier, view_request_refusal, VIEW_CARRIER_RETIRED};
+
+    let carrier_scope = |carrier: Value| -> Scope {
+        serde_json::from_value(json!({
+            "scope_id": MIND,
+            "extensions": { "mindcore": carrier },
+        }))
+        .expect("scope JSON matches the schema")
+    };
+    let class_of = |carrier: Value| {
+        let scope = carrier_scope(carrier);
+        let class = expect_ok(Request::from_scope(&scope), "the carrier decodes").class();
+        (class, scope)
+    };
+    let reason = |refusal: Option<SpokeReject>| {
+        refusal.map(|refusal| {
+            refusal.details.expect("the named refusal")["reason"]
+                .as_str()
+                .expect("the reason is a string")
+                .to_owned()
+        })
+    };
+    let member_unsupported = Some("MEMBER_UNSUPPORTED".to_owned());
+    let retired = Some(VIEW_CARRIER_RETIRED.to_owned());
+
+    let document = json!({ "collection": "c", "entry_id": "e" });
+    let cursor = json!({ "document_ref": document, "version": 1, "after": 0 });
+    let handle = json!({
+        "document": document,
+        "version": 1,
+        "section": "s",
+        "span": { "start": 0, "end": 5 },
+        "span_digest": "abc",
+    });
+
+    let (class, scope) = class_of(json!({}));
+    assert_eq!(class, CarrierClass::Plain);
+    assert_eq!(reason(view_request_refusal(&scope)), None);
+    assert_eq!(reason(retired_primary_carrier(&scope)), None);
+
+    // A retired spelling counts by presence, so a present empty array still retires.
+    for member in ["view_levels", "span_handles"] {
+        let (class, scope) = class_of(json!({ (member): [] }));
+        assert_eq!(class, CarrierClass::RetiredPrimary, "{member}");
+        assert_eq!(reason(view_request_refusal(&scope)), retired, "{member}");
+        assert_eq!(reason(retired_primary_carrier(&scope)), retired, "{member}");
+    }
+    // ...and presence never outranks a qualified read or a continuation.
+    let (class, _scope) = class_of(json!({ "document_ref": document, "view_levels": [] }));
+    assert_eq!(class, CarrierClass::Qualified);
+    let (class, _scope) = class_of(json!({ "outline_cursor": cursor, "span_handles": [] }));
+    assert_eq!(class, CarrierClass::Continuation);
+
+    let (class, scope) = class_of(json!({ "document_ref": document }));
+    assert_eq!(class, CarrierClass::Qualified);
+    assert_eq!(reason(view_request_refusal(&scope)), member_unsupported);
+    assert_eq!(reason(retired_primary_carrier(&scope)), None);
+
+    // Qualified outranks a retired spelling riding beside it.
+    let (class, scope) = class_of(json!({ "document_ref": document, "view_levels": ["l2"] }));
+    assert_eq!(class, CarrierClass::Qualified);
+    assert_eq!(reason(retired_primary_carrier(&scope)), None);
+
+    let (class, scope) = class_of(json!({ "outline_cursor": cursor }));
+    assert_eq!(class, CarrierClass::Continuation);
+    assert_eq!(reason(view_request_refusal(&scope)), member_unsupported);
+    assert_eq!(reason(retired_primary_carrier(&scope)), None);
+
+    // A continuation that names `l1` stays a continuation: the negotiating legacy session keeps
+    // its path instead of retiring, while the standard request refuses the mixed selection.
+    let (class, scope) = class_of(json!({ "view_levels": ["l1"], "outline_cursor": cursor }));
+    assert_eq!(class, CarrierClass::Continuation);
+    assert_eq!(reason(view_request_refusal(&scope)), member_unsupported);
+    assert_eq!(reason(retired_primary_carrier(&scope)), None);
+
+    // `l2` with no handle retires on both gates, never `SPAN_SELECTION_REQUIRED`.
+    let (class, scope) = class_of(json!({ "view_levels": ["l2"] }));
+    assert_eq!(class, CarrierClass::RetiredPrimary);
+    assert_eq!(reason(view_request_refusal(&scope)), retired);
+    assert_eq!(reason(retired_primary_carrier(&scope)), retired);
+
+    let (class, scope) = class_of(json!({ "span_handles": [handle] }));
+    assert_eq!(class, CarrierClass::RetiredPrimary);
+    assert_eq!(reason(view_request_refusal(&scope)), retired);
+    assert_eq!(reason(retired_primary_carrier(&scope)), retired);
+}
