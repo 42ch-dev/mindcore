@@ -744,7 +744,8 @@ impl Fixture {
                     &prelude.path,
                     &prelude.body,
                 )
-                .await;
+                .await
+                .expect("the fixture prelude advances");
             }
             other => panic!("the fixture names an unknown prelude {other}"),
         }
@@ -755,23 +756,26 @@ impl Fixture {
 /// Shared by the reference harness and the binding form's prelude entrypoint.
 async fn advance_document(
     pool: &sqlx::SqlitePool,
-    repos: &TenantRepos,
+    repos: &Arc<TenantRepos>,
     spec: &Spec,
     mind: &str,
     entry_id: &str,
     path: &str,
     body: &str,
-) {
+) -> Result<(), String> {
     let collection = primary_collection(spec, mind);
     let document = DocumentRef {
         collection: collection.clone(),
         entry_id: entry_id.to_owned(),
     };
-    let store = expect_ok(
-        repos.for_tenant(&spec.tenant).await,
-        "the tenant repository",
-    );
-    let attempt = store.begin_attempt().await.expect("an attempt");
+    let store = match repos.for_tenant(&spec.tenant).await {
+        SpokeResult::Ok(store) => store,
+        SpokeResult::Reject(reject) => return Err(format!("the tenant repository: {reject:?}")),
+    };
+    let attempt = store
+        .begin_attempt()
+        .await
+        .map_err(|error| format!("an attempt: {error:?}"))?;
     let staged = store
         .stage(StageRequest {
             document: &document,
@@ -781,15 +785,20 @@ async fn advance_document(
             attempt: &attempt,
         })
         .await
-        .expect("a staged revision advance");
+        .map_err(|error| format!("a staged revision advance: {error:?}"))?;
     store
         .publish(&attempt, &staged)
         .await
-        .expect("a published revision advance");
-    expect_ok(
-        catch_up_collection(pool, store.as_ref(), &collection).await,
-        "the projection walk after the revision advance",
-    );
+        .map_err(|error| format!("a published revision advance: {error:?}"))?;
+    match catch_up_collection(pool, store.as_ref(), &collection).await {
+        SpokeResult::Ok(_) => {}
+        SpokeResult::Reject(reject) => {
+            return Err(format!(
+                "the projection walk after the revision advance: {reject:?}"
+            ))
+        }
+    }
+    Ok(())
 }
 
 /// One stored knowledge row's payload, as the store holds it.
@@ -1086,36 +1095,7 @@ async fn apply_parity_prelude(root: PathBuf, vector_id: &str) -> Result<Value, S
         ));
     }
 
-    let tenants = Arc::new(expect_ok(
-        TenantAuthorities::open(root.join("authority")).await,
-        "the authority root",
-    ));
-    let authority = expect_ok(tenants.for_tenant(&spec.tenant).await, "the tenant");
-    let store = MindStore::open(&authority.directory.join("authority.sqlite3"))
-        .await
-        .map_err(|error| format!("the seeded tenant store: {error}"))?;
-    let pool = store.pool();
-    let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
-    advance_document(
-        &pool,
-        &repos,
-        &spec,
-        &prelude.mind,
-        &prelude.entry_id,
-        &prelude.path,
-        &prelude.body,
-    )
-    .await;
-
     let collection = primary_collection(&spec, &prelude.mind);
-    let document_store = expect_ok(repos.for_tenant(&spec.tenant).await, "the repository");
-    let head = document_store
-        .head_attribution(&DocumentRef {
-            collection: collection.clone(),
-            entry_id: prelude.entry_id.clone(),
-        })
-        .map_err(|error| format!("the advanced document head: {error}"))?
-        .ok_or_else(|| format!("{collection}/{} has no advanced head", prelude.entry_id))?;
     let documents = report["documents"]
         .as_array_mut()
         .ok_or_else(|| "the seed report names no documents".to_owned())?;
@@ -1132,6 +1112,39 @@ async fn apply_parity_prelude(root: PathBuf, vector_id: &str) -> Result<Value, S
             prelude.entry_id
         ));
     }
+
+    let tenants = Arc::new(expect_ok(
+        TenantAuthorities::open(root.join("authority")).await,
+        "the authority root",
+    ));
+    let authority = expect_ok(tenants.for_tenant(&spec.tenant).await, "the tenant");
+    let store = MindStore::open(&authority.directory.join("authority.sqlite3"))
+        .await
+        .map_err(|error| format!("the seeded tenant store: {error}"))?;
+    let pool = store.pool();
+    let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
+    if let Err(error) = advance_document(
+        &pool,
+        &repos,
+        &spec,
+        &prelude.mind,
+        &prelude.entry_id,
+        &prelude.path,
+        &prelude.body,
+    )
+    .await
+    {
+        return Err(error);
+    }
+
+    let document_store = expect_ok(repos.for_tenant(&spec.tenant).await, "the repository");
+    let head = document_store
+        .head_attribution(&DocumentRef {
+            collection: collection.clone(),
+            entry_id: prelude.entry_id.clone(),
+        })
+        .map_err(|error| format!("the advanced document head: {error}"))?
+        .ok_or_else(|| format!("{collection}/{} has no advanced head", prelude.entry_id))?;
     entry["version"] = json!(head.head.version);
     entry["commit"] = json!(head.commit);
     std::fs::write(
@@ -2516,7 +2529,7 @@ async fn the_canonical_reference_matches_every_vector() {
     let spec: Spec = serde_json::from_str(SPEC).expect("the parity fixture decodes");
     let generated = reference_document(generate_reference(&spec).await);
     let path = fixture_path(RESULTS_FILE);
-    if std::env::var_os("MINDCORE_PARITY_UPDATE").is_some() {
+    if std::env::var("MINDCORE_PARITY_UPDATE").is_ok_and(|value| value == "1") {
         std::fs::write(
             &path,
             serde_json::to_vec_pretty(&generated).expect("the reference encodes"),
@@ -2875,7 +2888,7 @@ async fn the_prelude_advances_a_seeded_root_and_refreshes_its_report() {
             .expect("the seed report decodes");
     drop(fixture);
 
-    let after = apply_parity_prelude(root, "P3")
+    let after_report = apply_parity_prelude(root.clone(), "P3")
         .await
         .unwrap_or_else(|reason| panic!("{reason}"));
     let advanced = |report: &Value| -> Value {
@@ -2891,13 +2904,25 @@ async fn the_prelude_advances_a_seeded_root_and_refreshes_its_report() {
             .clone()
     };
     let before = advanced(&before);
-    let after = advanced(&after);
+    let after = advanced(&after_report);
     assert_eq!(before["version"], json!(1));
     assert_eq!(after["version"], json!(2));
     assert_ne!(
         after["commit"], before["commit"],
         "the advanced head is a new commit"
     );
+
+    let reason = apply_parity_prelude(root.clone(), "P3")
+        .await
+        .expect_err("a second prelude is refused");
+    assert!(
+        reason.contains("is not at the seeded revision 1"),
+        "{reason}"
+    );
+    let unchanged: Value =
+        serde_json::from_slice(&std::fs::read(root.join("parity-seed.json")).expect("the report"))
+            .expect("the seed report decodes");
+    assert_eq!(canonical(&unchanged), canonical(&after_report));
 }
 
 async fn run_parity(id: &str) {
