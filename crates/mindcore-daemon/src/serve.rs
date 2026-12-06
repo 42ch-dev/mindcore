@@ -28,6 +28,8 @@ use mindcore_spoke::entry::sweep::{SweepReport, Sweeper};
 use mindcore_spoke::entry::TenantRepos;
 use mindcore_sqlite::{MindStore, TenantAuthorities};
 use serde_json::json;
+#[cfg(test)]
+use spoke_connect::remote::RemoteServePorts;
 use spoke_connect::remote::{
     connect_responder, ConnectResponder, ConnectResponderOptions, MemoryAdmission, RemoteIdentity,
     Transport,
@@ -1141,17 +1143,24 @@ async fn serve_connection(stream: UnixStream, id: usize, host: Arc<Host>) {
     // One session per accepted connection: every knowledge request of this connection carries it,
     // and it dies with the process, which is what "session" means for attribution.
     let session = mint_session(id);
+    let ports = host.surface.ports_for_session(&session).await;
+    // The session wiring carries its negotiation handle; keep it before the ports move into the
+    // responder and bind it as soon as the responder exists.
+    let negotiation = Arc::clone(ports.negotiation());
     let options = ConnectResponderOptions {
         transport: Arc::clone(&gated) as Arc<dyn Transport>,
         identity: RemoteIdentity { seed: host.seed },
         manifest: host.surface.manifest.clone(),
         allowlist: host.allowlist.clone(),
         peer_keys: host.peer_keys.clone(),
-        ports: Some(host.surface.ports_for_session(&session).await),
+        ports: Some(Arc::new(ports)),
         assemble_view_policy: Some(mindcore_runtime::assemble_view_policy()),
         invoke_timeout_ms: host.invoke_timeout_ms,
     };
     let responder = connect_responder(options).await;
+    // The retirement gate is the connection's negotiated set, read through the responder's
+    // public manifest once the handshake has recorded it.
+    negotiation.bind(&responder);
     host.live
         .lock()
         .expect("live lock")
@@ -1615,13 +1624,14 @@ mod tests {
         capabilities
     }
 
-    /// The always-composed families: the two knowledge flags, `spoke-judgment` (the `deliberate`
+    /// The always-composed families: the three knowledge flags, `spoke-judgment` (the `deliberate`
     /// tool carries it) and the five tools the runtime registers itself.
     fn default_capabilities() -> Vec<String> {
         let mut expected = vec![
             "spoke-judgment".to_string(),
             "spoke-knowledge".to_string(),
             "spoke-knowledge-scoped".to_string(),
+            "spoke-knowledge-view".to_string(),
             "tools.mindcore.absorb".to_string(),
             "tools.mindcore.assemble_mind_frame".to_string(),
             "tools.mindcore.deliberate".to_string(),

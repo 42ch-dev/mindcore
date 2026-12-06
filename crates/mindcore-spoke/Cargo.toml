@@ -19,6 +19,7 @@ async-trait.workspace = true
 # BLAKE3-128, the same digest the compiler uses: the cache identity and its fingerprint are
 # rendered at that width, so a key never changes spelling between layers.
 blake3 = "1"
+sha2 = "0.10"
 base64 = "0.23"
 spoke-connect = { workspace = true, features = ["remote-adapter"] }
 spoke-schemas.workspace = true
