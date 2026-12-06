@@ -10,21 +10,24 @@
 //! Both keys are throwaway seeds written here, never committed material: the daemon's seed file
 //! holds the responder's, and the config's `[peers]` row holds the dialer's public key.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ed25519_dalek::SigningKey;
-use serde_json::json;
+use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio::net::UnixStream;
+use tokio::sync::{mpsc, Notify};
 
 use mindcore_base::boundary::CallerId;
 use mindcore_base::ids::MindId;
-use mindcore_daemon::transport::UnixSocketTransport;
+use mindcore_daemon::transport::{SessionInvokeGate, UnixSocketTransport};
 use mindcore_runtime::minds::{self, CreateMind};
-use mindcore_runtime::Mind;
+use mindcore_runtime::{Mind, MindProviders, MindcoreServe, ServeFaces};
 use mindcore_spi::knowledge::{DocumentRef, DocumentStore, StageRequest};
 use mindcore_spoke::entry::catchup::catch_up_collection;
 use mindcore_spoke::entry::TenantRepos;
@@ -32,9 +35,11 @@ use mindcore_sqlite::minds::{knowledge_collection_of, CARRIER_ENTRY_ID};
 use mindcore_sqlite::{write_entry, MindStore, TenantAuthorities};
 use spoke_connect::core::derive_peer_id_from_ed25519_pubkey;
 use spoke_connect::remote::{
-    connect_remote_adapter, RemoteAdapter, RemoteAdapterOptions, RemoteIdentity,
+    connect_remote_adapter, connect_responder, ConnectResponder, ConnectResponderOptions,
+    MemoryAdmission, RemoteAdapter, RemoteAdapterOptions, RemoteIdentity, RemoteServePorts,
+    Transport, TransportError,
 };
-use spoke_operations::{KnowledgeQueryPort, SpokeResult};
+use spoke_operations::{spoke_ok, spoke_reject, KnowledgeQueryPort, SpokeRejectCode, SpokeResult};
 use spoke_schemas::knowledge_entry::{KnowledgeEntryBody, KnowledgeEntryCanonicalName};
 use spoke_schemas::{HostCapabilityManifest, KnowledgeEntry, KnowledgeViewRequest, Scope};
 
@@ -517,82 +522,343 @@ async fn a_second_instance_is_refused_and_sigterm_stops_the_first() {
     );
 }
 
-/// One session, overlapping requests: the production `SessionInvokeGate` serializes the invoke
-/// from its request frame through the signed response send, so a standard request that declares
-/// `knowledge_view` and a bare legacy list each answer their own shape. A standard success signed
-/// over the legacy store answer would carry bare ids or the disclosure row's name, so each round
-/// rejects both.
+/// The session every in-process overlap test serves: the ports are composed per connection, so one
+/// adapter, one gate and one responder share it.
+const SESSION: &str = "1733020800000000000-1";
+/// The bound on every coordination wait: a broken harness fails instead of hanging the worker.
+const OVERLAP_BUDGET: Duration = Duration::from_secs(10);
+
+/// The one answer the responder wrote, held in the transport until the test releases it.
+///
+/// It sits *below* the production `SessionInvokeGate`, so it observes exactly what the wire put
+/// sees: every inbound invoke the responder reads, and every outbound frame it writes.
+struct HeldAnswer {
+    inner: UnixSocketTransport,
+    /// One signal per inbound invoke frame the responder read.
+    reads: mpsc::UnboundedSender<()>,
+    /// The first answer is now blocked here.
+    held: mpsc::UnboundedSender<()>,
+    release: Notify,
+    released: AtomicBool,
+    holding: AtomicBool,
+    overtaken: AtomicBool,
+}
+
+/// The receiving ends the test coordinates on.
+struct HeldSignals {
+    reads: mpsc::UnboundedReceiver<()>,
+    held: mpsc::UnboundedReceiver<()>,
+}
+
+impl HeldAnswer {
+    fn new(inner: UnixSocketTransport) -> (Self, HeldSignals) {
+        let (reads, read_rx) = mpsc::unbounded_channel();
+        let (held, held_rx) = mpsc::unbounded_channel();
+        (
+            Self {
+                inner,
+                reads,
+                held,
+                release: Notify::new(),
+                released: AtomicBool::new(false),
+                holding: AtomicBool::new(false),
+                overtaken: AtomicBool::new(false),
+            },
+            HeldSignals {
+                reads: read_rx,
+                held: held_rx,
+            },
+        )
+    }
+
+    /// Let the held answer through.
+    fn release(&self) {
+        self.released.store(true, Ordering::SeqCst);
+        self.release.notify_one();
+    }
+
+    /// Whether an answer was written after the first was held and before it was released.
+    fn overtaken(&self) -> bool {
+        self.overtaken.load(Ordering::SeqCst)
+    }
+}
+
+/// Whether `frame` is an inbound invoke: the pinned five-field discriminator with a string `op`.
+fn is_invoke(frame: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(frame).is_ok_and(|doc| {
+        ["session_id", "sequence", "request_id", "op", "payload"]
+            .iter()
+            .all(|key| doc.get(key).is_some())
+            && doc["op"].is_string()
+    })
+}
+
+/// Whether `frame` is an invoke answer: no `op`, the correlation echo and one response branch. The
+/// handshake's hello and session snapshot carry no `request_id`, so they are never held.
+fn is_answer(frame: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(frame).is_ok_and(|doc| {
+        doc.get("op").is_none()
+            && doc.get("session_id").is_some()
+            && doc.get("sequence").is_some()
+            && doc.get("request_id").is_some()
+            && (doc.get("payload").is_some() || doc.get("error").is_some())
+    })
+}
+
+#[async_trait::async_trait]
+impl Transport for HeldAnswer {
+    async fn send(&self, envelope: &[u8]) -> Result<(), TransportError> {
+        if is_answer(envelope) {
+            if !self.holding.swap(true, Ordering::SeqCst) {
+                let _ = self.held.send(());
+                self.release.notified().await;
+            } else if !self.released.load(Ordering::SeqCst) {
+                self.overtaken.store(true, Ordering::SeqCst);
+            }
+        }
+        self.inner.send(envelope).await
+    }
+
+    async fn recv(&self) -> Result<Vec<u8>, TransportError> {
+        let frame = self.inner.recv().await?;
+        if is_invoke(&frame) {
+            let _ = self.reads.send(());
+        }
+        Ok(frame)
+    }
+
+    async fn close(&self) -> Result<(), TransportError> {
+        self.inner.close().await
+    }
+}
+
+/// One in-process signed session over a real socket pair. `gated` puts the production
+/// `SessionInvokeGate` in the chain; `false` bypasses it, which is the fails-first probe's shape.
+struct Overlap {
+    adapter: Arc<RemoteAdapter>,
+    responder: Arc<ConnectResponder>,
+    transport: Arc<HeldAnswer>,
+    signals: HeldSignals,
+    _serve: MindcoreServe,
+}
+
+async fn open_overlap(dir: &Path, gated: bool) -> Overlap {
+    let root = dir.join(STORE_FILE);
+    let tenants = Arc::new(ok(
+        TenantAuthorities::open(root.clone()).await,
+        "the authority root",
+    ));
+    let store = MindStore::open(&root.join("tenants").join(TENANT).join("authority.sqlite3"))
+        .await
+        .expect("open the tenant's authority");
+    let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
+    let serve = MindcoreServe::new(store, tenants, repos, false, |_targets: &[Value]| Ok(()));
+    let faces = ServeFaces {
+        manifest: hello(&STANDARD_CAPABILITIES),
+        memory: None,
+        knowledge: true,
+        history: false,
+        adoption: None,
+        principals: principal_admission(),
+        principal_tenants: Arc::new(
+            [(PRINCIPAL.to_string(), TENANT.to_string())]
+                .into_iter()
+                .collect(),
+        ),
+        providers: MindProviders::default(),
+        tools: Vec::new(),
+    };
+    let surface = ok(serve.surface(faces).await, "the served surface");
+    let ports = Arc::new(surface.ports_for_session(SESSION).await);
+
+    let (client, server) = UnixStream::pair().expect("a socket pair");
+    let (held, signals) = HeldAnswer::new(UnixSocketTransport::from_stream(server));
+    let held = Arc::new(held);
+    let transport: Arc<dyn Transport> = match gated {
+        true => Arc::new(SessionInvokeGate::new(
+            Arc::clone(&held) as Arc<dyn Transport>,
+            {
+                let ports = Arc::clone(&ports);
+                move || ports.finish_request()
+            },
+        )),
+        false => Arc::clone(&held) as Arc<dyn Transport>,
+    };
+    let responder_pubkey = public_key(&RESPONDER_SEED);
+    let responder = connect_responder(ConnectResponderOptions {
+        transport,
+        identity: RemoteIdentity {
+            seed: RESPONDER_SEED,
+        },
+        manifest: surface.manifest.clone(),
+        allowlist: vec![derive_peer_id_from_ed25519_pubkey(&public_key(
+            &DIALER_SEED,
+        ))],
+        peer_keys: HashMap::from([(
+            derive_peer_id_from_ed25519_pubkey(&public_key(&DIALER_SEED)),
+            public_key(&DIALER_SEED),
+        )]),
+        ports: Some(Arc::clone(&ports) as Arc<dyn RemoteServePorts + Send + Sync>),
+        assemble_view_policy: Some(mindcore_runtime::assemble_view_policy()),
+        invoke_timeout_ms: Some(10_000),
+    })
+    .await;
+    ports.negotiation().bind(&responder);
+    ok(surface.register(&responder), "install the served handlers");
+
+    // The signed hello, session snapshot and every later envelope are authenticated end to end:
+    // the adapter verifies the responder's signatures and the responder verifies ours.
+    let adapter = connect_remote_adapter(RemoteAdapterOptions {
+        transport: Arc::new(UnixSocketTransport::from_stream(client)),
+        local_identity: RemoteIdentity { seed: DIALER_SEED },
+        local_manifest: hello(&STANDARD_CAPABILITIES),
+        remote_pubkey: responder_pubkey,
+        allowlist: vec![derive_peer_id_from_ed25519_pubkey(&responder_pubkey)],
+        invoke_timeout_ms: Some(10_000),
+        capability_token: None,
+    })
+    .await
+    .expect("the signed handshake must establish");
+    Overlap {
+        adapter,
+        responder,
+        transport: held,
+        signals,
+        _serve: serve,
+    }
+}
+
+/// Wait for one coordination signal, bounded: a harness that never reaches it fails the test
+/// instead of hanging the worker.
+async fn next_signal<T>(rx: &mut mpsc::UnboundedReceiver<T>, context: &str) -> T {
+    tokio::time::timeout(OVERLAP_BUDGET, rx.recv())
+        .await
+        .unwrap_or_else(|_| panic!("{context}: no signal within {OVERLAP_BUDGET:?}"))
+        .unwrap_or_else(|| panic!("{context}: the signal channel closed"))
+}
+
+/// The host admission the in-process surface serves: the dialer's authenticated peer.
+fn principal_admission() -> MemoryAdmission {
+    let peer = derive_peer_id_from_ed25519_pubkey(&public_key(&DIALER_SEED));
+    Arc::new(move |peered: &str| match peered == peer {
+        true => spoke_ok(
+            serde_json::from_value(json!({
+                "principal_id": PRINCIPAL,
+                "extensions": { "mindcore": { "tenant": TENANT } },
+            }))
+            .expect("the principal JSON matches the schema"),
+        ),
+        false => spoke_reject(
+            SpokeRejectCode::NotAuthorized,
+            format!("peer {peered} holds no workflow admission"),
+            None,
+        ),
+    })
+}
+
+/// One session, coordinated overlap: the first standard answer is held in the transport until the
+/// second request has been read by the same session, so the overlap interval is established
+/// rather than hoped for. The production `SessionInvokeGate` is in the chain; the standard answer
+/// must still be the view's own shape and the legacy answer the store's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn overlapping_standard_and_legacy_invokes_keep_their_own_shapes() {
     let dir = TempDir::new().expect("a scratch directory");
     let mind = seed(dir.path()).await;
-    write_seed(dir.path());
-    let socket = dir.path().join(SOCKET_FILE);
-    let config = write(dir.path(), "daemon.toml", &config_text(dir.path(), &socket));
-
-    let _daemon = Daemon::spawn(&config);
-    let adapter = dial_claiming(wait_for_socket(&socket).await, &STANDARD_CAPABILITIES).await;
+    let mut overlap = open_overlap(dir.path(), true).await;
     let scope = scope_of(mind.as_str());
     let view: KnowledgeViewRequest = serde_json::from_value(json!({ "layers": ["l0", "l1"] }))
         .expect("the standard view JSON matches the schema");
 
-    for round in 0..4 {
-        let (standard, legacy) = tokio::join!(
-            adapter.list_knowledge_entries_view(&scope, view.clone()),
-            KnowledgeQueryPort::list_knowledge_entries(&*adapter, &scope),
-        );
-        let standard = ok(standard, "the standard list");
-        let legacy = ok(legacy, "the legacy list");
+    let first = tokio::spawn({
+        let adapter = Arc::clone(&overlap.adapter);
+        let scope = scope.clone();
+        let view = view.clone();
+        async move { adapter.list_knowledge_entries_view(&scope, view).await }
+    });
+    // The first request is answered and its answer is now blocked in the transport.
+    next_signal(&mut overlap.signals.held, "the first answer is held").await;
+    // Exactly one invoke was read before that: the first request.
+    overlap
+        .signals
+        .reads
+        .try_recv()
+        .expect("the first invoke was read before its answer");
 
-        // The standard answer: v1 ids only, and the document card the view projected from the
-        // published head — its compiled name and outline are values the legacy row does not carry.
-        assert!(!standard.is_empty(), "round {round}: the standard list");
-        for item in &standard {
-            assert!(
-                item.entry_id.starts_with("v1:"),
-                "round {round}: a standard answer carries v1 ids only, got {}",
-                item.entry_id
-            );
-        }
-        let document = standard
-            .iter()
-            .find(|item| item.entry_type == "spec")
-            .unwrap_or_else(|| panic!("round {round}: the standard document card: {standard:?}"));
-        assert_eq!(
-            document.canonical_name.as_str(),
-            "docs/standard.md",
-            "round {round}: the compiled document name, not the legacy row's"
-        );
-        assert_eq!(
-            document.summary.as_deref(),
-            Some(DOC_SUMMARY),
-            "round {round}: the compiled document summary"
-        );
-        assert_eq!(
-            document.outline.as_ref().map(Vec::len),
-            Some(DOC_SECTIONS),
-            "round {round}: the standard outline has one handle per section"
-        );
+    // The second request reaches the same session while the first answer is held.
+    let second = tokio::spawn({
+        let adapter = Arc::clone(&overlap.adapter);
+        let scope = scope.clone();
+        async move { KnowledgeQueryPort::list_knowledge_entries(&*adapter, &scope).await }
+    });
+    next_signal(
+        &mut overlap.signals.reads,
+        "the session reads the second invoke",
+    )
+    .await;
+    assert!(
+        !overlap.transport.overtaken(),
+        "no answer may be signed while the first is held"
+    );
 
-        // The legacy answer: the store's own bare rows, none of them a standard id. The bare
-        // list carries no document, so a document card here would be the standard answer.
-        assert!(!legacy.is_empty(), "round {round}: the legacy list");
-        for entry in &legacy {
-            assert!(
-                !entry.entry_id.starts_with("v1:"),
-                "round {round}: a legacy answer keeps its bare ids, got {}",
-                entry.entry_id
-            );
-            assert_ne!(
-                entry.entry_id, DOC_ENTRY,
-                "round {round}: the bare list carries no document"
-            );
-        }
-        for expected in [CARRIER_ENTRY_ID, ENTRY_ID] {
-            assert!(
-                legacy.iter().any(|entry| entry.entry_id == expected),
-                "round {round}: the legacy list keeps {expected}: {legacy:?}"
-            );
-        }
+    overlap.transport.release();
+    let standard = ok(first.await.expect("the first task"), "the standard answer");
+    let legacy = ok(second.await.expect("the second task"), "the legacy answer");
+    assert!(
+        !overlap.transport.overtaken(),
+        "the gate serializes both answers"
+    );
+
+    // The standard answer: v1 ids only, and the document card the view projected from the
+    // published head — its compiled name and outline are values the legacy row does not carry.
+    assert!(!standard.is_empty(), "the standard list");
+    for item in &standard {
+        assert!(
+            item.entry_id.starts_with("v1:"),
+            "a standard answer carries v1 ids only, got {}",
+            item.entry_id
+        );
     }
+    let document = standard
+        .iter()
+        .find(|item| item.entry_type == "spec")
+        .unwrap_or_else(|| panic!("the standard document card: {standard:?}"));
+    assert_eq!(
+        document.canonical_name.as_str(),
+        "docs/standard.md",
+        "the compiled document name, not the legacy row's"
+    );
+    assert_eq!(
+        document.summary.as_deref(),
+        Some(DOC_SUMMARY),
+        "the compiled document summary"
+    );
+    assert_eq!(
+        document.outline.as_ref().map(Vec::len),
+        Some(DOC_SECTIONS),
+        "the standard outline has one handle per section"
+    );
+
+    // The legacy answer: the store's own bare rows, none of them a standard id. The bare list
+    // carries no document, so a document card here would be the standard answer.
+    assert!(!legacy.is_empty(), "the legacy list");
+    for entry in &legacy {
+        assert!(
+            !entry.entry_id.starts_with("v1:"),
+            "a legacy answer keeps its bare ids, got {}",
+            entry.entry_id
+        );
+        assert_ne!(
+            entry.entry_id, DOC_ENTRY,
+            "the bare list carries no document"
+        );
+    }
+    for expected in [CARRIER_ENTRY_ID, ENTRY_ID] {
+        assert!(
+            legacy.iter().any(|entry| entry.entry_id == expected),
+            "the legacy list keeps {expected}: {legacy:?}"
+        );
+    }
+
+    overlap.adapter.close();
+    overlap.responder.close();
 }
