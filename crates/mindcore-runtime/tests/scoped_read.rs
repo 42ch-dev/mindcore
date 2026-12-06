@@ -32,8 +32,8 @@ use mindcore_sqlite::{
 };
 use spoke_operations::{
     hydrate_knowledge, orchestrate_assemble_with_view, AssembleCapabilities, FindingPort,
-    HostManifestPort, KnowledgeEntryPort, KnowledgeQueryPort, RelationPort, RuleQueryPort,
-    ScopeQueryPort, ScopedKnowledgePort, SpokeReject, SpokeRejectCode, SpokeResult,
+    HostManifestPort, KnowledgeEntryPort, KnowledgeQueryPort, KnowledgeViewPort, RelationPort,
+    RuleQueryPort, ScopeQueryPort, ScopedKnowledgePort, SpokeReject, SpokeRejectCode, SpokeResult,
 };
 use spoke_schemas::data::assemble_packet::{AssembleEntry, AssembleEntryLayersItem};
 use spoke_schemas::data::knowledge_view::KnowledgeViewEntryLayersItem;
@@ -219,6 +219,35 @@ impl Harness {
         );
     }
 
+    /// Publish and project one new revision of an existing document (the disclosure row stays).
+    async fn publish_update(&self, mind: &str, entry_id: &str, body: &str, base: u64) {
+        let collection = knowledge_collection_of(&MindId::new(mind));
+        let document = DocumentRef {
+            collection: collection.clone(),
+            entry_id: entry_id.to_owned(),
+        };
+        let attempt = self.store.begin_attempt().await.expect("an attempt");
+        let staged = self
+            .store
+            .stage(StageRequest {
+                document: &document,
+                path: &format!("docs/{entry_id}.md"),
+                bytes: body.as_bytes(),
+                expected_base: Some(base),
+                attempt: &attempt,
+            })
+            .await
+            .expect("a staged update");
+        self.store
+            .publish(&attempt, &staged)
+            .await
+            .expect("a published update");
+        expect_ok(
+            catch_up_collection(&self.pool, self.store.as_ref(), &collection).await,
+            "the projection walk",
+        );
+    }
+
     /// Seed one non-document collection row with a chosen local id.
     async fn seed_note(&self, mind: &str, entry_id: &str) {
         sqlx::query(
@@ -246,6 +275,35 @@ impl Harness {
         .execute(&self.pool)
         .await
         .expect("seed the note");
+    }
+
+    /// Seed one non-document row whose payload names no revision: it decodes, and the standard's
+    /// pinned-revision refusal fires while the list is being prepared.
+    async fn seed_versionless_note(&self, mind: &str, entry_id: &str) {
+        sqlx::query(
+            "INSERT INTO knowledge_entries \
+             (collection, entry_id, revision, payload, created_at, updated_at) \
+             VALUES (?, ?, 1, ?, ?, ?)",
+        )
+        .bind(knowledge_collection_of(&MindId::new(mind)))
+        .bind(entry_id)
+        .bind(
+            json!({
+                "schema_version": 1,
+                "entry_id": entry_id,
+                "entry_type": "note",
+                "canonical_name": "a revisionless margin note",
+                "status": "confirmed",
+                "body": { "summary": "not a document" },
+                "extensions": {},
+            })
+            .to_string(),
+        )
+        .bind(NOW)
+        .bind(NOW)
+        .execute(&self.pool)
+        .await
+        .expect("seed the versionless note");
     }
 
     fn scoped(&self) -> ScopedKnowledge {
@@ -474,6 +532,193 @@ async fn the_standard_list_is_sorted_by_v1_id() {
         ],
         "sorted by v1 id, ASCII ascending"
     );
+}
+
+/// Fix 2: an L0 request builds and publishes no L1 catalog. A later L1 request does, and its pin
+/// answers the catalog port by re-reading the pinned document, never by retaining section text.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_l0_request_builds_no_catalog() {
+    let harness = Harness::open().await;
+    let scoped = Arc::new(harness.scoped());
+    let scope = harness.scope(MIND);
+    let doc = v1(MIND, ENTRY);
+    let face = KnowledgeViewFace::new(scoped.clone());
+
+    expect_ok(scoped.list(&scope, view(&["l0"])).await, "the l0 list");
+    let reject = expect_reject(
+        face.get_knowledge_view_section_catalog(&doc, 1).await,
+        "an L0 request issues no catalog",
+    );
+    assert_eq!(reject.code, SpokeRejectCode::KnowledgeEntryNotFound);
+
+    expect_ok(
+        scoped.list(&scope, view(&["l0", "l1"])).await,
+        "the l1 list",
+    );
+    let catalog = expect_ok(
+        face.get_knowledge_view_section_catalog(&doc, 1).await,
+        "the issued pin's catalog",
+    );
+    assert_eq!(catalog.sections.len(), compiled_sections(BODY).len());
+}
+
+/// Fix 2: a failed request publishes nothing from it, and an older pin still hydrates its own
+/// pinned bytes. L0 keeps answering after the failed L1 request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_list_publishes_nothing_and_keeps_old_pins() {
+    let harness = Harness::open().await;
+    let scoped = Arc::new(harness.scoped());
+    let scope = harness.scope(MIND);
+    let principal = harness.principal();
+    let face = KnowledgeHydrationFace::new(scoped.clone());
+    let catalog_face = KnowledgeViewFace::new(scoped.clone());
+    let doc = v1(MIND, ENTRY);
+
+    let first = expect_ok(
+        scoped.view(&scope, &doc, view(&["l0", "l1"])).await,
+        "the pinned v1 get",
+    );
+    let first_handle = first.outline.clone().expect("the v1 outline")[0].clone();
+
+    // v2 lands, but the list that would issue it fails while it is being prepared.
+    harness.publish_update(MIND, ENTRY, SECOND_BODY, 1).await;
+    harness.seed_versionless_note(MIND, "zz-broken").await;
+    let reject = expect_reject(
+        scoped.list(&scope, view(&["l0", "l1"])).await,
+        "the list with one revisionless row",
+    );
+    assert_eq!(reject.code, SpokeRejectCode::InvalidPacketInput);
+
+    // Nothing from the failed request was published: the v2 key has no pin.
+    let reject = expect_reject(
+        catalog_face
+            .get_knowledge_view_section_catalog(&doc, 2)
+            .await,
+        "the failed request's key",
+    );
+    assert_eq!(reject.code, SpokeRejectCode::KnowledgeEntryNotFound);
+
+    // The v1 pin still hydrates its pinned bytes.
+    let served = expect_ok(
+        hydrate_knowledge(
+            &face,
+            &principal,
+            &scope,
+            &json!({ "handles": [serde_json::to_value(&first_handle).expect("serializes")] }),
+        )
+        .await,
+        "the old pin",
+    );
+    assert_eq!(served.spans.len(), 1);
+    assert_eq!(served.spans[0].text, compiled_sections(BODY)[0].1);
+}
+
+/// Fix 2: a later revision never replaces an old pin; both hydrate their own pinned bytes by
+/// re-reading the pinned document.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_old_pin_hydrates_after_a_new_revision() {
+    let harness = Harness::open().await;
+    let scoped = Arc::new(harness.scoped());
+    let scope = harness.scope(MIND);
+    let principal = harness.principal();
+    let face = KnowledgeHydrationFace::new(scoped.clone());
+    let doc = v1(MIND, ENTRY);
+
+    let first = expect_ok(
+        scoped.view(&scope, &doc, view(&["l0", "l1"])).await,
+        "the v1 get",
+    );
+    let first_handle = first.outline.clone().expect("the v1 outline")[1].clone();
+
+    harness.publish_update(MIND, ENTRY, SECOND_BODY, 1).await;
+    let second = expect_ok(
+        scoped.view(&scope, &doc, view(&["l0", "l1"])).await,
+        "the v2 get",
+    );
+    assert_eq!(second.revision, 2);
+    let second_handle = second.outline.clone().expect("the v2 outline")[1].clone();
+
+    for (handle, expected) in [
+        (&first_handle, compiled_sections(BODY)[1].1.clone()),
+        (&second_handle, compiled_sections(SECOND_BODY)[1].1.clone()),
+    ] {
+        let served = expect_ok(
+            hydrate_knowledge(
+                &face,
+                &principal,
+                &scope,
+                &json!({ "handles": [serde_json::to_value(handle).expect("serializes")] }),
+            )
+            .await,
+            "the pinned handle",
+        );
+        assert_eq!(served.spans.len(), 1);
+        assert_eq!(served.spans[0].text, expected);
+    }
+}
+
+/// Fix 2: over the per-session handle bound the whole L1 request refuses with the named budget
+/// reason, publishes nothing and never evicts the old pins.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_issuance_budget_refuses_new_issuance_and_keeps_old_pins() {
+    let harness = Harness::open().await;
+    let scoped = Arc::new(harness.scoped());
+    let scope = harness.scope(MIND);
+    let principal = harness.principal();
+    let face = KnowledgeHydrationFace::new(scoped.clone());
+    let catalog_face = KnowledgeViewFace::new(scoped.clone());
+    let doc = v1(MIND, ENTRY);
+
+    let first = expect_ok(
+        scoped.view(&scope, &doc, view(&["l0", "l1"])).await,
+        "the baseline get",
+    );
+    let first_handle = first.outline.clone().expect("the baseline outline")[0].clone();
+
+    // One document with more sections than the session's compact-handle bound.
+    let mut body = String::from(
+        "---\ncanonical_path: docs/huge.md\nsummary: the huge document\n---\n\n# Huge\n\n",
+    );
+    for index in 0..16_385 {
+        body.push_str(&format!(
+            "## s{index} {{#s{index} kind=policy}}\n\ntext {index}\n\n"
+        ));
+    }
+    harness.publish_document(MIND, "huge.doc", &body).await;
+    let huge = v1(MIND, "huge.doc");
+
+    let reject = expect_reject(
+        scoped.view(&scope, &huge, view(&["l0", "l1"])).await,
+        "the over-budget get",
+    );
+    assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
+    let details = reject.details.expect("the named budget refusal");
+    assert_eq!(details["field"], json!("knowledge_view"));
+    assert_eq!(details["reason"], json!("SESSION_ISSUANCE_BUDGET"));
+
+    // Nothing from the refused request was published, and the old pin is intact.
+    let reject = expect_reject(
+        catalog_face
+            .get_knowledge_view_section_catalog(&huge, 1)
+            .await,
+        "the refused request's key",
+    );
+    assert_eq!(reject.code, SpokeRejectCode::KnowledgeEntryNotFound);
+    let served = expect_ok(
+        hydrate_knowledge(
+            &face,
+            &principal,
+            &scope,
+            &json!({ "handles": [serde_json::to_value(&first_handle).expect("serializes")] }),
+        )
+        .await,
+        "the old pin after the budget refusal",
+    );
+    assert_eq!(served.spans.len(), 1);
+    assert_eq!(served.spans[0].text, compiled_sections(BODY)[0].1);
+
+    // L0 is unaffected: it issues no handles.
+    expect_ok(scoped.list(&scope, view(&["l0"])).await, "the l0 list");
 }
 
 /// I1: a document with no admitted/disclosed card answers absent on every standard path, and

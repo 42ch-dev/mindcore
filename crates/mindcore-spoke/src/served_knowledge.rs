@@ -1897,26 +1897,10 @@ impl ServedLayeredRead {
             .map_err(|_| read_unavailable())?;
         let terms = layer_terms(query);
         let mut cards: Vec<(usize, L0Card)> = rows
-            .into_iter()
+            .iter()
             .map(|row| {
                 let tokens: String = row.get("tokens");
-                let tags: String = row.get("tags");
-                (
-                    document_score(&tokens, &terms),
-                    L0Card {
-                        node_kind: NodeKind::Document,
-                        collection: collection.to_owned(),
-                        entry_id: row.get("entry_id"),
-                        canonical_path: row.get("path"),
-                        title: row.get("title"),
-                        kind: row.get("kind"),
-                        tags: serde_json::from_str(&tags).unwrap_or_default(),
-                        summary: row.get("summary"),
-                        version: row.get::<i64, _>("version").max(0) as u64,
-                        sections: row.get::<i64, _>("section_count").max(0) as u64,
-                        size: row.get::<i64, _>("byte_size").max(0) as u64,
-                    },
-                )
+                (document_score(&tokens, &terms), l0_card(collection, row))
             })
             .collect();
         cards.sort_by(|(left_score, left), (right_score, right)| {
@@ -1926,6 +1910,29 @@ impl ServedLayeredRead {
                 .then_with(|| left.entry_id.cmp(&right.entry_id))
         });
         Ok(cards.into_iter().map(|(_, card)| card).collect())
+    }
+
+    /// The admitted L0 card of one entry, filtered by id: the same admission, disclosure and
+    /// projection-readiness predicate as [`Self::l0`] without materialising or sorting every card.
+    pub async fn card_by_id(
+        &self,
+        collection: &str,
+        entry_id: &str,
+    ) -> Result<Option<L0Card>, KnowledgeError> {
+        let scope = self.scope(collection);
+        let mut pairs = self.admitted_pairs(&scope).await?;
+        pairs.retain(|(id, _)| id == entry_id);
+        if pairs.is_empty() {
+            return Ok(None);
+        }
+        self.require_ready_projection(collection, &pairs).await?;
+        let rows = sqlx::query(L0_CARDS)
+            .bind(collection)
+            .bind(pinned_json(&pairs)?)
+            .fetch_all(&self.binding.pool)
+            .await
+            .map_err(|_| read_unavailable())?;
+        Ok(rows.first().map(|row| l0_card(collection, row)))
     }
 
     /// Container L1: the admitted L0 card of one container node and its direct children — the
@@ -2372,6 +2379,77 @@ impl ServedLayeredRead {
                 Some(next) if Some(next) != after => after = Some(next),
                 _ => break,
             }
+        }
+        SpokeResult::Ok(sections)
+    }
+
+    /// The standard view catalog of one admitted, pinned document from one read and one
+    /// compilation: every section in outline order, derived from the pinned bytes. Never the
+    /// paged `outline`/`hydrate` loop, so an S-section document costs one read, not S.
+    pub async fn view_catalog(
+        &self,
+        collection: &str,
+        entry_id: &str,
+        revision: u64,
+    ) -> SpokeResult<Vec<ViewSection>> {
+        let routing = self.scope(collection);
+        let version = DocumentVersion {
+            document: DocumentRef {
+                collection: collection.to_owned(),
+                entry_id: entry_id.to_owned(),
+            },
+            version: revision,
+        };
+        if let Err(error) = self
+            .admission
+            .admit(&routing, ReadTarget::Version(&version))
+            .await
+        {
+            return entry_refusal(error, entry_id);
+        }
+        let bytes = match self.documents.blob(&version).await {
+            Ok(bytes) => bytes,
+            Err(error) => return entry_refusal(error, entry_id),
+        };
+        let compiled = match CanonicalCompiler.compile(&bytes) {
+            Ok(compiled) => compiled,
+            Err(error) => return entry_refusal(error, entry_id),
+        };
+        let mut sections = Vec::with_capacity(compiled.sections.len());
+        for section in &compiled.sections {
+            let Some(span) = bytes.get(section.span.clone()) else {
+                return entry_refusal(KnowledgeError::NotFound(entry_id.to_owned()), entry_id);
+            };
+            let Ok(text) = String::from_utf8(span.to_vec()) else {
+                return spoke_reject(
+                    SpokeRejectCode::InvalidInput,
+                    "a pinned section is not UTF-8 text",
+                    None,
+                );
+            };
+            let digest = sha256_hex(text.as_bytes());
+            sections.push(ViewSection {
+                section: KnowledgeViewSection {
+                    section_id: section.id.clone(),
+                    label: section.heading.clone(),
+                    text,
+                    byte_range: Some(KnowledgeViewSectionByteRange {
+                        start: section.span.start as i64,
+                        end: section.span.end as i64,
+                    }),
+                    digest: Some(KnowledgeViewSectionDigest {
+                        algorithm: "sha256".to_owned(),
+                        value: digest,
+                    }),
+                },
+                handle: SectionHandle {
+                    document: version.document.clone(),
+                    version: revision,
+                    section: section.id.clone(),
+                    span: section.span.clone(),
+                    span_digest: section.span_digest.clone(),
+                },
+            });
         }
         SpokeResult::Ok(sections)
     }
@@ -3196,6 +3274,26 @@ where
             }
         }
         SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
+}
+
+/// The L0 card one `L0_CARDS` row carries.
+fn l0_card(collection: &str, row: &sqlx::sqlite::SqliteRow) -> L0Card {
+    use sqlx::Row;
+
+    let tags: String = row.get("tags");
+    L0Card {
+        node_kind: NodeKind::Document,
+        collection: collection.to_owned(),
+        entry_id: row.get("entry_id"),
+        canonical_path: row.get("path"),
+        title: row.get("title"),
+        kind: row.get("kind"),
+        tags: serde_json::from_str(&tags).unwrap_or_default(),
+        summary: row.get("summary"),
+        version: row.get::<i64, _>("version").max(0) as u64,
+        sections: row.get::<i64, _>("section_count").max(0) as u64,
+        size: row.get::<i64, _>("byte_size").max(0) as u64,
     }
 }
 
@@ -4917,6 +5015,196 @@ mod tests {
         assert_eq!(
             replayed.revision, 2,
             "the repaired delete replays its tombstone"
+        );
+    }
+
+    /// Fix 3: the batch catalog is one admitted pinned read and one compilation for the whole
+    /// document, never one read per section.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_batch_catalog_reads_the_pinned_document_once() {
+        use mindcore_spi::knowledge::{
+            AttemptCredential, BatchOutcome, ChangeEntry, DocumentDiff, DocumentHead,
+            LineageRecord, StageRequest, StagedCandidate, StoreCapabilities,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingStore {
+            inner: Arc<dyn DocumentStore>,
+            reads: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl DocumentStore for CountingStore {
+            fn capabilities(&self) -> StoreCapabilities {
+                self.inner.capabilities()
+            }
+
+            async fn begin_attempt(&self) -> Result<AttemptCredential, KnowledgeError> {
+                self.inner.begin_attempt().await
+            }
+
+            async fn head(
+                &self,
+                document: &DocumentRef,
+            ) -> Result<Option<DocumentHead>, KnowledgeError> {
+                self.inner.head(document).await
+            }
+
+            async fn blob(&self, version: &DocumentVersion) -> Result<Vec<u8>, KnowledgeError> {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                self.inner.blob(version).await
+            }
+
+            async fn stage(
+                &self,
+                request: StageRequest<'_>,
+            ) -> Result<StagedCandidate, KnowledgeError> {
+                self.inner.stage(request).await
+            }
+
+            async fn publish(
+                &self,
+                attempt: &AttemptCredential,
+                candidate: &StagedCandidate,
+            ) -> Result<DocumentVersion, KnowledgeError> {
+                self.inner.publish(attempt, candidate).await
+            }
+
+            async fn publish_batch(
+                &self,
+                operation_id: &str,
+                attempt: &AttemptCredential,
+                candidates: &[StagedCandidate],
+                lineage: Option<&LineageRecord>,
+                require_atomic: bool,
+            ) -> Result<BatchOutcome, KnowledgeError> {
+                self.inner
+                    .publish_batch(operation_id, attempt, candidates, lineage, require_atomic)
+                    .await
+            }
+
+            async fn discard(&self, attempt: &AttemptCredential) -> Result<(), KnowledgeError> {
+                self.inner.discard(attempt).await
+            }
+
+            async fn lineage(
+                &self,
+                operation_id: &str,
+            ) -> Result<Option<LineageRecord>, KnowledgeError> {
+                self.inner.lineage(operation_id).await
+            }
+
+            async fn write_lineage(&self, record: &LineageRecord) -> Result<(), KnowledgeError> {
+                self.inner.write_lineage(record).await
+            }
+
+            async fn changes(
+                &self,
+                document: &DocumentRef,
+            ) -> Result<Vec<ChangeEntry>, KnowledgeError> {
+                self.inner.changes(document).await
+            }
+
+            async fn log(
+                &self,
+                from: &DocumentVersion,
+                to: &DocumentVersion,
+            ) -> Result<Vec<ChangeEntry>, KnowledgeError> {
+                self.inner.log(from, to).await
+            }
+
+            async fn diff(
+                &self,
+                from: &DocumentVersion,
+                to: &DocumentVersion,
+            ) -> Result<DocumentDiff, KnowledgeError> {
+                self.inner.diff(from, to).await
+            }
+        }
+
+        let (_dir, _database, store, binding, pool, collection) = admitted_ranking_fixture().await;
+        let entry_id = "spec.many";
+        let body = "---\ncanonical_path: docs/spec.many.md\nsummary: the many revision\n---\n\n\
+                    # spec.many\n\n## alpha {#alpha kind=policy}\n\nalpha text\n\n\
+                    ## beta {#beta kind=policy}\n\nbeta text\n\n\
+                    ## gamma {#gamma kind=policy}\n\ngamma text\n";
+        let document = DocumentRef {
+            collection: collection.clone(),
+            entry_id: entry_id.to_owned(),
+        };
+        let attempt = store.begin_attempt().await.expect("an attempt");
+        let staged = store
+            .stage(StageRequest {
+                document: &document,
+                path: "docs/spec.many.md",
+                bytes: body.as_bytes(),
+                expected_base: None,
+                attempt: &attempt,
+            })
+            .await
+            .expect("a staged document");
+        store
+            .publish(&attempt, &staged)
+            .await
+            .expect("a published head");
+        let mut tx = pool.begin().await.expect("begin the disclosure row");
+        match mindcore_sqlite::write_entry(
+            &mut tx,
+            &collection,
+            KnowledgeEntry {
+                adoption_anchor: None,
+                body: KnowledgeEntryBody::default(),
+                canonical_name: KnowledgeEntryCanonicalName::try_from(entry_id.to_owned())
+                    .expect("a canonical name"),
+                created_at: None,
+                disclosure: None,
+                entry_id: entry_id.to_owned(),
+                entry_type: "spec".to_owned(),
+                extensions: Default::default(),
+                modules: Default::default(),
+                owner: None,
+                revision: None,
+                schema_version: NonZeroU64::new(1).expect("a non-zero schema"),
+                source_anchor: None,
+                status: "confirmed".to_owned(),
+                updated_at: None,
+            },
+            None,
+        )
+        .await
+        {
+            SpokeResult::Ok(_) => {}
+            SpokeResult::Reject(reject) => panic!("the disclosure row: {reject:?}"),
+        }
+        tx.commit().await.expect("commit the disclosure row");
+        match crate::entry::catchup::catch_up_collection(&pool, store.as_ref(), &collection).await {
+            SpokeResult::Ok(_) => {}
+            SpokeResult::Reject(reject) => panic!("the projection: {reject:?}"),
+        }
+
+        let counting = Arc::new(CountingStore {
+            inner: store as Arc<dyn DocumentStore>,
+            reads: AtomicUsize::new(0),
+        });
+        let served = ServedLayeredRead {
+            binding,
+            admission: SqliteReadAdmission::new(pool, "p_reader"),
+            mind: "spc_wren".to_owned(),
+            documents: counting.clone() as Arc<dyn DocumentStore>,
+        };
+        let sections = match served.view_catalog(&collection, entry_id, 1).await {
+            SpokeResult::Ok(sections) => sections,
+            SpokeResult::Reject(reject) => panic!("the batch catalog: {reject:?}"),
+        };
+        assert_eq!(
+            sections.len(),
+            3,
+            "every compiled section is in the catalog"
+        );
+        assert_eq!(
+            counting.reads.load(Ordering::SeqCst),
+            1,
+            "one pinned read for the whole document"
         );
     }
 }

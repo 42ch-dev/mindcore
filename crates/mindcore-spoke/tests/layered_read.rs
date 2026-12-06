@@ -1621,6 +1621,78 @@ async fn l0_cards_carry_declared_metadata_and_rank_from_document_rows() {
     assert!(card.sections >= 1, "the card carries the section count");
 }
 
+/// Fix 3: the by-ID card is the admitted L0 card of that entry, and the batch catalog derives the
+/// same section identities and pinned handles the paged outline does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_by_id_card_is_the_l0_card_and_the_batch_catalog_matches_the_outline() {
+    let harness = Harness::open(&[MIND]).await;
+    let collection = collection_of(MIND);
+    harness
+        .publish_tagged(&collection, "spec.a", "alpha", "policy", &["finance"])
+        .await;
+    harness
+        .publish_tagged(&collection, "spec.z", "zulu", "note", &["ops"])
+        .await;
+    harness.project(&collection).await;
+    harness.grant(MIND, READER, &["knowledge_read"]).await;
+    let served = expect_ok(
+        harness
+            .port()
+            .layered_read(&bound_scope(READER, MIND))
+            .await,
+        "the admitted read",
+    );
+
+    let cards = expect_read_ok(served.l0(&collection, None).await, "the L0 cards");
+    let card = expect_read_ok(
+        served.card_by_id(&collection, "spec.z").await,
+        "the by-ID card",
+    )
+    .expect("the admitted card");
+    assert_eq!(
+        Some(&card),
+        cards
+            .iter()
+            .find(|candidate| candidate.entry_id == "spec.z"),
+        "the by-ID card is the L0 card of that entry"
+    );
+    assert!(
+        expect_read_ok(
+            served.card_by_id(&collection, "spec.absent").await,
+            "an absent id",
+        )
+        .is_none(),
+        "a document without an admitted card is absent"
+    );
+
+    let sections = expect_ok(
+        served.view_catalog(&collection, "spec.z", 1).await,
+        "the batch catalog",
+    );
+    let outline = expect_read_ok(
+        served.outline(&collection, "spec.z", 1, None, B_L1).await,
+        "the paged outline",
+    );
+    assert_eq!(
+        sections
+            .iter()
+            .map(|section| section.section.section_id.as_str())
+            .collect::<Vec<_>>(),
+        outline
+            .sections
+            .iter()
+            .map(|entry| entry.section_id.as_str())
+            .collect::<Vec<_>>(),
+    );
+    for (section, entry) in sections.iter().zip(outline.sections.iter()) {
+        assert_eq!(
+            section.handle, entry.handle,
+            "one pinned handle per section"
+        );
+        assert_eq!(section.section.text.len() as u64, entry.byte_size);
+    }
+}
+
 /// F-009: a projection that predates `0014` is reindexed before a card serves its metadata. The
 /// migration leaves the old index row's defaults and marks the cursor not ready; the next catch-up
 /// reindexes the head from its pinned bytes, and the card then carries the declared metadata.
