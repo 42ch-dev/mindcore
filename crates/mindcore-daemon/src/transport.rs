@@ -130,9 +130,17 @@ impl Transport for GatedTransport {
 /// Hello, inbound responses to this side's reverse invokes and unsolicited events are not
 /// invokes: they pass through without taking or releasing the permit.
 ///
-/// shortcut: an inbound response that arrives while an invoke holds the permit waits behind it,
-/// because the serve loop is the connection's only reader and no served knowledge op waits for a
-/// peer round trip. Upgrade when a served op must await a reverse invoke.
+/// The gate wraps the transport before `connect_responder`, so it also sees the handshake. That is
+/// safe: the pinned handshake reads exactly one frame and decodes it as a hello
+/// (`spoke-connect-0.20.0/src/remote/responder.rs:1622-1629`), so any other first frame fails that
+/// decode and `run()` closes the session (`:1725-1731`); a request-shaped frame read there holds
+/// the permit only for a session whose transport is already closing. A frame the responder could
+/// never answer still ends the session here.
+///
+/// shortcut: a reverse-invoke response that arrives behind an already-read request waiting for the
+/// permit cannot be dispatched until that request's response is sent, because the serve loop is
+/// the connection's only reader. No served knowledge op awaits a peer round trip today. Upgrade
+/// when a served op must await a reverse invoke.
 pub struct SessionInvokeGate {
     inner: Arc<dyn Transport>,
     /// The session's one invoke permit, owned so a guard can wait in [`ActiveInvoke`] between the
@@ -165,17 +173,47 @@ impl SessionInvokeGate {
     }
 }
 
-/// The request id of the pinned `ConnectInvokeRequest` shape, or `None` for any other envelope.
+/// What the gate must do with one inbound frame.
+enum InboundFrame {
+    /// An invoke the pinned responder can answer: it echoes this correlation.
+    Answerable(String),
+    /// A request-shaped frame the responder drops without any reply, so holding the permit for it
+    /// would strand every later invoke.
+    Unanswerable,
+    /// Hello, a response to this side's reverse invoke, or an unsolicited event.
+    Other,
+}
+
+/// Classifies one inbound frame by the pinned discriminator plus whether the responder can answer.
 ///
-/// The rule is the pinned serve loop's own (`spoke-connect-0.20.0/src/remote/remote_adapter.rs`
-/// `is_connect_invoke_request`): an inbound envelope carrying `op` is a request, never a response,
-/// even though a reverse request carries the same correlation echo fields plus a payload.
-fn invoke_request_id(frame: &[u8]) -> Option<String> {
-    let doc: serde_json::Value = serde_json::from_slice(frame).ok()?;
-    for key in ["session_id", "sequence", "request_id", "op", "payload"] {
-        doc.get(key)?;
+/// The discriminator is the pinned serve loop's own (`spoke-connect-0.20.0/src/remote/
+/// remote_adapter.rs` `is_connect_invoke_request`): five fields present, whatever their types, and
+/// an inbound envelope carrying `op` is a request, never a response. On a live session the
+/// responder answers only a request it can dispatch and echo: `dispatch_invoke` needs a string
+/// `session_id`, `request_id` and `op` (it returns `Ok(())` without a reply otherwise), and both
+/// response builders read a string `session_id` and `request_id` and silently return when either
+/// is absent or non-string (`send_reverse_error_envelope`, `send_ok_response`). Its other silent
+/// paths do not strand a live session: `run_gate`'s `Stray` needs no established session (the serve
+/// loop starts only after the handshake) or an absent `sequence` (the discriminator already requires
+/// it), and a dispatch that finds the responder closed answers nothing because `close_session` has
+/// already shut the transport down. A present non-numeric `sequence` is answerable: the deny branch
+/// echoes the `-1` sentinel, so it keeps normal refusal handling.
+fn classify(frame: &[u8]) -> InboundFrame {
+    let Ok(doc) = serde_json::from_slice::<serde_json::Value>(frame) else {
+        return InboundFrame::Other;
+    };
+    if ["session_id", "sequence", "request_id", "op", "payload"]
+        .iter()
+        .any(|key| doc.get(key).is_none())
+    {
+        return InboundFrame::Other;
     }
-    doc.get("request_id")?.as_str().map(str::to_owned)
+    if doc["session_id"].is_string() && doc["op"].is_string() {
+        if let Some(request_id) = doc["request_id"].as_str() {
+            return InboundFrame::Answerable(request_id.to_owned());
+        }
+    }
+    InboundFrame::Unanswerable
 }
 
 /// Whether `frame` is the signed response to `request_id`.
@@ -197,8 +235,7 @@ fn is_response_to(frame: &[u8], request_id: &str) -> bool {
 impl Transport for SessionInvokeGate {
     async fn send(&self, envelope: &[u8]) -> Result<(), TransportError> {
         let sent = self.inner.send(envelope).await;
-        // Complete the request this frame answers, whichever way the send ended: a failed send
-        // ends the session, and the permit and the request's transient state must not outlive it.
+        // Complete the request this frame answers, whichever way the send ended.
         let completed = {
             let mut active = self.active.lock().expect("active invoke lock");
             match active.as_ref() {
@@ -208,7 +245,14 @@ impl Transport for SessionInvokeGate {
         };
         if let Some(completed) = completed {
             (self.finish)();
-            // `completed` drops here, after the hook, releasing the permit.
+            if sent.is_err() {
+                // The peer never received the reply, so this session has no answer left to give:
+                // a refused (for example oversized) frame is not written and the pinned responder
+                // discards the send result, which would otherwise leave the session established
+                // and silently drop the response. End it before the permit goes.
+                let _ = self.inner.close().await;
+            }
+            // `completed` drops here, after the hook and the session's end, releasing the permit.
             drop(completed);
         }
         sent
@@ -216,8 +260,15 @@ impl Transport for SessionInvokeGate {
 
     async fn recv(&self) -> Result<Vec<u8>, TransportError> {
         let envelope = self.inner.recv().await?;
-        let Some(request_id) = invoke_request_id(&envelope) else {
-            return Ok(envelope);
+        let request_id = match classify(&envelope) {
+            InboundFrame::Answerable(request_id) => request_id,
+            // The pinned responder drops this frame without a reply, so no response can ever
+            // release the permit: end the session instead of stranding every later invoke.
+            InboundFrame::Unanswerable => {
+                let _ = self.inner.close().await;
+                return Err(TransportError::Closed);
+            }
+            InboundFrame::Other => return Ok(envelope),
         };
         // Wait for the previous invoke's response to reach the transport before this one is
         // handed to the responder, so no later request can reset the shared request state first.
@@ -905,11 +956,13 @@ mod tests {
         waiting.abort();
     }
 
-    /// A transport the gate tests drive: queued inbound frames, and a send that waits for a permit
-    /// so a test can hold one "in flight".
+    /// A transport the gate tests drive: queued inbound frames, a send that waits for a permit so a
+    /// test can hold one "in flight", a send that can be refused, and a close counter.
     struct StubTransport {
         inbound: Mutex<mpsc::UnboundedReceiver<Vec<u8>>>,
         send_permits: Arc<Semaphore>,
+        fail_sends: Arc<AtomicBool>,
+        close_calls: Arc<AtomicUsize>,
     }
 
     #[async_trait]
@@ -919,6 +972,9 @@ mod tests {
                 .acquire_owned()
                 .await
                 .expect("the send gate stays open");
+            if self.fail_sends.load(Ordering::SeqCst) {
+                return Err(TransportError::Io("stub refused the frame".to_string()));
+            }
             Ok(())
         }
 
@@ -932,42 +988,54 @@ mod tests {
         }
 
         async fn close(&self) -> Result<(), TransportError> {
+            self.close_calls.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
     }
 
-    /// One gate under test and the handles its assertions read.
+    /// One gate under test and the handles its assertions read. `close` is inert here, so a test
+    /// can still prove the permit was released after a failure the gate ends the session for.
     struct GateHarness {
         gate: Arc<SessionInvokeGate>,
         inbound: mpsc::UnboundedSender<Vec<u8>>,
-        finishes: Arc<AtomicUsize>,
         send_permits: Arc<Semaphore>,
+        fail_sends: Arc<AtomicBool>,
+        close_calls: Arc<AtomicUsize>,
     }
 
     impl GateHarness {
-        fn new(send_permits: usize) -> Self {
+        fn with_hook(send_permits: usize, hook: impl Fn() + Send + Sync + 'static) -> Self {
             let (inbound, inbound_rx) = mpsc::unbounded_channel();
-            let finishes = Arc::new(AtomicUsize::new(0));
             let send_permits = Arc::new(Semaphore::new(send_permits));
+            let fail_sends = Arc::new(AtomicBool::new(false));
+            let close_calls = Arc::new(AtomicUsize::new(0));
             let stub: Arc<dyn Transport> = Arc::new(StubTransport {
                 inbound: Mutex::new(inbound_rx),
                 send_permits: Arc::clone(&send_permits),
+                fail_sends: Arc::clone(&fail_sends),
+                close_calls: Arc::clone(&close_calls),
             });
-            let counted = Arc::clone(&finishes);
-            let gate = Arc::new(SessionInvokeGate::new(stub, move || {
-                counted.fetch_add(1, Ordering::SeqCst);
-            }));
             Self {
-                gate,
+                gate: Arc::new(SessionInvokeGate::new(stub, hook)),
                 inbound,
-                finishes,
                 send_permits,
+                fail_sends,
+                close_calls,
             }
         }
 
         fn enqueue(&self, envelope: Vec<u8>) {
             self.inbound.send(envelope).expect("inbound open");
         }
+    }
+
+    /// A completion hook that counts its calls, and the counter it increments.
+    fn counting_hook() -> (Arc<AtomicUsize>, impl Fn() + Send + Sync + 'static) {
+        let finishes = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&finishes);
+        (finishes, move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        })
     }
 
     fn frame(value: serde_json::Value) -> Vec<u8> {
@@ -1000,7 +1068,8 @@ mod tests {
     /// request state first (`standard-cohort.md` §3.4).
     #[tokio::test(flavor = "multi_thread")]
     async fn a_second_invoke_waits_for_the_first_response_send() {
-        let harness = GateHarness::new(64);
+        let (_, hook) = counting_hook();
+        let harness = GateHarness::with_hook(64, hook);
         harness.enqueue(invoke("r1"));
         assert_eq!(
             harness.gate.recv().await.expect("first invoke"),
@@ -1027,60 +1096,78 @@ mod tests {
     }
 
     /// The hook runs after the transport accepted the response and before the permit is released.
-    #[tokio::test(flavor = "multi_thread")]
+    ///
+    /// Deterministic: the hook signals that it is running and then parks, so while it is parked the
+    /// permit is provably still held and the next invoke cannot be admitted; releasing the hook is
+    /// the only thing that lets the send return and the next invoke proceed. Its own wait is
+    /// bounded, so a broken implementation fails the test instead of hanging the binary.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_completion_hook_runs_after_the_send_and_before_the_permit_is_released() {
-        let harness = GateHarness::new(0);
+        let finishes = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&finishes);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let harness = GateHarness::with_hook(0, move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            let _ = entered_tx.send(());
+            let released = release_rx.lock().expect("release lock");
+            let _ = released.recv_timeout(Duration::from_secs(10));
+        });
         harness.enqueue(invoke("r1"));
         harness.gate.recv().await.expect("first invoke");
 
+        harness.enqueue(invoke("r2"));
+        let mut waiting = {
+            let gate = Arc::clone(&harness.gate);
+            tokio::spawn(async move { gate.recv().await })
+        };
         let sending = {
             let gate = Arc::clone(&harness.gate);
             tokio::spawn(async move { gate.send(&response("r1")).await })
         };
+
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(
-            harness.finishes.load(Ordering::SeqCst),
+            finishes.load(Ordering::SeqCst),
             0,
-            "the send has not completed, so the request is not complete"
+            "the transport send has not returned, so the request is not complete"
         );
-        assert!(!sending.is_finished());
+        assert!(!sending.is_finished(), "the send is held in flight");
 
-        harness.enqueue(invoke("r2"));
-        let observed = {
-            let gate = Arc::clone(&harness.gate);
-            let finishes = Arc::clone(&harness.finishes);
-            tokio::spawn(async move {
-                let frame = gate.recv().await.expect("next invoke");
-                (frame, finishes.load(Ordering::SeqCst))
-            })
-        };
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(
-            !observed.is_finished(),
-            "the send is still in flight, so the next invoke still waits"
-        );
-
+        // Let the send through: it hands the frame to the transport, then runs the hook.
         harness.send_permits.add_permits(1);
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the hook runs after the send returns");
+        assert_eq!(finishes.load(Ordering::SeqCst), 1);
+        assert!(!sending.is_finished(), "the send waits for the hook");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut waiting)
+                .await
+                .is_err(),
+            "the next invoke cannot be admitted while the hook is parked and the permit is held"
+        );
+
+        release_tx.send(()).expect("release the hook");
         sending
             .await
             .expect("send task")
             .expect("the response is accepted");
-        let (frame, finished_at_acquire) = tokio::time::timeout(Duration::from_secs(2), observed)
+        let next = tokio::time::timeout(Duration::from_secs(5), waiting)
             .await
-            .expect("the permit is released once the send completes")
+            .expect("the permit is released once the hook returns")
             .expect("recv task");
-        assert_eq!(frame, invoke("r2"));
-        assert_eq!(
-            finished_at_acquire, 1,
-            "the hook ran before the permit was released"
-        );
+        assert_eq!(next.expect("second invoke"), invoke("r2"));
+        assert_eq!(finishes.load(Ordering::SeqCst), 1, "the hook ran once");
     }
 
     /// Hello, responses to this side's reverse invokes and unsolicited events never take, hold or
     /// release the permit, and a response to another correlation does not complete this request.
     #[tokio::test(flavor = "multi_thread")]
     async fn hello_reverse_responses_and_events_pass_without_the_permit() {
-        let harness = GateHarness::new(64);
+        let (finishes, hook) = counting_hook();
+        let harness = GateHarness::with_hook(64, hook);
         harness.enqueue(invoke("r1"));
         harness.gate.recv().await.expect("first invoke");
 
@@ -1101,7 +1188,7 @@ mod tests {
             assert_eq!(read, bytes);
         }
         assert_eq!(
-            harness.finishes.load(Ordering::SeqCst),
+            finishes.load(Ordering::SeqCst),
             0,
             "no non-invoke frame completes the request"
         );
@@ -1129,12 +1216,13 @@ mod tests {
     /// A refusal is a matching response: it completes the request and frees the permit.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_refusal_response_completes_the_request_too() {
-        let harness = GateHarness::new(64);
+        let (finishes, hook) = counting_hook();
+        let harness = GateHarness::with_hook(64, hook);
         harness.enqueue(invoke("r1"));
         harness.gate.recv().await.expect("invoke");
 
         harness.gate.send(&refusal("r1")).await.expect("refusal");
-        assert_eq!(harness.finishes.load(Ordering::SeqCst), 1);
+        assert_eq!(finishes.load(Ordering::SeqCst), 1);
 
         harness.enqueue(invoke("r2"));
         let next = tokio::time::timeout(Duration::from_secs(2), harness.gate.recv())
@@ -1144,11 +1232,192 @@ mod tests {
         assert_eq!(next, invoke("r2"));
     }
 
+    /// A request-shaped frame the responder can never answer ends the session instead of holding
+    /// the permit: `dispatch_invoke` needs string `session_id`, `request_id` and `op`, and both
+    /// response builders silently drop a frame whose `session_id` or `request_id` is not a string.
+    /// Without the close the next invoke would wait forever for a reply that cannot be sent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unanswerable_request_shapes_end_the_session() {
+        for (case, session_id, request_id, op) in [
+            (
+                "non-string session_id",
+                json!(7),
+                json!("r1"),
+                json!("port.knowledge.get"),
+            ),
+            (
+                "non-string request_id",
+                json!("session-1"),
+                json!(7),
+                json!("port.knowledge.get"),
+            ),
+            ("non-string op", json!("session-1"), json!("r1"), json!(7)),
+        ] {
+            let (finishes, hook) = counting_hook();
+            let harness = GateHarness::with_hook(64, hook);
+            harness.enqueue(frame(json!({
+                "session_id": session_id, "sequence": 1, "request_id": request_id,
+                "op": op, "payload": {},
+            })));
+            harness.enqueue(invoke("r2"));
+
+            match harness.gate.recv().await {
+                Err(TransportError::Closed) => {}
+                other => panic!("{case}: the session must end, not read {other:?}"),
+            }
+            assert_eq!(
+                harness.close_calls.load(Ordering::SeqCst),
+                1,
+                "{case}: the gate closes the connection"
+            );
+            assert_eq!(
+                finishes.load(Ordering::SeqCst),
+                0,
+                "{case}: nothing is admitted"
+            );
+            // No permit is stranded: the queued answerable invoke is read at once (the stub's
+            // close is inert here, which is what makes the released permit observable).
+            let next = tokio::time::timeout(Duration::from_secs(2), harness.gate.recv())
+                .await
+                .unwrap_or_else(|_| panic!("{case}: the next invoke is not stranded"))
+                .unwrap_or_else(|error| panic!("{case}: {error:?}"));
+            assert_eq!(next, invoke("r2"), "{case}");
+        }
+    }
+
+    /// A present non-numeric `sequence` is answerable: the pinned gate denies it and the refusal
+    /// echoes the `-1` sentinel, so it keeps normal refusal handling and releases the permit.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_non_numeric_sequence_is_answered_with_a_refusal() {
+        let (finishes, hook) = counting_hook();
+        let harness = GateHarness::with_hook(64, hook);
+        let malformed_sequence = frame(json!({
+            "session_id": "session-1", "sequence": "one", "request_id": "r1",
+            "op": "port.knowledge.get", "payload": {},
+        }));
+        harness.enqueue(malformed_sequence.clone());
+        assert_eq!(
+            harness
+                .gate
+                .recv()
+                .await
+                .expect("admitted for the deny branch"),
+            malformed_sequence
+        );
+        assert_eq!(
+            harness.close_calls.load(Ordering::SeqCst),
+            0,
+            "an answerable refusal does not end the session"
+        );
+
+        let denial = frame(json!({
+            "session_id": "session-1", "sequence": -1, "request_id": "r1",
+            "error": { "code": "invalid_sequence", "message": "not the next expected" },
+        }));
+        harness.gate.send(&denial).await.expect("the refusal send");
+        assert_eq!(
+            finishes.load(Ordering::SeqCst),
+            1,
+            "the refusal completes the request"
+        );
+
+        harness.enqueue(invoke("r2"));
+        let next = tokio::time::timeout(Duration::from_secs(2), harness.gate.recv())
+            .await
+            .expect("the refusal released the permit")
+            .expect("next invoke");
+        assert_eq!(next, invoke("r2"));
+    }
+
+    /// A matching response the transport refuses is terminal: the request is still completed, the
+    /// permit still released, and the session ends instead of silently dropping the reply.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_response_send_completes_the_request_and_ends_the_session() {
+        let (finishes, hook) = counting_hook();
+        let harness = GateHarness::with_hook(64, hook);
+        harness.enqueue(invoke("r1"));
+        harness.gate.recv().await.expect("invoke");
+        harness.fail_sends.store(true, Ordering::SeqCst);
+
+        let error = harness
+            .gate
+            .send(&response("r1"))
+            .await
+            .expect_err("the send is refused");
+        assert!(matches!(error, TransportError::Io(_)), "{error:?}");
+        assert_eq!(
+            finishes.load(Ordering::SeqCst),
+            1,
+            "the request is completed anyway"
+        );
+        assert_eq!(
+            harness.close_calls.load(Ordering::SeqCst),
+            1,
+            "the session ends"
+        );
+
+        harness.enqueue(invoke("r2"));
+        let next = tokio::time::timeout(Duration::from_secs(2), harness.gate.recv())
+            .await
+            .expect("the failed send released the permit")
+            .expect("next invoke");
+        assert_eq!(next, invoke("r2"));
+    }
+
+    /// The real transport refuses a frame above [`MAX_FRAME`] without closing the socket, so the
+    /// gate must be the one that ends the session — otherwise the peer would wait for a response
+    /// that was never written.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_oversized_response_ends_the_real_session() {
+        let (mut peer, accepted) = UnixStream::pair().expect("pair");
+        let transport = Arc::new(UnixSocketTransport::from_stream(accepted));
+        let finishes = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&finishes);
+        let gate = Arc::new(SessionInvokeGate::new(
+            Arc::clone(&transport) as Arc<dyn Transport>,
+            move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+            },
+        ));
+
+        let request = invoke("r1");
+        peer.write_all(&u32::try_from(request.len()).expect("len").to_be_bytes())
+            .await
+            .expect("prefix");
+        peer.write_all(&request).await.expect("body");
+        assert_eq!(gate.recv().await.expect("the request arrives"), request);
+
+        let oversized = frame(json!({
+            "session_id": "session-1", "sequence": 1, "request_id": "r1",
+            "payload": { "text": "x".repeat(MAX_FRAME as usize) },
+        }));
+        assert!(oversized.len() > MAX_FRAME as usize);
+        let error = gate
+            .send(&oversized)
+            .await
+            .expect_err("an oversized frame is refused");
+        assert!(
+            matches!(&error, TransportError::Io(message) if message.contains("nothing sent")),
+            "{error:?}"
+        );
+        assert_eq!(
+            finishes.load(Ordering::SeqCst),
+            1,
+            "the request is completed anyway"
+        );
+        tokio::time::timeout(Duration::from_secs(5), transport.closed())
+            .await
+            .expect("the gate ends the session the transport left established");
+        assert_peer_sees_eof(&mut peer).await;
+    }
+
     /// Each session owns its permit: one session's in-flight invoke never serializes another's.
     #[tokio::test(flavor = "multi_thread")]
     async fn different_sessions_hold_separate_permits() {
-        let first = GateHarness::new(64);
-        let second = GateHarness::new(64);
+        let (_, first_hook) = counting_hook();
+        let (_, second_hook) = counting_hook();
+        let first = GateHarness::with_hook(64, first_hook);
+        let second = GateHarness::with_hook(64, second_hook);
         first.enqueue(invoke("a1"));
         second.enqueue(invoke("b1"));
 
