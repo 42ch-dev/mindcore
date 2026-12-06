@@ -270,7 +270,7 @@ only by the conformance check. The test command is `npm test --prefix bindings/n
 Continuous integration runs the same suite: the `binding` step of the `rust` job in
 `.github/workflows/ci.yml` builds the addon with
 `cargo build --locked -p mindcore-binding`, installs the Node devDependencies with
-`npm install --prefix bindings/node --no-package-lock --no-audit --no-fund`, and
+`npm ci --prefix bindings/node --no-audit --no-fund`, and
 runs `npm test --prefix bindings/node`. Missing TypeScript or generated schemas
 fail the conformance case rather than skipping it.
 
