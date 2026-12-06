@@ -1,0 +1,1 @@
+{"spans":[{"handle":{"byte_range":{"end":178,"start":131},"byte_size":47,"digest":{"algorithm":"sha256","value":"f8a3e72f0a307d3c81b82387ef25af8dab7776623e40bd89898aeb742c59079b"},"entry_id":"v1:spc_standard:spec%2Estandard","label":"beta","revision":1,"section_id":"beta"},"text":"## beta {#beta kind=policy}\n\nsecond beta text\n\n"}]}

@@ -15,25 +15,28 @@
 //! always-advertised `recall_context` tool beside the capability they probe for a denial.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use ed25519_dalek::SigningKey;
 use serde_json::{json, Map, Number, Value};
+use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
-use mindcore_base::ids::SpaceId;
+use mindcore_base::boundary::CallerId;
+use mindcore_base::ids::{MindId, SpaceId};
 use mindcore_base::ir::MemorySpaceRow;
 use mindcore_base::knowledge::{KnowledgeScope, ADOPTION_FAULT, SERVED_REVISION_BOUND};
 use mindcore_knowledge::standard_id::encode as encode_id;
+use mindcore_knowledge::CanonicalCompiler;
 use mindcore_runtime::tools::{
     ABSORB, DELIBERATE, READ_COGNITION, READ_CONTAINER_VIEW, RECALL_CONTEXT,
 };
 use mindcore_runtime::{
     AdoptionRoute, MindProviders, MindcoreServe, MindcoreSurface, ServeFaces, ToolRegistration,
 };
-use mindcore_spi::knowledge::{DocumentRef, DocumentStore, StageRequest};
+use mindcore_spi::knowledge::{Compiler, DocumentRef, DocumentStore, StageRequest};
 use mindcore_spi::{
     CognitiveTaskKind, Embedder, EmbeddingIdentity, PolicyDecision, PolicyHook, Reasoner,
     SettlementDraft, SpiError, StructuredReasonRequest,
@@ -41,6 +44,7 @@ use mindcore_spi::{
 use mindcore_spoke::entry::catchup::catch_up_collection;
 use mindcore_spoke::entry::TenantRepos;
 use mindcore_spoke::{MemoryAdapter, MemoryStage, ServedMemory, TransferService};
+use mindcore_sqlite::minds::{knowledge_collection_of, CreateMind};
 use mindcore_sqlite::{
     write_entry, MindStore, ScopedKnowledgeStore, SqliteMemoryRepository, TenantAuthorities,
 };
@@ -55,6 +59,7 @@ use spoke_operations::{
     spoke_ok, spoke_reject, validate_judgment, AdoptionPort, HistoryPort, KnowledgeEntryPort,
     KnowledgeQueryPort, MemoryPort, ScopeQueryPort, SpokeReject, SpokeRejectCode, SpokeResult,
 };
+use spoke_schemas::data::knowledge_view::KnowledgeViewEntryLayersItem;
 use spoke_schemas::host_capability_manifest::ToolDescriptor;
 use spoke_schemas::integers::SCHEMA_VERSION_MAX;
 use spoke_schemas::knowledge_entry::{
@@ -62,9 +67,9 @@ use spoke_schemas::knowledge_entry::{
     KnowledgeEntryModulesKey, KnowledgeEntryModulesValue, KnowledgeEntryOwner,
 };
 use spoke_schemas::{
-    HostCapabilityManifest, KnowledgeAdoptRequest, KnowledgeEntry, KnowledgeHydrateRequest,
-    KnowledgeViewRequest, MemoryGrantsListRequest, MemoryGrantsListResponse, MemoryRecallRequest,
-    Principal, Scope,
+    HostCapabilityManifest, HydrationHandle, KnowledgeAdoptRequest, KnowledgeEntry,
+    KnowledgeHydrateRequest, KnowledgeHydrateResponse, KnowledgeViewEntry, KnowledgeViewRequest,
+    MemoryGrantsListRequest, MemoryGrantsListResponse, MemoryRecallRequest, Principal, Scope,
 };
 
 const SCOPE_ID: &str = "spoke-scope-001";
@@ -425,6 +430,27 @@ impl Fixture {
         {
             panic!("the projection walk: {reject:?}");
         }
+    }
+
+    /// One Mind created through the production registry path, so its carrier keeps
+    /// `entry_type "character"` and the create's own default grant admits the fixture principal.
+    async fn create_standard_mind(&self, mind: &str) -> MindId {
+        let id = MindId::new(mind);
+        let mut tx = self.store.pool().begin().await.expect("begin the Mind");
+        expect_ok(
+            mindcore_sqlite::minds::create(
+                &mut tx,
+                &CreateMind {
+                    mind_id: Some(id.clone()),
+                    display_name: Some("standard".to_string()),
+                    owner: CallerId::new(PRINCIPAL),
+                },
+            )
+            .await,
+            "the production Mind",
+        );
+        tx.commit().await.expect("commit the Mind");
+        id
     }
 
     /// Seed one extra Mind-shaped space: its registry row, collection, carrier row and read grant.
@@ -6971,6 +6997,39 @@ async fn a_negotiated_connection_retires_the_primary_carriers_and_an_old_client_
         Some("VIEW_CARRIER_RETIRED")
     );
 
+    // A present empty retired member retires by presence, never by content, on both operations.
+    for member in ["view_levels", "span_handles"] {
+        let empty = request_scope(SPACE, Some(json!({ "mindcore": { (member): [] } })));
+        let listed = expect_reject(
+            KnowledgeQueryPort::list_knowledge_entries(&*negotiating.adapter, &empty).await,
+            "a negotiating peer's empty retired member list",
+        );
+        assert_eq!(
+            listed
+                .details
+                .as_ref()
+                .and_then(|details| details.get("reason"))
+                .and_then(Value::as_str),
+            Some("VIEW_CARRIER_RETIRED"),
+            "{member}: {listed:?}"
+        );
+        let got = expect_reject(
+            negotiating
+                .adapter
+                .get_knowledge_entry_in_scope(CARRIER, Some(&empty))
+                .await,
+            "a negotiating peer's empty retired member get",
+        );
+        assert_eq!(
+            got.details
+                .as_ref()
+                .and_then(|details| details.get("reason"))
+                .and_then(Value::as_str),
+            Some("VIEW_CARRIER_RETIRED"),
+            "{member}: {got:?}"
+        );
+    }
+
     // R2: the collection-qualified layered read stays on the extension path even on this
     // negotiating connection; it reaches the M24 named refusal, never retirement.
     let qualified = request_scope(
@@ -7006,6 +7065,15 @@ async fn a_negotiated_connection_retires_the_primary_carriers_and_an_old_client_
     assert!(
         !served.is_empty(),
         "the old-client extension path is unchanged"
+    );
+    let old_client_empty = request_scope(SPACE, Some(json!({ "mindcore": { "view_levels": [] } })));
+    let served = expect_ok(
+        KnowledgeQueryPort::list_knowledge_entries(&*old_client.adapter, &old_client_empty).await,
+        "an old client's empty primary view carrier",
+    );
+    assert!(
+        !served.is_empty(),
+        "without negotiation the empty member keeps the extension path"
     );
 }
 
@@ -10316,9 +10384,6 @@ async fn v33_signed_responder_list_order_and_carrier_inclusion() {
 // answer envelope's `payload` member (a port answer) or its `error` member (a tool refusal); the
 // variable envelope members — request id, sequence, session id and signature — are excluded.
 // V17's golden is the raw feature-array slice from the signed hello, never a re-serialization.
-// V34 is driven at the split port the wire put delegates to, below SPOKE 0.20's responder
-// pre-read, so the gate's per-document fence is the answer; its volatile Git commit id is
-// excluded like the envelope's own variable members.
 // The recorder that produced the files is retained under
 // `.mstar/sdd/m25-s10-standard-cohort/evidence/retained-row-recorder/`.
 // ---------------------------------------------------------------------------------------------
@@ -10465,10 +10530,15 @@ fn m25_raw_features(frame: &[u8]) -> Vec<u8> {
     panic!("the features array closes");
 }
 
+/// One retained fixture's bytes, by name.
+fn m25_golden(name: &str) -> Vec<u8> {
+    std::fs::read(std::path::Path::new(M25_CONFORMANCE).join(name))
+        .unwrap_or_else(|error| panic!("read the {name} fixture: {error}"))
+}
+
 /// One answer must equal the retained `1a036ae` fixture byte for byte.
 fn m25_assert_golden(name: &str, answer: &[u8], context: &str) {
-    let expected = std::fs::read(std::path::Path::new(M25_CONFORMANCE).join(name))
-        .unwrap_or_else(|error| panic!("read the {name} fixture: {error}"));
+    let expected = m25_golden(name);
     assert!(
         answer == expected,
         "{context} moved off the 1a036ae bytes\n  recorded: {}\n  fixture:   {}",
@@ -10674,72 +10744,6 @@ fn m25_strip_receipt_commits(mut body: Vec<u8>) -> Vec<u8> {
     body
 }
 
-/// Publish one document into a collection and write its disclosure record.
-async fn m25_publish_document(fixture: &Fixture, collection: &str, entry_id: &str, body: &str) {
-    let repos = TenantRepos::new(Arc::clone(&fixture.tenants));
-    let store = match repos.for_tenant(TENANT).await {
-        SpokeResult::Ok(store) => store,
-        SpokeResult::Reject(reject) => panic!("tenant repository: {reject:?}"),
-    };
-    let document = mindcore_spi::knowledge::DocumentRef {
-        collection: collection.to_owned(),
-        entry_id: entry_id.to_owned(),
-    };
-    let attempt = mindcore_spi::knowledge::DocumentStore::begin_attempt(store.as_ref())
-        .await
-        .expect("an attempt");
-    let staged = mindcore_spi::knowledge::DocumentStore::stage(
-        store.as_ref(),
-        mindcore_spi::knowledge::StageRequest {
-            document: &document,
-            path: &format!("docs/{entry_id}.md"),
-            bytes: body.as_bytes(),
-            expected_base: None,
-            attempt: &attempt,
-        },
-    )
-    .await
-    .expect("a staged document");
-    mindcore_spi::knowledge::DocumentStore::publish(store.as_ref(), &attempt, &staged)
-        .await
-        .expect("a published head");
-    let pool = fixture.store.pool();
-    let mut tx = pool.begin().await.expect("begin the row");
-    match mindcore_sqlite::write_entry(
-        &mut tx,
-        collection,
-        KnowledgeEntry {
-            adoption_anchor: None,
-            body: Default::default(),
-            canonical_name: entry_id.try_into().expect("a non-empty canonical name"),
-            created_at: None,
-            disclosure: None,
-            entry_id: entry_id.to_owned(),
-            entry_type: "spec".to_owned(),
-            extensions: Default::default(),
-            modules: Default::default(),
-            owner: None,
-            revision: None,
-            schema_version: std::num::NonZeroU64::new(1).expect("non-zero schema"),
-            source_anchor: None,
-            status: "confirmed".to_owned(),
-            updated_at: None,
-        },
-        None,
-    )
-    .await
-    {
-        SpokeResult::Ok(_) => {}
-        SpokeResult::Reject(reject) => panic!("the disclosure record: {reject:?}"),
-    }
-    tx.commit().await.expect("commit the disclosure row");
-    if let SpokeResult::Reject(reject) =
-        mindcore_spoke::entry::catchup::catch_up_collection(&pool, store.as_ref(), collection).await
-    {
-        panic!("the projection walk: {reject:?}");
-    }
-}
-
 /// One document write through the served gate: the claim the delete and fence vectors move.
 fn m25_gate_document(entry_id: &str, request_id: &str, bytes: &str) -> KnowledgeEntry {
     serde_json::from_value(json!({
@@ -10772,8 +10776,12 @@ async fn the_retained_rows_keep_their_frozen_1a036ae_bytes() {
     fixture
         .grant_in_second("grt_p12", M25_P12, &["knowledge_read"])
         .await;
-    m25_publish_document(&fixture, COLLECTION, "spec.brief", M25_PRIMARY_BODY).await;
-    m25_publish_document(&fixture, M25_SHARED, "spec.brief", M25_SHARED_BODY).await;
+    fixture
+        .publish_document(COLLECTION, "spec.brief", M25_PRIMARY_BODY)
+        .await;
+    fixture
+        .publish_document(M25_SHARED, "spec.brief", M25_SHARED_BODY)
+        .await;
     sqlx::query("INSERT INTO shared_collection_access (collection, space_id) VALUES (?, ?)")
         .bind(M25_SHARED)
         .bind(SPACE)
@@ -11301,4 +11309,567 @@ async fn the_write_gate_names_both_versions_of_the_document_fence() {
         "the sibling's version-two write",
     );
     assert_eq!(sibling.revision, Some(2));
+}
+
+// ---------------------------------------------------------------------------------------------
+// M25 QC fix T4 — the standard view and hydration vectors over the signed responder.
+//
+// The Mind is created through the production registry path, so its carrier keeps the
+// `character` entry type the standard view serves. Every expected answer is an independent
+// fixture under `crates/mindcore-spoke/tests/fixtures/m25/conformance/`, taken from this
+// responder's own `payload` bytes: no test builds the expected bytes by serializing a typed
+// value it also asserts on.
+// ---------------------------------------------------------------------------------------------
+
+const STANDARD_MIND: &str = "spc_standard";
+const STANDARD_DOC: &str = "spec.standard";
+const STANDARD_BODY: &str = "---\ncanonical_path: docs/standard.md\nsummary: the standard brief\n---\n\n# Standard\n\n## alpha {#alpha kind=policy}\n\nfirst alpha text\n\n## beta {#beta kind=policy}\n\nsecond beta text\n\n## gamma {#gamma kind=policy}\n\nthird gamma text\n";
+
+/// The knowledge face's two flags plus the standard view: a standard request declares the view.
+const STANDARD_CAPABILITIES: [&str; 3] = [
+    "spoke-knowledge",
+    "spoke-knowledge-scoped",
+    "spoke-knowledge-view",
+];
+
+/// One signed standard session over a production-created Mind whose carrier keeps `character`.
+struct StandardSession {
+    session: Session,
+    /// The served surface's engine: it outlives the session it composed.
+    _serve: MindcoreServe,
+    _dir: TempDir,
+}
+
+async fn standard_session() -> StandardSession {
+    let fixture = Fixture::open().await;
+    let mind = fixture.create_standard_mind(STANDARD_MIND).await;
+    fixture
+        .publish_document(&knowledge_collection_of(&mind), STANDARD_DOC, STANDARD_BODY)
+        .await;
+    let (dir, serve) = fixture.serve();
+    let surface = knowledge_surface(&serve, principal_admission()).await;
+    let session = connect(&surface, &STANDARD_CAPABILITIES).await;
+    // The handshake's own frames precede the answer; every fixture is the answer alone.
+    session.wire.drain();
+    session.wire.drain_sent();
+    StandardSession {
+        session,
+        _serve: serve,
+        _dir: dir,
+    }
+}
+
+fn standard_view(layers: &[&str]) -> KnowledgeViewRequest {
+    serde_json::from_value(json!({ "layers": layers })).expect("view JSON matches the schema")
+}
+
+fn standard_scope() -> Scope {
+    request_scope(STANDARD_MIND, None)
+}
+
+fn standard_ids(entries: &[KnowledgeViewEntry]) -> Vec<&str> {
+    entries
+        .iter()
+        .map(|entry| entry.entry_id.as_str())
+        .collect()
+}
+
+fn standard_item<'a>(entries: &'a [KnowledgeViewEntry], entry_id: &str) -> &'a KnowledgeViewEntry {
+    entries
+        .iter()
+        .find(|entry| entry.entry_id == entry_id)
+        .unwrap_or_else(|| panic!("the standard item {entry_id}"))
+}
+
+fn hydrate_request(handles: Vec<HydrationHandle>) -> KnowledgeHydrateRequest {
+    serde_json::from_value(json!({ "handles": handles })).expect("hydrate request JSON")
+}
+
+/// The document's sections as the compiler reads them: id and exact UTF-8 span text.
+fn compiled_sections(body: &str) -> Vec<(String, String)> {
+    let compilation = CanonicalCompiler
+        .compile(body.as_bytes())
+        .expect("the fixture document compiles");
+    compilation
+        .sections
+        .iter()
+        .map(|section| {
+            (
+                section.id.clone(),
+                String::from_utf8(body.as_bytes()[section.span.clone()].to_vec())
+                    .expect("the fixture sections are UTF-8"),
+            )
+        })
+        .collect()
+}
+
+/// The sha256 hex the standard handle's digest carries: the exact section-byte hash.
+fn sha256_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// The issued handles of the standard document, in outline order.
+fn document_handles(entries: &[KnowledgeViewEntry]) -> Vec<HydrationHandle> {
+    standard_item(entries, &v1(STANDARD_MIND, STANDARD_DOC))
+        .outline
+        .clone()
+        .expect("the document outline")
+}
+
+/// V1: the signed l0 list is the carrier and one document card under v1 ids, ASCII ordered, with
+/// no outline; its payload equals the committed fixture.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_signed_l0_list_matches_the_standard_golden() {
+    let standard = standard_session().await;
+    let entries = expect_ok(
+        standard
+            .session
+            .adapter
+            .list_knowledge_entries_view(&standard_scope(), standard_view(&["l0"]))
+            .await,
+        "V1's signed l0 list",
+    );
+    let payload = take_answer_payload(&standard.session, "V1's l0 list");
+    m25_assert_golden("v1-standard-l0-list.json", &payload, "V1's l0 list");
+
+    let carrier = v1(STANDARD_MIND, mindcore_sqlite::minds::CARRIER_ENTRY_ID);
+    assert_eq!(
+        standard_ids(&entries),
+        vec![carrier.as_str(), v1(STANDARD_MIND, STANDARD_DOC).as_str()],
+        "V1: the carrier and the document card, sorted by v1 id"
+    );
+    for entry in &entries {
+        assert_eq!(
+            entry.layers,
+            vec![KnowledgeViewEntryLayersItem::L0],
+            "V1: an l0 item"
+        );
+        assert!(entry.outline.is_none(), "V1: l0 carries no outline");
+    }
+    assert_eq!(
+        standard_item(&entries, &carrier).entry_type,
+        "character",
+        "V1: the production carrier keeps its entry type"
+    );
+}
+
+/// V2: the signed l0+l1 list decodes, every handle carries the real section-byte sha256 and the
+/// pinned coordinates, and its payload equals the committed fixture.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_signed_l1_list_decodes_and_reencodes_the_standard_golden() {
+    let standard = standard_session().await;
+    let entries = expect_ok(
+        standard
+            .session
+            .adapter
+            .list_knowledge_entries_view(&standard_scope(), standard_view(&["l0", "l1"]))
+            .await,
+        "V2's signed l0+l1 list",
+    );
+    let payload = take_answer_payload(&standard.session, "V2's l0+l1 list");
+    m25_assert_golden("v2-standard-l1-list.json", &payload, "V2's l0+l1 list");
+
+    let document_id = v1(STANDARD_MIND, STANDARD_DOC);
+    let sections = compiled_sections(STANDARD_BODY);
+    let document = standard_item(&entries, &document_id);
+    assert_eq!(
+        document.layers,
+        vec![
+            KnowledgeViewEntryLayersItem::L0,
+            KnowledgeViewEntryLayersItem::L1
+        ]
+    );
+    assert_eq!(document.revision, 1);
+    assert_eq!(document.summary.as_deref(), Some("the standard brief"));
+    let outline = document.outline.as_ref().expect("V2's outline");
+    assert_eq!(outline.len(), sections.len(), "one handle per section");
+    for (handle, (section_id, text)) in outline.iter().zip(sections.iter()) {
+        assert_eq!(handle.entry_id, document_id);
+        assert_eq!(handle.section_id.as_str(), section_id.as_str());
+        assert_eq!(handle.revision, 1);
+        assert!(!handle.label.as_str().is_empty(), "the navigation text");
+        assert_eq!(
+            handle.byte_size as usize,
+            text.len(),
+            "the handle's UTF-8 length"
+        );
+        let range = handle
+            .byte_range
+            .as_ref()
+            .expect("a standard handle carries its byte range");
+        assert_eq!(range.end - range.start, handle.byte_size);
+        assert_eq!(
+            &STANDARD_BODY.as_bytes()[usize::try_from(range.start).expect("a non-negative start")
+                ..usize::try_from(range.end).expect("a non-negative end")],
+            text.as_bytes(),
+            "the pinned range is the exact section bytes"
+        );
+        let digest = handle
+            .digest
+            .as_ref()
+            .expect("a standard handle carries a digest");
+        assert_eq!(
+            serde_json::to_value(&digest.algorithm).expect("serializes"),
+            json!("sha256")
+        );
+        assert_eq!(
+            digest.value.as_str(),
+            sha256_hex(text.as_bytes()),
+            "the digest is the real section-byte sha256"
+        );
+    }
+    let carrier = standard_item(
+        &entries,
+        &v1(STANDARD_MIND, mindcore_sqlite::minds::CARRIER_ENTRY_ID),
+    );
+    assert_eq!(
+        carrier.outline.as_ref().map(Vec::len),
+        Some(0),
+        "an entry with no sections carries an explicit empty outline"
+    );
+}
+
+/// V3: the signed standard get equals the l1 list's item for the same document, and its payload
+/// equals the committed fixture.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_signed_document_get_matches_the_l1_list_item() {
+    let standard = standard_session().await;
+    let entries = expect_ok(
+        standard
+            .session
+            .adapter
+            .list_knowledge_entries_view(&standard_scope(), standard_view(&["l0", "l1"]))
+            .await,
+        "V3's list",
+    );
+    take_answer_payload(&standard.session, "V3's list");
+
+    let document_id = v1(STANDARD_MIND, STANDARD_DOC);
+    let get = expect_ok(
+        standard
+            .session
+            .adapter
+            .get_knowledge_entry_view(
+                &document_id,
+                standard_view(&["l1"]),
+                Some(&standard_scope()),
+            )
+            .await,
+        "V3's signed get",
+    );
+    let payload = take_answer_payload(&standard.session, "V3's document get");
+    m25_assert_golden(
+        "v3-standard-document-get.json",
+        &payload,
+        "V3's document get",
+    );
+    assert_eq!(get.entry_id, document_id);
+    assert_eq!(
+        serde_json::to_value(&get).expect("serializes"),
+        serde_json::to_value(standard_item(&entries, &document_id)).expect("serializes"),
+        "V3: the get equals the list's item"
+    );
+}
+
+/// V4: hydration echoes every issued handle member and the exact pinned section text; its payload
+/// equals the committed fixture.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_signed_hydrate_echoes_the_issued_handle_and_text() {
+    let standard = standard_session().await;
+    let entries = expect_ok(
+        standard
+            .session
+            .adapter
+            .list_knowledge_entries_view(&standard_scope(), standard_view(&["l0", "l1"]))
+            .await,
+        "V4's issued list",
+    );
+    take_answer_payload(&standard.session, "V4's issued list");
+
+    let handle = document_handles(&entries)[1].clone();
+    let response = expect_ok(
+        standard
+            .session
+            .adapter
+            .hydrate_knowledge(&hydrate_request(vec![handle.clone()]))
+            .await,
+        "V4's hydrate",
+    );
+    let payload = take_answer_payload(&standard.session, "V4's hydrate");
+    m25_assert_golden("v4-standard-hydrate.json", &payload, "V4's hydrate");
+
+    assert_eq!(response.spans.len(), 1);
+    assert_eq!(
+        serde_json::to_value(&response.spans[0].handle).expect("serializes"),
+        serde_json::to_value(&handle).expect("serializes"),
+        "V4: every handle member is echoed"
+    );
+    assert_eq!(
+        response.spans[0].text,
+        compiled_sections(STANDARD_BODY)[1].1,
+        "V4: the exact pinned section text"
+    );
+}
+
+/// V5: a canonical v1 id the session never issued succeeds with `spans: []`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_signed_unissued_v1_handle_answers_empty_spans() {
+    let standard = standard_session().await;
+    let entries = expect_ok(
+        standard
+            .session
+            .adapter
+            .list_knowledge_entries_view(&standard_scope(), standard_view(&["l0", "l1"]))
+            .await,
+        "V5's issued list",
+    );
+    take_answer_payload(&standard.session, "V5's issued list");
+
+    let mut unissued = document_handles(&entries)[1].clone();
+    unissued.entry_id = v1(STANDARD_MIND, "absent");
+    let response = expect_ok(
+        standard
+            .session
+            .adapter
+            .hydrate_knowledge(&hydrate_request(vec![unissued]))
+            .await,
+        "V5's unissued handle",
+    );
+    assert!(
+        response.spans.is_empty(),
+        "V5: an unissued handle is the standard's one generic absence"
+    );
+}
+
+/// V6: the empty set and 1001 distinct handles are `INVALID_INPUT` naming `handles`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_signed_empty_or_over_limit_handle_set_is_invalid_input() {
+    let standard = standard_session().await;
+    let entries = expect_ok(
+        standard
+            .session
+            .adapter
+            .list_knowledge_entries_view(&standard_scope(), standard_view(&["l0", "l1"]))
+            .await,
+        "V6's issued list",
+    );
+    take_answer_payload(&standard.session, "V6's issued list");
+    let issued = document_handles(&entries)[1].clone();
+
+    let over_limit: Vec<HydrationHandle> = (0..1001)
+        .map(|index| {
+            let mut handle = issued.clone();
+            handle.entry_id = v1(STANDARD_MIND, &format!("absent-{index}"));
+            handle
+        })
+        .collect();
+    for (handles, context) in [
+        (Vec::new(), "V6's empty handle set"),
+        (over_limit, "V6's 1001 handles"),
+    ] {
+        let reject = expect_reject(
+            standard
+                .session
+                .adapter
+                .hydrate_knowledge(&hydrate_request(handles))
+                .await,
+            context,
+        );
+        standard.session.wire.drain();
+        assert_eq!(reject.code, SpokeRejectCode::InvalidInput, "{context}");
+        assert_eq!(
+            reject
+                .details
+                .as_ref()
+                .and_then(|details| details.get("field")),
+            Some(&json!("handles")),
+            "{context}"
+        );
+    }
+}
+
+/// V22: the production `character` carrier's own get carries a v1 id and an empty outline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_signed_carrier_get_has_an_empty_outline() {
+    let standard = standard_session().await;
+    let carrier_id = v1(STANDARD_MIND, mindcore_sqlite::minds::CARRIER_ENTRY_ID);
+    let carrier = expect_ok(
+        standard
+            .session
+            .adapter
+            .get_knowledge_entry_view(
+                &carrier_id,
+                standard_view(&["l0", "l1"]),
+                Some(&standard_scope()),
+            )
+            .await,
+        "V22's carrier get",
+    );
+    take_answer_payload(&standard.session, "V22's carrier get");
+    assert_eq!(carrier.entry_id, carrier_id);
+    assert_eq!(carrier.entry_type, "character");
+    assert_eq!(
+        carrier.layers,
+        vec![
+            KnowledgeViewEntryLayersItem::L0,
+            KnowledgeViewEntryLayersItem::L1
+        ],
+        "V22: the declared layers are canonical, l1 includes l0"
+    );
+    assert_eq!(
+        carrier.outline.as_ref().map(Vec::len),
+        Some(0),
+        "V22: a section-less carrier carries an explicit empty outline"
+    );
+    assert_eq!(carrier.revision, 1);
+}
+
+/// V18: a peer that did not negotiate `spoke-knowledge-view` gets the pinned denial before the
+/// ports probe, admission or any provider call, and no `details`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unnegotiated_standard_view_gets_the_pinned_capability_denial() {
+    let fixture = Fixture::open().await;
+    let mind = fixture.create_standard_mind(STANDARD_MIND).await;
+    fixture
+        .publish_document(&knowledge_collection_of(&mind), STANDARD_DOC, STANDARD_BODY)
+        .await;
+    let (_dir, serve) = fixture.serve();
+    // The knowledge face is composed, so the answer is `capability_missing`, never
+    // `capability_port_missing`; every entry into its serve path counts here.
+    let probes = Arc::new(AtomicUsize::new(0));
+    let mut serve_faces = faces(
+        hello("runtime", &KNOWLEDGE_CAPABILITIES),
+        None,
+        MindProviders::default(),
+    );
+    serve_faces.knowledge = true;
+    serve_faces.principals = counting_admission(Arc::clone(&probes));
+    let surface = surface(&serve, serve_faces).await;
+    assert!(
+        surface
+            .ports_for_session("1733020800000000000-1")
+            .await
+            .as_scoped_knowledge()
+            .is_some(),
+        "V18: the knowledge face is composed"
+    );
+
+    let (client, session_id) = raw_wire::open_raw_session(&surface, &KNOWLEDGE_CAPABILITIES).await;
+    let answer = raw_wire::invoke(
+        &client,
+        &session_id,
+        0,
+        "port.scope.list_knowledge_entries",
+        json!({
+            "scope": { "scope_id": STANDARD_MIND },
+            "knowledge_view": { "layers": ["l0"] },
+        }),
+    )
+    .await;
+    assert_eq!(
+        answer.get("error").and_then(|error| error.get("code")),
+        Some(&json!("capability_missing")),
+        "V18: the pinned wire code: {answer}"
+    );
+    assert_eq!(
+        answer
+            .get("error")
+            .and_then(|error| error.get("message"))
+            .and_then(Value::as_str),
+        Some("op port.scope.list_knowledge_entries requires capability spoke-knowledge-view for its declared knowledge_view"),
+        "V18: the pinned message: {answer}"
+    );
+    assert!(
+        answer
+            .get("error")
+            .and_then(|error| error.get("details"))
+            .is_none(),
+        "V18: the denial carries no details: {answer}"
+    );
+    assert_eq!(
+        answer
+            .get("error")
+            .and_then(|error| error.get("extensions")),
+        Some(&json!({})),
+        "V18: the signed error envelope's extensions: {answer}"
+    );
+    assert_eq!(
+        probes.load(Ordering::SeqCst),
+        0,
+        "V18: no provider call reached admission or the store"
+    );
+}
+
+/// The admission V18's session is offered: it counts every entry into the knowledge serve path, so
+/// the denial's own answer proves nothing downstream of the capability gate ran.
+fn counting_admission(probes: Arc<AtomicUsize>) -> MemoryAdmission {
+    let peer = raw_wire::dialer_peer_id();
+    Arc::new(move |peered: &str| {
+        probes.fetch_add(1, Ordering::SeqCst);
+        match peered == peer {
+            true => spoke_ok(principal()),
+            false => spoke_reject(
+                SpokeRejectCode::NotAuthorized,
+                format!("peer {peered} holds no workflow admission"),
+                None,
+            ),
+        }
+    })
+}
+
+/// V1–V4 as generated DTOs: each committed golden decodes with the pinned Rust types, re-encodes
+/// and compares byte for byte. The input is the committed bytes, never a value the test typed.
+#[test]
+fn standard_view_golden_round_trips_through_generated_types() {
+    let l0 = m25_golden("v1-standard-l0-list.json");
+    let entries: Vec<KnowledgeViewEntry> =
+        serde_json::from_slice(&l0).expect("V1's golden decodes as KnowledgeViewEntry");
+    assert_eq!(entries.len(), 2, "V1's two items");
+    assert_eq!(
+        serde_json::to_vec(&entries).expect("V1 re-encodes"),
+        l0,
+        "V1's golden re-encodes byte for byte"
+    );
+
+    let l1 = m25_golden("v2-standard-l1-list.json");
+    let entries: Vec<KnowledgeViewEntry> =
+        serde_json::from_slice(&l1).expect("V2's golden decodes as KnowledgeViewEntry");
+    assert_eq!(
+        document_handles(&entries).len(),
+        compiled_sections(STANDARD_BODY).len(),
+        "V2 carries one handle per section"
+    );
+    assert_eq!(
+        serde_json::to_vec(&entries).expect("V2 re-encodes"),
+        l1,
+        "V2's golden re-encodes byte for byte"
+    );
+
+    let get = m25_golden("v3-standard-document-get.json");
+    let entry: KnowledgeViewEntry =
+        serde_json::from_slice(&get).expect("V3's golden decodes as KnowledgeViewEntry");
+    assert_eq!(entry.entry_id, v1(STANDARD_MIND, STANDARD_DOC));
+    assert_eq!(
+        serde_json::to_vec(&entry).expect("V3 re-encodes"),
+        get,
+        "V3's golden re-encodes byte for byte"
+    );
+
+    let hydrated = m25_golden("v4-standard-hydrate.json");
+    let response: KnowledgeHydrateResponse =
+        serde_json::from_slice(&hydrated).expect("V4's golden decodes as KnowledgeHydrateResponse");
+    assert_eq!(response.spans.len(), 1, "V4's one span");
+    assert_eq!(
+        response.spans[0].text,
+        compiled_sections(STANDARD_BODY)[1].1,
+        "V4's golden carries the pinned section text"
+    );
+    assert_eq!(
+        serde_json::to_vec(&response).expect("V4 re-encodes"),
+        hydrated,
+        "V4's golden re-encodes byte for byte"
+    );
 }

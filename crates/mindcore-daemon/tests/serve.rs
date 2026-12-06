@@ -10,29 +10,41 @@
 //! Both keys are throwaway seeds written here, never committed material: the daemon's seed file
 //! holds the responder's, and the config's `[peers]` row holds the dialer's public key.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ed25519_dalek::SigningKey;
-use serde_json::json;
+use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio::net::UnixStream;
+use tokio::sync::{mpsc, Notify};
 
 use mindcore_base::boundary::CallerId;
 use mindcore_base::ids::MindId;
-use mindcore_daemon::transport::UnixSocketTransport;
+use mindcore_daemon::transport::{SessionInvokeGate, UnixSocketTransport};
 use mindcore_runtime::minds::{self, CreateMind};
-use mindcore_runtime::Mind;
-use mindcore_sqlite::MindStore;
+use mindcore_runtime::{Mind, MindProviders, MindcoreServe, ServeFaces, SessionPorts};
+use mindcore_spi::knowledge::{DocumentRef, DocumentStore, StageRequest};
+use mindcore_spoke::entry::catchup::catch_up_collection;
+use mindcore_spoke::entry::TenantRepos;
+use mindcore_sqlite::minds::{knowledge_collection_of, CARRIER_ENTRY_ID};
+use mindcore_sqlite::{write_entry, MindStore, TenantAuthorities};
 use spoke_connect::core::derive_peer_id_from_ed25519_pubkey;
 use spoke_connect::remote::{
-    connect_remote_adapter, RemoteAdapter, RemoteAdapterOptions, RemoteIdentity,
+    connect_remote_adapter, connect_responder, ConnectResponder, ConnectResponderOptions,
+    MemoryAdmission, RemoteAdapter, RemoteAdapterOptions, RemoteIdentity,
+    RemoteScopedKnowledgeFace, RemoteServePorts, Transport, TransportError,
 };
-use spoke_operations::SpokeResult;
+use spoke_operations::{
+    spoke_ok, spoke_reject, KnowledgeQueryPort, KnowledgeViewPort, ScopedKnowledgePort,
+    SpokeRejectCode, SpokeResult,
+};
 use spoke_schemas::knowledge_entry::{KnowledgeEntryBody, KnowledgeEntryCanonicalName};
-use spoke_schemas::{HostCapabilityManifest, KnowledgeEntry, Scope};
+use spoke_schemas::{HostCapabilityManifest, KnowledgeEntry, KnowledgeViewRequest, Scope};
 
 const STORE_FILE: &str = "mind.db";
 const SOCKET_FILE: &str = "mind.sock";
@@ -45,12 +57,24 @@ const PRINCIPAL: &str = "prn_serve";
 const TENANT: &str = "acme";
 const ENTRY_ID: &str = "ke_north_gate";
 const SUMMARY: &str = "the north gate is shut after dusk";
+/// The published document the standard view serves beside the stored note.
+const DOC_ENTRY: &str = "spec.standard";
+const DOC_SUMMARY: &str = "the standard brief";
+const DOC_BODY: &str = "---\ncanonical_path: docs/standard.md\nsummary: the standard brief\n---\n\n# Standard\n\n## alpha {#alpha kind=policy}\n\nfirst alpha text\n\n## beta {#beta kind=policy}\n\nsecond beta text\n";
+/// The document's two `##` sections: the standard outline has one handle per section.
+const DOC_SECTIONS: usize = 2;
 
 const DIALER_SEED: [u8; 32] = [0x42u8; 32];
 const RESPONDER_SEED: [u8; 32] = [0xA7u8; 32];
 
 /// The knowledge face's two flags: a scoped get is negotiated, so the dialer claims both.
 const KNOWLEDGE_CAPABILITIES: [&str; 2] = ["spoke-knowledge", "spoke-knowledge-scoped"];
+/// The same two flags plus the standard view: the overlapping regression negotiates both paths.
+const STANDARD_CAPABILITIES: [&str; 3] = [
+    "spoke-knowledge",
+    "spoke-knowledge-scoped",
+    "spoke-knowledge-view",
+];
 
 /// How long a start may take before the test calls it a failure, and how often it re-probes.
 const CONNECT_BUDGET: Duration = Duration::from_secs(10);
@@ -152,7 +176,7 @@ fn entry() -> KnowledgeEntry {
 }
 
 /// The store the daemon serves: one Mind owned by the peer's principal with one entry put through
-/// the `Mind` handle, closed before the daemon opens the same file.
+/// the `Mind` handle and one published document, closed before the daemon opens the same file.
 async fn seed(dir: &Path) -> MindId {
     // `store_path` is the authority root, and the daemon serves the tenant's authority under it.
     // The fixture seeds that same file, so the Mind and entry it writes are the ones the served
@@ -179,8 +203,76 @@ async fn seed(dir: &Path) -> MindId {
     );
     let handle = ok(Mind::open(&store, &owner, &mind.id).await, "open the Mind");
     ok(handle.knowledge_put(entry(), None).await, "store the entry");
+    publish_document(&store, &root, &mind.id).await;
     store.close().await;
     mind.id
+}
+
+/// One published document into the Mind's own collection, its disclosure row, and the projection
+/// walk: the standard view's L1 catalog reads exactly this head.
+async fn publish_document(store: &MindStore, root: &Path, mind: &MindId) {
+    let tenants = Arc::new(ok(
+        TenantAuthorities::open(root.to_path_buf()).await,
+        "the authority root",
+    ));
+    let repos = TenantRepos::new(Arc::clone(&tenants));
+    let documents = ok(repos.for_tenant(TENANT).await, "the tenant repository");
+    let collection = knowledge_collection_of(mind);
+    let document = DocumentRef {
+        collection: collection.clone(),
+        entry_id: DOC_ENTRY.to_owned(),
+    };
+    let attempt = documents.begin_attempt().await.expect("an attempt");
+    let staged = documents
+        .stage(StageRequest {
+            document: &document,
+            path: &format!("docs/{DOC_ENTRY}.md"),
+            bytes: DOC_BODY.as_bytes(),
+            expected_base: None,
+            attempt: &attempt,
+        })
+        .await
+        .expect("a staged document");
+    documents
+        .publish(&attempt, &staged)
+        .await
+        .expect("a published head");
+    let mut tx = store
+        .pool()
+        .begin()
+        .await
+        .expect("begin the disclosure row");
+    ok(
+        write_entry(
+            &mut tx,
+            &collection,
+            KnowledgeEntry {
+                adoption_anchor: None,
+                body: Default::default(),
+                canonical_name: DOC_ENTRY.try_into().expect("a non-empty canonical name"),
+                created_at: None,
+                disclosure: None,
+                entry_id: DOC_ENTRY.to_owned(),
+                entry_type: "spec".to_owned(),
+                extensions: Default::default(),
+                modules: Default::default(),
+                owner: None,
+                revision: None,
+                schema_version: std::num::NonZeroU64::new(1).expect("non-zero schema"),
+                source_anchor: None,
+                status: "confirmed".to_owned(),
+                updated_at: None,
+            },
+            None,
+        )
+        .await,
+        "the document's disclosure row",
+    );
+    tx.commit().await.expect("commit the disclosure row");
+    ok(
+        catch_up_collection(&store.pool(), documents.as_ref(), &collection).await,
+        "the projection walk",
+    );
 }
 
 /// The config the daemon reads, written where a host would put it: one store, one socket, the
@@ -431,4 +523,409 @@ async fn a_second_instance_is_refused_and_sigterm_stops_the_first() {
         "the lock file outlives the process: {}",
         lock.display()
     );
+}
+/// The session every in-process overlap test serves: the ports are composed per connection, so one
+/// adapter, one gate and one responder share it.
+const SESSION: &str = "1733020800000000000-1";
+/// The bound on every coordination wait: a broken harness fails instead of hanging the worker.
+const OVERLAP_BUDGET: Duration = Duration::from_secs(10);
+/// The window request 2 must stay out of the provider while request 1 is blocked there.
+const PROVIDER_WINDOW: Duration = Duration::from_secs(1);
+
+/// The real scoped store, observed: the first list call is blocked and every provider entry is
+/// announced, so a test can prove which request the store is serving.
+struct ObservedScopedKnowledge {
+    inner: Arc<dyn ScopedKnowledgePort + Send + Sync>,
+    /// One signal per `list` call, carrying its 1-based entry index.
+    entries: mpsc::UnboundedSender<usize>,
+    /// The first list call is now blocked here.
+    blocked: mpsc::UnboundedSender<()>,
+    release: Notify,
+    holding: AtomicBool,
+    lists: AtomicUsize,
+}
+
+/// The receiving ends the test coordinates on.
+struct ProviderSignals {
+    entries: mpsc::UnboundedReceiver<usize>,
+    blocked: mpsc::UnboundedReceiver<()>,
+}
+
+impl ObservedScopedKnowledge {
+    fn new(inner: Arc<dyn ScopedKnowledgePort + Send + Sync>) -> (Self, ProviderSignals) {
+        let (entries, entry_rx) = mpsc::unbounded_channel();
+        let (blocked, blocked_rx) = mpsc::unbounded_channel();
+        (
+            Self {
+                inner,
+                entries,
+                blocked,
+                release: Notify::new(),
+                holding: AtomicBool::new(false),
+                lists: AtomicUsize::new(0),
+            },
+            ProviderSignals {
+                entries: entry_rx,
+                blocked: blocked_rx,
+            },
+        )
+    }
+
+    /// Let the blocked first request into the store.
+    fn release(&self) {
+        self.release.notify_one();
+    }
+}
+
+#[async_trait::async_trait]
+impl ScopedKnowledgePort for ObservedScopedKnowledge {
+    async fn get_scoped_knowledge_entry(
+        &self,
+        scope: &Scope,
+        entry_id: &str,
+    ) -> SpokeResult<KnowledgeEntry> {
+        self.inner.get_scoped_knowledge_entry(scope, entry_id).await
+    }
+
+    async fn put_scoped_knowledge_entry(
+        &self,
+        scope: &Scope,
+        entry: KnowledgeEntry,
+        expected_base_revision: Option<u64>,
+    ) -> SpokeResult<KnowledgeEntry> {
+        self.inner
+            .put_scoped_knowledge_entry(scope, entry, expected_base_revision)
+            .await
+    }
+
+    async fn list_scoped_knowledge_entries(
+        &self,
+        scope: &Scope,
+    ) -> SpokeResult<Vec<KnowledgeEntry>> {
+        let index = self.lists.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = self.entries.send(index);
+        if index == 1 && !self.holding.swap(true, Ordering::SeqCst) {
+            let _ = self.blocked.send(());
+            self.release.notified().await;
+        }
+        self.inner.list_scoped_knowledge_entries(scope).await
+    }
+}
+
+/// The session's real ports, with only the scoped store observed: the real face's admission still
+/// guards every call, and the view provider is the runtime's own so the standard projection runs.
+struct ObservedPorts {
+    inner: Arc<SessionPorts>,
+    observed: Arc<ObservedScopedKnowledge>,
+}
+
+impl RemoteServePorts for ObservedPorts {
+    fn as_scoped_knowledge(&self) -> Option<Arc<RemoteScopedKnowledgeFace>> {
+        let face = self.inner.as_scoped_knowledge()?;
+        Some(Arc::new(RemoteScopedKnowledgeFace {
+            store: Arc::clone(&self.observed) as Arc<dyn ScopedKnowledgePort + Send + Sync>,
+            admission: Arc::clone(&face.admission),
+        }))
+    }
+
+    fn as_knowledge_view(&self) -> Option<&(dyn KnowledgeViewPort + Send + Sync)> {
+        self.inner.as_knowledge_view()
+    }
+}
+
+/// Reports every inbound invoke frame the responder reads, numbered in read order, so the test can
+/// tell request 1's read from request 2's. It never holds or rewrites a frame.
+struct ObservedTransport {
+    inner: UnixSocketTransport,
+    reads: mpsc::UnboundedSender<usize>,
+    received: AtomicUsize,
+}
+
+/// Whether `frame` is an inbound invoke: the pinned five-field discriminator with a string `op`.
+fn is_invoke(frame: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(frame).is_ok_and(|doc| {
+        ["session_id", "sequence", "request_id", "op", "payload"]
+            .iter()
+            .all(|key| doc.get(key).is_some())
+            && doc["op"].is_string()
+    })
+}
+
+#[async_trait::async_trait]
+impl Transport for ObservedTransport {
+    async fn send(&self, envelope: &[u8]) -> Result<(), TransportError> {
+        self.inner.send(envelope).await
+    }
+
+    async fn recv(&self) -> Result<Vec<u8>, TransportError> {
+        let frame = self.inner.recv().await?;
+        if is_invoke(&frame) {
+            let index = self.received.fetch_add(1, Ordering::SeqCst) + 1;
+            let _ = self.reads.send(index);
+        }
+        Ok(frame)
+    }
+
+    async fn close(&self) -> Result<(), TransportError> {
+        self.inner.close().await
+    }
+}
+
+/// One in-process signed session over a real socket pair. `gated` puts the production
+/// `SessionInvokeGate` in the chain; `false` bypasses it, which is the fails-first control's shape.
+struct Overlap {
+    adapter: Arc<RemoteAdapter>,
+    responder: Arc<ConnectResponder>,
+    provider: Arc<ObservedScopedKnowledge>,
+    provider_signals: ProviderSignals,
+    reads: mpsc::UnboundedReceiver<usize>,
+    _serve: MindcoreServe,
+}
+
+async fn open_overlap(dir: &Path, gated: bool) -> Overlap {
+    let root = dir.join(STORE_FILE);
+    let tenants = Arc::new(ok(
+        TenantAuthorities::open(root.clone()).await,
+        "the authority root",
+    ));
+    let store = MindStore::open(&root.join("tenants").join(TENANT).join("authority.sqlite3"))
+        .await
+        .expect("open the tenant's authority");
+    let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
+    let serve = MindcoreServe::new(store, tenants, repos, false, |_targets: &[Value]| Ok(()));
+    let faces = ServeFaces {
+        manifest: hello(&STANDARD_CAPABILITIES),
+        memory: None,
+        knowledge: true,
+        history: false,
+        adoption: None,
+        principals: principal_admission(),
+        principal_tenants: Arc::new(
+            [(PRINCIPAL.to_string(), TENANT.to_string())]
+                .into_iter()
+                .collect(),
+        ),
+        providers: MindProviders::default(),
+        tools: Vec::new(),
+    };
+    let surface = ok(serve.surface(faces).await, "the served surface");
+    let session = Arc::new(surface.ports_for_session(SESSION).await);
+    let real = session
+        .as_scoped_knowledge()
+        .expect("the knowledge face is composed");
+    let (observed, provider_signals) = ObservedScopedKnowledge::new(Arc::clone(&real.store));
+    let observed = Arc::new(observed);
+    let ports = Arc::new(ObservedPorts {
+        inner: Arc::clone(&session),
+        observed: Arc::clone(&observed),
+    });
+
+    let (client, server) = UnixStream::pair().expect("a socket pair");
+    let (reads, read_rx) = mpsc::unbounded_channel();
+    let transport = Arc::new(ObservedTransport {
+        inner: UnixSocketTransport::from_stream(server),
+        reads,
+        received: AtomicUsize::new(0),
+    });
+    let chain: Arc<dyn Transport> = match gated {
+        true => Arc::new(SessionInvokeGate::new(
+            Arc::clone(&transport) as Arc<dyn Transport>,
+            {
+                let session = Arc::clone(&session);
+                move || session.finish_request()
+            },
+        )),
+        false => Arc::clone(&transport) as Arc<dyn Transport>,
+    };
+    let responder_pubkey = public_key(&RESPONDER_SEED);
+    let responder = connect_responder(ConnectResponderOptions {
+        transport: chain,
+        identity: RemoteIdentity {
+            seed: RESPONDER_SEED,
+        },
+        manifest: surface.manifest.clone(),
+        allowlist: vec![derive_peer_id_from_ed25519_pubkey(&public_key(
+            &DIALER_SEED,
+        ))],
+        peer_keys: HashMap::from([(
+            derive_peer_id_from_ed25519_pubkey(&public_key(&DIALER_SEED)),
+            public_key(&DIALER_SEED),
+        )]),
+        ports: Some(ports as Arc<dyn RemoteServePorts + Send + Sync>),
+        assemble_view_policy: Some(mindcore_runtime::assemble_view_policy()),
+        invoke_timeout_ms: Some(10_000),
+    })
+    .await;
+    session.negotiation().bind(&responder);
+    ok(surface.register(&responder), "install the served handlers");
+
+    // The signed hello, session snapshot and every later envelope are authenticated end to end:
+    // the adapter verifies the responder's signatures and the responder verifies ours.
+    let adapter = connect_remote_adapter(RemoteAdapterOptions {
+        transport: Arc::new(UnixSocketTransport::from_stream(client)),
+        local_identity: RemoteIdentity { seed: DIALER_SEED },
+        local_manifest: hello(&STANDARD_CAPABILITIES),
+        remote_pubkey: responder_pubkey,
+        allowlist: vec![derive_peer_id_from_ed25519_pubkey(&responder_pubkey)],
+        invoke_timeout_ms: Some(10_000),
+        capability_token: None,
+    })
+    .await
+    .expect("the signed handshake must establish");
+    Overlap {
+        adapter,
+        responder,
+        provider: observed,
+        provider_signals,
+        reads: read_rx,
+        _serve: serve,
+    }
+}
+
+/// Wait for one coordination signal, bounded: a harness that never reaches it fails the test
+/// instead of hanging the worker.
+async fn next_signal<T>(rx: &mut mpsc::UnboundedReceiver<T>, context: &str) -> T {
+    tokio::time::timeout(OVERLAP_BUDGET, rx.recv())
+        .await
+        .unwrap_or_else(|_| panic!("{context}: no signal within {OVERLAP_BUDGET:?}"))
+        .unwrap_or_else(|| panic!("{context}: the signal channel closed"))
+}
+
+/// The host admission the in-process surface serves: the dialer's authenticated peer.
+fn principal_admission() -> MemoryAdmission {
+    let peer = derive_peer_id_from_ed25519_pubkey(&public_key(&DIALER_SEED));
+    Arc::new(move |peered: &str| match peered == peer {
+        true => spoke_ok(
+            serde_json::from_value(json!({
+                "principal_id": PRINCIPAL,
+                "extensions": { "mindcore": { "tenant": TENANT } },
+            }))
+            .expect("the principal JSON matches the schema"),
+        ),
+        false => spoke_reject(
+            SpokeRejectCode::NotAuthorized,
+            format!("peer {peered} holds no workflow admission"),
+            None,
+        ),
+    })
+}
+
+/// One session, coordinated overlap: request 1 is held *inside the provider*, request 2 is read by
+/// the same session and must stay out of the provider until request 1's signed response is sent, so
+/// the overlap covers the dispatch interval the production gate protects. Both signed answers keep
+/// their own shape.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overlapping_standard_and_legacy_invokes_keep_their_own_shapes() {
+    let dir = TempDir::new().expect("a scratch directory");
+    let mind = seed(dir.path()).await;
+    let mut overlap = open_overlap(dir.path(), true).await;
+    let scope = scope_of(mind.as_str());
+    let view: KnowledgeViewRequest = serde_json::from_value(json!({ "layers": ["l0", "l1"] }))
+        .expect("the standard view JSON matches the schema");
+
+    let first = tokio::spawn({
+        let adapter = Arc::clone(&overlap.adapter);
+        let scope = scope.clone();
+        let view = view.clone();
+        async move { adapter.list_knowledge_entries_view(&scope, view).await }
+    });
+    // Request 1 is inside the provider and blocked there.
+    assert_eq!(
+        next_signal(
+            &mut overlap.provider_signals.entries,
+            "the first provider entry"
+        )
+        .await,
+        1,
+        "request 1 is the first list the provider serves"
+    );
+    next_signal(
+        &mut overlap.provider_signals.blocked,
+        "the first provider call is blocked",
+    )
+    .await;
+    // Consume request 1's own read event, so the next one cannot be mistaken for it.
+    assert_eq!(
+        next_signal(&mut overlap.reads, "request 1's invoke was read").await,
+        1,
+        "request 1 is the first invoke the session read"
+    );
+
+    // Request 2 reaches the same session while request 1 is still blocked in the provider.
+    let second = tokio::spawn({
+        let adapter = Arc::clone(&overlap.adapter);
+        let scope = scope.clone();
+        async move { KnowledgeQueryPort::list_knowledge_entries(&*adapter, &scope).await }
+    });
+    assert_eq!(
+        next_signal(&mut overlap.reads, "the session reads request 2's invoke").await,
+        2,
+        "the second read is request 2, not a queued event of request 1"
+    );
+
+    // The gate keeps request 2 out of the provider until request 1's answer is sent.
+    let entered =
+        tokio::time::timeout(PROVIDER_WINDOW, overlap.provider_signals.entries.recv()).await;
+    assert!(
+        entered.is_err(),
+        "request 2 entered the provider while request 1 was blocked: {entered:?}"
+    );
+
+    overlap.provider.release();
+    let standard = ok(first.await.expect("the first task"), "the standard answer");
+    let legacy = ok(second.await.expect("the second task"), "the legacy answer");
+
+    // The standard answer: v1 ids only, and the document card the view projected from the
+    // published head — its compiled name and outline are values the legacy row does not carry.
+    assert!(!standard.is_empty(), "the standard list");
+    for item in &standard {
+        assert!(
+            item.entry_id.starts_with("v1:"),
+            "a standard answer carries v1 ids only, got {}",
+            item.entry_id
+        );
+    }
+    let document = standard
+        .iter()
+        .find(|item| item.entry_type == "spec")
+        .unwrap_or_else(|| panic!("the standard document card: {standard:?}"));
+    assert_eq!(
+        document.canonical_name.as_str(),
+        "docs/standard.md",
+        "the compiled document name, not the legacy row's"
+    );
+    assert_eq!(
+        document.summary.as_deref(),
+        Some(DOC_SUMMARY),
+        "the compiled document summary"
+    );
+    assert_eq!(
+        document.outline.as_ref().map(Vec::len),
+        Some(DOC_SECTIONS),
+        "the standard outline has one handle per section"
+    );
+
+    // The legacy answer: the store's own bare rows, none of them a standard id. The bare list
+    // carries no document, so a document card here would be the standard answer.
+    assert!(!legacy.is_empty(), "the legacy list");
+    for entry in &legacy {
+        assert!(
+            !entry.entry_id.starts_with("v1:"),
+            "a legacy answer keeps its bare ids, got {}",
+            entry.entry_id
+        );
+        assert_ne!(
+            entry.entry_id, DOC_ENTRY,
+            "the bare list carries no document"
+        );
+    }
+    for expected in [CARRIER_ENTRY_ID, ENTRY_ID] {
+        assert!(
+            legacy.iter().any(|entry| entry.entry_id == expected),
+            "the legacy list keeps {expected}: {legacy:?}"
+        );
+    }
+
+    overlap.adapter.close();
+    overlap.responder.close();
 }
