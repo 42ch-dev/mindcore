@@ -134,6 +134,8 @@ export interface KnowledgeEntry {
 
 /** SPOKE's `KnowledgeViewLayer` (`data/knowledge_view.rs`); `l2` is served only by hydration. */
 export type KnowledgeViewLayer = 'l0' | 'l1' | 'l2';
+/** View requests accept only the layers the standard view can project. */
+export type ViewRequestLayer = Exclude<KnowledgeViewLayer, 'l2'>;
 
 /** SPOKE's `HydrationHandle`: one pinned section. A handle is data, not a credential. */
 export interface HydrationHandle {
@@ -516,9 +518,9 @@ export declare class MindView {
    * The standard view of one primary-collection entry. `entryId` is the opaque v1 id from a
    * previous standard view or list; `l2` is refused (`knowledgeHydrate` serves pinned spans).
    */
-  knowledgeView(entryId: string, layers: KnowledgeViewLayer[]): Promise<KnowledgeViewEntry>;
+  knowledgeView(entryId: string, layers: ViewRequestLayer[]): Promise<KnowledgeViewEntry>;
   /** The standard view of the whole primary collection. */
-  knowledgeViewList(layers: KnowledgeViewLayer[]): Promise<KnowledgeViewEntry[]>;
+  knowledgeViewList(layers: ViewRequestLayer[]): Promise<KnowledgeViewEntry[]>;
   /** Hydrate the exact handles this Mind issued; any other handle is omitted from `spans`. */
   knowledgeHydrate(handles: HydrationHandle[]): Promise<KnowledgeHydrateResponse>;
   /** The retained container read: the Mind's primary collection unless one is named. */

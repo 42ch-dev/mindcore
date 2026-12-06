@@ -17,6 +17,7 @@ import type {
   KnowledgeHydrateSpan,
   KnowledgeViewEntry,
   KnowledgeViewLayer,
+  MindView,
   ProcedureHandle,
 } from './index.js';
 
@@ -25,6 +26,12 @@ type Equal<A, B> =
 type Assert<T extends true> = T;
 
 export type ViewLayerConformance = Assert<Equal<KnowledgeViewLayer, GeneratedKnowledgeViewLayer>>;
+export type ViewRequestLayerConformance = Assert<
+  Equal<Parameters<MindView['knowledgeView']>[1][number], 'l0' | 'l1'>
+>;
+export type ViewListRequestLayerConformance = Assert<
+  Equal<Parameters<MindView['knowledgeViewList']>[0][number], 'l0' | 'l1'>
+>;
 export type ViewEntryConformance = Assert<Equal<KnowledgeViewEntry, GeneratedKnowledgeViewEntry>>;
 export type HydrationHandleConformance = Assert<
   Equal<HydrationHandle, GeneratedHydrationHandle>

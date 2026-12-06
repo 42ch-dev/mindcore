@@ -64,7 +64,10 @@ fn unexpected_write_declarations(root: &Path) -> Vec<String> {
         ("mindcore-spi/src/workflows.rs", "admit_frame commit_cognition recorded_update settle_recall update_candidate"),
         ("mindcore-spi/src/retrieval.rs", "admit"),
         ("mindcore-spi/src/knowledge/mod.rs", "admit"),
-        ("mindcore-runtime/src/mind.rs", "knowledge_put knowledge_put_carrier"),
+        // Scoped delete/receipt facade methods delegate to the served write boundary above;
+        // receipt_value is projection only and opens no store or transaction.
+        ("mindcore-runtime/src/mind.rs", "knowledge_put knowledge_put_carrier knowledge_delete_document knowledge_write_receipt"),
+        ("mindcore-runtime/src/scoped_read.rs", "delete write_receipt write_receipt_value"),
         ("mindcore-sqlite/src/cognition.rs", "write_carrier"),
         ("mindcore-sqlite/src/derived_views.rs", "write_cache_identity write_cited_shapes write_decision"),
         ("mindcore-sqlite/src/batch.rs", "admit_batch settle_item"),
@@ -96,7 +99,7 @@ fn unexpected_write_declarations(root: &Path) -> Vec<String> {
         // The document's metadata row: the one row a published document may gain, written through
         // the shared row writer and touching neither the claim nor the head.
         ("mindcore-spoke/src/entry/review.rs", "write_document_metadata"),
-        ("mindcore-binding/src/lib.rs", "mind_knowledge_put mind_knowledge_put_carrier"),
+        ("mindcore-binding/src/lib.rs", "mind_knowledge_put mind_knowledge_put_carrier mind_knowledge_delete_document mind_knowledge_write_receipt"),
     ];
     let verbs = [
         "write",
