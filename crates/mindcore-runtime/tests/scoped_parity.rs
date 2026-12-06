@@ -2912,6 +2912,43 @@ async fn the_prelude_advances_a_seeded_root_and_refreshes_its_report() {
         "the advanced head is a new commit"
     );
 
+    let tenants = Arc::new(expect_ok(
+        TenantAuthorities::open(root.join("authority")).await,
+        "the authority root",
+    ));
+    let authority = expect_ok(tenants.for_tenant(&spec.tenant).await, "the tenant");
+    let store = MindStore::open(&authority.directory.join("authority.sqlite3"))
+        .await
+        .expect("the seeded tenant store");
+    let pool = store.pool();
+    let repos = Arc::new(TenantRepos::new(Arc::clone(&tenants)));
+    let document_store = expect_ok(repos.for_tenant(&spec.tenant).await, "the repository");
+    let collection = primary_collection(&spec, "a");
+    let document_ref = DocumentRef {
+        collection: collection.clone(),
+        entry_id: "spec.p3".to_owned(),
+    };
+    let head_before = document_store
+        .head_attribution(&document_ref)
+        .expect("the advanced head")
+        .expect("the advanced document");
+    let document_before: (i64, String) = sqlx::query_as(
+        "SELECT version, commit_sha FROM documents WHERE collection = ? AND entry_id = ?",
+    )
+    .bind(&collection)
+    .bind("spec.p3")
+    .fetch_one(&pool)
+    .await
+    .expect("the projected document");
+    let cursor_before: (i64, String) = sqlx::query_as(
+        "SELECT projected_version, projected_commit FROM projection_cursors WHERE collection = ? AND entry_id = ?",
+    )
+    .bind(&collection)
+    .bind("spec.p3")
+    .fetch_one(&pool)
+    .await
+    .expect("the projection cursor");
+
     let reason = apply_parity_prelude(root.clone(), "P3")
         .await
         .expect_err("a second prelude is refused");
@@ -2923,6 +2960,31 @@ async fn the_prelude_advances_a_seeded_root_and_refreshes_its_report() {
         serde_json::from_slice(&std::fs::read(root.join("parity-seed.json")).expect("the report"))
             .expect("the seed report decodes");
     assert_eq!(canonical(&unchanged), canonical(&after_report));
+
+    let head_after = document_store
+        .head_attribution(&document_ref)
+        .expect("the advanced head")
+        .expect("the advanced document");
+    let document_after: (i64, String) = sqlx::query_as(
+        "SELECT version, commit_sha FROM documents WHERE collection = ? AND entry_id = ?",
+    )
+    .bind(&collection)
+    .bind("spec.p3")
+    .fetch_one(&pool)
+    .await
+    .expect("the projected document");
+    let cursor_after: (i64, String) = sqlx::query_as(
+        "SELECT projected_version, projected_commit FROM projection_cursors WHERE collection = ? AND entry_id = ?",
+    )
+    .bind(&collection)
+    .bind("spec.p3")
+    .fetch_one(&pool)
+    .await
+    .expect("the projection cursor");
+    assert_eq!(head_before.commit, head_after.commit);
+    assert_eq!(head_before.head.version, head_after.head.version);
+    assert_eq!(document_before, document_after);
+    assert_eq!(cursor_before, cursor_after);
 }
 
 async fn run_parity(id: &str) {
