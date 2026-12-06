@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -27,7 +27,7 @@ use mindcore_base::boundary::CallerId;
 use mindcore_base::ids::MindId;
 use mindcore_daemon::transport::{SessionInvokeGate, UnixSocketTransport};
 use mindcore_runtime::minds::{self, CreateMind};
-use mindcore_runtime::{Mind, MindProviders, MindcoreServe, ServeFaces};
+use mindcore_runtime::{Mind, MindProviders, MindcoreServe, ServeFaces, SessionPorts};
 use mindcore_spi::knowledge::{DocumentRef, DocumentStore, StageRequest};
 use mindcore_spoke::entry::catchup::catch_up_collection;
 use mindcore_spoke::entry::TenantRepos;
@@ -36,10 +36,13 @@ use mindcore_sqlite::{write_entry, MindStore, TenantAuthorities};
 use spoke_connect::core::derive_peer_id_from_ed25519_pubkey;
 use spoke_connect::remote::{
     connect_remote_adapter, connect_responder, ConnectResponder, ConnectResponderOptions,
-    MemoryAdmission, RemoteAdapter, RemoteAdapterOptions, RemoteIdentity, RemoteServePorts,
-    Transport, TransportError,
+    MemoryAdmission, RemoteAdapter, RemoteAdapterOptions, RemoteIdentity,
+    RemoteScopedKnowledgeFace, RemoteServePorts, Transport, TransportError,
 };
-use spoke_operations::{spoke_ok, spoke_reject, KnowledgeQueryPort, SpokeRejectCode, SpokeResult};
+use spoke_operations::{
+    spoke_ok, spoke_reject, KnowledgeQueryPort, KnowledgeViewPort, ScopedKnowledgePort,
+    SpokeRejectCode, SpokeResult,
+};
 use spoke_schemas::knowledge_entry::{KnowledgeEntryBody, KnowledgeEntryCanonicalName};
 use spoke_schemas::{HostCapabilityManifest, KnowledgeEntry, KnowledgeViewRequest, Scope};
 
@@ -521,66 +524,120 @@ async fn a_second_instance_is_refused_and_sigterm_stops_the_first() {
         lock.display()
     );
 }
-
 /// The session every in-process overlap test serves: the ports are composed per connection, so one
 /// adapter, one gate and one responder share it.
 const SESSION: &str = "1733020800000000000-1";
 /// The bound on every coordination wait: a broken harness fails instead of hanging the worker.
 const OVERLAP_BUDGET: Duration = Duration::from_secs(10);
+/// The window request 2 must stay out of the provider while request 1 is blocked there.
+const PROVIDER_WINDOW: Duration = Duration::from_secs(1);
 
-/// The one answer the responder wrote, held in the transport until the test releases it.
-///
-/// It sits *below* the production `SessionInvokeGate`, so it observes exactly what the wire put
-/// sees: every inbound invoke the responder reads, and every outbound frame it writes.
-struct HeldAnswer {
-    inner: UnixSocketTransport,
-    /// One signal per inbound invoke frame the responder read.
-    reads: mpsc::UnboundedSender<()>,
-    /// The first answer is now blocked here.
-    held: mpsc::UnboundedSender<()>,
+/// The real scoped store, observed: the first list call is blocked and every provider entry is
+/// announced, so a test can prove which request the store is serving.
+struct ObservedScopedKnowledge {
+    inner: Arc<dyn ScopedKnowledgePort + Send + Sync>,
+    /// One signal per `list` call, carrying its 1-based entry index.
+    entries: mpsc::UnboundedSender<usize>,
+    /// The first list call is now blocked here.
+    blocked: mpsc::UnboundedSender<()>,
     release: Notify,
-    released: AtomicBool,
     holding: AtomicBool,
-    overtaken: AtomicBool,
+    lists: AtomicUsize,
 }
 
 /// The receiving ends the test coordinates on.
-struct HeldSignals {
-    reads: mpsc::UnboundedReceiver<()>,
-    held: mpsc::UnboundedReceiver<()>,
+struct ProviderSignals {
+    entries: mpsc::UnboundedReceiver<usize>,
+    blocked: mpsc::UnboundedReceiver<()>,
 }
 
-impl HeldAnswer {
-    fn new(inner: UnixSocketTransport) -> (Self, HeldSignals) {
-        let (reads, read_rx) = mpsc::unbounded_channel();
-        let (held, held_rx) = mpsc::unbounded_channel();
+impl ObservedScopedKnowledge {
+    fn new(inner: Arc<dyn ScopedKnowledgePort + Send + Sync>) -> (Self, ProviderSignals) {
+        let (entries, entry_rx) = mpsc::unbounded_channel();
+        let (blocked, blocked_rx) = mpsc::unbounded_channel();
         (
             Self {
                 inner,
-                reads,
-                held,
+                entries,
+                blocked,
                 release: Notify::new(),
-                released: AtomicBool::new(false),
                 holding: AtomicBool::new(false),
-                overtaken: AtomicBool::new(false),
+                lists: AtomicUsize::new(0),
             },
-            HeldSignals {
-                reads: read_rx,
-                held: held_rx,
+            ProviderSignals {
+                entries: entry_rx,
+                blocked: blocked_rx,
             },
         )
     }
 
-    /// Let the held answer through.
+    /// Let the blocked first request into the store.
     fn release(&self) {
-        self.released.store(true, Ordering::SeqCst);
         self.release.notify_one();
     }
+}
 
-    /// Whether an answer was written after the first was held and before it was released.
-    fn overtaken(&self) -> bool {
-        self.overtaken.load(Ordering::SeqCst)
+#[async_trait::async_trait]
+impl ScopedKnowledgePort for ObservedScopedKnowledge {
+    async fn get_scoped_knowledge_entry(
+        &self,
+        scope: &Scope,
+        entry_id: &str,
+    ) -> SpokeResult<KnowledgeEntry> {
+        self.inner.get_scoped_knowledge_entry(scope, entry_id).await
     }
+
+    async fn put_scoped_knowledge_entry(
+        &self,
+        scope: &Scope,
+        entry: KnowledgeEntry,
+        expected_base_revision: Option<u64>,
+    ) -> SpokeResult<KnowledgeEntry> {
+        self.inner
+            .put_scoped_knowledge_entry(scope, entry, expected_base_revision)
+            .await
+    }
+
+    async fn list_scoped_knowledge_entries(
+        &self,
+        scope: &Scope,
+    ) -> SpokeResult<Vec<KnowledgeEntry>> {
+        let index = self.lists.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = self.entries.send(index);
+        if index == 1 && !self.holding.swap(true, Ordering::SeqCst) {
+            let _ = self.blocked.send(());
+            self.release.notified().await;
+        }
+        self.inner.list_scoped_knowledge_entries(scope).await
+    }
+}
+
+/// The session's real ports, with only the scoped store observed: the real face's admission still
+/// guards every call, and the view provider is the runtime's own so the standard projection runs.
+struct ObservedPorts {
+    inner: Arc<SessionPorts>,
+    observed: Arc<ObservedScopedKnowledge>,
+}
+
+impl RemoteServePorts for ObservedPorts {
+    fn as_scoped_knowledge(&self) -> Option<Arc<RemoteScopedKnowledgeFace>> {
+        let face = self.inner.as_scoped_knowledge()?;
+        Some(Arc::new(RemoteScopedKnowledgeFace {
+            store: Arc::clone(&self.observed) as Arc<dyn ScopedKnowledgePort + Send + Sync>,
+            admission: Arc::clone(&face.admission),
+        }))
+    }
+
+    fn as_knowledge_view(&self) -> Option<&(dyn KnowledgeViewPort + Send + Sync)> {
+        self.inner.as_knowledge_view()
+    }
+}
+
+/// Reports every inbound invoke frame the responder reads, so the test can prove request 2 reached
+/// the same session. It never holds or rewrites a frame.
+struct ObservedTransport {
+    inner: UnixSocketTransport,
+    reads: mpsc::UnboundedSender<()>,
 }
 
 /// Whether `frame` is an inbound invoke: the pinned five-field discriminator with a string `op`.
@@ -593,29 +650,9 @@ fn is_invoke(frame: &[u8]) -> bool {
     })
 }
 
-/// Whether `frame` is an invoke answer: no `op`, the correlation echo and one response branch. The
-/// handshake's hello and session snapshot carry no `request_id`, so they are never held.
-fn is_answer(frame: &[u8]) -> bool {
-    serde_json::from_slice::<Value>(frame).is_ok_and(|doc| {
-        doc.get("op").is_none()
-            && doc.get("session_id").is_some()
-            && doc.get("sequence").is_some()
-            && doc.get("request_id").is_some()
-            && (doc.get("payload").is_some() || doc.get("error").is_some())
-    })
-}
-
 #[async_trait::async_trait]
-impl Transport for HeldAnswer {
+impl Transport for ObservedTransport {
     async fn send(&self, envelope: &[u8]) -> Result<(), TransportError> {
-        if is_answer(envelope) {
-            if !self.holding.swap(true, Ordering::SeqCst) {
-                let _ = self.held.send(());
-                self.release.notified().await;
-            } else if !self.released.load(Ordering::SeqCst) {
-                self.overtaken.store(true, Ordering::SeqCst);
-            }
-        }
         self.inner.send(envelope).await
     }
 
@@ -633,12 +670,13 @@ impl Transport for HeldAnswer {
 }
 
 /// One in-process signed session over a real socket pair. `gated` puts the production
-/// `SessionInvokeGate` in the chain; `false` bypasses it, which is the fails-first probe's shape.
+/// `SessionInvokeGate` in the chain; `false` bypasses it, which is the fails-first control's shape.
 struct Overlap {
     adapter: Arc<RemoteAdapter>,
     responder: Arc<ConnectResponder>,
-    transport: Arc<HeldAnswer>,
-    signals: HeldSignals,
+    provider: Arc<ObservedScopedKnowledge>,
+    provider_signals: ProviderSignals,
+    reads: mpsc::UnboundedReceiver<()>,
     _serve: MindcoreServe,
 }
 
@@ -669,24 +707,36 @@ async fn open_overlap(dir: &Path, gated: bool) -> Overlap {
         tools: Vec::new(),
     };
     let surface = ok(serve.surface(faces).await, "the served surface");
-    let ports = Arc::new(surface.ports_for_session(SESSION).await);
+    let session = Arc::new(surface.ports_for_session(SESSION).await);
+    let real = session
+        .as_scoped_knowledge()
+        .expect("the knowledge face is composed");
+    let (observed, provider_signals) = ObservedScopedKnowledge::new(Arc::clone(&real.store));
+    let observed = Arc::new(observed);
+    let ports = Arc::new(ObservedPorts {
+        inner: Arc::clone(&session),
+        observed: Arc::clone(&observed),
+    });
 
     let (client, server) = UnixStream::pair().expect("a socket pair");
-    let (held, signals) = HeldAnswer::new(UnixSocketTransport::from_stream(server));
-    let held = Arc::new(held);
-    let transport: Arc<dyn Transport> = match gated {
+    let (reads, read_rx) = mpsc::unbounded_channel();
+    let transport = Arc::new(ObservedTransport {
+        inner: UnixSocketTransport::from_stream(server),
+        reads,
+    });
+    let chain: Arc<dyn Transport> = match gated {
         true => Arc::new(SessionInvokeGate::new(
-            Arc::clone(&held) as Arc<dyn Transport>,
+            Arc::clone(&transport) as Arc<dyn Transport>,
             {
-                let ports = Arc::clone(&ports);
-                move || ports.finish_request()
+                let session = Arc::clone(&session);
+                move || session.finish_request()
             },
         )),
-        false => Arc::clone(&held) as Arc<dyn Transport>,
+        false => Arc::clone(&transport) as Arc<dyn Transport>,
     };
     let responder_pubkey = public_key(&RESPONDER_SEED);
     let responder = connect_responder(ConnectResponderOptions {
-        transport,
+        transport: chain,
         identity: RemoteIdentity {
             seed: RESPONDER_SEED,
         },
@@ -698,12 +748,12 @@ async fn open_overlap(dir: &Path, gated: bool) -> Overlap {
             derive_peer_id_from_ed25519_pubkey(&public_key(&DIALER_SEED)),
             public_key(&DIALER_SEED),
         )]),
-        ports: Some(Arc::clone(&ports) as Arc<dyn RemoteServePorts + Send + Sync>),
+        ports: Some(ports as Arc<dyn RemoteServePorts + Send + Sync>),
         assemble_view_policy: Some(mindcore_runtime::assemble_view_policy()),
         invoke_timeout_ms: Some(10_000),
     })
     .await;
-    ports.negotiation().bind(&responder);
+    session.negotiation().bind(&responder);
     ok(surface.register(&responder), "install the served handlers");
 
     // The signed hello, session snapshot and every later envelope are authenticated end to end:
@@ -722,8 +772,9 @@ async fn open_overlap(dir: &Path, gated: bool) -> Overlap {
     Overlap {
         adapter,
         responder,
-        transport: held,
-        signals,
+        provider: observed,
+        provider_signals,
+        reads: read_rx,
         _serve: serve,
     }
 }
@@ -756,10 +807,10 @@ fn principal_admission() -> MemoryAdmission {
     })
 }
 
-/// One session, coordinated overlap: the first standard answer is held in the transport until the
-/// second request has been read by the same session, so the overlap interval is established
-/// rather than hoped for. The production `SessionInvokeGate` is in the chain; the standard answer
-/// must still be the view's own shape and the legacy answer the store's.
+/// One session, coordinated overlap: request 1 is held *inside the provider*, request 2 is read by
+/// the same session and must stay out of the provider until request 1's signed response is sent, so
+/// the overlap covers the dispatch interval the production gate protects. Both signed answers keep
+/// their own shape.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn overlapping_standard_and_legacy_invokes_keep_their_own_shapes() {
     let dir = TempDir::new().expect("a scratch directory");
@@ -775,38 +826,41 @@ async fn overlapping_standard_and_legacy_invokes_keep_their_own_shapes() {
         let view = view.clone();
         async move { adapter.list_knowledge_entries_view(&scope, view).await }
     });
-    // The first request is answered and its answer is now blocked in the transport.
-    next_signal(&mut overlap.signals.held, "the first answer is held").await;
-    // Exactly one invoke was read before that: the first request.
-    overlap
-        .signals
-        .reads
-        .try_recv()
-        .expect("the first invoke was read before its answer");
+    // Request 1 is inside the provider and blocked there.
+    assert_eq!(
+        next_signal(
+            &mut overlap.provider_signals.entries,
+            "the first provider entry"
+        )
+        .await,
+        1,
+        "request 1 is the first list the provider serves"
+    );
+    next_signal(
+        &mut overlap.provider_signals.blocked,
+        "the first provider call is blocked",
+    )
+    .await;
 
-    // The second request reaches the same session while the first answer is held.
+    // Request 2 reaches the same session while request 1 is still blocked in the provider.
     let second = tokio::spawn({
         let adapter = Arc::clone(&overlap.adapter);
         let scope = scope.clone();
         async move { KnowledgeQueryPort::list_knowledge_entries(&*adapter, &scope).await }
     });
-    next_signal(
-        &mut overlap.signals.reads,
-        "the session reads the second invoke",
-    )
-    .await;
+    next_signal(&mut overlap.reads, "the session reads the second invoke").await;
+
+    // The gate keeps request 2 out of the provider until request 1's answer is sent.
+    let entered =
+        tokio::time::timeout(PROVIDER_WINDOW, overlap.provider_signals.entries.recv()).await;
     assert!(
-        !overlap.transport.overtaken(),
-        "no answer may be signed while the first is held"
+        entered.is_err(),
+        "request 2 entered the provider while request 1 was blocked: {entered:?}"
     );
 
-    overlap.transport.release();
+    overlap.provider.release();
     let standard = ok(first.await.expect("the first task"), "the standard answer");
     let legacy = ok(second.await.expect("the second task"), "the legacy answer");
-    assert!(
-        !overlap.transport.overtaken(),
-        "the gate serializes both answers"
-    );
 
     // The standard answer: v1 ids only, and the document card the view projected from the
     // published head — its compiled name and outline are values the legacy row does not carry.
