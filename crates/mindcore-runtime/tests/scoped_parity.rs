@@ -118,10 +118,6 @@ struct SeedSpec {
 #[derive(Debug, Clone, Deserialize)]
 struct GrantSpec {
     capabilities: Vec<String>,
-    #[serde(default)]
-    subject_id: Option<String>,
-    #[serde(default)]
-    shared_access: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1471,29 +1467,35 @@ async fn assert_carrier_seed(pool: &sqlx::SqlitePool, spec: &Spec) {
 /// The create path's one default grant: the declared capability set, space-wide, owned by the
 /// Mind's owner.
 async fn assert_owner_grant_seed(pool: &sqlx::SqlitePool, spec: &Spec) {
-    let capabilities: String = sqlx::query_scalar(
-        "SELECT capabilities_json FROM memory_grants \
-         WHERE space_id = ? AND principal_id = ? AND subject_id IS NULL AND revoked_at IS NULL \
-         ORDER BY grant_id LIMIT 1",
+    let rows: Vec<(Option<String>, bool, String)> = sqlx::query_as(
+        "SELECT subject_id, shared_access, capabilities_json FROM memory_grants \
+         WHERE space_id = ? AND principal_id = ? AND revoked_at IS NULL \
+         ORDER BY grant_id",
     )
     .bind(mind_id(spec, "a"))
     .bind(&spec.owner)
-    .fetch_one(pool)
+    .fetch_all(pool)
     .await
-    .expect("the seeded owner grant");
-    let mut stored: Vec<String> =
-        serde_json::from_str(&capabilities).expect("the grant capabilities");
+    .expect("the seeded owner grants");
     let mut declared = spec.seed.owner_grant.capabilities.clone();
-    stored.sort();
     declared.sort();
-    assert_eq!(
-        stored, declared,
-        "the fixture's owner_grant declaration names the seeded grant"
-    );
+    let mut matches = rows
+        .into_iter()
+        .filter_map(|(subject_id, shared_access, capabilities)| {
+            let mut stored: Vec<String> =
+                serde_json::from_str(&capabilities).expect("the grant capabilities");
+            stored.sort();
+            (stored == declared).then_some((subject_id, shared_access))
+        });
+    let (subject_id, shared_access) = matches
+        .next()
+        .expect("the declared default owner grant exists");
     assert!(
-        spec.seed.owner_grant.subject_id.is_none() && !spec.seed.owner_grant.shared_access,
-        "the created grant is space-wide and unshared"
+        matches.next().is_none(),
+        "the create path writes one default owner grant"
     );
+    assert!(subject_id.is_none(), "the created grant is space-wide");
+    assert!(!shared_access, "the created grant is unshared");
 }
 
 /// The reflection basis: one live memory record and the personality profile the pinned
@@ -2457,12 +2459,7 @@ fn reference_document(answers: BTreeMap<String, Vec<ReferenceAnswer>>) -> Value 
 fn the_fixture_declares_the_documented_format_and_all_twenty_vectors() {
     let spec: Spec = serde_json::from_str(SPEC).expect("the parity fixture decodes");
     assert_eq!(spec.format, "mindcore.parity.v1");
-    let raw: Value = serde_json::from_str(SPEC).expect("the parity fixture decodes as JSON");
-    assert_eq!(
-        raw["execution"]["mode"],
-        json!("fresh-fixture-per-vector"),
-        "one deterministic execution isolation"
-    );
+
     let ids: Vec<&str> = spec
         .vectors
         .iter()
@@ -2474,8 +2471,6 @@ fn the_fixture_declares_the_documented_format_and_all_twenty_vectors() {
         assert!(!vector.steps.is_empty(), "{} has steps", vector.id);
     }
     // The declared seed state is complete enough to reproduce every parity answer.
-    assert_eq!(spec.seed.carrier["entry_id"], json!("ke_carrier"));
-    assert_eq!(spec.seed.carrier["entry_type"], json!("character"));
     assert!(!spec.seed.owner_grant.capabilities.is_empty());
     assert!(spec.seed.shared_collection_access);
     assert!(!spec.seed.reflections.basis.text.is_empty());

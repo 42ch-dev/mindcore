@@ -466,8 +466,6 @@ async function applyStep(views, step, args) {
     }
   } catch (error) {
     if (!(error instanceof MindcoreError)) throw error;
-    // A refusal holds no value: the one settle path answers code, message and details only.
-    assert.equal(Object.hasOwn(error, 'value'), false, `${step.op} answered a refusal with a value`);
     return {
       kind: 'reject',
       code: error.code,

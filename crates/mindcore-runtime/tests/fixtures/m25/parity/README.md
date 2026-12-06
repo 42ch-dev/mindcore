@@ -2,12 +2,12 @@
 
 The shared fixture set for the three-form parity contract
 (`.mstar/iterations/m25-s10-standardisation/specs/scoped-parity.md` §4). It is
-plain JSON with no Rust, JavaScript or SQL in it: one harness per language seeds
-the described fixture state, drives its own form and compares canonical answers.
+plain JSON with no Rust, JavaScript or SQL in it: a harness seeds the described
+fixture state, drives its own form and compares canonical answers.
 
 `vectors.json` is the whole contract. `crates/mindcore-runtime/tests/scoped_parity.rs`
-is the Rust reference harness; `bindings/node/test.mjs` consumes the same file for the
-binding form.
+is the Rust reference harness and `bindings/node/parity.mjs` consumes the same file
+for the binding form.
 
 ## Top level
 
@@ -32,8 +32,10 @@ to `a`.
 
 ## Seed state
 
-`seed` declares the rest of the state and, in `seed.construction`, the operation order
-a consumer must reproduce. A harness must apply all of it before the first vector.
+`seed` declares the rest of the state. `seed.construction` records the initial seed
+operations and the vector-specific execution rules. A harness must apply the
+initial seed operations before the first vector; P3 and P14 entries run at their
+own vector boundaries.
 
 | Member | Value a harness must produce |
 |--------|------------------------------|
@@ -44,30 +46,12 @@ a consumer must reproduce. A harness must apply all of it before the first vecto
 | `seed.activation` | `after-direct-documents-before-gate-documents`: activate the tenant once, after the direct documents and before the gate document. |
 | `seed.reflections` | The reflection basis record, personality profile, `reflect`/`records_read`/`records_write` grant, generation and capture identities (below). |
 
-`seed.construction` restates the exact operations, in order:
-
-1. Create each Mind through the registry create path: one `memory_spaces` row, one
-   `knowledge_entries` carrier row in `mind:<mind-id>`, one `minds` registry row and
-   one default capability grant for the Mind's owner.
-2. Register `subject` on Mind `a` through the memory adapter's `ensure_subject` with
-   the owner principal.
-3. Write every `write: "direct"` document: stage `path` with `body`, publish the head,
-   write its disclosure entry (`entry_type "spec"`, `canonical_name` = `entry_id`,
-   `status "confirmed"`, `schema_version 1`, empty `body` and `extensions`, revision
-   omitted so the store assigns 1), commit, then run the projection walk for the
-   collection. The disclosure `canonical_name` is test data only: the card's name and
-   path come from the compiled front matter.
-4. Admit the shared collection (above).
-5. Activate the tenant's knowledge claims.
-6. Write every `write: "gate"` document through the knowledge write gate with
-   `expected_base_revision` omitted. The entry carries `entry_type "spec"`,
-   `canonical_name` = `path`, empty `body`,
-   `extensions.mindcore.request_id` (unique, value not asserted),
-   `extensions.mindcore.document` = `body`, and a `source_anchor` whose `source_id` is
-   `path` and whose `mindcore` namespace is empty. The gate requires the compiled
-   document's canonical path to name the entry id (`path_entry_id_mismatch`
-   otherwise), which is why `spec.delete` declares `docs/spec.delete`, not `.md`.
-7. Seed the reflection basis record and profile, and the `reflect` grant (below).
+`seed.construction` is authoritative for the operation order. Its initial entries
+cover Mind creation, subject registration, direct documents, shared-collection
+admission, tenant activation and gate documents. Reflection state is declared
+separately in `seed.reflections`. The final construction entries define P3's
+capture-then-advance prelude and P14's independent fixture per form; those two
+entries run at their vector boundaries, not during initial seed.
 
 ### Reflection state
 
@@ -242,9 +226,9 @@ messages.
 entry_type: "character", extensions: {}, revision: 1, schema_version: 1, status:
 "confirmed" }]`. The `minds::create` carrier writer and the bare-list query are
 unchanged since `1a036ae`, and the wp1 old-client recording
-(`old-client/document-free-collection-list.json`) proves the same `KnowledgeEntry`
-serialization shape at that baseline, so this is the `1a036ae` answer for equivalent
-state.
+(`crates/mindcore-spoke/tests/fixtures/m25/old-client/document-free-collection-list.json`)
+proves the same `KnowledgeEntry` serialization shape at that baseline, so this is the
+`1a036ae` answer for equivalent state.
 
 ## Frame settings
 
