@@ -1,0 +1,81 @@
+[
+  {
+    "body": {
+      "summary": "what this holder currently holds"
+    },
+    "canonical_name": "ke_carrier's carrier",
+    "entry_id": "ke_carrier",
+    "entry_type": "note",
+    "extensions": {},
+    "revision": 1,
+    "schema_version": 1,
+    "status": "confirmed"
+  },
+  {
+    "body": {
+      "summary": "the frozen brief"
+    },
+    "canonical_name": "docs/spec.brief.md",
+    "entry_id": "spec.brief",
+    "entry_type": "spec",
+    "extensions": {
+      "mindcore": {
+        "card": {
+          "canonical_path": "docs/spec.brief.md",
+          "collection": "wren",
+          "entry_id": "spec.brief",
+          "kind": null,
+          "node_kind": "document",
+          "sections": 1,
+          "size": 155,
+          "summary": "the frozen brief",
+          "tags": [],
+          "title": "docs/spec.brief.md",
+          "version": 1
+        },
+        "document_ref": {
+          "collection": "wren",
+          "entry_id": "spec.brief"
+        },
+        "layers": [
+          "l0",
+          "l1"
+        ],
+        "outline": {
+          "continuation": null,
+          "omitted": 0,
+          "oversized": null,
+          "sections": [
+            {
+              "byte_end": 131,
+              "byte_size": 47,
+              "byte_start": 84,
+              "handle": {
+                "document": {
+                  "collection": "wren",
+                  "entry_id": "spec.brief"
+                },
+                "section": "rule",
+                "span": {
+                  "end": 131,
+                  "start": 84
+                },
+                "span_digest": "0fc1f90d3d9f9fae953fa02357bb308c",
+                "version": 1
+              },
+              "kind": "policy",
+              "position": 0,
+              "section_id": "rule",
+              "span_digest": "0fc1f90d3d9f9fae953fa02357bb308c",
+              "title": "rule"
+            }
+          ],
+          "truncated": false
+        }
+      }
+    },
+    "revision": 1,
+    "schema_version": 1,
+    "status": "confirmed"
+  }
+]

@@ -7009,6 +7009,128 @@ async fn a_negotiated_connection_retires_the_primary_carriers_and_an_old_client_
     );
 }
 
+/// The M25 wp1 old-client fixtures, recorded at `1a036ae`: the answers a peer that never
+/// negotiates `spoke-knowledge-view` received then, and still receives.
+const OLD_CLIENT_FIXTURES: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../mindcore-spoke/tests/fixtures/m25/old-client"
+);
+
+/// The frozen document: stable bytes, two sections, fixed metadata card.
+const OLD_CLIENT_DOCUMENT: &str = "---\ncanonical_path: docs/spec.brief.md\nsummary: the frozen brief\n---\n\n# spec.brief\n\n## rule {#rule kind=policy}\n\nkeep alpha days.\n\n## notes\n\nfrozen bytes.\n";
+
+/// The exact bytes of one answer: a canonical JSON rendering, indented, one trailing newline.
+fn fixture_bytes<T: serde::Serialize>(value: &T) -> String {
+    let mut text =
+        serde_json::to_string_pretty(&serde_json::to_value(value).expect("the answer is JSON"))
+            .expect("serialize the answer");
+    text.push('\n');
+    text
+}
+
+/// One answer must equal its `1a036ae` fixture byte for byte, and the fixture carries no `v1:`
+/// string: the old cohort sees bare ids only.
+fn assert_frozen_fixture(name: &str, value: &impl serde::Serialize) {
+    let expected = std::fs::read_to_string(std::path::Path::new(OLD_CLIENT_FIXTURES).join(name))
+        .unwrap_or_else(|error| panic!("read the {name} fixture: {error}"));
+    assert!(
+        !expected.contains("v1:"),
+        "{name} is an old-client answer and carries no standard id"
+    );
+    assert_eq!(
+        fixture_bytes(value),
+        expected,
+        "{name} moved off the 1a036ae bytes"
+    );
+}
+
+/// M25 wp1 Task 2, closing the M24 R2 residual (`I-000262`): the three old-client answers are
+/// frozen from `1a036ae` and a peer that does not negotiate `spoke-knowledge-view` reproduces
+/// them byte for byte at the wp1 head. The fixtures live in
+/// `crates/mindcore-spoke/tests/fixtures/m25/old-client/`; the same requests recorded them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_old_client_receives_the_frozen_1a036ae_bytes() {
+    // A collection with no documents at all: the second fixture of the three.
+    let bare = Fixture::open().await;
+    let (_bare_dir, bare_serve) = bare.serve();
+    let bare_surface = knowledge_surface(&bare_serve, principal_admission()).await;
+    let bare_client = connect(&bare_surface, &KNOWLEDGE_CAPABILITIES).await;
+    let document_free = expect_ok(
+        KnowledgeQueryPort::list_knowledge_entries(
+            &*bare_client.adapter,
+            &request_scope(SPACE, None),
+        )
+        .await,
+        "the document-free collection list",
+    );
+    assert_frozen_fixture("document-free-collection-list.json", &document_free);
+    drop(bare_client);
+
+    let fixture = Fixture::open().await;
+    fixture
+        .publish_document(COLLECTION, "spec.brief", OLD_CLIENT_DOCUMENT)
+        .await;
+    let (_dir, serve) = fixture.serve();
+    let surface = knowledge_surface(&serve, principal_admission()).await;
+    // The two knowledge flags and no view flag: this peer never negotiates
+    // `spoke-knowledge-view`, so every request below stays on the `1a036ae` path.
+    let old_client = connect(&surface, &KNOWLEDGE_CAPABILITIES).await;
+    let dialer = &*old_client.adapter;
+
+    let dynamic = expect_ok(
+        KnowledgeQueryPort::list_knowledge_entries(
+            dialer,
+            &request_scope(
+                SPACE,
+                Some(json!({ "mindcore": { "view_levels": ["l0", "l1"] } })),
+            ),
+        )
+        .await,
+        "the dynamic-entry list",
+    );
+    assert_frozen_fixture("dynamic-entry-list.json", &dynamic);
+
+    let outline = expect_ok(
+        KnowledgeQueryPort::list_knowledge_entries(
+            dialer,
+            &request_scope(
+                SPACE,
+                Some(json!({ "mindcore": { "view_levels": ["l1"] } })),
+            ),
+        )
+        .await,
+        "the outline list",
+    );
+    let handle = outline
+        .iter()
+        .find(|entry| entry.entry_id == "spec.brief")
+        .and_then(|entry| entry.extensions.get(&mindcore_extension_key()))
+        .and_then(|mindcore| mindcore.get("outline"))
+        .and_then(|outline| outline.get("sections"))
+        .and_then(Value::as_array)
+        .and_then(|sections| sections.first())
+        .and_then(|section| section.get("handle"))
+        .cloned()
+        .expect("the outline's first handle");
+
+    let span_request = request_scope(
+        SPACE,
+        Some(json!({ "mindcore": { "view_levels": ["l2"], "span_handles": [handle] } })),
+    );
+    let span = expect_ok(
+        dialer
+            .get_knowledge_entry_in_scope("spec.brief", Some(&span_request))
+            .await,
+        "the one-handle get",
+    );
+    assert_frozen_fixture("span-handle-get.json", &span);
+}
+
+/// The `mindcore` extension namespace key, as the pinned schema spells it.
+fn mindcore_extension_key() -> spoke_schemas::knowledge_entry::ExtensionKey {
+    spoke_schemas::knowledge_entry::ExtensionKey::try_from("mindcore").expect("the extension key")
+}
+
 /// A session that serves history negotiates the knowledge face's three flags with it: both
 /// history ops admit through that face's callbacks.
 const HISTORY_CAPABILITIES: [&str; 4] = [

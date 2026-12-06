@@ -1,0 +1,30 @@
+{
+  "body": {},
+  "canonical_name": "spec.brief",
+  "entry_id": "spec.brief",
+  "entry_type": "spec",
+  "extensions": {
+    "mindcore": {
+      "layers": [
+        "l2"
+      ],
+      "spans": [
+        {
+          "byte_end": 131,
+          "byte_start": 84,
+          "document_ref": {
+            "collection": "wren",
+            "entry_id": "spec.brief"
+          },
+          "section_id": "rule",
+          "span_digest": "0fc1f90d3d9f9fae953fa02357bb308c",
+          "text": "## rule {#rule kind=policy}\n\nkeep alpha days.\n\n",
+          "version": 1
+        }
+      ]
+    }
+  },
+  "revision": 1,
+  "schema_version": 1,
+  "status": "confirmed"
+}
