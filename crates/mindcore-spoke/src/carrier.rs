@@ -20,7 +20,9 @@ use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
 use spoke_schemas::knowledge_entry::ExtensionKey as EntryKey;
 use spoke_schemas::{ExtensionKey, KnowledgeEntry, Scope};
 
-use crate::served_knowledge::{ContainerCursor, L0Card, MindKnowledgePort, OutlineView, B_L1};
+use crate::served_knowledge::{
+    ContainerCursor, ContainerView, L0Card, MindKnowledgePort, OutlineView, B_L1,
+};
 
 /// The product namespace the read carriers ride in.
 pub const NAMESPACE: &str = "mindcore";
@@ -386,17 +388,48 @@ pub async fn read_container_view(
     layers: &[String],
     after: Option<&ContainerCursor>,
 ) -> SpokeResult<Value> {
-    if path.is_empty() {
-        return spoke_operations::spoke_reject(
-            SpokeRejectCode::InvalidInput,
-            "read_container_view requires a container path",
-            None,
-        );
+    if let Err(reject) = container_path(path) {
+        return SpokeResult::Reject(reject);
     }
     let layers = match container_layers(layers) {
         Ok(layers) => layers,
         Err(reject) => return SpokeResult::Reject(reject),
     };
+    match container_view_selected(port, scope, collection, path, after).await {
+        SpokeResult::Ok(view) => SpokeResult::Ok(container_value(&layers, &view)),
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    }
+}
+
+/// The typed container read the shared scoped entry serves: one admitted scope's bounded L0 card
+/// and L1 child navigation, with the wire tool's own path, collection and layer rules.
+pub async fn container_view(
+    port: &MindKnowledgePort,
+    scope: &Scope,
+    collection: Option<&str>,
+    path: &str,
+    layers: &[ViewLayer],
+    after: Option<&ContainerCursor>,
+) -> SpokeResult<ContainerView> {
+    if let Err(reject) = container_path(path) {
+        return SpokeResult::Reject(reject);
+    }
+    if let Err(reject) = container_selection(layers) {
+        return SpokeResult::Reject(reject);
+    }
+    container_view_selected(port, scope, collection, path, after).await
+}
+
+/// The one derivation both the wire and typed entries run: the collection is explicit or the
+/// registered primary collection, and the answer is the bounded container view. The path and
+/// layer checks precede it, in that order, on both entries.
+async fn container_view_selected(
+    port: &MindKnowledgePort,
+    scope: &Scope,
+    collection: Option<&str>,
+    path: &str,
+    after: Option<&ContainerCursor>,
+) -> SpokeResult<ContainerView> {
     let layered = match port.layered_read(scope).await {
         SpokeResult::Ok(layered) => layered,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -410,10 +443,15 @@ pub async fn read_container_view(
             Err(error) => return SpokeResult::Reject(read_refusal(error)),
         },
     };
-    let view = match layered.container(&collection, path, after, B_L1).await {
-        Ok(view) => view,
-        Err(error) => return SpokeResult::Reject(read_refusal(error)),
-    };
+    match layered.container(&collection, path, after, B_L1).await {
+        Ok(view) => SpokeResult::Ok(view),
+        Err(error) => SpokeResult::Reject(read_refusal(error)),
+    }
+}
+
+/// The wire answer of one typed container read: the requested layers and exactly the members
+/// those layers carry, never a fabricated container version.
+pub fn container_value(layers: &[ViewLayer], view: &ContainerView) -> Value {
     let mut body = Map::new();
     body.insert(
         "layers".to_owned(),
@@ -431,36 +469,78 @@ pub async fn read_container_view(
         body.insert("omitted".to_owned(), json!(view.omitted));
         body.insert("continuation".to_owned(), json!(view.continuation));
     }
-    SpokeResult::Ok(Value::Object(body))
+    Value::Object(body)
 }
 
-/// The container tool's requested layers: a container serves `l0` and `l1` only.
-fn container_layers(layers: &[String]) -> Result<Vec<ViewLayer>, SpokeReject> {
+/// The one refusal an unnamed container path answers, before any layer is parsed. Both the wire
+/// and typed entries check it first, so `path: ""` with a bad layer keeps the original refusal.
+pub fn container_path(path: &str) -> Result<(), SpokeReject> {
+    if path.is_empty() {
+        return Err(SpokeReject {
+            code: SpokeRejectCode::InvalidInput,
+            message: "read_container_view requires a container path".to_owned(),
+            details: None,
+        });
+    }
+    Ok(())
+}
+
+/// The container tool's requested layers: a container serves `l0` and `l1` only. The parse order
+/// and the selection rules are the wire tool's own, so a mixed request answers the same refusal.
+pub fn container_layers(layers: &[String]) -> Result<Vec<ViewLayer>, SpokeReject> {
     if layers.is_empty() {
-        return Err(invalid(
-            VIEW_LAYER_UNSUPPORTED,
-            "the request names no view layer",
-        ));
+        return Err(no_view_layer());
     }
     let mut requested = Vec::with_capacity(layers.len());
     for layer in layers {
-        let parsed = ViewLayer::parse(layer).ok_or_else(|| {
-            invalid(
-                VIEW_LAYER_UNSUPPORTED,
-                format!("the host serves l0, l1 and l2, not {layer}"),
-            )
-        })?;
+        let parsed = ViewLayer::parse(layer).ok_or_else(|| unsupported_layer(layer))?;
         if parsed == ViewLayer::L2 {
-            return Err(invalid(
-                VIEW_LAYER_UNSUPPORTED,
-                "a container view serves l0 and l1 only; l2 is a document section",
-            ));
+            return Err(leaf_layer_not_served());
         }
         if !requested.contains(&parsed) {
             requested.push(parsed);
         }
     }
     Ok(requested)
+}
+
+/// The typed selection a facade caller's `ViewLayer` list gets: the same empty and `l2` refusals
+/// and the same first-seen dedup order as a wire request.
+pub fn container_selection(layers: &[ViewLayer]) -> Result<Vec<ViewLayer>, SpokeReject> {
+    if layers.is_empty() {
+        return Err(no_view_layer());
+    }
+    let mut requested = Vec::with_capacity(layers.len());
+    for &layer in layers {
+        if layer == ViewLayer::L2 {
+            return Err(leaf_layer_not_served());
+        }
+        if !requested.contains(&layer) {
+            requested.push(layer);
+        }
+    }
+    Ok(requested)
+}
+
+/// The one refusal a request naming no layer answers.
+fn no_view_layer() -> SpokeReject {
+    invalid(VIEW_LAYER_UNSUPPORTED, "the request names no view layer")
+}
+
+/// The one refusal a token outside `l0`, `l1` and `l2` answers.
+fn unsupported_layer(layer: &str) -> SpokeReject {
+    invalid(
+        VIEW_LAYER_UNSUPPORTED,
+        format!("the host serves l0, l1 and l2, not {layer}"),
+    )
+}
+
+/// The one refusal a container request naming `l2` answers: a container has no leaf body.
+fn leaf_layer_not_served() -> SpokeReject {
+    invalid(
+        VIEW_LAYER_UNSUPPORTED,
+        "a container view serves l0 and l1 only; l2 is a document section",
+    )
 }
 
 /// A read failure as the tool states it: a capability refusal stays the fixed no-detail refusal,

@@ -2,6 +2,7 @@
 // mind_facade.rs` through `index.js`, then the three refusals that are cheapest to get wrong.
 
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import {
   mkdtempSync,
   mkdirSync,
@@ -12,12 +13,15 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { after, describe, it } from 'node:test';
 
 import { MindView, MindcoreClient, MindcoreError } from './index.js';
+
+const require = createRequire(import.meta.url);
 
 const CALLER = 'caller_wren';
 const SUBJECT = 'subj_wren';
@@ -448,6 +452,210 @@ describe('the in-process binding', () => {
     );
   });
 });
+
+/**
+ * The scoped face over one addon handle. The addon opens a Mind without a host composition, so
+ * every facade call answers the facade's own `NOT_AUTHORIZED`; what these cases pin is that each
+ * export reaches its `Mind` method, settles that refusal with its code and no `details`, and
+ * hands every standard id through untouched.
+ */
+describe('the scoped binding face', () => {
+  it('exposes the eight scoped operations through the facade', async () => {
+    const client = await open('scoped');
+    const mind = await client.createMind({ displayName: 'Scoped' });
+    const refused = (error) => {
+      assert.ok(error instanceof MindcoreError);
+      assert.equal(error.code, 'NOT_AUTHORIZED');
+      assert.equal(error.details, undefined, 'the facade refusal carries no details');
+      return true;
+    };
+
+    await assert.rejects(() => mind.knowledgeView('v1:scope:doc', ['l0']), refused);
+    await assert.rejects(() => mind.knowledgeViewList(['l0']), refused);
+    await assert.rejects(() => mind.knowledgeHydrate([]), refused);
+    await assert.rejects(
+      () => mind.knowledgeContainerView({ path: '/a', layers: ['l0'] }),
+      refused,
+    );
+    await assert.rejects(
+      () =>
+        mind.knowledgeHistoryGet({
+          document_ref: { collection: 'primary', entry_id: 'doc' },
+          revision: 1,
+        }),
+      refused,
+    );
+    await assert.rejects(
+      () =>
+        mind.knowledgeDeleteDocument({
+          document_ref: { collection: 'primary', entry_id: 'doc' },
+          request_id: 'req-scoped',
+        }),
+      refused,
+    );
+    await assert.rejects(() => mind.knowledgeWriteReceipt({ request_id: 'req-scoped' }), refused);
+    await assert.rejects(() => mind.assembleFrame({ mind_id: mind.id }), refused);
+  });
+
+  it('treats every standard entry id as one opaque string', async () => {
+    // The binding parses no v1 id: a bare, malformed or foreign-Mind id reaches the facade
+    // untouched and answers the facade's refusal, never one this addon invented.
+    const client = await open('opaque');
+    const mind = await client.createMind({ displayName: 'Opaque' });
+    for (const entryId of ['doc', 'v1::doc', 'v1:another-mind:doc', 'v1:a:doc']) {
+      await assert.rejects(
+        () => mind.knowledgeView(entryId, ['l0']),
+        (error) => {
+          assert.ok(error instanceof MindcoreError);
+          assert.equal(error.code, 'NOT_AUTHORIZED', entryId);
+          return true;
+        },
+      );
+    }
+  });
+
+  it('decodes the scoped arguments by the shared wire rules', async () => {
+    const client = await open('scoped-decode');
+    const mind = await client.createMind({ displayName: 'Decoded' });
+
+    await assert.rejects(
+      () => mind.knowledgeView('v1:a:doc', ['l3']),
+      (error) => {
+        assert.ok(error instanceof MindcoreError);
+        assert.equal(error.code, 'INVALID_INPUT');
+        assert.match(error.message, /layers/);
+        return true;
+      },
+    );
+
+    // The shared container order: an unnamed path answers before any layer is parsed.
+    await assert.rejects(
+      () => mind.knowledgeContainerView({ path: '', layers: ['l2'] }),
+      (error) => {
+        assert.ok(error instanceof MindcoreError);
+        assert.equal(error.code, 'INVALID_INPUT');
+        assert.match(error.message, /container path/);
+        return true;
+      },
+    );
+    await assert.rejects(
+      () => mind.knowledgeContainerView({ path: '/a', layers: ['l2'] }),
+      (error) => {
+        assert.ok(error instanceof MindcoreError);
+        assert.equal(error.code, 'INVALID_INPUT');
+        return true;
+      },
+    );
+
+    // Unknown members are refused, never ignored: a second Mind cannot ride in the input.
+    await assert.rejects(
+      () => mind.knowledgeWriteReceipt({ request_id: 'req-scoped', scope_id: 'another-mind' }),
+      (error) => {
+        assert.ok(error instanceof MindcoreError);
+        assert.equal(error.code, 'INVALID_INPUT');
+        assert.match(error.message, /scope_id/);
+        return true;
+      },
+    );
+  });
+
+  it('serves one tenant through a host-trusted authenticated client', async () => {
+    // The host names the authority root, the principal and the tenant once, at open. Every Mind
+    // the client opens is then admitted by that principal and served from that tenant.
+    const client = await MindcoreClient.openAuthenticated({
+      authorityRoot: scratchDirectory('mindcore-authority-'),
+      callerId: CALLER,
+      tenant: 'acme',
+      journalDir: join(root, 'authenticated-journal'),
+    });
+    const first = await client.createMind({ id: 'scoped_a', displayName: 'A' });
+    const second = await client.createMind({ id: 'scoped_b', displayName: 'B' });
+
+    const listedFirst = await first.knowledgeViewList(['l0']);
+    const listedSecond = await second.knowledgeViewList(['l0']);
+    assert.deepEqual(
+      listedFirst.map((entry) => entry.entry_id),
+      ['v1:scoped_a:ke_carrier'],
+      'the standard list speaks the opaque v1 id of this Mind',
+    );
+    assert.deepEqual(
+      listedSecond.map((entry) => entry.entry_id),
+      ['v1:scoped_b:ke_carrier'],
+      'the second Mind answers its own id for the same local carrier',
+    );
+
+    const view = await first.knowledgeView(listedFirst[0].entry_id, ['l0']);
+    assert.equal(view.entry_id, 'v1:scoped_a:ke_carrier');
+    assert.equal(typeof view.revision, 'number');
+
+    // The other Mind's id is the facade's named refusal: no scope matches it, and the binding
+    // neither rewrites nor strips it.
+    await assert.rejects(
+      () => first.knowledgeView(listedSecond[0].entry_id, ['l0']),
+      (error) => {
+        assert.ok(error instanceof MindcoreError);
+        assert.equal(error.code, 'INVALID_INPUT');
+        assert.deepEqual(error.details, {
+          field: 'entry_id',
+          reason: 'ENTRY_ID_SCOPE_MISMATCH',
+        });
+        return true;
+      },
+    );
+
+    // An authorized lookup of a request id nobody wrote is the decider's `unknown`.
+    const receipt = await first.knowledgeWriteReceipt({ request_id: 'never-written' });
+    assert.equal(receipt.request_id, 'never-written');
+    assert.equal(receipt.state, 'unknown');
+    assert.deepEqual(receipt.outcomes, []);
+
+    // The old direct-store reads keep answering on the same authenticated handle.
+    const carrier = await first.knowledgeGet('ke_carrier');
+    assert.equal(carrier.entry_id, 'ke_carrier');
+    assert.deepEqual(
+      (await first.knowledgeList()).map((entry) => entry.entry_id),
+      ['ke_carrier'],
+    );
+  });
+
+  it('mirrors the generated SPOKE 0.20 wire types', () => {
+    const compiler = conformanceCompiler();
+    assert.ok(
+      compiler,
+      'the generated-type conformance check requires bindings/node devDependencies; ' +
+        'install them with `npm install` before running this suite',
+    );
+    const here = dirname(fileURLToPath(import.meta.url));
+    const checked = spawnSync(
+      process.execPath,
+      [
+        compiler,
+        '--noEmit',
+        '--strict',
+        '--target',
+        'es2022',
+        '--module',
+        'nodenext',
+        '--moduleResolution',
+        'nodenext',
+        join(here, 'conformance.ts'),
+      ],
+      { cwd: here, encoding: 'utf8' },
+    );
+    assert.equal(checked.status, 0, `${checked.stdout}${checked.stderr}`);
+  });
+});
+
+/** The compiler and the generated package this package's conformance check reads, when installed. */
+function conformanceCompiler() {
+  try {
+    const manifest = require.resolve('typescript/package.json');
+    require.resolve('@42ch/spoke-schemas');
+    return join(dirname(manifest), 'lib', 'tsc.js');
+  } catch {
+    return undefined;
+  }
+}
 
 /** The carrier with one current-view cognition record appended, as the facade example builds it. */
 function withRecord(carrier, carrierEntryId, mindId, recordId) {

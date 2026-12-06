@@ -2987,6 +2987,7 @@ dependencies = [
  "chrono",
  "mindcore-base",
  "mindcore-runtime",
+ "mindcore-spi",
  "mindcore-spoke",
  "mindcore-sqlite",
  "napi",

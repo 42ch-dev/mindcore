@@ -2998,6 +2998,8 @@ mod frame_refusal {
             .await
             .unwrap();
         let created = ok(minds::create(&store, &request(OWNER)).await);
+        // The same caller owns a second Mind; the handle for `created` must refuse its frames.
+        let sibling = ok(minds::create(&store, &request(OWNER)).await);
         let foreign = ok(minds::create(&store, &request("foreign_owner")).await);
         ensure_subject(&store, created.id.as_str()).await;
         let repos = Arc::new(mindcore_spoke::entry::TenantRepos::new(authorities.clone()));
@@ -3171,6 +3173,12 @@ mod frame_refusal {
             tool_frame,
             "the tool answers the in-process frame"
         );
+        let facade_frame = ok(handle.assemble_frame(tool_arguments.clone()).await);
+        assert_eq!(
+            facade_frame, tool_frame,
+            "the Mind facade answers the tool frame"
+        );
+        let frame_arguments = tool_arguments.clone();
 
         tool_arguments["host_ext"] = json!({ "correlation_id": "frame-parity" });
         let with_ext = ok(mindcore_runtime::frame_tool::assemble(
@@ -3971,5 +3979,21 @@ mod frame_refusal {
             matches!(workflows.assemble_mind_frame(&owner, &frame_request, &deps, now, None).await,
             Err(SpiError::Settlement(refusal)) if refusal.code == SpokeRejectCode::NotAuthorized)
         );
+
+        // The same caller owns a second Mind: the handle for `created` must refuse a frame that
+        // names the sibling rather than assembling another Mind's context.
+        let mut sibling_arguments = frame_arguments.clone();
+        sibling_arguments["mind_id"] = json!(sibling.id.as_str());
+        sibling_arguments["collection"] =
+            json!(mindcore_sqlite::minds::knowledge_collection_of(&sibling.id));
+        match handle.assemble_frame(sibling_arguments).await {
+            SpokeResult::Reject(reject) => {
+                assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
+                assert_eq!(reject.message, "frame request does not name this Mind");
+            }
+            SpokeResult::Ok(value) => {
+                panic!("the handle assembled another Mind's frame: {value}")
+            }
+        }
     }
 }

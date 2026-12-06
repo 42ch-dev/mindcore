@@ -25,20 +25,26 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use napi_derive::napi;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use mindcore_base::boundary::CallerId;
 use mindcore_base::ids::MindId;
 use mindcore_runtime::minds::{self, CreateMind, Mind as MindRow, MindStatus};
-use mindcore_runtime::{journal_dir, Capture, Mind, Recall};
-use mindcore_spoke::{MemoryAdapter, MemoryStage};
-use mindcore_sqlite::MindStore;
+use mindcore_runtime::scoped_read::{write_receipt_value, ContainerAfter};
+use mindcore_runtime::{journal_dir, Capture, Mind, Recall, ScopedKnowledge, SessionNegotiation};
+use mindcore_spi::knowledge::DocumentRef;
+use mindcore_spoke::carrier;
+use mindcore_spoke::entry::split::SplitKnowledgePort;
+use mindcore_spoke::entry::TenantRepos;
+use mindcore_spoke::{MemoryAdapter, MemoryStage, MindKnowledgePort, ScopedKnowledgeBoundary};
+use mindcore_sqlite::{MindStore, RoutedKnowledgeStore, TenantAuthorities};
 use spoke_operations::{spoke_reject, SpokeReject, SpokeRejectCode, SpokeResult};
 use spoke_schemas::memory_candidates_review_request::Decision as ReviewDecision;
 use spoke_schemas::{
-    KnowledgeEntry, MemoryCandidatesReviewResponse, MemoryCaptureResponse, MemoryRecallResponse,
-    Principal,
+    HydrationHandle, KnowledgeEntry, KnowledgeHydrateResponse, KnowledgeViewEntry,
+    KnowledgeViewLayer, MemoryCandidatesReviewResponse, MemoryCaptureResponse,
+    MemoryRecallResponse, Principal,
 };
 
 /// What `openClient` is given: the one store file this client serves, the caller every call
@@ -56,6 +62,18 @@ pub struct ClientOptions {
 pub struct CreateMindOptions {
     pub id: Option<String>,
     pub display_name: Option<String>,
+}
+
+/// What `openAuthenticatedClient` is given: the authority root the tenant's database and bare
+/// repository live under, the host-trusted principal every call admits, the tenant it belongs
+/// to, and the journal root `review` publishes under. Every member is host configuration from
+/// the open call; no later call may select a tenant, a principal or a root.
+#[napi(object)]
+pub struct AuthenticatedClientOptions {
+    pub authority_root: String,
+    pub caller_id: String,
+    pub tenant: String,
+    pub journal_dir: Option<String>,
 }
 
 /// One memory capture as JavaScript supplies it: the wire request's own members, with `content`
@@ -254,6 +272,18 @@ pub struct MindcoreClient {
     store: Arc<MindStore>,
     caller: CallerId,
     journal_root: Option<PathBuf>,
+    /// The host-trusted authenticated face this client was opened with, if any: the principal
+    /// the host supplied, the tenant's repositories and the one knowledge port every Mind it
+    /// opens delegates to. Absent for the plain in-process client.
+    authenticated: Option<Authenticated>,
+}
+
+/// One authenticated client's host-supplied identity and the composition it shares with every
+/// Mind the client opens. Built once, at open: no call selects a principal, a tenant or a port.
+struct Authenticated {
+    principal: Principal,
+    repos: Arc<TenantRepos>,
+    port: Arc<MindKnowledgePort>,
 }
 
 impl MindcoreClient {
@@ -278,11 +308,37 @@ impl MindcoreClient {
                 None,
             );
         }
-        match Mind::open(&self.store, &self.caller, mind_id).await {
-            SpokeResult::Ok(mind) => SpokeResult::Ok(MindView {
-                mind: self.publishing(mind),
-            }),
-            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        match &self.authenticated {
+            Some(authenticated) => {
+                // The host-trusted principal and the tenant repositories it names are the
+                // composition `open_authenticated` verifies; the opened Mind shares the one
+                // scoped entry the client's port serves, so this is the same admission the
+                // in-process and served forms run.
+                let mind = match Mind::open_authenticated(
+                    &self.store,
+                    authenticated.principal.clone(),
+                    mind_id.as_str(),
+                    &authenticated.repos,
+                )
+                .await
+                {
+                    SpokeResult::Ok(mind) => mind,
+                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                };
+                let scoped = Arc::new(ScopedKnowledge::new(
+                    Arc::clone(&authenticated.port),
+                    Arc::new(SessionNegotiation::new(Vec::new())),
+                ));
+                SpokeResult::Ok(MindView {
+                    mind: self.publishing(mind.with_scoped_knowledge(scoped)),
+                })
+            }
+            None => match Mind::open(&self.store, &self.caller, mind_id).await {
+                SpokeResult::Ok(mind) => SpokeResult::Ok(MindView {
+                    mind: self.publishing(mind),
+                }),
+                SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+            },
         }
     }
 
@@ -442,42 +498,9 @@ fn store_path_fault(path: &Path) -> Option<std::io::Error> {
 /// `INTERNAL_ERROR`.
 #[napi]
 pub async fn open_client(options: ClientOptions) -> ClientResult {
-    let journal_root = match &options.journal_dir {
-        Some(dir) => {
-            let configured = PathBuf::from(dir);
-            if configured.as_os_str().is_empty() {
-                return ClientResult::refused(&SpokeReject {
-                    code: SpokeRejectCode::InvalidInput,
-                    message:
-                        "journalDir is empty: name the directory `review` should publish under"
-                            .to_string(),
-                    details: path_details(
-                        "journalDir",
-                        &configured,
-                        std::io::ErrorKind::InvalidInput,
-                    ),
-                });
-            }
-            let durable = configured.clone();
-            let walked = napi::tokio::task::spawn_blocking(move || durable_root(&durable)).await;
-            match walked {
-                Ok(Ok(resolved)) => Some(resolved),
-                Ok(Err(error)) => {
-                    return ClientResult::refused(&path_fault("journalDir", &configured, &error))
-                }
-                Err(error) => {
-                    return ClientResult::refused(&SpokeReject {
-                        code: SpokeRejectCode::InternalError,
-                        message: format!(
-                            "the journal root {} could not be prepared: {error}",
-                            configured.display()
-                        ),
-                        details: None,
-                    })
-                }
-            }
-        }
-        None => None,
+    let journal_root = match prepared_journal_root(options.journal_dir.as_deref()).await {
+        Ok(root) => root,
+        Err(reject) => return ClientResult::refused(&reject),
     };
     let configured = PathBuf::from(&options.store_path);
     let store_path = match absolute(&configured) {
@@ -492,6 +515,7 @@ pub async fn open_client(options: ClientOptions) -> ClientResult {
             store: Arc::new(store),
             caller: CallerId::new(options.caller_id),
             journal_root,
+            authenticated: None,
         }),
         Err(error) => ClientResult::refused(&SpokeReject {
             code: SpokeRejectCode::InternalError,
@@ -501,6 +525,166 @@ pub async fn open_client(options: ClientOptions) -> ClientResult {
             ),
             details: store_open_details(&store_path, &error),
         }),
+    }
+}
+
+/// The journal root an open was given, created and made durable here.
+///
+/// `journalDir`, when given, is created, resolved and its whole chain made durable: that is the
+/// host duty `journalDir` requires, because the publisher serves an existing root and never
+/// creates it. A name that cannot be a directory is the caller's `INVALID_INPUT`, an environment
+/// that refuses the work is `INTERNAL_ERROR`.
+async fn prepared_journal_root(journal_dir: Option<&str>) -> Result<Option<PathBuf>, SpokeReject> {
+    let Some(dir) = journal_dir else {
+        return Ok(None);
+    };
+    let configured = PathBuf::from(dir);
+    if configured.as_os_str().is_empty() {
+        return Err(SpokeReject {
+            code: SpokeRejectCode::InvalidInput,
+            message: "journalDir is empty: name the directory `review` should publish under"
+                .to_string(),
+            details: path_details("journalDir", &configured, std::io::ErrorKind::InvalidInput),
+        });
+    }
+    let durable = configured.clone();
+    match napi::tokio::task::spawn_blocking(move || durable_root(&durable)).await {
+        Ok(Ok(resolved)) => Ok(Some(resolved)),
+        Ok(Err(error)) => Err(path_fault("journalDir", &configured, &error)),
+        Err(error) => Err(SpokeReject {
+            code: SpokeRejectCode::InternalError,
+            message: format!(
+                "the journal root {} could not be prepared: {error}",
+                configured.display()
+            ),
+            details: None,
+        }),
+    }
+}
+
+/// Open a client whose every Mind is admitted by a host-trusted principal and served from that
+/// principal's tenant.
+///
+/// The caller names the authority root and the tenant once, at open; the binding opens the
+/// tenant's authority database and repository through [`TenantAuthorities`], opens the Mind
+/// store on the very database the tenant's pool serves, performs the served host's activation
+/// duty (open the repository leaf, seed the tenant's knowledge claims) and builds the same
+/// routed knowledge port the served face composes. No later call selects a principal, a tenant,
+/// a repository or a scope, and the binding adds no admission rule of its own:
+/// `Mind::open_authenticated` resolves the tenant from the host-supplied principal and the
+/// registry read then runs under the caller's live grants.
+#[napi]
+pub async fn open_authenticated_client(options: AuthenticatedClientOptions) -> ClientResult {
+    let journal_root = match prepared_journal_root(options.journal_dir.as_deref()).await {
+        Ok(root) => root,
+        Err(reject) => return ClientResult::refused(&reject),
+    };
+    let root = PathBuf::from(&options.authority_root);
+    if root.as_os_str().is_empty() {
+        return ClientResult::refused(&SpokeReject {
+            code: SpokeRejectCode::InvalidInput,
+            message:
+                "authorityRoot is empty: name the directory the tenant's authority lives under"
+                    .to_string(),
+            details: path_details("authorityRoot", &root, std::io::ErrorKind::InvalidInput),
+        });
+    }
+    let authorities = match TenantAuthorities::open(root).await {
+        SpokeResult::Ok(authorities) => Arc::new(authorities),
+        SpokeResult::Reject(reject) => return ClientResult::refused(&reject),
+    };
+    let authority = match authorities.for_tenant(&options.tenant).await {
+        SpokeResult::Ok(authority) => authority,
+        SpokeResult::Reject(reject) => return ClientResult::refused(&reject),
+    };
+    let database = match authority_database(&authority.pool).await {
+        SpokeResult::Ok(database) => database,
+        SpokeResult::Reject(reject) => return ClientResult::refused(&reject),
+    };
+    let store = match MindStore::open(&database).await {
+        Ok(store) => store,
+        Err(error) => {
+            return ClientResult::refused(&SpokeReject {
+                code: SpokeRejectCode::InternalError,
+                message: format!(
+                    "storePath {} could not be opened: {error}",
+                    database.display()
+                ),
+                details: store_open_details(&database, &error),
+            })
+        }
+    };
+    let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
+    // The served host's activation duty, in its order: open the tenant's repository leaf, then
+    // seed its knowledge claims. A gate write or delete refuses until this row is active, so a
+    // binding client opened without it could not serve the write face at all.
+    if let SpokeResult::Reject(reject) = repos.for_tenant(&options.tenant).await {
+        return ClientResult::refused(&reject);
+    }
+    if let SpokeResult::Reject(reject) =
+        mindcore_spoke::entry::activation::activate(&authority.pool).await
+    {
+        return ClientResult::refused(&reject);
+    }
+    let routed = Arc::new(RoutedKnowledgeStore::new(Arc::clone(&authorities)));
+    let routed_store: Arc<dyn ScopedKnowledgeBoundary> = routed.clone();
+    let port = Arc::new(MindKnowledgePort::new(
+        Arc::clone(&authorities),
+        Arc::clone(&repos),
+        Arc::new(SplitKnowledgePort::new(
+            Arc::clone(&authorities),
+            routed_store,
+            Arc::clone(&repos),
+        )),
+        routed,
+    ));
+    let principal: Principal = match serde_json::from_value(json!({
+        "principal_id": options.caller_id,
+        "extensions": { "mindcore": { "tenant": options.tenant } },
+    })) {
+        Ok(principal) => principal,
+        Err(error) => {
+            return ClientResult::refused(&SpokeReject {
+                code: SpokeRejectCode::InvalidInput,
+                message: format!("callerId is not a principal: {error}"),
+                details: None,
+            })
+        }
+    };
+    ClientResult::answered(MindcoreClient {
+        store: Arc::new(store),
+        caller: CallerId::new(options.caller_id),
+        journal_root,
+        authenticated: Some(Authenticated {
+            principal,
+            repos,
+            port,
+        }),
+    })
+}
+
+/// The authority database file a tenant's pool serves.
+///
+/// `Mind::open_authenticated` requires the Mind store and the composition's authority to name
+/// one file; deriving it from the tenant's own live pool is what proves that pairing from the
+/// opened store rather than trusting a second spelling of the path.
+async fn authority_database(pool: &sqlx::SqlitePool) -> SpokeResult<PathBuf> {
+    let file: Result<String, sqlx::Error> =
+        sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name = 'main'")
+            .fetch_one(pool)
+            .await;
+    match file {
+        Ok(file) if !file.is_empty() => SpokeResult::Ok(PathBuf::from(file)),
+        Ok(_) => spoke_reject(
+            SpokeRejectCode::InternalError,
+            "the tenant authority database names no file",
+            None,
+        ),
+        Err(error) => spoke_reject(
+            SpokeRejectCode::InternalError,
+            format!("the tenant authority database cannot be read: {error}"),
+            None,
+        ),
     }
 }
 
@@ -799,6 +983,222 @@ pub async fn mind_knowledge_put_carrier(
 #[napi]
 pub async fn mind_knowledge_list(view: &MindView) -> Value {
     settle(view.mind.knowledge_list().await)
+}
+
+/// One standard view request's layer set as its wire enum. The caller names layers as strings; an
+/// unknown spelling is the caller's `INVALID_INPUT` before any facade call.
+fn view_layers(layers: Vec<String>) -> SpokeResult<Vec<KnowledgeViewLayer>> {
+    match serde_json::from_value(Value::Array(
+        layers.into_iter().map(Value::String).collect(),
+    )) {
+        Ok(layers) => SpokeResult::Ok(layers),
+        Err(error) => invalid_input(format!("layers is not a knowledge view layer set: {error}")),
+    }
+}
+
+/// One JavaScript object as its decoded wire shape. A member the shape refuses is the caller's
+/// `INVALID_INPUT`, naming the member; nothing is defaulted or silently ignored.
+fn decode_input<T: serde::de::DeserializeOwned>(value: Value, member: &str) -> SpokeResult<T> {
+    match serde_json::from_value(value) {
+        Ok(input) => SpokeResult::Ok(input),
+        Err(error) => invalid_input(format!("{member} is not a valid request: {error}")),
+    }
+}
+
+/// One document on the retained extension face: a collection and the local entry id inside it.
+/// Collection-qualified reads are the only face that names a collection.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DocumentRefInput {
+    collection: String,
+    entry_id: String,
+}
+
+impl DocumentRefInput {
+    fn document(&self) -> DocumentRef {
+        DocumentRef {
+            collection: self.collection.clone(),
+            entry_id: self.entry_id.clone(),
+        }
+    }
+}
+
+/// One container read as JavaScript supplies it: the path and layers the wire tool takes, an
+/// optional admitted collection and the continuation a previous page returned.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContainerViewInput {
+    path: String,
+    layers: Vec<String>,
+    #[serde(default)]
+    collection: Option<String>,
+    #[serde(default)]
+    after: Option<ContainerAfter>,
+}
+
+impl ContainerViewInput {
+    /// The requested layers through the shared wire rules, in the wire's order: an unnamed path
+    /// is refused before any layer is parsed, so a request wrong twice keeps the original refusal.
+    fn requested_layers(&self) -> SpokeResult<Vec<carrier::ViewLayer>> {
+        if let Err(reject) = carrier::container_path(&self.path) {
+            return SpokeResult::Reject(reject);
+        }
+        match carrier::container_layers(&self.layers) {
+            Ok(layers) => SpokeResult::Ok(layers),
+            Err(reject) => SpokeResult::Reject(reject),
+        }
+    }
+}
+
+/// One qualified history read: a document and the exact revision to replay.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryGetInput {
+    document_ref: DocumentRefInput,
+    revision: u64,
+}
+
+/// One document delete through the write gate, under the caller's own request id.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeleteDocumentInput {
+    document_ref: DocumentRefInput,
+    request_id: String,
+}
+
+/// One receipt lookup: the request id the write recorded and the caller's own digest, if any.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WriteReceiptInput {
+    request_id: String,
+    #[serde(default)]
+    digest: Option<String>,
+}
+
+/// The standard view of one primary-collection entry, named by its opaque v1 id. The id crosses
+/// as one string: the binding never parses it, and the facade owns its refusal.
+#[napi]
+pub async fn mind_knowledge_view(view: &MindView, entry_id: String, layers: Vec<String>) -> Value {
+    let layers = match view_layers(layers) {
+        SpokeResult::Ok(layers) => layers,
+        SpokeResult::Reject(reject) => {
+            return settle::<KnowledgeViewEntry>(SpokeResult::Reject(reject))
+        }
+    };
+    settle(view.mind.knowledge_view(&entry_id, layers).await)
+}
+
+/// The standard view of the whole primary collection, under the same opaque ids.
+#[napi]
+pub async fn mind_knowledge_view_list(view: &MindView, layers: Vec<String>) -> Value {
+    let layers = match view_layers(layers) {
+        SpokeResult::Ok(layers) => layers,
+        SpokeResult::Reject(reject) => {
+            return settle::<Vec<KnowledgeViewEntry>>(SpokeResult::Reject(reject))
+        }
+    };
+    settle(view.mind.knowledge_view_list(layers).await)
+}
+
+/// Hydrate the exact handles this Mind's scoped entry issued; any other handle is omitted.
+#[napi]
+pub async fn mind_knowledge_hydrate(view: &MindView, handles: Value) -> Value {
+    let handles: Vec<HydrationHandle> = match decode_input(handles, "handles") {
+        SpokeResult::Ok(handles) => handles,
+        SpokeResult::Reject(reject) => {
+            return settle::<KnowledgeHydrateResponse>(SpokeResult::Reject(reject))
+        }
+    };
+    settle(view.mind.knowledge_hydrate(handles).await)
+}
+
+/// The retained container read: the Mind's primary collection unless one is named.
+#[napi]
+pub async fn mind_knowledge_container_view(view: &MindView, input: Value) -> Value {
+    let input: ContainerViewInput = match decode_input(input, "input") {
+        SpokeResult::Ok(input) => input,
+        SpokeResult::Reject(reject) => return settle::<Value>(SpokeResult::Reject(reject)),
+    };
+    let layers = match input.requested_layers() {
+        SpokeResult::Ok(layers) => layers,
+        SpokeResult::Reject(reject) => return settle::<Value>(SpokeResult::Reject(reject)),
+    };
+    let settled = match view
+        .mind
+        .knowledge_container_view(
+            input.collection.as_deref(),
+            &input.path,
+            layers.clone(),
+            input.after,
+        )
+        .await
+    {
+        SpokeResult::Ok(container) => {
+            SpokeResult::Ok(carrier::container_value(&layers, &container))
+        }
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    };
+    settle(settled)
+}
+
+/// Replay one document version inside this Mind's admitted read set.
+#[napi]
+pub async fn mind_knowledge_history_get(view: &MindView, input: Value) -> Value {
+    let input: HistoryGetInput = match decode_input(input, "input") {
+        SpokeResult::Ok(input) => input,
+        SpokeResult::Reject(reject) => return settle::<Value>(SpokeResult::Reject(reject)),
+    };
+    settle(
+        view.mind
+            .knowledge_history_get(&input.document_ref.document(), input.revision)
+            .await,
+    )
+}
+
+/// Delete one document through the write gate, answering its tombstone projection.
+#[napi]
+pub async fn mind_knowledge_delete_document(view: &MindView, input: Value) -> Value {
+    let input: DeleteDocumentInput = match decode_input(input, "input") {
+        SpokeResult::Ok(input) => input,
+        SpokeResult::Reject(reject) => return settle::<Value>(SpokeResult::Reject(reject)),
+    };
+    let settled = match view
+        .mind
+        .knowledge_delete_document(&input.document_ref.document(), &input.request_id)
+        .await
+    {
+        SpokeResult::Ok(deleted) => SpokeResult::Ok(deleted.to_value()),
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    };
+    settle(settled)
+}
+
+/// Resolve one of this Mind's own document writes from its recorded receipt.
+#[napi]
+pub async fn mind_knowledge_write_receipt(view: &MindView, input: Value) -> Value {
+    let input: WriteReceiptInput = match decode_input(input, "input") {
+        SpokeResult::Ok(input) => input,
+        SpokeResult::Reject(reject) => return settle::<Value>(SpokeResult::Reject(reject)),
+    };
+    let settled = match view
+        .mind
+        .knowledge_write_receipt(&input.request_id, input.digest.as_deref())
+        .await
+    {
+        SpokeResult::Ok(receipt) => SpokeResult::Ok(write_receipt_value(
+            receipt,
+            &input.request_id,
+            input.digest.as_deref(),
+        )),
+        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+    };
+    settle(settled)
+}
+
+/// Assemble one frame from its complete replay request through the handle's own composition.
+#[napi]
+pub async fn mind_assemble_frame(view: &MindView, arguments: Value) -> Value {
+    settle(view.mind.assemble_frame(arguments).await)
 }
 
 /// Capture one memory into this Mind.
@@ -1115,11 +1515,15 @@ fn create_concurrently(level: &Path) {
 #[cfg(test)]
 mod tests {
     use super::{
-        absolute, client_create_mind, durable_root, knowledge_entry, occurred_at, optional_budget,
-        optional_revision, path_fault, review_decision, settle, store_open_details,
-        store_path_fault, store_path_refusal, whole_budget, whole_number, MindcoreClient,
-        BINDING_DEFECT, CREATE_CONCURRENTLY, INJECT_SYNC_FAILURE, OPEN_FAILURE, SYNC_ATTEMPTS,
+        absolute, client_create_mind, durable_root, knowledge_entry, occurred_at,
+        open_authenticated_client, optional_budget, optional_revision, path_fault, review_decision,
+        settle, store_open_details, store_path_fault, store_path_refusal, whole_budget,
+        whole_number, AuthenticatedClientOptions, ClientResult, CreateMindOptions, MindId,
+        MindResult, MindView, MindcoreClient, SpokeResult, Value, BINDING_DEFECT,
+        CREATE_CONCURRENTLY, INJECT_SYNC_FAILURE, OPEN_FAILURE, SYNC_ATTEMPTS,
     };
+    use serde_json::json;
+    use spoke_operations::ScopedKnowledgePort;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
@@ -1500,6 +1904,7 @@ mod tests {
                 store: Arc::new(store),
                 caller: CallerId::new("caller_wren"),
                 journal_root: None,
+                authenticated: None,
             };
             OPEN_FAILURE.store(true, std::sync::atomic::Ordering::SeqCst);
             let answered = client_create_mind(&client, None).await;
@@ -1894,6 +2299,398 @@ mod tests {
             syncs_of(&scratch_path),
             before + 1,
             "the shared ancestor is flushed once, not once per walk"
+        );
+    }
+
+    /// The standard view's layers are decoded from the wire spellings; an unknown one is the
+    /// caller's `INVALID_INPUT` naming the member, before any facade call.
+    #[test]
+    fn a_view_layer_outside_the_wire_set_is_invalid_input() {
+        use super::view_layers;
+        use spoke_operations::{SpokeRejectCode, SpokeResult};
+
+        assert!(matches!(
+            view_layers(vec!["l0".to_string(), "l1".to_string()]),
+            SpokeResult::Ok(layers) if layers.len() == 2
+        ));
+        match view_layers(vec!["l3".to_string()]) {
+            SpokeResult::Reject(reject) => {
+                assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
+                assert!(
+                    reject.message.contains("layers"),
+                    "the refusal names the member: {}",
+                    reject.message
+                );
+            }
+            SpokeResult::Ok(_) => panic!("l3 is not a view layer"),
+        }
+    }
+
+    /// The container request keeps the wire's refusal order: an unnamed path answers before any
+    /// layer is parsed, so a request that is wrong twice keeps the original refusal.
+    #[test]
+    fn an_empty_container_path_is_refused_before_its_layers() {
+        use super::ContainerViewInput;
+        use spoke_operations::{SpokeRejectCode, SpokeResult};
+
+        let unnamed = ContainerViewInput {
+            path: String::new(),
+            layers: vec!["l2".to_string()],
+            collection: None,
+            after: None,
+        };
+        match unnamed.requested_layers() {
+            SpokeResult::Reject(reject) => {
+                assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
+                assert!(
+                    reject.message.contains("container path"),
+                    "the path refusal wins: {}",
+                    reject.message
+                );
+            }
+            SpokeResult::Ok(_) => panic!("an unnamed container path is refused"),
+        }
+
+        let leaf_only = ContainerViewInput {
+            path: "/a".to_string(),
+            layers: vec!["l2".to_string()],
+            collection: None,
+            after: None,
+        };
+        assert!(matches!(
+            leaf_only.requested_layers(),
+            SpokeResult::Reject(reject) if reject.code == SpokeRejectCode::InvalidInput
+        ));
+
+        let layered = ContainerViewInput {
+            path: "/a".to_string(),
+            layers: vec!["l0".to_string(), "l1".to_string()],
+            collection: None,
+            after: None,
+        };
+        assert!(matches!(
+            layered.requested_layers(),
+            SpokeResult::Ok(layers) if layers.len() == 2
+        ));
+    }
+
+    /// One client opened with the host-trusted authority root, its caller and its tenant.
+    const TENANT: &str = "acme";
+    const OWNER: &str = "p_wren";
+    const MIND_A: &str = "a";
+    const MIND_B: &str = "b";
+    const ENTRY: &str = "spec.doc";
+    const BODY_A: &str =
+        "---\ncanonical_path: docs/spec.doc\nsummary: the cohort document\n---\n\n\
+# Cohort\n\n## alpha {#alpha kind=policy}\n\nfirst alpha text\n\n\
+## beta {#beta kind=policy}\n\nfirst beta text\n\n\
+## gamma {#gamma kind=policy}\n\nfirst gamma text\n";
+    const BODY_B: &str = "---\ncanonical_path: docs/spec.doc\nsummary: the other document\n---\n\n\
+# Other\n\n## alpha {#alpha kind=policy}\n\nfirst other text\n\n\
+## beta {#beta kind=policy}\n\nfirst other beta\n\n\
+## gamma {#gamma kind=policy}\n\nfirst other gamma\n";
+    const GATE_BODY: &str =
+        "---\ncanonical_path: docs/spec.third\nsummary: the gate document\n---\n\n\
+# Third\n\n## alpha {#alpha kind=policy}\n\nthird alpha text\n\n\
+## beta {#beta kind=policy}\n\nthird beta text\n";
+
+    fn answered(result: ClientResult) -> MindcoreClient {
+        match (result.ok, result.value) {
+            (true, Some(client)) => client,
+            (ok, _) => panic!("the client open answered ok={ok}: {:?}", result.code),
+        }
+    }
+
+    fn created(result: MindResult) -> MindView {
+        match (result.ok, result.value) {
+            (true, Some(view)) => view,
+            (ok, _) => panic!("the Mind open answered ok={ok}: {:?}", result.code),
+        }
+    }
+
+    fn ok_value(result: Value) -> Value {
+        assert_eq!(result["ok"], json!(true), "{result}");
+        result["value"].clone()
+    }
+
+    fn refused(result: &Value) -> (String, Value) {
+        assert_eq!(result["ok"], json!(false), "{result}");
+        (
+            result["code"].as_str().expect("a refusal code").to_string(),
+            result["details"].clone(),
+        )
+    }
+
+    /// Gate-write one document through the one write path this tenant serves: the same
+    /// `ScopedKnowledgePort::put_scoped_knowledge_entry` a host's write face calls.
+    async fn gate_document(
+        client: &MindcoreClient,
+        mind: &str,
+        entry_id: &str,
+        body: &str,
+        request_id: &str,
+    ) {
+        use spoke_schemas::{KnowledgeEntry, Scope};
+
+        let mut scope: Scope =
+            serde_json::from_value(json!({ "scope_id": mind })).expect("the scope");
+        mindcore_sqlite::bind_caller(&mut scope, OWNER, TENANT, "in-process");
+        let entry: KnowledgeEntry = serde_json::from_value(json!({
+            "schema_version": 1,
+            "entry_id": entry_id,
+            "entry_type": "spec",
+            "canonical_name": entry_id,
+            "status": "confirmed",
+            "body": {},
+            "extensions": { "mindcore": { "request_id": request_id, "document": body } }
+        }))
+        .expect("the gate document entry");
+        let port = &client
+            .authenticated
+            .as_ref()
+            .expect("the client was opened authenticated")
+            .port;
+        match port.put_scoped_knowledge_entry(&scope, entry, None).await {
+            SpokeResult::Ok(_) => {}
+            SpokeResult::Reject(reject) => panic!("the gate document put: {reject:?}"),
+        }
+    }
+
+    /// The host-trusted client serves the eight scoped operations for its own tenant: a standard
+    /// L0/L1 view of each Mind's same-named document, a hydration of the exact issued handle, the
+    /// container, the qualified history, the delete and its receipt, and a frame. Two Minds keep
+    /// their own documents, handles and collections, and the old direct-store reads still answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_authenticated_client_serves_the_scoped_face_and_separates_minds() {
+        use mindcore_sqlite::minds::knowledge_collection_of;
+
+        let dir = tempfile::TempDir::new().expect("a scratch authority root");
+        let client = answered(
+            open_authenticated_client(AuthenticatedClientOptions {
+                authority_root: dir.path().join("authority").display().to_string(),
+                caller_id: OWNER.to_string(),
+                tenant: TENANT.to_string(),
+                journal_dir: None,
+            })
+            .await,
+        );
+        // The open performed the served host's activation duty: a gate write below needs it, and
+        // nothing in this test seeds it.
+        match mindcore_spoke::entry::activation::require_activated(&client.store.pool()).await {
+            SpokeResult::Ok(()) => {}
+            SpokeResult::Reject(reject) => {
+                panic!("the authenticated open did not activate the tenant: {reject:?}")
+            }
+        }
+
+        let view_a = created(
+            client_create_mind(
+                &client,
+                Some(CreateMindOptions {
+                    id: Some(MIND_A.to_string()),
+                    display_name: None,
+                }),
+            )
+            .await,
+        );
+        let view_b = created(
+            client_create_mind(
+                &client,
+                Some(CreateMindOptions {
+                    id: Some(MIND_B.to_string()),
+                    display_name: None,
+                }),
+            )
+            .await,
+        );
+        gate_document(&client, MIND_A, ENTRY, BODY_A, "gate-a").await;
+        gate_document(&client, MIND_B, ENTRY, BODY_B, "gate-b").await;
+
+        let v1_a = format!("v1:{MIND_A}:spec%2Edoc");
+        let v1_b = format!("v1:{MIND_B}:spec%2Edoc");
+
+        let entry_a = ok_value(
+            super::mind_knowledge_view(
+                &view_a,
+                v1_a.clone(),
+                vec!["l0".to_string(), "l1".to_string()],
+            )
+            .await,
+        );
+        assert_eq!(entry_a["entry_id"], json!(v1_a));
+        let handles_a = entry_a["outline"]
+            .as_array()
+            .expect("the l1 outline")
+            .clone();
+        assert_eq!(handles_a.len(), 3, "one handle per section");
+
+        let hydrated_a = ok_value(super::mind_knowledge_hydrate(&view_a, json!(handles_a)).await);
+        let spans_a = hydrated_a["spans"].as_array().expect("the spans");
+        assert_eq!(spans_a.len(), 3);
+        assert!(
+            spans_a[0]["text"]
+                .as_str()
+                .expect("the section text")
+                .contains("first alpha text"),
+            "the issued handle hydrates its own Mind's bytes"
+        );
+
+        let entry_b = ok_value(
+            super::mind_knowledge_view(
+                &view_b,
+                v1_b.clone(),
+                vec!["l0".to_string(), "l1".to_string()],
+            )
+            .await,
+        );
+        assert_eq!(entry_b["entry_id"], json!(v1_b));
+        let handle_b = entry_b["outline"]
+            .as_array()
+            .expect("the other l1 outline")
+            .first()
+            .expect("a section handle")
+            .clone();
+        assert_ne!(handles_a[0], handle_b, "each Mind issues its own handle");
+        let hydrated_b = ok_value(super::mind_knowledge_hydrate(&view_b, json!([handle_b])).await);
+        assert!(
+            hydrated_b["spans"][0]["text"]
+                .as_str()
+                .expect("the other section text")
+                .contains("first other text"),
+            "each Mind hydrates its own bytes"
+        );
+        // A handle issued by the other Mind is not in this Mind's issuance index.
+        let foreign = ok_value(super::mind_knowledge_hydrate(&view_a, json!([handle_b])).await);
+        assert_eq!(foreign["spans"], json!([]));
+
+        // The v1 id of the other Mind is the facade's named refusal, not a read.
+        let mismatched =
+            super::mind_knowledge_view(&view_a, v1_b.clone(), vec!["l0".to_string()]).await;
+        let (code, details) = refused(&mismatched);
+        assert_eq!(code, "INVALID_INPUT");
+        assert_eq!(details["field"], json!("entry_id"));
+        assert_eq!(details["reason"], json!("ENTRY_ID_SCOPE_MISMATCH"));
+
+        let listed =
+            ok_value(super::mind_knowledge_view_list(&view_a, vec!["l0".to_string()]).await);
+        let ids: Vec<&str> = listed
+            .as_array()
+            .expect("the standard list")
+            .iter()
+            .map(|entry| entry["entry_id"].as_str().expect("an entry id"))
+            .collect();
+        assert_eq!(
+            ids,
+            vec![format!("v1:{MIND_A}:ke_carrier").as_str(), v1_a.as_str()]
+        );
+
+        let container = ok_value(
+            super::mind_knowledge_container_view(
+                &view_a,
+                json!({ "path": "docs", "layers": ["l0", "l1"] }),
+            )
+            .await,
+        );
+        assert_eq!(container["card"]["canonical_path"], json!("docs"));
+        assert!(
+            container["children"]
+                .as_array()
+                .expect("the container children")
+                .iter()
+                .any(|child| child["canonical_path"] == json!("docs/spec.doc")),
+            "the document is a child of its container"
+        );
+
+        let collection = knowledge_collection_of(&MindId::new(MIND_A));
+        let history = ok_value(
+            super::mind_knowledge_history_get(
+                &view_a,
+                json!({
+                    "document_ref": { "collection": collection, "entry_id": ENTRY },
+                    "revision": 1
+                }),
+            )
+            .await,
+        );
+        assert_eq!(history["revision"], json!(1));
+        assert!(history["bytes"]
+            .as_str()
+            .expect("the replayed bytes")
+            .contains("first alpha text"));
+        let other_collection = knowledge_collection_of(&MindId::new(MIND_B));
+        let cross = super::mind_knowledge_history_get(
+            &view_a,
+            json!({
+                "document_ref": { "collection": other_collection, "entry_id": ENTRY },
+                "revision": 1
+            }),
+        )
+        .await;
+        assert_eq!(refused(&cross).0, "NOT_FOUND", "{cross}");
+
+        let frame = ok_value(
+            super::mind_assemble_frame(
+                &view_a,
+                json!({
+                    "mind_id": MIND_A,
+                    "memory": {
+                        "space_id": MIND_A,
+                        "subject_id": "subj",
+                        "selection": { "mode": "subject_all" },
+                        "budget": { "max_items": 10 }
+                    },
+                    "counterparty_id": "other",
+                    "scene_ctx": "scene",
+                    "collection": collection,
+                    "retrieval": { "text": "visible frame", "k": 10, "per_document_cap": 10 },
+                    "budget": 1000,
+                    "now": "2026-12-06T00:00:00.000Z"
+                }),
+            )
+            .await,
+        );
+        assert!(frame["m0"].is_string(), "the frame carries its M0 slot");
+        assert_eq!(frame["host_ext_keys"], json!([]));
+
+        // A gate-written document, then its delete and committed receipt: the write gate owns
+        // the tombstone, and the open (not this fixture) activated the tenant's claims.
+        gate_document(&client, MIND_A, "spec.third", GATE_BODY, "gate-create").await;
+        let deleted = ok_value(
+            super::mind_knowledge_delete_document(
+                &view_a,
+                json!({
+                    "document_ref": { "collection": collection, "entry_id": "spec.third" },
+                    "request_id": "delete-third"
+                }),
+            )
+            .await,
+        );
+        assert_eq!(deleted["status"], json!("deleted"));
+        assert_eq!(deleted["entry_id"], json!("spec.third"));
+        let receipt = ok_value(
+            super::mind_knowledge_write_receipt(&view_a, json!({ "request_id": "delete-third" }))
+                .await,
+        );
+        assert_eq!(receipt["request_id"], json!("delete-third"));
+        assert_eq!(receipt["state"], json!("committed"));
+        let unknown = ok_value(
+            super::mind_knowledge_write_receipt(&view_a, json!({ "request_id": "never-seen" }))
+                .await,
+        );
+        assert_eq!(unknown["state"], json!("unknown"));
+
+        // The old direct-store reads answer unchanged on the same authenticated handle.
+        let carrier =
+            ok_value(super::mind_knowledge_get(&view_a, "ke_carrier".to_string(), None).await);
+        assert_eq!(carrier["entry_id"], json!("ke_carrier"));
+        let direct = ok_value(super::mind_knowledge_list(&view_a).await);
+        assert!(
+            direct
+                .as_array()
+                .expect("the direct list")
+                .iter()
+                .any(|entry| entry["entry_id"] == json!("ke_carrier")),
+            "the old list still answers the carrier"
         );
     }
 }

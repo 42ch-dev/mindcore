@@ -43,7 +43,7 @@ use mindcore_spi::{EmbeddingIdentity, MindWorkflows, SpiError, SpiMindWorkflows}
 use mindcore_spoke::{
     admitted_mind, authorize_knowledge, entry::split::SplitKnowledgePort, entry::TenantRepos,
     is_mind_admission_refusal, KnowledgeHydrationFace, KnowledgeViewFace, MemoryWorkflowBinding,
-    MindHistoryPort, MindHistoryReads, MindKnowledgePort, ScopedKnowledgeBoundary, ServedMemory,
+    MindHistoryPort, MindKnowledgePort, ScopedKnowledgeBoundary, ServedMemory,
     StandardKnowledgeSource, TRANSFER_OPERATIONS,
 };
 use mindcore_sqlite::{
@@ -262,10 +262,6 @@ impl MindcoreServe {
                     Arc::new(SplitKnowledgePort::new(
                         Arc::clone(&self.tenants),
                         Arc::new(RoutedKnowledgeStore::new(Arc::clone(&self.tenants))),
-                        Arc::clone(&self.repos),
-                    )),
-                    Arc::new(MindHistoryReads::new(
-                        Arc::clone(&self.tenants),
                         Arc::clone(&self.repos),
                     )),
                     Arc::clone(&self.repos),
