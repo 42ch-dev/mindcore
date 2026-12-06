@@ -633,11 +633,12 @@ impl RemoteServePorts for ObservedPorts {
     }
 }
 
-/// Reports every inbound invoke frame the responder reads, so the test can prove request 2 reached
-/// the same session. It never holds or rewrites a frame.
+/// Reports every inbound invoke frame the responder reads, numbered in read order, so the test can
+/// tell request 1's read from request 2's. It never holds or rewrites a frame.
 struct ObservedTransport {
     inner: UnixSocketTransport,
-    reads: mpsc::UnboundedSender<()>,
+    reads: mpsc::UnboundedSender<usize>,
+    received: AtomicUsize,
 }
 
 /// Whether `frame` is an inbound invoke: the pinned five-field discriminator with a string `op`.
@@ -659,7 +660,8 @@ impl Transport for ObservedTransport {
     async fn recv(&self) -> Result<Vec<u8>, TransportError> {
         let frame = self.inner.recv().await?;
         if is_invoke(&frame) {
-            let _ = self.reads.send(());
+            let index = self.received.fetch_add(1, Ordering::SeqCst) + 1;
+            let _ = self.reads.send(index);
         }
         Ok(frame)
     }
@@ -676,7 +678,7 @@ struct Overlap {
     responder: Arc<ConnectResponder>,
     provider: Arc<ObservedScopedKnowledge>,
     provider_signals: ProviderSignals,
-    reads: mpsc::UnboundedReceiver<()>,
+    reads: mpsc::UnboundedReceiver<usize>,
     _serve: MindcoreServe,
 }
 
@@ -723,6 +725,7 @@ async fn open_overlap(dir: &Path, gated: bool) -> Overlap {
     let transport = Arc::new(ObservedTransport {
         inner: UnixSocketTransport::from_stream(server),
         reads,
+        received: AtomicUsize::new(0),
     });
     let chain: Arc<dyn Transport> = match gated {
         true => Arc::new(SessionInvokeGate::new(
@@ -841,6 +844,12 @@ async fn overlapping_standard_and_legacy_invokes_keep_their_own_shapes() {
         "the first provider call is blocked",
     )
     .await;
+    // Consume request 1's own read event, so the next one cannot be mistaken for it.
+    assert_eq!(
+        next_signal(&mut overlap.reads, "request 1's invoke was read").await,
+        1,
+        "request 1 is the first invoke the session read"
+    );
 
     // Request 2 reaches the same session while request 1 is still blocked in the provider.
     let second = tokio::spawn({
@@ -848,7 +857,11 @@ async fn overlapping_standard_and_legacy_invokes_keep_their_own_shapes() {
         let scope = scope.clone();
         async move { KnowledgeQueryPort::list_knowledge_entries(&*adapter, &scope).await }
     });
-    next_signal(&mut overlap.reads, "the session reads the second invoke").await;
+    assert_eq!(
+        next_signal(&mut overlap.reads, "the session reads request 2's invoke").await,
+        2,
+        "the second read is request 2, not a queued event of request 1"
+    );
 
     // The gate keeps request 2 out of the provider until request 1's answer is sent.
     let entered =
