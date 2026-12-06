@@ -3247,6 +3247,11 @@ pub fn retired_primary_carrier(scope: &Scope) -> Option<SpokeReject> {
         SpokeResult::Ok(carrier) => carrier,
         SpokeResult::Reject(reject) => return Some(reject),
     };
+    // A collection-qualified read is the retained extension path: its layers and span handles
+    // still name a document the standard view cannot address, so retirement never applies.
+    if carrier.document_ref.is_some() {
+        return None;
+    }
     let retired = carrier.wants(ViewLayer::L0)
         || carrier.wants(ViewLayer::L1)
         || !carrier.span_handles.is_empty();

@@ -58,13 +58,14 @@ use spoke_connect::core::{
 use spoke_connect::remote::{
     AdoptionAdmission, AdoptionPortService, ConnectResponder, HistoryAdmission, HistoryPortService,
     HydrationAdmission, HydrationPortService, MemoryAdmission, RemoteAdoptionService,
-    RemoteHistoryService, RemoteHydrationService, RemoteMemoryService, RemoteScopedKnowledgeFace,
-    RemoteServePorts, ScopedAdoptionAdmission, ScopedHistoryAdmission, ScopedKnowledgeAdmission,
-    ToolHandler,
+    RemoteExtractService, RemoteHistoryService, RemoteHydrationService, RemoteKnowledgeFace,
+    RemoteMemoryService, RemoteScopedKnowledgeFace, RemoteServePorts, ScopedAdoptionAdmission,
+    ScopedHistoryAdmission, ScopedKnowledgeAdmission, ToolHandler,
 };
 use spoke_operations::{
-    validate_manifest_tools, AdoptionPort, CurrentViewPolicy, KnowledgeHydrationPort,
-    KnowledgeViewPort, ScopedKnowledgePort, SpokeReject, SpokeRejectCode, SpokeResult,
+    validate_manifest_tools, AdoptionPort, BaselinePorts, ComputablePort, CurrentViewPolicy,
+    ForkTimelineQueryPort, KnowledgeHydrationPort, KnowledgeViewPort, ScopedKnowledgePort,
+    SpokeReject, SpokeRejectCode, SpokeResult,
 };
 use spoke_schemas::host_capability_manifest::{ExtensionKey, ToolDescriptor};
 use spoke_schemas::{HostCapabilityManifest, Principal, Scope};
@@ -694,6 +695,69 @@ fn no_peer_only_admission(_peer_id: &str) -> SpokeResult<(Principal, Scope)> {
     })
 }
 
+/// One connection's ports plus the negotiation fact the host binds to its responder.
+///
+/// The value is the only supported session wiring: it carries the [`SessionNegotiation`] handle,
+/// so no caller can drop it, and it delegates every serving probe to the composed ports. A host
+/// that does not bind the negotiation keeps the pre-negotiation answer (no retirement).
+pub struct SessionPorts {
+    ports: Arc<dyn RemoteServePorts + Send + Sync>,
+    negotiation: Arc<SessionNegotiation>,
+}
+
+impl SessionPorts {
+    /// The negotiation handle the host binds to this connection's `ConnectResponder`.
+    pub fn negotiation(&self) -> &Arc<SessionNegotiation> {
+        &self.negotiation
+    }
+}
+
+impl RemoteServePorts for SessionPorts {
+    fn as_baseline(&self) -> Option<&(dyn BaselinePorts + Send + Sync)> {
+        self.ports.as_baseline()
+    }
+
+    fn as_knowledge(&self) -> Option<Arc<RemoteKnowledgeFace>> {
+        self.ports.as_knowledge()
+    }
+
+    fn as_knowledge_view(&self) -> Option<&(dyn KnowledgeViewPort + Send + Sync)> {
+        self.ports.as_knowledge_view()
+    }
+
+    fn as_scoped_knowledge(&self) -> Option<Arc<RemoteScopedKnowledgeFace>> {
+        self.ports.as_scoped_knowledge()
+    }
+
+    fn as_computable(&self) -> Option<&dyn ComputablePort> {
+        self.ports.as_computable()
+    }
+
+    fn as_fork_timeline(&self) -> Option<&dyn ForkTimelineQueryPort> {
+        self.ports.as_fork_timeline()
+    }
+
+    fn as_extract(&self) -> Option<&dyn RemoteExtractService> {
+        self.ports.as_extract()
+    }
+
+    fn as_memory(&self) -> Option<Arc<dyn RemoteMemoryService>> {
+        self.ports.as_memory()
+    }
+
+    fn as_history(&self) -> Option<Arc<dyn RemoteHistoryService>> {
+        self.ports.as_history()
+    }
+
+    fn as_hydration(&self) -> Option<Arc<dyn RemoteHydrationService>> {
+        self.ports.as_hydration()
+    }
+
+    fn as_adoption(&self) -> Option<Arc<dyn RemoteAdoptionService>> {
+        self.ports.as_adoption()
+    }
+}
+
 /// The runtime's own ports: the host's memory service and, when `ServeFaces` asks for them, the
 /// per-Mind scoped knowledge, history and adoption faces.
 ///
@@ -917,30 +981,18 @@ impl MindcoreSurface {
     /// per accepted connection and calls this once per connection, so two live connections of one
     /// peer carry distinct attribution. Composing is one `Arc` clone for the memory face and one
     /// closure per composed knowledge face, so no per-request work is added.
-    pub async fn ports_for_session(
-        &self,
-        session: &str,
-    ) -> Arc<dyn RemoteServePorts + Send + Sync> {
-        self.ports_for_session_with_negotiation(session).await.0
-    }
-
-    /// As [`ports_for_session`](Self::ports_for_session), plus the per-connection negotiation
-    /// handle the host binds to the connection's responder.
-    ///
+    /// The host MUST bind the returned [`SessionNegotiation`] to the connection's responder:
     /// `serve_ports` cannot see the negotiated capability set (SPOKE 0.20 gives a serving port no
-    /// per-request context), so the host binds the responder once and the retirement decision
-    /// reads the same public manifest intersection the responder's dispatch gate uses. A host
-    /// that never binds keeps the pre-negotiation answer: no retirement.
-    pub async fn ports_for_session_with_negotiation(
-        &self,
-        session: &str,
-    ) -> (
-        Arc<dyn RemoteServePorts + Send + Sync>,
-        Arc<SessionNegotiation>,
-    ) {
+    /// per-request context), so the retirement decision reads the same public manifest
+    /// intersection the responder's dispatch gate uses. A session whose client never binds keeps
+    /// the pre-negotiation answer: no retirement.
+    pub async fn ports_for_session(&self, session: &str) -> SessionPorts {
         let negotiation = Arc::new(SessionNegotiation::new(self.manifest.capabilities.clone()));
         let Some(faces) = &self.knowledge else {
-            return (Arc::clone(&self.memory_ports), negotiation);
+            return SessionPorts {
+                ports: Arc::clone(&self.memory_ports),
+                negotiation,
+            };
         };
         let port = knowledge_port(&faces.tenants, &faces.repos, &faces.routed);
         let scoped = Arc::new(ScopedKnowledge::new(
@@ -978,8 +1030,8 @@ impl MindcoreSurface {
             .adoption
             .clone()
             .map(|route| served_adoption(&faces.tenants, Arc::clone(&faces.principals), route));
-        (
-            Arc::new(MindPorts {
+        SessionPorts {
+            ports: Arc::new(MindPorts {
                 memory: self.memory.clone(),
                 scoped: Some(scoped),
                 knowledge: Some(knowledge),
@@ -989,7 +1041,7 @@ impl MindcoreSurface {
                 adoption,
             }),
             negotiation,
-        )
+        }
     }
 
     /// Retire one serving identity: clear its in-memory query slot, then delete its stored

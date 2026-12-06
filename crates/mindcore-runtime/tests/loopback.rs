@@ -43,8 +43,8 @@ use spoke_connect::core::derive_peer_id_from_ed25519_pubkey;
 use spoke_connect::remote::{
     connect_remote_adapter, connect_responder, loopback_transport_pair, ConnectResponder,
     ConnectResponderOptions, LoopbackTransport, MemoryAdmission, RemoteAdapter,
-    RemoteAdapterOptions, RemoteAdapterState, RemoteIdentity, RemoteMemoryService, ToolHandler,
-    Transport, TransportError,
+    RemoteAdapterOptions, RemoteAdapterState, RemoteIdentity, RemoteMemoryService,
+    RemoteServePorts, ToolHandler, Transport, TransportError,
 };
 use spoke_operations::{
     spoke_ok, spoke_reject, validate_judgment, AdoptionPort, HistoryPort, KnowledgeEntryPort,
@@ -1052,9 +1052,8 @@ async fn connect_as(
         .to_bytes();
     let responder_peer_id = derive_peer_id_from_ed25519_pubkey(&responder_pubkey);
 
-    let (ports, negotiation) = surface
-        .ports_for_session_with_negotiation("1733020800000000000-1")
-        .await;
+    let ports = surface.ports_for_session("1733020800000000000-1").await;
+    let negotiation = Arc::clone(ports.negotiation());
     let responder = connect_responder(ConnectResponderOptions {
         transport: Arc::new(pair.server),
         identity: RemoteIdentity {
@@ -1066,7 +1065,7 @@ async fn connect_as(
             dialer.clone(),
             SigningKey::from_bytes(seed).verifying_key().to_bytes(),
         )]),
-        ports: Some(ports),
+        ports: Some(Arc::new(ports)),
         assemble_view_policy: Some(mindcore_runtime::assemble_view_policy()),
         invoke_timeout_ms: Some(10_000),
     })
@@ -6460,6 +6459,8 @@ mod raw_wire {
         let responder_pubkey = SigningKey::from_bytes(&RESPONDER_SEED)
             .verifying_key()
             .to_bytes();
+        let ports = surface.ports_for_session("1733020800000000000-1").await;
+        let negotiation = Arc::clone(ports.negotiation());
         let responder = connect_responder(ConnectResponderOptions {
             transport: Arc::new(pair.server),
             identity: RemoteIdentity {
@@ -6473,11 +6474,12 @@ mod raw_wire {
                     .verifying_key()
                     .to_bytes(),
             )]),
-            ports: Some(surface.ports_for_session("1733020800000000000-1").await),
+            ports: Some(Arc::new(ports)),
             assemble_view_policy: Some(mindcore_runtime::assemble_view_policy()),
             invoke_timeout_ms: Some(10_000),
         })
         .await;
+        negotiation.bind(&responder);
         assert!(
             matches!(
                 surface.register(&responder),
@@ -6811,6 +6813,33 @@ async fn a_negotiated_connection_retires_the_primary_carriers_and_an_old_client_
             .and_then(|details| details.get("reason"))
             .and_then(Value::as_str),
         Some("VIEW_CARRIER_RETIRED")
+    );
+
+    // R2: the collection-qualified layered read stays on the extension path even on this
+    // negotiating connection; it reaches the M24 named refusal, never retirement.
+    let qualified = request_scope(
+        SPACE,
+        Some(json!({ "mindcore": {
+            "document_ref": { "collection": COLLECTION, "entry_id": CARRIER },
+            "view_levels": ["l0"],
+        } })),
+    );
+    let answer = expect_reject(
+        negotiating
+            .adapter
+            .get_knowledge_entry_in_scope(CARRIER, Some(&qualified))
+            .await,
+        "a collection-qualified layered read",
+    );
+    assert_eq!(answer.code, SpokeRejectCode::InvalidInput);
+    assert_eq!(
+        answer
+            .details
+            .as_ref()
+            .and_then(|details| details.get("reason"))
+            .and_then(Value::as_str),
+        Some("VIEW_LAYER_UNSUPPORTED"),
+        "the qualified read keeps the extension path, not retirement: {answer:?}"
     );
 
     let old_client = connect(&surface, &KNOWLEDGE_CAPABILITIES).await;

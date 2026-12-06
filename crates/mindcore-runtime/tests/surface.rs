@@ -22,7 +22,7 @@ use mindcore_sqlite::{MindStore, TenantAuthorities};
 use spoke_connect::core::CAPABILITY_SPOKE_JUDGMENT;
 use spoke_connect::remote::{
     connect_responder, loopback_transport_pair, ConnectResponderOptions, MemoryAdmission,
-    RemoteIdentity, RemoteMemoryService, ToolHandler,
+    RemoteIdentity, RemoteMemoryService, RemoteServePorts, ToolHandler,
 };
 use spoke_operations::{
     spoke_ok, spoke_reject, validate_manifest_tools, SpokeRejectCode, SpokeResult,
@@ -507,17 +507,20 @@ async fn tool_registrations_drive_advertisement_and_installation() {
     );
 
     let pair = loopback_transport_pair();
+    let ports = surface.ports_for_session("1733020800000000000-1").await;
+    let negotiation = Arc::clone(ports.negotiation());
     let responder = connect_responder(ConnectResponderOptions {
         transport: Arc::new(pair.server),
         identity: RemoteIdentity { seed: [0xA7u8; 32] },
         manifest: surface.manifest.clone(),
         allowlist: Vec::new(),
         peer_keys: HashMap::new(),
-        ports: Some(surface.ports_for_session("1733020800000000000-1").await),
+        ports: Some(Arc::new(ports)),
         assemble_view_policy: Some(mindcore_runtime::assemble_view_policy()),
         invoke_timeout_ms: Some(10_000),
     })
     .await;
+    negotiation.bind(&responder);
     expect_ok(surface.register(&responder), "install handlers");
     responder.close();
 }

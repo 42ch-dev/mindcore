@@ -622,6 +622,38 @@ fn the_retirement_gate_holds_only_the_primary_spellings() {
         retired_primary_carrier(&qualified).is_none(),
         "the collection-qualified extension is retained"
     );
+    // R2: the qualified layered read/span keeps its extension path even beside a primary layer
+    // or span selection; only a primary spelling retires.
+    let qualified_layers: Scope = serde_json::from_value(json!({
+        "scope_id": MIND,
+        "extensions": { "mindcore": {
+            "document_ref": { "collection": "c", "entry_id": "e" },
+            "view_levels": ["l0", "l1"],
+        } },
+    }))
+    .expect("scope JSON matches the schema");
+    assert!(
+        retired_primary_carrier(&qualified_layers).is_none(),
+        "a collection-qualified layered read is retained"
+    );
+    let qualified_spans: Scope = serde_json::from_value(json!({
+        "scope_id": MIND,
+        "extensions": { "mindcore": {
+            "document_ref": { "collection": "c", "entry_id": "e" },
+            "span_handles": [{
+                "document": { "collection": "c", "entry_id": "e" },
+                "version": 1,
+                "section": "s",
+                "span": { "start": 0, "end": 5 },
+                "span_digest": "abc",
+            }],
+        } },
+    }))
+    .expect("scope JSON matches the schema");
+    assert!(
+        retired_primary_carrier(&qualified_spans).is_none(),
+        "a collection-qualified span read is retained"
+    );
     let hinted: Scope = serde_json::from_value(json!({
         "scope_id": MIND,
         "extensions": { "mindcore": { "view_levels": ["l0"] } },
