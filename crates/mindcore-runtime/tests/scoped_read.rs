@@ -315,7 +315,7 @@ fn carrier_scope(scope: Scope, member: &str, value: Value) -> Scope {
     extensions
         .0
         .entry(namespace)
-        .or_insert_with(serde_json::Map::new)
+        .or_default()
         .insert(member.to_owned(), value);
     scope.extensions = Some(extensions);
     scope
@@ -404,7 +404,7 @@ async fn the_standard_view_serves_every_primary_collection_item() {
             .as_ref()
             .expect("a standard handle carries a digest");
         assert_eq!(
-            serde_json::to_value(&digest.algorithm).expect("serializes"),
+            serde_json::to_value(digest.algorithm).expect("serializes"),
             json!("sha256")
         );
         assert_eq!(digest.value.as_str().len(), 64);
