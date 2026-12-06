@@ -42,10 +42,11 @@ selected by the owner's release action; the cohort does not select a release.
   standard assemble packet is proven with a test-only minimal baseline port.
 - **Retained-extension contract.** Ten SPG rows stay extensions until an upstream
   minor ships the standard: SPG 53 (U1), 54 and 57 (U2), 55 (U3), 58 (U4), 59
-  (U5), 60 (U6), 61 (U7), 62 (U8), 63 (U9). Each has one proposal item and one
-  conformance vector whose golden bytes are the `1a036ae` answer. The row moves
-  only when the upstream standard and its conformance cases ship together; the
-  extension spelling then retires behind the negotiated-capability gate.
+  (U5), 60 (U6), 61 (U7), 62 (U8), 63 (U9). Each has one proposal item and the
+  conformance vector set its row lists, whose golden bytes are the `1a036ae`
+  answer. The row moves only when the upstream standard and its conformance cases
+  ship together; the extension spelling then retires behind the
+  negotiated-capability gate.
 - **Retirement is capability-gated.** A negotiating peer that sends the primary
   `view_levels` or `span_handles` spellings receives `VIEW_CARRIER_RETIRED`; a
   request mixing `knowledge_view` with a `document_ref` selector receives

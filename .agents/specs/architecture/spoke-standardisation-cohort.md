@@ -74,9 +74,9 @@ never changes a non-negotiating peer's answer.
 ### Retained extensions
 
 Ten SPG rows remain on their M24 extension until an upstream minor standardizes
-them. Each row has one upstream proposal item and one conformance vector; the
-extension is an interim carrier with a re-point rule, not a second permanent
-standard.
+them. Each row has one upstream proposal item and the conformance vector set its
+row lists below; the extension is an interim carrier with a re-point rule, not a
+second permanent standard.
 
 | Proposal | Retained row | Conformance |
 |---|---|---|
@@ -121,11 +121,11 @@ assignable with the types-only `@42ch/spoke-schemas` 0.20.0 declarations.
   other path's store result.
 - No `spoke-baseline` capability is composed, advertised or served.
 - Retained extensions keep their frozen bytes until the upstream row and its
-  conformance vector move together.
+  conformance vector set move together.
 
 ## Where it lives
 
-- `crates/mindcore-knowledge/src/store/standard_id.rs` — v1 encode/decode and
+- `crates/mindcore-knowledge/src/standard_id.rs` — v1 encode/decode and
   wire bounds.
 - `crates/mindcore-runtime/src/scoped_read.rs` — shared view, hydration, container,
   history, delete and receipt implementation.
@@ -147,8 +147,8 @@ assignable with the types-only `@42ch/spoke-schemas` 0.20.0 declarations.
   signed vectors and this page together.
 - A changed issuance lifetime or budget updates the compact-index tests and the
   request-scoped contract here.
-- A promoted upstream row moves its vector to the standard and retires the
-  extension behind the same negotiated-capability gate; it does not add a second
-  permanent vocabulary.
+- A promoted upstream row moves its conformance vector set to the standard and
+  retires the extension behind the same negotiated-capability gate; it does not
+  add a second permanent vocabulary.
 - A changed old-client answer requires a new compatibility decision; the frozen
   `1a036ae` promise is not rewritten silently.
