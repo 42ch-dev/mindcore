@@ -17,32 +17,44 @@
       "mind": "a",
       "collection": "primary",
       "entry_id": "spec.parity",
-      "body": "---\ncanonical_path: docs/spec.parity.md\nsummary: the parity document\n---\n\n# Parity\n\n## alpha {#alpha kind=policy}\n\nfirst alpha text\n\n## beta {#beta kind=policy}\n\nsecond beta text\n\n## gamma {#gamma kind=policy}\n\nthird gamma text\n"
+      "body": "---\ncanonical_path: docs/spec.parity.md\nsummary: the parity document\n---\n\n# Parity\n\n## alpha {#alpha kind=policy}\n\nfirst alpha text\n\n## beta {#beta kind=policy}\n\nsecond beta text\n\n## gamma {#gamma kind=policy}\n\nthird gamma text\n",
+      "path": "docs/spec.parity.md"
     },
     {
       "mind": "a",
       "collection": "shared",
       "entry_id": "spec.parity",
-      "body": "---\ncanonical_path: docs/spec.parity.md\nsummary: the shared parity document\n---\n\n# Shared parity\n\n## alpha {#alpha kind=policy}\n\nshared alpha text\n\n## beta {#beta kind=policy}\n\nshared beta text\n\n## gamma {#gamma kind=policy}\n\nshared gamma text\n"
+      "body": "---\ncanonical_path: docs/spec.parity.md\nsummary: the shared parity document\n---\n\n# Shared parity\n\n## alpha {#alpha kind=policy}\n\nshared alpha text\n\n## beta {#beta kind=policy}\n\nshared beta text\n\n## gamma {#gamma kind=policy}\n\nshared gamma text\n",
+      "path": "docs/spec.parity.md"
     },
     {
       "mind": "a",
       "collection": "primary",
       "entry_id": "spec.delete",
       "body": "---\ncanonical_path: docs/spec.delete\nsummary: the delete document\n---\n\n# Delete\n\n## alpha {#alpha kind=policy}\n\ndelete alpha text\n",
-      "write": "gate"
+      "write": "gate",
+      "path": "docs/spec.delete"
     },
     {
       "mind": "a",
       "collection": "primary",
       "entry_id": "x",
-      "body": "---\ncanonical_path: docs/x.md\nsummary: the first mind's x\n---\n\n# First X\n\n## alpha {#alpha kind=policy}\n\nfirst mind alpha text\n\n## beta {#beta kind=policy}\n\nfirst mind beta text\n\n## gamma {#gamma kind=policy}\n\nfirst mind gamma text\n"
+      "body": "---\ncanonical_path: docs/x.md\nsummary: the first mind's x\n---\n\n# First X\n\n## alpha {#alpha kind=policy}\n\nfirst mind alpha text\n\n## beta {#beta kind=policy}\n\nfirst mind beta text\n\n## gamma {#gamma kind=policy}\n\nfirst mind gamma text\n",
+      "path": "docs/x.md"
     },
     {
       "mind": "b",
       "collection": "primary",
       "entry_id": "x",
-      "body": "---\ncanonical_path: docs/x.md\nsummary: the second mind's x\n---\n\n# Second X\n\n## alpha {#alpha kind=policy}\n\nsecond mind alpha text\n\n## beta {#beta kind=policy}\n\nsecond mind beta text\n\n## gamma {#gamma kind=policy}\n\nsecond mind gamma text\n"
+      "body": "---\ncanonical_path: docs/x.md\nsummary: the second mind's x\n---\n\n# Second X\n\n## alpha {#alpha kind=policy}\n\nsecond mind alpha text\n\n## beta {#beta kind=policy}\n\nsecond mind beta text\n\n## gamma {#gamma kind=policy}\n\nsecond mind gamma text\n",
+      "path": "docs/x.md"
+    },
+    {
+      "mind": "a",
+      "collection": "primary",
+      "entry_id": "spec.p3",
+      "path": "docs/spec.p3.md",
+      "body": "---\ncanonical_path: docs/spec.p3.md\nsummary: the replay-conflict document\n---\n\n# Replay conflict\n\n## alpha {#alpha kind=policy}\n\nthe first revision text\n"
     }
   ],
   "vectors": [
@@ -136,7 +148,7 @@
     },
     {
       "id": "P3",
-      "title": "stale replay refuses REVISION_CONFLICT",
+      "title": "replay of the captured watermark after a real document revision advance",
       "requires": [
         "P1"
       ],
@@ -150,10 +162,7 @@
                 "watermark": {
                   "$ref": {
                     "vector": "P1",
-                    "path": "/watermark",
-                    "set": {
-                      "knowledge_rev": 999999
-                    }
+                    "path": "/watermark"
                   }
                 }
               }
@@ -163,9 +172,24 @@
             "kind": "reject",
             "code": "REVISION_CONFLICT",
             "detailsAbsent": true
+          },
+          "argsChecks": {
+            "/watermark": {
+              "$ref": {
+                "vector": "P1",
+                "path": "/watermark"
+              }
+            }
           }
         }
-      ]
+      ],
+      "prelude": {
+        "op": "advance_document",
+        "mind": "a",
+        "entry_id": "spec.p3",
+        "path": "docs/spec.p3.md",
+        "body": "---\ncanonical_path: docs/spec.p3.md\nsummary: the replay-conflict document at revision two\n---\n\n# Replay conflict\n\n## alpha {#alpha kind=policy}\n\nthe advanced revision text\n"
+      }
     },
     {
       "id": "P4",
@@ -844,10 +868,7 @@
           "op": "bare_list",
           "expect": {
             "kind": "ok",
-            "checks": {
-              "/0/entry_id": "ke_carrier",
-              "/0/entry_type": "character"
-            },
+            "canonicalFile": "p20-bare-list.json",
             "excludes": "v1:"
           }
         },
@@ -869,5 +890,74 @@
         }
       ]
     }
-  ]
+  ],
+  "seed": {
+    "owner_grant": {
+      "capabilities": [
+        "recall",
+        "capture",
+        "review",
+        "records_write",
+        "knowledge_read",
+        "knowledge_write",
+        "admin"
+      ],
+      "subject_id": null,
+      "shared_access": false
+    },
+    "carrier": {
+      "entry_id": "ke_carrier",
+      "entry_type": "character",
+      "canonical_name": "ke_carrier carrier",
+      "status": "confirmed",
+      "revision": 1,
+      "schema_version": 1,
+      "body": {},
+      "extensions": {}
+    },
+    "foreign_grant": {
+      "capabilities": [
+        "recall"
+      ]
+    },
+    "shared_collection_access": true,
+    "activation": "after-direct-documents-before-gate-documents",
+    "construction": [
+      "Create each Mind through the registry create path: one memory_spaces row, one knowledge_entries carrier row in mind:<mind-id>, one minds registry row and one default capability grant for the Mind's owner.",
+      "Register the subject on Mind a through the memory adapter's ensure_subject with the owner principal.",
+      "Write every document with write=direct: stage the declared path and body, publish the head, write its disclosure entry (entry_type spec, canonical_name = entry_id, status confirmed, schema_version 1, empty body and extensions, revision omitted so the store assigns 1), commit, then run the projection walk for the collection.",
+      "Admit shared_collection to Mind a with one shared_collection_access (collection, space_id = a) row.",
+      "Activate the tenant's knowledge claims (one transaction; seeds legacy_occupied for existing spec. rows and writes the activation marker).",
+      "Write every document with write=gate through the knowledge write gate with expected_base_revision omitted: the entry carries entry_type spec, canonical_name = the declared path, empty body, extensions.mindcore.request_id (unique, value is not asserted) and extensions.mindcore.document = the declared body, plus the source_anchor whose source_id is the declared path and whose mindcore namespace is empty.",
+      "P3's prelude advances the spec.p3 head once: stage the prelude body with expected_base_revision 1, publish and run the projection walk. The watermark captured in P1 is not recomputed.",
+      "P14 runs against one independently seeded fixture per form: each fixture has its own gate-written spec.delete at revision 1 and each form performs its own fresh delete."
+    ],
+    "reflections": {
+      "basis": {
+        "record_id": "rec_parity_basis",
+        "kind": "fact",
+        "text": "the parity reflection basis"
+      },
+      "profile": {
+        "kind": "personality",
+        "document": {
+          "body": "a real personality",
+          "format": "markdown"
+        }
+      },
+      "grant": [
+        "reflect",
+        "records_read",
+        "records_write"
+      ],
+      "generate": {
+        "idempotency_key": "parity-reflection-generate"
+      },
+      "capture": {
+        "source_id": "docs/parity-reflection",
+        "idempotency_key": "parity-reflection-capture",
+        "review_idempotency_key": "parity-reflection-review"
+      }
+    }
+  }
 }

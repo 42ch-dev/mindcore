@@ -18,31 +18,103 @@ binding form.
 | `tenant`, `owner`, `subject`, `foreign_owner` | The tenant, the authenticated principal, its subject, and the owner of the Mind the caller is not admitted to. |
 | `shared_collection` | A collection admitted to Mind `a` beside its primary collection. |
 | `minds` | Logical Mind names (`a`, `b`, `foreign`) mapped to the Mind ids a harness registers. |
-| `documents` | The fixture state to seed before any vector runs. |
+| `seed` | Every other parity-relevant seed value and the construction order (below). |
+| `documents` | The document state to seed before any vector runs. |
 | `vectors` | The ordered P1–P20 declarations. |
 
-`documents[]` entries are `{ mind, collection, entry_id, body, write? }`. `collection`
-is `primary` (the Mind's registered collection, `mind:<mind-id>`) or `shared`. `body`
-is the exact Markdown document the harness publishes (head + disclosure record +
-projection walk). `write` is `direct` (default: store publish + disclosure row) or
-`gate` (the tenant's write gate, the shape the retained delete vector expects; the
-harness activates the tenant before a gate write). A harness must seed every document
-before the first vector and must admit `shared_collection` to `a`.
+`documents[]` entries are `{ mind, collection, entry_id, path, body, write? }`.
+`collection` is `primary` (the Mind's registered collection, `mind:<mind-id>`) or
+`shared`. `path` is the declared store path (`docs/…`; the default is
+`docs/<entry_id>.md`), and `body` is the exact Markdown the harness publishes. `write`
+is `direct` (default) or `gate`; the difference is stated in "Seed state". A harness
+must seed every document before the first vector and must admit `shared_collection`
+to `a`.
 
-The fixture also gives `owner` a live `recall` grant on the `foreign` Mind that
-`foreign_owner` owns: the Mind is visible at the registry read, so P16 opens it and
-the view answers the generic `NOT_AUTHORIZED`. A registry-invisible Mind would answer
-`NOT_FOUND` at open instead.
+## Seed state
+
+`seed` declares the rest of the state and, in `seed.construction`, the operation order
+a consumer must reproduce. A harness must apply all of it before the first vector.
+
+| Member | Value a harness must produce |
+|--------|------------------------------|
+| `seed.carrier` | The carrier row the registry create path writes into `mind:<a>`: `{ body: {}, canonical_name: "ke_carrier carrier", entry_id: "ke_carrier", entry_type: "character", extensions: {}, revision: 1, schema_version: 1, status: "confirmed" }`. A harness asserts the seeded row equals this value; it is the P20 bare-list item. |
+| `seed.owner_grant` | The create path's one space-wide grant for the Mind's owner, `subject_id` null, `shared_access` false, with the declared capability list (`recall`, `capture`, `review`, `records_write`, `knowledge_read`, `knowledge_write`, `admin`). Asserted against the seeded row. |
+| `seed.foreign_grant` | A second live grant for `owner` on the `foreign` Mind (capability `recall` only). It makes the Mind visible at the registry read, so P16 opens it and the view answers the generic `NOT_AUTHORIZED`. A registry-invisible Mind would answer `NOT_FOUND` at open. |
+| `seed.shared_collection_access` | One `shared_collection_access (collection = shared_collection, space_id = a)` row, admitting the shared collection to `a`. |
+| `seed.activation` | `after-direct-documents-before-gate-documents`: activate the tenant once, after the direct documents and before the gate document. |
+| `seed.reflections` | The reflection basis record, personality profile, `reflect`/`records_read`/`records_write` grant, generation and capture identities (below). |
+
+`seed.construction` restates the exact operations, in order:
+
+1. Create each Mind through the registry create path: one `memory_spaces` row, one
+   `knowledge_entries` carrier row in `mind:<mind-id>`, one `minds` registry row and
+   one default capability grant for the Mind's owner.
+2. Register `subject` on Mind `a` through the memory adapter's `ensure_subject` with
+   the owner principal.
+3. Write every `write: "direct"` document: stage `path` with `body`, publish the head,
+   write its disclosure entry (`entry_type "spec"`, `canonical_name` = `entry_id`,
+   `status "confirmed"`, `schema_version 1`, empty `body` and `extensions`, revision
+   omitted so the store assigns 1), commit, then run the projection walk for the
+   collection. The disclosure `canonical_name` is test data only: the card's name and
+   path come from the compiled front matter.
+4. Admit the shared collection (above).
+5. Activate the tenant's knowledge claims.
+6. Write every `write: "gate"` document through the knowledge write gate with
+   `expected_base_revision` omitted. The entry carries `entry_type "spec"`,
+   `canonical_name` = `path`, empty `body`,
+   `extensions.mindcore.request_id` (unique, value not asserted),
+   `extensions.mindcore.document` = `body`, and a `source_anchor` whose `source_id` is
+   `path` and whose `mindcore` namespace is empty. The gate requires the compiled
+   document's canonical path to name the entry id (`path_entry_id_mismatch`
+   otherwise), which is why `spec.delete` declares `docs/spec.delete`, not `.md`.
+7. Seed the reflection basis record and profile, and the `reflect` grant (below).
+
+### Reflection state
+
+`seed.reflections` is seeded in **both** settings, so the only difference between the
+two fixtures is the enablement:
+
+- `basis`: one live `memory_records` row (`record_id`, `space_id` = `a`, `subject_id` =
+  `subject`, `kind`, `content_json` = `{ "text": basis.text }`, `scope_visibility
+  "shared"`, `scope_context_id` null, `provenance_json` =
+  `{ "source_context_ids": [], "anchors": [], "captured_by": "adapter", "captured_at":
+  now }`, `import_ref_json` null, `occurred_at` null, `tombstone_json` null,
+  `revision` 1, `created_at` = `updated_at` = `now`).
+- `profile`: one `memory_profiles` row of `profile.kind` with `profile.document`,
+  `updated_by "adapter"`, revision 1.
+- `grant`: one live grant for `owner` on `a` with `grant` capabilities.
+
+Under `reflections = true`, the harness generates one reflection through the
+production two-phase path (`get_reflection_state` → `generate_reflection` →
+`complete_reflection` with `generate.idempotency_key`) and captures the rendered body
+as a memory record through the production capture + promote review
+(`capture.source_id`, `capture.idempotency_key`, `capture.review_idempotency_key`).
+Under `reflections = false`, it asserts `get_reflection_state` refuses with
+`CAPABILITY_PORT_MISSING`, so no reflection and no reflection body exist.
+
+The frame reaches memory only through its version vector: the runtime frame session
+supplies no memory anchor verifier, so recalled records are named by
+`watermark.memory_snapshot` identity/revision and listed in
+`completeness_flags.unanchored`, never packed into `m2`. The enabled frame therefore
+carries the reflection-derived record's identity in its watermark; the disabled
+fixture cannot produce it. The reflection body itself is asserted at capture time and
+is not a frame member.
 
 ## Vectors
 
 ```json
-{ "id": "P6", "title": "...", "requires": ["P1"], "steps": [ { "op": "...", "mind": "a", "args": {}, "expect": {} } ] }
+{ "id": "P6", "title": "...", "requires": ["P1"], "prelude": { }, "steps": [ { "op": "...", "mind": "a", "args": {}, "expect": {} } ] }
 ```
 
 - `id` — `P1` … `P20`.
 - `requires` — vector ids that must run first on the same form (the referenced
   answers are the *same form's*, so each form resolves its own dependencies).
+- `prelude` — a fixture-state operation applied **once per fixture**, after the
+  required vectors have run and before the vector's first step on any form. Only
+  `advance_document` exists: `{ op, mind, entry_id, path, body }` stages `body` at
+  `expected_base_revision 1` and re-projects the collection. P3 uses it to advance a
+  document after P1's watermark was captured, so P3 replays a genuinely stale
+  watermark rather than a fabricated one.
 - `steps[].mind` — the logical Mind the step addresses, default `a`.
 - `steps[].op` — one of the operations below.
 - `steps[].argsChecks` — JSON pointer → expected value on the **resolved request**
@@ -53,8 +125,9 @@ the view answers the generic `NOT_AUTHORIZED`. A registry-invisible Mind would a
 
 Vectors run in file order, once per form, and the *same* form's earlier steps are
 visible to later steps. A harness that shares one fixture database between two forms
-must run each vector's steps on both forms before moving to the next vector, so a
-mutating vector (P14) is never observed half-applied.
+must run each vector's steps on both forms before moving to the next vector. P14 is
+the exception: each form runs on its own independently seeded fixture, because sharing
+one database would turn the second form's fresh delete into a replay.
 
 ## Operations
 
@@ -114,6 +187,7 @@ an integer below `2^53`.
 | `details` | The refusal's `details` equals this value. |
 | `detailsAbsent` | The refusal carries no `details`. |
 | `messagePrefix` | The refusal's message starts with this string. |
+| `canonicalFile` | A file in this directory holding the answer's complete canonical value. P20 uses it for the `1a036ae` bare-list baseline. |
 
 Every step, expect or not, is compared across forms: both forms must classify alike
 (ok/reject), `ok` answers must canonical-equal, refusals must carry the same `code`
@@ -127,7 +201,7 @@ messages.
 |---|-------|----------------|
 | P1 | `assemble_frame` | Fresh frame; `host_ext_keys` is `[]`. |
 | P2 | `assemble_frame` (P1 + watermark) | Complete replay at the same `now` equals P1. |
-| P3 | `assemble_frame` (P1 + stale watermark) | `REVISION_CONFLICT`, no value. |
+| P3 | `advance_document` prelude, then `assemble_frame` (P1's unchanged watermark) | The captured watermark is stale after a real revision advance: `REVISION_CONFLICT`, no value. |
 | P4 | `assemble_frame` (P1 + admitted `host_ext`) | Equal to P1 except `host_ext_keys`. |
 | P5 | `assemble_frame` (P1 + `scene`) | `INVALID_INPUT` named `HOST_EXT_DECISION_BEARING`, no value. |
 | P6 | `knowledge_view` l0+l1 | The view bytes and handles. |
@@ -138,25 +212,31 @@ messages.
 | P11 | `knowledge_container_view` l2 | `INVALID_INPUT`, no page. |
 | P12 | `knowledge_history_get` | The shared collection's copy, not the primary's. |
 | P13 | `knowledge_history_get` revision 999 | The retained `NOT_FOUND`. |
-| P14 | `knowledge_delete_document` ×2 | The tombstone, then the idempotent replay. |
+| P14 | `knowledge_delete_document` ×2, one independent fixture per form | A fresh delete on each form (tombstone, revision 2), then the idempotent replay. |
 | P15 | `knowledge_write_receipt` | The four-member unknown receipt, no receipt body. |
 | P16 | `knowledge_view` foreign Mind | `NOT_AUTHORIZED`, no details. |
 | P17 | `knowledge_history_get` ×2 | Same local id, two collections, two bodies. |
 | P18 | view ×2, hydrate ×2 | Two Minds, same local id and revision, own bytes and handles. |
 | P19 | view ×3 | `ENTRY_ID_BARE`, `ENTRY_ID_MALFORMED`, `ENTRY_ID_SCOPE_MISMATCH`. |
-| P20 | `knowledge_view_list`, `bare_list`, `bare_get` | Bare ids on the old cohort; the `v1:` string is an unknown local id. |
+| P20 | `knowledge_view_list`, `bare_list`, `bare_get` | The complete bare list equals the `p20-bare-list.json` `1a036ae` baseline; bare ids only; the `v1:` string is an unknown local id. |
 
-P14 shares one fixture database between the forms in the Rust harness, so after the
-in-process form has deleted `spec.delete` the SPOKE form's first step observes the
-tombstone and replays the same request id: both steps still answer the same tombstone
-bytes. A fresh-wire delete is already proven by the retained V14 vector; the parity
-vector's contract is cross-form byte equality.
+`p20-bare-list.json` is the complete canonical bare list for the declared state:
+`[{ body: {}, canonical_name: "ke_carrier carrier", entry_id: "ke_carrier",
+entry_type: "character", extensions: {}, revision: 1, schema_version: 1, status:
+"confirmed" }]`. The `minds::create` carrier writer and the bare-list query are
+unchanged since `1a036ae`, and the wp1 old-client recording
+(`old-client/document-free-collection-list.json`) proves the same `KnowledgeEntry`
+serialization shape at that baseline, so this is the `1a036ae` answer for equivalent
+state.
 
 ## Frame settings
 
 Frame parity runs on a fixture served with `reflections = false` and again on a
-fixture served with `reflections = true`. On the `true` fixture the harness drives
-three forms for P1–P4: the `Mind` facade (which assembles with the in-process default),
-`frame_tool::assemble(…, true, …)` and the SPOKE `tools.mindcore.assemble_mind_frame`
-tool under the `reflections = true` serve. All three must answer canonical-equal
-frames, so the facade cannot silently diverge from the served tool.
+fixture served with `reflections = true` over the declared reflection state. On the
+`true` fixture the harness drives three forms for P1, P2, P4, P5 and P3 (in that
+order; P3's prelude moves state): the `Mind` facade (which assembles with the
+in-process default), `frame_tool::assemble(…, true, …)` and the SPOKE
+`tools.mindcore.assemble_mind_frame` tool under the `reflections = true` serve. All
+three must answer canonical-equal frames, the enabled frame's watermark must name the
+reflection-derived record, and the disabled fixture's frame must not, so neither the
+setting nor the facade can silently diverge from the served tool.

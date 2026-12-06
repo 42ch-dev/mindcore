@@ -26,14 +26,14 @@ use mindcore_runtime::tools::{
     READ_CONTAINER_VIEW,
 };
 use mindcore_runtime::{
-    frame_tool, Mind, MindcoreServe, MindcoreSurface, ScopedKnowledge, ServeFaces,
-    SessionNegotiation,
+    frame_tool, journal_dir, Capture, Mind, MindcoreServe, MindcoreSurface, ScopedKnowledge,
+    ServeFaces, SessionNegotiation,
 };
 use mindcore_spi::knowledge::{DocumentRef, DocumentStore, StageRequest};
 use mindcore_spoke::carrier::{self, ViewLayer};
 use mindcore_spoke::entry::catchup::catch_up_collection;
 use mindcore_spoke::entry::TenantRepos;
-use mindcore_spoke::{MemoryAdapter, MindKnowledgePort};
+use mindcore_spoke::{MemoryAdapter, MemoryStage, MindKnowledgePort};
 use mindcore_sqlite::minds::{knowledge_collection_of, CreateMind};
 use mindcore_sqlite::{
     bind_caller, write_entry, MindStore, RoutedKnowledgeStore, TenantAuthorities,
@@ -47,6 +47,7 @@ use spoke_connect::remote::{
 use spoke_operations::{
     spoke_ok, KnowledgeQueryPort, ScopedKnowledgePort, SpokeReject, SpokeRejectCode, SpokeResult,
 };
+use spoke_schemas::memory_candidates_review_request::Decision;
 use spoke_schemas::{
     AssembleResponse, HostCapabilityManifest, KnowledgeHydrateRequest, KnowledgeHydrateResponse,
     KnowledgeViewEntry, KnowledgeViewRequest, Principal, Scope,
@@ -87,8 +88,72 @@ struct Spec {
     foreign_owner: String,
     shared_collection: String,
     minds: BTreeMap<String, String>,
+    seed: SeedSpec,
     documents: Vec<DocumentSpec>,
     vectors: Vec<Vector>,
+}
+
+/// The parity-relevant seed state: every value a consumer must reproduce, not only the
+/// documents. `construction` states the operation order in words; the fields are the data.
+#[derive(Debug, Clone, Deserialize)]
+struct SeedSpec {
+    owner_grant: GrantSpec,
+    carrier: Value,
+    foreign_grant: GrantSpec,
+    #[serde(default)]
+    shared_collection_access: bool,
+    activation: String,
+    construction: Vec<String>,
+    reflections: ReflectionSpec,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct GrantSpec {
+    capabilities: Vec<String>,
+    #[serde(default)]
+    subject_id: Option<String>,
+    #[serde(default)]
+    shared_access: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ReflectionSpec {
+    basis: BasisSpec,
+    profile: ProfileSpec,
+    grant: Vec<String>,
+    generate: GenerateSpec,
+    capture: CaptureSpec,
+}
+
+impl ReflectionSpec {
+    fn grant_capabilities(&self) -> Vec<&str> {
+        self.grant.iter().map(String::as_str).collect()
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct BasisSpec {
+    record_id: String,
+    kind: String,
+    text: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ProfileSpec {
+    kind: String,
+    document: Value,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct GenerateSpec {
+    idempotency_key: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct CaptureSpec {
+    source_id: String,
+    idempotency_key: String,
+    review_idempotency_key: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -96,9 +161,20 @@ struct DocumentSpec {
     mind: String,
     collection: String,
     entry_id: String,
+    /// The declared store path; the default is `docs/<entry_id>.md`.
+    #[serde(default)]
+    path: Option<String>,
     body: String,
     #[serde(default = "direct_write")]
     write: String,
+}
+
+impl DocumentSpec {
+    fn resolved_path(&self) -> String {
+        self.path
+            .clone()
+            .unwrap_or_else(|| format!("docs/{}.md", self.entry_id))
+    }
 }
 
 fn direct_write() -> String {
@@ -111,7 +187,19 @@ struct Vector {
     title: String,
     #[serde(default)]
     requires: Vec<String>,
+    /// A fixture-state operation applied once, before the vector's first step on any form.
+    #[serde(default)]
+    prelude: Option<Prelude>,
     steps: Vec<Step>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct Prelude {
+    op: String,
+    mind: String,
+    entry_id: String,
+    path: String,
+    body: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -152,6 +240,9 @@ struct Expectation {
     details_absent: bool,
     #[serde(rename = "messagePrefix", default)]
     message_prefix: Option<String>,
+    /// A complete canonical answer read from the parity fixture directory.
+    #[serde(rename = "canonicalFile", default)]
+    canonical_file: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -341,6 +432,8 @@ struct Fixture {
     principal: Principal,
     minds: Vec<(String, Mind)>,
     foreign: HashMap<String, Answer>,
+    /// The reflection image the enabled setting produced; `None` when the setting is off.
+    reflection: Option<ReflectionSeeded>,
     _surface: MindcoreSurface,
     session: (Arc<RemoteAdapter>, Arc<ConnectResponder>),
 }
@@ -348,6 +441,9 @@ struct Fixture {
 impl Fixture {
     async fn open(spec: Spec, reflections: bool) -> Self {
         let dir = TempDir::new().expect("temporary authority root");
+        // The reflection capture's review settles through the host's journal publisher, which
+        // requires its root to exist before publication.
+        std::fs::create_dir_all(dir.path().join("journal")).expect("the journal root");
         let tenants = Arc::new(expect_ok(
             TenantAuthorities::open(dir.path().join("authority")).await,
             "the authority root",
@@ -367,9 +463,23 @@ impl Fixture {
         ] {
             create_mind(&pool, &mind_id(&spec, key), owner).await;
         }
+        assert_carrier_seed(&pool, &spec).await;
+        assert_owner_grant_seed(&pool, &spec).await;
         // P16's Mind is visible at the registry read (a live grant for the caller) but grants no
         // knowledge_read, so the open succeeds and the view answers the generic NOT_AUTHORIZED.
-        seed_grant(&pool, &mind_id(&spec, "foreign"), &spec.owner, &["recall"]).await;
+        seed_grant(
+            &pool,
+            &mind_id(&spec, "foreign"),
+            &spec.owner,
+            &spec
+                .seed
+                .foreign_grant
+                .capabilities
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+        )
+        .await;
         let subject = serde_json::from_value(json!({
             "principal_id": spec.owner,
             "extensions": {},
@@ -405,6 +515,7 @@ impl Fixture {
                         document_store.as_ref(),
                         &collection,
                         &document.entry_id,
+                        &document.resolved_path(),
                         &document.body,
                     )
                     .await;
@@ -414,6 +525,10 @@ impl Fixture {
             }
         }
         if shared_seeded {
+            assert!(
+                spec.seed.shared_collection_access,
+                "a shared document needs the declared shared_collection_access row"
+            );
             sqlx::query(
                 "INSERT INTO shared_collection_access (collection, space_id) VALUES (?, ?)",
             )
@@ -423,6 +538,10 @@ impl Fixture {
             .await
             .expect("admit the shared collection");
         }
+        assert!(
+            spec.seed.activation == "after-direct-documents-before-gate-documents",
+            "the fixture declares the activation order the harness applies"
+        );
         expect_ok(
             mindcore_spoke::entry::activation::activate(&pool).await,
             "activate the tenant's claims",
@@ -439,11 +558,20 @@ impl Fixture {
                 &repos,
                 &scope,
                 &document.entry_id,
+                &document.resolved_path(),
                 &format!("parity-seed-{}", document.entry_id),
                 &document.body,
             )
             .await;
         }
+        seed_reflection_state(&pool, &spec).await;
+        seed_grant(
+            &pool,
+            &mind_id(&spec, "a"),
+            &spec.owner,
+            &spec.seed.reflections.grant_capabilities(),
+        )
+        .await;
 
         let routed = Arc::new(RoutedKnowledgeStore::new(Arc::clone(&tenants)));
         let port = Arc::new(MindKnowledgePort::new(
@@ -463,7 +591,10 @@ impl Fixture {
                         Arc::clone(&port),
                         Arc::new(SessionNegotiation::new(Vec::new())),
                     ));
-                    minds.push((key.to_owned(), mind.with_scoped_knowledge(scoped)));
+                    let mind = mind
+                        .with_scoped_knowledge(scoped)
+                        .with_journal_publisher(journal_dir(dir.path().join("journal")));
+                    minds.push((key.to_owned(), mind));
                 }
                 SpokeResult::Reject(reject) => {
                     foreign.insert(
@@ -477,6 +608,14 @@ impl Fixture {
                 }
             }
         }
+
+        let reflection = match reflections {
+            true => Some(seed_reflection_image(&pool, &spec, mind_by_key(&minds, "a")).await),
+            false => {
+                assert_reflections_refused(&pool, &spec).await;
+                None
+            }
+        };
 
         let serve = MindcoreServe::new(
             store,
@@ -537,21 +676,67 @@ impl Fixture {
             principal,
             minds,
             foreign,
+            reflection,
             _surface: surface,
             session,
         }
     }
 
     fn mind(&self, key: &str) -> &Mind {
-        self.minds
-            .iter()
-            .find(|(candidate, _)| candidate == key)
-            .map(|(_, mind)| mind)
-            .unwrap_or_else(|| panic!("the fixture holds no opened Mind {key}"))
+        mind_by_key(&self.minds, key)
     }
 
     fn logical_mind(&self, key: &str) -> String {
         mind_id(&self.spec, key)
+    }
+
+    /// Apply one declared fixture-state operation. A prelude runs once per fixture, before the
+    /// vector's first step on any form.
+    async fn apply_prelude(&self, prelude: &Prelude) {
+        match prelude.op.as_str() {
+            "advance_document" => {
+                self.advance_document(
+                    &prelude.mind,
+                    &prelude.entry_id,
+                    &prelude.path,
+                    &prelude.body,
+                )
+                .await;
+            }
+            other => panic!("the fixture names an unknown prelude {other}"),
+        }
+    }
+
+    /// Advance one document exactly one revision from its seeded revision 1 and re-project it.
+    async fn advance_document(&self, mind: &str, entry_id: &str, path: &str, body: &str) {
+        let collection = primary_collection(&self.spec, mind);
+        let document = DocumentRef {
+            collection: collection.clone(),
+            entry_id: entry_id.to_owned(),
+        };
+        let store = expect_ok(
+            self.repos.for_tenant(&self.spec.tenant).await,
+            "the tenant repository",
+        );
+        let attempt = store.begin_attempt().await.expect("an attempt");
+        let staged = store
+            .stage(StageRequest {
+                document: &document,
+                path,
+                bytes: body.as_bytes(),
+                expected_base: Some(1),
+                attempt: &attempt,
+            })
+            .await
+            .expect("a staged revision advance");
+        store
+            .publish(&attempt, &staged)
+            .await
+            .expect("a published revision advance");
+        expect_ok(
+            catch_up_collection(&self.pool, store.as_ref(), &collection).await,
+            "the projection walk after the revision advance",
+        );
     }
 }
 
@@ -662,6 +847,7 @@ async fn seed_gated_document(
     repos: &Arc<TenantRepos>,
     scope: &Scope,
     entry_id: &str,
+    path: &str,
     request_id: &str,
     body: &str,
 ) {
@@ -680,13 +866,13 @@ async fn seed_gated_document(
         "schema_version": 1,
         "entry_id": entry_id,
         "entry_type": "spec",
-        "canonical_name": format!("docs/{entry_id}.md"),
+        "canonical_name": path,
         "status": "confirmed",
         "body": {},
         "extensions": { "mindcore": { "request_id": request_id, "document": body } },
         "source_anchor": {
             "schema_version": 1,
-            "source_id": format!("docs/{entry_id}"),
+            "source_id": path,
             "extensions": { "mindcore": {} },
         },
     }))
@@ -703,6 +889,7 @@ async fn publish_document(
     store: &mindcore_knowledge::store::GitDocumentStore,
     collection: &str,
     entry_id: &str,
+    path: &str,
     body: &str,
 ) {
     let document = DocumentRef {
@@ -713,7 +900,7 @@ async fn publish_document(
     let staged = store
         .stage(StageRequest {
             document: &document,
-            path: &format!("docs/{entry_id}.md"),
+            path,
             bytes: body.as_bytes(),
             expected_base: None,
             attempt: &attempt,
@@ -759,6 +946,263 @@ async fn publish_document(
 }
 
 // ---------------------------------------------------------------------------------------------
+// The declared seed state
+// ---------------------------------------------------------------------------------------------
+
+/// The reflection image the enabled setting produced, and the production body it rendered.
+struct ReflectionSeeded {
+    reflection_id: String,
+    /// The memory record the reflection's rendered body was captured into.
+    record_id: String,
+    body_text: String,
+}
+
+fn mind_by_key<'a>(minds: &'a [(String, Mind)], key: &str) -> &'a Mind {
+    minds
+        .iter()
+        .find(|(candidate, _)| candidate == key)
+        .map(|(_, mind)| mind)
+        .unwrap_or_else(|| panic!("the fixture holds no opened Mind {key}"))
+}
+
+fn ready_stage(stage: SpokeResult<MemoryStage>) -> Value {
+    match stage {
+        SpokeResult::Ok(MemoryStage::Ready(body)) => body,
+        other => panic!("expected a ready memory stage, got {other:?}"),
+    }
+}
+
+/// The carrier the registry create path writes: the fixture declares its exact shape.
+async fn assert_carrier_seed(pool: &sqlx::SqlitePool, spec: &Spec) {
+    let collection = primary_collection(spec, "a");
+    let payload: String = sqlx::query_scalar(
+        "SELECT payload FROM knowledge_entries WHERE collection = ? AND entry_id = ?",
+    )
+    .bind(&collection)
+    .bind("ke_carrier")
+    .fetch_one(pool)
+    .await
+    .expect("the seeded carrier row");
+    let stored: Value = serde_json::from_str(&payload).expect("the carrier payload");
+    assert_eq!(
+        canonical(&stored),
+        canonical(&spec.seed.carrier),
+        "the fixture's carrier declaration names the seeded carrier"
+    );
+}
+
+/// The create path's one default grant: the declared capability set, space-wide, owned by the
+/// Mind's owner.
+async fn assert_owner_grant_seed(pool: &sqlx::SqlitePool, spec: &Spec) {
+    let capabilities: String = sqlx::query_scalar(
+        "SELECT capabilities_json FROM memory_grants \
+         WHERE space_id = ? AND principal_id = ? AND subject_id IS NULL AND revoked_at IS NULL \
+         ORDER BY grant_id LIMIT 1",
+    )
+    .bind(mind_id(spec, "a"))
+    .bind(&spec.owner)
+    .fetch_one(pool)
+    .await
+    .expect("the seeded owner grant");
+    let mut stored: Vec<String> =
+        serde_json::from_str(&capabilities).expect("the grant capabilities");
+    let mut declared = spec.seed.owner_grant.capabilities.clone();
+    stored.sort();
+    declared.sort();
+    assert_eq!(
+        stored, declared,
+        "the fixture's owner_grant declaration names the seeded grant"
+    );
+    assert!(
+        spec.seed.owner_grant.subject_id.is_none() && !spec.seed.owner_grant.shared_access,
+        "the created grant is space-wide and unshared"
+    );
+}
+
+/// The reflection basis: one live memory record and the personality profile the pinned
+/// projection requires. Seeded in both settings, so the only difference is enablement.
+async fn seed_reflection_state(pool: &sqlx::SqlitePool, spec: &Spec) {
+    let reflections = &spec.seed.reflections;
+    let basis = &reflections.basis;
+    sqlx::query(
+        "INSERT INTO memory_records \
+         (record_id, space_id, subject_id, kind, content_json, scope_visibility, \
+          scope_context_id, provenance_json, import_ref_json, occurred_at, tombstone_json, \
+          revision, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, 'shared', NULL, ?, NULL, NULL, NULL, 1, ?, ?)",
+    )
+    .bind(&basis.record_id)
+    .bind(mind_id(spec, "a"))
+    .bind(&spec.subject)
+    .bind(&basis.kind)
+    .bind(json!({ "text": basis.text }).to_string())
+    .bind(
+        json!({
+            "source_context_ids": [],
+            "anchors": [],
+            "captured_by": "adapter",
+            "captured_at": spec.now,
+        })
+        .to_string(),
+    )
+    .bind(&spec.now)
+    .bind(&spec.now)
+    .execute(pool)
+    .await
+    .expect("seed the reflection basis record");
+
+    let profile = &reflections.profile;
+    sqlx::query(
+        "INSERT INTO memory_profiles \
+         (space_id, subject_id, profile_kind, document_json, updated_by, revision, created_at, \
+          updated_at) VALUES (?, ?, ?, ?, 'adapter', 1, ?, ?)",
+    )
+    .bind(mind_id(spec, "a"))
+    .bind(&spec.subject)
+    .bind(&profile.kind)
+    .bind(profile.document.to_string())
+    .bind(&spec.now)
+    .bind(&spec.now)
+    .execute(pool)
+    .await
+    .expect("seed the reflection profile");
+}
+
+/// Generate one reflection through the enabled production path, then capture its rendered body
+/// as a memory record so the frame — which has no reflection channel of its own — carries the
+/// reflection's own bytes.
+async fn seed_reflection_image(
+    pool: &sqlx::SqlitePool,
+    spec: &Spec,
+    mind: &Mind,
+) -> ReflectionSeeded {
+    let reflections = &spec.seed.reflections;
+    let adapter = MemoryAdapter::new(true);
+    let principal = principal_of(spec);
+    let selection = json!({ "mode": "subject_all" });
+    let mut tx = pool.begin().await.expect("begin the reflection state");
+    let state = ready_stage(
+        adapter
+            .get_reflection_state(
+                &mut tx,
+                &principal,
+                json!({
+                    "space_id": mind_id(spec, "a"),
+                    "subject_id": spec.subject,
+                    "selection": selection,
+                }),
+            )
+            .await,
+    );
+    let digest = state["state_digest"]
+        .as_str()
+        .expect("the reflection state digest")
+        .to_owned();
+    let staged = adapter
+        .generate_reflection(
+            &mut tx,
+            &principal,
+            json!({
+                "space_id": mind_id(spec, "a"),
+                "subject_id": spec.subject,
+                "selection": selection,
+                "expected_state_digest": digest,
+                "idempotency_key": reflections.generate.idempotency_key,
+            }),
+        )
+        .await;
+    let work = match staged {
+        SpokeResult::Ok(MemoryStage::ReflectionPending(work)) => work,
+        other => panic!("expected a leased reflection, got {other:?}"),
+    };
+    tx.commit().await.expect("commit the reflection lease");
+
+    let effect = work.compose();
+    let body_text = effect.body_text.clone();
+    let mut tx = pool.begin().await.expect("begin the reflection completion");
+    let completed = expect_ok(
+        adapter.complete_reflection(&mut tx, effect).await,
+        "the reflection completion",
+    );
+    let reflection_id = completed["result"]["reflection_id"]
+        .as_str()
+        .expect("the reflection id")
+        .to_owned();
+    tx.commit().await.expect("commit the reflection");
+
+    let capture_spec = &reflections.capture;
+    let content = json!({ "text": body_text });
+    let extensions = json!({ "mindcore": {
+        "source_id": capture_spec.source_id,
+        "quote_span": { "start": 0, "end": body_text.len() },
+    }});
+    let capture = Capture {
+        subject: &spec.subject,
+        context: None,
+        content: &content,
+        occurred_at: None,
+        kind_hint: None,
+        idempotency_key: &capture_spec.idempotency_key,
+        extensions: Some(&extensions),
+    };
+    let captured = expect_ok(mind.capture(&capture).await, "the reflection capture");
+    let captured = serde_json::to_value(&captured).expect("the capture response");
+    let candidate = captured["result"]["candidate_ids"][0]
+        .as_str()
+        .expect("the capture candidate")
+        .to_owned();
+    let decision: Decision =
+        serde_json::from_value(json!({ "action": "promote" })).expect("the promote decision");
+    let reviewed = expect_ok(
+        mind.review(&candidate, &decision, &capture_spec.review_idempotency_key)
+            .await,
+        "the reflection review",
+    );
+    let reviewed = serde_json::to_value(&reviewed).expect("the review response");
+    let record_id = reviewed["result"]["record_ids"][0]
+        .as_str()
+        .expect("the reflection record")
+        .to_owned();
+
+    ReflectionSeeded {
+        reflection_id,
+        record_id,
+        body_text,
+    }
+}
+
+/// The disabled setting's evidence: the reflection op itself is refused, so no reflection can
+/// be generated and no reflection body reaches the frame.
+async fn assert_reflections_refused(pool: &sqlx::SqlitePool, spec: &Spec) {
+    let mut tx = pool
+        .begin()
+        .await
+        .expect("begin the disabled reflection state");
+    let result = MemoryAdapter::new(false)
+        .get_reflection_state(
+            &mut tx,
+            &principal_of(spec),
+            json!({
+                "space_id": mind_id(spec, "a"),
+                "subject_id": spec.subject,
+                "selection": { "mode": "subject_all" },
+            }),
+        )
+        .await;
+    match result {
+        SpokeResult::Reject(reject) => assert_eq!(
+            reject.code,
+            SpokeRejectCode::CapabilityPortMissing,
+            "the disabled reflection op: {reject:?}"
+        ),
+        other => panic!("the disabled reflection op must refuse, got {other:?}"),
+    }
+    tx.rollback()
+        .await
+        .expect("rollback the disabled reflection state");
+}
+
+// ---------------------------------------------------------------------------------------------
 // The forms
 // ---------------------------------------------------------------------------------------------
 
@@ -774,6 +1218,8 @@ struct Harness {
     fixture: Fixture,
     runs: HashMap<Form, Runs>,
     forms: Vec<Form>,
+    /// The preludes already applied to this fixture; a state operation runs once.
+    applied: HashSet<String>,
 }
 
 impl Harness {
@@ -789,6 +1235,7 @@ impl Harness {
             fixture,
             runs: forms.iter().map(|form| (*form, Runs::new())).collect(),
             forms,
+            applied: HashSet::new(),
         }
     }
 
@@ -835,50 +1282,77 @@ impl Harness {
             .collect();
         for vector_id in order {
             let vector = self.vector(&vector_id).clone();
+            self.apply_prelude(&vector).await;
             for form in self.forms.clone() {
-                if self.runs[&form].contains_key(&vector.id) {
-                    continue;
-                }
-                self.runs
-                    .get_mut(&form)
-                    .expect("the form runs")
-                    .insert(vector.id.clone(), VectorRun::default());
-                for (index, step) in vector.steps.iter().enumerate() {
-                    let args = {
-                        let runs = &self.runs[&form];
-                        resolve(&self.spec, runs, &step.args)
-                    };
-                    for (pointer, expected) in &step.args_checks {
-                        let expected = resolve(&self.spec, &self.runs[&form], expected);
-                        assert_eq!(
-                            args.pointer(pointer),
-                            Some(&expected),
-                            "{} step {index} on {form:?}: the request's {pointer}",
-                            vector.id
-                        );
-                    }
-                    let answer = self.apply(form, step, &args).await;
-                    if let Some(expect) = &step.expect {
-                        let context = format!("{} step {index} on {form:?}", vector.id);
-                        assert_expectation(
-                            &self.spec,
-                            &self.runs[&form],
-                            expect,
-                            &answer,
-                            &context,
-                        );
-                    }
-                    let run = self
-                        .runs
-                        .get_mut(&form)
-                        .expect("the form runs")
-                        .get_mut(&vector.id)
-                        .expect("the vector run");
-                    run.args.push(args);
-                    run.answers.push(answer);
-                }
+                self.run_steps(&vector, form).await;
             }
             self.assert_forms_agree(&vector);
+        }
+    }
+
+    /// Run one vector on one form only. The isolated P14 test uses this to give each form its
+    /// own independently seeded fixture, so neither form's fresh delete is another's replay.
+    async fn run_form(&mut self, id: &str, form: Form) {
+        assert!(
+            self.forms.contains(&form),
+            "the harness does not drive {form:?}"
+        );
+        let order: Vec<String> = self
+            .order(id)
+            .iter()
+            .map(|vector| vector.id.clone())
+            .collect();
+        for vector_id in order {
+            let vector = self.vector(&vector_id).clone();
+            self.apply_prelude(&vector).await;
+            self.run_steps(&vector, form).await;
+        }
+    }
+
+    async fn apply_prelude(&mut self, vector: &Vector) {
+        let Some(prelude) = &vector.prelude else {
+            return;
+        };
+        if self.applied.insert(vector.id.clone()) {
+            self.fixture.apply_prelude(prelude).await;
+        }
+    }
+
+    async fn run_steps(&mut self, vector: &Vector, form: Form) {
+        if self.runs[&form].contains_key(&vector.id) {
+            return;
+        }
+        self.runs
+            .get_mut(&form)
+            .expect("the form runs")
+            .insert(vector.id.clone(), VectorRun::default());
+        for (index, step) in vector.steps.iter().enumerate() {
+            let args = {
+                let runs = &self.runs[&form];
+                resolve(&self.spec, runs, &step.args)
+            };
+            for (pointer, expected) in &step.args_checks {
+                let expected = resolve(&self.spec, &self.runs[&form], expected);
+                assert_eq!(
+                    args.pointer(pointer),
+                    Some(&expected),
+                    "{} step {index} on {form:?}: the request's {pointer}",
+                    vector.id
+                );
+            }
+            let answer = self.apply(form, step, &args).await;
+            if let Some(expect) = &step.expect {
+                let context = format!("{} step {index} on {form:?}", vector.id);
+                assert_expectation(&self.spec, &self.runs[&form], expect, &answer, &context);
+            }
+            let run = self
+                .runs
+                .get_mut(&form)
+                .expect("the form runs")
+                .get_mut(&vector.id)
+                .expect("the vector run");
+            run.args.push(args);
+            run.answers.push(answer);
         }
     }
 
@@ -1073,43 +1547,53 @@ impl Harness {
         let baseline = &self.runs[&Form::Facade][&vector.id];
         for form in &self.forms[1..] {
             let other = &self.runs[form][&vector.id];
-            for (index, (left, right)) in baseline
-                .answers
-                .iter()
-                .zip(other.answers.iter())
-                .enumerate()
-            {
-                let context = format!("{} step {index}: facade vs {form:?}", vector.id);
-                match (left, right) {
-                    (Answer::Value(left), Answer::Value(right)) => assert_eq!(
-                        canonical(left),
-                        canonical(right),
-                        "{context}: canonical bytes differ\nleft: {}\nright: {}",
-                        canonical(left),
-                        canonical(right)
-                    ),
-                    (
-                        Answer::Refusal {
-                            code: left_code,
-                            details: left_details,
-                            ..
-                        },
-                        Answer::Refusal {
-                            code: right_code,
-                            details: right_details,
-                            ..
-                        },
-                    ) => {
-                        assert_eq!(left_code, right_code, "{context}: refusal codes differ");
-                        assert_eq!(
-                            canonical_details(left_details),
-                            canonical_details(right_details),
-                            "{context}: refusal details differ"
-                        );
-                    }
-                    _ => panic!("{context}: one form served a value and the other refused"),
-                }
+            assert_runs_agree(
+                baseline,
+                other,
+                &format!("{}: facade vs {form:?}", vector.id),
+            );
+        }
+    }
+}
+
+/// Two forms' step answers must classify alike: values canonical-equal, refusals equal in code
+/// and canonical details, and never one a value and the other a refusal.
+fn assert_runs_agree(left: &VectorRun, right: &VectorRun, context: &str) {
+    assert_eq!(
+        left.answers.len(),
+        right.answers.len(),
+        "{context}: step counts differ"
+    );
+    for (index, (left, right)) in left.answers.iter().zip(right.answers.iter()).enumerate() {
+        let context = format!("{context} step {index}");
+        match (left, right) {
+            (Answer::Value(left), Answer::Value(right)) => assert_eq!(
+                canonical(left),
+                canonical(right),
+                "{context}: canonical bytes differ\nleft: {}\nright: {}",
+                canonical(left),
+                canonical(right)
+            ),
+            (
+                Answer::Refusal {
+                    code: left_code,
+                    details: left_details,
+                    ..
+                },
+                Answer::Refusal {
+                    code: right_code,
+                    details: right_details,
+                    ..
+                },
+            ) => {
+                assert_eq!(left_code, right_code, "{context}: refusal codes differ");
+                assert_eq!(
+                    canonical_details(left_details),
+                    canonical_details(right_details),
+                    "{context}: refusal details differ"
+                );
             }
+            _ => panic!("{context}: one form served a value and the other refused"),
         }
     }
 }
@@ -1144,6 +1628,18 @@ fn assert_expectation(
                     canonical(value),
                     canonical(&resolve(spec, runs, canonical_expected)),
                     "{context}: canonical value differs"
+                );
+            }
+            if let Some(file) = &expect.canonical_file {
+                let path = fixture_path(file);
+                let bytes = std::fs::read(&path)
+                    .unwrap_or_else(|error| panic!("read the {file} baseline: {error}"));
+                let expected: Value = serde_json::from_slice(&bytes)
+                    .unwrap_or_else(|error| panic!("the {file} baseline decodes: {error}"));
+                assert_eq!(
+                    canonical(value),
+                    canonical(&expected),
+                    "{context}: the complete canonical answer is not the {file} baseline"
                 );
             }
             if let Some(reference) = &expect.same_as {
@@ -1244,6 +1740,12 @@ fn remove(value: &mut Value, pointer: &str) {
     object.remove(key);
 }
 
+fn fixture_path(name: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/m25/parity")
+        .join(name)
+}
+
 // ---------------------------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------------------------
@@ -1264,6 +1766,57 @@ fn the_fixture_declares_the_documented_format_and_all_twenty_vectors() {
         assert!(!vector.title.is_empty(), "{} names its intent", vector.id);
         assert!(!vector.steps.is_empty(), "{} has steps", vector.id);
     }
+    // The declared seed state is complete enough to reproduce every parity answer.
+    assert!(
+        !spec.seed.construction.is_empty(),
+        "the seed declares its construction"
+    );
+    assert_eq!(spec.seed.carrier["entry_id"], json!("ke_carrier"));
+    assert_eq!(spec.seed.carrier["entry_type"], json!("character"));
+    assert!(!spec.seed.owner_grant.capabilities.is_empty());
+    assert!(spec.seed.shared_collection_access);
+    assert!(!spec.seed.reflections.basis.text.is_empty());
+    for document in &spec.documents {
+        assert!(
+            spec.minds.contains_key(&document.mind),
+            "{} names a declared Mind",
+            document.entry_id
+        );
+        assert!(
+            document.resolved_path().starts_with("docs/"),
+            "{} declares a docs/ path",
+            document.entry_id
+        );
+    }
+    let p3 = spec
+        .vectors
+        .iter()
+        .find(|vector| vector.id == "P3")
+        .expect("P3");
+    let prelude = p3.prelude.as_ref().expect("P3 advances a document");
+    assert_eq!(prelude.op, "advance_document");
+    assert_ne!(
+        prelude.body,
+        spec.documents
+            .iter()
+            .find(|document| document.entry_id == prelude.entry_id)
+            .expect("P3's document is declared")
+            .body
+    );
+    let p20 = spec
+        .vectors
+        .iter()
+        .find(|vector| vector.id == "P20")
+        .expect("P20");
+    assert!(
+        p20.steps.iter().any(|step| step
+            .expect
+            .as_ref()
+            .and_then(|expect| expect.canonical_file.as_deref())
+            == Some("p20-bare-list.json")),
+        "P20 compares the complete canonical baseline"
+    );
+    assert!(fixture_path("p20-bare-list.json").exists());
 }
 
 async fn run_parity(id: &str) {
@@ -1293,7 +1846,6 @@ parity_test!(p10_container_view, "P10");
 parity_test!(p11_container_l2, "P11");
 parity_test!(p12_qualified_history, "P12");
 parity_test!(p13_missing_revision, "P13");
-parity_test!(p14_delete_and_replay, "P14");
 parity_test!(p15_unknown_receipt, "P15");
 parity_test!(p16_foreign_mind, "P16");
 parity_test!(p17_two_collections, "P17");
@@ -1301,20 +1853,88 @@ parity_test!(p18_two_minds, "P18");
 parity_test!(p19_identity_refusals, "P19");
 parity_test!(p20_old_cohort, "P20");
 
-/// Frame parity under both host settings: a `reflections = true` serve adds
-/// `frame_tool::assemble(…, true, …)` as a third form for P1–P4, and the facade (which
-/// assembles with the in-process default) must still answer the same canonical frame as the
-/// served tool.
+/// P14 on two independently seeded fixtures: each form performs its own fresh delete of its own
+/// equivalent `spec.delete` at revision 1, then the idempotent replay. Comparing two live forms
+/// over one database would make the second form's first step a replay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p14_delete_and_replay() {
+    let mut facade = Harness::open(false, false).await;
+    facade.run_form("P14", Form::Facade).await;
+    let mut spoke = Harness::open(false, false).await;
+    spoke.run_form("P14", Form::Spoke).await;
+    let facade_run = &facade.runs[&Form::Facade]["P14"];
+    let spoke_run = &spoke.runs[&Form::Spoke]["P14"];
+    assert_eq!(facade_run.answers.len(), 2, "fresh delete and replay");
+    assert_eq!(spoke_run.answers.len(), 2, "fresh delete and replay");
+    assert_runs_agree(
+        facade_run,
+        spoke_run,
+        "P14: independently seeded facade vs spoke",
+    );
+}
+
+/// Frame parity under both host settings over a reflection-bearing state. The enabled fixture
+/// generates a reflection through the production path and captures its rendered body as a
+/// memory record, so the enabled frame carries the reflection's own bytes; the disabled fixture
+/// proves the reflection op itself is refused. The facade, `frame_tool::assemble(…, true, …)`
+/// and the served tool must answer the same canonical frame over that state.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn frame_parity_holds_under_both_reflection_settings() {
     let mut harness = Harness::open(true, true).await;
-    for vector in ["P1", "P2", "P3", "P4", "P5"] {
+    // P3's prelude advances a document, so it runs after the vectors that compare against P1.
+    for vector in ["P1", "P2", "P4", "P5", "P3"] {
         harness.run(vector).await;
     }
-    let frames = harness.runs[&Form::Facade]["P1"].answers[0].canonical();
+    let reflection = harness
+        .fixture
+        .reflection
+        .as_ref()
+        .expect("the enabled fixture generated a reflection");
     assert!(
-        frames.contains("\"host_ext_keys\":[]"),
+        !reflection.reflection_id.is_empty(),
+        "the reflection has an identity"
+    );
+    assert!(
+        reflection.body_text.starts_with("# Reflection"),
+        "the production reflection body: {}",
+        reflection.body_text
+    );
+    let frame = harness.runs[&Form::Facade]["P1"].answers[0].value();
+    // The frame's version vector is where recalled memory reaches it: the runtime's frame
+    // session supplies no memory anchor verifier, so records are named by identity and revision
+    // (the watermark) and reported unanchored, never packed into m2.
+    assert!(
+        frame["watermark"]["memory_snapshot"]
+            .as_array()
+            .expect("the frame's memory snapshot")
+            .iter()
+            .any(|pair| pair[0] == json!(reflection.record_id)),
+        "the enabled frame's watermark names the reflection's record: {frame}"
+    );
+    assert!(
+        frame["completeness_flags"]["unanchored"]
+            .as_array()
+            .expect("the frame's unanchored list")
+            .contains(&json!(reflection.record_id)),
+        "the enabled frame reports the reflection record as unanchored"
+    );
+    assert!(
+        harness.runs[&Form::Facade]["P1"].answers[0]
+            .canonical()
+            .contains("\"host_ext_keys\":[]"),
         "the fresh frame carries no host extension key"
+    );
+
+    let mut disabled = Harness::open(false, false).await;
+    disabled.run("P1").await;
+    let disabled_frame = disabled.runs[&Form::Facade]["P1"].answers[0].value();
+    assert!(
+        !disabled_frame["watermark"]["memory_snapshot"]
+            .as_array()
+            .expect("the disabled frame's memory snapshot")
+            .iter()
+            .any(|pair| pair[0] == json!(reflection.record_id)),
+        "the disabled fixture cannot produce the reflection record"
     );
 }
 
