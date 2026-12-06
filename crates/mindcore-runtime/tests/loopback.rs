@@ -10261,7 +10261,7 @@ async fn v32_signed_responder_long_ids_and_unchanged_bare_list() {
     assert_identity(&reject, "entry_id", "ENTRY_ID_UNENCODABLE");
 
     let bare = expect_ok(
-        KnowledgeQueryPort::list_knowledge_entries(&*dialer, &request_scope(SPACE, None)).await,
+        KnowledgeQueryPort::list_knowledge_entries(dialer, &request_scope(SPACE, None)).await,
         "V32's unchanged bare list",
     );
     let bare_ids: Vec<&str> = bare.iter().map(|entry| entry.entry_id.as_str()).collect();
@@ -10269,7 +10269,7 @@ async fn v32_signed_responder_long_ids_and_unchanged_bare_list() {
     assert!(bare_ids.contains(&CARRIER));
     for space in [&long_space, &overlong_space] {
         let bare = expect_reject(
-            KnowledgeQueryPort::list_knowledge_entries(&*dialer, &request_scope(space, None)).await,
+            KnowledgeQueryPort::list_knowledge_entries(dialer, &request_scope(space, None)).await,
             "V32's long-collection bare list",
         );
         assert_eq!(bare.code, SpokeRejectCode::InternalError);
@@ -10371,7 +10371,7 @@ async fn v33_signed_responder_list_order_and_carrier_inclusion() {
     );
 
     let bare = expect_ok(
-        KnowledgeQueryPort::list_knowledge_entries(&*dialer, &request_scope(SPACE, None)).await,
+        KnowledgeQueryPort::list_knowledge_entries(dialer, &request_scope(SPACE, None)).await,
         "V33's unchanged bare list",
     );
     let bare_ids: Vec<&str> = bare.iter().map(|entry| entry.entry_id.as_str()).collect();
@@ -11512,7 +11512,7 @@ async fn a_signed_l1_list_decodes_and_reencodes_the_standard_golden() {
             .as_ref()
             .expect("a standard handle carries a digest");
         assert_eq!(
-            serde_json::to_value(&digest.algorithm).expect("serializes"),
+            serde_json::to_value(digest.algorithm).expect("serializes"),
             json!("sha256")
         );
         assert_eq!(

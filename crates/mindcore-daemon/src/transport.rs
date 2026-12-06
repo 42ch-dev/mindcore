@@ -1079,6 +1079,13 @@ mod tests {
             self.inbound.send(envelope).expect("inbound open");
         }
 
+        /// Discards the delivery signals already queued, so the next `next_delivery` proves a
+        /// frame was read after this point.
+        async fn drain_deliveries(&self) {
+            let mut delivered = self.delivered.lock().await;
+            while delivered.try_recv().is_ok() {}
+        }
+
         /// Waits until the stub has handed one frame to the gate, so a test knows a spawned `recv`
         /// has read its frame before the next step.
         async fn next_delivery(&self) {
@@ -1136,13 +1143,16 @@ mod tests {
             harness.gate.recv().await.expect("first invoke"),
             invoke("r1")
         );
+        harness.drain_deliveries().await;
 
         harness.enqueue(invoke("r2"));
         let waiting = {
             let gate = Arc::clone(&harness.gate);
             tokio::spawn(async move { gate.recv().await })
         };
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // The spawned `recv` has read the r2 frame and is now parked on the permit.
+        harness.next_delivery().await;
+        tokio::task::yield_now().await;
         assert!(
             !waiting.is_finished(),
             "the second invoke waits for the first response"
@@ -1255,12 +1265,15 @@ mod tests {
         );
 
         harness.gate.send(&response("other")).await.expect("send");
+        harness.drain_deliveries().await;
         harness.enqueue(invoke("r2"));
         let waiting = {
             let gate = Arc::clone(&harness.gate);
             tokio::spawn(async move { gate.recv().await })
         };
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        // The spawned `recv` has read the r2 frame and is now parked on the permit.
+        harness.next_delivery().await;
+        tokio::task::yield_now().await;
         assert!(
             !waiting.is_finished(),
             "an unrelated response does not release the permit"
