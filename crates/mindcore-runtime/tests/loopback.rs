@@ -11554,7 +11554,7 @@ async fn a_signed_document_get_matches_the_l1_list_item() {
             .adapter
             .get_knowledge_entry_view(
                 &document_id,
-                standard_view(&["l0", "l1"]),
+                standard_view(&["l1"]),
                 Some(&standard_scope()),
             )
             .await,
@@ -11711,6 +11711,14 @@ async fn a_signed_carrier_get_has_an_empty_outline() {
     take_answer_payload(&standard.session, "V22's carrier get");
     assert_eq!(carrier.entry_id, carrier_id);
     assert_eq!(carrier.entry_type, "character");
+    assert_eq!(
+        carrier.layers,
+        vec![
+            KnowledgeViewEntryLayersItem::L0,
+            KnowledgeViewEntryLayersItem::L1
+        ],
+        "V22: the declared layers are canonical, l1 includes l0"
+    );
     assert_eq!(
         carrier.outline.as_ref().map(Vec::len),
         Some(0),
