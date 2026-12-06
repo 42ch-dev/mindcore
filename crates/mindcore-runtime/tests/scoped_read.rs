@@ -41,8 +41,8 @@ use spoke_operations::{
 use spoke_schemas::data::knowledge_view::KnowledgeViewEntryLayersItem;
 use spoke_schemas::{
     AssembleRequest, AssembleResponse, ExtensionKey, Finding, HostCapabilityManifest,
-    KnowledgeEntry, KnowledgeViewLayer, KnowledgeViewRequest, Principal, Relation, Rule, Scope,
-    TimelineEvent,
+    HydrationHandle, KnowledgeEntry, KnowledgeViewLayer, KnowledgeViewRequest, Principal, Relation,
+    Rule, Scope, TimelineEvent,
 };
 
 const TENANT: &str = "acme";
@@ -1105,6 +1105,25 @@ async fn two_minds_with_the_same_local_id_serve_distinct_views() {
         assert_eq!(served.spans[0].text, expected);
     }
 
+    // WP2-QC-03: a facade sharing this table hydrates only its opened Mind's pins. The
+    // session-wide face above still hydrates both Minds' handles.
+    let mind = harness.mind(Arc::clone(&scoped)).await;
+    let local = expect_ok(
+        mind.knowledge_hydrate(vec![first_handles[1].clone()]).await,
+        "the facade's local pin",
+    );
+    assert_eq!(local.spans.len(), 1);
+    assert_eq!(local.spans[0].text, compiled_sections(BODY)[1].1);
+    let sibling = expect_ok(
+        mind.knowledge_hydrate(vec![second_handles[1].clone()])
+            .await,
+        "the facade's sibling pin",
+    );
+    assert!(
+        sibling.spans.is_empty(),
+        "a facade bound to MIND does not hydrate SECOND_MIND's pin"
+    );
+
     // V24: both lists, every id under its own Mind's v1 prefix, carriers included.
     let first_list = expect_ok(
         scoped.list(&first_scope, view(&["l0", "l1"])).await,
@@ -1835,4 +1854,104 @@ async fn an_unauthenticated_mind_refuses_every_facade_method_without_details() {
     assert_not_authorized(mind.knowledge_delete_document(&document, "r1").await);
     assert_not_authorized(mind.knowledge_write_receipt("r1", None).await);
     assert_not_authorized(mind.assemble_frame(json!({})).await);
+}
+
+/// WP2-QC-02: an opened handle runs the live Mind admission before it interprets a v1 id. With a
+/// live grant a bare id keeps its identity refusal; after the last grant is revoked the same
+/// request answers the fixed target-free `NOT_AUTHORIZED`, with no details.
+#[tokio::test]
+async fn an_opened_mind_keeps_live_admission_before_identity_checks() {
+    let harness = Harness::open().await;
+    let scoped = Arc::new(harness.scoped());
+    let mind = harness.mind(Arc::clone(&scoped)).await;
+    let bare = "not-a-v1-id";
+    let malformed = "v1::x";
+
+    // Live-grant control: admission passes and the identity refusal still runs.
+    let control = expect_reject(
+        mind.knowledge_view(bare, vec![KnowledgeViewLayer::L0])
+            .await,
+        "the live-grant bare id",
+    );
+    assert_identity(&control, "entry_id", "ENTRY_ID_BARE");
+
+    sqlx::query("UPDATE memory_grants SET revoked_at = ? WHERE space_id = ?")
+        .bind(NOW)
+        .bind(MIND)
+        .execute(&harness.pool)
+        .await
+        .expect("revoke the grants");
+
+    for entry_id in [bare, malformed] {
+        let refused = expect_reject(
+            mind.knowledge_view(entry_id, vec![KnowledgeViewLayer::L0])
+                .await,
+            "the revoked bare or malformed id",
+        );
+        assert_eq!(refused.code, SpokeRejectCode::NotAuthorized);
+        assert!(
+            refused.details.is_none(),
+            "the admission refusal names nothing"
+        );
+    }
+    let listed = expect_reject(
+        mind.knowledge_view_list(vec![KnowledgeViewLayer::L0]).await,
+        "the revoked list",
+    );
+    assert_eq!(listed.code, SpokeRejectCode::NotAuthorized);
+    assert!(listed.details.is_none());
+
+    let handle: HydrationHandle = serde_json::from_value(json!({
+        "entry_id": "not-a-v1-id", "revision": 1, "section_id": "alpha",
+        "label": "alpha", "byte_size": 0
+    }))
+    .expect("a hydration handle");
+    let hydrated = expect_reject(
+        mind.knowledge_hydrate(vec![handle]).await,
+        "the revoked hydration",
+    );
+    assert_eq!(hydrated.code, SpokeRejectCode::NotAuthorized);
+    assert!(hydrated.details.is_none());
+}
+
+/// WP2-QC-08: one selection rule under the wire and typed inputs: empty, `l2`, first-seen dedup
+/// and the first invalid token in request order.
+#[test]
+fn container_selection_is_one_rule_for_wire_and_typed_inputs() {
+    let wire = |layers: &[&str]| {
+        let layers: Vec<String> = layers.iter().map(|layer| (*layer).to_owned()).collect();
+        carrier::container_layers(&layers)
+    };
+    assert_eq!(
+        wire(&[]).expect_err("empty selection").message,
+        "the request names no view layer"
+    );
+    assert_eq!(
+        wire(&["l1", "l0", "l1"]).expect("first-seen dedup"),
+        vec![ViewLayer::L1, ViewLayer::L0]
+    );
+    assert_eq!(
+        wire(&["l2"]).expect_err("l2").message,
+        "a container view serves l0 and l1 only; l2 is a document section"
+    );
+    assert_eq!(
+        wire(&["bogus", "l2"])
+            .expect_err("first invalid token")
+            .message,
+        "the host serves l0, l1 and l2, not bogus"
+    );
+    assert_eq!(
+        wire(&["l2", "bogus"])
+            .expect_err("l2 before the invalid token")
+            .message,
+        "a container view serves l0 and l1 only; l2 is a document section"
+    );
+
+    assert!(carrier::container_selection(&[]).is_err());
+    assert_eq!(
+        carrier::container_selection(&[ViewLayer::L1, ViewLayer::L0, ViewLayer::L1])
+            .expect("first-seen dedup"),
+        vec![ViewLayer::L1, ViewLayer::L0]
+    );
+    assert!(carrier::container_selection(&[ViewLayer::L2]).is_err());
 }

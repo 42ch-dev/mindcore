@@ -26,7 +26,7 @@ use mindcore_spi::{
 use mindcore_spoke::entry::batch::{self, BatchIdentity, DocumentItem, Family};
 use mindcore_spoke::entry::split::SplitKnowledgePort;
 use mindcore_spoke::entry::TenantRepos;
-use mindcore_spoke::{carrier, MemoryAdapter, MindKnowledgePort};
+use mindcore_spoke::{MemoryAdapter, MindKnowledgePort};
 use mindcore_sqlite::bind_caller;
 use spoke_connect::remote::{ConnectResponder, MemoryAdmission, ToolHandler};
 use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
@@ -359,29 +359,17 @@ async fn serve_knowledge(
         READ_CONTAINER_VIEW => {
             let mut scope = crate::base_scope(arguments.scope_id);
             bind_caller(&mut scope, &principal.principal_id, tenant, session);
-            // The shared order is path first, then layers: a combined invalid request keeps the
-            // original empty-path refusal. The wire validator is the one typed validator, so a
-            // string request and a `ViewLayer` request answer the same layer refusals.
-            if let Err(reject) = carrier::container_path(&arguments.path) {
-                return SpokeResult::Reject(reject);
-            }
-            let layers = match carrier::container_layers(&arguments.layers) {
-                Ok(layers) => layers,
-                Err(reject) => return SpokeResult::Reject(reject),
-            };
-            match scoped
-                .container(
+            // The wire entry runs the shared path-first and one-pass layer selection itself, so
+            // the handler never selects ahead of the facade and never discards a selection.
+            scoped
+                .container_wire(
                     &scope,
                     arguments.collection.as_deref(),
                     &arguments.path,
-                    &layers,
+                    &arguments.layers,
                     arguments.after,
                 )
                 .await
-            {
-                SpokeResult::Ok(view) => SpokeResult::Ok(carrier::container_value(&layers, &view)),
-                SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
-            }
         }
         other => SpokeResult::Reject(SpokeReject {
             code: SpokeRejectCode::InvalidInput,

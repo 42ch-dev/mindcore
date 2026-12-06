@@ -27,13 +27,14 @@ use mindcore_sqlite::bound_caller;
 use spoke_connect::core::{negotiated_capabilities, CAPABILITY_SPOKE_KNOWLEDGE_VIEW};
 use spoke_connect::remote::ConnectResponder;
 use spoke_operations::{
-    filter_knowledge_entries_by_scope, project_knowledge_view_entry, spoke_reject,
-    validate_knowledge_view_request, KnowledgeViewSectionCatalog, ScopedKnowledgePort, SpokeReject,
-    SpokeRejectCode, SpokeResult, ValidatedKnowledgeViewRequest, KNOWLEDGE_VIEW_CAPABILITY,
+    filter_knowledge_entries_by_scope, hydrate_knowledge, project_knowledge_view_entry,
+    spoke_reject, validate_knowledge_view_request, KnowledgeHydrationPort,
+    KnowledgeViewSectionCatalog, ScopedKnowledgePort, SpokeReject, SpokeRejectCode, SpokeResult,
+    ValidatedKnowledgeViewRequest, KNOWLEDGE_VIEW_CAPABILITY,
 };
 use spoke_schemas::{
-    HydrationHandle, KnowledgeEntry, KnowledgeHydrateSpan, KnowledgeViewEntry,
-    KnowledgeViewEntryLayer, KnowledgeViewRequest, Principal, Scope,
+    HydrationHandle, KnowledgeEntry, KnowledgeHydrateResponse, KnowledgeHydrateSpan,
+    KnowledgeViewEntry, KnowledgeViewEntryLayer, KnowledgeViewRequest, Principal, Scope,
 };
 
 /// Largest exact revision the standard view domain carries (`2^53`).
@@ -146,6 +147,31 @@ pub fn write_receipt_value(
         result["digest"] = json!(digest);
     }
     result
+}
+
+/// The facade's hydration port: the opened Mind's scope is the boundary. A handle naming another
+/// Mind in a shared issuance table is not issued here and omits; the SPOKE face keeps the
+/// session-wide `KnowledgeHydrationFace` lookup.
+struct MindHydration<'a> {
+    source: &'a ScopedKnowledge,
+    mind: &'a str,
+}
+
+#[async_trait]
+impl KnowledgeHydrationPort for MindHydration<'_> {
+    async fn read_knowledge_hydration_span(
+        &self,
+        principal: &Principal,
+        admitted: &Scope,
+        handle: &HydrationHandle,
+    ) -> SpokeResult<Option<KnowledgeHydrateSpan>> {
+        match decode(&handle.entry_id) {
+            Ok(decoded) if decoded.scope_id == self.mind => {}
+            Ok(_) => return SpokeResult::Ok(None),
+            Err(error) => return identity_refusal(error, "handles.entry_id"),
+        }
+        self.source.read_span(principal, admitted, handle).await
+    }
 }
 
 /// The standard view and hydration entry one session shares with its faces.
@@ -403,6 +429,38 @@ impl ScopedKnowledge {
                 None,
             ),
         }
+    }
+
+    /// Hydrate the exact handles this opened Mind issued. The facade's own scope is the
+    /// boundary: a handle naming another Mind in a shared issuance table is not issued here and
+    /// omits, while the SPOKE face keeps its session-wide multi-Mind lookup.
+    pub async fn hydrate(
+        &self,
+        principal: &Principal,
+        scope: &Scope,
+        handles: Vec<HydrationHandle>,
+    ) -> SpokeResult<KnowledgeHydrateResponse> {
+        let port = MindHydration {
+            source: self,
+            mind: &scope.scope_id,
+        };
+        let request = json!({ "handles": handles });
+        hydrate_knowledge(&port, principal, scope, &request).await
+    }
+
+    /// The wire container read: one selection pass, the same derivation and the tool's wire
+    /// value. The handler calls this entry so it never validates the selection twice.
+    pub async fn container_wire(
+        &self,
+        scope: &Scope,
+        collection: Option<&str>,
+        path: &str,
+        layers: &[String],
+        after: Option<ContainerAfter>,
+    ) -> SpokeResult<Value> {
+        let after = after.map(ContainerAfter::into_cursor);
+        carrier::read_container_view(&self.port, scope, collection, path, layers, after.as_ref())
+            .await
     }
 
     /// The retained M24 container read: one admitted scope's bounded L0 card and L1 child
