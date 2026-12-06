@@ -248,9 +248,10 @@ The reflection state is seeded identically in both serve settings: the fixture a
 generates one reflection through the production path and captures its rendered body, so
 enablement is never confused with state.
 
-The frame contract is **setting-insensitive**. `frame_tool::assemble` receives the
-host's `reflections` flag, but `SpiMindWorkflows::assemble_mind_frame` reads the
-injected frame session, and `FrameComposition`'s recall binding is constructed with
+The frame contract is **setting-insensitive** (owner-confirmed 2026-12-07).
+`frame_tool::assemble` receives the host's `reflections` flag, but
+`SpiMindWorkflows::assemble_mind_frame` reads the injected frame session, and
+`FrameComposition`'s recall binding is constructed with
 `reflections = false`; reflections live in `memory_reflections` and are never recall
 records. A focused experiment on one tenant database therefore compares five answers
 for the same request: the facade (in-process default),
