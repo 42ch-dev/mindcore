@@ -185,6 +185,15 @@ impl ScopedKnowledge {
     /// per-request routing needs an upstream view-aware port seam. Retirement never reads the
     /// bit, so the guard's answer stays correct under concurrency.
     pub fn begin_request(&self) {
+        self.finish_request();
+    }
+
+    /// The matching knowledge request is complete: clear the view routing bit and every catalog
+    /// still held for that request. The pinned 0.20 responder gives the host no completion
+    /// callback, so the daemon's per-session gate (T3) calls this after the signed response send;
+    /// until then a request that never reaches its catalog port keeps a transient prepared
+    /// request, but no catalog text it did not already build.
+    pub fn finish_request(&self) {
         self.view_request.store(false, Ordering::SeqCst);
         *self.active.lock().expect("active request lock") = None;
     }
@@ -613,24 +622,25 @@ impl ScopedKnowledge {
     }
 
     /// Consume one prepared catalog from the active request, once, for the responder's
-    /// projection. The text is dropped with the returned value; `None` when this request has no
-    /// built catalog for the key.
+    /// projection. The text is dropped with the returned value; when that was the last built
+    /// catalog, the active slot is left empty. `None` when this request has no built catalog for
+    /// the key.
     fn take_active_catalog(
         &self,
         entry_id: &str,
         revision: u64,
     ) -> Option<KnowledgeViewSectionCatalog> {
-        self.active
-            .lock()
-            .expect("active request lock")
-            .as_mut()
-            .and_then(|prepared| {
-                prepared
-                    .entries
-                    .iter_mut()
-                    .find(|entry| entry.entry.entry_id == entry_id && entry.revision == revision)
-                    .and_then(|entry| entry.catalog.take())
-            })
+        let mut active = self.active.lock().expect("active request lock");
+        let prepared = active.as_mut()?;
+        let catalog = prepared
+            .entries
+            .iter_mut()
+            .find(|entry| entry.entry.entry_id == entry_id && entry.revision == revision)
+            .and_then(|entry| entry.catalog.take())?;
+        if prepared.entries.iter().all(|entry| entry.catalog.is_none()) {
+            *active = None;
+        }
+        Some(catalog)
     }
 
     /// The catalog an old pin's `(v1 entry_id, revision)` names, rebuilt from its issuing scope
@@ -898,12 +908,16 @@ impl StandardKnowledgeSource for ScopedKnowledge {
                 if let SpokeResult::Reject(reject) = self.publish(&prepared) {
                     return SpokeResult::Reject(reject);
                 }
+                // Consume the triggering catalog before restoring the request: the responder
+                // projects with this value once and never asks for that entry again. Only the
+                // still-unconsumed catalogs stay active, and the slot empties with the last one.
                 let catalog = prepared
                     .entries
-                    .iter()
+                    .iter_mut()
                     .find(|entry| entry.entry.entry_id == entry_id && entry.revision == revision)
-                    .and_then(|entry| entry.catalog.clone());
-                *self.active.lock().expect("active request lock") = Some(prepared);
+                    .and_then(|entry| entry.catalog.take());
+                let remaining = prepared.entries.iter().any(|entry| entry.catalog.is_some());
+                *self.active.lock().expect("active request lock") = remaining.then_some(prepared);
                 return match catalog {
                     Some(catalog) => SpokeResult::Ok(catalog),
                     None => not_issued(),

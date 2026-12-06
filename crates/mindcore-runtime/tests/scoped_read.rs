@@ -277,35 +277,6 @@ impl Harness {
         .expect("seed the note");
     }
 
-    /// Seed one non-document row whose payload names no revision: it decodes, and the standard's
-    /// pinned-revision refusal fires while the list is being prepared.
-    async fn seed_versionless_note(&self, mind: &str, entry_id: &str) {
-        sqlx::query(
-            "INSERT INTO knowledge_entries \
-             (collection, entry_id, revision, payload, created_at, updated_at) \
-             VALUES (?, ?, 1, ?, ?, ?)",
-        )
-        .bind(knowledge_collection_of(&MindId::new(mind)))
-        .bind(entry_id)
-        .bind(
-            json!({
-                "schema_version": 1,
-                "entry_id": entry_id,
-                "entry_type": "note",
-                "canonical_name": "a revisionless margin note",
-                "status": "confirmed",
-                "body": { "summary": "not a document" },
-                "extensions": {},
-            })
-            .to_string(),
-        )
-        .bind(NOW)
-        .bind(NOW)
-        .execute(&self.pool)
-        .await
-        .expect("seed the versionless note");
-    }
-
     fn scoped(&self) -> ScopedKnowledge {
         ScopedKnowledge::new(
             Arc::clone(&self.port),
@@ -562,10 +533,12 @@ async fn an_l0_request_builds_no_catalog() {
     assert_eq!(catalog.sections.len(), compiled_sections(BODY).len());
 }
 
-/// Fix 2: a failed request publishes nothing from it, and an older pin still hydrates its own
-/// pinned bytes. L0 keeps answering after the failed L1 request.
+/// Fix 2: a request whose projection fails after successful preparation publishes nothing from
+/// it, and an older pin still hydrates its own pinned bytes. The broken document is a valid
+/// published head whose empty section heading the standard projector refuses, so every catalog
+/// was built before the failure.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_failed_list_publishes_nothing_and_keeps_old_pins() {
+async fn a_failed_list_projection_publishes_nothing_and_keeps_old_pins() {
     let harness = Harness::open().await;
     let scoped = Arc::new(harness.scoped());
     let scope = harness.scope(MIND);
@@ -580,19 +553,30 @@ async fn a_failed_list_publishes_nothing_and_keeps_old_pins() {
     );
     let first_handle = first.outline.clone().expect("the v1 outline")[0].clone();
 
-    // v2 lands, but the list that would issue it fails while it is being prepared.
-    harness.publish_update(MIND, ENTRY, SECOND_BODY, 1).await;
-    harness.seed_versionless_note(MIND, "zz-broken").await;
+    // The broken head sorts after the valid document, so its projection is reached last, after
+    // the valid document's catalog was built and projected.
+    harness
+        .publish_document(
+            MIND,
+            "zz-broken.doc",
+            "---\ncanonical_path: docs/zz-broken.md\nsummary: the broken document\n---\n\n\
+             # broken\n\n## {#blank kind=policy}\n\nbroken text\n",
+        )
+        .await;
+    let broken = v1(MIND, "zz-broken.doc");
     let reject = expect_reject(
         scoped.list(&scope, view(&["l0", "l1"])).await,
-        "the list with one revisionless row",
+        "the list with one unprojectable document",
     );
     assert_eq!(reject.code, SpokeRejectCode::InvalidPacketInput);
+    let details = reject.details.expect("the projector's named field");
+    assert_eq!(details["field"], json!("label"));
 
-    // Nothing from the failed request was published: the v2 key has no pin.
+    // Nothing from the failed request was published: the broken document's key has no pin,
+    // although its catalog was built before the projection failed.
     let reject = expect_reject(
         catalog_face
-            .get_knowledge_view_section_catalog(&doc, 2)
+            .get_knowledge_view_section_catalog(&broken, 1)
             .await,
         "the failed request's key",
     );
@@ -611,6 +595,100 @@ async fn a_failed_list_publishes_nothing_and_keeps_old_pins() {
     );
     assert_eq!(served.spans.len(), 1);
     assert_eq!(served.spans[0].text, compiled_sections(BODY)[0].1);
+}
+
+/// Fix 2: the catalog port consumes each catalog it returns, so a completed request holds no
+/// catalog text: after the last one the active slot is empty, and `finish_request` clears the
+/// transient request a wire store call leaves behind (L0 included).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_catalog_port_consumes_catalogs_and_finish_request_clears_the_request() {
+    let harness = Harness::open().await;
+    let scope = harness.scope(MIND);
+    let doc = v1(MIND, ENTRY);
+    let carrier = v1(MIND, CARRIER_ENTRY_ID);
+
+    // A single-entry get: the triggering catalog is consumed before the request is restored and
+    // nothing remains active. A non-document entry has no pin, so a second ask cannot answer.
+    let single = Arc::new(harness.scoped());
+    single.begin_request();
+    single.note_view_request();
+    let served = expect_ok(
+        single.get_scoped_knowledge_entry(&scope, &carrier).await,
+        "the wire carrier get",
+    );
+    assert_eq!(served.entry_id, carrier);
+    let catalog = expect_ok(
+        single.issued_catalog(&carrier, 1).await,
+        "the single get's catalog",
+    );
+    assert!(catalog.sections.is_empty());
+    let reject = expect_reject(
+        single.issued_catalog(&carrier, 1).await,
+        "the consumed single-get catalog",
+    );
+    assert_eq!(reject.code, SpokeRejectCode::KnowledgeEntryNotFound);
+
+    // A multi-entry list: the document's catalog is built, published and consumed; the carrier's
+    // still-unconsumed catalog stays until it is asked for, and the slot empties with the last
+    // one. The document still answers afterwards by re-reading its compact pin.
+    let list = Arc::new(harness.scoped());
+    list.begin_request();
+    list.note_view_request();
+    let listed = expect_ok(
+        list.list_scoped_knowledge_entries(&scope).await,
+        "the wire l1 list",
+    );
+    assert!(listed.iter().any(|entry| entry.entry_id == doc));
+    let sections = expect_ok(
+        list.issued_catalog(&doc, 1).await,
+        "the list's document catalog",
+    );
+    assert_eq!(sections.sections.len(), compiled_sections(BODY).len());
+    let empty = expect_ok(
+        list.issued_catalog(&carrier, 1).await,
+        "the list's carrier catalog",
+    );
+    assert!(empty.sections.is_empty());
+    let reject = expect_reject(
+        list.issued_catalog(&carrier, 1).await,
+        "the consumed list catalogs",
+    );
+    assert_eq!(reject.code, SpokeRejectCode::KnowledgeEntryNotFound);
+    let rebuilt = expect_ok(
+        list.issued_catalog(&doc, 1).await,
+        "the compact pin's catalog",
+    );
+    assert_eq!(rebuilt.sections.len(), compiled_sections(BODY).len());
+
+    // A wire L0 store call leaves a transient prepared request but builds and publishes nothing;
+    // only the catalog port would build one. Finishing the request clears it, so the port has
+    // neither a lazy entry nor a pin to answer with.
+    let transient = harness.scoped();
+    transient.begin_request();
+    transient.note_view_request();
+    expect_ok(
+        transient.list_scoped_knowledge_entries(&scope).await,
+        "the wire l0 list",
+    );
+    let lazily_built = expect_ok(
+        transient.issued_catalog(&doc, 1).await,
+        "the transient l0 request",
+    );
+    assert_eq!(lazily_built.sections.len(), compiled_sections(BODY).len());
+
+    let finished = harness.scoped();
+    finished.begin_request();
+    finished.note_view_request();
+    expect_ok(
+        finished.list_scoped_knowledge_entries(&scope).await,
+        "the wire l0 list",
+    );
+    finished.finish_request();
+    let reject = expect_reject(
+        finished.issued_catalog(&doc, 1).await,
+        "the finished l0 request",
+    );
+    assert_eq!(reject.code, SpokeRejectCode::KnowledgeEntryNotFound);
 }
 
 /// Fix 2: a later revision never replaces an old pin; both hydrate their own pinned bytes by
