@@ -193,6 +193,46 @@ function writeNodePackage(nodePackage, version) {
 }
 
 /**
+ * Read the optional npm lockfile before the first write. Its root version and
+ * the root package entry must stay in lockstep with package.json.
+ *
+ * @param {string} root
+ * @returns {{ path: string; lock: Record<string, any> } | null}
+ */
+function readNodeLock(root) {
+  const path = join(root, "bindings/node/package-lock.json");
+  let contents;
+  try {
+    contents = readFileSync(path, "utf8");
+  } catch (error) {
+    if (error.code === "ENOENT") {
+      return null;
+    }
+    throw error;
+  }
+  const lock = JSON.parse(contents);
+  if (typeof lock.version !== "string" || typeof lock.packages?.[""]?.version !== "string") {
+    throw new Error(`bindings/node/package-lock.json: missing root "version"`);
+  }
+  return { path, lock };
+}
+
+/**
+ * Keep the npm lockfile's two root version fields aligned with package.json.
+ *
+ * @param {{ path: string; lock: Record<string, any> } | null} nodeLock
+ * @param {string} version
+ */
+function writeNodeLock(nodeLock, version) {
+  if (nodeLock === null) {
+    return;
+  }
+  nodeLock.lock.version = version;
+  nodeLock.lock.packages[""].version = version;
+  writeFileSync(nodeLock.path, `${JSON.stringify(nodeLock.lock, null, 2)}\n`, "utf8");
+}
+
+/**
  * @param {string} root
  * @param {string} target
  * @param {{ prerelease?: boolean }} [options]
@@ -212,6 +252,7 @@ export function bumpVersion(root, target, { prerelease = false } = {}) {
   // write, so a rejected bump leaves the Cargo manifests and the Node package as
   // they were.
   const nodePackage = readNodePackage(root);
+  const nodeLock = readNodeLock(root);
 
   const cargoPath = join(root, "Cargo.toml");
   const cargo = readFileSync(cargoPath, "utf8");
@@ -238,6 +279,7 @@ export function bumpVersion(root, target, { prerelease = false } = {}) {
   writeFileSync(cargoPath, replaceWorkspaceVersion(cargo, version), "utf8");
   writeFileSync(lockPath, lock, "utf8");
   writeNodePackage(nodePackage, version);
+  writeNodeLock(nodeLock, version);
   return { current, members, version };
 }
 
