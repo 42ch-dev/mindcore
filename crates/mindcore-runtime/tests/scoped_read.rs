@@ -1,9 +1,11 @@
 //! The SPOKE 0.20 standard view and hydration path over one session's `ScopedKnowledge`.
 //!
 //! The fixture drives the production `MindKnowledgePort` over a real tenant authority database and
-//! a real bare document repository: the document is published through the store, projected through
+//! a real bare document repository: documents are published through the store, projected through
 //! the tenant walk, and every standard read goes through `ScopedKnowledge` — the entry the served
-//! `KnowledgeViewFace` / `KnowledgeHydrationFace` delegate to.
+//! `KnowledgeViewFace` / `KnowledgeHydrationFace` delegate to. The positive fixtures are the
+//! controlled conformance shape (documents only); the Mind's `character` carrier row is removed so
+//! V1's non-document rule can be observed separately, as `standard-cohort.md` §6 states it.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -17,14 +19,14 @@ use mindcore_base::boundary::CallerId;
 use mindcore_base::ids::MindId;
 use mindcore_knowledge::store::GitDocumentStore;
 use mindcore_knowledge::CanonicalCompiler;
-use mindcore_runtime::ScopedKnowledge;
+use mindcore_runtime::{ScopedKnowledge, SessionNegotiation};
 use mindcore_spi::knowledge::{Compiler, DocumentRef, DocumentStore, StageRequest};
 use mindcore_spoke::entry::catchup::catch_up_collection;
 use mindcore_spoke::entry::TenantRepos;
 use mindcore_spoke::{
     KnowledgeHydrationFace, KnowledgeViewFace, MindKnowledgePort, StandardKnowledgeSource,
 };
-use mindcore_sqlite::minds::{knowledge_collection_of, CreateMind};
+use mindcore_sqlite::minds::{knowledge_collection_of, CreateMind, CARRIER_ENTRY_ID};
 use mindcore_sqlite::{
     bind_caller, write_entry, MindStore, RoutedKnowledgeStore, TenantAuthorities,
 };
@@ -36,12 +38,13 @@ use spoke_operations::{
 use spoke_schemas::data::assemble_packet::{AssembleEntry, AssembleEntryLayersItem};
 use spoke_schemas::data::knowledge_view::KnowledgeViewEntryLayersItem;
 use spoke_schemas::{
-    AssembleRequest, ExtensionKey, Finding, HostCapabilityManifest, HydrationHandle,
-    KnowledgeEntry, KnowledgeViewRequest, Principal, Relation, Rule, Scope, TimelineEvent,
+    AssembleRequest, ExtensionKey, Finding, HostCapabilityManifest, KnowledgeEntry,
+    KnowledgeViewRequest, Principal, Relation, Rule, Scope, TimelineEvent,
 };
 
 const TENANT: &str = "acme";
 const MIND: &str = "spc_wren";
+const SECOND_MIND: &str = "spc_ash";
 const OWNER: &str = "p_wren";
 const ENTRY: &str = "spec.cohort";
 const SESSION: &str = "1733020800000000000-1";
@@ -51,6 +54,12 @@ const BODY: &str = "---\ncanonical_path: docs/cohort.md\nsummary: the cohort doc
 # Cohort\n\n## alpha {#alpha kind=policy}\n\nfirst alpha text\n\n\
 ## beta {#beta kind=policy}\n\nsecond beta text\n\n\
 ## gamma {#gamma kind=policy}\n\nthird gamma text\n";
+
+const SECOND_BODY: &str =
+    "---\ncanonical_path: docs/second.md\nsummary: the other Mind's cohort document\n---\n\n\
+# Other\n\n## alpha {#alpha kind=policy}\n\nfirst other text\n\n\
+## beta {#beta kind=policy}\n\nsecond other text\n\n\
+## gamma {#gamma kind=policy}\n\nthird other text\n";
 
 struct Harness {
     _dir: TempDir,
@@ -72,35 +81,6 @@ impl Harness {
         let mind_store = MindStore::open(&authority.directory.join("authority.sqlite3"))
             .await
             .expect("a migrated store");
-        let mut tx = mind_store.pool().begin().await.expect("begin");
-        expect_ok(
-            mindcore_sqlite::minds::create(
-                &mut tx,
-                &CreateMind {
-                    mind_id: Some(MindId::new(MIND)),
-                    display_name: None,
-                    owner: CallerId::new(OWNER),
-                },
-            )
-            .await,
-            "the Mind registry row",
-        );
-        tx.commit().await.expect("commit the Mind");
-        sqlx::query(
-            "INSERT INTO memory_grants \
-             (grant_id, space_id, subject_id, principal_id, capabilities_json, context_ids_json, \
-              shared_access, expires_at, revoked_at, revision, created_at) \
-             VALUES (?, ?, NULL, ?, ?, '[]', 0, NULL, NULL, 1, ?)",
-        )
-        .bind("grt_wren")
-        .bind(MIND)
-        .bind(OWNER)
-        .bind(json!(["knowledge_read", "knowledge_write"]).to_string())
-        .bind(NOW)
-        .execute(&mind_store.pool())
-        .await
-        .expect("seed the grant");
-
         let routed = Arc::new(RoutedKnowledgeStore::new(Arc::clone(&authorities)));
         let port = Arc::new(MindKnowledgePort::new(
             Arc::clone(&authorities),
@@ -114,28 +94,70 @@ impl Harness {
             store,
             port,
         };
-        harness.publish().await;
+        harness.seed_mind(MIND, BODY).await;
         harness
     }
 
-    fn collection(&self) -> String {
-        knowledge_collection_of(&MindId::new(MIND))
+    /// One controlled Mind: its registry row, a grant for the owner, the carrier row removed
+    /// (the conformance fixture is documents-only), and one published document.
+    async fn seed_mind(&self, mind: &str, body: &str) {
+        let mut tx = self.pool.begin().await.expect("begin");
+        expect_ok(
+            mindcore_sqlite::minds::create(
+                &mut tx,
+                &CreateMind {
+                    mind_id: Some(MindId::new(mind)),
+                    display_name: None,
+                    owner: CallerId::new(OWNER),
+                },
+            )
+            .await,
+            "the Mind registry row",
+        );
+        tx.commit().await.expect("commit the Mind");
+        // The production Mind always carries a `character` row; the controlled conformance
+        // fixture re-types it as the document-typed row it is for the documents-only shape, so
+        // V1's non-document item can be seeded explicitly by its own test.
+        sqlx::query(
+            "UPDATE knowledge_entries SET payload = json_set(payload, '$.entry_type', 'spec') \
+             WHERE collection = ? AND entry_id = ?",
+        )
+        .bind(knowledge_collection_of(&MindId::new(mind)))
+        .bind(CARRIER_ENTRY_ID)
+        .execute(&self.pool)
+        .await
+        .expect("re-type the controlled fixture's carrier row");
+        sqlx::query(
+            "INSERT INTO memory_grants \
+             (grant_id, space_id, subject_id, principal_id, capabilities_json, context_ids_json, \
+              shared_access, expires_at, revoked_at, revision, created_at) \
+             VALUES (?, ?, NULL, ?, ?, '[]', 0, NULL, NULL, 1, ?)",
+        )
+        .bind(format!("grt_{mind}"))
+        .bind(mind)
+        .bind(OWNER)
+        .bind(json!(["knowledge_read", "knowledge_write"]).to_string())
+        .bind(NOW)
+        .execute(&self.pool)
+        .await
+        .expect("seed the grant");
+        self.publish_document(mind, ENTRY, body).await;
     }
 
-    /// Publish and project the fixture document, then write its disclosure record.
-    async fn publish(&self) {
-        let collection = self.collection();
+    /// Publish and project one document, then write its disclosure record.
+    async fn publish_document(&self, mind: &str, entry_id: &str, body: &str) {
+        let collection = knowledge_collection_of(&MindId::new(mind));
         let document = DocumentRef {
             collection: collection.clone(),
-            entry_id: ENTRY.to_owned(),
+            entry_id: entry_id.to_owned(),
         };
         let attempt = self.store.begin_attempt().await.expect("an attempt");
         let staged = self
             .store
             .stage(StageRequest {
                 document: &document,
-                path: "docs/cohort.md",
-                bytes: BODY.as_bytes(),
+                path: &format!("docs/{entry_id}.md"),
+                bytes: body.as_bytes(),
                 expected_base: None,
                 attempt: &attempt,
             })
@@ -153,10 +175,10 @@ impl Harness {
                 KnowledgeEntry {
                     adoption_anchor: None,
                     body: Default::default(),
-                    canonical_name: ENTRY.try_into().expect("a non-empty canonical name"),
+                    canonical_name: entry_id.try_into().expect("a non-empty canonical name"),
                     created_at: None,
                     disclosure: None,
-                    entry_id: ENTRY.to_owned(),
+                    entry_id: entry_id.to_owned(),
                     entry_type: "spec".to_owned(),
                     extensions: Default::default(),
                     modules: Default::default(),
@@ -186,7 +208,7 @@ impl Harness {
              (collection, entry_id, revision, payload, created_at, updated_at) \
              VALUES (?, ?, 1, ?, ?, ?)",
         )
-        .bind(self.collection())
+        .bind(knowledge_collection_of(&MindId::new(MIND)))
         .bind("note.margin")
         .bind(
             json!({
@@ -209,12 +231,15 @@ impl Harness {
     }
 
     fn scoped(&self) -> ScopedKnowledge {
-        ScopedKnowledge::new(Arc::clone(&self.port))
+        ScopedKnowledge::new(
+            Arc::clone(&self.port),
+            Arc::new(SessionNegotiation::new(Vec::new())),
+        )
     }
 
-    fn scope(&self) -> Scope {
+    fn scope(&self, mind: &str) -> Scope {
         let mut scope: Scope =
-            serde_json::from_value(json!({ "scope_id": MIND })).expect("scope JSON");
+            serde_json::from_value(json!({ "scope_id": mind })).expect("scope JSON");
         bind_caller(&mut scope, OWNER, TENANT, SESSION);
         scope
     }
@@ -244,9 +269,9 @@ fn view(layers: &[&str]) -> KnowledgeViewRequest {
 }
 
 /// The document's sections as the compiler reads them: id and exact UTF-8 span text.
-fn compiled_sections() -> Vec<(String, String)> {
+fn compiled_sections(body: &str) -> Vec<(String, String)> {
     let compilation = CanonicalCompiler
-        .compile(BODY.as_bytes())
+        .compile(body.as_bytes())
         .expect("the fixture document compiles");
     compilation
         .sections
@@ -254,7 +279,7 @@ fn compiled_sections() -> Vec<(String, String)> {
         .map(|section| {
             (
                 section.id.clone(),
-                String::from_utf8(BODY.as_bytes()[section.span.clone()].to_vec())
+                String::from_utf8(body.as_bytes()[section.span.clone()].to_vec())
                     .expect("the fixture sections are UTF-8"),
             )
         })
@@ -278,12 +303,38 @@ fn carrier_scope(scope: Scope, member: &str, value: Value) -> Scope {
     scope
 }
 
-/// V1–V3: the standard view serves one document with pinned section handles per layer.
+/// V1: a collection item that is not a document refuses the standard list by name. The fixture's
+/// carrier row is removed by `seed_mind`; this test seeds the one non-document the vector names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_non_document_collection_item_refuses_the_standard_list() {
+    let harness = Harness::open().await;
+    harness.seed_note().await;
+    let scoped = harness.scoped();
+    let reject = expect_reject(
+        scoped.list(&harness.scope(MIND), view(&["l0"])).await,
+        "V1's non-document item",
+    );
+    assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
+    assert_eq!(
+        reject.details.expect("the named field")["field"],
+        json!("knowledge_view")
+    );
+    let reject = expect_reject(
+        scoped
+            .view(&harness.scope(MIND), "note.margin", view(&["l0"]))
+            .await,
+        "the non-document item's own view",
+    );
+    assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
+}
+
+/// V1–V3: the standard view serves one document with pinned section handles per layer, and the
+/// get equals the list item for the same document.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_standard_view_serves_documents_with_pinned_section_handles() {
     let harness = Harness::open().await;
     let scoped = harness.scoped();
-    let scope = harness.scope();
+    let scope = harness.scope(MIND);
 
     let l0 = expect_ok(scoped.list(&scope, view(&["l0"])).await, "the l0 list");
     assert_eq!(l0.len(), 1, "one document in the primary collection");
@@ -308,7 +359,7 @@ async fn the_standard_view_serves_documents_with_pinned_section_handles() {
         ]
     );
     let outline = l1[0].outline.as_ref().expect("l1 carries the outline");
-    let sections = compiled_sections();
+    let sections = compiled_sections(BODY);
     assert_eq!(outline.len(), sections.len(), "one handle per section");
     for (handle, (section_id, text)) in outline.iter().zip(sections.iter()) {
         assert_eq!(handle.section_id.as_str(), section_id.as_str());
@@ -343,38 +394,13 @@ async fn the_standard_view_serves_documents_with_pinned_section_handles() {
     );
 }
 
-/// V1: the list answer carries the document items; a collection item that is not a document has
-/// no standard view, and asking for one by name answers `INVALID_INPUT` on `knowledge_view`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_non_document_collection_item_has_no_standard_view() {
-    let harness = Harness::open().await;
-    harness.seed_note().await;
-    let scoped = harness.scoped();
-    let scope = harness.scope();
-    let listed = expect_ok(
-        scoped.list(&scope, view(&["l0"])).await,
-        "V1's document items",
-    );
-    assert_eq!(listed.len(), 1, "only documents carry a standard view");
-    assert_eq!(listed[0].entry_id, ENTRY);
-    let reject = expect_reject(
-        scoped.view(&scope, "note.margin", view(&["l0"])).await,
-        "the non-document item's view",
-    );
-    assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
-    assert_eq!(
-        reject.details.expect("the named field")["field"],
-        json!("knowledge_view")
-    );
-}
-
 /// V7: `l2` is hydration-only, refused by name after shape validity.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn l2_is_refused_as_an_unsupported_view_layer() {
     let harness = Harness::open().await;
     let scoped = harness.scoped();
     let reject = expect_reject(
-        scoped.list(&harness.scope(), view(&["l2"])).await,
+        scoped.list(&harness.scope(MIND), view(&["l2"])).await,
         "an l2 view",
     );
     assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
@@ -383,12 +409,13 @@ async fn l2_is_refused_as_an_unsupported_view_layer() {
     assert_eq!(details["layer"], json!("l2"));
 }
 
-/// V4–V6: an issued handle hydrates, everything else omits, and the bounds are the library's.
+/// V4–V6 and the Task 1 issued-handle contract: an exact issued handle hydrates; an altered or
+/// unissued handle is the standard's single generic absence; the bounds are the library's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn hydration_serves_issued_handles_and_omits_everything_else() {
+async fn hydration_serves_exact_issued_handles_and_omits_every_other() {
     let harness = Harness::open().await;
     let scoped = Arc::new(harness.scoped());
-    let scope = harness.scope();
+    let scope = harness.scope(MIND);
     let principal = harness.principal();
     let face = KnowledgeHydrationFace::new(scoped.clone());
 
@@ -398,7 +425,7 @@ async fn hydration_serves_issued_handles_and_omits_everything_else() {
     );
     let handles = view_entries[0].outline.clone().expect("the outline");
     let section_two = handles[1].clone();
-    let sections = compiled_sections();
+    let sections = compiled_sections(BODY);
 
     let served = expect_ok(
         hydrate_knowledge(
@@ -417,24 +444,47 @@ async fn hydration_serves_issued_handles_and_omits_everything_else() {
         "the pinned section text"
     );
 
-    let absent = HydrationHandle {
-        entry_id: "absent".to_owned(),
-        ..section_two.clone()
-    };
-    let served = expect_ok(
-        hydrate_knowledge(
-            &face,
-            &principal,
-            &scope,
-            &json!({ "handles": [serde_json::to_value(&absent).expect("serializes")] }),
-        )
-        .await,
-        "V5's unissued entry",
-    );
-    assert!(
-        served.spans.is_empty(),
-        "the standard's single generic absence"
-    );
+    // Every altered member is a different handle, and no issued handle answers it.
+    let mut altered = Vec::new();
+    let mut label = section_two.clone();
+    label.label = "tampered".try_into().expect("a non-empty label");
+    altered.push(label);
+    let mut size = section_two.clone();
+    size.byte_size += 1;
+    if let Some(range) = size.byte_range.as_mut() {
+        range.end += 1;
+    }
+    altered.push(size);
+    let mut range = section_two.clone();
+    if let Some(range_value) = range.byte_range.as_mut() {
+        range_value.start += 1;
+        range_value.end += 1;
+    }
+    altered.push(range);
+    let mut digest = section_two.clone();
+    if let Some(digest_value) = digest.digest.as_mut() {
+        digest_value.value = "0".repeat(64).try_into().expect("a sha256 value");
+    }
+    altered.push(digest);
+    let mut absent = section_two.clone();
+    absent.entry_id = "absent".to_owned();
+    altered.push(absent);
+    for handle in &altered {
+        let served = expect_ok(
+            hydrate_knowledge(
+                &face,
+                &principal,
+                &scope,
+                &json!({ "handles": [serde_json::to_value(handle).expect("serializes")] }),
+            )
+            .await,
+            "V5's altered or unissued handle",
+        );
+        assert!(
+            served.spans.is_empty(),
+            "the standard's one generic absence: {handle:?}"
+        );
+    }
 
     for handles in [json!([]), json!((0..1001).map(|index| json!({"entry_id": format!("absent-{index}"), "revision": 1, "section_id": "alpha", "label": "alpha", "byte_size": 0})).collect::<Vec<_>>())] {
         let reject = expect_reject(
@@ -449,13 +499,67 @@ async fn hydration_serves_issued_handles_and_omits_everything_else() {
     }
 }
 
-/// V19–V20: a standard view request retires the primary extension carriers and refuses a mixed
-/// request; the same old-client spellings keep their `1a036ae` answer without a standard demand.
+/// Critical 4: the same id and revision in two Minds issue different exact handles, and each
+/// handle hydrates its own Mind's bytes; neither overwrites or misroutes the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn issued_handles_are_keyed_by_mind_and_never_cross_minds() {
+    let harness = Harness::open().await;
+    harness.seed_mind(SECOND_MIND, SECOND_BODY).await;
+    let scoped = Arc::new(harness.scoped());
+    let first_scope = harness.scope(MIND);
+    let second_scope = harness.scope(SECOND_MIND);
+    let principal = harness.principal();
+
+    let first = expect_ok(
+        scoped.list(&first_scope, view(&["l0", "l1"])).await,
+        "the first Mind's l1 list",
+    );
+    let second = expect_ok(
+        scoped.list(&second_scope, view(&["l0", "l1"])).await,
+        "the second Mind's l1 list",
+    );
+    let first_handles = first[0].outline.clone().expect("the first outline");
+    let second_handles = second[0].outline.clone().expect("the second outline");
+    assert_eq!(
+        first_handles[1].section_id, second_handles[1].section_id,
+        "the fixture pins the same section id in both documents"
+    );
+    assert_ne!(
+        serde_json::to_value(&first_handles[1].digest).expect("serializes"),
+        serde_json::to_value(&second_handles[1].digest).expect("serializes"),
+        "the two documents' bytes differ, so their handles differ"
+    );
+
+    let face = KnowledgeHydrationFace::new(scoped.clone());
+    for (handle, expected) in [
+        (&first_handles[1], compiled_sections(BODY)[1].1.clone()),
+        (
+            &second_handles[1],
+            compiled_sections(SECOND_BODY)[1].1.clone(),
+        ),
+    ] {
+        let served = expect_ok(
+            hydrate_knowledge(
+                &face,
+                &principal,
+                &first_scope,
+                &json!({ "handles": [serde_json::to_value(handle).expect("serializes")] }),
+            )
+            .await,
+            "the Mind-keyed issued handle",
+        );
+        assert_eq!(served.spans.len(), 1, "each Mind's exact handle is its own");
+        assert_eq!(served.spans[0].text, expected);
+    }
+}
+
+/// V19–V20 and old-client preservation: a marked standard request retires the primary carriers
+/// and refuses a mixed one; the same spellings keep the `1a036ae` answer without the demand.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_standard_view_retires_the_primary_carriers_and_refuses_mixing() {
     let harness = Harness::open().await;
     let scoped = harness.scoped();
-    let view_levels = carrier_scope(harness.scope(), "view_levels", json!(["l0"]));
+    let view_levels = carrier_scope(harness.scope(MIND), "view_levels", json!(["l0"]));
 
     // V19: a standard demand plus the primary extension spelling.
     scoped.note_view_request();
@@ -469,15 +573,15 @@ async fn a_standard_view_retires_the_primary_carriers_and_refuses_mixing() {
         json!("VIEW_CARRIER_RETIRED")
     );
 
-    // V20: the standard request mixed with a collection-qualified extension read.
+    // V20: the standard list request mixed with a collection-qualified extension read.
     let mixed = carrier_scope(
-        harness.scope(),
+        harness.scope(MIND),
         "document_ref",
-        json!({ "collection": harness.collection(), "entry_id": ENTRY }),
+        json!({ "collection": knowledge_collection_of(&MindId::new(MIND)), "entry_id": ENTRY }),
     );
     scoped.note_view_request();
     let reject = expect_reject(
-        ScopedKnowledgePort::get_scoped_knowledge_entry(&scoped, &mixed, ENTRY).await,
+        ScopedKnowledgePort::list_scoped_knowledge_entries(&scoped, &mixed).await,
         "V20's mixed request",
     );
     assert_eq!(
@@ -504,7 +608,7 @@ async fn a_standard_view_retires_the_primary_carriers_and_refuses_mixing() {
 async fn the_standard_assemble_packet_is_proven_without_a_served_baseline() {
     let harness = Harness::open().await;
     let scoped = Arc::new(harness.scoped());
-    let scope = harness.scope();
+    let scope = harness.scope(MIND);
     expect_ok(
         scoped.list(&scope, view(&["l0", "l1"])).await,
         "issue the view catalog",
@@ -579,7 +683,7 @@ async fn the_standard_assemble_packet_is_proven_without_a_served_baseline() {
     );
     assert_eq!(
         decoded.outline.as_ref().map(|outline| outline.len()),
-        Some(compiled_sections().len()),
+        Some(compiled_sections(BODY).len()),
         "the packet entry carries one handle per section"
     );
     assert_eq!(decoded.revision, Some(1), "the pinned revision");

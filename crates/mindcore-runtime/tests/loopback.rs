@@ -1052,6 +1052,9 @@ async fn connect_as(
         .to_bytes();
     let responder_peer_id = derive_peer_id_from_ed25519_pubkey(&responder_pubkey);
 
+    let (ports, negotiation) = surface
+        .ports_for_session_with_negotiation("1733020800000000000-1")
+        .await;
     let responder = connect_responder(ConnectResponderOptions {
         transport: Arc::new(pair.server),
         identity: RemoteIdentity {
@@ -1063,11 +1066,12 @@ async fn connect_as(
             dialer.clone(),
             SigningKey::from_bytes(seed).verifying_key().to_bytes(),
         )]),
-        ports: Some(surface.ports_for_session("1733020800000000000-1").await),
+        ports: Some(ports),
         assemble_view_policy: Some(mindcore_runtime::assemble_view_policy()),
         invoke_timeout_ms: Some(10_000),
     })
     .await;
+    negotiation.bind(&responder);
     expect_ok(surface.register(&responder), "install the served handlers");
 
     let adapter = connect_remote_adapter(RemoteAdapterOptions {
@@ -6771,6 +6775,53 @@ async fn the_admission_refusal_is_unchanged_for_an_unadmitted_and_an_unknown_min
             "{scope_id}: no details, and no hint that the store is healthy: {refused:?}"
         );
     }
+}
+
+/// Critical 2: retirement is the connection's negotiated `spoke-knowledge-view` fact, not a
+/// request marker. A peer that negotiated it retires the primary view spelling; a peer that did
+/// not keeps the `1a036ae` extension answer on the same request and the same Mind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_negotiated_connection_retires_the_primary_carriers_and_an_old_client_keeps_them() {
+    let fixture = Fixture::open().await;
+    let (_dir, serve) = fixture.serve();
+    let surface = knowledge_surface(&serve, principal_admission()).await;
+
+    let negotiating = connect(
+        &surface,
+        &[
+            "spoke-knowledge",
+            "spoke-knowledge-scoped",
+            "spoke-knowledge-view",
+        ],
+    )
+    .await;
+    let carrier = request_scope(
+        SPACE,
+        Some(json!({ "mindcore": { "view_levels": ["l0"] } })),
+    );
+    let retired = expect_reject(
+        KnowledgeQueryPort::list_knowledge_entries(&*negotiating.adapter, &carrier).await,
+        "a negotiating peer's primary view carrier",
+    );
+    assert_eq!(retired.code, SpokeRejectCode::InvalidInput);
+    assert_eq!(
+        retired
+            .details
+            .as_ref()
+            .and_then(|details| details.get("reason"))
+            .and_then(Value::as_str),
+        Some("VIEW_CARRIER_RETIRED")
+    );
+
+    let old_client = connect(&surface, &KNOWLEDGE_CAPABILITIES).await;
+    let served = expect_ok(
+        KnowledgeQueryPort::list_knowledge_entries(&*old_client.adapter, &carrier).await,
+        "an old client's primary view carrier",
+    );
+    assert!(
+        !served.is_empty(),
+        "the old-client extension path is unchanged"
+    );
 }
 
 /// A session that serves history negotiates the knowledge face's three flags with it: both

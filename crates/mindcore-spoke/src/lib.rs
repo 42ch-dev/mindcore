@@ -34,9 +34,9 @@ pub use serve::{ServedMemory, TransferService};
 pub use served_history::{MindHistoryPort, MindHistoryReads, ServedRevision};
 pub use served_knowledge::{
     authorize_knowledge, authorize_knowledge_at, document_entry, layer_refusal,
-    view_request_refusal, ContainerCard, ContainerChild, ContainerCursor, ContainerView,
-    DeletedDocument, KnowledgeHydrationFace, KnowledgeViewFace, L0Card, MindKnowledgePort,
-    NodeKind, OutlineEntry, OutlineView, OversizedEntry, ProjectionReadBinding,
+    retired_primary_carrier, view_request_refusal, ContainerCard, ContainerChild, ContainerCursor,
+    ContainerView, DeletedDocument, KnowledgeHydrationFace, KnowledgeViewFace, L0Card,
+    MindKnowledgePort, NodeKind, OutlineEntry, OutlineView, OversizedEntry, ProjectionReadBinding,
     ScopedKnowledgeBoundary, ScopedKnowledgeTx, ServedLayeredRead, ServedWriteReceipt,
     SqliteReadAdmission, StandardKnowledgeSource, ViewSection, B_L1, DOCUMENT_TYPE,
     VIEW_CARRIER_RETIRED,

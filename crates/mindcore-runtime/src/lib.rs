@@ -75,7 +75,7 @@ pub use adoption::AdoptionRoute;
 pub use journal::journal_dir;
 pub use mind::{Capture, Deliberation, Mind, Recall};
 pub use mindcore_spoke::Cognition;
-pub use scoped_read::ScopedKnowledge;
+pub use scoped_read::{ScopedKnowledge, SessionNegotiation};
 pub use tools::MindProviders;
 use tools::{ExtensionTools, KnowledgeTools, WorkflowTools};
 
@@ -308,6 +308,7 @@ impl MindcoreServe {
         SpokeResult::Ok(MindcoreSurface {
             memory_ports: Arc::new(MindPorts {
                 memory: memory.clone(),
+                scoped: None,
                 knowledge: None,
                 view: None,
                 hydration: None,
@@ -704,6 +705,9 @@ fn no_peer_only_admission(_peer_id: &str) -> SpokeResult<(Principal, Scope)> {
 /// it opens.
 struct MindPorts {
     memory: Option<Arc<dyn ServedMemory>>,
+    /// The session's concrete scoped entry: the viewer face and the hydration face share it, and
+    /// the responder probe resets its per-request view routing bit here.
+    scoped: Option<Arc<ScopedKnowledge>>,
     knowledge: Option<Arc<RemoteScopedKnowledgeFace>>,
     /// The standard `spoke-knowledge-view` faces: one session's issued catalogs and pinned spans.
     view: Option<KnowledgeViewFace>,
@@ -722,7 +726,12 @@ impl RemoteServePorts for MindPorts {
         self.memory.clone().map(remote_memory)
     }
 
+    /// The responder probes this first for every knowledge op, before the view accessor and the
+    /// store: clear the previous request's view routing bit.
     fn as_scoped_knowledge(&self) -> Option<Arc<RemoteScopedKnowledgeFace>> {
+        if let Some(scoped) = &self.scoped {
+            scoped.begin_request();
+        }
         self.knowledge.clone()
     }
 
@@ -912,11 +921,32 @@ impl MindcoreSurface {
         &self,
         session: &str,
     ) -> Arc<dyn RemoteServePorts + Send + Sync> {
+        self.ports_for_session_with_negotiation(session).await.0
+    }
+
+    /// As [`ports_for_session`](Self::ports_for_session), plus the per-connection negotiation
+    /// handle the host binds to the connection's responder.
+    ///
+    /// `serve_ports` cannot see the negotiated capability set (SPOKE 0.20 gives a serving port no
+    /// per-request context), so the host binds the responder once and the retirement decision
+    /// reads the same public manifest intersection the responder's dispatch gate uses. A host
+    /// that never binds keeps the pre-negotiation answer: no retirement.
+    pub async fn ports_for_session_with_negotiation(
+        &self,
+        session: &str,
+    ) -> (
+        Arc<dyn RemoteServePorts + Send + Sync>,
+        Arc<SessionNegotiation>,
+    ) {
+        let negotiation = Arc::new(SessionNegotiation::new(self.manifest.capabilities.clone()));
         let Some(faces) = &self.knowledge else {
-            return Arc::clone(&self.memory_ports);
+            return (Arc::clone(&self.memory_ports), negotiation);
         };
         let port = knowledge_port(&faces.tenants, &faces.repos, &faces.routed);
-        let scoped = Arc::new(ScopedKnowledge::new(Arc::clone(&port)));
+        let scoped = Arc::new(ScopedKnowledge::new(
+            Arc::clone(&port),
+            Arc::clone(&negotiation),
+        ));
         let store: Arc<dyn ScopedKnowledgePort + Send + Sync> = scoped.clone();
         let knowledge = scoped_knowledge(
             store,
@@ -948,14 +978,18 @@ impl MindcoreSurface {
             .adoption
             .clone()
             .map(|route| served_adoption(&faces.tenants, Arc::clone(&faces.principals), route));
-        Arc::new(MindPorts {
-            memory: self.memory.clone(),
-            knowledge: Some(knowledge),
-            view: Some(view),
-            hydration: Some(hydration),
-            history,
-            adoption,
-        })
+        (
+            Arc::new(MindPorts {
+                memory: self.memory.clone(),
+                scoped: Some(scoped),
+                knowledge: Some(knowledge),
+                view: Some(view),
+                hydration: Some(hydration),
+                history,
+                adoption,
+            }),
+            negotiation,
+        )
     }
 
     /// Retire one serving identity: clear its in-memory query slot, then delete its stored

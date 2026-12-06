@@ -1141,17 +1141,24 @@ async fn serve_connection(stream: UnixStream, id: usize, host: Arc<Host>) {
     // One session per accepted connection: every knowledge request of this connection carries it,
     // and it dies with the process, which is what "session" means for attribution.
     let session = mint_session(id);
+    let (ports, negotiation) = host
+        .surface
+        .ports_for_session_with_negotiation(&session)
+        .await;
     let options = ConnectResponderOptions {
         transport: Arc::clone(&gated) as Arc<dyn Transport>,
         identity: RemoteIdentity { seed: host.seed },
         manifest: host.surface.manifest.clone(),
         allowlist: host.allowlist.clone(),
         peer_keys: host.peer_keys.clone(),
-        ports: Some(host.surface.ports_for_session(&session).await),
+        ports: Some(ports),
         assemble_view_policy: Some(mindcore_runtime::assemble_view_policy()),
         invoke_timeout_ms: host.invoke_timeout_ms,
     };
     let responder = connect_responder(options).await;
+    // The retirement gate is the connection's negotiated set, read through the responder's
+    // public manifest once the handshake has recorded it.
+    negotiation.bind(&responder);
     host.live
         .lock()
         .expect("live lock")

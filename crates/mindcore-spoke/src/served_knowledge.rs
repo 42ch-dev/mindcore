@@ -3236,6 +3236,23 @@ fn named_refusal<T>(reason: &str, message: &str) -> SpokeResult<T> {
 /// keeps the `1a036ae` answer; see [`view_request_refusal`].
 pub const VIEW_CARRIER_RETIRED: &str = "VIEW_CARRIER_RETIRED";
 
+/// The retirement refusal a peer that negotiated `spoke-knowledge-view` owes when a primary
+/// read still carries `extensions.mindcore.view_levels` or `span_handles`.
+///
+/// A `document_ref`-qualified read is *not* included: the collection-qualified extension is the
+/// retained path (`standard-cohort.md` §1.2), and only the two primary spellings retire. The
+/// gate is the session's negotiated capability, never a request marker.
+pub fn retired_primary_carrier(scope: &Scope) -> Option<SpokeReject> {
+    let carrier = match carrier::Request::from_scope(scope) {
+        SpokeResult::Ok(carrier) => carrier,
+        SpokeResult::Reject(reject) => return Some(reject),
+    };
+    let retired = carrier.wants(ViewLayer::L0)
+        || carrier.wants(ViewLayer::L1)
+        || !carrier.span_handles.is_empty();
+    retired.then(retirement_refusal)
+}
+
 /// The retirement and mixing refusals a *standard* view request owes when its scope still
 /// carries a primary-collection extension carrier.
 ///
@@ -3263,20 +3280,22 @@ pub fn view_request_refusal(scope: &Scope) -> Option<SpokeReject> {
     let retired = carrier.wants(ViewLayer::L0)
         || carrier.wants(ViewLayer::L1)
         || !carrier.span_handles.is_empty();
-    retired.then(|| {
-        let mut details = serde_json::Map::new();
-        details.insert(
-            "reason".to_owned(),
-            serde_json::Value::String(VIEW_CARRIER_RETIRED.to_owned()),
-        );
-        SpokeReject {
-            code: SpokeRejectCode::InvalidInput,
-            message:
-                "the primary view/span carriers are retired behind the negotiated knowledge view"
-                    .to_owned(),
-            details: Some(details),
-        }
-    })
+    retired.then(retirement_refusal)
+}
+
+/// The one named retirement refusal.
+fn retirement_refusal() -> SpokeReject {
+    let mut details = serde_json::Map::new();
+    details.insert(
+        "reason".to_owned(),
+        serde_json::Value::String(VIEW_CARRIER_RETIRED.to_owned()),
+    );
+    SpokeReject {
+        code: SpokeRejectCode::InvalidInput,
+        message: "the primary view/span carriers are retired behind the negotiated knowledge view"
+            .to_owned(),
+        details: Some(details),
+    }
 }
 
 /// One standard-view section: the catalog entry and the handle that reproduces its bytes.
