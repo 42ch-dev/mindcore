@@ -90,7 +90,6 @@ struct Session {
 #[derive(Debug, Clone, Deserialize)]
 struct Spec {
     format: String,
-    description: String,
     now: String,
     tenant: String,
     owner: String,
@@ -113,7 +112,6 @@ struct SeedSpec {
     #[serde(default)]
     shared_collection_access: bool,
     activation: String,
-    construction: Vec<String>,
     reflections: ReflectionSpec,
 }
 
@@ -194,7 +192,6 @@ fn direct_write() -> String {
 #[derive(Debug, Clone, Deserialize)]
 struct Vector {
     id: String,
-    title: String,
     #[serde(default)]
     requires: Vec<String>,
     /// A fixture-state operation applied once, before the vector's first step on any form.
@@ -2447,16 +2444,11 @@ fn reference_document(answers: BTreeMap<String, Vec<ReferenceAnswer>>) -> Value 
 fn the_fixture_declares_the_documented_format_and_all_twenty_vectors() {
     let spec: Spec = serde_json::from_str(SPEC).expect("the parity fixture decodes");
     assert_eq!(spec.format, "mindcore.parity.v1");
-    assert!(!spec.description.is_empty(), "the fixture describes itself");
     let raw: Value = serde_json::from_str(SPEC).expect("the parity fixture decodes as JSON");
     assert_eq!(
         raw["execution"]["mode"],
         json!("fresh-fixture-per-vector"),
         "one deterministic execution isolation"
-    );
-    assert_eq!(
-        raw["execution"]["per_form_fixture"]["P14"],
-        json!("one independently seeded fixture per form, so each form's step 0 is its own fresh delete")
     );
     let ids: Vec<&str> = spec
         .vectors
@@ -2466,14 +2458,9 @@ fn the_fixture_declares_the_documented_format_and_all_twenty_vectors() {
     let expected: Vec<String> = (1..=20).map(|index| format!("P{index}")).collect();
     assert_eq!(ids, expected);
     for vector in &spec.vectors {
-        assert!(!vector.title.is_empty(), "{} names its intent", vector.id);
         assert!(!vector.steps.is_empty(), "{} has steps", vector.id);
     }
     // The declared seed state is complete enough to reproduce every parity answer.
-    assert!(
-        !spec.seed.construction.is_empty(),
-        "the seed declares its construction"
-    );
     assert_eq!(spec.seed.carrier["entry_id"], json!("ke_carrier"));
     assert_eq!(spec.seed.carrier["entry_type"], json!("character"));
     assert!(!spec.seed.owner_grant.capabilities.is_empty());

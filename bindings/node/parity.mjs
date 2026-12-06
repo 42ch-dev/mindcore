@@ -353,34 +353,45 @@ function verifySeedReport(spec, report, root, advanced = undefined) {
 
 /**
  * Open one fresh fixture: a named root inside a throwaway parent, seeded by the production
- * entrypoint and then opened by the authenticated binding client.
+ * entrypoint and then opened by the authenticated binding client. Any setup failure releases
+ * the parent; a successful fixture keeps its own `close()`.
+ *
+ * `scratchParent` is a test-only seam: a caller may name the parent so a setup-failure
+ * regression can observe that it was released.
  */
-export async function openFixture(spec) {
-  const parent = mkdtempSync(join(tmpdir(), 'mindcore-parity-'));
-  const root = join(parent, 'seed');
-  runEntrypoint(root, SEED_TEST, { MINDCORE_PARITY_SEED_REFLECTIONS: 'false' });
-  const report = readSeedReport(root);
-  verifySeedReport(spec, report, root);
-  const client = await MindcoreClient.openAuthenticated({
-    authorityRoot: report.authority_root,
-    callerId: spec.owner,
-    tenant: spec.tenant,
-    journalDir: report.journal,
-  });
-  return {
-    spec,
-    root,
-    report,
-    identities: seedIdentities(report),
-    views: {
-      a: await client.getMind(spec.minds.a),
-      b: await client.getMind(spec.minds.b),
-      foreign: await client.getMind(spec.minds.foreign),
-    },
-    close() {
-      rmSync(parent, { recursive: true, force: true });
-    },
-  };
+export async function openFixture(spec, { scratchParent } = {}) {
+  const parent = scratchParent ?? mkdtempSync(join(tmpdir(), 'mindcore-parity-'));
+  try {
+    const root = join(parent, 'seed');
+    runEntrypoint(root, SEED_TEST, { MINDCORE_PARITY_SEED_REFLECTIONS: 'false' });
+    const report = readSeedReport(root);
+    verifySeedReport(spec, report, root);
+    const client = await MindcoreClient.openAuthenticated({
+      authorityRoot: report.authority_root,
+      callerId: spec.owner,
+      tenant: spec.tenant,
+      journalDir: report.journal,
+    });
+    return {
+      spec,
+      root,
+      report,
+      identities: seedIdentities(report),
+      views: {
+        a: await client.getMind(spec.minds.a),
+        b: await client.getMind(spec.minds.b),
+        foreign: await client.getMind(spec.minds.foreign),
+      },
+      close() {
+        rmSync(parent, { recursive: true, force: true });
+      },
+    };
+  } catch (error) {
+    // Setup stopped before a fixture existed but after the parent was acquired: the parent is
+    // test-owned from that moment, so it goes here rather than in a caller's `finally`.
+    rmSync(parent, { recursive: true, force: true });
+    throw error;
+  }
 }
 
 /**

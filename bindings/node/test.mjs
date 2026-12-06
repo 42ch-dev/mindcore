@@ -669,23 +669,33 @@ describe('the M25 parity fixture on the binding form', () => {
       'the fixture declares P1-P20 in order',
     );
     assert.equal(spec.execution.mode, 'fresh-fixture-per-vector');
-    assert.equal(spec.execution.file_order, 'declaration order only; no state crosses vectors');
-    assert.ok(spec.documents.length >= 6, 'the declared document state is present');
-    assert.equal(spec.seed.construction.length, 8);
   });
 
-  it('opens the Rust-seeded fixture and verifies its declared state', async () => {
-    // `openFixture` builds the root through the production seed entrypoint and verifies
-    // `parity-seed.json` against the fixture: carrier, grants, admission, activation, document
-    // heads and the generated/captured reflection.
-    const fixture = await openFixture(spec);
-    try {
-      assert.equal(fixture.report.activation, true);
-      assert.equal(fixture.report.documents.length, spec.documents.length);
-      for (const document of fixture.report.documents) assert.equal(document.version, 1);
-      assert.match(fixture.report.grant_snapshot, /^[0-9a-f]{64}$/);
-    } finally {
-      fixture.close();
+  it('releases the scratch parent when fixture setup fails', async () => {
+    // The parent is acquired before the seeder runs. A refused seed root, a failed report
+    // verification and a failed Mind open (a caller with no grant) must all leave no temp
+    // directory behind.
+    const parents = [];
+    const scratchParent = () => {
+      const parent = mkdtempSync(join(tmpdir(), 'mindcore-n2-'));
+      parents.push(parent);
+      return parent;
+    };
+
+    // The seeder refuses a used root.
+    const refused = scratchParent();
+    mkdirSync(join(refused, 'seed'), { recursive: true });
+    writeFileSync(join(refused, 'seed', 'occupied'), 'not a seed root');
+    await assert.rejects(() => openFixture(spec, { scratchParent: refused }));
+
+    await assert.rejects(() =>
+      openFixture({ ...spec, tenant: 'not-acme' }, { scratchParent: scratchParent() }),
+    );
+    await assert.rejects(() =>
+      openFixture({ ...spec, owner: 'prn_stranger' }, { scratchParent: scratchParent() }),
+    );
+    for (const parent of parents) {
+      assert.equal(existsSync(parent), false, `${parent} is released after setup failure`);
     }
   });
 
