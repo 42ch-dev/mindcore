@@ -10309,3 +10309,454 @@ async fn v33_signed_responder_list_order_and_carrier_inclusion() {
     let bare_ids: Vec<&str> = bare.iter().map(|entry| entry.entry_id.as_str()).collect();
     assert_eq!(bare_ids, vec!["a-note", CARRIER]);
 }
+
+// ---------------------------------------------------------------------------------------------
+// M25 wp1 Task 3 — the retained-row conformance vectors V8-V17. Each answer is the `1a036ae`
+// bytes recorded under `crates/mindcore-spoke/tests/fixtures/m25/conformance/`: the answer
+// envelope's `payload` member (a port answer) or its `error` member (a tool refusal); the
+// variable envelope members — request id, sequence, session id and signature — are excluded.
+// The recorder that produced the files is retained under
+// `.mstar/sdd/m25-s10-standard-cohort/evidence/retained-row-recorder/`.
+// ---------------------------------------------------------------------------------------------
+
+const M25_CONFORMANCE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../mindcore-spoke/tests/fixtures/m25/conformance"
+);
+const M25_SHARED: &str = "shared:design";
+
+const M25_PRIMARY_BODY: &str = "---\ncanonical_path: docs/spec.brief.md\nsummary: the primary brief\n---\n\n# spec.brief\n\n## rule {#rule kind=policy}\n\nkeep primary days.\n\n## notes\n\nprimary bytes.\n";
+const M25_SHARED_BODY: &str = "---\ncanonical_path: docs/spec.brief.md\nsummary: the shared brief\n---\n\n# spec.brief\n\n## rule {#rule kind=policy}\n\nkeep shared days.\n\n## notes\n\nshared bytes.\n";
+const M25_GATE_BODY: &str = "---\ncanonical_path: docs/spec.delete\nsummary: the delete brief\n---\n\n# spec.delete\n\n## rule {#rule kind=policy}\n\nkeep delete days.\n\n## notes {#notes kind=note}\n\ndelete bytes.\n";
+
+/// The knowledge face's two family flags plus every tool the retained rows name.
+const M25_RETAINED_CAPABILITIES: [&str; 9] = [
+    "spoke-knowledge",
+    "spoke-knowledge-scoped",
+    "tools.mindcore.read_container_view",
+    "tools.mindcore.knowledge_write_receipt",
+    "tools.mindcore.delete_knowledge_document",
+    "tools.mindcore.knowledge_publish_batch",
+    "tools.mindcore.knowledge_batch_identity",
+    "tools.mindcore.knowledge_history_get",
+    "tools.mindcore.assemble_mind_frame",
+];
+
+/// An answer envelope as the two members a vector's bytes are taken from.
+#[derive(serde::Deserialize)]
+struct M25AnswerBody<'a> {
+    #[serde(borrow)]
+    payload: Option<&'a serde_json::value::RawValue>,
+    #[serde(borrow)]
+    error: Option<&'a serde_json::value::RawValue>,
+}
+
+/// The one answer the session just received, as its exact body bytes.
+fn m25_take_answer(session: &Session, context: &str) -> Vec<u8> {
+    let frames = session.wire.drain();
+    let [frame] = frames.as_slice() else {
+        panic!(
+            "{context}: one answer frame, got {}: {frames:?}",
+            frames.len()
+        );
+    };
+    let envelope: M25AnswerBody<'_> = serde_json::from_str(frame).unwrap_or_else(|error| {
+        panic!("{context}: the answer envelope is JSON ({error}): {frame}")
+    });
+    envelope
+        .payload
+        .or(envelope.error)
+        .unwrap_or_else(|| panic!("{context}: the answer carries a payload or an error: {frame}"))
+        .get()
+        .as_bytes()
+        .to_vec()
+}
+
+/// The hello manifest the responder signed, among the handshake frames.
+fn m25_take_hello(session: &Session) -> Value {
+    session
+        .wire
+        .drain()
+        .iter()
+        .filter_map(|frame| serde_json::from_str::<Value>(frame).ok())
+        .find(|frame| frame.get("host").is_some())
+        .expect("the handshake sent a hello manifest")
+}
+
+/// The manifest's `extensions.mindcore.features`, as the compact JSON bytes a peer receives.
+fn m25_features_bytes(manifest: &Value) -> Vec<u8> {
+    let features = manifest
+        .pointer("/host/extensions/mindcore/features")
+        .expect("the manifest declares the carrier features");
+    serde_json::to_vec(features).expect("the features array serializes")
+}
+
+/// One answer must equal the retained `1a036ae` fixture byte for byte.
+fn m25_assert_golden(name: &str, answer: &[u8], context: &str) {
+    let expected = std::fs::read(std::path::Path::new(M25_CONFORMANCE).join(name))
+        .unwrap_or_else(|error| panic!("read the {name} fixture: {error}"));
+    assert!(
+        answer == expected,
+        "{context} moved off the 1a036ae bytes\n  recorded: {}\n  fixture:   {}",
+        String::from_utf8_lossy(answer),
+        String::from_utf8_lossy(&expected)
+    );
+}
+
+/// Publish one document into a collection and write its disclosure record.
+async fn m25_publish_document(fixture: &Fixture, collection: &str, entry_id: &str, body: &str) {
+    let repos = TenantRepos::new(Arc::clone(&fixture.tenants));
+    let store = match repos.for_tenant(TENANT).await {
+        SpokeResult::Ok(store) => store,
+        SpokeResult::Reject(reject) => panic!("tenant repository: {reject:?}"),
+    };
+    let document = mindcore_spi::knowledge::DocumentRef {
+        collection: collection.to_owned(),
+        entry_id: entry_id.to_owned(),
+    };
+    let attempt = mindcore_spi::knowledge::DocumentStore::begin_attempt(store.as_ref())
+        .await
+        .expect("an attempt");
+    let staged = mindcore_spi::knowledge::DocumentStore::stage(
+        store.as_ref(),
+        mindcore_spi::knowledge::StageRequest {
+            document: &document,
+            path: &format!("docs/{entry_id}.md"),
+            bytes: body.as_bytes(),
+            expected_base: None,
+            attempt: &attempt,
+        },
+    )
+    .await
+    .expect("a staged document");
+    mindcore_spi::knowledge::DocumentStore::publish(store.as_ref(), &attempt, &staged)
+        .await
+        .expect("a published head");
+    let pool = fixture.store.pool();
+    let mut tx = pool.begin().await.expect("begin the row");
+    match mindcore_sqlite::write_entry(
+        &mut tx,
+        collection,
+        KnowledgeEntry {
+            adoption_anchor: None,
+            body: Default::default(),
+            canonical_name: entry_id.try_into().expect("a non-empty canonical name"),
+            created_at: None,
+            disclosure: None,
+            entry_id: entry_id.to_owned(),
+            entry_type: "spec".to_owned(),
+            extensions: Default::default(),
+            modules: Default::default(),
+            owner: None,
+            revision: None,
+            schema_version: std::num::NonZeroU64::new(1).expect("non-zero schema"),
+            source_anchor: None,
+            status: "confirmed".to_owned(),
+            updated_at: None,
+        },
+        None,
+    )
+    .await
+    {
+        SpokeResult::Ok(_) => {}
+        SpokeResult::Reject(reject) => panic!("the disclosure record: {reject:?}"),
+    }
+    tx.commit().await.expect("commit the disclosure row");
+    if let SpokeResult::Reject(reject) =
+        mindcore_spoke::entry::catchup::catch_up_collection(&pool, store.as_ref(), collection).await
+    {
+        panic!("the projection walk: {reject:?}");
+    }
+}
+
+/// One document write through the served gate: the claim the delete tool moves.
+fn m25_gate_document(entry_id: &str, request_id: &str, bytes: &str) -> KnowledgeEntry {
+    serde_json::from_value(json!({
+        "schema_version": 1,
+        "entry_id": entry_id,
+        "entry_type": "spec",
+        "canonical_name": format!("docs/{entry_id}.md"),
+        "status": "confirmed",
+        "body": {},
+        "extensions": { "mindcore": { "request_id": request_id, "document": bytes } },
+        "source_anchor": {
+            "schema_version": 1,
+            "source_id": format!("docs/{entry_id}"),
+            "extensions": { "mindcore": {} },
+        },
+    }))
+    .expect("the document entry matches the schema")
+}
+
+/// M25 wp1 Task 3: the ten retained-row answers stay on their `1a036ae` bytes. V8/V9 prove the
+/// container view and its layer refusal (SPG 53), V10 the collection-qualified document and its
+/// version fence (SPG 54/57/58), V11/V12 the admitted read set (SPG 55), V13 the receipt lookup
+/// (SPG 59), V14 the negotiated delete and its idempotent replay (SPG 60), V15 the qualified
+/// history receiver (SPG 61), V16 the frame carrier's host_ext audit (SPG 62) and V17 the
+/// feature manifest (SPG 63).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_retained_rows_keep_their_frozen_1a036ae_bytes() {
+    let fixture = Fixture::open().await;
+    m25_publish_document(&fixture, COLLECTION, "spec.brief", M25_PRIMARY_BODY).await;
+    m25_publish_document(&fixture, M25_SHARED, "spec.brief", M25_SHARED_BODY).await;
+    sqlx::query("INSERT INTO shared_collection_access (collection, space_id) VALUES (?, ?)")
+        .bind(M25_SHARED)
+        .bind(SPACE)
+        .execute(&fixture.store.pool())
+        .await
+        .expect("seed the shared read row");
+    let (_dir, serve) = fixture.serve();
+    let surface = knowledge_surface(&serve, principal_admission()).await;
+    let session = connect(&surface, &M25_RETAINED_CAPABILITIES).await;
+
+    // V17: the composed knowledge face's hello manifest. The ten feature strings are the
+    // `1a036ae` ones; only the standard view capability is new, and `spoke-baseline` never is.
+    let manifest = m25_take_hello(&session);
+    session.wire.drain_sent();
+    m25_assert_golden(
+        "v17-manifest-features.json",
+        &m25_features_bytes(&manifest),
+        "V17's feature manifest",
+    );
+    let capabilities: Vec<&str> = manifest
+        .pointer("/host/capabilities")
+        .and_then(Value::as_array)
+        .expect("the manifest lists its capabilities")
+        .iter()
+        .map(|capability| capability.as_str().expect("a capability is a string"))
+        .collect();
+    for required in [
+        "spoke-knowledge",
+        "spoke-knowledge-scoped",
+        "spoke-knowledge-view",
+    ] {
+        assert!(
+            capabilities.contains(&required),
+            "V17: the composed face advertises {required}: {capabilities:?}"
+        );
+    }
+    assert!(
+        !capabilities.contains(&"spoke-baseline"),
+        "V17: M25 never advertises spoke-baseline: {capabilities:?}"
+    );
+
+    // V8: the retained container view.
+    expect_ok(
+        session
+            .adapter
+            .invoke_tool(
+                READ_CONTAINER_VIEW,
+                json!({ "scope_id": SPACE, "path": "docs", "layers": ["l0", "l1"] }),
+            )
+            .await,
+        "V8's container view",
+    );
+    m25_assert_golden(
+        "v8-container-view.json",
+        &m25_take_answer(&session, "V8"),
+        "V8's container view",
+    );
+
+    // V9: an l2 container selection is refused with no page.
+    expect_reject(
+        session
+            .adapter
+            .invoke_tool(
+                READ_CONTAINER_VIEW,
+                json!({ "scope_id": SPACE, "path": "docs", "layers": ["l2"] }),
+            )
+            .await,
+        "V9's l2 container selection",
+    );
+    m25_assert_golden(
+        "v9-container-l2.json",
+        &m25_take_answer(&session, "V9"),
+        "V9's l2 container selection",
+    );
+
+    // V10: the same id in the shared collection answers that collection's copy.
+    let qualified = request_scope(
+        SPACE,
+        Some(
+            json!({ "mindcore": { "document_ref": { "collection": M25_SHARED, "entry_id": "spec.brief" } } }),
+        ),
+    );
+    let qualified_entry = expect_ok(
+        session
+            .adapter
+            .get_knowledge_entry_in_scope("spec.brief", Some(&qualified))
+            .await,
+        "V10's collection-qualified get",
+    );
+    assert_eq!(
+        qualified_entry.body.summary.as_deref(),
+        Some("the shared brief"),
+        "V10 answers the shared collection's copy"
+    );
+    m25_assert_golden(
+        "v10-qualified-get.json",
+        &m25_take_answer(&session, "V10"),
+        "V10's qualified get",
+    );
+
+    // V12: a collection outside the read set answers absent, not the primary copy.
+    expect_reject(
+        session
+            .adapter
+            .get_knowledge_entry_in_scope(
+                "spec.brief",
+                Some(&request_scope(
+                    SPACE,
+                    Some(json!({ "mindcore": { "document_ref": { "collection": "shared:elsewhere", "entry_id": "spec.brief" } } })),
+                )),
+            )
+            .await,
+        "V12's unadmitted collection",
+    );
+    m25_assert_golden(
+        "v12-unadmitted-collection.json",
+        &m25_take_answer(&session, "V12"),
+        "V12's unadmitted collection",
+    );
+
+    // V13: a request id this caller never wrote answers the unknown receipt.
+    expect_ok(
+        session
+            .adapter
+            .invoke_tool(
+                mindcore_runtime::tools::KNOWLEDGE_WRITE_RECEIPT,
+                json!({ "scope_id": SPACE, "request_id": "req-m25-v13" }),
+            )
+            .await,
+        "V13's receipt lookup",
+    );
+    m25_assert_golden(
+        "v13-receipt-unknown.json",
+        &m25_take_answer(&session, "V13"),
+        "V13's receipt lookup",
+    );
+
+    // V15: a missing revision refuses through the qualified history receiver.
+    expect_reject(
+        session
+            .adapter
+            .invoke_tool(
+                mindcore_runtime::tools::KNOWLEDGE_HISTORY_GET,
+                json!({
+                    "scope_id": SPACE,
+                    "document_ref": { "collection": M25_SHARED, "entry_id": "spec.brief" },
+                    "revision": 999,
+                }),
+            )
+            .await,
+        "V15's missing revision",
+    );
+    m25_assert_golden(
+        "v15-history-missing.json",
+        &m25_take_answer(&session, "V15"),
+        "V15's missing revision",
+    );
+
+    // V16: a decision-bearing host_ext key is refused by name, with no frame.
+    expect_reject(
+        session
+            .adapter
+            .invoke_tool(
+                mindcore_runtime::tools::ASSEMBLE_MIND_FRAME,
+                json!({
+                    "mind_id": SPACE,
+                    "memory": {
+                        "space_id": SPACE,
+                        "subject_id": SUBJECT,
+                        "selection": { "mode": "subject_all" },
+                        "budget": { "max_items": 10 },
+                    },
+                    "counterparty_id": "other",
+                    "scene_ctx": "scene",
+                    "collection": COLLECTION,
+                    "retrieval": { "text": "visible frame", "k": 10, "per_document_cap": 10 },
+                    "budget": 1000,
+                    "now": NOW,
+                    "host_ext": { "scene": "x" },
+                }),
+            )
+            .await,
+        "V16's decision-bearing host_ext",
+    );
+    m25_assert_golden(
+        "v16-host-ext.json",
+        &m25_take_answer(&session, "V16"),
+        "V16's decision-bearing host_ext",
+    );
+    drop(session);
+
+    // V11: a peer admitted to nothing lists the same Mind and gets the fixed admission refusal.
+    let surface = knowledge_surface(&serve, two_principal_admission()).await;
+    let stranger = connect_as(&surface, &PEER_TWO_SEED, &KNOWLEDGE_CAPABILITIES).await;
+    stranger.wire.drain();
+    stranger.wire.drain_sent();
+    expect_reject(
+        KnowledgeQueryPort::list_knowledge_entries(
+            &*stranger.adapter,
+            &request_scope(
+                SPACE,
+                Some(json!({ "mindcore": { "view_levels": ["l0", "l1"] } })),
+            ),
+        )
+        .await,
+        "V11's unadmitted list",
+    );
+    m25_assert_golden(
+        "v11-unadmitted-list.json",
+        &m25_take_answer(&stranger, "V11"),
+        "V11's unadmitted list",
+    );
+    drop(stranger);
+    drop(serve);
+    drop(_dir);
+
+    // V14: a gate-published document is deleted, then the same request replays the tombstone.
+    let fixture = Fixture::open().await;
+    expect_ok(
+        mindcore_sqlite::entry::activate(&fixture.store.pool()).await,
+        "activate the tenant",
+    );
+    let (_dir, serve) = fixture.serve();
+    let surface = knowledge_surface(&serve, principal_admission()).await;
+    let session = connect(&surface, &M25_RETAINED_CAPABILITIES).await;
+    session.wire.drain();
+    session.wire.drain_sent();
+    expect_ok(
+        session
+            .adapter
+            .put_knowledge_entry_in_scope(
+                m25_gate_document("spec.delete", "req-m25-doc-delete", M25_GATE_BODY),
+                None,
+                Some(&request_scope(SPACE, None)),
+            )
+            .await,
+        "the delete fixture's document",
+    );
+    m25_take_answer(&session, "V14 setup");
+
+    for (fixture_name, context) in [
+        ("v14-delete.json", "V14's delete"),
+        ("v14-delete-replay.json", "V14's idempotent replay"),
+    ] {
+        expect_ok(
+            session
+                .adapter
+                .invoke_tool(
+                    mindcore_runtime::tools::DELETE_KNOWLEDGE_DOCUMENT,
+                    json!({
+                        "scope_id": SPACE,
+                        "document_ref": { "collection": COLLECTION, "entry_id": "spec.delete" },
+                        "request_id": "req-m25-v14",
+                    }),
+                )
+                .await,
+            context,
+        );
+        m25_assert_golden(fixture_name, &m25_take_answer(&session, context), context);
+    }
+}
