@@ -123,11 +123,24 @@ is not a frame member.
 - `steps[].expect` — omitted means "compare across forms only". Present means the
   assertions below.
 
-Vectors run in file order, once per form, and the *same* form's earlier steps are
-visible to later steps. A harness that shares one fixture database between two forms
-must run each vector's steps on both forms before moving to the next vector. P14 is
-the exception: each form runs on its own independently seeded fixture, because sharing
-one database would turn the second form's fresh delete into a replay.
+## Execution model (one deterministic order)
+
+Each vector is executed against its **own freshly seeded fixture**. On that fixture the
+harness first executes the vector's transitive `requires` (through the same forms),
+then applies the vector's `prelude` once, then runs the vector's steps on every form
+and compares them. `requires` exists only to make same-fixture data available (P1's
+watermark for P2/P3, P6's handles for P7); file order is declaration order and carries
+no hidden state.
+
+Consequences a Node consumer must reproduce:
+
+- P3's `advance_document` prelude moves a document only in P3's fixture. P4 and every
+  later vector start from a fresh seed, so P4 still compares its frame to a fresh P1.
+- Within one fixture, the same `requires` vector's earlier step answers are visible to
+  the target (`$ref`/`$args` resolve against the current form's runs).
+- P14 is the only vector that needs one fixture **per form**: each form performs its
+  own fresh delete, so sharing one database would turn the second form's step 0 into a
+  replay.
 
 ## Operations
 
@@ -231,12 +244,28 @@ state.
 
 ## Frame settings
 
-Frame parity runs on a fixture served with `reflections = false` and again on a
-fixture served with `reflections = true` over the declared reflection state. On the
-`true` fixture the harness drives three forms for P1, P2, P4, P5 and P3 (in that
-order; P3's prelude moves state): the `Mind` facade (which assembles with the
-in-process default), `frame_tool::assemble(…, true, …)` and the SPOKE
-`tools.mindcore.assemble_mind_frame` tool under the `reflections = true` serve. All
-three must answer canonical-equal frames, the enabled frame's watermark must name the
-reflection-derived record, and the disabled fixture's frame must not, so neither the
-setting nor the facade can silently diverge from the served tool.
+The reflection state is seeded identically in both serve settings: the fixture always
+generates one reflection through the production path and captures its rendered body, so
+enablement is never confused with state.
+
+The frame contract is **setting-insensitive**. `frame_tool::assemble` receives the
+host's `reflections` flag, but `SpiMindWorkflows::assemble_mind_frame` reads the
+injected frame session, and `FrameComposition`'s recall binding is constructed with
+`reflections = false`; reflections live in `memory_reflections` and are never recall
+records. A focused experiment on one tenant database therefore compares five answers
+for the same request: the facade (in-process default),
+`frame_tool::assemble(…, false, …)`, `frame_tool::assemble(…, true, …)`, and the served
+tool under a `reflections = false` and a `reflections = true` serve. All five must be
+canonical-equal.
+
+The setting is materially real and is proven on the same pool: the enabled
+`MemoryAdapter` lists the generated reflection (`memory.reflections.state`) while the
+disabled one refuses it with `CAPABILITY_PORT_MISSING`. The frame's version vector names
+the reflection-derived record (`watermark.memory_snapshot`,
+`completeness_flags.unanchored`), because the runtime exposes no memory anchor verifier
+and therefore no `m2` memory body channel. The harness asserts the cross-form equality
+as an invariant over equivalent state and records it here; packing reflection content
+into the frame would be a production contract change outside this slice.
+
+Frame vectors run one fresh reflection-bearing fixture per vector (P1, P2, P4, P5, P3),
+so P3's prelude cannot contaminate P4.

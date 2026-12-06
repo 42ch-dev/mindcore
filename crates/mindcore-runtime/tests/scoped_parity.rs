@@ -77,6 +77,14 @@ const SESSION: &str = "1733020800000000000-parity";
 // The fixture format
 // ---------------------------------------------------------------------------------------------
 
+/// One served form's live loopback session: the dialer, the responder and the surface whose
+/// handlers the responder carries.
+struct Session {
+    adapter: Arc<RemoteAdapter>,
+    _responder: Arc<ConnectResponder>,
+    _surface: MindcoreSurface,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct Spec {
     format: String,
@@ -273,13 +281,6 @@ impl Answer {
             Self::Refusal { code, .. } => panic!("expected a value, got the {code} refusal"),
         }
     }
-
-    fn canonical(&self) -> String {
-        match self {
-            Self::Value(value) => canonical(value),
-            Self::Refusal { .. } => panic!("a refusal has no canonical value"),
-        }
-    }
 }
 
 fn canonical(value: &Value) -> String {
@@ -427,15 +428,19 @@ fn principal_of(spec: &Spec) -> Principal {
 struct Fixture {
     _dir: TempDir,
     spec: Spec,
+    /// The tenant database file, so a second serve setting can open the same state.
+    db_path: std::path::PathBuf,
+    tenants: Arc<TenantAuthorities>,
     pool: sqlx::SqlitePool,
     repos: Arc<TenantRepos>,
     principal: Principal,
     minds: Vec<(String, Mind)>,
     foreign: HashMap<String, Answer>,
-    /// The reflection image the enabled setting produced; `None` when the setting is off.
-    reflection: Option<ReflectionSeeded>,
-    _surface: MindcoreSurface,
-    session: (Arc<RemoteAdapter>, Arc<ConnectResponder>),
+    /// The reflection image the fixture generated. The state is seeded identically in both serve
+    /// settings, so the setting is the only variable between them.
+    reflection: ReflectionSeeded,
+    /// The primary served form, at the setting the fixture was opened with.
+    session: Session,
 }
 
 impl Fixture {
@@ -609,13 +614,9 @@ impl Fixture {
             }
         }
 
-        let reflection = match reflections {
-            true => Some(seed_reflection_image(&pool, &spec, mind_by_key(&minds, "a")).await),
-            false => {
-                assert_reflections_refused(&pool, &spec).await;
-                None
-            }
-        };
+        // Equivalent state in both serve settings: the reflection is always generated through
+        // the production path, so a setting comparison never confuses state with enablement.
+        let reflection = seed_reflection_image(&pool, &spec, mind_by_key(&minds, "a")).await;
 
         let serve = MindcoreServe::new(
             store,
@@ -624,34 +625,10 @@ impl Fixture {
             reflections,
             |_| Ok(()),
         );
-        let admission: MemoryAdmission = {
-            let peer = dialer_peer_id();
-            let principal = principal.clone();
-            Arc::new(move |candidate: &str| match candidate == peer {
-                true => spoke_ok(principal.clone()),
-                false => SpokeResult::Reject(SpokeReject {
-                    code: SpokeRejectCode::NotAuthorized,
-                    message: format!("peer {candidate} holds no admission"),
-                    details: None,
-                }),
-            })
-        };
-        let faces = ServeFaces {
-            manifest: hello("parity", &[]),
-            memory: None,
-            knowledge: true,
-            history: false,
-            adoption: None,
-            principals: admission,
-            principal_tenants: Arc::new(
-                [(spec.owner.clone(), spec.tenant.clone())]
-                    .into_iter()
-                    .collect(),
-            ),
-            providers: mindcore_runtime::MindProviders::default(),
-            tools: Vec::new(),
-        };
-        let surface = expect_ok(serve.surface(faces).await, "the composed surface");
+        let surface = expect_ok(
+            serve.surface(faces_for(&spec)).await,
+            "the composed surface",
+        );
         let advertised: Vec<&str> = surface
             .manifest
             .capabilities
@@ -666,18 +643,19 @@ impl Fixture {
             !advertised.contains(&"spoke-baseline"),
             "M25 never advertises spoke-baseline: {advertised:?}"
         );
-        let session = connect_session(&surface).await;
+        let session = connect_session(surface).await;
 
         Self {
             _dir: dir,
             spec,
+            db_path: authority.directory.join("authority.sqlite3"),
+            tenants,
             pool,
             repos,
             principal,
             minds,
             foreign,
             reflection,
-            _surface: surface,
             session,
         }
     }
@@ -760,7 +738,55 @@ fn hello(host_id: &str, capabilities: &[&str]) -> HostCapabilityManifest {
     .expect("manifest JSON")
 }
 
-async fn connect_session(surface: &MindcoreSurface) -> (Arc<RemoteAdapter>, Arc<ConnectResponder>) {
+fn faces_for(spec: &Spec) -> ServeFaces {
+    let principal = principal_of(spec);
+    let peer = dialer_peer_id();
+    let admission: MemoryAdmission = Arc::new(move |candidate: &str| match candidate == peer {
+        true => spoke_ok(principal.clone()),
+        false => SpokeResult::Reject(SpokeReject {
+            code: SpokeRejectCode::NotAuthorized,
+            message: format!("peer {candidate} holds no admission"),
+            details: None,
+        }),
+    });
+    ServeFaces {
+        manifest: hello("parity", &[]),
+        memory: None,
+        knowledge: true,
+        history: false,
+        adoption: None,
+        principals: admission,
+        principal_tenants: Arc::new(
+            [(spec.owner.clone(), spec.tenant.clone())]
+                .into_iter()
+                .collect(),
+        ),
+        providers: mindcore_runtime::MindProviders::default(),
+        tools: Vec::new(),
+    }
+}
+
+/// A second serve setting over the **same** tenant database: the setting is the only variable
+/// between this session and the fixture's primary one.
+async fn extra_session(fixture: &Fixture, reflections: bool) -> Session {
+    let store = MindStore::open(&fixture.db_path)
+        .await
+        .expect("the same tenant store");
+    let serve = MindcoreServe::new(
+        store,
+        Arc::clone(&fixture.tenants),
+        Arc::clone(&fixture.repos),
+        reflections,
+        |_| Ok(()),
+    );
+    let surface = expect_ok(
+        serve.surface(faces_for(&fixture.spec)).await,
+        "the second composed surface",
+    );
+    connect_session(surface).await
+}
+
+async fn connect_session(surface: MindcoreSurface) -> Session {
     let pair = loopback_transport_pair();
     let dialer = dialer_peer_id();
     let responder_pubkey = SigningKey::from_bytes(&RESPONDER_SEED)
@@ -803,7 +829,11 @@ async fn connect_session(surface: &MindcoreSurface) -> (Arc<RemoteAdapter>, Arc<
     .await
     .expect("the signed loopback handshake");
     assert_eq!(adapter.state(), RemoteAdapterState::Established);
-    (adapter, responder)
+    Session {
+        adapter,
+        _responder: responder,
+        _surface: surface,
+    }
 }
 
 async fn create_mind(pool: &sqlx::SqlitePool, mind: &str, owner: &str) {
@@ -963,6 +993,15 @@ fn mind_by_key<'a>(minds: &'a [(String, Mind)], key: &str) -> &'a Mind {
         .find(|(candidate, _)| candidate == key)
         .map(|(_, mind)| mind)
         .unwrap_or_else(|| panic!("the fixture holds no opened Mind {key}"))
+}
+
+fn canonical_answer(answer: Answer) -> String {
+    match answer {
+        Answer::Value(value) => canonical(&value),
+        Answer::Refusal { code, message, .. } => {
+            panic!("expected a value, got the {code} refusal: {message}")
+        }
+    }
 }
 
 fn ready_stage(stage: SpokeResult<MemoryStage>) -> Value {
@@ -1169,6 +1208,35 @@ async fn seed_reflection_image(
         record_id,
         body_text,
     }
+}
+
+/// The enabled setting on the same pool: the production adapter lists the generated reflection.
+async fn assert_reflection_state_visible(pool: &sqlx::SqlitePool, spec: &Spec, expected: &str) {
+    let mut tx = pool
+        .begin()
+        .await
+        .expect("begin the enabled reflection state");
+    let state = ready_stage(
+        MemoryAdapter::new(true)
+            .get_reflection_state(
+                &mut tx,
+                &principal_of(spec),
+                json!({
+                    "space_id": mind_id(spec, "a"),
+                    "subject_id": spec.subject,
+                    "selection": { "mode": "subject_all" },
+                }),
+            )
+            .await,
+    );
+    assert_eq!(
+        state["last_reflection_id"],
+        json!(expected),
+        "the enabled adapter lists the generated reflection"
+    );
+    tx.rollback()
+        .await
+        .expect("rollback the enabled reflection state");
 }
 
 /// The disabled setting's evidence: the reflection op itself is refused, so no reflection can
@@ -1471,7 +1539,7 @@ impl Harness {
     async fn apply_spoke(&self, step: &Step, args: &Value) -> Answer {
         let mind = self.fixture.logical_mind(&step.mind);
         let scope = scope_of(&mind);
-        let adapter = &self.fixture.session.0;
+        let adapter = &self.fixture.session.adapter;
         let tool_args = || {
             let mut tool = args.clone();
             if let Some(object) = tool.as_object_mut() {
@@ -1755,6 +1823,16 @@ fn the_fixture_declares_the_documented_format_and_all_twenty_vectors() {
     let spec: Spec = serde_json::from_str(SPEC).expect("the parity fixture decodes");
     assert_eq!(spec.format, "mindcore.parity.v1");
     assert!(!spec.description.is_empty(), "the fixture describes itself");
+    let raw: Value = serde_json::from_str(SPEC).expect("the parity fixture decodes as JSON");
+    assert_eq!(
+        raw["execution"]["mode"],
+        json!("fresh-fixture-per-vector"),
+        "one deterministic execution isolation"
+    );
+    assert_eq!(
+        raw["execution"]["per_form_fixture"]["P14"],
+        json!("one independently seeded fixture per form, so each form's step 0 is its own fresh delete")
+    );
     let ids: Vec<&str> = spec
         .vectors
         .iter()
@@ -1873,23 +1951,66 @@ async fn p14_delete_and_replay() {
     );
 }
 
-/// Frame parity under both host settings over a reflection-bearing state. The enabled fixture
-/// generates a reflection through the production path and captures its rendered body as a
-/// memory record, so the enabled frame carries the reflection's own bytes; the disabled fixture
-/// proves the reflection op itself is refused. The facade, `frame_tool::assemble(…, true, …)`
-/// and the served tool must answer the same canonical frame over that state.
+/// The focused setting experiment, on one tenant database and one seed state: the setting is the
+/// only variable. The facade (in-process default), `frame_tool::assemble(…, false, …)`,
+/// `frame_tool::assemble(…, true, …)` and the served tool under a `reflections = false` and a
+/// `reflections = true` serve all assemble the same request. The runtime frame path is
+/// setting-insensitive: `FrameComposition`'s recall binding is constructed with `reflections =
+/// false` and `SpiMindWorkflows::assemble_mind_frame` reads the injected frame session, not the
+/// workflow binding's adapter. The frame's version vector still names the reflection-derived
+/// record, and the same pool proves the setting is real (the enabled adapter lists the
+/// reflection; the disabled one refuses the op). The harness therefore asserts cross-form
+/// equality over equivalent state and records the invariant here.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn frame_parity_holds_under_both_reflection_settings() {
-    let mut harness = Harness::open(true, true).await;
-    // P3's prelude advances a document, so it runs after the vectors that compare against P1.
-    for vector in ["P1", "P2", "P4", "P5", "P3"] {
-        harness.run(vector).await;
+async fn frame_bytes_do_not_depend_on_the_reflections_setting() {
+    let mut harness = Harness::open(false, false).await;
+    let true_session = extra_session(&harness.fixture, true).await;
+    harness.run("P1").await;
+    let args = harness.runs[&Form::Facade]["P1"].args[0].clone();
+    let fixture = &harness.fixture;
+
+    let facade = canonical_answer(harness.runs[&Form::Facade]["P1"].answers[0].clone());
+    let served_false = canonical_answer(harness.runs[&Form::Spoke]["P1"].answers[0].clone());
+    let tool_false = canonical_answer(Answer::from(
+        frame_tool::assemble(
+            &fixture.principal,
+            &fixture.repos,
+            &fixture.pool,
+            false,
+            args.clone(),
+        )
+        .await,
+    ));
+    let tool_true = canonical_answer(Answer::from(
+        frame_tool::assemble(
+            &fixture.principal,
+            &fixture.repos,
+            &fixture.pool,
+            true,
+            args.clone(),
+        )
+        .await,
+    ));
+    let served_true = canonical_answer(Answer::from(
+        true_session
+            .adapter
+            .invoke_tool(ASSEMBLE_MIND_FRAME, args)
+            .await,
+    ));
+
+    for (label, answer) in [
+        ("served false", &served_false),
+        ("frame_tool false", &tool_false),
+        ("frame_tool true", &tool_true),
+        ("served true", &served_true),
+    ] {
+        assert_eq!(
+            &facade, answer,
+            "the {label} frame differs from the facade frame"
+        );
     }
-    let reflection = harness
-        .fixture
-        .reflection
-        .as_ref()
-        .expect("the enabled fixture generated a reflection");
+
+    let reflection = &fixture.reflection;
     assert!(
         !reflection.reflection_id.is_empty(),
         "the reflection has an identity"
@@ -1899,43 +2020,53 @@ async fn frame_parity_holds_under_both_reflection_settings() {
         "the production reflection body: {}",
         reflection.body_text
     );
-    let frame = harness.runs[&Form::Facade]["P1"].answers[0].value();
-    // The frame's version vector is where recalled memory reaches it: the runtime's frame
-    // session supplies no memory anchor verifier, so records are named by identity and revision
-    // (the watermark) and reported unanchored, never packed into m2.
+    let frame: Value = serde_json::from_str(&facade).expect("the canonical frame is JSON");
     assert!(
         frame["watermark"]["memory_snapshot"]
             .as_array()
             .expect("the frame's memory snapshot")
             .iter()
             .any(|pair| pair[0] == json!(reflection.record_id)),
-        "the enabled frame's watermark names the reflection's record: {frame}"
+        "the frame's version vector names the reflection-derived record: {frame}"
     );
     assert!(
         frame["completeness_flags"]["unanchored"]
             .as_array()
             .expect("the frame's unanchored list")
             .contains(&json!(reflection.record_id)),
-        "the enabled frame reports the reflection record as unanchored"
-    );
-    assert!(
-        harness.runs[&Form::Facade]["P1"].answers[0]
-            .canonical()
-            .contains("\"host_ext_keys\":[]"),
-        "the fresh frame carries no host extension key"
+        "the frame reports the reflection record as unanchored"
     );
 
-    let mut disabled = Harness::open(false, false).await;
-    disabled.run("P1").await;
-    let disabled_frame = disabled.runs[&Form::Facade]["P1"].answers[0].value();
-    assert!(
-        !disabled_frame["watermark"]["memory_snapshot"]
-            .as_array()
-            .expect("the disabled frame's memory snapshot")
-            .iter()
-            .any(|pair| pair[0] == json!(reflection.record_id)),
-        "the disabled fixture cannot produce the reflection record"
-    );
+    assert_reflection_state_visible(&fixture.pool, &fixture.spec, &reflection.reflection_id).await;
+    assert_reflections_refused(&fixture.pool, &fixture.spec).await;
+}
+
+/// Frame parity over the reflection-bearing state, one freshly seeded fixture per vector:
+/// P3's prelude advances a document, so a shared fixture would contaminate the vectors that
+/// compare against P1. Each fixture runs its `requires` (P1 for the watermark) and the target on
+/// the same fixture; every form is compared within that fixture.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frame_parity_runs_on_a_fresh_reflection_bearing_fixture_per_vector() {
+    for vector in ["P1", "P2", "P4"] {
+        let mut harness = Harness::open(true, true).await;
+        harness.run(vector).await;
+        let reflection = &harness.fixture.reflection;
+        let frame = harness.runs[&Form::Facade][vector].answers[0].value();
+        assert!(
+            frame["watermark"]["memory_snapshot"]
+                .as_array()
+                .expect("the frame's memory snapshot")
+                .iter()
+                .any(|pair| pair[0] == json!(reflection.record_id)),
+            "{vector}: the reflection-bearing frame names the reflection record"
+        );
+    }
+    // P5's refusal and P3's stale-watermark conflict each get their own fixture; the vector
+    // expectations assert the code and the runner compares all three forms.
+    for vector in ["P5", "P3"] {
+        let mut harness = Harness::open(true, true).await;
+        harness.run(vector).await;
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -1,6 +1,15 @@
 {
   "format": "mindcore.parity.v1",
   "description": "M25 wp2 three-form parity vectors P1-P20 (specs/scoped-parity.md section 4). The file describes the fixture state and one step list per vector; every language harness seeds the described state, resolves the documented tokens, drives its own form and compares canonical answers. See README.md for the format.",
+  "execution": {
+    "mode": "fresh-fixture-per-vector",
+    "requires": "run the vector's transitive requires on the same fixture before the target; their answers resolve $ref/$args for the target",
+    "prelude": "apply the vector's prelude once per fixture, after requires and before the first form",
+    "per_form_fixture": {
+      "P14": "one independently seeded fixture per form, so each form's step 0 is its own fresh delete"
+    },
+    "file_order": "declaration order only; no state crosses vectors"
+  },
   "now": "2026-12-06T00:00:00.000Z",
   "tenant": "acme",
   "owner": "prn_parity",
