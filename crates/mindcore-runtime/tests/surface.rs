@@ -542,7 +542,11 @@ async fn the_knowledge_face_is_advertised_exactly_when_it_is_composed() {
             .await,
         "assemble a knowledge-serving surface",
     );
-    for capability in ["spoke-knowledge", "spoke-knowledge-scoped"] {
+    for capability in [
+        "spoke-knowledge",
+        "spoke-knowledge-scoped",
+        "spoke-knowledge-view",
+    ] {
         assert!(
             capabilities(&composed).contains(&capability),
             "the composed face advertises {capability}: {:?}",
@@ -554,13 +558,18 @@ async fn the_knowledge_face_is_advertised_exactly_when_it_is_composed() {
         "the composed face does not advertise a flag it cannot honour: {:?}",
         capabilities(&composed)
     );
+    let composed_ports = composed.ports_for_session("1733020800000000000-1").await;
     assert!(
-        composed
-            .ports_for_session("1733020800000000000-1")
-            .await
-            .as_scoped_knowledge()
-            .is_some(),
+        composed_ports.as_scoped_knowledge().is_some(),
         "the composed face answers the scoped probe"
+    );
+    assert!(
+        composed_ports.as_knowledge_view().is_some(),
+        "the composed face answers the standard view probe"
+    );
+    assert!(
+        composed_ports.as_hydration().is_some(),
+        "the composed face answers the standard hydration probe"
     );
     assert!(
         composed
@@ -613,20 +622,30 @@ async fn the_knowledge_face_is_advertised_exactly_when_it_is_composed() {
         serve.surface(faces(metadata("runtime"))).await,
         "assemble a surface without the knowledge face",
     );
-    for capability in ["spoke-knowledge", "spoke-knowledge-scoped", "ke-ownership"] {
+    for capability in [
+        "spoke-knowledge",
+        "spoke-knowledge-scoped",
+        "spoke-knowledge-view",
+        "ke-ownership",
+    ] {
         assert!(
             !capabilities(&absent).contains(&capability),
             "the absent face advertises nothing: {capability} in {:?}",
             capabilities(&absent)
         );
     }
+    let absent_ports = absent.ports_for_session("1733020800000000000-1").await;
     assert!(
-        absent
-            .ports_for_session("1733020800000000000-1")
-            .await
-            .as_scoped_knowledge()
-            .is_none(),
+        absent_ports.as_scoped_knowledge().is_none(),
         "the absent face answers no scoped probe"
+    );
+    assert!(
+        absent_ports.as_knowledge_view().is_none(),
+        "the absent face answers no standard view probe"
+    );
+    assert!(
+        absent_ports.as_hydration().is_none(),
+        "the absent face answers no standard hydration probe"
     );
     assert!(
         !absent

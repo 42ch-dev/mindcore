@@ -603,3 +603,127 @@ async fn a_refusal_names_no_caller() {
         );
     }
 }
+
+/// The standard faces are thin delegations: the session's issued table owns catalogs and pinned
+/// spans, so the faces only forward the 0.20 port calls, and the carrier refusals are named.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_standard_faces_delegate_to_the_session_source() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use async_trait::async_trait;
+
+    use mindcore_spoke::carrier::MEMBER_UNSUPPORTED;
+    use mindcore_spoke::{
+        view_request_refusal, KnowledgeHydrationFace, KnowledgeViewFace, StandardKnowledgeSource,
+        VIEW_CARRIER_RETIRED,
+    };
+    use spoke_operations::{
+        KnowledgeHydrationPort, KnowledgeViewPort, KnowledgeViewSectionCatalog,
+    };
+    use spoke_schemas::{HydrationHandle, KnowledgeHydrateSpan, Principal};
+
+    #[derive(Default)]
+    struct Source {
+        noted: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl StandardKnowledgeSource for Source {
+        fn note_view_request(&self) {
+            self.noted.fetch_add(1, Ordering::SeqCst);
+        }
+
+        async fn issued_catalog(
+            &self,
+            entry_id: &str,
+            revision: u64,
+        ) -> SpokeResult<KnowledgeViewSectionCatalog> {
+            if entry_id == "ke_1" && revision == 7 {
+                SpokeResult::Ok(KnowledgeViewSectionCatalog {
+                    entry_id: "ke_1".to_owned(),
+                    revision: 7,
+                    sections: Vec::new(),
+                })
+            } else {
+                SpokeResult::Reject(SpokeReject {
+                    code: SpokeRejectCode::KnowledgeEntryNotFound,
+                    message: "not issued".to_owned(),
+                    details: None,
+                })
+            }
+        }
+
+        async fn issued_span(
+            &self,
+            _principal: &Principal,
+            handle: &HydrationHandle,
+        ) -> SpokeResult<Option<KnowledgeHydrateSpan>> {
+            SpokeResult::Ok(Some(KnowledgeHydrateSpan {
+                handle: handle.clone(),
+                text: "Hello".to_owned(),
+            }))
+        }
+    }
+
+    let source = Arc::new(Source::default());
+    let view = KnowledgeViewFace::new(source.clone());
+    view.note_view_request();
+    assert_eq!(source.noted.load(Ordering::SeqCst), 1);
+    let catalog = expect_ok(
+        view.get_knowledge_view_section_catalog("ke_1", 7).await,
+        "the issued catalog",
+    );
+    assert_eq!(catalog.revision, 7);
+    let miss = expect_refused(
+        view.get_knowledge_view_section_catalog("ke_2", 7).await,
+        "an unissued catalog",
+    );
+    assert_eq!(miss.code, SpokeRejectCode::KnowledgeEntryNotFound);
+
+    let hydration = KnowledgeHydrationFace::new(source);
+    let handle: HydrationHandle = serde_json::from_value(json!({
+        "entry_id": "ke_1",
+        "revision": 7,
+        "section_id": "intro",
+        "label": "Introduction",
+        "byte_size": 5,
+    }))
+    .expect("handle JSON matches the schema");
+    let principal: Principal = serde_json::from_value(json!({
+        "principal_id": "p_reader",
+        "extensions": {},
+    }))
+    .expect("principal JSON matches the schema");
+    let scope: Scope =
+        serde_json::from_value(json!({ "scope_id": MIND })).expect("scope JSON matches the schema");
+    let span = expect_ok(
+        hydration
+            .read_knowledge_hydration_span(&principal, &scope, &handle)
+            .await,
+        "the issued span",
+    )
+    .expect("the source answers a span");
+    assert_eq!(span.text, "Hello");
+
+    assert!(view_request_refusal(&scope).is_none());
+    let retired: Scope = serde_json::from_value(json!({
+        "scope_id": MIND,
+        "extensions": { "mindcore": { "view_levels": ["l0"] } },
+    }))
+    .expect("scope JSON matches the schema");
+    let reject = view_request_refusal(&retired).expect("the retirement refusal");
+    assert_eq!(
+        reject.details.expect("the named refusal")["reason"],
+        json!(VIEW_CARRIER_RETIRED)
+    );
+    let mixed: Scope = serde_json::from_value(json!({
+        "scope_id": MIND,
+        "extensions": { "mindcore": { "document_ref": { "collection": "c", "entry_id": "e" } } },
+    }))
+    .expect("scope JSON matches the schema");
+    let reject = view_request_refusal(&mixed).expect("the mixing refusal");
+    assert_eq!(
+        reject.details.expect("the named refusal")["reason"],
+        json!(MEMBER_UNSUPPORTED)
+    );
+}
