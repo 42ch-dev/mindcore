@@ -344,23 +344,17 @@ impl ScopedKnowledge {
         SpokeResult::Ok(served)
     }
 
-    /// One primary-collection id's stored entry and the catalog source it carries.
+    /// One primary-collection id's standard entry and the catalog source it carries.
     ///
-    /// A document with an admitted card takes the card's shape and pinned revision and a catalog
-    /// source; every other entry — the `character` carrier, a note, or a document row with no
-    /// admitted card — is its own row with no sections.
+    /// Document visibility is the same admitted L0 card path the standard list uses: a document
+    /// with an admitted, disclosed card takes the card's shape and pinned revision and a catalog
+    /// source. A document without such a card answers absent and its file-backed data is never
+    /// read. Every other entry is its authorized row with no sections.
     async fn served_entry(
         &self,
         scope: &Scope,
         entry_id: &str,
     ) -> SpokeResult<(KnowledgeEntry, Option<(ServedLayeredRead, String)>)> {
-        let row = match self.port.get_scoped_knowledge_entry(scope, entry_id).await {
-            SpokeResult::Ok(row) => row,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-        };
-        if row.entry_type != DOCUMENT_TYPE {
-            return SpokeResult::Ok((row, None));
-        }
         let layered = match self.port.layered_read(scope).await {
             SpokeResult::Ok(layered) => layered,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
@@ -369,16 +363,45 @@ impl ScopedKnowledge {
             Ok(collection) => collection,
             Err(error) => return layer_refusal(error, entry_id),
         };
-        let cards = match layered.l0(&collection, None).await {
-            Ok(cards) => cards,
-            Err(error) => return layer_refusal(error, entry_id),
+        // The storage ref bound is 64 bytes; a longer collection names no document ref at all,
+        // so it has no card and never needs the catch-up (V32's 65-byte Mind).
+        let encodable = collection.len() <= 64;
+        if encodable {
+            if let SpokeResult::Reject(reject) = self.port.ensure(scope, &collection).await {
+                return SpokeResult::Reject(reject);
+            }
+            let cards = match layered.l0(&collection, None).await {
+                Ok(cards) => cards,
+                Err(error) => return layer_refusal(error, entry_id),
+            };
+            if let Some(card) = cards.into_iter().find(|card| card.entry_id == entry_id) {
+                let entry = match document_entry(&card) {
+                    SpokeResult::Ok(entry) => entry,
+                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                };
+                match filter_knowledge_entries_by_scope(std::slice::from_ref(&entry), scope) {
+                    SpokeResult::Ok(visible) if visible.is_empty() => {
+                        return absent_entry(entry_id);
+                    }
+                    SpokeResult::Ok(_) => {}
+                    SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+                }
+                return SpokeResult::Ok((entry, Some((layered, collection))));
+            }
+        }
+        // No admitted/disclosed card: a document answers absent without its file-backed row; a
+        // non-document entry is its authorized row with an empty catalog.
+        let row = match self.port.row(scope, entry_id).await {
+            SpokeResult::Ok(row) => row,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
-        match cards.into_iter().find(|card| card.entry_id == entry_id) {
-            Some(card) => match document_entry(&card) {
-                SpokeResult::Ok(entry) => SpokeResult::Ok((entry, Some((layered, collection)))),
-                SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
-            },
-            None => SpokeResult::Ok((row, None)),
+        if row.entry_type == DOCUMENT_TYPE {
+            return absent_entry(entry_id);
+        }
+        match filter_knowledge_entries_by_scope(std::slice::from_ref(&row), scope) {
+            SpokeResult::Ok(visible) if visible.is_empty() => absent_entry(entry_id),
+            SpokeResult::Ok(_) => SpokeResult::Ok((row, None)),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
         }
     }
 
@@ -564,6 +587,15 @@ fn pinned_revision(entry: &KnowledgeEntry) -> SpokeResult<u64> {
             )
         }
     }
+}
+
+/// One absent primary-collection id: no admitted/disclosed card and no document data.
+fn absent_entry<T>(entry_id: &str) -> SpokeResult<T> {
+    SpokeResult::Reject(SpokeReject {
+        code: SpokeRejectCode::KnowledgeEntryNotFound,
+        message: format!("no knowledge entry {entry_id} in the admitted scope"),
+        details: None,
+    })
 }
 
 /// The standard's one generic catalog absence.

@@ -33,13 +33,17 @@ use mindcore_runtime::tools::{
 use mindcore_runtime::{
     AdoptionRoute, MindProviders, MindcoreServe, MindcoreSurface, ServeFaces, ToolRegistration,
 };
+use mindcore_spi::knowledge::{DocumentRef, DocumentStore, StageRequest};
 use mindcore_spi::{
     CognitiveTaskKind, Embedder, EmbeddingIdentity, PolicyDecision, PolicyHook, Reasoner,
     SettlementDraft, SpiError, StructuredReasonRequest,
 };
+use mindcore_spoke::entry::catchup::catch_up_collection;
 use mindcore_spoke::entry::TenantRepos;
 use mindcore_spoke::{MemoryAdapter, MemoryStage, ServedMemory, TransferService};
-use mindcore_sqlite::{MindStore, ScopedKnowledgeStore, SqliteMemoryRepository, TenantAuthorities};
+use mindcore_sqlite::{
+    write_entry, MindStore, ScopedKnowledgeStore, SqliteMemoryRepository, TenantAuthorities,
+};
 use spoke_connect::core::derive_peer_id_from_ed25519_pubkey;
 use spoke_connect::remote::{
     connect_remote_adapter, connect_responder, loopback_transport_pair, ConnectResponder,
@@ -340,6 +344,156 @@ impl Fixture {
         .execute(&self.store.pool())
         .await
         .expect("seed grant");
+    }
+
+    /// One space-wide grant for `principal` over an arbitrary seeded space.
+    async fn grant_in(&self, space: &str, grant_id: &str, principal: &str, capabilities: &[&str]) {
+        sqlx::query(
+            "INSERT INTO memory_grants \
+             (grant_id, space_id, subject_id, principal_id, capabilities_json, \
+              context_ids_json, shared_access, expires_at, revoked_at, revision, created_at) \
+             VALUES (?, ?, NULL, ?, ?, '[]', 0, NULL, NULL, 1, ?)",
+        )
+        .bind(grant_id)
+        .bind(space)
+        .bind(principal)
+        .bind(json!(capabilities).to_string())
+        .bind(NOW)
+        .execute(&self.store.pool())
+        .await
+        .expect("seed grant");
+    }
+
+    /// Publish one document into a collection and write its disclosure record.
+    async fn publish_document(&self, collection: &str, entry_id: &str, body: &str) {
+        let repos = TenantRepos::new(Arc::clone(&self.tenants));
+        let store = match repos.for_tenant(TENANT).await {
+            SpokeResult::Ok(store) => store,
+            SpokeResult::Reject(reject) => panic!("tenant repository: {reject:?}"),
+        };
+        let document = DocumentRef {
+            collection: collection.to_owned(),
+            entry_id: entry_id.to_owned(),
+        };
+        let attempt = store.begin_attempt().await.expect("an attempt");
+        let staged = store
+            .stage(StageRequest {
+                document: &document,
+                path: &format!("docs/{entry_id}.md"),
+                bytes: body.as_bytes(),
+                expected_base: None,
+                attempt: &attempt,
+            })
+            .await
+            .expect("a staged document");
+        store
+            .publish(&attempt, &staged)
+            .await
+            .expect("a published head");
+        let pool = self.store.pool();
+        let mut tx = pool.begin().await.expect("begin the row");
+        match write_entry(
+            &mut tx,
+            collection,
+            KnowledgeEntry {
+                adoption_anchor: None,
+                body: Default::default(),
+                canonical_name: entry_id.try_into().expect("a non-empty canonical name"),
+                created_at: None,
+                disclosure: None,
+                entry_id: entry_id.to_owned(),
+                entry_type: "spec".to_owned(),
+                extensions: Default::default(),
+                modules: Default::default(),
+                owner: None,
+                revision: None,
+                schema_version: std::num::NonZeroU64::new(1).expect("non-zero schema"),
+                source_anchor: None,
+                status: "confirmed".to_owned(),
+                updated_at: None,
+            },
+            None,
+        )
+        .await
+        {
+            SpokeResult::Ok(_) => {}
+            SpokeResult::Reject(reject) => panic!("the disclosure record: {reject:?}"),
+        }
+        tx.commit().await.expect("commit the disclosure row");
+        if let SpokeResult::Reject(reject) =
+            catch_up_collection(&pool, store.as_ref(), collection).await
+        {
+            panic!("the projection walk: {reject:?}");
+        }
+    }
+
+    /// Seed one extra Mind-shaped space: its registry row, collection, carrier row and read grant.
+    async fn seed_extra_mind(&self, space: &str, collection: &str, carrier: &str) {
+        let pool = self.store.pool();
+        sqlx::query(
+            "INSERT INTO memory_spaces \
+             (space_id, display_name, authority_host_id, authority_generation, status, \
+              revision, created_at) \
+             VALUES (?, 'extra mind', 'host_1', 1, 'active', 1, ?)",
+        )
+        .bind(space)
+        .bind(NOW)
+        .execute(&pool)
+        .await
+        .expect("seed the extra space");
+        sqlx::query(
+            "INSERT INTO memory_subjects \
+             (space_id, subject_id, kind_ns, kind_id, status, fenced_contexts_json, revision, \
+              created_at) \
+             VALUES (?, ?, 'kind', 'belief', 'active', '[]', 1, ?)",
+        )
+        .bind(space)
+        .bind(SUBJECT)
+        .bind(NOW)
+        .execute(&pool)
+        .await
+        .expect("seed the extra subject");
+        sqlx::query(
+            "INSERT INTO knowledge_entries \
+             (collection, entry_id, revision, payload, created_at, updated_at) \
+             VALUES (?, ?, 1, ?, ?, ?)",
+        )
+        .bind(collection)
+        .bind(carrier)
+        .bind(
+            json!({
+                "schema_version": 1,
+                "entry_id": carrier,
+                "entry_type": "character",
+                "canonical_name": "the extra mind's carrier",
+                "status": "confirmed",
+                "revision": 1,
+                "body": { "summary": "the extra mind's carrier" },
+                "extensions": {},
+            })
+            .to_string(),
+        )
+        .bind(NOW)
+        .bind(NOW)
+        .execute(&pool)
+        .await
+        .expect("seed the extra carrier");
+        sqlx::query(
+            "INSERT INTO minds (space_id, knowledge_collection, carrier_entry_id) VALUES (?, ?, ?)",
+        )
+        .bind(space)
+        .bind(collection)
+        .bind(carrier)
+        .execute(&pool)
+        .await
+        .expect("seed the extra registry row");
+        self.grant_in(
+            space,
+            &format!("grt_extra_{space}"),
+            PRINCIPAL,
+            &["knowledge_read"],
+        )
+        .await;
     }
 
     /// Drop one seeded grant, as a host revoking it would.
@@ -9628,4 +9782,334 @@ async fn two_minds_with_the_same_local_id_serve_their_own_views_over_the_wire() 
         .collect();
     assert!(first_ids.contains(&v1(SPACE, CARRIER).as_str()));
     assert!(second_ids.contains(&v1(SPACE_TWO, CARRIER_TWO).as_str()));
+}
+
+const SHARED_BODY: &str =
+    "---\ncanonical_path: docs/shared.md\nsummary: the shared document\n---\n\n\
+# Shared\n\n## alpha {#alpha kind=policy}\n\nfirst alpha text\n\n\
+## beta {#beta kind=policy}\n\nsecond beta text\n\n\
+## gamma {#gamma kind=policy}\n\nthird gamma text\n";
+
+const SHARED_BODY_TWO: &str =
+    "---\ncanonical_path: docs/shared-two.md\nsummary: the other shared document\n---\n\n\
+# Shared two\n\n## alpha {#alpha kind=policy}\n\nfirst other alpha text\n\n\
+## beta {#beta kind=policy}\n\nsecond other beta text\n\n\
+## gamma {#gamma kind=policy}\n\nthird other gamma text\n";
+
+fn view_l1() -> KnowledgeViewRequest {
+    serde_json::from_value(json!({ "layers": ["l0", "l1"] })).expect("view JSON")
+}
+
+/// V23 over the signed responder with real documents: two Minds hold the same local id and
+/// revision with different section text, the l1 get/list carry their own v1 ids, and hydrating
+/// each handle returns that Mind's bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v23_signed_responder_two_minds_two_documents_with_sections() {
+    let fixture = Fixture::open().await;
+    fixture.seed_second_mind().await;
+    fixture
+        .grant_in_second("grt_v23_two", PRINCIPAL, &["knowledge_read"])
+        .await;
+    fixture
+        .publish_document(COLLECTION, "spec.shared", SHARED_BODY)
+        .await;
+    fixture
+        .publish_document(COLLECTION_TWO, "spec.shared", SHARED_BODY_TWO)
+        .await;
+    let (_dir, serve) = fixture.serve();
+    let surface = knowledge_surface(&serve, principal_admission()).await;
+    let session = connect(
+        &surface,
+        &[
+            "spoke-knowledge",
+            "spoke-knowledge-scoped",
+            "spoke-knowledge-view",
+        ],
+    )
+    .await;
+    let dialer = &*session.adapter;
+
+    let first = expect_ok(
+        dialer
+            .get_knowledge_entry_view(
+                &v1(SPACE, "spec.shared"),
+                view_l1(),
+                Some(&request_scope(SPACE, None)),
+            )
+            .await,
+        "V23's first document get",
+    );
+    let second = expect_ok(
+        dialer
+            .get_knowledge_entry_view(
+                &v1(SPACE_TWO, "spec.shared"),
+                view_l1(),
+                Some(&request_scope(SPACE_TWO, None)),
+            )
+            .await,
+        "V23's second document get",
+    );
+    assert_eq!(first.entry_id, v1(SPACE, "spec.shared"));
+    assert_eq!(second.entry_id, v1(SPACE_TWO, "spec.shared"));
+    let first_handles = first.outline.clone().expect("the first outline");
+    let second_handles = second.outline.clone().expect("the second outline");
+    assert_eq!(first_handles.len(), 3);
+    assert_eq!(second_handles.len(), 3);
+    assert_ne!(
+        serde_json::to_value(&first_handles[0].digest).expect("serializes"),
+        serde_json::to_value(&second_handles[0].digest).expect("serializes"),
+        "the two documents' bytes differ, so their handles differ"
+    );
+
+    for (handle, needle) in [
+        (&first_handles[0], "first alpha text"),
+        (&second_handles[0], "first other alpha text"),
+    ] {
+        let request: KnowledgeHydrateRequest = serde_json::from_value(json!({
+            "handles": [serde_json::to_value(handle).expect("serializes")],
+        }))
+        .expect("hydrate request JSON");
+        let served = expect_ok(
+            dialer.hydrate_knowledge(&request).await,
+            "V23's issued handle",
+        );
+        assert_eq!(served.spans.len(), 1);
+        assert!(
+            served.spans[0].text.contains(needle),
+            "each Mind's own bytes: {:?}",
+            served.spans[0].text
+        );
+    }
+
+    let first_list = expect_ok(
+        dialer
+            .list_knowledge_entries_view(&request_scope(SPACE, None), view_l1())
+            .await,
+        "V23's first list",
+    );
+    let second_list = expect_ok(
+        dialer
+            .list_knowledge_entries_view(&request_scope(SPACE_TWO, None), view_l1())
+            .await,
+        "V23's second list",
+    );
+    let first_ids: Vec<&str> = first_list
+        .iter()
+        .map(|entry| entry.entry_id.as_str())
+        .collect();
+    let second_ids: Vec<&str> = second_list
+        .iter()
+        .map(|entry| entry.entry_id.as_str())
+        .collect();
+    assert!(first_ids.contains(&v1(SPACE, "spec.shared").as_str()));
+    assert!(first_ids.contains(&v1(SPACE, CARRIER).as_str()));
+    assert!(second_ids.contains(&v1(SPACE_TWO, "spec.shared").as_str()));
+    assert!(second_ids.contains(&v1(SPACE_TWO, CARRIER_TWO).as_str()));
+}
+
+/// V32 over the signed responder: a 65-byte Mind lists under v1 prefixes, while a 256-byte Mind
+/// and a 65-byte local entry answer `ENTRY_ID_UNENCODABLE`; the bare list keeps its own answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v32_signed_responder_long_ids_and_unchanged_bare_list() {
+    let long_space = "s".repeat(65);
+    let overlong_space = "s".repeat(256);
+    let long_collection = format!("mind:{long_space}");
+    let overlong_collection = format!("mind:{overlong_space}");
+    let long_entry = "l".repeat(65);
+    let fixture = Fixture::open().await;
+    fixture
+        .seed_extra_mind(&long_space, &long_collection, "ke_carrier")
+        .await;
+    fixture
+        .seed_extra_mind(&overlong_space, &overlong_collection, "ke_carrier")
+        .await;
+    sqlx::query(
+        "INSERT INTO knowledge_entries \
+         (collection, entry_id, revision, payload, created_at, updated_at) \
+         VALUES (?, ?, 1, ?, ?, ?)",
+    )
+    .bind(COLLECTION)
+    .bind(&long_entry)
+    .bind(
+        json!({
+            "schema_version": 1,
+            "entry_id": long_entry,
+            "entry_type": "note",
+            "canonical_name": "a long local id",
+            "status": "confirmed",
+            "revision": 1,
+            "body": { "summary": "the overlong local id" },
+            "extensions": {},
+        })
+        .to_string(),
+    )
+    .bind(NOW)
+    .bind(NOW)
+    .execute(&fixture.store.pool())
+    .await
+    .expect("seed the 65-byte local entry");
+    let (_dir, serve) = fixture.serve();
+    let surface = knowledge_surface(&serve, principal_admission()).await;
+    let session = connect(
+        &surface,
+        &[
+            "spoke-knowledge",
+            "spoke-knowledge-scoped",
+            "spoke-knowledge-view",
+        ],
+    )
+    .await;
+    let dialer = &*session.adapter;
+
+    let long_list = expect_ok(
+        dialer
+            .list_knowledge_entries_view(&request_scope(&long_space, None), view_l0())
+            .await,
+        "V32's 65-byte Mind list",
+    );
+    let long_prefix = format!(
+        "{}:",
+        v1(&long_space, "ke_carrier")
+            .rsplit_once(':')
+            .expect("two components")
+            .0
+    );
+    assert!(!long_list.is_empty());
+    assert!(long_list
+        .iter()
+        .all(|entry| entry.entry_id.starts_with(&long_prefix)));
+
+    for space in [&overlong_space] {
+        let reject = expect_reject(
+            dialer
+                .list_knowledge_entries_view(&request_scope(space, None), view_l0())
+                .await,
+            "V32's 256-byte Mind list",
+        );
+        assert_identity(&reject, "entry_id", "ENTRY_ID_UNENCODABLE");
+    }
+    let reject = expect_reject(
+        dialer
+            .list_knowledge_entries_view(&request_scope(SPACE, None), view_l0())
+            .await,
+        "V32's 65-byte local entry list",
+    );
+    assert_identity(&reject, "entry_id", "ENTRY_ID_UNENCODABLE");
+
+    let bare = expect_ok(
+        KnowledgeQueryPort::list_knowledge_entries(&*dialer, &request_scope(SPACE, None)).await,
+        "V32's unchanged bare list",
+    );
+    let bare_ids: Vec<&str> = bare.iter().map(|entry| entry.entry_id.as_str()).collect();
+    assert!(bare_ids.contains(&long_entry.as_str()));
+    assert!(bare_ids.contains(&CARRIER));
+    for space in [&long_space, &overlong_space] {
+        let bare = expect_reject(
+            KnowledgeQueryPort::list_knowledge_entries(&*dialer, &request_scope(space, None)).await,
+            "V32's long-collection bare list",
+        );
+        assert_eq!(bare.code, SpokeRejectCode::InternalError);
+    }
+}
+
+/// V33 over the signed responder: the character carrier, a note and a document list in v1 ASCII
+/// order, the sectionless items carry empty outlines, and the bare list still has the note and
+/// the carrier only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v33_signed_responder_list_order_and_carrier_inclusion() {
+    let fixture = Fixture::open().await;
+    sqlx::query(
+        "UPDATE knowledge_entries SET payload = json_set(payload, '$.entry_type', 'character') \
+         WHERE collection = ? AND entry_id = ?",
+    )
+    .bind(COLLECTION)
+    .bind(CARRIER)
+    .execute(&fixture.store.pool())
+    .await
+    .expect("make the carrier the character carrier");
+    sqlx::query(
+        "INSERT INTO knowledge_entries \
+         (collection, entry_id, revision, payload, created_at, updated_at) \
+         VALUES (?, 'a-note', 1, ?, ?, ?)",
+    )
+    .bind(COLLECTION)
+    .bind(
+        json!({
+            "schema_version": 1,
+            "entry_id": "a-note",
+            "entry_type": "note",
+            "canonical_name": "the first note",
+            "status": "confirmed",
+            "revision": 1,
+            "body": { "summary": "a note before the document" },
+            "extensions": {},
+        })
+        .to_string(),
+    )
+    .bind(NOW)
+    .bind(NOW)
+    .execute(&fixture.store.pool())
+    .await
+    .expect("seed the note");
+    fixture
+        .publish_document(COLLECTION, "b-doc", SHARED_BODY)
+        .await;
+    let (_dir, serve) = fixture.serve();
+    let surface = knowledge_surface(&serve, principal_admission()).await;
+    let session = connect(
+        &surface,
+        &[
+            "spoke-knowledge",
+            "spoke-knowledge-scoped",
+            "spoke-knowledge-view",
+        ],
+    )
+    .await;
+    let dialer = &*session.adapter;
+
+    let listed = expect_ok(
+        dialer
+            .list_knowledge_entries_view(&request_scope(SPACE, None), view_l1())
+            .await,
+        "V33's standard list",
+    );
+    let listed_ids: Vec<&str> = listed.iter().map(|entry| entry.entry_id.as_str()).collect();
+    assert_eq!(
+        listed_ids,
+        vec![
+            v1(SPACE, "a-note").as_str(),
+            v1(SPACE, "b-doc").as_str(),
+            v1(SPACE, CARRIER).as_str(),
+        ],
+        "sorted by v1 id, ASCII ascending"
+    );
+    let carrier = listed
+        .iter()
+        .find(|entry| entry.entry_id == v1(SPACE, CARRIER))
+        .expect("the character carrier");
+    assert_eq!(carrier.entry_type, "character");
+    assert_eq!(
+        carrier.outline.as_ref().map(|outline| outline.len()),
+        Some(0)
+    );
+    let note = listed
+        .iter()
+        .find(|entry| entry.entry_id == v1(SPACE, "a-note"))
+        .expect("the note");
+    assert_eq!(note.outline.as_ref().map(|outline| outline.len()), Some(0));
+    let document = listed
+        .iter()
+        .find(|entry| entry.entry_id == v1(SPACE, "b-doc"))
+        .expect("the document");
+    assert_eq!(
+        document.outline.as_ref().map(|outline| outline.len()),
+        Some(3)
+    );
+
+    let bare = expect_ok(
+        KnowledgeQueryPort::list_knowledge_entries(&*dialer, &request_scope(SPACE, None)).await,
+        "V33's unchanged bare list",
+    );
+    let bare_ids: Vec<&str> = bare.iter().map(|entry| entry.entry_id.as_str()).collect();
+    assert_eq!(bare_ids, vec!["a-note", CARRIER]);
 }

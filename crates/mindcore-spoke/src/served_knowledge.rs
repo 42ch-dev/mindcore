@@ -2414,6 +2414,30 @@ impl ServedLayeredRead {
 }
 
 impl MindKnowledgePort {
+    /// One collection row by id through the authorized row read, never the file-backed primary
+    /// read.
+    ///
+    /// The standard get's non-document fallback and its hidden-document check: a document that
+    /// is not among the admitted L0 cards is answered absent from its `entry_type`, without
+    /// reading or returning its document data (`standard-cohort.md` §3.5).
+    pub async fn row(&self, scope: &Scope, entry_id: &str) -> SpokeResult<KnowledgeEntry> {
+        match self.authorize(scope, &[KNOWLEDGE_READ]).await {
+            SpokeResult::Ok(_) => {}
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        }
+        self.store.get_scoped_knowledge_entry(scope, entry_id).await
+    }
+
+    /// Bring the collection's projection to its published heads for one authorized caller,
+    /// without listing the rows: the catch-up the standard get runs before reading L0 cards.
+    pub async fn ensure(&self, scope: &Scope, collection: &str) -> SpokeResult<()> {
+        let admitted = match self.authorize(scope, &[KNOWLEDGE_READ]).await {
+            SpokeResult::Ok(admitted) => admitted,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        self.ensured(&admitted, collection).await
+    }
+
     /// The collection rows without the projection catch-up.
     ///
     /// The standard list's non-document source. A Mind whose collection exceeds the storage ref

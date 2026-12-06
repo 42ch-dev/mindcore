@@ -155,8 +155,9 @@ impl Harness {
         self.publish_document(mind, ENTRY, body).await;
     }
 
-    /// Publish and project one document, then write its disclosure record.
-    async fn publish_document(&self, mind: &str, entry_id: &str, body: &str) {
+    /// Publish one document head only: no disclosure record, so the document is projected but
+    /// not admitted as an L0 card.
+    async fn publish_head_only(&self, mind: &str, entry_id: &str, body: &str) {
         let collection = knowledge_collection_of(&MindId::new(mind));
         let document = DocumentRef {
             collection: collection.clone(),
@@ -178,6 +179,12 @@ impl Harness {
             .publish(&attempt, &staged)
             .await
             .expect("a published head");
+    }
+
+    /// Publish and project one document, then write its disclosure record.
+    async fn publish_document(&self, mind: &str, entry_id: &str, body: &str) {
+        let collection = knowledge_collection_of(&MindId::new(mind));
+        self.publish_head_only(mind, entry_id, body).await;
         let mut tx = self.pool.begin().await.expect("begin the row");
         expect_ok(
             write_entry(
@@ -467,6 +474,44 @@ async fn the_standard_list_is_sorted_by_v1_id() {
         ],
         "sorted by v1 id, ASCII ascending"
     );
+}
+
+/// I1: a document with no admitted/disclosed card answers absent on every standard path, and
+/// its file-backed data is never returned; a visible document in the same collection still
+/// serves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_document_without_an_admitted_card_answers_absent() {
+    let harness = Harness::open().await;
+    harness
+        .publish_head_only(MIND, "hidden.doc", THIRD_BODY)
+        .await;
+    let scoped = harness.scoped();
+    let scope = harness.scope(MIND);
+    let hidden = v1(MIND, "hidden.doc");
+
+    let reject = expect_reject(
+        scoped.view(&scope, &hidden, view(&["l0", "l1"])).await,
+        "the hidden document get",
+    );
+    assert_eq!(reject.code, SpokeRejectCode::KnowledgeEntryNotFound);
+    assert!(reject.details.is_none(), "{reject:?}");
+
+    let listed = expect_ok(
+        scoped.list(&scope, view(&["l0", "l1"])).await,
+        "the standard list",
+    );
+    assert!(!ids(&listed).contains(&hidden.as_str()));
+    assert!(ids(&listed).contains(&v1(MIND, ENTRY).as_str()));
+    assert!(ids(&listed).contains(&v1(MIND, CARRIER_ENTRY_ID).as_str()));
+
+    // The visible document's own get still serves.
+    let served = expect_ok(
+        scoped
+            .view(&scope, &v1(MIND, ENTRY), view(&["l0", "l1"]))
+            .await,
+        "the visible document get",
+    );
+    assert_eq!(served.entry_id, v1(MIND, ENTRY));
 }
 
 /// V7: `l2` is hydration-only, refused by name after shape validity.
