@@ -124,8 +124,11 @@ those names, `MemoryReviewResponse` aliases SPOKE's `MemoryCandidatesReviewRespo
 hydration, container, history, delete, receipt and frame types are mirrored in
 `index.d.ts`; every standard `entry_id` is one opaque `string`. The addon declares no
 second runtime decoder. `bindings/node/conformance.ts` proves type-level mutual
-assignability with the types-only `@42ch/spoke-schemas` 0.20.0 package, while Rust
-generated types own runtime decode/re-encode.
+assignability with the types-only `@42ch/spoke-schemas` 0.20.0 package for the generated
+view and hydration types. It separately asserts that the `MindView` request-layer
+union is exactly `l0`/`l1`. The container, history, delete, receipt and frame mirrors
+have no generated-schema assertion; frame runtime decode/re-encode is owned by
+`mindcore-spi`, not `spoke-schemas`.
 
 Naming follows one rule: exported names, method names, argument names and the members of the
 binding's own input and record objects are `camelCase`; a SPOKE wire object keeps its field names.
@@ -181,11 +184,11 @@ them.
 - `ClientOptions`, `AuthenticatedClientOptions`, `CreateMindOptions`, `CaptureInput` and
   `RecallInput` are `#[napi(object)]` structs with the members of the interfaces above.
   `CaptureInput.content` and `RecallInput.selection` are `serde_json::Value`.
-- `MindcoreClient` holds either the plain `Arc<MindStore>` handle or the authenticated
-  principal, tenant repositories and shared port. `MindView` holds one `Mind`; an
-  authenticated client opens it through `Mind::open_authenticated` and injects one
-  `ScopedKnowledge`, while the plain path keeps `Mind::with_journal_publisher` when
-  `journalDir` is present.
+- `MindcoreClient` holds one `Arc<MindStore>`, the `CallerId` and the optional
+  journal root. An authenticated client additionally holds the principal, tenant
+  repositories and shared port. `MindView` holds one `Mind`; an authenticated client
+  opens it through `Mind::open_authenticated` and injects one `ScopedKnowledge`, while
+  the plain path keeps `Mind::with_journal_publisher` when `journalDir` is present.
 - An integer argument (`revision`, `expectedBaseRevision`) arrives as `f64` and is converted to
   `u64`; `maxItems` and `maxBytes` are whole numbers bounded by `u32::MAX`. A wire object (`entry`, `decision`) is decoded
   from `serde_json::Value` into its published type, and a response is serialized back to one.
