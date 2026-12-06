@@ -19,9 +19,10 @@ use mindcore_base::ids::MindId;
 use mindcore_knowledge::standard_id::encode as encode_id;
 use mindcore_knowledge::store::GitDocumentStore;
 use mindcore_knowledge::CanonicalCompiler;
-use mindcore_runtime::{ScopedKnowledge, SessionNegotiation};
+use mindcore_runtime::{Mind, ScopedKnowledge, SessionNegotiation};
 use mindcore_spi::knowledge::{Compiler, DocumentRef, DocumentStore, StageRequest};
 use mindcore_spoke::entry::catchup::catch_up_collection;
+use mindcore_spoke::entry::split::SplitKnowledgePort;
 use mindcore_spoke::entry::TenantRepos;
 use mindcore_spoke::{
     KnowledgeHydrationFace, KnowledgeViewFace, MindKnowledgePort, StandardKnowledgeSource,
@@ -38,7 +39,8 @@ use spoke_operations::{
 use spoke_schemas::data::knowledge_view::KnowledgeViewEntryLayersItem;
 use spoke_schemas::{
     AssembleRequest, AssembleResponse, ExtensionKey, Finding, HostCapabilityManifest,
-    KnowledgeEntry, KnowledgeViewRequest, Principal, Relation, Rule, Scope, TimelineEvent,
+    KnowledgeEntry, KnowledgeViewLayer, KnowledgeViewRequest, Principal, Relation, Rule, Scope,
+    TimelineEvent,
 };
 
 const TENANT: &str = "acme";
@@ -64,6 +66,10 @@ const THIRD_BODY: &str = "---\ncanonical_path: docs/third.md\nsummary: a third d
 # Third\n\n## alpha {#alpha kind=policy}\n\nthird alpha text\n\n\
 ## beta {#beta kind=policy}\n\nthird beta text\n";
 
+/// A gate-written document whose canonical path names its own entry id.
+const GATE_BODY: &str = "---\ncanonical_path: docs/spec.third\nsummary: a gate document\n---\n\n\
+# Third\n\n## alpha {#alpha kind=policy}\n\nthird alpha text\n";
+
 /// The v1 id for one Mind and local id (the codec is the oracle).
 fn v1(scope: &str, local: &str) -> String {
     encode_id(scope, local).expect("the fixture identity is encodable")
@@ -72,8 +78,11 @@ fn v1(scope: &str, local: &str) -> String {
 struct Harness {
     _dir: TempDir,
     pool: SqlitePool,
+    mind_store: MindStore,
     store: Arc<GitDocumentStore>,
     port: Arc<MindKnowledgePort>,
+    authorities: Arc<TenantAuthorities>,
+    repos: Arc<TenantRepos>,
 }
 
 impl Harness {
@@ -103,15 +112,18 @@ impl Harness {
         let routed = Arc::new(RoutedKnowledgeStore::new(Arc::clone(&authorities)));
         let port = Arc::new(MindKnowledgePort::new(
             Arc::clone(&authorities),
-            repos,
+            Arc::clone(&repos),
             routed.clone(),
             routed,
         ));
         let harness = Self {
             _dir: dir,
             pool: mind_store.pool(),
+            mind_store,
             store,
             port,
+            authorities,
+            repos,
         };
         harness.create_mind(MIND).await;
         harness
@@ -293,6 +305,20 @@ impl Harness {
     fn principal(&self) -> Principal {
         serde_json::from_value(json!({ "principal_id": OWNER, "extensions": {} }))
             .expect("principal JSON")
+    }
+
+    /// The in-process facade over this harness's Mind, handed the harness's scoped entry.
+    async fn mind(&self, scoped: Arc<ScopedKnowledge>) -> Mind {
+        let principal: Principal = serde_json::from_value(json!({
+            "principal_id": OWNER,
+            "extensions": { "mindcore": { "tenant": TENANT } }
+        }))
+        .expect("the tenant-bound principal");
+        expect_ok(
+            Mind::open_authenticated(&self.mind_store, principal, MIND, &self.repos).await,
+            "the authenticated Mind",
+        )
+        .with_scoped_knowledge(scoped)
     }
 }
 
@@ -1587,4 +1613,184 @@ impl HostManifestPort for MinimalBaseline {
     ) -> SpokeResult<Vec<HostCapabilityManifest>> {
         unserved("peer manifests")
     }
+}
+
+/// The document entry a gate put submits: the write address rides in the `mindcore` namespace.
+fn gate_document_entry(entry_id: &str, request_id: &str, document: Option<&str>) -> KnowledgeEntry {
+    let mut host = serde_json::Map::new();
+    host.insert("request_id".to_owned(), json!(request_id));
+    if let Some(document) = document {
+        host.insert("document".to_owned(), json!(document));
+    }
+    serde_json::from_value(json!({
+        "schema_version": 1,
+        "entry_id": entry_id,
+        "entry_type": "spec",
+        "canonical_name": entry_id,
+        "status": "confirmed",
+        "body": {},
+        "extensions": { "mindcore": Value::Object(host) },
+    }))
+    .expect("the document entry matches the schema")
+}
+
+fn assert_not_authorized<T: std::fmt::Debug>(result: SpokeResult<T>) {
+    match result {
+        SpokeResult::Reject(reject) => {
+            assert_eq!(reject.code, SpokeRejectCode::NotAuthorized);
+            assert!(
+                reject.details.is_none(),
+                "the fixed refusal carries no details"
+            );
+        }
+        SpokeResult::Ok(value) => panic!("an unauthenticated Mind served {value:?}"),
+    }
+}
+
+/// The eight facade methods run on the Mind the handle opened: view, list and hydration of the
+/// standard face, then the retained container, history, delete and receipt, each delegating to
+/// the same `ScopedKnowledge` entry the SPOKE tool handler calls. A handle opened without an
+/// authenticated composition answers the fixed `NOT_AUTHORIZED` before any read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_mind_facade_serves_the_scoped_surface_from_its_own_scope() {
+    let harness = Harness::open().await;
+    let scoped = Arc::new(harness.scoped());
+    let mind = harness.mind(Arc::clone(&scoped)).await;
+    let doc = v1(MIND, ENTRY);
+    let sections = compiled_sections(BODY);
+
+    let view = expect_ok(
+        mind.knowledge_view(&doc, vec![KnowledgeViewLayer::L0, KnowledgeViewLayer::L1])
+            .await,
+        "the facade standard view",
+    );
+    assert_eq!(view.entry_id, doc);
+    let outline = view.outline.expect("the l1 outline");
+    assert_eq!(outline.len(), sections.len(), "one handle per section");
+
+    let hydrated = expect_ok(
+        mind.knowledge_hydrate(outline).await,
+        "the facade hydration",
+    );
+    assert_eq!(hydrated.spans.len(), sections.len());
+    for (span, (_, text)) in hydrated.spans.iter().zip(sections.iter()) {
+        assert_eq!(&span.text, text, "the pinned section text");
+    }
+
+    let listed = expect_ok(
+        mind.knowledge_view_list(vec![KnowledgeViewLayer::L0]).await,
+        "the facade standard list",
+    );
+    assert_eq!(
+        ids(&listed),
+        vec![v1(MIND, CARRIER_ENTRY_ID).as_str(), doc.as_str()]
+    );
+
+    let container = expect_ok(
+        mind.knowledge_container_view(None, "docs", vec!["l0".to_owned(), "l1".to_owned()], None)
+            .await,
+        "the facade container view",
+    );
+    assert_eq!(container["layers"], json!(["l0", "l1"]));
+    assert!(
+        container["children"]
+            .as_array()
+            .expect("the l1 children")
+            .iter()
+            .any(|child| child["canonical_path"] == json!("docs/cohort.md")),
+        "the document is a child of its container"
+    );
+
+    let collection = knowledge_collection_of(&MindId::new(MIND));
+    let document = DocumentRef {
+        collection: collection.clone(),
+        entry_id: ENTRY.to_owned(),
+    };
+    let history = expect_ok(
+        mind.knowledge_history_get(&document, 1).await,
+        "the facade history read",
+    );
+    assert_eq!(history["revision"], json!(1));
+    assert_eq!(history["entity_id"], json!(ENTRY));
+    assert!(
+        history["bytes"]
+            .as_str()
+            .expect("the replayed bytes")
+            .contains("first alpha text"),
+        "the first version's bytes"
+    );
+
+    expect_ok(
+        mindcore_spoke::entry::activation::activate(&harness.pool).await,
+        "the tenant's knowledge claims",
+    );
+    let routed = Arc::new(RoutedKnowledgeStore::new(Arc::clone(&harness.authorities)));
+    let gate_port = MindKnowledgePort::new(
+        Arc::clone(&harness.authorities),
+        Arc::clone(&harness.repos),
+        Arc::new(SplitKnowledgePort::new(
+            Arc::clone(&harness.authorities),
+            routed.clone(),
+            Arc::clone(&harness.repos),
+        )),
+        routed,
+    );
+    expect_ok(
+        gate_port
+            .put_scoped_knowledge_entry(
+                &harness.scope(MIND),
+                gate_document_entry("spec.third", "gate-create", Some(GATE_BODY)),
+                None,
+            )
+            .await,
+        "a document put through the write gate",
+    );
+    let third = DocumentRef {
+        collection,
+        entry_id: "spec.third".to_owned(),
+    };
+    let deleted = expect_ok(
+        mind.knowledge_delete_document(&third, "facade-delete")
+            .await,
+        "the facade delete",
+    );
+    let tombstone = deleted.to_value();
+    assert_eq!(tombstone["status"], json!("deleted"));
+    assert_eq!(tombstone["entry_id"], json!("spec.third"));
+
+    let receipt = expect_ok(
+        mind.knowledge_write_receipt("facade-delete", None).await,
+        "the facade receipt",
+    );
+    assert_eq!(receipt["request_id"], json!("facade-delete"));
+    assert_eq!(receipt["state"], json!("committed"));
+}
+
+#[tokio::test]
+async fn an_unauthenticated_mind_refuses_every_facade_method_without_details() {
+    let harness = Harness::open_empty().await;
+    let caller = CallerId::new(OWNER);
+    let mind = expect_ok(
+        Mind::open(&harness.mind_store, &caller, &MindId::new(MIND)).await,
+        "the registry handle",
+    );
+    let document = DocumentRef {
+        collection: knowledge_collection_of(&MindId::new(MIND)),
+        entry_id: ENTRY.to_owned(),
+    };
+
+    assert_not_authorized(
+        mind.knowledge_view(&v1(MIND, ENTRY), vec![KnowledgeViewLayer::L0])
+            .await,
+    );
+    assert_not_authorized(mind.knowledge_view_list(vec![KnowledgeViewLayer::L0]).await);
+    assert_not_authorized(mind.knowledge_hydrate(Vec::new()).await);
+    assert_not_authorized(
+        mind.knowledge_container_view(None, "docs", vec!["l0".to_owned()], None)
+            .await,
+    );
+    assert_not_authorized(mind.knowledge_history_get(&document, 1).await);
+    assert_not_authorized(mind.knowledge_delete_document(&document, "r1").await);
+    assert_not_authorized(mind.knowledge_write_receipt("r1", None).await);
+    assert_not_authorized(mind.assemble_frame(json!({})).await);
 }

@@ -3171,6 +3171,11 @@ mod frame_refusal {
             tool_frame,
             "the tool answers the in-process frame"
         );
+        let facade_frame = ok(handle.assemble_frame(tool_arguments.clone()).await);
+        assert_eq!(
+            facade_frame, tool_frame,
+            "the Mind facade answers the tool frame"
+        );
 
         tool_arguments["host_ext"] = json!({ "correlation_id": "frame-parity" });
         let with_ext = ok(mindcore_runtime::frame_tool::assemble(

@@ -14,12 +14,14 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use async_trait::async_trait;
 use serde::Serialize;
+use serde_json::{json, Value};
 
 use mindcore_knowledge::standard_id::{decode, encode, Error as IdError};
-use mindcore_spi::knowledge::SectionHandle;
+use mindcore_spi::knowledge::{DocumentRef, SectionHandle};
 use mindcore_spoke::{
-    document_entry, layer_refusal, retired_primary_carrier, view_request_refusal,
-    MindKnowledgePort, StandardKnowledgeSource, DOCUMENT_TYPE,
+    carrier, document_entry, layer_refusal, retired_primary_carrier, view_request_refusal,
+    ContainerCursor, DeletedDocument, MindHistoryReads, MindKnowledgePort, StandardKnowledgeSource,
+    DOCUMENT_TYPE,
 };
 use mindcore_sqlite::bound_caller;
 use spoke_connect::core::{negotiated_capabilities, CAPABILITY_SPOKE_KNOWLEDGE_VIEW};
@@ -356,6 +358,105 @@ impl ScopedKnowledge {
                 None,
             ),
         }
+    }
+
+    /// The retained M24 container read: one admitted scope's bounded L0 card and L1 child
+    /// navigation, answered as the tool's wire value. The one derivation is `carrier`'s; this
+    /// method is the entry the SPOKE handler and the in-process facade share.
+    pub async fn container(
+        &self,
+        scope: &Scope,
+        collection: Option<&str>,
+        path: &str,
+        layers: &[String],
+        after: Option<&ContainerCursor>,
+    ) -> SpokeResult<Value> {
+        carrier::read_container_view(&self.port, scope, collection, path, layers, after).await
+    }
+
+    /// The retained M24 history read: one document version inside the admitted read set, answered
+    /// as the tool's wire value. The reader is built over the port's own authority root and
+    /// document-store cache, so history has no second pair to read across.
+    pub async fn history(
+        &self,
+        principal: &Principal,
+        scope: &Scope,
+        document: &DocumentRef,
+        revision: u64,
+    ) -> SpokeResult<Value> {
+        let Some(repos) = self.port.repos() else {
+            return spoke_reject(
+                SpokeRejectCode::InternalError,
+                "the served history face was built over a document-store cache of another authority root",
+                None,
+            );
+        };
+        let history = MindHistoryReads::new(Arc::clone(self.port.authorities()), Arc::clone(repos));
+        let revision = match history.history(principal, scope, document, revision).await {
+            SpokeResult::Ok(revision) => revision,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let bytes = match String::from_utf8(revision.bytes) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                return spoke_reject(
+                    SpokeRejectCode::InternalError,
+                    "the replayed document is not UTF-8",
+                    None,
+                )
+            }
+        };
+        SpokeResult::Ok(json!({
+            "entity_id": document.entry_id,
+            "entity_kind": "knowledge_entry",
+            "collection": document.collection,
+            "revision": revision.version.version,
+            "deleted": revision.deleted,
+            "bytes": bytes,
+        }))
+    }
+
+    /// The retained M24 delete: the write gate's own steps, answering the tombstone projection.
+    pub async fn delete(
+        &self,
+        scope: &Scope,
+        document: &DocumentRef,
+        request_id: &str,
+    ) -> SpokeResult<DeletedDocument> {
+        self.port.delete_document(scope, document, request_id).await
+    }
+
+    /// The retained M24 receipt lookup, answered as the tool's wire value: the decider's state,
+    /// the outcomes it recorded and the caller's own digest when one was declared.
+    pub async fn write_receipt(
+        &self,
+        scope: &Scope,
+        request_id: &str,
+        digest: Option<&str>,
+    ) -> SpokeResult<Value> {
+        let answer = match self.port.write_receipt(scope, request_id, digest).await {
+            SpokeResult::Ok(answer) => answer,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        let (state, outcomes) = match answer.receipt {
+            mindcore_spoke::entry::receipt::Receipt::Committed(outcomes) => ("committed", outcomes),
+            mindcore_spoke::entry::receipt::Receipt::Incomplete(outcomes) => {
+                ("incomplete", outcomes)
+            }
+            mindcore_spoke::entry::receipt::Receipt::InFlight => ("in_flight", Vec::new()),
+            mindcore_spoke::entry::receipt::Receipt::Unknown => ("unknown", Vec::new()),
+        };
+        let mut result = json!({
+            "request_id": request_id,
+            "state": state,
+            "outcomes": outcomes,
+        });
+        // The digest is the caller's own request identity, not a decider result: an omitted one
+        // is absent from the answer, never a null that the schema cannot admit.
+        if let Some(digest) = digest {
+            result["digest"] = json!(digest);
+        }
+        SpokeResult::Ok(result)
     }
 
     /// One entry's standard preparation: its v1 identity and, for an entry without sections, the
