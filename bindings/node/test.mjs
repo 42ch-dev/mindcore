@@ -535,21 +535,25 @@ describe('the scoped binding face', () => {
       },
     );
 
-    // The shared container order: an unnamed path answers before any layer is parsed.
+    // The container selection belongs to the facade's wire adapter, after admission: an
+    // unauthenticated handle answers the facade refusal before any path or layer is parsed.
     await assert.rejects(
       () => mind.knowledgeContainerView({ path: '', layers: ['l2'] }),
       (error) => {
         assert.ok(error instanceof MindcoreError);
-        assert.equal(error.code, 'INVALID_INPUT');
-        assert.match(error.message, /container path/);
+        assert.equal(error.code, 'NOT_AUTHORIZED');
+        assert.equal(error.details, undefined);
         return true;
       },
     );
+
+    // An unknown member is still the binding's own shape refusal, before any facade call.
     await assert.rejects(
-      () => mind.knowledgeContainerView({ path: '/a', layers: ['l2'] }),
+      () => mind.knowledgeContainerView({ path: '/a', layers: ['l0'], scope_id: 'another-mind' }),
       (error) => {
         assert.ok(error instanceof MindcoreError);
         assert.equal(error.code, 'INVALID_INPUT');
+        assert.match(error.message, /scope_id/);
         return true;
       },
     );

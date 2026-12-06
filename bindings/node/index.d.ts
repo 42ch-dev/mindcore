@@ -353,8 +353,9 @@ export interface ProcedureHandle {
 }
 
 /**
- * One soft procedure as the frame carries it. A packed procedure's body is its section text; the
- * oversized descriptor carries `body: null` and a complete pinned handle instead.
+ * One packed soft procedure as the frame carries it: its `m1_proc` slot, whose body is the
+ * section text. An oversized procedure is not a `FrameProcedure` element; its descriptor is a
+ * JSON string in `completeness_flags.truncated`.
  */
 export interface FrameProcedure {
   collection: string;
@@ -363,8 +364,8 @@ export interface FrameProcedure {
   kind: string;
   position: number;
   byte_size: number;
-  oversized: boolean;
-  body: string | object | null;
+  oversized: false;
+  body: string;
   handle: ProcedureHandle;
 }
 

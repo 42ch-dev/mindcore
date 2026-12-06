@@ -37,8 +37,9 @@ export type HydrateResponseConformance = Assert<
 >;
 
 // The frame declarations mirror mindcore-spi's producers, which have no generated SPOKE
-// counterpart: a section rule and a packed procedure carry their section text, an anchored fact
-// carries its structured payload, and the oversized procedure descriptor carries `null`.
+// counterpart: a section rule carries its section text or an anchored fact's structured payload,
+// and a packed procedure carries its section text. An oversized procedure is not a
+// `FrameProcedure` item: its descriptor is a JSON string in `completeness_flags.truncated`.
 
 export const textRule: FrameRule = {
   collection: 'mind:a',
@@ -78,8 +79,7 @@ export const packedProcedure: FrameProcedure = {
   handle: procedureHandle,
 };
 
-export const oversizedProcedure: FrameProcedure = {
-  ...packedProcedure,
-  oversized: true,
-  body: null,
-};
+type ProcedureBody = FrameProcedure['body'];
+type ProcedureOversized = FrameProcedure['oversized'];
+export type ProcedureBodyConformance = Assert<Equal<ProcedureBody, string>>;
+export type ProcedureOversizedConformance = Assert<Equal<ProcedureOversized, false>>;

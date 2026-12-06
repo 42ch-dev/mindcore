@@ -705,6 +705,27 @@ impl Mind {
             .await
     }
 
+    /// The wire spelling of the container read: the raw layer tokens and the tool's wire value.
+    ///
+    /// This is a wire adapter, not a second semantic face: it runs [`Mind::knowledge_container_view`]'s
+    /// own scope resolution and delegates the one selection, path-first validation and derivation
+    /// to [`ScopedKnowledge::container_wire`]. It constructs no admission and clones no selection.
+    pub async fn knowledge_container_view_wire(
+        &self,
+        collection: Option<&str>,
+        path: &str,
+        layers: &[String],
+        after: Option<ContainerAfter>,
+    ) -> SpokeResult<Value> {
+        let (scoped, _, scope) = match self.scoped_scope() {
+            SpokeResult::Ok(value) => value,
+            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
+        };
+        scoped
+            .container_wire(&scope, collection, path, layers, after)
+            .await
+    }
+
     /// One document version inside the handle's admitted read set, as the tool's wire value. The
     /// opened Mind's bound scope is the only identity; no principal is supplied beside it.
     pub async fn knowledge_history_get(

@@ -34,7 +34,6 @@ use mindcore_runtime::minds::{self, CreateMind, Mind as MindRow, MindStatus};
 use mindcore_runtime::scoped_read::{write_receipt_value, ContainerAfter};
 use mindcore_runtime::{journal_dir, Capture, Mind, Recall, ScopedKnowledge, SessionNegotiation};
 use mindcore_spi::knowledge::DocumentRef;
-use mindcore_spoke::carrier;
 use mindcore_spoke::entry::split::SplitKnowledgePort;
 use mindcore_spoke::entry::TenantRepos;
 use mindcore_spoke::{MemoryAdapter, MemoryStage, MindKnowledgePort, ScopedKnowledgeBoundary};
@@ -1036,20 +1035,6 @@ struct ContainerViewInput {
     after: Option<ContainerAfter>,
 }
 
-impl ContainerViewInput {
-    /// The requested layers through the shared wire rules, in the wire's order: an unnamed path
-    /// is refused before any layer is parsed, so a request wrong twice keeps the original refusal.
-    fn requested_layers(&self) -> SpokeResult<Vec<carrier::ViewLayer>> {
-        if let Err(reject) = carrier::container_path(&self.path) {
-            return SpokeResult::Reject(reject);
-        }
-        match carrier::container_layers(&self.layers) {
-            Ok(layers) => SpokeResult::Ok(layers),
-            Err(reject) => SpokeResult::Reject(reject),
-        }
-    }
-}
-
 /// One qualified history read: a document and the exact revision to replay.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1112,33 +1097,25 @@ pub async fn mind_knowledge_hydrate(view: &MindView, handles: Value) -> Value {
     settle(view.mind.knowledge_hydrate(handles).await)
 }
 
-/// The retained container read: the Mind's primary collection unless one is named.
+/// The retained container read: the Mind's primary collection unless one is named. The raw wire
+/// layers cross as they arrived; the Mind's wire adapter runs the one shared selection and
+/// derivation, so the binding neither validates nor rewrites them.
 #[napi]
 pub async fn mind_knowledge_container_view(view: &MindView, input: Value) -> Value {
     let input: ContainerViewInput = match decode_input(input, "input") {
         SpokeResult::Ok(input) => input,
         SpokeResult::Reject(reject) => return settle::<Value>(SpokeResult::Reject(reject)),
     };
-    let layers = match input.requested_layers() {
-        SpokeResult::Ok(layers) => layers,
-        SpokeResult::Reject(reject) => return settle::<Value>(SpokeResult::Reject(reject)),
-    };
-    let settled = match view
-        .mind
-        .knowledge_container_view(
-            input.collection.as_deref(),
-            &input.path,
-            layers.clone(),
-            input.after,
-        )
-        .await
-    {
-        SpokeResult::Ok(container) => {
-            SpokeResult::Ok(carrier::container_value(&layers, &container))
-        }
-        SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
-    };
-    settle(settled)
+    settle(
+        view.mind
+            .knowledge_container_view_wire(
+                input.collection.as_deref(),
+                &input.path,
+                &input.layers,
+                input.after,
+            )
+            .await,
+    )
 }
 
 /// Replay one document version inside this Mind's admitted read set.
@@ -1515,11 +1492,11 @@ fn create_concurrently(level: &Path) {
 #[cfg(test)]
 mod tests {
     use super::{
-        absolute, client_create_mind, durable_root, knowledge_entry, occurred_at,
-        open_authenticated_client, optional_budget, optional_revision, path_fault, review_decision,
-        settle, store_open_details, store_path_fault, store_path_refusal, whole_budget,
-        whole_number, AuthenticatedClientOptions, ClientResult, CreateMindOptions, MindId,
-        MindResult, MindView, MindcoreClient, SpokeResult, Value, BINDING_DEFECT,
+        absolute, client_create_mind, durable_root, knowledge_entry, mind_knowledge_container_view,
+        occurred_at, open_authenticated_client, optional_budget, optional_revision, path_fault,
+        review_decision, settle, store_open_details, store_path_fault, store_path_refusal,
+        whole_budget, whole_number, AuthenticatedClientOptions, ClientResult, CreateMindOptions,
+        MindId, MindResult, MindView, MindcoreClient, SpokeResult, Value, BINDING_DEFECT,
         CREATE_CONCURRENTLY, INJECT_SYNC_FAILURE, OPEN_FAILURE, SYNC_ATTEMPTS,
     };
     use serde_json::json;
@@ -2326,52 +2303,123 @@ mod tests {
         }
     }
 
-    /// The container request keeps the wire's refusal order: an unnamed path answers before any
-    /// layer is parsed, so a request that is wrong twice keeps the original refusal.
-    #[test]
-    fn an_empty_container_path_is_refused_before_its_layers() {
-        use super::ContainerViewInput;
-        use spoke_operations::{SpokeRejectCode, SpokeResult};
+    /// The native container export runs the wire selection once: path before layers, the first
+    /// invalid token, first-seen dedup and the layer-shaped wire value. The binding forwards the
+    /// raw tokens; the one selection lives beneath the facade's wire adapter.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_container_export_keeps_the_wire_selection() {
+        use mindcore_sqlite::minds::knowledge_collection_of;
 
-        let unnamed = ContainerViewInput {
-            path: String::new(),
-            layers: vec!["l2".to_string()],
-            collection: None,
-            after: None,
+        let dir = tempfile::TempDir::new().expect("a scratch authority root");
+        let client = answered(
+            open_authenticated_client(AuthenticatedClientOptions {
+                authority_root: dir.path().join("authority").display().to_string(),
+                caller_id: OWNER.to_string(),
+                tenant: TENANT.to_string(),
+                journal_dir: None,
+            })
+            .await,
+        );
+        let view = created(
+            client_create_mind(
+                &client,
+                Some(CreateMindOptions {
+                    id: Some(MIND_A.to_string()),
+                    display_name: None,
+                }),
+            )
+            .await,
+        );
+        gate_document(&client, MIND_A, ENTRY, BODY_A, "gate-container").await;
+        // Project the gate write, as the fixture does before a container read: the card the
+        // container traverses is the compiled projection, not the raw head.
+        let collection = knowledge_collection_of(&MindId::new(MIND_A));
+        let store = match client
+            .authenticated
+            .as_ref()
+            .expect("the client was opened authenticated")
+            .repos
+            .for_tenant(TENANT)
+            .await
+        {
+            SpokeResult::Ok(store) => store,
+            SpokeResult::Reject(reject) => panic!("the tenant repository: {reject:?}"),
         };
-        match unnamed.requested_layers() {
-            SpokeResult::Reject(reject) => {
-                assert_eq!(reject.code, SpokeRejectCode::InvalidInput);
-                assert!(
-                    reject.message.contains("container path"),
-                    "the path refusal wins: {}",
-                    reject.message
-                );
-            }
-            SpokeResult::Ok(_) => panic!("an unnamed container path is refused"),
+        match mindcore_spoke::entry::catchup::catch_up_collection(
+            &client.store.pool(),
+            store.as_ref(),
+            &collection,
+        )
+        .await
+        {
+            SpokeResult::Ok(_) => {}
+            SpokeResult::Reject(reject) => panic!("the projection walk: {reject:?}"),
         }
 
-        let leaf_only = ContainerViewInput {
-            path: "/a".to_string(),
-            layers: vec!["l2".to_string()],
-            collection: None,
-            after: None,
-        };
-        assert!(matches!(
-            leaf_only.requested_layers(),
-            SpokeResult::Reject(reject) if reject.code == SpokeRejectCode::InvalidInput
-        ));
+        // A request wrong twice keeps the original empty-path refusal.
+        let combined =
+            mind_knowledge_container_view(&view, json!({ "path": "", "layers": ["l2"] })).await;
+        let (code, details) = refused(&combined);
+        assert_eq!(code, "INVALID_INPUT");
+        assert_eq!(
+            combined["message"],
+            json!("read_container_view requires a container path")
+        );
+        assert!(details.is_null(), "{combined}");
 
-        let layered = ContainerViewInput {
-            path: "/a".to_string(),
-            layers: vec!["l0".to_string(), "l1".to_string()],
-            collection: None,
-            after: None,
-        };
-        assert!(matches!(
-            layered.requested_layers(),
-            SpokeResult::Ok(layers) if layers.len() == 2
-        ));
+        // l2 is refused by the one selection rule.
+        let leaf =
+            mind_knowledge_container_view(&view, json!({ "path": "docs", "layers": ["l2"] })).await;
+        let (code, details) = refused(&leaf);
+        assert_eq!(code, "INVALID_INPUT");
+        assert_eq!(details["reason"], json!("VIEW_LAYER_UNSUPPORTED"));
+        assert!(
+            leaf["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("l0 and l1 only")),
+            "{leaf}"
+        );
+
+        // The first invalid token wins over a later one.
+        let first =
+            mind_knowledge_container_view(&view, json!({ "path": "docs", "layers": ["l3", "l2"] }))
+                .await;
+        let (code, details) = refused(&first);
+        assert_eq!(code, "INVALID_INPUT");
+        assert_eq!(details["reason"], json!("VIEW_LAYER_UNSUPPORTED"));
+        assert!(
+            first["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("not l3")),
+            "the first invalid token wins: {first}"
+        );
+
+        // Duplicates collapse in first-seen order, and the wire value carries exactly the
+        // requested layers.
+        let value = ok_value(
+            mind_knowledge_container_view(
+                &view,
+                json!({ "path": "docs", "layers": ["l1", "l0", "l1"] }),
+            )
+            .await,
+        );
+        assert_eq!(value["layers"], json!(["l1", "l0"]), "{value}");
+        assert_eq!(value["card"]["canonical_path"], json!("docs"));
+        assert!(
+            value["children"]
+                .as_array()
+                .expect("the container children")
+                .iter()
+                .any(|child| child["canonical_path"] == json!("docs/spec.doc")),
+            "{value}"
+        );
+
+        let card_only = ok_value(
+            mind_knowledge_container_view(&view, json!({ "path": "docs", "layers": ["l0"] })).await,
+        );
+        assert_eq!(card_only["layers"], json!(["l0"]));
+        assert_eq!(card_only["card"]["canonical_path"], json!("docs"));
+        assert!(card_only.get("children").is_none());
     }
 
     /// One client opened with the host-trusted authority root, its caller and its tenant.
