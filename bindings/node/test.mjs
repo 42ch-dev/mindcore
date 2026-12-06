@@ -20,6 +20,7 @@ import { fileURLToPath } from 'node:url';
 import { after, describe, it } from 'node:test';
 
 import { MindView, MindcoreClient, MindcoreError } from './index.js';
+import { openFixture, readParityFixture, runParityVector } from './parity.mjs';
 
 const require = createRequire(import.meta.url);
 
@@ -644,6 +645,76 @@ describe('the scoped binding face', () => {
     );
     assert.equal(checked.status, 0, `${checked.stdout}${checked.stderr}`);
   });
+
+  it('pins the generated package runtime surface as types only', async () => {
+    // V1-V4/V21 runtime decode/re-encode needs a runtime decoder, and the pinned
+    // `@42ch/spoke-schemas` 0.20.0 ships none: `dist/index.js` exports only `__esModule` and
+    // `dist/index.mjs` is empty. The Slice 2 assignment makes that absence a NEEDS_CONTEXT
+    // condition, so no hand-written parser stands in for it; this check keeps the gap visible
+    // and fails as soon as the package grows a runtime surface the round trips can use.
+    const generated = await import('@42ch/spoke-schemas');
+    assert.deepEqual(
+      Object.keys(generated),
+      [],
+      'the pinned package ships no runtime export for generated-type decode/re-encode',
+    );
+  });
+});
+
+/**
+ * The shared M25 parity fixture on the binding form: one freshly seeded tenant per vector, the
+ * fixture's tokens, preludes and expectations, and every operation through the authenticated
+ * binding. The Rust harness drives the in-process and SPOKE forms over the same file.
+ */
+describe('the M25 parity fixture on the binding form', () => {
+  const spec = readParityFixture();
+
+  it('declares the documented format and all twenty vectors', () => {
+    assert.equal(spec.format, 'mindcore.parity.v1');
+    assert.deepEqual(
+      spec.vectors.map((vector) => vector.id),
+      Array.from({ length: 20 }, (_, index) => `P${index + 1}`),
+      'the fixture declares P1-P20 in order',
+    );
+    assert.equal(spec.execution.mode, 'fresh-fixture-per-vector');
+    assert.equal(spec.execution.file_order, 'declaration order only; no state crosses vectors');
+    assert.ok(spec.documents.length >= 6, 'the declared document state is present');
+    assert.equal(spec.seed.construction.length, 8);
+  });
+
+  it('reproduces the declared seed state on a fresh tenant', async () => {
+    const fixture = await openFixture(spec);
+    try {
+      // `openFixture` asserts the carrier, owner grant, foreign grant, shared admission,
+      // reflection state and every document head; this test keeps the state visible.
+      for (const document of spec.documents) {
+        const collection =
+          document.collection === 'shared'
+            ? spec.shared_collection
+            : `mind:${spec.minds[document.mind]}`;
+        assert.equal(
+          fixture.repository.version(collection, document.entry_id),
+          1,
+          `${collection}/${document.entry_id} is seeded at revision 1`,
+        );
+      }
+      assert.equal(fixture.heads.size, spec.documents.length);
+    } finally {
+      fixture.close();
+    }
+  });
+
+  for (const vector of spec.vectors) {
+    it(`${vector.id}: ${vector.title}`, async () => {
+      const runs = await runParityVector(spec, vector.id);
+      const answers = runs.get(vector.id).answers;
+      assert.equal(
+        answers.length,
+        vector.steps.length,
+        `${vector.id} ran every declared step on the binding form`,
+      );
+    });
+  }
 });
 
 /** The compiler and the generated package this package's conformance check reads, when installed. */
