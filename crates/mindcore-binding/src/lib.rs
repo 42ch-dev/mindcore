@@ -2389,6 +2389,10 @@ mod tests {
 # Other\n\n## alpha {#alpha kind=policy}\n\nfirst other text\n\n\
 ## beta {#beta kind=policy}\n\nfirst other beta\n\n\
 ## gamma {#gamma kind=policy}\n\nfirst other gamma\n";
+    const FRAME_BODY: &str =
+        "---\ncanonical_path: docs/spec.frame\nsummary: the frame document\n---\n\n\
+# Frame\n\n## Rule {#rule kind=rule}\n\nKeep this.\n\n\
+## Procedure {#procedure kind=procedure}\n\nFollow the frame procedure.\n";
     const GATE_BODY: &str =
         "---\ncanonical_path: docs/spec.third\nsummary: the gate document\n---\n\n\
 # Third\n\n## alpha {#alpha kind=policy}\n\nthird alpha text\n\n\
@@ -2415,6 +2419,10 @@ mod tests {
 
     fn refused(result: &Value) -> (String, Value) {
         assert_eq!(result["ok"], json!(false), "{result}");
+        assert!(
+            result.get("value").is_none(),
+            "a refusal carries no value: {result}"
+        );
         (
             result["code"].as_str().expect("a refusal code").to_string(),
             result["details"].clone(),
@@ -2626,8 +2634,14 @@ mod tests {
             }),
         )
         .await;
-        assert_eq!(refused(&cross).0, "NOT_FOUND", "{cross}");
+        let (code, details) = refused(&cross);
+        assert_eq!(code, "NOT_FOUND", "{cross}");
+        assert!(
+            details.is_null(),
+            "the not-found refusal carries no details"
+        );
 
+        gate_document(&client, MIND_A, "spec.frame", FRAME_BODY, "gate-frame").await;
         let frame = ok_value(
             super::mind_assemble_frame(
                 &view_a,
@@ -2651,6 +2665,29 @@ mod tests {
         );
         assert!(frame["m0"].is_string(), "the frame carries its M0 slot");
         assert_eq!(frame["host_ext_keys"], json!([]));
+        let rules = frame["m1"].as_array().expect("the hard part");
+        let rule = rules
+            .iter()
+            .find(|rule| rule["section_id"] == json!("rule"))
+            .expect("the admitted rule body");
+        assert!(
+            rule["body"]
+                .as_str()
+                .is_some_and(|body| body.contains("Keep this.")),
+            "a section rule's body is its text: {frame}"
+        );
+        let procedures = frame["m1_proc"].as_array().expect("the soft part");
+        let procedure = procedures
+            .iter()
+            .find(|procedure| procedure["section_id"] == json!("procedure"))
+            .expect("the packed procedure");
+        assert!(
+            procedure["body"]
+                .as_str()
+                .is_some_and(|body| body.contains("Follow the frame procedure.")),
+            "a packed procedure's body is its text: {frame}"
+        );
+        assert_eq!(procedure["oversized"], json!(false));
 
         // A gate-written document, then its delete and committed receipt: the write gate owns
         // the tombstone, and the open (not this fixture) activated the tenant's claims.

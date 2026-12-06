@@ -329,13 +329,16 @@ export interface FrameWatermark {
   now: string;
 }
 
-/** One hard rule the frame carries. */
+/**
+ * One hard rule the frame carries. A section rule's body is the section text; an anchored fact's
+ * body is its structured payload.
+ */
 export interface FrameRule {
   collection: string;
   entry_id: string;
   section_id: string | null;
   kind: string;
-  body: object;
+  body: string | object;
 }
 
 /** One soft procedure's pinned hydration handle. */
@@ -349,7 +352,10 @@ export interface ProcedureHandle {
   span_digest: string;
 }
 
-/** One soft procedure as the frame carries it. */
+/**
+ * One soft procedure as the frame carries it. A packed procedure's body is its section text; the
+ * oversized descriptor carries `body: null` and a complete pinned handle instead.
+ */
 export interface FrameProcedure {
   collection: string;
   entry_id: string;
@@ -358,7 +364,7 @@ export interface FrameProcedure {
   position: number;
   byte_size: number;
   oversized: boolean;
-  body: object | null;
+  body: string | object | null;
   handle: ProcedureHandle;
 }
 
