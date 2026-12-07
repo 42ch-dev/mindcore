@@ -396,17 +396,8 @@ fn write_tree_node(
         .map_err(provider_failed)
 }
 
-/// A process-global tally of the object reads the store performs, so a cost claim can be
-/// asserted rather than argued.
-///
-/// The counters sit on the only four functions that reach an object: `read_document` (blob
-/// bytes and the trees above them), `read_trailers` (one commit), `read_attribution` (one
-/// commit's message), and `first_parent` (one commit's parent link). Reset, run an operation,
-/// read the tally.
-///
-/// Compiled in every build — an integration test links this crate as an ordinary dependency, so
-/// `cfg(test)` would hide the counter from it. Outside a test nothing reads the tally, so the
-/// three relaxed increments are the whole cost.
+// The public documentation for this tally lives on its re-export in `store`, so the two pages
+// cannot disagree; this module stays undocumented on purpose.
 pub mod reads {
     use std::sync::atomic::{AtomicUsize, Ordering};
 

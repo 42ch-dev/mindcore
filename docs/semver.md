@@ -75,17 +75,22 @@ via `sqlx::migrate!`.
   path.
 - **First upload, then immutable.** The first upload to crates.io closed the
   pre-release window: its migration set is the published one and the rules
-  above hold from there — a prerelease tag locks the shipped set too, because
-  the release PR writes the lock. An upload does not move the *API* baseline:
-  that baseline is the latest stable `v*` tag, so an alpha upload claims no
-  compatible API.
+  above hold from there. A prerelease is Git-only and never uploads, but the
+  merged release pull request still runs `tooling/migrations/check.mjs` before
+  the workflow can tag its merge commit — the release PR writes the lock and
+  the migration-lock gate fails when the lock does not cover every migration in
+  that commit — so a tagged prerelease carries the locked set recorded by the
+  tag without claiming a registry version. A prerelease does not move the
+  *API* baseline: that baseline is the latest stable `v*` tag, so an alpha
+  claims no compatible API.
 
 `tooling/migrations/check.mjs` guards this policy in CI. It compares against the newest
 `migrations-v*` tag — created when `mindcore-sqlite` is uploaded, which is the point the set reached
 consumers — and falls back to the newest stable `v*` release for history before that tag existed.
-The release PR runs it with `--write-lock` so every migration it ships is locked before the tag;
-`release.yml`'s `semver-gate` runs the same command on the tagged commit and fails if the lock
-changes, which catches a migration merged after the release PR opened. That gate runs after
+The release dispatch runs it with `--write-lock` when it cuts the release branch;
+`release.yml`'s `semver-gate` runs the same command on the merge commit before the tag and fails if
+completing the lock would change it, which catches a migration merged after the branch was cut whose
+lock entry the merge commit still lacks. That gate runs after
 `prepare`'s intent reconciliation and before the first upload; binding the version (`bind`) follows
 the gate and precedes every upload, so a rejected gate leaves neither a `release-v<version>` intent
 nor a stable tag — though the reconciliation may already have backfilled an older
@@ -137,7 +142,10 @@ compare against, so the API diff does not run (rather than
 comparing the tag against itself), and `tooling/migrations/check.mjs` treats
 the working tree as the first published set.
 
-`semver-gate` skips `check.mjs` entirely for a prerelease version (one with a
-`-` suffix): a prerelease is tagged and released from Git but never uploads, so
-it claims no registry version and owes no compatible API to one. Stable releases
-always run the gate.
+`semver-gate` skips the SemVer check (`tooling/semver/check.mjs`, API diff
+included) for a prerelease version (one with a `-` suffix): a prerelease is
+tagged and released from Git but never uploads, so it claims no registry version
+and owes no compatible API to one. The migration-lock gate
+(`tooling/migrations/check.mjs`) still runs on the merged release pull request
+before the tag, because the tag records the locked set. Stable releases run
+both.

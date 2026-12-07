@@ -46,14 +46,15 @@ mod stage;
 /// The process-global object-read tally: a supported, read-only diagnostic.
 ///
 /// [`tally`](reads::tally) answers `(document reads, commit reads, parent-link reads)` since the last
-/// [`reset`](reads::reset), which zeroes all three. The three units are instrumented operation
-/// attempts, not physical I/O: one document read per instrumented document-body load — the leaf blob
-/// and the trees above it, or empty bytes for a tombstone, whose empty tree loads no leaf blob; one
-/// commit read per instrumented commit-object load — the trailer and attribution readers, and the
-/// combined metadata-and-first-parent load — with a commit read outside those paths, such as the
-/// read-only export view's `head`, leaving the counter untouched; and one parent-link read per
-/// separate first-parent lookup, which is the only path that increments that counter. An object read
-/// the instrumented paths do not route through is not counted.
+/// [`reset`](reads::reset), which zeroes all three. The three units are instrumented call sites, not
+/// physical I/O or a record-kind taxonomy: one document read per `read_document` invocation,
+/// whatever record the commit holds — a document version's body, a tombstone's empty tree, or a
+/// retained settlement, lineage, batch or staged record (with the leaf blob and its trees loaded, or
+/// none for an empty tree); one commit read per instrumented commit-object load — `read_trailers`,
+/// `read_attribution`, `version_and_parent` and `attribution_and_time` — with a commit-object read
+/// outside those paths, such as the read-only export view's `head`, leaving the counter untouched;
+/// and one parent-link read per `first_parent` call, which is the only path that increments that
+/// counter. An object read the instrumented paths do not route through is not counted.
 ///
 /// The counters are process-global because the cost claim is asserted from an integration test binary,
 /// which links this crate as an ordinary dependency, so `cfg(test)` cannot hide them from the test
