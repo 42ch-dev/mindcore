@@ -8,6 +8,7 @@ pub mod batch;
 pub mod cognition;
 pub mod derived_views;
 pub mod entry;
+pub mod ingest;
 pub mod minds;
 pub mod projection;
 pub mod retrieval;

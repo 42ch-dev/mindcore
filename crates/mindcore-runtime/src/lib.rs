@@ -26,6 +26,7 @@ mod frame;
 pub mod frame_tool;
 mod history_dedup;
 
+pub mod ingest;
 pub mod journal;
 pub mod mind;
 pub mod minds;
@@ -41,14 +42,13 @@ use mindcore_base::cognition::LastCommitted;
 use mindcore_base::ids::SpaceId;
 use mindcore_spi::{EmbeddingIdentity, MindWorkflows, SpiError, SpiMindWorkflows};
 use mindcore_spoke::{
-    admitted_mind, authorize_knowledge, entry::split::SplitKnowledgePort, entry::TenantRepos,
+    admitted_mind, authorize_knowledge, entry::split::SplitKnowledgePort,
     is_mind_admission_refusal, KnowledgeHydrationFace, KnowledgeViewFace, MemoryWorkflowBinding,
     MindHistoryPort, MindKnowledgePort, ScopedKnowledgeBoundary, ServedMemory,
     StandardKnowledgeSource, TRANSFER_OPERATIONS,
 };
 use mindcore_sqlite::{
-    bind_caller, principal_tenant, validate_admission_scope, vectors, MindStore,
-    RoutedKnowledgeStore, TenantAuthorities, TenantDb,
+    bind_caller, principal_tenant, validate_admission_scope, vectors, RoutedKnowledgeStore,
 };
 use spoke_connect::core::{
     CAPABILITY_SPOKE_HISTORY, CAPABILITY_SPOKE_JUDGMENT, CAPABILITY_SPOKE_KNOWLEDGE,
@@ -65,20 +65,40 @@ use spoke_connect::remote::{
 use spoke_operations::{
     validate_manifest_tools, AdoptionPort, BaselinePorts, ComputablePort, CurrentViewPolicy,
     ForkTimelineQueryPort, KnowledgeHydrationPort, KnowledgeViewPort, ScopedKnowledgePort,
-    SpokeReject, SpokeRejectCode, SpokeResult,
 };
 use spoke_schemas::host_capability_manifest::{ExtensionKey, ToolDescriptor};
-use spoke_schemas::{HostCapabilityManifest, Principal, Scope};
+use spoke_schemas::{HostCapabilityManifest, Scope};
 use sqlx::SqlitePool;
 use tokio::runtime::Handle;
 
 pub use adoption::AdoptionRoute;
 pub use journal::journal_dir;
 pub use mind::{Capture, Deliberation, Mind, Recall};
+pub use mindcore_base::boundary::CallerId;
+pub use mindcore_base::ids::MindId;
+// The host-setup surface `Mind::open_authenticated` already takes: a host that links only this
+// crate builds its tenant, store and repository cache without naming the crates underneath.
+pub use mindcore_spoke::entry::activation;
+pub use mindcore_spoke::entry::TenantRepos;
 pub use mindcore_spoke::Cognition;
+pub use mindcore_sqlite::{MindStore, TenantAuthorities, TenantDb};
 pub use scoped_read::{ScopedKnowledge, SessionNegotiation};
+pub use spoke_schemas::Principal;
+// The result and receipt vocabulary every facade call answers with: a host that links only this
+// crate matches outcomes and refusal codes without naming `spoke-operations`, and reads a batch
+// receipt's typed state instead of decoding its JSON.
+pub use mindcore_spoke::entry::batch::{BatchReceipt, BatchState};
+pub use mindcore_spoke::entry::receipt::Receipt;
+pub use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
 pub use tools::MindProviders;
 use tools::{ExtensionTools, KnowledgeTools, WorkflowTools};
+
+/// The tenant authority database file `MindStore::open` must open so that
+/// `Mind::open_authenticated` accepts the pair: `<tenant>/authority.sqlite3`, the layout the
+/// tenant cache already writes.
+pub fn authority_database(tenant: &TenantDb) -> std::path::PathBuf {
+    tenant.directory.join("authority.sqlite3")
+}
 
 /// The `tools.*` namespace this runtime owns.
 const TOOLS_NAMESPACE: &str = "mindcore";
@@ -386,16 +406,20 @@ fn knowledge_port(
     routed: &Arc<RoutedKnowledgeStore>,
 ) -> Arc<MindKnowledgePort> {
     let routed_store: Arc<dyn ScopedKnowledgeBoundary> = routed.clone();
-    Arc::new(MindKnowledgePort::new(
+    let split = Arc::new(SplitKnowledgePort::new(
         Arc::clone(tenants),
+        routed_store,
         Arc::clone(repos),
-        Arc::new(SplitKnowledgePort::new(
+    ));
+    Arc::new(
+        MindKnowledgePort::new(
             Arc::clone(tenants),
-            routed_store,
             Arc::clone(repos),
-        )),
-        routed.clone(),
-    ))
+            split.clone(),
+            routed.clone(),
+        )
+        .with_split(split),
+    )
 }
 
 fn scoped_knowledge(

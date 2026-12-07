@@ -196,7 +196,8 @@ async fn main() {
     let updated = append_cognition_record(&carrier, record_one)
         .expect("one valid record appends to the carrier");
     let written = ok(
-        mind.knowledge_put(updated, Some(carrier_revision)).await,
+        mind.knowledge_put_carrier(updated, Some(carrier_revision))
+            .await,
         "write the carrier",
     );
     assert_eq!(

@@ -1412,6 +1412,40 @@ mod documents {
         assert_eq!(head(&fixture, "spec.alpha").await.expect("head").version, 2);
     }
 
+    /// The request digest the batch binds is the one the standalone helper computes, byte for
+    /// byte: the single-pass fold reuses the item digests without changing the representation.
+    #[tokio::test]
+    async fn the_batch_binds_the_documented_request_digest() {
+        use mindcore_spoke::entry::batch::{
+            document_request_digest, documents_with_request_digest,
+        };
+
+        let fixture = open().await;
+        let items = vec![item("spec.alpha", "one"), item("spec.beta", "two")];
+        let batch = identity("docs-digest");
+        let helper = document_request_digest(&batch, &items, None).unwrap_ok("the helper digest");
+        let (receipt, bound) =
+            match documents_with_request_digest(&fixture.split, &scope(), &batch, &items, None)
+                .await
+            {
+                SpokeResult::Ok(bound) => bound,
+                SpokeResult::Reject(reject) => panic!("the batch: {reject:?}"),
+            };
+        assert_eq!(receipt.state, BatchState::Committed);
+        assert_eq!(bound, helper, "the batch binds the helper's digest");
+
+        // Reordering the same items is a different operation digest, so the declared order is part
+        // of the identity a receipt is written under. Compared on the pure helper: the items are
+        // already committed here, and this assertion is about the digest, not a second write.
+        let reordered = vec![item("spec.beta", "two"), item("spec.alpha", "one")];
+        let reordered_digest =
+            document_request_digest(&batch, &reordered, None).unwrap_ok("the reordered digest");
+        assert_ne!(
+            reordered_digest, bound,
+            "a different declared order is a different request digest"
+        );
+    }
+
     #[tokio::test]
     async fn an_empty_documents_batch_is_refused() {
         let fixture = open().await;

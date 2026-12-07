@@ -246,6 +246,9 @@ pub struct MindKnowledgePort {
     /// project through rather than two roots to read across (`entry/split.rs`, QC1-R2-01).
     repos: Option<Arc<TenantRepos>>,
     store: Arc<dyn ScopedKnowledgeBoundary>,
+    /// The document write split this port's boundary is, when its composition retained it. The
+    /// batch driver writes through it instead of constructing a second split over the same caches.
+    split: Option<Arc<crate::entry::split::SplitKnowledgePort>>,
     /// The one-method revocation seam beside the three-method scoped port. Revocation is Fact-only,
     /// so it reaches the routed storage store directly rather than the document write split.
     revocation: Arc<dyn KnowledgeRevocation + Send + Sync>,
@@ -271,8 +274,24 @@ impl MindKnowledgePort {
             authorities,
             repos,
             store,
+            split: None,
             revocation,
         }
+    }
+
+    /// Retain the document write split this port's boundary is, for the batch driver that must
+    /// write documents through the same composition.
+    #[must_use]
+    pub fn with_split(self, split: Arc<crate::entry::split::SplitKnowledgePort>) -> Self {
+        Self {
+            split: Some(split),
+            ..self
+        }
+    }
+
+    /// The retained document write split; `None` when the port was composed without one.
+    pub fn split(&self) -> Option<&Arc<crate::entry::split::SplitKnowledgePort>> {
+        self.split.as_ref()
     }
 
     /// The authority root this port reads and writes: a review face proves it is paired with the

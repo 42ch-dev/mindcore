@@ -34,12 +34,12 @@ use mindcore_spi::{
 use mindcore_spoke::carrier::ViewLayer;
 use mindcore_spoke::{
     Cognition, ContainerView, DeletedDocument, MemoryAdapter, MemoryStage, MemoryWorkflowBinding,
-    ServedWriteReceipt,
+    MindKnowledgePort, ServedWriteReceipt,
 };
 use mindcore_sqlite::minds::Mind as MindRow;
 use mindcore_sqlite::{
     bind_caller, list_entries_in, principal_tenant, read_entry, read_entry_at_revision,
-    validate_admission_scope, write_entry, MindStore, SqliteMemoryRepository,
+    validate_admission_scope, write_entry, MindStore, RoutedKnowledgeStore, SqliteMemoryRepository,
 };
 use spoke_operations::{SpokeReject, SpokeRejectCode, SpokeResult};
 use spoke_schemas::data::cognition::{CognitionReference, CognitionTarget};
@@ -76,6 +76,9 @@ pub struct Mind {
     /// The session's scoped knowledge entry, handed in by the host. `None` on a handle composed
     /// without one, which answers the same fixed refusal as an unauthenticated `Mind`.
     scoped: Option<Arc<ScopedKnowledge>>,
+    /// The authenticated knowledge port this handle retained at open: its own authority, document
+    /// cache and write split. `None` on a handle opened without the host composition.
+    port: Option<Arc<MindKnowledgePort>>,
 }
 
 /// The attribution an in-process facade write carries: the form has no connection, so the write
@@ -200,6 +203,7 @@ impl Mind {
                 frame: None,
                 providers: crate::MindProviders::default(),
                 scoped: None,
+                port: None,
             }),
             SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
         }
@@ -274,7 +278,11 @@ impl Mind {
             SpokeResult::Ok(mind) => mind,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
+        let authorities = Arc::clone(repos.authorities());
+        let routed = Arc::new(RoutedKnowledgeStore::new(Arc::clone(&authorities)));
+        let port = crate::knowledge_port(&authorities, repos, &routed);
         mind.frame = Some(Arc::new(composition));
+        mind.port = Some(port);
         SpokeResult::Ok(mind)
     }
     /// Publish journaled file targets into the host's medium.
@@ -785,6 +793,43 @@ impl Mind {
             }
         }
         crate::frame_tool::assemble_in_composition(frame, &self.pool, false, arguments).await
+    }
+
+    /// The authenticated knowledge port this handle retained at open, when the host supplied the
+    /// composition.
+    pub(crate) fn knowledge_port(&self) -> Option<&Arc<MindKnowledgePort>> {
+        self.port.as_ref()
+    }
+
+    /// The document write split the retained port was composed over: the batch driver writes
+    /// through it, never through a second split.
+    pub(crate) fn documents_split(
+        &self,
+    ) -> Option<&Arc<mindcore_spoke::entry::split::SplitKnowledgePort>> {
+        self.port.as_ref().and_then(|port| port.split())
+    }
+
+    /// The scope the authenticated document operations run on: the Mind this handle opened, bound
+    /// to the caller and tenant the composition resolved at open.
+    pub(crate) fn authenticated_scope(&self) -> SpokeResult<Scope> {
+        let Some(frame) = &self.frame else {
+            return not_authorized();
+        };
+        let principal = frame.principal();
+        let Some(tenant) = principal_tenant(principal) else {
+            return not_authorized();
+        };
+        let mut scope = crate::base_scope(self.row.id.as_str().to_string());
+        bind_caller(
+            &mut scope,
+            &principal.principal_id,
+            tenant,
+            IN_PROCESS_SESSION,
+        );
+        match validate_admission_scope(&scope) {
+            SpokeResult::Ok(()) => SpokeResult::Ok(scope),
+            SpokeResult::Reject(reject) => SpokeResult::Reject(reject),
+        }
     }
 
     /// The served face's live Mind admission, before any standard request is interpreted: a

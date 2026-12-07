@@ -1,0 +1,1156 @@
+//! Public source-document import: ordinary UTF-8 text and metadata-free Markdown through the
+//! existing document gate, read back byte-exactly, every byte shape surviving the canonical
+//! envelope, and a revoked caller answered with the one fixed refusal.
+//!
+//! The ingest journal: deterministic lossless `utf8-lines-v1` chunks, an immutable manifest, the
+//! same-id/different-manifest conflict, restart-safe status and a resume that re-reads the receipt
+//! instead of naming a new document.
+
+use std::collections::BTreeSet;
+use std::num::NonZeroUsize;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use mindcore_base::boundary::CallerId;
+use mindcore_runtime::ingest::{
+    DocumentImport, DocumentImportResult, IngestSource, PolicyDescriptor, RoleBindingDescriptor,
+    SourceDocument, StartIngest, CHUNK_VERSION,
+};
+use mindcore_runtime::minds::{self, CreateMind};
+use mindcore_runtime::Mind;
+use mindcore_spi::knowledge::{DocumentRef, DocumentStore as _};
+use mindcore_spoke::entry::batch::{self, BatchIdentity, BatchState, DocumentItem, Family};
+use mindcore_spoke::entry::split::SplitKnowledgePort;
+use mindcore_spoke::entry::TenantRepos;
+use mindcore_spoke::MindHistoryReads;
+use mindcore_sqlite::{bind_caller, MindStore, RoutedKnowledgeStore, TenantAuthorities};
+use serde_json::json;
+use spoke_operations::{jcs_sha256_hex, SpokeReject, SpokeRejectCode, SpokeResult};
+use spoke_schemas::{Principal, Scope};
+use tempfile::TempDir;
+
+const OWNER: &str = "caller_wren";
+const TENANT: &str = "acme";
+/// Ordinary prose: no metadata block, no heading, nothing the document grammar asks for.
+const PLAIN: &str = "Hello world\nThis is plain text, not a canonical document.\n";
+/// Markdown the grammar would refuse: no metadata block, and fence text the envelope must survive.
+const MARKDOWN: &str =
+    "# Notes\n\n- one\n- two\n\nSome *emphasis* and a [link](https://example.com).\n";
+
+fn ok<T>(result: SpokeResult<T>) -> T {
+    match result {
+        SpokeResult::Ok(value) => value,
+        SpokeResult::Reject(reject) => panic!("expected success, got {reject:?}"),
+    }
+}
+
+fn rejected<T>(result: SpokeResult<T>) -> SpokeReject {
+    match result {
+        SpokeResult::Reject(reject) => reject,
+        SpokeResult::Ok(_) => panic!("expected a refusal"),
+    }
+}
+
+fn reason(reject: &SpokeReject) -> Option<&str> {
+    reject
+        .details
+        .as_ref()
+        .and_then(|details| details.get("reason"))
+        .and_then(serde_json::Value::as_str)
+}
+
+struct Fixture {
+    _dir: TempDir,
+    store: MindStore,
+    store_path: PathBuf,
+    /// The authority root every handle was opened under: a cold reopen rebuilds them all from it.
+    root: PathBuf,
+    repos: Arc<TenantRepos>,
+    principal: Principal,
+    mind: String,
+    handle: Mind,
+}
+
+/// One activated tenant, one Mind owned by the caller, and its authenticated handle.
+async fn fixture() -> Fixture {
+    let dir = TempDir::new().expect("temporary root");
+    let root = dir.path().join("root");
+    let authorities = Arc::new(ok(TenantAuthorities::open(root.clone()).await));
+    let authority = ok(authorities.for_tenant(TENANT).await);
+    let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
+    ok(repos.for_tenant(TENANT).await);
+    ok(mindcore_spoke::entry::activation::activate(&authority.pool).await);
+    let store_path = authority.directory.join("authority.sqlite3");
+    let store = MindStore::open(&store_path)
+        .await
+        .expect("the authority store");
+    let created = ok(minds::create(
+        &store,
+        &CreateMind {
+            mind_id: None,
+            display_name: Some("Source".to_owned()),
+            owner: CallerId::new(OWNER),
+        },
+    )
+    .await);
+    let principal: Principal = serde_json::from_value(json!({
+        "principal_id": OWNER,
+        "extensions": {"mindcore": {"tenant": TENANT}},
+    }))
+    .expect("the host principal");
+    let handle =
+        ok(Mind::open_authenticated(&store, principal.clone(), created.id.as_str(), &repos).await);
+    Fixture {
+        _dir: dir,
+        store,
+        store_path,
+        root,
+        repos,
+        principal,
+        mind: created.id.as_str().to_owned(),
+        handle,
+    }
+}
+
+fn two_documents() -> DocumentImport {
+    DocumentImport {
+        batch_id: "source-1".to_owned(),
+        correction_round: 0,
+        documents: vec![
+            SourceDocument {
+                entry_id: "spec.alpha".to_owned(),
+                bytes: PLAIN.to_owned(),
+            },
+            SourceDocument {
+                entry_id: "spec.beta".to_owned(),
+                bytes: MARKDOWN.to_owned(),
+            },
+        ],
+    }
+}
+
+#[tokio::test]
+async fn imports_plain_text_and_metadata_free_markdown_byte_exactly_after_reopen() {
+    let fixture = fixture().await;
+    let import = two_documents();
+
+    let result = ok(fixture.handle.import_documents(&import).await);
+    assert_eq!(result.receipt.state, BatchState::Committed);
+    assert_eq!(result.documents.len(), 2, "one committed document per item");
+    for (admitted, source) in result.documents.iter().zip(&import.documents) {
+        assert_eq!(admitted.entry_id, source.entry_id);
+        assert_eq!(admitted.version, 1, "a create publishes version one");
+        assert!(!admitted.commit.is_empty(), "the gate names its commit");
+        assert_eq!(
+            admitted.digest,
+            blake3::hash(source.bytes.as_bytes()).to_hex().to_string(),
+            "the digest is over the original source bytes"
+        );
+    }
+
+    let first = ok(fixture.handle.read_document("spec.alpha", 1).await);
+    assert_eq!(first.entry_id, "spec.alpha");
+    assert_eq!(first.version, 1);
+    assert_eq!(first.bytes, PLAIN, "plain text comes back byte for byte");
+    let second = ok(fixture.handle.read_document("spec.beta", 1).await);
+    assert_eq!(
+        second.bytes, MARKDOWN,
+        "metadata-free Markdown comes back too"
+    );
+
+    // The same identity and bytes resolve from the same gate receipt, not a second write.
+    let replay = ok(fixture.handle.import_documents(&import).await);
+    assert_eq!(replay.documents, result.documents);
+    assert_eq!(replay.request_id, result.request_id);
+    assert_eq!(replay.request_digest, result.request_digest);
+
+    // A reopened handle reads the same pinned versions.
+    drop(fixture.handle);
+    let reopened = ok(Mind::open_authenticated(
+        &fixture.store,
+        fixture.principal.clone(),
+        &fixture.mind,
+        &fixture.repos,
+    )
+    .await);
+    assert_eq!(
+        ok(reopened.read_document("spec.alpha", 1).await).bytes,
+        PLAIN
+    );
+    assert_eq!(
+        ok(reopened.read_document("spec.beta", 1).await).bytes,
+        MARKDOWN
+    );
+}
+
+#[tokio::test]
+async fn every_byte_shape_survives_the_canonical_envelope() {
+    let fixture = fixture().await;
+    let shapes = [
+        ("spec.empty".to_owned(), String::new()),
+        ("spec.crlf".to_owned(), "one\r\ntwo\r\n".to_owned()),
+        ("spec.cr".to_owned(), "one\rtwo\r".to_owned()),
+        (
+            "spec.unicode".to_owned(),
+            "Grüße — 日本語 — 🎉\r\nsecond line\n".to_owned(),
+        ),
+        (
+            "spec.fences".to_owned(),
+            "```rust\nlet x = 1;  \n```\n\n~~~\ntilde fence\n~~~\n".to_owned(),
+        ),
+        ("spec.long".to_owned(), format!("{}\n", "x".repeat(200_000))),
+    ];
+    let import = DocumentImport {
+        batch_id: "source-shapes".to_owned(),
+        correction_round: 0,
+        documents: shapes
+            .iter()
+            .map(|(entry_id, bytes)| SourceDocument {
+                entry_id: entry_id.clone(),
+                bytes: bytes.clone(),
+            })
+            .collect(),
+    };
+
+    let result = ok(fixture.handle.import_documents(&import).await);
+    assert_eq!(result.receipt.state, BatchState::Committed);
+    assert_eq!(result.documents.len(), shapes.len());
+    for ((entry_id, bytes), admitted) in shapes.iter().zip(&result.documents) {
+        assert_eq!(&admitted.entry_id, entry_id);
+        assert_eq!(
+            admitted.digest,
+            blake3::hash(bytes.as_bytes()).to_hex().to_string()
+        );
+        assert_eq!(
+            ok(fixture
+                .handle
+                .read_document(entry_id, admitted.version)
+                .await)
+            .bytes,
+            *bytes,
+            "the envelope restores {entry_id} exactly"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_revoked_caller_gets_the_same_fixed_refusal_for_valid_and_malformed_input() {
+    let fixture = fixture().await;
+    let import = two_documents();
+    ok(fixture.handle.import_documents(&import).await);
+
+    // The Mind's owner grant is the only live grant; revoking it is the host's revocation.
+    let revoked = sqlx::query(
+        "UPDATE memory_grants SET revoked_at = '2026-12-08T00:00:00Z' WHERE space_id = ?",
+    )
+    .bind(&fixture.mind)
+    .execute(&fixture.store.pool())
+    .await
+    .expect("revoke the owner grant");
+    assert!(revoked.rows_affected() > 0, "a grant row was revoked");
+
+    let expected = SpokeReject {
+        code: SpokeRejectCode::NotAuthorized,
+        message: "knowledge scope not authorized".to_owned(),
+        details: None,
+    };
+    // A valid request, a malformed label and both reads answer the identical refusal: the live
+    // grant is read before any request byte is interpreted.
+    assert_eq!(
+        rejected(fixture.handle.import_documents(&import).await),
+        expected
+    );
+    let malformed = DocumentImport {
+        batch_id: "source-malformed".to_owned(),
+        correction_round: 0,
+        documents: vec![SourceDocument {
+            entry_id: "doc.alpha".to_owned(),
+            bytes: PLAIN.to_owned(),
+        }],
+    };
+    assert_eq!(
+        rejected(fixture.handle.import_documents(&malformed).await),
+        expected
+    );
+    assert_eq!(
+        rejected(fixture.handle.read_document("spec.alpha", 1).await),
+        expected
+    );
+    assert_eq!(
+        rejected(fixture.handle.read_document("doc.alpha", 1).await),
+        expected
+    );
+}
+
+#[tokio::test]
+async fn an_invalid_batch_publishes_no_document() {
+    let fixture = fixture().await;
+    let invalid = DocumentImport {
+        batch_id: "source-invalid".to_owned(),
+        correction_round: 0,
+        documents: vec![
+            SourceDocument {
+                entry_id: "spec.kept".to_owned(),
+                bytes: PLAIN.to_owned(),
+            },
+            SourceDocument {
+                entry_id: "spec.kept".to_owned(),
+                bytes: MARKDOWN.to_owned(),
+            },
+        ],
+    };
+
+    let refusal = rejected(fixture.handle.import_documents(&invalid).await);
+    assert_eq!(refusal.code, SpokeRejectCode::InvalidInput);
+    assert_eq!(reason(&refusal), Some("BATCH_IDENTITY_INVALID"));
+    assert_eq!(
+        rejected(fixture.handle.read_document("spec.kept", 1).await).code,
+        SpokeRejectCode::NotFound,
+        "no item of a refused batch was published"
+    );
+}
+
+#[tokio::test]
+async fn a_half_labelled_document_is_refused_before_anything_publishes() {
+    let fixture = fixture().await;
+    let invalid = DocumentImport {
+        batch_id: "source-label".to_owned(),
+        correction_round: 0,
+        documents: vec![SourceDocument {
+            entry_id: "doc.alpha".to_owned(),
+            bytes: PLAIN.to_owned(),
+        }],
+    };
+
+    let refusal = rejected(fixture.handle.import_documents(&invalid).await);
+    assert_eq!(refusal.code, SpokeRejectCode::InvalidInput);
+    assert_eq!(reason(&refusal), Some("DOCUMENT_LABEL_INVALID"));
+    assert_eq!(
+        rejected(fixture.handle.read_document("doc.alpha", 1).await).code,
+        SpokeRejectCode::NotFound
+    );
+}
+
+#[tokio::test]
+async fn a_handle_opened_without_the_authenticated_composition_cannot_import() {
+    let dir = TempDir::new().expect("temporary root");
+    let store = MindStore::open(&dir.path().join("minds.db"))
+        .await
+        .expect("open store");
+    let created = ok(minds::create(
+        &store,
+        &CreateMind {
+            mind_id: None,
+            display_name: Some("Bare".to_owned()),
+            owner: CallerId::new(OWNER),
+        },
+    )
+    .await);
+    let handle = ok(Mind::open(&store, &CallerId::new(OWNER), &created.id).await);
+    let refusal = rejected(handle.import_documents(&two_documents()).await);
+    assert_eq!(refusal.code, SpokeRejectCode::NotAuthorized);
+}
+
+#[tokio::test]
+async fn a_noncanonical_length_envelope_is_refused_on_read() {
+    let fixture = fixture().await;
+    let entry_id = "spec.envelope";
+    ok(fixture
+        .handle
+        .import_documents(&DocumentImport {
+            batch_id: "source-envelope".to_owned(),
+            correction_round: 0,
+            documents: vec![SourceDocument {
+                entry_id: entry_id.to_owned(),
+                bytes: "a".to_owned(),
+            }],
+        })
+        .await);
+    assert_eq!(
+        ok(fixture.handle.read_document(entry_id, 1).await).bytes,
+        "a",
+        "the one-byte source reads back from the writer's envelope"
+    );
+
+    // The writer's own envelope for that source, read raw, with only its length token respelled:
+    // `01` and `+1` parse to the same number but are not the canonical decimal the writer emits.
+    let mut scope: Scope =
+        serde_json::from_value(json!({ "scope_id": fixture.mind })).expect("the write scope");
+    bind_caller(&mut scope, OWNER, TENANT, "in-process");
+    let reads = MindHistoryReads::new(
+        Arc::clone(fixture.repos.authorities()),
+        Arc::clone(&fixture.repos),
+    );
+    let document = DocumentRef {
+        collection: fixture.handle.row().knowledge.collection.clone(),
+        entry_id: entry_id.to_owned(),
+    };
+    let canonical = String::from_utf8(ok(reads.history_scoped(&scope, &document, 1).await).bytes)
+        .expect("the envelope is UTF-8");
+    let authorities = Arc::clone(fixture.repos.authorities());
+    let split = SplitKnowledgePort::new(
+        Arc::clone(&authorities),
+        Arc::new(RoutedKnowledgeStore::new(Arc::clone(&authorities))),
+        Arc::clone(&fixture.repos),
+    );
+
+    let mut head = 1;
+    for token in ["01", "+1"] {
+        let tampered = canonical.replace("length=1", &format!("length={token}"));
+        assert_ne!(
+            tampered, canonical,
+            "the envelope names the one-byte length"
+        );
+        let identity = BatchIdentity {
+            batch_id: format!("source-envelope-{token}"),
+            family: Family::Documents,
+            correction_round: 0,
+        };
+        let item = DocumentItem {
+            item_id: entry_id.to_owned(),
+            entry: ok(fixture.handle.knowledge_get(entry_id, None).await),
+            collection: None,
+            base: Some(head),
+            bytes: Some(tampered.into_bytes()),
+        };
+        let receipt = ok(batch::documents(&split, &scope, &identity, &[item], None).await);
+        assert_eq!(
+            receipt.state,
+            BatchState::Committed,
+            "the gate pins the version whose length is {token}"
+        );
+        head += 1;
+        assert_eq!(
+            rejected(fixture.handle.read_document(entry_id, head).await),
+            SpokeReject {
+                code: SpokeRejectCode::InvalidInput,
+                message: "the pinned document version is not a canonical source envelope"
+                    .to_owned(),
+                details: None,
+            },
+            "the version whose length is {token} is refused"
+        );
+    }
+}
+
+fn run_request(run_id: &str, import: DocumentImportResult, intent: &str) -> StartIngest {
+    StartIngest {
+        run_id: run_id.to_owned(),
+        import,
+        intent: intent.to_owned(),
+        methodology_version: "methodology-1".to_owned(),
+        subject_id: "subject_wren".to_owned(),
+        extractor: RoleBindingDescriptor {
+            binding_id: "extractor".to_owned(),
+            implementation: "reasoner.a".to_owned(),
+        },
+        reviewer: RoleBindingDescriptor {
+            binding_id: "reviewer".to_owned(),
+            implementation: "reasoner.b".to_owned(),
+        },
+        settlement_policy: PolicyDescriptor {
+            policy_id: "policy.default".to_owned(),
+            mode: "auto_settle".to_owned(),
+        },
+        concurrency: NonZeroUsize::new(1).expect("one worker"),
+    }
+}
+
+#[tokio::test]
+async fn chunks_cover_the_exact_source_bytes_with_versioned_identity() {
+    let fixture = fixture().await;
+    // A trailing newline, a missing one, a 4095-byte prefix whose 4096th byte lands inside a
+    // two-byte code point, and an empty source.
+    let long_line = format!("{}ä{}", "x".repeat(4095), "y".repeat(10));
+    let shapes = [
+        ("spec.short".to_owned(), "one\ntwo\n".to_owned()),
+        ("spec.tail".to_owned(), "no trailing newline".to_owned()),
+        ("spec.long".to_owned(), long_line),
+        ("spec.empty".to_owned(), String::new()),
+    ];
+    let import = DocumentImport {
+        batch_id: "source-runs".to_owned(),
+        correction_round: 0,
+        documents: shapes
+            .iter()
+            .map(|(entry_id, bytes)| SourceDocument {
+                entry_id: entry_id.clone(),
+                bytes: bytes.clone(),
+            })
+            .collect(),
+    };
+    let imported = ok(fixture.handle.import_documents(&import).await);
+    let status = ok(fixture
+        .handle
+        .start_ingest(&run_request(
+            "run-chunks",
+            imported.clone(),
+            "Summarize the corpus.",
+        ))
+        .await);
+
+    assert_eq!(status.state, "declared");
+    assert!(
+        status.report.is_none(),
+        "s01 fabricates no production report"
+    );
+    assert_eq!(status.manifest.chunk_version, CHUNK_VERSION);
+    assert_eq!(
+        status.manifest.sources,
+        imported
+            .documents
+            .iter()
+            .map(|document| IngestSource {
+                document_id: document.entry_id.clone(),
+                version: document.version,
+                digest: document.digest.clone(),
+            })
+            .collect::<Vec<_>>()
+    );
+
+    let mut ordinals = 0;
+    let mut ids = BTreeSet::new();
+    for source in &import.documents {
+        let exact = ok(fixture.handle.read_document(&source.entry_id, 1).await).bytes;
+        let mut rebuilt = String::new();
+        let mut offset = 0usize;
+        for chunk in status
+            .chunks
+            .iter()
+            .filter(|chunk| chunk.document_id == source.entry_id)
+        {
+            assert_eq!(chunk.version, 1);
+            assert_eq!(chunk.ordinal, ordinals, "one running ordinal per run");
+            assert_eq!(chunk.state, "declared");
+            ordinals += 1;
+            assert!(ids.insert(chunk.chunk_id.clone()), "chunk ids are unique");
+            assert!(chunk.chunk_id.starts_with("chunk_"));
+            assert_eq!(
+                usize::try_from(chunk.start).expect("a span start"),
+                offset,
+                "spans are contiguous"
+            );
+            assert!(chunk.end > chunk.start);
+            let start = usize::try_from(chunk.start).expect("a span start");
+            let end = usize::try_from(chunk.end).expect("a span end");
+            let span = &exact.as_bytes()[start..end];
+            assert!(span.len() <= 4096, "a chunk fits the byte target");
+            assert_eq!(
+                chunk.digest,
+                blake3::hash(span).to_hex().to_string(),
+                "every digest is over its own span"
+            );
+            let text = std::str::from_utf8(span).expect("a span never splits a code point");
+            rebuilt.push_str(text);
+            offset = end;
+        }
+        assert_eq!(offset, exact.len(), "the spans reach the end");
+        assert_eq!(
+            rebuilt,
+            exact,
+            "the chunks rebuild {entry_id}",
+            entry_id = source.entry_id
+        );
+    }
+    assert_eq!(ordinals as usize, status.chunks.len());
+
+    // The same import under another run id produces the same spans, digests and identities.
+    let replay = ok(fixture
+        .handle
+        .start_ingest(&run_request(
+            "run-chunks-again",
+            imported,
+            "Summarize the corpus.",
+        ))
+        .await);
+    assert_eq!(replay.chunks, status.chunks, "chunking is deterministic");
+}
+
+#[tokio::test]
+async fn utf8_lines_v1_cuts_at_newlines_before_hard_splitting() {
+    let fixture = fixture().await;
+    // A 4097-byte line ending in a newline, and a 4095-byte prefix whose 4096th byte lands inside
+    // a two-byte code point.
+    let overlong = format!("{}\n", "x".repeat(4097));
+    let multibyte = format!("{}ä{}", "x".repeat(4095), "y".repeat(10));
+    type Span = (usize, usize);
+    let shapes: Vec<(&str, String, Vec<Span>)> = vec![
+        ("spec.lf", "one\ntwo\n".to_owned(), vec![(0, 4), (4, 8)]),
+        ("spec.tail", "no trailing newline".to_owned(), vec![(0, 19)]),
+        ("spec.crlf", "a\r\nb\r\n".to_owned(), vec![(0, 3), (3, 6)]),
+        ("spec.multibyte", multibyte, vec![(0, 4095), (4095, 4107)]),
+        ("spec.overlong", overlong, vec![(0, 4096), (4096, 4098)]),
+        ("spec.empty", String::new(), vec![]),
+    ];
+    let import = DocumentImport {
+        batch_id: "source-spans".to_owned(),
+        correction_round: 0,
+        documents: shapes
+            .iter()
+            .map(|(entry_id, bytes, _)| SourceDocument {
+                entry_id: (*entry_id).to_owned(),
+                bytes: bytes.clone(),
+            })
+            .collect(),
+    };
+    let imported = ok(fixture.handle.import_documents(&import).await);
+    let status = ok(fixture
+        .handle
+        .start_ingest(&run_request("run-spans", imported, "Summarize the corpus."))
+        .await);
+
+    let mut ordinal = 0usize;
+    for (entry_id, bytes, expected) in &shapes {
+        let exact = ok(fixture.handle.read_document(entry_id, 1).await).bytes;
+        assert_eq!(&exact, bytes, "{entry_id} reads back byte-exactly");
+        let chunks: Vec<_> = status
+            .chunks
+            .iter()
+            .filter(|chunk| chunk.document_id == *entry_id)
+            .collect();
+        let spans: Vec<(usize, usize)> = chunks
+            .iter()
+            .map(|chunk| {
+                (
+                    usize::try_from(chunk.start).expect("a span start"),
+                    usize::try_from(chunk.end).expect("a span end"),
+                )
+            })
+            .collect();
+        assert_eq!(&spans, expected, "{entry_id} is cut at its newlines");
+        for (chunk, (start, end)) in chunks.iter().zip(expected) {
+            assert_eq!(chunk.ordinal as usize, ordinal, "one running ordinal");
+            ordinal += 1;
+            let span = &exact.as_bytes()[*start..*end];
+            let digest = blake3::hash(span).to_hex().to_string();
+            assert_eq!(chunk.digest, digest, "{entry_id} hashes its own span");
+            assert_eq!(
+                chunk.chunk_id,
+                format!(
+                    "chunk_{}",
+                    ok(jcs_sha256_hex(&json!({
+                        "document_id": entry_id,
+                        "version": 1u64,
+                        "ordinal": chunk.ordinal,
+                        "start": start,
+                        "end": end,
+                        "digest": digest,
+                        "chunk_version": CHUNK_VERSION,
+                    })))
+                ),
+                "{entry_id}/{start}..{end} keeps the versioned identity"
+            );
+        }
+    }
+    assert_eq!(ordinal, status.chunks.len(), "every chunk is accounted for");
+}
+
+#[tokio::test]
+async fn a_run_manifest_is_immutable_and_a_different_manifest_conflicts() {
+    let fixture = fixture().await;
+    let imported = ok(fixture.handle.import_documents(&two_documents()).await);
+    let request = run_request("run-fixed", imported.clone(), "Keep the design notes.");
+    let first = ok(fixture.handle.start_ingest(&request).await);
+
+    assert_eq!(first.manifest.intent, "Keep the design notes.");
+    assert_eq!(first.manifest.subject_id, "subject_wren");
+    assert_eq!(first.manifest.methodology_version, "methodology-1");
+    assert_eq!(first.manifest.extractor.binding_id, "extractor");
+    assert_eq!(first.manifest.extractor.implementation, "reasoner.a");
+    assert_eq!(first.manifest.reviewer.implementation, "reasoner.b");
+    assert_eq!(first.manifest.settlement_policy.policy_id, "policy.default");
+    assert_eq!(first.manifest.settlement_policy.mode, "auto_settle");
+    assert_eq!(first.manifest.concurrency, 1);
+    assert_eq!(first.manifest.request_id, imported.request_id);
+    assert_eq!(first.manifest.request_digest, imported.request_digest);
+
+    // The same id and manifest answer the journaled run and write nothing.
+    assert_eq!(ok(fixture.handle.start_ingest(&request).await), first);
+
+    // A different manifest under the same id refuses without changing the run.
+    let mut changed = run_request("run-fixed", imported, "Rewrite the design notes.");
+    changed.concurrency = NonZeroUsize::new(4).expect("four workers");
+    let refusal = rejected(fixture.handle.start_ingest(&changed).await);
+    assert_eq!(refusal.code, SpokeRejectCode::IdempotencyConflict);
+    assert_eq!(ok(fixture.handle.ingest_status("run-fixed").await), first);
+}
+
+#[tokio::test]
+async fn status_and_resume_survive_reopen_without_duplicate_documents() {
+    let fixture = fixture().await;
+    let import = two_documents();
+    let imported = ok(fixture.handle.import_documents(&import).await);
+    let started = ok(fixture
+        .handle
+        .start_ingest(&run_request(
+            "run-reopen",
+            imported.clone(),
+            "Continue later.",
+        ))
+        .await);
+    let published = ok(fixture.handle.knowledge_list().await).len();
+
+    // The whole composition is dropped and rebuilt from the same root: the tenant authorities,
+    // the repository cache, the store and the handle. Otherwise the assertions below would read
+    // through the same cached tenant pool the journal was written on, which proves nothing.
+    drop(fixture.handle);
+    drop(fixture.repos);
+    fixture.store.close().await;
+    let authorities = Arc::new(ok(TenantAuthorities::open(fixture.root.clone()).await));
+    let tenant = ok(authorities.for_tenant(TENANT).await);
+    let repos = Arc::new(TenantRepos::new(Arc::clone(&authorities)));
+    ok(repos.for_tenant(TENANT).await);
+    assert_eq!(
+        tenant.directory.join("authority.sqlite3"),
+        fixture.store_path,
+        "the rebuilt tenant is the one the run was journaled in"
+    );
+    let store = MindStore::open(&fixture.store_path)
+        .await
+        .expect("the authority store reopens");
+    let reopened =
+        ok(
+            Mind::open_authenticated(&store, fixture.principal.clone(), &fixture.mind, &repos)
+                .await,
+        );
+
+    assert_eq!(
+        ok(reopened.ingest_status("run-reopen").await),
+        started,
+        "status is the journaled run after reopen"
+    );
+    assert_eq!(
+        ok(reopened.resume_ingest("run-reopen").await),
+        started,
+        "resume preserves the declared run"
+    );
+    assert_eq!(
+        ok(reopened.resume_ingest("run-reopen").await),
+        started,
+        "repeated resume changes nothing"
+    );
+
+    // No document was republished and no second version appeared.
+    assert_eq!(
+        ok(reopened.knowledge_list().await).len(),
+        published,
+        "resume publishes no entry"
+    );
+    for document in &imported.documents {
+        let read = ok(reopened
+            .read_document(&document.entry_id, document.version)
+            .await);
+        assert_eq!(read.version, document.version);
+        assert_eq!(
+            rejected(
+                reopened
+                    .read_document(&document.entry_id, document.version + 1)
+                    .await
+            )
+            .code,
+            SpokeRejectCode::NotFound,
+            "resume wrote no later version"
+        );
+    }
+    let gate_replay = ok(reopened.import_documents(&import).await);
+    assert_eq!(gate_replay.request_id, imported.request_id);
+    assert_eq!(gate_replay.documents, imported.documents);
+    assert_eq!(
+        ok(reopened.ingest_status("run-reopen").await).chunks.len(),
+        started.chunks.len(),
+        "resume neither duplicates nor renumbers chunks"
+    );
+}
+
+#[tokio::test]
+async fn start_refuses_without_a_receipt_that_names_the_committed_documents() {
+    let fixture = fixture().await;
+    let imported = ok(fixture.handle.import_documents(&two_documents()).await);
+
+    // A request id the gate never decided.
+    let mut unknown = run_request("run-unknown", imported.clone(), "Never.");
+    unknown.import.request_id = "req-never-decided".to_owned();
+    assert_eq!(
+        rejected(fixture.handle.start_ingest(&unknown).await).code,
+        SpokeRejectCode::InvalidInput
+    );
+    assert_eq!(
+        rejected(fixture.handle.ingest_status("run-unknown").await).code,
+        SpokeRejectCode::NotFound,
+        "a refused start writes no run"
+    );
+
+    // A version the receipt does not name.
+    let mut substituted = run_request("run-substituted", imported.clone(), "Never.");
+    substituted.import.documents[0].version = 2;
+    assert_eq!(
+        rejected(fixture.handle.start_ingest(&substituted).await).code,
+        SpokeRejectCode::InvalidInput
+    );
+    assert_eq!(
+        rejected(fixture.handle.ingest_status("run-substituted").await).code,
+        SpokeRejectCode::NotFound
+    );
+
+    // A digest that does not match the pinned bytes.
+    let mut changed = run_request("run-changed", imported.clone(), "Never.");
+    changed.import.documents[1].digest = blake3::hash(b"other bytes").to_hex().to_string();
+    assert_eq!(
+        rejected(fixture.handle.start_ingest(&changed).await).code,
+        SpokeRejectCode::InvalidInput
+    );
+    assert_eq!(
+        rejected(fixture.handle.ingest_status("run-changed").await).code,
+        SpokeRejectCode::NotFound
+    );
+
+    // A run over no source names nothing to extract.
+    let mut empty = run_request("run-empty", imported.clone(), "Never.");
+    empty.import.documents.clear();
+    assert_eq!(
+        rejected(fixture.handle.start_ingest(&empty).await).code,
+        SpokeRejectCode::InvalidInput
+    );
+    assert_eq!(
+        rejected(fixture.handle.ingest_status("run-empty").await).code,
+        SpokeRejectCode::NotFound
+    );
+
+    // A shortened projection of the same committed import names fewer sources than the receipt
+    // admitted, so the run's manifest would cover only part of the import. §Start binds the
+    // complete ordered outcome list: refuse, and write no run.
+    let mut shortened = run_request("run-shortened", imported.clone(), "Never.");
+    shortened.import.documents.truncate(1);
+    assert!(
+        rejected(fixture.handle.start_ingest(&shortened).await)
+            .message
+            .contains("does not name these documents"),
+        "a partial projection is the receipt refusal"
+    );
+    assert_eq!(
+        rejected(fixture.handle.ingest_status("run-shortened").await).code,
+        SpokeRejectCode::NotFound,
+        "a shortened projection journals no run"
+    );
+
+    // The same two documents in the other order are a different ordered projection: the receipt
+    // did not commit them in that order.
+    let mut reordered = run_request("run-reordered", imported.clone(), "Never.");
+    reordered.import.documents.swap(0, 1);
+    assert_eq!(
+        rejected(fixture.handle.start_ingest(&reordered).await).code,
+        SpokeRejectCode::InvalidInput
+    );
+    assert_eq!(
+        rejected(fixture.handle.ingest_status("run-reordered").await).code,
+        SpokeRejectCode::NotFound
+    );
+
+    // An extra document the receipt never committed is not the same import either.
+    let mut extended = run_request("run-extended", imported.clone(), "Never.");
+    extended
+        .import
+        .documents
+        .push(mindcore_runtime::ingest::AdmittedDocument {
+            entry_id: "spec.gamma".to_owned(),
+            version: 1,
+            commit: "0".repeat(40),
+            digest: "a".repeat(64),
+        });
+    assert_eq!(
+        rejected(fixture.handle.start_ingest(&extended).await).code,
+        SpokeRejectCode::InvalidInput
+    );
+    assert_eq!(
+        rejected(fixture.handle.ingest_status("run-extended").await).code,
+        SpokeRejectCode::NotFound
+    );
+
+    // The committed receipt journals the run.
+    let status = ok(fixture
+        .handle
+        .start_ingest(&run_request("run-good", imported, "Accepted."))
+        .await);
+    assert_eq!(status.state, "declared");
+}
+
+#[tokio::test]
+async fn a_duplicate_pinned_source_refuses_before_the_run_is_journaled() {
+    let fixture = fixture().await;
+    let imported = ok(fixture.handle.import_documents(&two_documents()).await);
+    let mut request = run_request("run-duplicate", imported, "Never.");
+    request
+        .import
+        .documents
+        .push(request.import.documents[0].clone());
+
+    let refusal = rejected(fixture.handle.start_ingest(&request).await);
+    assert_eq!(refusal.code, SpokeRejectCode::InvalidInput);
+    assert!(
+        refusal.message.contains("spec.alpha") && refusal.message.contains("more than once"),
+        "the refusal names the repeated document: {refusal:?}"
+    );
+    assert_eq!(
+        rejected(fixture.handle.ingest_status("run-duplicate").await).code,
+        SpokeRejectCode::NotFound
+    );
+    let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ingest_runs")
+        .fetch_one(&fixture.store.pool())
+        .await
+        .expect("the journal row count");
+    assert_eq!(
+        runs, 0,
+        "a duplicate refuses before any run row is inserted"
+    );
+}
+
+#[tokio::test]
+async fn a_nonterminal_receipt_refuses_before_the_run_is_journaled() {
+    let fixture = fixture().await;
+    let imported = ok(fixture.handle.import_documents(&two_documents()).await);
+    let collection = fixture.handle.row().knowledge.collection.clone();
+    let targets = json!([{"collection": collection, "entry_id": "spec.absent"}]).to_string();
+    let now = "2026-12-08T00:00:00Z";
+
+    // `incomplete`: the gate's repair stored a terminal receipt naming an unpublished target.
+    let outcomes = json!([{
+        "collection": collection,
+        "entry_id": "spec.absent",
+        "published": false,
+        "version": null,
+        "commit": null,
+        "reason": "head_moved",
+    }])
+    .to_string();
+    let incomplete_digest = "a".repeat(64);
+    sqlx::query(
+        "INSERT INTO write_intents (collection, principal_id, request_id, session_id, \
+         request_digest, tool, compiler, targets, dependencies, state, attempt, attempt_seq, \
+         lease_expires_at, receipt, outcomes, created_at, updated_at) \
+         VALUES (?, ?, 'req-incomplete', 'session', ?, 'tool', 'compiler', ?, '[]', 'settled', \
+         NULL, 0, ?, 'incomplete', ?, ?, ?)",
+    )
+    .bind(&collection)
+    .bind(OWNER)
+    .bind(&incomplete_digest)
+    .bind(&targets)
+    .bind(now)
+    .bind(&outcomes)
+    .bind(now)
+    .bind(now)
+    .execute(&fixture.store.pool())
+    .await
+    .expect("a stored incomplete receipt");
+
+    let mut request = run_request("run-incomplete", imported.clone(), "Never.");
+    request.import.request_id = "req-incomplete".to_owned();
+    request.import.request_digest = incomplete_digest;
+    let refusal = rejected(fixture.handle.start_ingest(&request).await);
+    assert_eq!(refusal.code, SpokeRejectCode::InvalidInput, "{refusal:?}");
+    assert_eq!(
+        rejected(fixture.handle.ingest_status("run-incomplete").await).code,
+        SpokeRejectCode::NotFound
+    );
+
+    // `in_flight`: a live attempt can still publish, so the gate has no terminal receipt yet.
+    let documents = ok(fixture.repos.for_tenant(TENANT).await);
+    let attempt = documents.begin_attempt().await.expect("a live attempt").0;
+    let in_flight_digest = "b".repeat(64);
+    sqlx::query(
+        "INSERT INTO write_intents (collection, principal_id, request_id, session_id, \
+         request_digest, tool, compiler, targets, dependencies, state, attempt, attempt_seq, \
+         lease_expires_at, receipt, outcomes, created_at, updated_at) \
+         VALUES (?, ?, 'req-in-flight', 'session', ?, 'tool', 'compiler', ?, '[]', 'staging', \
+         ?, 1, ?, NULL, NULL, ?, ?)",
+    )
+    .bind(&collection)
+    .bind(OWNER)
+    .bind(&in_flight_digest)
+    .bind(&targets)
+    .bind(&attempt)
+    .bind(now)
+    .bind(now)
+    .bind(now)
+    .execute(&fixture.store.pool())
+    .await
+    .expect("a staging intent over a live attempt");
+
+    let mut request = run_request("run-in-flight", imported, "Never.");
+    request.import.request_id = "req-in-flight".to_owned();
+    request.import.request_digest = in_flight_digest;
+    let refusal = rejected(fixture.handle.start_ingest(&request).await);
+    assert_eq!(refusal.code, SpokeRejectCode::InvalidInput, "{refusal:?}");
+    assert_eq!(
+        rejected(fixture.handle.ingest_status("run-in-flight").await).code,
+        SpokeRejectCode::NotFound
+    );
+
+    let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ingest_runs")
+        .fetch_one(&fixture.store.pool())
+        .await
+        .expect("the journal row count");
+    assert_eq!(
+        runs, 0,
+        "a nonterminal receipt refuses before any run row is inserted"
+    );
+}
+
+#[tokio::test]
+async fn resume_reads_the_receipt_instead_of_the_journal_state() {
+    let fixture = fixture().await;
+    let imported = ok(fixture.handle.import_documents(&two_documents()).await);
+    let started = ok(fixture
+        .handle
+        .start_ingest(&run_request("run-receipt", imported.clone(), "Resume."))
+        .await);
+
+    // The journal still says `declared`, but the gate's own receipt is gone: resume may not infer
+    // success from the row.
+    sqlx::query("DELETE FROM write_intents WHERE request_id = ?")
+        .bind(&imported.request_id)
+        .execute(&fixture.store.pool())
+        .await
+        .expect("drop the gate receipt");
+    assert_eq!(
+        ok(fixture.handle.ingest_status("run-receipt").await),
+        started,
+        "status reads the journal"
+    );
+    assert_eq!(
+        rejected(fixture.handle.resume_ingest("run-receipt").await).code,
+        SpokeRejectCode::InvalidInput,
+        "resume answers the missing receipt, not the journal state"
+    );
+}
+
+#[tokio::test]
+async fn another_requesters_run_is_not_found() {
+    let fixture = fixture().await;
+    sqlx::query(
+        "INSERT INTO ingest_runs (space_id, requester, run_id, manifest_json, manifest_digest, \
+         state, report_json, created_at, updated_at) \
+         VALUES (?, 'somebody_else', 'run-theirs', '{}', ?, 'declared', NULL, ?, ?)",
+    )
+    .bind(&fixture.mind)
+    .bind("a".repeat(64))
+    .bind("2026-12-08T00:00:00Z")
+    .bind("2026-12-08T00:00:00Z")
+    .execute(&fixture.store.pool())
+    .await
+    .expect("journal another requester's run");
+    assert_eq!(
+        rejected(fixture.handle.ingest_status("run-theirs").await).code,
+        SpokeRejectCode::NotFound,
+        "the lookup is keyed by the requester"
+    );
+}
+
+/// The one recovery path the guidance names: a committed import whose metadata row never landed,
+/// repaired by replaying the exact original identity and bytes.
+///
+/// The state is reached the way the gate reaches it — the receipt and the Git head exist, the
+/// disclosure row does not — so `read_document` and `start_ingest` answer `NotFound`. Replaying the
+/// same import returns the unchanged committed receipt and re-runs the gate's metadata step, after
+/// which the same pinned version is readable, `start_ingest` journals, and no new version exists.
+#[tokio::test]
+async fn a_committed_but_unreadable_import_is_repaired_by_replaying_the_same_identity() {
+    let fixture = fixture().await;
+    let import = two_documents();
+    let imported = ok(fixture.handle.import_documents(&import).await);
+    assert_eq!(imported.receipt.state, BatchState::Committed);
+    let collection = fixture.handle.row().knowledge.collection.clone();
+
+    // The step-8 row the gate writes after its fence: the review face admits a document by this
+    // record, so its absence is exactly "committed in the chain, unreadable through the facade".
+    for document in &imported.documents {
+        let removed =
+            sqlx::query("DELETE FROM knowledge_entries WHERE collection = ? AND entry_id = ?")
+                .bind(&collection)
+                .bind(&document.entry_id)
+                .execute(&fixture.store.pool())
+                .await
+                .expect("drop the disclosure row");
+        assert_eq!(
+            removed.rows_affected(),
+            1,
+            "the row existed before it was lost"
+        );
+    }
+    for document in &imported.documents {
+        assert_eq!(
+            rejected(
+                fixture
+                    .handle
+                    .read_document(&document.entry_id, document.version)
+                    .await
+            )
+            .code,
+            SpokeRejectCode::NotFound,
+            "the receipt calls it committed, the read cannot see it"
+        );
+    }
+    let refused = rejected(
+        fixture
+            .handle
+            .start_ingest(&run_request(
+                "run-repair",
+                imported.clone(),
+                "Before the repair.",
+            ))
+            .await,
+    );
+    assert_eq!(refused.code, SpokeRejectCode::NotFound, "{refused:?}");
+    assert_eq!(
+        rejected(fixture.handle.ingest_status("run-repair").await).code,
+        SpokeRejectCode::NotFound,
+        "a refused start journals nothing"
+    );
+
+    // The repair: the exact original batch identity and bytes, nothing else.
+    let replay = ok(fixture.handle.import_documents(&import).await);
+    assert_eq!(replay.receipt.state, BatchState::Committed);
+    assert_eq!(replay.request_id, imported.request_id);
+    assert_eq!(replay.request_digest, imported.request_digest);
+    assert_eq!(
+        replay.documents, imported.documents,
+        "the replay answers the same pinned versions, not new ones"
+    );
+
+    for (admitted, source) in replay.documents.iter().zip(&import.documents) {
+        assert_eq!(admitted.version, 1, "the repair creates no new version");
+        assert_eq!(
+            ok(fixture
+                .handle
+                .read_document(&admitted.entry_id, admitted.version)
+                .await)
+            .bytes,
+            source.bytes,
+            "the republished metadata admits the same version again"
+        );
+        assert_eq!(
+            rejected(
+                fixture
+                    .handle
+                    .read_document(&admitted.entry_id, admitted.version + 1)
+                    .await
+            )
+            .code,
+            SpokeRejectCode::NotFound,
+            "the replay published no later version"
+        );
+    }
+
+    // Only a readable set starts a run: the same import now journals the same sources.
+    let started = ok(fixture
+        .handle
+        .start_ingest(&run_request(
+            "run-repair",
+            replay.clone(),
+            "After the repair.",
+        ))
+        .await);
+    assert_eq!(started.state, "declared");
+    assert_eq!(started.manifest.request_id, replay.request_id);
+    assert_eq!(started.manifest.request_digest, replay.request_digest);
+    assert_eq!(started.manifest.sources.len(), replay.documents.len());
+}

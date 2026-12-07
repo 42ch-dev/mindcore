@@ -54,9 +54,9 @@ binding 在自己的进程内调用 facade，而不是去连另一个进程；�
 
 ## crate 一览
 
-九个 crate，一个仓库。六个是公开 crate：它们是受支持的 API，按依赖顺序发布到 crates.io，适用下文的
-SemVer 策略。三个是私有 crate：`publish = false`，`cargo publish` 会拒绝它们，只能从 checkout 构建——
-它们是本仓库的交付表面，不是受支持的公开 API。`crates.io` 那一行可以直接写 `"0.1"` 要求；`git`
+十个 crate，一个仓库。六个是公开 crate：它们是受支持的 API，按依赖顺序发布到 crates.io，适用下文的
+SemVer 策略。四个是私有 crate：`publish = false`，`cargo publish` 会拒绝它们，只能从 checkout 构建——
+它们是本仓库的交付表面与自用测试 crate，不是受支持的公开 API。`crates.io` 那一行可以直接写 `"0.1"` 要求；`git`
 那一行指 `{ git = "https://github.com/42ch-dev/mindcore" }`——整个 family 取自同一个 revision，因此
 没有宿主会持有同一套类型的两份副本。
 
@@ -71,6 +71,7 @@ SemVer 策略。三个是私有 crate：`publish = false`，`cargo publish` 会�
 | `mindcore-daemon` | 私有 | 本 workspace 之外无承诺 | git，`publish = false`；产出 `mindcore-daemon` 可执行文件 |
 | `mindcore-binding` | 私有 | 本 workspace 之外无承诺 | git，`publish = false`；`bindings/node` 加载的 addon |
 | `mindcore-reference` | 私有 | 本 workspace 之外无承诺 | git，`publish = false`；可选的宿主侧渲染与 probe |
+| `mindcore-consumer-tests` | 私有 | 本 workspace 之外无承诺 | git，`publish = false`；面向 `mindcore-runtime` 的外部消费者旅程 |
 
 `mindcore-knowledge`、`mindcore-spoke` 与 `mindcore-runtime` 在 crates.io 上的名称由最小的 `0.0.0`
 占位包占用。占位包只保留名称，不是受支持的实现，因此不应依赖它。首个受支持的公开集合是 `0.2.0`，由
@@ -162,6 +163,56 @@ cargo run --locked -p mindcore-sqlite --example iteration_01
 ```
 
 记录模型、修订规则与 provenance 见 [docs/concepts.md](docs/concepts.md)。
+
+## 源文档导入与生产运行
+
+同一个 handle 接纳一批源文档，并在其上记录一次生产运行。
+
+`import_documents` 让每个源文档走既有的 document gate：整批在 gate 的唯一决策点之前完成校验与声明，因此
+非法批次不会发布任何文档；同一身份与同一字节的重放从同一份 receipt 解析。每个被接纳的文档回答它所提交的
+固定 `(entry_id, version, commit, digest)`，`read_document` 返回该版本的精确 UTF-8 字节——存储形式是规范化
+的 source envelope，因此纯文本、CRLF、fence 文本与非 ASCII 内容都原样返回。
+
+导入是**只创建**语义。`correction_round` 改变的是请求身份，不是版本栅栏：facade 始终以 `base: None`
+写入，因此新的 batch 或 round 无法覆盖已被占用的 `entry_id`——store 会拒绝这次创建，并保留原有版本。
+重放某个源文档要重发*原始*的 `batch_id`、`correction_round` 与字节；要替换内容，则选择一个尚无人占用的 id。
+
+facade 对一次已提交的导入可能给出四种状态，主机应分别处理：
+
+- **已提交**——每个源文档都能按其固定版本读回，无事可做。
+- **终态不完整**——gate 落定的 receipt 中至少有一个目标未发布。已发布的文档保持已发布，未发布的文档不存在，
+  后续每次读取都仍是不完整。同身份重放不会重新发布任何东西。
+- **进行中或不确定**——仍有活跃尝试可能发布该请求，或已决策的批次尚未落定。稍后重试；不要换新身份重发。
+- **已提交但不可读**——gate receipt 与 Git head 都在，但它的 disclosure 行没写进去，于是 receipt 说已提交而
+  `read_document` 回答 `NotFound`。用完全相同的原始导入身份与字节重放就是修复路径：gate 的重放会在同一个已
+  提交答案上重跑它的 metadata 步骤，随后 `read_document` 即可读回该固定版本。它不会重新发布，也不会新增版本。
+  该修复是**尽力而为**的：无论该行是否写成功，重放都回答同一份已提交 receipt，因此再次重放仍可能返回
+  `Committed`，而 `read_document`/`start_ingest` 依旧回答 `NotFound`。继续之前必须先确认同一批固定版本确实能
+  读回；若仍不可读，停止并上报——不要换新身份重发，也不要把 `Committed` 当作文档可读的证明。
+
+`start_ingest` 只在导入所命名的 gate receipt 被重新读出、且该导入**完整有序**的已提交结果列表与运行声明的源
+文档一一对应、每个源文档都在其声明版本上被读回并校验 digest 之后才记录运行——同一 receipt 的缩短、乱序、
+多余或改目标的投影都会在任何行写入之前被拒绝。它固定的 manifest——intent、subject、methodology 版本、
+extractor 与 reviewer 的 binding 描述符、settlement policy、并发上限、chunk 版本以及每个源文档的 id、版本与
+digest——不会被重写：同一个 run id 与同一份 manifest 回答已记录的运行，不同的 manifest 以
+`IDEMPOTENCY_CONFLICT` 拒绝且不做任何改动。`ingest_status` 与 `resume_ingest` 按 ordinal 顺序读回某个调用者
+的一次运行及其 chunks；`resume_ingest` 重新读取 receipt，而不是从 journal 状态推断成功。本切片中运行始终停在
+`declared`：不调用任何模型，也不存在生产报告。
+
+因为一次运行只由一份完全提交的 receipt 播种，**终态不完整**的导入既不能用其已发布子集播种运行，也不能把两次
+独立导入合并成一次运行：`start_ingest` 只接受一份 receipt 的完整有序结果。要继续 gate 留下的不完整语料，需要
+本切片未提供的批量对账步骤。`resume_ingest` 不写入任何文档版本、运行行或 chunk 行；它调用的 receipt 解析器在
+只有 Git 决策或 head 见证持久化时，仍可能修复它自己的 receipt 行。
+
+chunk 是确定且无损的。`utf8-lines-v1` 在 4096 字节窗口内遇到第一个换行处结束一个 chunk（换行留在该 chunk
+内），更长的行则在上界之前最后一个 code point 边界处切分，每个 span 用 BLAKE3 计算 digest；按序拼接的 chunk
+字节可以无缝隙、无重叠地重建精确的已存源字节，每个 `chunk_id` 由文档、版本、ordinal、span 与 digest 推导。
+
+这条旅程由库外的 crate 断言，它只依赖 `mindcore-runtime`，不接触其下任何一层：
+
+```sh
+cargo test --locked -p mindcore-consumer-tests --test source_ingest
+```
 
 ## 服务对端
 
