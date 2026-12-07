@@ -1438,35 +1438,6 @@ fn bound(
     }
 }
 
-/// The gate request digest of one document batch: the declared list plus the declared
-/// dependencies, so a changed fence is a different write under the same identity.
-///
-/// Public because a caller that must name the digest without running the batch — a producer
-/// declaring its own operation — computes it here. A caller that runs the batch reads the digest
-/// the run bound instead ([`documents_with_request_digest`]), so the payload is never digested
-/// twice for one write.
-pub fn document_request_digest(
-    identity: &BatchIdentity,
-    items: &[DocumentItem<'_>],
-    dependencies: Option<&Value>,
-) -> SpokeResult<String> {
-    let mut declared = Vec::with_capacity(items.len());
-    for (position, item) in items.iter().enumerate() {
-        let item_digest = match document_digest(item) {
-            SpokeResult::Ok(item_digest) => item_digest,
-            SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
-        };
-        declared.push(DeclaredItem {
-            position,
-            item_id: item.item_id.clone(),
-            request_id: String::new(),
-            item_digest,
-            skip: None,
-        });
-    }
-    declared_request_digest(identity, &declared, dependencies)
-}
-
 /// The same digest over a list already declared: the item digests the batch computed once are
 /// reused instead of re-encoding every item's payload.
 fn declared_request_digest(
@@ -1757,7 +1728,7 @@ pub async fn documents_fallback(
     };
     // The declaration is bound before the first item: a reused identity under another list or
     // fence is a conflict that writes nothing, never a second batch that happens to overlap.
-    let request_digest = match document_request_digest(identity, items, dependencies) {
+    let request_digest = match declared_request_digest(identity, &declared, dependencies) {
         SpokeResult::Ok(request_digest) => request_digest,
         SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
     };
@@ -2919,6 +2890,89 @@ mod tests {
                 .into_bytes(),
             ),
         }
+    }
+
+    // The batch folds the item digests it already computed into the request digest. The reference
+    // below is the full JSON object hashed independently, so a field the fold drops or renames
+    // changes the comparison.
+    #[test]
+    fn the_request_digest_fold_matches_the_full_reference_and_covers_the_order() {
+        let batch = docs_identity("unit-request-digest");
+        let items = [
+            docs_item("spec.alpha", "one"),
+            docs_item("spec.beta", "two"),
+        ];
+        let declared: Vec<DeclaredItem> = items
+            .iter()
+            .enumerate()
+            .map(|(position, item)| DeclaredItem {
+                position,
+                item_id: item.item_id.clone(),
+                // The declaration carries the per-item request ids the digest must not read.
+                request_id: ok(batch.request_id(DOCS_MIND, &item.item_id)),
+                item_digest: ok(document_digest(item)),
+                skip: None,
+            })
+            .collect();
+        let reference = |declared: &[DeclaredItem], dependencies: &Value| {
+            ok(jcs_sha256_hex(&json!({
+                "family": batch.family,
+                "correction_round": batch.correction_round,
+                "items": declared
+                    .iter()
+                    .map(|item| json!({
+                        "position": item.position,
+                        "item_id": item.item_id,
+                        "digest": item.item_digest,
+                        "skip": Value::Null,
+                    }))
+                    .collect::<Vec<_>>(),
+                "dependencies": dependencies,
+            })))
+        };
+        assert_eq!(
+            ok(declared_request_digest(&batch, &declared, None)),
+            reference(&declared, &Value::Null),
+            "the single-pass fold reuses the item digests without changing a byte"
+        );
+
+        let reordered: Vec<DeclaredItem> = items
+            .iter()
+            .rev()
+            .enumerate()
+            .map(|(position, item)| DeclaredItem {
+                position,
+                item_id: item.item_id.clone(),
+                request_id: String::new(),
+                item_digest: ok(document_digest(item)),
+                skip: None,
+            })
+            .collect();
+        assert_ne!(
+            ok(declared_request_digest(&batch, &reordered, None)),
+            reference(&declared, &Value::Null),
+            "the declared order is part of the request digest"
+        );
+
+        let dependencies = json!({"prerequisite": "batch-0"});
+        assert_ne!(
+            ok(declared_request_digest(
+                &batch,
+                &declared,
+                Some(&dependencies)
+            )),
+            reference(&declared, &Value::Null),
+            "the declared dependencies are part of the request digest"
+        );
+        assert_eq!(
+            ok(declared_request_digest(
+                &batch,
+                &declared,
+                Some(&dependencies)
+            )),
+            reference(&declared, &dependencies),
+            "a dependency fence the fold reads agrees with the reference"
+        );
     }
 
     async fn docs_revision(fixture: &DocumentsFixture, entry_id: &str) -> Option<i64> {

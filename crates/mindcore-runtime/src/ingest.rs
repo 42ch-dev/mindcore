@@ -407,6 +407,9 @@ impl Mind {
             SpokeResult::Ok(context) => context,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
+        if let SpokeResult::Reject(reject) = validate_run_id(&request.run_id) {
+            return SpokeResult::Reject(reject);
+        }
         if !methodology::is_supported(&request.methodology_version) {
             return invalid(format!(
                 "methodology {} is not served by this runtime",
@@ -466,6 +469,9 @@ impl Mind {
             SpokeResult::Ok(context) => context,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
+        if let SpokeResult::Reject(reject) = validate_run_id(run_id) {
+            return SpokeResult::Reject(reject);
+        }
         match ingest::status(&authority.pool, &scope.scope_id, &requester, run_id).await {
             SpokeResult::Ok(Some(run)) => status_of(run),
             SpokeResult::Ok(None) => run_not_found(run_id),
@@ -485,6 +491,9 @@ impl Mind {
             SpokeResult::Ok(context) => context,
             SpokeResult::Reject(reject) => return SpokeResult::Reject(reject),
         };
+        if let SpokeResult::Reject(reject) = validate_run_id(run_id) {
+            return SpokeResult::Reject(reject);
+        }
         let run = match ingest::status(&authority.pool, &scope.scope_id, &requester, run_id).await {
             SpokeResult::Ok(Some(run)) => run,
             SpokeResult::Ok(None) => return run_not_found(run_id),
@@ -2817,6 +2826,16 @@ fn parse_manifest(value: Value) -> SpokeResult<IngestManifest> {
         Ok(manifest) => SpokeResult::Ok(manifest),
         Err(_) => internal("the journaled ingest manifest is not readable"),
     }
+}
+
+/// A caller-chosen run handle: 1 to 128 bytes and no control characters. Checked after the live
+/// grant is read, so a denied caller never learns the id's shape, and before a receipt is resolved
+/// or the id is echoed in a refusal.
+fn validate_run_id(run_id: &str) -> SpokeResult<()> {
+    if run_id.is_empty() || run_id.len() > 128 || run_id.chars().any(char::is_control) {
+        return invalid("run_id must be 1 to 128 bytes with no control characters");
+    }
+    SpokeResult::Ok(())
 }
 
 fn run_not_found<T>(run_id: &str) -> SpokeResult<T> {

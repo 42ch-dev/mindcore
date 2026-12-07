@@ -622,6 +622,69 @@ fn run_request(run_id: &str, import: DocumentImportResult, intent: &str) -> Star
     }
 }
 
+/// A run id is a caller-chosen handle: 1 to 128 bytes with no control characters. Every public
+/// entry point refuses an out-of-domain id with the same fixed shape before it reads a receipt,
+/// writes a row or echoes the id back.
+#[tokio::test]
+async fn every_ingest_entry_point_refuses_an_invalid_run_id_before_any_work() {
+    let fixture = fixture().await;
+    let imported = ok(fixture.handle.import_documents(&two_documents()).await);
+    let fixed = SpokeReject {
+        code: SpokeRejectCode::InvalidInput,
+        message: "run_id must be 1 to 128 bytes with no control characters".to_owned(),
+        details: None,
+    };
+    let overlong = "r".repeat(129);
+    for run_id in [
+        "",
+        overlong.as_str(),
+        "run\nnewline",
+        "run\ttab",
+        "run\u{7}bell",
+    ] {
+        assert_eq!(
+            rejected(
+                fixture
+                    .handle
+                    .start_ingest(&run_request(run_id, imported.clone(), "Never."))
+                    .await
+            ),
+            fixed,
+            "start refuses {run_id:?}"
+        );
+        assert_eq!(
+            rejected(fixture.handle.ingest_status(run_id).await),
+            fixed,
+            "status refuses {run_id:?}"
+        );
+        assert_eq!(
+            rejected(fixture.handle.resume_ingest(run_id).await),
+            fixed,
+            "resume refuses {run_id:?}"
+        );
+    }
+    let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ingest_runs")
+        .fetch_one(&fixture.store.pool())
+        .await
+        .expect("the journal row count");
+    assert_eq!(runs, 0, "an invalid id writes no run row");
+
+    // Both ends of the accepted domain are journaled and read back through the same entry points.
+    let longest = "r".repeat(128);
+    for run_id in ["r", longest.as_str()] {
+        let started = ok(fixture
+            .handle
+            .start_ingest(&run_request(run_id, imported.clone(), "Accepted."))
+            .await);
+        assert_eq!(
+            started.state, "completed",
+            "an accepted id journals and executes the run: {started:?}"
+        );
+        assert_eq!(ok(fixture.handle.ingest_status(run_id).await), started);
+        assert_eq!(ok(fixture.handle.resume_ingest(run_id).await), started);
+    }
+}
+
 #[tokio::test]
 async fn chunks_cover_the_exact_source_bytes_with_versioned_identity() {
     let fixture = fixture().await;

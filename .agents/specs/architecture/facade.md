@@ -72,17 +72,22 @@ the composed code's, not a second vocabulary:
   identity under other bytes.
 - `read_document` answers the scoped history admission's `NOT_AUTHORIZED` and `NotFound`, and
   `InvalidInput` when the pinned version is not the canonical source envelope.
-- `start_ingest` answers `InvalidInput` when the methodology is unsupported, the concurrency bound
-  is not positive or exceeds the supported maximum, the receipt does not commit exactly the declared
-  ordered sources, a pinned digest mismatches, or a run with work left has no bound collaborators or
-  journal publisher; `IdempotencyConflict` for the same run id under a different manifest; and
-  `NotFound` for a run this caller never journaled. `resume_ingest` also answers `InvalidInput` when
-  the journal's collaborators are missing or rebound, its stored methodology is not one this runtime
-  serves, or its stored concurrency bound is out of range, all before any role call.
+- `start_ingest` answers `InvalidInput` when the run id is outside its 1–128-byte, control-free
+  domain, the methodology is unsupported, the concurrency bound is not positive or exceeds the
+  supported maximum, the receipt does not commit exactly the declared ordered sources, a pinned
+  digest mismatches, or a run with work left has no bound collaborators or journal publisher;
+  `IdempotencyConflict` for the same run id under a different manifest; and `NotFound` when a
+  pinned committed source cannot be read — the unreadable committed import above. It looks no run
+  id up, so an unknown-run `NotFound` belongs to `ingest_status` and `resume_ingest` only.
+  `ingest_status` and `resume_ingest` answer the same `InvalidInput` for an out-of-domain run id
+  before they read a row; `resume_ingest` also answers `InvalidInput` when the journal's
+  collaborators are missing or rebound, its stored methodology is not one this runtime serves, or
+  its stored concurrency bound is out of range, all before any role call.
 
 Only the live-grant refusals are blanket: a handle without the authenticated composition, or one
-whose grant is gone, answers the one fixed `NOT_AUTHORIZED` before any input is interpreted. A fresh
-start reads that grant before it interprets the methodology, the import or the bound.
+whose grant is gone, answers the one fixed `NOT_AUTHORIZED` before any input is interpreted. Every
+source-import entry point reads that grant before it interprets the run id, the methodology, the
+import or the bound.
 
 ### The `review` fold
 

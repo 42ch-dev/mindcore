@@ -177,7 +177,7 @@ cargo run --locked -p mindcore-sqlite --example iteration_01
 写入，因此新的 batch 或 round 无法覆盖已被占用的 `entry_id`——store 会拒绝这次创建，并保留原有版本。
 重放某个源文档要重发*原始*的 `batch_id`、`correction_round` 与字节；要替换内容，则选择一个尚无人占用的 id。
 
-facade 对一次已提交的导入可能给出四种状态，主机应分别处理：
+以下四种状态是一次导入调用可能得到的回答，主机应分别处理：
 
 - **已提交**——每个源文档都能按其固定版本读回，无事可做。
 - **终态不完整**——gate 落定的 receipt 中至少有一个目标未发布。已发布的文档保持已发布，未发布的文档不存在，

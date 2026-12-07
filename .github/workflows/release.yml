@@ -157,8 +157,9 @@ jobs:
   # The `needs` chain keeps that order: base, spi, sqlite, knowledge, spoke,
   # runtime — with `tag-sqlite` between sqlite and knowledge, so the published
   # migration set is tagged before anything that depends on it moves on.
-  # `mindcore-daemon`, `mindcore-binding` and
-  # `mindcore-reference` are `publish = false` and have no job here.
+  # `mindcore-daemon`, `mindcore-binding`,
+  # `mindcore-reference` and the test-only `mindcore-consumer-tests` are
+  # `publish = false` and have no job here.
 
   # Binds the version only after the gate passed: a rejected gate therefore leaves no
   # current-version intent behind, while the reconciliation in `prepare` may already

@@ -1,6 +1,6 @@
 # ADR: Publish the runtime closure, keep the delivery surfaces private
 
-Status: implemented — the release surface names six public crates where the registry still carries three, and daemon/binding/reference stay private
+Status: implemented — the release surface names six public crates where the registry still carries three, and daemon/binding/reference stay private while the consumer-test crate stays test-only
 Date: 2026-12-05
 
 ## Problem
@@ -40,7 +40,8 @@ Each manifest pins the registry version of the crates it actually depends on, an
 workflow publishes in the topological order of those edges — one `verify-*`/`publish-*` pair per
 crate.
 
-`mindcore-daemon`, `mindcore-binding` and `mindcore-reference` declare `publish = false`:
+`mindcore-daemon`, `mindcore-binding`, `mindcore-reference` and `mindcore-consumer-tests` declare
+`publish = false`:
 
 - **`mindcore-daemon`** is a process — one store file, one Unix socket, one config schema and one
   journal directory. A host that wants that shape runs the binary from a checkout; a host that wants
@@ -52,6 +53,10 @@ crate.
 - **`mindcore-reference`** is an optional host-side rendering and probe reference a host may call or
   replace, and nothing in the six public crates depends on it. Publishing it would promise an API no
   public crate needs.
+- **`mindcore-consumer-tests`** is a test-only crate: it holds the external consumer journeys over the
+  published `mindcore-runtime` API, so a host's view of the facade is compiled from outside the crate.
+  Nothing depends on it and nothing links it as a library; publishing it would ship the test suite as
+  an API.
 
 ## Why spoke is public
 
@@ -91,12 +96,12 @@ published spoke needs published knowledge.
 The boundary holds, and is observable, as follows:
 
 - `node tooling/semver/check.mjs` enumerates exactly the six public crates and exits 0.
-- `cargo publish -p <crate> --dry-run` succeeds for each of the six, and refuses each of the three
+- `cargo publish -p <crate> --dry-run` succeeds for each of the six, and refuses each of the four
   private crates with `publish = false`.
 - `.github/workflows/release.yml` publishes in the order above, one `verify-*`/`publish-*` pair per
   crate, `id-token: write` only on the `publish-*` jobs, and no job names a private crate.
 - `README.md`, `README.zh-CN.md`, `docs/semver.md`, `docs/releasing.md` and `docs/quickstart.md`
-  list nine crates and state the same public/private boundary and publish order.
+  list ten crates and state the same public/private boundary and publish order.
 
 **The release policy is the owner's.** Releases are cut only by dispatching
 `.github/workflows/new-release.yml`; no manual release branch, release pull request, tag or GitHub
