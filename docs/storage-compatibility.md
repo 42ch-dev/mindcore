@@ -17,8 +17,9 @@ tag — records what consumers have. Only for history before any marker existed 
 A prerelease tag is not publication: a prerelease never uploads, so the lock at a `v*` tag with a
 `-` suffix can list appended files that no registry version contains. The working tree's lock is the
 same file and may also list files that no release has published. A file is published when a release
-uploads `mindcore-sqlite` and its `migrations-v*` marker ships with the entry in the lock; published
-files are immutable.
+uploads `mindcore-sqlite` with the entry in its lock; the `migrations-v*` marker records that upload,
+and history before any marker uses the newest stable `v*` release as the published baseline.
+Published files are immutable.
 
 ## What `open` accepts
 
@@ -51,10 +52,11 @@ are not migration mismatches.
 
 ## Rules for the migration set
 
-1. A file that a `migrations-v*` marker shipped in its lock is immutable. Before that marker, a
-   change to the file and its hash is visible to review, not to the script. Its bytes may not
-   change: SQLx records a checksum of each applied file, so any edit makes every database that
-   applied it unopenable.
+1. A file in the published baseline's lock is immutable: its bytes may not change, because SQLx
+   records a checksum of each applied file, and any edit makes every database that applied it
+   unopenable. The baseline is the newest `migrations-v*` marker, or the newest stable `v*` release
+   for history before any marker existed. Before the baseline includes the file, a change to the
+   file and its hash is visible to review, not to the script.
 2. A schema change appends a new file named `NNNN_<description>.sql`, where `NNNN` is greater than
    every locked prefix. It never edits, renames, splits or deletes a file a published set shipped in
    its lock, and never backfills a lower number.
@@ -63,10 +65,11 @@ are not migration mismatches.
 4. A lock entry is what a change adds; it makes the file's bytes part of that change's review. An
    ordinary change may add the entry by hand in the same change, otherwise the release pull
    request's `--write-lock` adds every merged migration before the pull request merges. A file is
-   published when a release uploads `mindcore-sqlite` and its `migrations-v*` marker ships with the
-   entry in the lock, and rule 1's immutability and the baseline comparison start from that marker:
-   before it, a change to the file and its hash is visible to review, not to the script. A published
-   file's lock entry is never rewritten afterwards.
+   published when a release uploads `mindcore-sqlite` with the entry in its lock — the
+   `migrations-v*` marker records the upload, and the historical stable `v*` fallback covers history
+   before any marker — and rule 1's immutability and the baseline comparison apply to that published
+   baseline: before a file is part of it, a change to the file and its hash is visible to review,
+   not to the script. A published file's lock entry is never rewritten afterwards.
 
 ## Enforcement
 
@@ -83,13 +86,13 @@ the migrations directory and fails when:
 The comparison runs against two locks: the working tree's and the lock shipped at the baseline
 `migrations-v*` marker, falling back to the newest stable `v*` release only for history before that
 marker existed. The baseline comparison is what closes the remaining hole — editing a published
-migration and bumping its lock hash in the same change still fails, because the lock that shipped
-under the marker records the shipped bytes.
+migration and bumping its lock hash in the same change still fails, because the lock that shipped at
+the published baseline records the shipped bytes.
 
 An unlocked file with a greater prefix is an append and passes; once its lock entry lands, its bytes
-are reviewed; the release that uploads `mindcore-sqlite` publishes the file with its `migrations-v*`
-marker. The script prints the locked set, the present set and the appended-but-unlocked files,
-reports every violation it found, and exits non-zero if there was any.
+are reviewed; the release that uploads `mindcore-sqlite` publishes the file, recorded by its
+`migrations-v*` marker. The script prints the locked set, the present set and the
+appended-but-unlocked files, reports every violation it found, and exits non-zero if there was any.
 
 The release PR runs `node tooling/migrations/check.mjs --write-lock`: it performs every check above
 first, and rewrites the lock to every present migration only if all of them pass. So each migration
@@ -108,7 +111,7 @@ and reviewed, and a second run on an unchanged tree is a no-op.
 historical statement is not the current working lock: `tooling/migrations/migrations.lock.json` has
 since appended `0002` through `0020`. The `v0.2.0-alpha.1` tag carries all twenty in its lock, but
 that prerelease never uploaded, so those nineteen are published only when a release uploads
-`mindcore-sqlite` and its `migrations-v*` marker ships with their entries.
+`mindcore-sqlite` with their lock entries, recorded by its `migrations-v*` marker.
 
 - There is no data-movement path. Nothing reads a database produced by another product, by a
   fork's schema, or by a pre-release checkout of this repository and converts it. A database from a

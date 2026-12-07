@@ -237,8 +237,9 @@ carries its `## [0.2.0-alpha.1]` section; stable `0.2.0` stays prepared but unpu
 `## [0.2.0]` section in the tree, and no workspace number grants release authority. The alpha is that
 core's agent-prepared prerelease — cut by the New release dispatch, tagged from Git and never
 uploaded — and the later stable cut of `0.2.0` stays the owner's action through the same dispatch.
-`tooling/release/bump-version.mjs` only moves forward, so a `0.1.0`-era local recipe that lowers the
-version is refused.
+`tooling/release/bump-version.mjs` only moves forward by default, so a `0.1.0`-era local recipe that
+lowers the version is refused. Its `--prerelease` path is the one guarded exception: from an untagged
+stable workspace it allows the same-core move `0.2.0` -> `0.2.0-alpha.1`.
 
 Trusted Publishing comes after the claim: for each of the six crates on crates.io, add this
 repository and `.github/workflows/release.yml` as a trusted publisher. From that point each
