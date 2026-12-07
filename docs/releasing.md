@@ -101,7 +101,10 @@ Every release is cut by dispatching `new-release.yml`; there is no manual releas
 pull request, tag or GitHub Release path.
 
 An agent-prepared release is the same-core prerelease of that prepared version, dispatched against
-`main`:
+`main`. Its prerequisite is an untagged stable workspace at the target's core; the example below is
+the completed `0.2.0-alpha.1` cut, run while `[workspace.package]` still read `0.2.0`. The current
+workspace already is `0.2.0-alpha.1`, so dispatching that version again fails the same-core guard
+before a release pull request can open:
 
 ```bash
 gh workflow run new-release.yml --ref main -f version=0.2.0-alpha.1 -f prerelease=true
@@ -119,10 +122,11 @@ section already committed for the target version is preserved as reviewed: only 
 does not already carry are added. Review that section on the pull request — what merges is what
 gets tagged — then merge it: `release.yml` tags the merge commit from Git and uploads nothing.
 
-An explicit version without `prerelease=true` follows the forward-only rule: it must be greater than
-the current workspace version — equality is accepted only before any `v*` tag exists, where naming
-the current version is how the first release ships — and a blank dispatch still takes the next patch
-of a stable version (or the core of a prerelease).
+An explicit version dispatched without `prerelease=true` follows the forward-only rule — the default
+for that form, not a description of `--prerelease`: it must be greater than the current workspace
+version — equality is accepted only before any `v*` tag exists, where naming the current version is
+how the first release ships — and a blank dispatch still takes the next patch of a stable version
+(or the core of a prerelease).
 
 **The stable cut is the owner's, through the same dispatch.** After the alpha, a blank dispatch
 resolves `0.2.0-alpha.1` to `0.2.0` — a prerelease's default bump is its core. Cutting that stable

@@ -75,12 +75,13 @@ via `sqlx::migrate!`.
   path.
 - **First upload, then immutable.** The first upload to crates.io closed the
   pre-release window: its migration set is the published one and the rules
-  above hold from there. A prerelease is Git-only and never uploads, but its
-  tag still runs the migration-lock check — the release PR writes the lock and
-  `semver-gate` fails when the lock does not already cover every migration in
-  the tagged commit — so a tagged prerelease records the shipped set without
-  claiming a registry version. A prerelease does not move the *API* baseline:
-  that baseline is the latest stable `v*` tag, so an alpha claims no compatible
+  above hold from there. A prerelease is Git-only and never uploads, but the
+  merged release pull request still runs the migration-lock gate before the
+  workflow can tag its merge commit — the release PR writes the lock and
+  `semver-gate` fails when the lock does not cover every migration in that
+  commit — so a tagged prerelease records the shipped set without claiming a
+  registry version. A prerelease does not move the *API* baseline: that
+  baseline is the latest stable `v*` tag, so an alpha claims no compatible
   API.
 
 `tooling/migrations/check.mjs` guards this policy in CI. It compares against the newest
