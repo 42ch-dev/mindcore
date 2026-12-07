@@ -11,7 +11,11 @@ use mindcore_base::ir::{MemoryGrantRow, MemoryJournalRow};
 use mindcore_base::knowledge::SOURCE_ANCHOR_REQUIRED;
 use mindcore_runtime::journal_dir;
 use mindcore_runtime::minds::{self, CreateMind};
-use mindcore_runtime::{Capture, Deliberation, Mind, MindProviders, Recall};
+use mindcore_runtime::{
+    Capture, Deliberation, MemoryCandidatesDismissRequest, MemoryCandidatesGetRequest,
+    MemoryCandidatesListRequest, MemorySubjectsEnsureRequest, MemorySubjectsFenceRequest,
+    MemorySubjectsGetRequest, Mind, MindProviders, Recall,
+};
 use mindcore_spi::SpiError;
 use mindcore_sqlite::{MindStore, SqliteMemoryRepository};
 use serde_json::{json, Map, Number, Value};
@@ -4072,4 +4076,311 @@ mod frame_refusal {
             }
         }
     }
+}
+
+// ---- The subject and candidate lifecycle over the existing SPOKE DTOs ----------------------
+
+fn subjects_ensure(space_id: &str) -> MemorySubjectsEnsureRequest {
+    serde_json::from_value(json!({ "space_id": space_id, "subject_id": SUBJECT }))
+        .expect("an ensure request")
+}
+
+fn subjects_get(space_id: &str) -> MemorySubjectsGetRequest {
+    serde_json::from_value(json!({ "space_id": space_id, "subject_id": SUBJECT }))
+        .expect("a subject read request")
+}
+
+fn subjects_fence(
+    space_id: &str,
+    action: &str,
+    expected_revision: u64,
+    key: &str,
+) -> MemorySubjectsFenceRequest {
+    serde_json::from_value(json!({
+        "space_id": space_id,
+        "subject_id": SUBJECT,
+        "action": action,
+        "target": { "type": "subject" },
+        "expected_revision": expected_revision,
+        "idempotency_key": key,
+    }))
+    .expect("a fence request")
+}
+
+fn candidates_list(space_id: &str) -> MemoryCandidatesListRequest {
+    serde_json::from_value(json!({ "space_id": space_id, "subject_id": SUBJECT }))
+        .expect("a candidate list request")
+}
+
+fn candidates_get(space_id: &str, candidate_id: &str) -> MemoryCandidatesGetRequest {
+    serde_json::from_value(json!({ "space_id": space_id, "candidate_id": candidate_id }))
+        .expect("a candidate read request")
+}
+
+fn candidates_dismiss(
+    space_id: &str,
+    candidate_id: &str,
+    expected_revision: u64,
+    key: &str,
+) -> MemoryCandidatesDismissRequest {
+    serde_json::from_value(json!({
+        "space_id": space_id,
+        "candidate_id": candidate_id,
+        "expected_revision": expected_revision,
+        "idempotency_key": key,
+    }))
+    .expect("a dismissal request")
+}
+
+fn page_candidate_ids(page: &Value) -> Vec<String> {
+    page["candidates"]
+        .as_array()
+        .expect("a candidates page")
+        .iter()
+        .map(|candidate| {
+            candidate["candidate_id"]
+                .as_str()
+                .expect("a candidate id")
+                .to_string()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn the_subject_lifecycle_ensures_gets_and_fences_the_named_subject() {
+    let (_dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let space = created.id.as_str();
+    let handle = ok(Mind::open(&store, &owner, &created.id).await);
+
+    let first = value_of(&ok(handle.ensure_subject(&subjects_ensure(space)).await));
+    assert_eq!(first["status"], "committed", "ensure settles its receipt");
+    assert_eq!(first["result"]["created"], true);
+    assert_eq!(first["result"]["status"], "active");
+    assert_eq!(first["result"]["revision"], 1);
+
+    let again = value_of(&ok(handle.ensure_subject(&subjects_ensure(space)).await));
+    assert_eq!(
+        again["result"]["created"], false,
+        "a repeated ensure does not recreate the subject"
+    );
+    assert_eq!(again["result"]["status"], "active");
+    assert_eq!(
+        again["result"]["revision"], 1,
+        "an existing subject keeps its status and revision"
+    );
+
+    let read = value_of(&ok(handle.get_subject(&subjects_get(space)).await));
+    assert_eq!(read["subject"]["subject_id"], SUBJECT);
+    assert_eq!(read["subject"]["status"], "active");
+    assert_eq!(read["subject"]["revision"], 1);
+
+    let fenced = value_of(&ok(handle
+        .fence_subject(&subjects_fence(space, "fence", 1, "fence-1"))
+        .await));
+    assert_eq!(fenced["result"]["status"], "fenced");
+    assert_eq!(fenced["result"]["revision"], 2);
+    let read = value_of(&ok(handle.get_subject(&subjects_get(space)).await));
+    assert_eq!(
+        read["subject"]["status"], "fenced",
+        "the next read observes the fence"
+    );
+
+    let unfenced = value_of(&ok(handle
+        .fence_subject(&subjects_fence(space, "unfence", 2, "unfence-1"))
+        .await));
+    assert_eq!(unfenced["result"]["status"], "active");
+    assert_eq!(unfenced["result"]["revision"], 3);
+
+    let replayed = value_of(&ok(handle
+        .fence_subject(&subjects_fence(space, "unfence", 2, "unfence-1"))
+        .await));
+    assert_eq!(
+        replayed["receipt_id"], unfenced["receipt_id"],
+        "the same key replays the recorded receipt"
+    );
+}
+
+#[tokio::test]
+async fn every_lifecycle_method_refuses_a_request_that_names_another_mind() {
+    let (dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let sibling = ok(minds::create(&store, &request("caller_other")).await);
+    let space = created.id.as_str();
+    let foreign = sibling.id.as_str();
+    let handle = ok(Mind::open(&store, &owner, &created.id).await)
+        .with_journal_publisher(journal_dir(dir.path()));
+
+    let refused = [
+        reject_code(handle.ensure_subject(&subjects_ensure(foreign)).await),
+        reject_code(handle.get_subject(&subjects_get(foreign)).await),
+        reject_code(
+            handle
+                .fence_subject(&subjects_fence(foreign, "fence", 1, "fence-foreign"))
+                .await,
+        ),
+        reject_code(handle.list_candidates(&candidates_list(foreign)).await),
+        reject_code(
+            handle
+                .get_candidate(&candidates_get(foreign, "cand_foreign"))
+                .await,
+        ),
+        reject_code(
+            handle
+                .dismiss_candidate(&candidates_dismiss(
+                    foreign,
+                    "cand_foreign",
+                    1,
+                    "dis-foreign",
+                ))
+                .await,
+        ),
+    ];
+    for code in refused {
+        assert_eq!(code, SpokeRejectCode::InvalidInput);
+    }
+    assert_eq!(
+        reject_code(handle.get_subject(&subjects_get(space)).await),
+        SpokeRejectCode::NotFound,
+        "the refused ensure wrote nothing into the opened Mind"
+    );
+}
+
+#[tokio::test]
+async fn pending_candidates_are_discoverable_after_the_handle_reopens() {
+    let (dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let space = created.id.as_str();
+    ensure_subject(&store, space).await;
+    let handle = ok(Mind::open(&store, &owner, &created.id).await)
+        .with_journal_publisher(journal_dir(dir.path()));
+    let first = capture_candidate(&handle, "cap-discover-1", "the gate is shut").await;
+    let second = capture_candidate(&handle, "cap-discover-2", "the lamp is on").await;
+    drop(handle);
+
+    let reopened = ok(Mind::open(&store, &owner, &created.id).await);
+    let pending = value_of(&ok(reopened.list_candidates(&candidates_list(space)).await));
+    let listed = page_candidate_ids(&pending);
+    assert_eq!(
+        listed.len(),
+        2,
+        "both candidates survive the reopen: {pending}"
+    );
+    assert!(listed.contains(&first) && listed.contains(&second));
+    assert!(
+        pending["candidates"]
+            .as_array()
+            .expect("a page")
+            .iter()
+            .all(|candidate| candidate["status"] == "pending"),
+        "discovery lists the pending stage: {pending}"
+    );
+
+    let read = value_of(&ok(reopened
+        .get_candidate(&candidates_get(space, &first))
+        .await));
+    assert_eq!(read["candidate"]["candidate_id"], first.as_str());
+    assert_eq!(read["candidate"]["status"], "pending");
+    assert_eq!(read["candidate"]["revision"], 1);
+}
+
+#[tokio::test]
+async fn dismiss_publishes_settles_and_replays_the_candidate_it_consumed() {
+    let (dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let space = created.id.as_str();
+    ensure_subject(&store, space).await;
+    let handle = ok(Mind::open(&store, &owner, &created.id).await)
+        .with_journal_publisher(journal_dir(dir.path()));
+    let candidate = capture_candidate(&handle, "cap-dismiss", "the gate is shut").await;
+
+    let dismissed = value_of(&ok(handle
+        .dismiss_candidate(&candidates_dismiss(space, &candidate, 1, "dis-settle"))
+        .await));
+    assert_eq!(
+        dismissed["status"], "committed",
+        "dismissal answers a settled receipt"
+    );
+    assert_eq!(dismissed["result"]["candidate_id"], candidate.as_str());
+    assert_eq!(dismissed["result"]["outcome"], "dismissed");
+    assert_eq!(
+        intent_states(&store.pool()).await,
+        vec!["applied".to_string()]
+    );
+    assert!(
+        dir.path()
+            .join("candidates")
+            .join(format!("{candidate}.md"))
+            .exists(),
+        "the consumed candidate projection was published"
+    );
+
+    let replayed = value_of(&ok(handle
+        .dismiss_candidate(&candidates_dismiss(space, &candidate, 1, "dis-settle"))
+        .await));
+    assert_eq!(
+        replayed["receipt_id"], dismissed["receipt_id"],
+        "the same key replays the recorded receipt"
+    );
+
+    let shell = value_of(&ok(handle
+        .get_candidate(&candidates_get(space, &candidate))
+        .await));
+    assert_eq!(shell["candidate"]["status"], "consumed");
+    assert_eq!(
+        shell["candidate"]["revision"], 2,
+        "the dismissal bumped the revision once"
+    );
+    assert_eq!(
+        intent_states(&store.pool()).await,
+        vec!["applied".to_string()],
+        "the replay staged nothing"
+    );
+
+    let stale = capture_candidate(&handle, "cap-dismiss-stale", "the lamp is on").await;
+    assert_eq!(
+        reject_code(
+            handle
+                .dismiss_candidate(&candidates_dismiss(space, &stale, 2, "dis-stale"))
+                .await
+        ),
+        SpokeRejectCode::RevisionConflict
+    );
+    let still = value_of(&ok(handle
+        .get_candidate(&candidates_get(space, &stale))
+        .await));
+    assert_eq!(still["candidate"]["status"], "pending");
+    assert_eq!(still["candidate"]["revision"], 1);
+}
+
+#[tokio::test]
+async fn a_dismissal_without_a_publisher_rolls_back_and_leaves_the_candidate_pending() {
+    let (_dir, store) = fixture().await;
+    let owner = CallerId::new(OWNER);
+    let created = ok(minds::create(&store, &request(OWNER)).await);
+    let space = created.id.as_str();
+    ensure_subject(&store, space).await;
+    let handle = ok(Mind::open(&store, &owner, &created.id).await);
+    let candidate = capture_candidate(&handle, "cap-unpublished", "the gate is shut").await;
+
+    let refused = reject_of(
+        handle
+            .dismiss_candidate(&candidates_dismiss(space, &candidate, 1, "dis-unpublished"))
+            .await,
+    );
+    assert_eq!(refused.code, SpokeRejectCode::InvalidInput);
+    assert_eq!(
+        count_intents(&store.pool()).await,
+        0,
+        "no staged intent survives the rollback"
+    );
+    let shell = value_of(&ok(handle
+        .get_candidate(&candidates_get(space, &candidate))
+        .await));
+    assert_eq!(shell["candidate"]["status"], "pending");
+    assert_eq!(shell["candidate"]["revision"], 1);
 }
